@@ -143,6 +143,8 @@ struct State {
     current: Vec<String>,
     orders_released: bool,
     ever: Vec<String>,
+    /// Orders a store row showed filled or cancelled: a later snapshot may drop the row.
+    ended: Vec<String>,
     filled_by: HashMap<String, f64>,
     /// Fill events per order: the same fills a row's `filled` reports.
     event_fills: HashMap<String, f64>,
@@ -410,6 +412,10 @@ impl Chase {
         std::mem::take(&mut self.state.borrow_mut().cancel_refused)
     }
 
+    pub fn complete_emission_claimed(&self) -> bool {
+        self.state.borrow().complete_emitted
+    }
+
     pub fn claim_complete_emission(&self) -> bool {
         let mut state = self.state.borrow_mut();
         !std::mem::replace(&mut state.complete_emitted, true)
@@ -477,6 +483,17 @@ impl Chase {
 
     pub fn ever(&self) -> Vec<String> {
         self.state.borrow().ever.clone()
+    }
+
+    pub fn note_ended(&self, order_id: &str) {
+        let mut state = self.state.borrow_mut();
+        if !state.ended.iter().any(|id| id == order_id) {
+            state.ended.push(order_id.to_owned());
+        }
+    }
+
+    pub fn seen_ended(&self, order_id: &str) -> bool {
+        self.state.borrow().ended.iter().any(|id| id == order_id)
     }
 
     pub fn is_stopped(&self) -> bool {

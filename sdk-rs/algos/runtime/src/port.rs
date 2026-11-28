@@ -46,8 +46,8 @@ pub trait AccountPort {
 }
 
 /// A cancel of `orders` in the form the venue accepts: symbol-routed where its
-/// engine declares `cancel_with_symbols`, else by id (Bybit refuses the
-/// symbol-routed form outright, so the order would stay live).
+/// engine declares `cancel_with_symbols`, else by id. Several engines without
+/// that capability drop the symbol-routed form unanswered (OKX).
 pub fn cancel_command(
     capabilities: &Capabilities,
     command: CommandId,
