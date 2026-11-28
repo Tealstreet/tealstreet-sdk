@@ -470,34 +470,55 @@ async fn a_fill_tracked_requote_cancels_a_resting_lost_part_before_replacing() {
 }
 
 /// A lost part most often filled: its refusal is not reported as a failed cancel
-/// before the completion reads its fills and says it filled.
+/// before the completion reads its fills and says it filled. That needs its size in
+/// placement units; a lot venue's (OKX) is never proven, so it is told possibly open.
 #[tokio::test(start_paused = true)]
 async fn a_lost_part_that_filled_is_reported_filled_not_as_a_failed_cancel() {
     local(async {
-        let port = FakePort::new("okx");
-        port.without_symbol_cancel();
-        accept_with_fills(&port, Ok(r#"[{"orderId":"o2","qty":0.5}]"#));
-        place_split(&port);
-        venue_refuses_unlisted(&port, true);
-        let (factory, _cx) = start(&port, BUY_ONE);
-        settle(1100).await;
-        port.store
-            .borrow_mut()
-            .orders
-            .retain(|order| order.id != "o2");
-        port.set_ticker(101.0, 101.5);
-        settle(2_000).await;
-        assert_eq!(port.placements().len(), 1, "no replacement");
-        assert!(port.errors().is_empty(), "{:?}", port.errors());
-        let warnings = warnings(&port);
-        assert!(
-            warnings
-                .iter()
-                .any(|warning| warning.contains("o2 filled 0.5 before its cancel")),
-            "{warnings:?}"
-        );
-        assert_eq!(completions(&port), 1);
-        assert!(factory.book().active_chasers().is_empty());
+        for (venue, size_known) in [("binance", true), ("okx", false)] {
+            let port = FakePort::new(venue);
+            port.without_symbol_cancel();
+            accept_with_fills(&port, Ok(r#"[{"orderId":"o2","qty":0.5}]"#));
+            place_split(&port);
+            venue_refuses_unlisted(&port, venue == "okx");
+            let (factory, _cx) = start(&port, BUY_ONE);
+            settle(1100).await;
+            port.store
+                .borrow_mut()
+                .orders
+                .retain(|order| order.id != "o2");
+            port.set_ticker(101.0, 101.5);
+            settle(2_000).await;
+            assert_eq!(port.placements().len(), 1, "{venue}: no replacement");
+            assert!(
+                !port
+                    .errors()
+                    .iter()
+                    .any(|error| error.contains("orders couldn’t be cancelled")),
+                "{venue}: {:?}",
+                port.errors()
+            );
+            let warnings = warnings(&port);
+            if size_known {
+                assert!(port.errors().is_empty(), "{venue}: {:?}", port.errors());
+                assert!(
+                    warnings
+                        .iter()
+                        .any(|warning| warning.contains("o2 filled 0.5 before its cancel")),
+                    "{venue}: {warnings:?}"
+                );
+            } else {
+                assert!(told_open(&port, "o2"), "{venue}: {:?}", port.errors());
+                assert!(
+                    warnings
+                        .iter()
+                        .any(|warning| warning.contains("o2 filled 0.5; it may still be open")),
+                    "{venue}: {warnings:?}"
+                );
+            }
+            assert_eq!(completions(&port), 1, "{venue}");
+            assert!(factory.book().active_chasers().is_empty(), "{venue}");
+        }
     })
     .await;
 }

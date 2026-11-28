@@ -508,13 +508,19 @@ impl Chase {
             .insert(order_id.to_owned(), amount);
     }
 
-    /// Fills cover the whole order its row showed: nothing of it can still rest.
+    pub fn forget_row_amount(&self, order_id: &str) {
+        self.state.borrow_mut().row_amounts.remove(order_id);
+    }
+
+    /// Fills cover the whole order, sized by its placement or a row in placement
+    /// units: nothing of it can still rest. An order of unknown size is never covered.
     pub fn fully_filled(&self, order_id: &str) -> bool {
         let filled = self.filled_by(order_id);
         let state = self.state.borrow();
         state
-            .row_amounts
+            .placed
             .get(order_id)
+            .or_else(|| state.row_amounts.get(order_id))
             .is_some_and(|amount| *amount > 0.0 && filled >= amount * (1.0 - 1e-9))
     }
 

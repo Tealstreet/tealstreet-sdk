@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use safe_cex_algos::executor::Instant;
 use safe_cex_algos::{AlgoCx, AlgoStore, Change};
+use safe_cex_engine::QuantityUnits;
 use safe_cex_engine::engine::{Command, Query};
 use safe_cex_engine::error::{ErrorKind, Outcome, VenueError};
 use safe_cex_engine::model::{
@@ -488,20 +489,26 @@ impl ChaserBook {
     }
 
     /// Remembers what the chase's rows show, for after a snapshot drops one: each
-    /// order seen finished, and its size where the row is in placement units.
+    /// order seen finished, and its size where rows are known to be in placement units.
+    /// A lot venue's first row can be in base units, so its size is never taken (MEXC).
     fn observe_rows(&self, chase: &Chase) {
         let ever = chase.ever();
         let store = self.store();
+        let base_rows = self.cx.port.capabilities().quantity_units == QuantityUnits::Base
+            && !amounts_in_lots(&store.venue);
         for order in store.orders.iter().filter(|order| ever.contains(&order.id)) {
             if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
                 chase.note_ended(&order.id);
             }
-            if order
-                .extra
-                .as_ref()
-                .is_none_or(|extra| extra.filled_in_placement_units.is_none())
-            {
+            let in_placement_units = base_rows
+                && order
+                    .extra
+                    .as_ref()
+                    .is_none_or(|extra| extra.filled_in_placement_units.is_none());
+            if in_placement_units {
                 chase.note_row_amount(&order.id, order.amount);
+            } else {
+                chase.forget_row_amount(&order.id);
             }
         }
     }
