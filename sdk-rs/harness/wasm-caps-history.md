@@ -1947,3 +1947,22 @@ above their ceiling.
 | asterdex | 2410318 | 2409472 | 2420736 |
 | hyperliquid | 2460446 | 2459648 | 2470912 |
 | polymarket | 1799694 | 1799168 | 1810432 |
+
+## 2026-11-28 — #3855 refusal and fill-id fixes raise the orderly cap
+
+Review B on `f7e231d1` is fixed in `708d2e56`:
+- a refused order counts as ended only on a gone answer, full fills or a closed
+  row;
+- a fill event repeated under one fill id counts once.
+
+That adds about 0.4 KB per family. orderly, which had 9 B of reserve left, now
+measures 338 B over its ceiling. Every other family passes under its current
+cap; binance and bitget keep under 1 KB of reserve. Rule-17 raise per
+`harness/CLAUDE.md`, generated with `update-wasm-caps.mjs` from PR run
+46185413923 (sealed source `40fbd23720c92067ae73967fffabd08d8b18e689`, the merge
+of PR head `708d2e5649b13e1c570d3931cdb4ea784a57c02a` into master
+`112dd3d21a2bdaa35c3f3ee09d4704e3a3cff432`), filtered to orderly.
+
+| family | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| orderly | 1928530 | 1928192 | 1939456 |
