@@ -28,6 +28,11 @@ struct Port {
     emits: RefCell<Vec<(String, Value)>>,
     fail: Cell<bool>,
     fail_outcome: Cell<Option<safe_cex_engine::error::Outcome>>,
+    fail_kind: Cell<Option<safe_cex_engine::error::ErrorKind>>,
+    /// Order ids a failing answer reports as placed (a known partial).
+    fail_partial: RefCell<Option<Vec<String>>>,
+    /// Runs on each emit, so a test can change the owner between two effects.
+    on_emit: RefCell<Option<Box<dyn Fn(&str)>>>,
     answer_ms: Cell<u64>,
     held_answer: RefCell<Option<oneshot::Receiver<()>>>,
 }
@@ -47,6 +52,8 @@ impl AccountPort for Port {
         self.commands.borrow_mut().push(command);
         let fail = self.fail.get();
         let outcome = self.fail_outcome.get();
+        let kind = self.fail_kind.get();
+        let partial = self.fail_partial.borrow().clone();
         let answer_ms = self.answer_ms.get();
         let held_answer = self.held_answer.borrow_mut().take();
         Box::pin(async move {
@@ -58,6 +65,14 @@ impl AccountPort for Port {
                 Err(VenueError {
                     message: "rejected".into(),
                     outcome,
+                    kind,
+                    partial: partial.map(|order_ids| {
+                        Box::new(safe_cex_engine::error::Partial {
+                            order_ids,
+                            total: None,
+                            failed_index: None,
+                        })
+                    }),
                     ..Default::default()
                 })
             } else {
@@ -69,6 +84,9 @@ impl AccountPort for Port {
         self.emits
             .borrow_mut()
             .push((op.to_owned(), serde_json::from_str(&data).unwrap()));
+        if let Some(hook) = &*self.on_emit.borrow() {
+            hook(op);
+        }
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities::BASE
@@ -1896,7 +1914,7 @@ async fn an_unconfirmed_slice_cancel_is_told_and_never_resent() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_slice_gone_from_the_store_is_cancelled_by_symbol_and_its_refusal_is_quiet() {
+async fn a_slice_gone_from_the_store_is_cancelled_by_symbol_and_a_venue_refusal_is_logged() {
     LocalSet::new()
         .run_until(async {
             let (port, cx, factory) = resting_limit_slice(false).await;
@@ -1907,7 +1925,115 @@ async fn a_slice_gone_from_the_store_is_cancelled_by_symbol_and_its_refusal_is_q
             factory.handle("twap:stop", &id.to_string(), &cx).unwrap();
             settle().await;
             assert_eq!(cancelled_ids(&port), [(false, vec!["order-1".to_owned()])]);
+            // The venue answered: usually already filled. Named in the log, not toasted.
             assert!(errors(&port).is_empty(), "{:?}", errors(&port));
+            assert!(port.emits.borrow().contains(&(
+                "log".to_owned(),
+                json!("TWAP BTCUSDT’s limit order wasn’t cancelled; the venue says it isn’t open (it may have filled): buy 0.5 at 100 (order order-1). rejected")
+            )), "{:?}", port.emits.borrow());
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unlisted_slice_cancel_that_never_reached_the_venue_is_told() {
+    use safe_cex_engine::error::{ErrorKind, Outcome};
+    for (outcome, kind) in [
+        (Outcome::NotSent, None),
+        (Outcome::Rejected, Some(ErrorKind::RateLimited)),
+        (Outcome::Rejected, Some(ErrorKind::AuthExpired)),
+    ] {
+        LocalSet::new()
+            .run_until(async {
+                let (port, cx, factory) = resting_limit_slice(false).await;
+                port.fail.set(true);
+                port.fail_outcome.set(Some(outcome));
+                port.fail_kind.set(kind);
+                let id = factory.active_twaps("a")[0]["id"].clone();
+                factory.handle("twap:stop", &id.to_string(), &cx).unwrap();
+                settle().await;
+                assert_eq!(
+                    errors(&port),
+                    [json!(
+                        "TWAP BTCUSDT couldn’t cancel its limit orders: buy 0.5 at 100 (order order-1). rejected"
+                    )],
+                    "{outcome:?} {kind:?}"
+                );
+            })
+            .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slices_whose_cancel_an_owner_change_drops_are_named() {
+    LocalSet::new()
+        .run_until(async {
+            let owner = Rc::new(RefCell::new(safe_cex_algo_twap::TwapOwner {
+                owner_id: "A".into(),
+                generation: 7,
+            }));
+            let port = Rc::new(Port::default());
+            port.store.borrow_mut().tickers.insert(
+                "BTCUSDT".into(),
+                Ticker {
+                    id: "BTCUSDT".into(),
+                    symbol: "BTCUSDT".into(),
+                    bid: 100.0,
+                    ask: 100.5,
+                    last: 100.25,
+                    ..Ticker::default()
+                },
+            );
+            let cx = AlgoCx::new(port.clone(), Scope::new());
+            let factory = TwapFactory::with_owner(
+                "a",
+                owner.borrow().clone(),
+                cx.clone(),
+                Rc::new(Chasers::default()),
+            )
+            .guard_owner(Rc::new({
+                let owner = owner.clone();
+                move || owner.borrow().clone()
+            }));
+            let answer = {
+                let (answer, pending) = oneshot::channel();
+                *port.held_answer.borrow_mut() = Some(pending);
+                answer
+            };
+            factory
+                .handle(
+                    "twap:start",
+                    &twap_options(json!({ "useLimitOrders": true })),
+                    &cx,
+                )
+                .unwrap();
+            settle().await;
+            let id = factory.active_twaps("a")[0]["id"].clone();
+            factory.handle("twap:stop", &id.to_string(), &cx).unwrap();
+            // The slice lands as a known partial after the stop; the owner changes while its
+            // failure is reported, before the cancel that follows it in the same batch.
+            port.fail.set(true);
+            port.fail_outcome
+                .set(Some(safe_cex_engine::error::Outcome::Rejected));
+            *port.fail_partial.borrow_mut() = Some(vec!["order-7".into()]);
+            *port.on_emit.borrow_mut() = Some(Box::new({
+                let owner = owner.clone();
+                move |op| {
+                    if op == "error" {
+                        owner.borrow_mut().owner_id = "B".into();
+                    }
+                }
+            }));
+            answer.send(()).unwrap();
+            settle().await;
+            assert!(cancelled_ids(&port).is_empty());
+            assert!(
+                errors(&port).iter().any(|error| error
+                    .as_str()
+                    .is_some_and(|text| text.contains("buy 0.5 at 100 (order order-7)"))),
+                "{:?}",
+                errors(&port)
+            );
         })
         .await;
 }
