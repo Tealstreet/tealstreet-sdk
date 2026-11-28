@@ -2269,6 +2269,25 @@ mod tests {
         assert_eq!(registrations, [device("tab")], "30 min after it last held");
     }
 
+    /// A bare socket (no `instanceId`) that left can never be owed anything again,
+    /// so its record must not take the sleeping phone's place.
+    #[test]
+    fn bare_socket_reconnects_never_push_out_the_sleeping_phone() {
+        let start = Instant::now()
+            .checked_sub(Duration::from_secs(10 * 60))
+            .expect("uptime");
+        let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
+        let mut devices = Devices::default();
+        devices.joined(&device("phone"), 1, Arc::default(), at(0));
+        devices.held(&[], at(1));
+        for socket in 10..10 + KNOWN_DEVICES as u64 {
+            devices.joined(&Device::Socket(socket), socket, Arc::default(), at(2));
+            devices.held(&[socket], at(2));
+        }
+        let registrations: Vec<_> = devices.registrations().cloned().collect();
+        assert_eq!(registrations, [device("phone")]);
+    }
+
     #[test]
     fn bare_sockets_are_evicted_before_any_registration() {
         let start = Instant::now()

@@ -328,6 +328,15 @@ impl Algos {
 
     /// `socket` joins as `device`: it holds the account, newest, and signs.
     fn join(&self, socket: u64, device: &str) {
+        self.join_as(socket, Some(device.into()));
+    }
+
+    /// `socket` joins without an `instanceId`, as the CLI and older clients do.
+    fn join_bare(&self, socket: u64) {
+        self.join_as(socket, None);
+    }
+
+    fn join_as(&self, socket: u64, device: Option<Arc<str>>) {
         {
             let mut live = self.live.lock().unwrap();
             live.retain(|held| *held != socket);
@@ -356,7 +365,7 @@ impl Algos {
         self.inbox
             .send(AlgoInput::Joined {
                 socket,
-                device: Some(device.into()),
+                device,
                 outbox,
                 delivery,
             })
@@ -1184,6 +1193,72 @@ async fn a_tabs_reconnects_do_not_forget_the_sleeping_phone() {
             algos.chase_ended(|algos| algos.leave(phone)).await;
             assert_eq!(algos.sockets.ends(tab), 1, "the tab heard it live");
             pong(&tab_delivery);
+            let (woken, _) = algos.socket();
+            algos.join(woken, "phone");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(woken), 1, "{:?}", algos.sockets.sent);
+        })
+        .await;
+}
+
+/// NX mints an `instanceId` per worker, so each reload is a new device. The 64th
+/// evicts the phone from `Devices`, but the reloads that never proved the end stay
+/// owed it and keep it for the phone: a device's debt outlives its record.
+#[tokio::test]
+async fn sixty_four_reloads_while_the_phone_sleeps_keep_it_owed() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (phone, _) = algos.socket();
+            algos.join(phone, "phone");
+            algos.leave(phone);
+            let mut tab = None;
+            for reload in 0..64 {
+                if let Some((old, _)) = tab {
+                    algos.leave(old);
+                }
+                let socket = algos.socket();
+                algos.join(socket.0, &format!("tab-worker-{reload}"));
+                tab = Some(socket);
+            }
+            let (tab, tab_delivery) = tab.unwrap();
+            algos.chase_ended(|_| {}).await;
+            assert_eq!(algos.sockets.ends(tab), 1, "the tab heard it live");
+            pong(&tab_delivery);
+            let (woken, _) = algos.socket();
+            algos.join(woken, "phone");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(woken), 1, "{:?}", algos.sockets.sent);
+        })
+        .await;
+}
+
+/// A client without an `instanceId` reconnecting 64 times in 30 min (one every
+/// ~28 s) must not fill `KNOWN_DEVICES` with records that can never be owed again
+/// and evict the sleeping phone; once that client proves, nothing would keep the end.
+#[tokio::test]
+async fn a_bare_clients_reconnects_do_not_forget_the_sleeping_phone() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (phone, _) = algos.socket();
+            algos.join(phone, "phone");
+            algos.leave(phone);
+            let mut bare = None;
+            for _ in 0..64 {
+                if let Some((old, _)) = bare {
+                    algos.leave(old);
+                }
+                let socket = algos.socket();
+                algos.join_bare(socket.0);
+                bare = Some(socket);
+            }
+            let (bare, bare_delivery) = bare.unwrap();
+            algos.chase_ended(|_| {}).await;
+            assert_eq!(algos.sockets.ends(bare), 1, "the bare client heard it live");
+            pong(&bare_delivery);
             let (woken, _) = algos.socket();
             algos.join(woken, "phone");
             algos.settle().await;

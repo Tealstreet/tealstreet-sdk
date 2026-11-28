@@ -290,6 +290,29 @@ describe('the chase ends a tab has heard', () => {
   });
 });
 
+// The page mirror keeps one AlgoControlWatch per account; they share the tab's sessionStorage.
+describe('the chase ends a tab heard, across its accounts', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const storage = () => {
+    const items = new Map<string, string>();
+    return {
+      getItem: (key: string) => items.get(key) ?? null,
+      setItem: (key: string, value: string) => void items.set(key, value),
+      removeItem: (key: string) => void items.delete(key),
+    };
+  };
+
+  // Chase ids are `{now_ms:x}{per-book sequence:x}`: two accounts' first chases in one ms share one.
+  it('never hide one account’s first end behind another account’s on the same venue', () => {
+    vi.stubGlobal('sessionStorage', storage());
+    const main = setup(tabSeenEnds('bybit', () => 'main'));
+    const sub = setup(tabSeenEnds('bybit', () => 'sub'));
+    main.watch.chaseCompleted({ id: '19ad1f2e3c41', symbol: 'BTCUSDT', size: 1, filled: 1, replayed: true });
+    sub.watch.chaseCompleted({ id: '19ad1f2e3c41', symbol: 'ETHUSDT', size: 2, filled: 2, replayed: true });
+    expect(sub.told).toEqual(['Chase on ETHUSDT filled 2 while you were away.']);
+  });
+});
+
 describe('a running chase whose engine went away', () => {
   const running = (id: string) => ({ ...(chaser(id) as object), currentOrderIds: ['o1'] }) as never;
 
