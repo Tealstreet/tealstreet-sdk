@@ -1283,6 +1283,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn another_venues_418_records_no_ban() {
+        // The shared table is Binance's alone: a 418 or an IP-naming body from any other
+        // venue belongs to that venue's own engine and must not hold anyone's reads.
+        let bans = table();
+        let account = || NetworkTransport::new().with_venue("bybit").with_bans(bans);
+        let body = banned("203.0.113.9", egress_bans::now_ms() + 60_000.0);
+        let (origin, server) = answer_each(vec![
+            ("418 I'm a teapot", "Retry-After: 30\r\n", body),
+            ("200 OK", "", "[]".into()),
+        ])
+        .await;
+        let url = format!("{origin}/v5/market/kline");
+        exchange(&account(), get(&url)).await;
+        let next = exchange(&account(), get(&url)).await;
+        assert_eq!(held_status(&next), None, "{next:?}");
+        assert!(
+            matches!(next[0], HostEvent::HttpStart { status: 200, .. }),
+            "{next:?}"
+        );
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn only_an_ip_wide_429_holds_another_accounts_read() {
         let orders = r#"{"code":-1015,"msg":"Too many new orders; current limit is 300 orders per TEN_SECONDS."}"#;
         let weight = r#"{"code":-1003,"msg":"Too many requests; current limit of IP(203.0.113.9) is 2400 requests per minute."}"#;
