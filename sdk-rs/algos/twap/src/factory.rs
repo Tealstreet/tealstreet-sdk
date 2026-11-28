@@ -418,9 +418,11 @@ impl Inner {
 
     fn run(inner: &Rc<Self>, cx: &AlgoCx, effects: Vec<TwapEffect>) -> bool {
         let mut dispatched = false;
+        // Compared, not only refreshed: a nested run may have seen and reported the change.
+        let owner = inner.owner_snapshot();
         let mut effects = effects.into_iter();
         while let Some(effect) = effects.next() {
-            if Self::refresh_owner(inner, cx) {
+            if Self::refresh_owner(inner, cx) | (inner.owner_snapshot() != owner) {
                 // Not ours to cancel under the new owner: name the slices instead.
                 for effect in std::iter::once(effect).chain(effects) {
                     if let TwapEffect::CancelSlices {
@@ -549,9 +551,10 @@ impl Inner {
         true
     }
 
-    /// One cancel for the slices the store lists open, one by symbol for those it
-    /// does not list. A refusal of an unlisted one means it is gone already (filled
-    /// or cancelled elsewhere); anything else the user must hear. Never retried.
+    /// One cancel, in the venue's own form, for every slice the store does not show
+    /// closed: a lost row still rests at the venue. No refusal proves an order gone (a
+    /// venue's not-found code is `Satisfied(Cancel)` in its table and succeeds), so every
+    /// order the answer did not cancel is told, per element. Bounded; never retried.
     fn cancel_slices(
         inner: &Rc<Self>,
         cx: &AlgoCx,
@@ -559,89 +562,79 @@ impl Inner {
         side: OrderSide,
         slices: Vec<LimitSlice>,
     ) {
-        let (mut listed, mut unlisted) = (Vec::new(), Vec::new());
-        {
+        let sent: Vec<LimitSlice> = {
             let store = cx.port.store();
-            for slice in slices {
-                let mut open = slice.clone();
-                open.order_ids.retain(|id| match store.order(id) {
-                    None => {
-                        unlisted.push((id.clone(), slice.clone()));
-                        false
-                    }
-                    Some(order) => {
-                        !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
-                    }
-                });
-                if !open.order_ids.is_empty() {
-                    listed.push(open);
-                }
-            }
-        }
-        let unlisted = unlisted
-            .into_iter()
-            .map(|(id, slice)| LimitSlice {
-                order_ids: vec![id],
-                ..slice
-            })
-            .collect::<Vec<_>>();
-        let capabilities = cx.port.capabilities();
-        for (slices, listed) in [(listed, true), (unlisted, false)] {
-            if slices.is_empty() {
-                continue;
-            }
-            let orders = slices
+            slices
                 .iter()
-                .flat_map(|slice| &slice.order_ids)
-                .map(|id| CancelOrderRef {
-                    id: id.clone(),
-                    symbol: symbol.to_owned(),
+                .flat_map(|slice| {
+                    slice
+                        .order_ids
+                        .iter()
+                        .filter(|id| {
+                            !store.order(id).is_some_and(|order| {
+                                matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+                            })
+                        })
+                        .map(|id| LimitSlice {
+                            order_ids: vec![id.clone()],
+                            ..slice.clone()
+                        })
                 })
-                .collect();
-            let command = cx.port.next_command_id();
-            let command = if listed {
-                safe_cex_algos::cancel_command(&capabilities, command, orders)
-            } else {
-                Command::CancelOrdersWithSymbols { command, orders }
-            };
-            let future = cx.port.command(command);
-            inner.placing.set(inner.placing.get() + 1);
-            let (inner, task_cx, symbol) = (inner.clone(), cx.clone(), symbol.to_owned());
-            cx.spawn(async move {
-                let result = future.await;
-                inner.placing.set(inner.placing.get() - 1);
-                inner.placed.notify_waiters();
-                let Err(error) = result else {
-                    return;
-                };
-                let orders = crate::describe_slices(side, &slices);
-                if !listed && venue_says_not_open(&error) {
-                    task_cx.port.emit(
-                        "log",
-                        json!(format!(
-                            "TWAP {symbol}’s limit order wasn’t cancelled; the venue says it isn’t open (it may have filled): {orders}. {}",
-                            error.message
-                        ))
-                        .to_string(),
-                    );
-                } else if crate::known_refusal(&error) {
-                    report(
-                        &task_cx,
-                        &format!(
-                            "TWAP {symbol} couldn’t cancel its limit orders: {orders}. {}",
-                            error.message
-                        ),
-                    );
-                } else {
-                    report(
-                        &task_cx,
-                        &format!(
-                            "We couldn’t confirm TWAP {symbol}’s limit orders were cancelled: {orders}. Check your open orders before trying again."
-                        ),
-                    );
-                }
-            });
+                .collect()
+        };
+        if sent.is_empty() {
+            return;
         }
+        let orders = sent
+            .iter()
+            .flat_map(|slice| &slice.order_ids)
+            .map(|id| CancelOrderRef {
+                id: id.clone(),
+                symbol: symbol.to_owned(),
+            })
+            .collect();
+        // Not `CancelOrdersWithSymbols` unconditionally: OKX never answers it, Binance refuses it.
+        let command = safe_cex_algos::cancel_command(
+            &cx.port.capabilities(),
+            cx.port.next_command_id(),
+            orders,
+        );
+        let future = cx.port.command(command);
+        inner.placing.set(inner.placing.get() + 1);
+        let (inner, task_cx, symbol) = (inner.clone(), cx.clone(), symbol.to_owned());
+        cx.spawn(async move {
+            let result =
+                safe_cex_algos::executor::timeout(safe_cex_chaser::ANSWER_BOUND_MS, future)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(VenueError::new("The cancel got no answer").outcome(Outcome::Unknown))
+                    });
+            inner.placing.set(inner.placing.get() - 1);
+            inner.placed.notify_waiters();
+            let Err(error) = result else {
+                return;
+            };
+            let (refused, unknown) = uncancelled(&error, sent);
+            if !refused.is_empty() {
+                report(
+                    &task_cx,
+                    &format!(
+                        "TWAP {symbol} couldn’t cancel its limit orders: {}. {}",
+                        crate::describe_slices(side, &refused),
+                        error.message
+                    ),
+                );
+            }
+            if !unknown.is_empty() {
+                report(
+                    &task_cx,
+                    &format!(
+                        "We couldn’t confirm TWAP {symbol}’s limit orders were cancelled: {}. Check your open orders before trying again.",
+                        crate::describe_slices(side, &unknown)
+                    ),
+                );
+            }
+        });
     }
 
     fn settled(
@@ -833,17 +826,29 @@ impl TwapChasers for Rc<ChaserBook> {
     }
 }
 
-/// The venue answered a cancel for an order the store no longer lists and refused it:
-/// at a finish that is nearly always a filled slice, so it is logged, not toasted.
-/// A refusal that never reached the venue, or one for limits or keys, proves nothing.
-fn venue_says_not_open(error: &VenueError) -> bool {
-    use safe_cex_engine::error::ErrorKind;
-    crate::known_refusal(error)
-        && error.outcome == Some(Outcome::Rejected)
-        && matches!(
-            error.kind,
-            None | Some(ErrorKind::Rejected | ErrorKind::InvalidInput)
-        )
+/// The orders, one per slice row in the order sent, that a failed cancel did not
+/// cancel: refused, or not known either way. An element row decides its own order;
+/// without one the aggregate does.
+fn uncancelled(error: &VenueError, sent: Vec<LimitSlice>) -> (Vec<LimitSlice>, Vec<LimitSlice>) {
+    use safe_cex_engine::write_plan::ElementResult;
+    let rows = error.elements.as_deref();
+    let (mut refused, mut unknown) = (Vec::new(), Vec::new());
+    for (index, slice) in sent.into_iter().enumerate() {
+        let row = rows.and_then(|rows| rows.iter().find(|row| row.element.index == index));
+        match row.map(|row| &row.result) {
+            Some(ElementResult::Placed { .. } | ElementResult::Applied { .. }) => {}
+            Some(ElementResult::NotSent { error: Some(error) })
+                if crate::has_unknown_outcome(error) =>
+            {
+                unknown.push(slice)
+            }
+            Some(ElementResult::NotSent { .. }) => refused.push(slice),
+            Some(ElementResult::Unknown { .. }) => unknown.push(slice),
+            None if crate::known_refusal(error) => refused.push(slice),
+            None => unknown.push(slice),
+        }
+    }
+    (refused, unknown)
 }
 
 /// A limit slice that answered after the account connection changed belongs to no

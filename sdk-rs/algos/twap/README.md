@@ -175,15 +175,19 @@ restored TWAP still owns and cancels them, and a row in its last interval
 the last slice is placed: the TWAP stays `running` for that slice's interval and
 completes at its stated duration, then cancels what still rests.
 
-The factory sends one cancel for the slices the store lists open and one by
-symbol for those it does not list (a lost row still rests at the venue). Both are
-counted in `placements_settled`, so disposal and nuke wait for them. A venue
-`Rejected` answer for an unlisted slice (no limit or key kind) nearly always means
-it already filled; it is named in the exchange log (`log`), not toasted, because
-the engine has no typed not-found to prove it. Every other refusal of an unlisted
-slice (`NotSent`, rate-limited, auth) proves nothing and is toasted naming the
-order. A refusal of a listed slice is reported, and an unconfirmed cancel is reported with
-the standard check-your-orders wording. Neither is ever resent.
+The factory sends one cancel for every slice the store does not show closed
+(a lost row still rests at the venue), in the venue's own form
+(`cancel_command`): a by-symbol cancel is never answered by OKX and refused by
+Binance. It is bounded by the chaser's answer bound and counted in
+`placements_settled`, so disposal and nuke wait for it, never forever.
+
+No refusal proves an order gone. Each venue's own not-found or already-filled
+codes are `Satisfied(Cancel)` in its code table (Bybit 110001/170213, OKX 51400,
+Hyperliquid's "never placed, already canceled, or filled"), so the cancel
+succeeds and nothing is said. Binance's -2011 is deliberately not one: its own
+comment says it is no proof. Every order a failed cancel did not cancel is
+toasted, naming it, read per order from the answer's elements: refused, or with
+the standard check-your-orders wording when unconfirmed. Never resent.
 
 An Unknown halt still issues no write (#3355 above). Instead it names each
 resting slice by side, size, price and order id, as do a refused restore and an
