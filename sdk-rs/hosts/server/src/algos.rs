@@ -458,7 +458,8 @@ impl Devices {
         let known = match self.known.iter().position(|known| known.device == *device) {
             Some(index) => &mut self.known[index],
             None => {
-                // A bare socket is never owed anything once gone: it goes before any registration.
+                // A bare socket's record goes before any registration's: dropping it
+                // records a departure, so its debt still holds a later end.
                 if self.known.len() == KNOWN_DEVICES
                     && let Some(oldest) = (0..self.known.len()).min_by_key(|i| {
                         let known = &self.known[*i];

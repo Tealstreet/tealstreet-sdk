@@ -1707,6 +1707,71 @@ async fn review_b_a_named_tabs_leave_is_not_a_bare_departure() {
         .await;
 }
 
+/// A bare client's record is pushed out by 64 named tabs while it holds; it
+/// leaves, the end comes, every tab proves it: the bare client must still hear it.
+#[tokio::test]
+async fn review_a_probe_an_evicted_bare_record_still_counts_its_departure() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            let (bare, _) = algos.socket();
+            algos.join_bare(bare);
+            let mut tabs = Vec::new();
+            for tab in 0..64 {
+                let (socket, delivery) = algos.socket();
+                algos.join(socket, &format!("tab-{tab}"));
+                tabs.push(delivery);
+            }
+            algos.settle().await;
+            algos.leave(1);
+            algos.leave(bare);
+            algos.chase_ended(|_| {}).await;
+            for delivery in &tabs {
+                pong(delivery);
+            }
+            let (bare_again, _) = algos.socket();
+            algos.join_bare(bare_again);
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(bare_again), 1);
+        })
+        .await;
+}
+
+/// A bare rejoin is no evidence the bare client that left came back: bare A
+/// leaves, bare B joins and proves the end, and A returning still hears it.
+#[tokio::test]
+async fn a_bare_rejoin_does_not_consume_another_bare_clients_departure() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (first, _) = algos.socket();
+            algos.join_bare(first);
+            algos.settle().await;
+            algos.leave(first);
+            // Another join marks who holds, so A's departure is on record before B joins.
+            let (tab, tab_delivery) = algos.socket();
+            algos.join(tab, "tab");
+            algos.settle().await;
+            let (second, second_delivery) = algos.socket();
+            algos.join_bare(second);
+            algos.chase_ended(|_| {}).await;
+            assert_eq!(algos.sockets.ends(second), 1, "it heard it live");
+            pong(&second_delivery);
+            pong(&tab_delivery);
+            let (first_again, _) = algos.socket();
+            algos.join_bare(first_again);
+            algos.settle().await;
+            assert_eq!(
+                algos.sockets.ends(first_again),
+                1,
+                "{:?}",
+                algos.sockets.sent
+            );
+        })
+        .await;
+}
+
 /// Another device took the signing seat before this join was read: the replay
 /// still goes to the socket that joined, never to whoever signs.
 #[tokio::test]
