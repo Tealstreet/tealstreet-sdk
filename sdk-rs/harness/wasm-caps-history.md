@@ -1872,3 +1872,37 @@ head `e59edfd2fc` into master `cba454176e`) and raised binance to 2445312, the
 same value #3829 already set above. Merging master keeps that single raise: both
 changes add 77 B over the base, which leaves the family under 2445312 with about
 11 KB of reserve. No cap changes here.
+
+## 2026-11-28 — #3855 chaser lost-row cancels raise 16 family caps
+
+AGT-392: a chase's lost row (no store row) is cancelled on its own, by symbol
+only where the venue plans that, with each command bounded and its refusal kept
+per command. A per-chase watch remembers orders seen finished until the
+completion is out. The chaser ships in every venue's wasm, and each family grew
+about 6.5 KB over master: apexomni went from 2251505 B at master `112dd3d2` to
+2257966 B. Sixteen families now exceed their ceilings; the other eleven pass under
+their current caps. Rule-17 raise per `harness/CLAUDE.md`, generated with
+`update-wasm-caps.mjs` from PR run 46177722739 (sealed source
+`2414c349bcefc50fec3e052786243abe2201cd56`, the merge of PR head
+`ecad244d380ccc1a54da487c207a7b89989028eb` into master
+`112dd3d21a2bdaa35c3f3ee09d4704e3a3cff432`), filtered to the families measured
+above their ceiling.
+
+| family | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| apexomni | 2257966 | 2251776 | 2269184 |
+| bingx | 2332009 | 2325504 | 2342912 |
+| bitrue | 2064472 | 2059264 | 2075648 |
+| bitunix | 2159441 | 2153472 | 2169856 |
+| blofin | 2229267 | 2223104 | 2240512 |
+| bybit | 2758558 | 2752512 | 2768896 |
+| cryptocom | 1966886 | 1966080 | 1977344 |
+| grvt | 2196280 | 2191360 | 2206720 |
+| kraken | 2442294 | 2442240 | 2453504 |
+| kucoin | 2020669 | 2016256 | 2031616 |
+| kucoinspot | 2721602 | 2714624 | 2732032 |
+| mexc | 2110054 | 2109440 | 2120704 |
+| paradex | 2470026 | 2465792 | 2481152 |
+| txflow | 2305385 | 2300928 | 2316288 |
+| weex | 2187237 | 2181120 | 2197504 |
+| woo | 2927175 | 2920448 | 2937856 |
