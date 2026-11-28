@@ -594,3 +594,82 @@ async fn review_a_a_grvt_lost_part_fully_filled_is_not_cancelled_and_the_chase_g
     })
     .await;
 }
+
+/// Review B @f7e231d1 F1: a partly filled order still listed open, whose stop cancel
+/// the venue refused for an unrelated reason, may still be open.
+#[tokio::test(start_paused = true)]
+async fn review_b3_a_partly_filled_listed_order_refused_by_the_venue_is_told_possibly_open() {
+    local(async {
+        let port = FakePort::new("bybit");
+        accept_with_fills(&port, Ok(r#"[{"orderId":"o1","qty":0.2}]"#));
+        let (factory, cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        port.update_order("o1", |order| {
+            order.filled = 0.2;
+            order.remaining = 0.8;
+        });
+        settle(10).await;
+        cancels_fail_until(
+            &port,
+            VenueError::new("API key has no permission to cancel")
+                .kind(ErrorKind::AuthPermission)
+                .outcome(Outcome::Rejected),
+        );
+        let id = stop(&factory, &cx);
+        settle(2_000).await;
+        let progress = factory.book().progress(&id).unwrap();
+        assert!(progress.ended);
+        assert!(
+            progress.order_may_be_open,
+            "o1 still rests; warnings {:?} errors {:?}",
+            warnings(&port),
+            port.errors()
+        );
+        assert!(told_open(&port, "o1"), "{:?}", port.errors());
+    })
+    .await;
+}
+
+/// Review B @f7e231d1 F2: one GRVT execution delivered twice counts once, so a
+/// half-filled lost part is not taken as full and left resting unwatched.
+#[tokio::test(start_paused = true)]
+async fn review_b3_a_fill_delivered_twice_counts_once() {
+    local(async {
+        let port = FakePort::new("grvt");
+        port.without_symbol_cancel();
+        accept_with_fills(&port, Ok("[]"));
+        place_split(&port);
+        venue_refuses_unlisted(&port, false);
+        let (_factory, _cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        port.store
+            .borrow_mut()
+            .orders
+            .retain(|order| order.id != "o2");
+        let fill = Fill {
+            id: Some("fill-o2".into()),
+            side: OrderSide::Buy,
+            price: 100.0,
+            symbol: "BTCUSDT".into(),
+            order_id: "o2".into(),
+            amount: 0.25,
+        };
+        for _ in 0..2 {
+            port.publish(Change {
+                orders: true,
+                fills: vec![fill.clone()],
+                ..Change::default()
+            });
+            settle(10).await;
+        }
+        settle(1_100).await;
+        port.set_ticker(101.0, 101.5);
+        settle(2_000).await;
+        assert!(
+            cancelled(&port, "o2") || told_open(&port, "o2"),
+            "{:?}",
+            port.commands.borrow()
+        );
+    })
+    .await;
+}
