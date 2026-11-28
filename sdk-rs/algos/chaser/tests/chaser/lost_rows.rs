@@ -406,3 +406,80 @@ async fn the_end_watch_covers_the_completion_and_closes_with_it() {
     })
     .await;
 }
+
+fn cancelled(port: &FakePort, id: &str) -> bool {
+    port.commands.borrow().iter().any(|command| match command {
+        Command::CancelOrders { ids, .. } => ids.iter().any(|sent| sent == id),
+        Command::CancelOrdersWithSymbols { orders, .. } => {
+            orders.iter().any(|order| order.id == id)
+        }
+        _ => false,
+    })
+}
+
+/// Review B @f58ea9a3: on a fill-tracked venue a split part whose row dropped while it
+/// still rests is cancelled before any replacement (by symbol on Hyperliquid and Bybit
+/// Demo); GRVT refuses it by id, which stops the chase with nothing placed around it.
+#[tokio::test(start_paused = true)]
+async fn a_fill_tracked_requote_cancels_a_resting_lost_part_before_replacing() {
+    local(async {
+        for venue in ["hyperliquid", "bybitdemo", "grvt"] {
+            let port = FakePort::new(venue);
+            port.without_symbol_cancel();
+            accept_with_fills(&port, Ok("[]"));
+            place_split(&port);
+            venue_refuses_unlisted(&port, false);
+            let (_factory, _cx) = start(&port, BUY_ONE);
+            settle(1100).await;
+            port.store
+                .borrow_mut()
+                .orders
+                .retain(|order| order.id != "o2");
+            port.set_ticker(101.0, 101.5);
+            settle(2_000).await;
+            assert!(
+                cancelled(&port, "o2"),
+                "{venue}: {:?}",
+                port.commands.borrow()
+            );
+            if venue == "grvt" {
+                assert_eq!(port.placements().len(), 1, "{venue}: no replacement");
+                assert!(told_open(&port, "o2"), "{venue}: {:?}", port.errors());
+            }
+        }
+    })
+    .await;
+}
+
+/// A lost part most often filled: its refusal is not reported as a failed cancel
+/// before the completion reads its fills and says it filled.
+#[tokio::test(start_paused = true)]
+async fn a_lost_part_that_filled_is_reported_filled_not_as_a_failed_cancel() {
+    local(async {
+        let port = FakePort::new("okx");
+        port.without_symbol_cancel();
+        accept_with_fills(&port, Ok(r#"[{"orderId":"o2","qty":0.5}]"#));
+        place_split(&port);
+        venue_refuses_unlisted(&port, true);
+        let (factory, _cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        port.store
+            .borrow_mut()
+            .orders
+            .retain(|order| order.id != "o2");
+        port.set_ticker(101.0, 101.5);
+        settle(2_000).await;
+        assert_eq!(port.placements().len(), 1, "no replacement");
+        assert!(port.errors().is_empty(), "{:?}", port.errors());
+        let warnings = warnings(&port);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("o2 filled 0.5 before its cancel")),
+            "{warnings:?}"
+        );
+        assert_eq!(completions(&port), 1);
+        assert!(factory.book().active_chasers().is_empty());
+    })
+    .await;
+}
