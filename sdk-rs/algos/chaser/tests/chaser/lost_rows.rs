@@ -501,3 +501,46 @@ async fn a_lost_part_that_filled_is_reported_filled_not_as_a_failed_cancel() {
     })
     .await;
 }
+
+/// Review B @b7ba38d2: a lost part that partly filled and still rests, whose cancel is
+/// refused unsent, may still be open: it is named so, and the chase's progress says so.
+#[tokio::test(start_paused = true)]
+async fn review_b_a_partly_filled_lost_part_refused_unsent_is_told_possibly_open() {
+    local(async {
+        for venue in ["grvt", "okx"] {
+            let port = FakePort::new(venue);
+            port.without_symbol_cancel();
+            accept_with_fills(&port, Ok(r#"[{"orderId":"o2","qty":0.2}]"#));
+            place_split(&port);
+            venue_refuses_unlisted(&port, true);
+            let (factory, _cx) = start(&port, BUY_ONE);
+            settle(1100).await;
+            let id = factory.book().active_chasers()[0].id.clone();
+            port.store
+                .borrow_mut()
+                .orders
+                .retain(|order| order.id != "o2");
+            port.set_ticker(101.0, 101.5);
+            settle(2_000).await;
+            assert_eq!(port.placements().len(), 1, "{venue}: no replacement");
+            let progress = factory.book().progress(&id).unwrap();
+            assert!(progress.ended, "{venue}");
+            assert!(
+                progress.order_may_be_open,
+                "{venue}: o2 can still rest; warnings {:?} errors {:?}",
+                warnings(&port),
+                port.errors()
+            );
+            assert!(told_open(&port, "o2"), "{venue}: {:?}", port.errors());
+            assert!(
+                warnings(&port)
+                    .iter()
+                    .any(|warning| warning.contains("o2 filled 0.2")
+                        && warning.contains("may still be open")),
+                "{venue}: {:?}",
+                warnings(&port)
+            );
+        }
+    })
+    .await;
+}
