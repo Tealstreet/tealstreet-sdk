@@ -708,7 +708,8 @@ impl Store {
             .map(|(_, order)| order)
     }
 
-    fn forget_lost(&mut self, ids: &[&str]) {
+    /// A venue reported these orders finished: their kept copies, if any, end.
+    pub fn forget_lost_orders(&mut self, ids: &[&str]) {
         if !self.lost_orders.is_empty() {
             self.lost_orders
                 .retain(|(_, order)| !ids.contains(&order.id.as_str()));
@@ -962,7 +963,7 @@ impl Store {
     /// Insert or replace by id. A closed or canceled row stays, with its
     /// status, until the next snapshot replaces the list.
     pub fn upsert_order(&mut self, order: Order) {
-        self.forget_lost(&[order.id.as_str()]);
+        self.forget_lost_orders(&[order.id.as_str()]);
         self.orders_revision = self.orders_revision.saturating_add(1);
         self.read_covers.mutated(&order.symbol);
         match self
@@ -999,7 +1000,7 @@ impl Store {
             }
             return false;
         };
-        self.forget_lost(&[id]);
+        self.forget_lost_orders(&[id]);
         let order = &mut self.orders[index];
         self.orders_revision = self.orders_revision.saturating_add(1);
         let before = order.symbol.clone();
@@ -1018,7 +1019,7 @@ impl Store {
     }
 
     pub fn remove_orders(&mut self, ids: &[&str]) {
-        self.forget_lost(ids);
+        self.forget_lost_orders(ids);
         let before = self.orders.len();
         let covers = &mut self.read_covers;
         self.orders.retain(|order| {
