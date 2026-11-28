@@ -535,8 +535,9 @@ keepalive Ping written after the frame proves it (`out::Delivery`); no other
 inbound frame does. `Joined` carries the joining socket's own outbox and queue, so
 a replay reaches the joiner, not whoever signs. Debts not held by a named device are
 kept apart (the invariant is spelled out at `algos::Unheard`): nobody holding the
-account leaves one any joiner may take; a gone bare socket leaves one only a bare
-joiner may take, since it only returns as a new bare socket; each is then settled
+account leaves one any joiner may take; a bare socket gone (told it, or left within the
+30 min before it) leaves one only a bare joiner may take, since it only returns as
+a new bare socket; a bare client that already came back may be told it again; each is then settled
 only by that joiner's own proof. An outcome names at most 256 owed devices
 (`OWED_DEVICES`); past that the oldest device already sent it is evicted, and the
 eviction holds the entry to its 30 min expiry, since no other proof may pay it. Entries are freed with the algo host; a

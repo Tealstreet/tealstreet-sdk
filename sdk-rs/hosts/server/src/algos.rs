@@ -437,7 +437,12 @@ struct KnownDevice {
 
 /// The devices an account remembers, one record each however often they reconnect.
 #[derive(Default)]
-struct Devices(VecDeque<KnownDevice>);
+struct Devices {
+    known: VecDeque<KnownDevice>,
+    /// When each bare socket left, within the TTL: it returns only as a new bare
+    /// socket, so an end after it left is owed to a bare joiner, not any joiner.
+    bare_left: VecDeque<Instant>,
+}
 
 impl Devices {
     fn joined(
@@ -447,27 +452,27 @@ impl Devices {
         delivery: Arc<crate::out::Delivery>,
         now: Instant,
     ) {
-        let known = match self.0.iter().position(|known| known.device == *device) {
-            Some(index) => &mut self.0[index],
+        let known = match self.known.iter().position(|known| known.device == *device) {
+            Some(index) => &mut self.known[index],
             None => {
                 // A bare socket is never owed anything once gone: it goes before any registration.
-                if self.0.len() == KNOWN_DEVICES
-                    && let Some(oldest) = (0..self.0.len()).min_by_key(|i| {
-                        let known = &self.0[*i];
+                if self.known.len() == KNOWN_DEVICES
+                    && let Some(oldest) = (0..self.known.len()).min_by_key(|i| {
+                        let known = &self.known[*i];
                         (
                             matches!(known.device, Device::Registration(_)),
                             known.held_at,
                         )
                     })
                 {
-                    self.0.remove(oldest);
+                    self.known.remove(oldest);
                 }
-                self.0.push_back(KnownDevice {
+                self.known.push_back(KnownDevice {
                     device: device.clone(),
                     sockets: VecDeque::new(),
                     held_at: now,
                 });
-                self.0.back_mut().expect("just pushed")
+                self.known.back_mut().expect("just pushed")
             }
         };
         known.sockets.retain(|(held, _)| *held != socket);
@@ -479,10 +484,11 @@ impl Devices {
     }
 
     /// The devices behind `live` hold the account now. A registration is forgotten
-    /// once it last held the account longer than the TTL ago; a bare socket as soon
-    /// as it leaves, since it can never be owed anything again.
+    /// once it last held the account longer than the TTL ago; a bare socket's record
+    /// as soon as it leaves, leaving only the time it left.
     fn held(&mut self, live: &[u64], now: Instant) {
-        self.0.retain_mut(|known| {
+        let bare_left = &mut self.bare_left;
+        self.known.retain_mut(|known| {
             let holding = known
                 .sockets
                 .iter()
@@ -494,14 +500,28 @@ impl Devices {
                 Device::Registration(_) => {
                     now.saturating_duration_since(known.held_at) < UNHEARD_TTL
                 }
-                Device::Socket(_) => holding,
+                Device::Socket(_) => {
+                    if !holding {
+                        if bare_left.len() == KNOWN_DEVICES {
+                            bare_left.pop_front();
+                        }
+                        bare_left.push_back(now);
+                    }
+                    holding
+                }
             }
         });
+        bare_left.retain(|left| now.saturating_duration_since(*left) < UNHEARD_TTL);
+    }
+
+    /// Bare sockets that left within the TTL: each is owed an end that follows.
+    fn bare_departed(&self) -> usize {
+        self.bare_left.len()
     }
 
     /// The device behind `socket` and its numbered queue, as its join named them.
     fn of(&self, socket: u64) -> (Device, Option<Arc<crate::out::Delivery>>) {
-        self.0
+        self.known
             .iter()
             .find_map(|known| {
                 let (_, delivery) = known.sockets.iter().find(|(held, _)| *held == socket)?;
@@ -513,7 +533,7 @@ impl Devices {
     /// Registrations that held the account within the TTL; a bare socket that
     /// left never comes back as itself.
     fn registrations(&self) -> impl Iterator<Item = &Device> {
-        self.0
+        self.known
             .iter()
             .map(|known| &known.device)
             .filter(|device| matches!(device, Device::Registration(_)))
@@ -530,10 +550,12 @@ struct Owed {
 /// any debt below is unsettled; while kept, every device not in `heard` is
 /// replayed it on joining. Debts, and who may settle each:
 /// - `owed`: a named device (told, or a registration away). Only its own Pong.
-/// - `unheld_waiting`: nobody held the account. Any joiner not owed it takes it,
-///   and then only that joiner's Pong settles it.
-/// - `bare_waiting`: a gone bare socket, which only returns as a new bare socket.
-///   Only a bare joiner not owed it takes one; then only its Pong settles it.
+/// - `unheld_waiting`: nobody held the account and no bare client left within the
+///   TTL. Any joiner not owed it takes it; then only that joiner's Pong settles it.
+/// - `bare_waiting`: a bare socket gone, told it or left before it (one each),
+///   which only returns as a new bare socket. Only a bare joiner not owed it takes
+///   one; then only its Pong settles it. A bare client that already came back may
+///   be told it again: a duplicate, never a loss.
 /// - `evicted`: a named device dropped past `OWED_DEVICES`. Nobody: it holds the
 ///   entry to its expiry, so the device is replayed it whenever it returns.
 struct Unheard {
@@ -1022,12 +1044,14 @@ impl Port {
             owe(&mut owed, device.clone(), None);
         }
         let now = Instant::now();
+        // A bare client that left before this end comes back only as a bare joiner.
+        let bare_departed = self.devices.borrow().bare_departed();
         let mut unheard = self.unheard.borrow_mut();
         self.prune(&mut unheard);
         let entry = Unheard {
             at: now,
-            unheld_waiting: usize::from(holding.live.is_empty()),
-            bare_waiting: 0,
+            unheld_waiting: usize::from(holding.live.is_empty() && bare_departed == 0),
+            bare_waiting: bare_departed,
             evicted: false,
             owed,
             heard: Vec::new(),
@@ -2342,7 +2366,7 @@ mod tests {
             let later = start + Duration::from_millis(socket);
             devices.joined(&Device::Socket(socket), socket, Arc::default(), later);
         }
-        assert_eq!(devices.0.len(), KNOWN_DEVICES);
+        assert_eq!(devices.known.len(), KNOWN_DEVICES);
         assert_eq!(
             devices.registrations().cloned().collect::<Vec<_>>(),
             [device("phone")]
@@ -2355,9 +2379,12 @@ mod tests {
         let mut devices = Devices::default();
         devices.joined(&Device::Socket(5), 5, Arc::default(), now);
         devices.held(&[5], now);
-        assert_eq!(devices.0.len(), 1, "kept while it holds");
+        assert_eq!(devices.known.len(), 1, "kept while it holds");
         devices.held(&[], now);
-        assert_eq!(devices.0.len(), 0, "forgotten once gone");
+        assert_eq!(devices.known.len(), 0, "forgotten once gone");
+        assert_eq!(devices.bare_departed(), 1, "but when it left is kept");
+        devices.held(&[], now + UNHEARD_TTL);
+        assert_eq!(devices.bare_departed(), 0, "for the TTL");
     }
 
     /// Each NX reload is a new registration: 64 of them proving an end must not
