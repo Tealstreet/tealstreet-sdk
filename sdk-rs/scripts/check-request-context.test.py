@@ -13,6 +13,10 @@ spec = importlib.util.spec_from_file_location(
     'request_ban', pathlib.Path(__file__).with_name('check-request-context.py'))
 ban = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ban)
+fixture_spec = importlib.util.spec_from_file_location(
+    'git_fixture_isolation', pathlib.Path(__file__).with_name('git_fixture_isolation.py'))
+git_fixture_isolation = importlib.util.module_from_spec(fixture_spec)
+fixture_spec.loader.exec_module(git_fixture_isolation)
 
 
 class RequestContextBan(unittest.TestCase):
@@ -131,7 +135,8 @@ class RequestContextBan(unittest.TestCase):
         self.assertTrue(ban.check(added, added, [('merge parents', inherited)]))
 
     def test_branch_merging_tip_inherits_reviewed_inventory_from_either_parent(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+                os.environ, git_fixture_isolation.isolated_git_env(directory), clear=True):
             repo = pathlib.Path(directory)
             root = repo / 'sdk-rs'
             source = root / 'venues/reference/src/lib.rs'
@@ -211,7 +216,8 @@ class RequestContextBan(unittest.TestCase):
                         ban.previous_manifests()
 
     def test_real_git_baselines_resolve_from_sdk_subdirectory_and_block_committed_growth(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+                os.environ, git_fixture_isolation.isolated_git_env(directory), clear=True):
             repo = pathlib.Path(directory)
             root = repo / 'sdk-rs'
             source = root / 'venues/reference/src/lib.rs'
@@ -748,7 +754,8 @@ class DataMacroModuleProvenance(unittest.TestCase):
                   consumer_prefix='use crate::wire::*;', extras=None, consumer='account.rs',
                   body='matches!(request.kind, Kind::Normal);', consumer_suffix='', engine=None,
                   untracked=None):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
+                os.environ, git_fixture_isolation.isolated_git_env(directory), clear=True):
             repo = pathlib.Path(directory)
             sdk = repo / 'sdk-rs'
             venue = sdk / 'venues/reference/src'
@@ -1060,8 +1067,7 @@ class GitFixtureIsolation(unittest.TestCase):
     def test_fixture_repositories_ignore_inherited_git_environment(self):
         with tempfile.TemporaryDirectory() as directory:
             sentinel = pathlib.Path(directory)
-            clean = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
-            clean.update(HOME=directory, XDG_CONFIG_HOME=directory, GIT_CONFIG_NOSYSTEM='1')
+            clean = git_fixture_isolation.isolated_git_env(directory)
 
             def sentinel_git(*args):
                 return subprocess.run(['git', '-C', directory, '-c', 'user.name=Sentinel',
