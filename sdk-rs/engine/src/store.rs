@@ -984,7 +984,19 @@ impl Store {
     /// Mutate one order in place; returns whether it exists.
     pub fn update_order(&mut self, id: &str, update: impl FnOnce(&mut Order)) -> bool {
         let Some(index) = self.orders.iter().position(|order| order.id == id) else {
-            // No row, no evidence: a cancel marking its lost order keeps the copy for a retry.
+            // News of a lost order (a fill, a trigger, its end) forgets its copy. Only the
+            // engine's own Canceling mark, sent with a cancel, keeps it for a retry.
+            if let Some(kept) = self
+                .lost_orders
+                .iter()
+                .position(|(_, order)| order.id == id)
+            {
+                let mut marked = self.lost_orders[kept].1.clone();
+                update(&mut marked);
+                if marked.status != OrderStatus::Canceling {
+                    self.lost_orders.remove(kept);
+                }
+            }
             return false;
         };
         self.forget_lost(&[id]);
@@ -2216,11 +2228,24 @@ mod tests {
         lost(&mut store);
         store.remove_orders(&["x"]);
         assert!(store.lost_order("x").is_none());
-        // A status mark with no row is no evidence: the copy stays for a retry.
+        // The engine's own Canceling mark, with no row, keeps the copy for a retry.
         let mut store = Store::default();
         lost(&mut store);
         assert!(!store.set_order_status("x", OrderStatus::Canceling));
         assert!(store.lost_order("x").is_some());
+        // Any other news with no row, such as a fill on the stream, forgets it.
+        assert!(!store.update_order("x", |order| order.filled = 1.0));
+        assert!(store.lost_order("x").is_none());
+        for status in [
+            OrderStatus::Closed,
+            OrderStatus::Canceled,
+            OrderStatus::Open,
+        ] {
+            let mut store = Store::default();
+            lost(&mut store);
+            assert!(!store.set_order_status("x", status));
+            assert!(store.lost_order("x").is_none(), "{status:?}");
+        }
     }
 
     /// Read covers (docs/plans/RUST_FRAME_FED_READ_COVER.md §2, H5 H8 H9 H10).
