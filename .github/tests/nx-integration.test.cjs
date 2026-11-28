@@ -6,6 +6,9 @@ const { execFileSync } = require('node:child_process');
 const { mkdtempSync, mkdirSync, writeFileSync, chmodSync, symlinkSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { pathToFileURL } = require('node:url');
+const { isolateGitEnvironment } = require('../../scripts/git-fixture-isolation.cjs');
+
+isolateGitEnvironment();
 
 const workflowPath = join(__dirname, '../workflows/nx-integration.yml');
 const workflow = existsSync(workflowPath) ? readFileSync(workflowPath, 'utf8') : '';
