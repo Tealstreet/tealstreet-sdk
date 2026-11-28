@@ -297,8 +297,13 @@ const UNHEARD_TOTAL: usize = 4096;
 /// iOS suspends a backgrounded app for minutes to tens of minutes. A device that
 /// wakes within this still hears how its chase or TWAP ended, not that it was lost.
 const UNHEARD_TTL: Duration = Duration::from_secs(30 * 60);
-/// Sockets an account remembers having joined, newest kept.
-const KNOWN_SOCKETS: usize = 16;
+/// Devices an account remembers, those that held it latest kept.
+const KNOWN_DEVICES: usize = 64;
+/// Sockets remembered per device, and sends kept per owed device: its latest.
+const DEVICE_SOCKETS: usize = 4;
+/// How often the devices holding the account are marked as holding it, so one
+/// that leaves is remembered from when it last held it, not from its join.
+const HELD_EVERY: Duration = Duration::from_secs(60);
 
 /// The box's kept outcomes, counted across accounts. Each insert first gives back
 /// the places of expired ones, whichever account still holds them.
@@ -352,6 +357,12 @@ impl Counted {
                 state.kept -= 1;
             }
             state.by_age.pop_front();
+        }
+        // Places given back behind a long-kept front entry would pile up otherwise.
+        if state.by_age.len() > 2 * state.kept + 64 {
+            state
+                .by_age
+                .retain(|(_, place)| place.load(Ordering::Relaxed));
         }
         state.by_age.push_back((at, place.clone()));
         state.kept += 1;
@@ -412,12 +423,85 @@ impl Sent {
     }
 }
 
-/// A socket that joined the account within the TTL.
-struct JoinedSocket {
-    socket: u64,
+/// A device that joined the account: its latest sockets' numbered queues, and
+/// when it last held the account.
+struct KnownDevice {
     device: Device,
-    delivery: Arc<crate::out::Delivery>,
-    at: Instant,
+    sockets: VecDeque<(u64, Arc<crate::out::Delivery>)>,
+    held_at: Instant,
+}
+
+/// The devices an account remembers, one record each however often they reconnect.
+#[derive(Default)]
+struct Devices(VecDeque<KnownDevice>);
+
+impl Devices {
+    fn joined(
+        &mut self,
+        device: &Device,
+        socket: u64,
+        delivery: Arc<crate::out::Delivery>,
+        now: Instant,
+    ) {
+        let known = match self.0.iter().position(|known| known.device == *device) {
+            Some(index) => &mut self.0[index],
+            None => {
+                if self.0.len() == KNOWN_DEVICES
+                    && let Some(oldest) = (0..self.0.len()).min_by_key(|i| self.0[*i].held_at)
+                {
+                    self.0.remove(oldest);
+                }
+                self.0.push_back(KnownDevice {
+                    device: device.clone(),
+                    sockets: VecDeque::new(),
+                    held_at: now,
+                });
+                self.0.back_mut().expect("just pushed")
+            }
+        };
+        known.sockets.retain(|(held, _)| *held != socket);
+        if known.sockets.len() == DEVICE_SOCKETS {
+            known.sockets.pop_front();
+        }
+        known.sockets.push_back((socket, delivery));
+        known.held_at = now;
+    }
+
+    /// The devices behind `live` hold the account now; those that held it last
+    /// longer than the TTL ago are forgotten.
+    fn held(&mut self, live: &[u64], now: Instant) {
+        for known in &mut self.0 {
+            if known
+                .sockets
+                .iter()
+                .any(|(socket, _)| live.contains(socket))
+            {
+                known.held_at = now;
+            }
+        }
+        self.0
+            .retain(|known| now.saturating_duration_since(known.held_at) < UNHEARD_TTL);
+    }
+
+    /// The device behind `socket` and its numbered queue, as its join named them.
+    fn of(&self, socket: u64) -> (Device, Option<Arc<crate::out::Delivery>>) {
+        self.0
+            .iter()
+            .find_map(|known| {
+                let (_, delivery) = known.sockets.iter().find(|(held, _)| *held == socket)?;
+                Some((known.device.clone(), Some(delivery.clone())))
+            })
+            .unwrap_or((Device::Socket(socket), None))
+    }
+
+    /// Registrations that held the account within the TTL; a bare socket that
+    /// left never comes back as itself.
+    fn registrations(&self) -> impl Iterator<Item = &Device> {
+        self.0
+            .iter()
+            .map(|known| &known.device)
+            .filter(|device| matches!(device, Device::Registration(_)))
+    }
 }
 
 /// A device a kept outcome is owed to, and its sends there.
@@ -455,6 +539,9 @@ impl Unheard {
         self.owed.retain(|owed| {
             let proved = owed.sent.iter().any(&proved);
             if proved {
+                if heard.len() == KNOWN_DEVICES {
+                    heard.remove(0);
+                }
                 heard.push(owed.device.clone());
             }
             !proved
@@ -482,13 +569,28 @@ impl Unheard {
     }
 
     fn sent(&mut self, device: Device, sent: Sent) {
-        match self.owed.iter_mut().find(|owed| owed.device == device) {
-            Some(owed) => owed.sent.push(sent),
-            None => self.owed.push(Owed {
+        owe(&mut self.owed, device, Some(sent));
+    }
+}
+
+/// Adds `sent` to what `device` is owed, keeping its latest sends.
+fn owe(owed: &mut Vec<Owed>, device: Device, sent: Option<Sent>) {
+    let index = match owed.iter().position(|owed| owed.device == device) {
+        Some(index) => index,
+        None => {
+            owed.push(Owed {
                 device,
-                sent: vec![sent],
-            }),
+                sent: Vec::new(),
+            });
+            owed.len() - 1
         }
+    };
+    if let Some(sent) = sent {
+        let sends = &mut owed[index].sent;
+        if sends.len() == DEVICE_SOCKETS {
+            sends.remove(0);
+        }
+        sends.push(sent);
     }
 }
 
@@ -568,8 +670,8 @@ struct Port {
     placed: crate::accounts::PlacedSymbols,
     /// A send proves nothing until the socket's Pong answers a later Ping.
     unheard: RefCell<VecDeque<Unheard>>,
-    /// Sockets that joined, newest last: their device and numbered queue.
-    joined: RefCell<VecDeque<JoinedSocket>>,
+    /// The devices that joined, and when each last held the account.
+    devices: RefCell<Devices>,
     /// Errors raised so far, to tell whether a shutdown raised any.
     errors: Cell<u64>,
     running: Arc<Running>,
@@ -827,16 +929,11 @@ impl Port {
         unheard.retain_mut(|kept| still_owed(kept, Sent::proved));
     }
 
-    /// The device behind `socket` and its numbered queue, as its join named them.
-    fn joined_as(&self, socket: u64) -> (Device, Option<Arc<crate::out::Delivery>>) {
-        self.joined
-            .borrow()
-            .iter()
-            .rev()
-            .find(|joined| joined.socket == socket)
-            .map_or((Device::Socket(socket), None), |joined| {
-                (joined.device.clone(), Some(joined.delivery.clone()))
-            })
+    /// Marks the devices holding the account now as holding it.
+    fn mark_held(&self) -> Vec<u64> {
+        let live = (self.broadcast)(None).live;
+        self.devices.borrow_mut().held(&live, Instant::now());
+        live
     }
 
     /// Sends `live` to every live holder and keeps `replay` for each device that
@@ -849,11 +946,11 @@ impl Port {
         retrying: Option<String>,
         end: bool,
     ) {
-        let holders: Vec<_> = (self.broadcast)(None)
-            .live
+        let holders: Vec<_> = self
+            .mark_held()
             .into_iter()
             .map(|socket| {
-                let (device, delivery) = self.joined_as(socket);
+                let (device, delivery) = self.devices.borrow().of(socket);
                 let before = delivery.as_ref().map_or(0, |delivery| delivery.queued());
                 (socket, device, delivery, before)
             })
@@ -864,7 +961,7 @@ impl Port {
             let (device, delivery, before) = match holders.iter().find(|held| held.0 == *socket) {
                 Some((_, device, delivery, before)) => (device.clone(), delivery.clone(), *before),
                 // Joined between the two reads: its send cannot be bounded, so never proved.
-                None => (self.joined_as(*socket).0, None, 0),
+                None => (self.devices.borrow().of(*socket).0, None, 0),
             };
             let after = delivery.as_ref().map_or(0, |delivery| delivery.queued());
             let sent = Sent {
@@ -873,25 +970,10 @@ impl Port {
                 before,
                 after,
             };
-            match owed.iter_mut().find(|owed| owed.device == device) {
-                Some(owed) => owed.sent.push(sent),
-                None => owed.push(Owed {
-                    device,
-                    sent: vec![sent],
-                }),
-            }
+            owe(&mut owed, device, Some(sent));
         }
-        // Only a registration comes back; a socket that left never does.
-        for joined in self.joined.borrow().iter() {
-            if matches!(joined.device, Device::Registration(_))
-                && joined.at.elapsed() < UNHEARD_TTL
-                && !owed.iter().any(|owed| owed.device == joined.device)
-            {
-                owed.push(Owed {
-                    device: joined.device.clone(),
-                    sent: Vec::new(),
-                });
-            }
+        for device in self.devices.borrow().registrations() {
+            owe(&mut owed, device.clone(), None);
         }
         let now = Instant::now();
         let mut unheard = self.unheard.borrow_mut();
@@ -938,20 +1020,10 @@ impl Port {
         delivery: Arc<crate::out::Delivery>,
     ) -> Vec<String> {
         let device = device.map_or(Device::Socket(socket), Device::Registration);
-        {
-            let mut joined = self.joined.borrow_mut();
-            joined.retain(|known| known.socket != socket && known.at.elapsed() < UNHEARD_TTL);
-            if joined.len() == KNOWN_SOCKETS {
-                joined.pop_front();
-            }
-            joined.push_back(JoinedSocket {
-                socket,
-                device: device.clone(),
-                delivery: delivery.clone(),
-                at: Instant::now(),
-            });
-        }
-        let live = (self.broadcast)(None).live;
+        self.devices
+            .borrow_mut()
+            .joined(&device, socket, delivery.clone(), Instant::now());
+        let live = self.mark_held();
         let mut unheard = self.unheard.borrow_mut();
         self.prune(&mut unheard);
         let mut replay = Vec::new();
@@ -1262,7 +1334,7 @@ pub(crate) async fn run_with_identity(
         broadcast,
         placed: placed.clone(),
         unheard: RefCell::default(),
-        joined: RefCell::default(),
+        devices: RefCell::default(),
         errors: Cell::new(0),
         running: running.clone(),
         tap: tap.clone(),
@@ -1358,6 +1430,18 @@ pub(crate) async fn run_with_identity(
                     &twap.active_twaps(&name),
                     exec.pending_operations() + twap.pending_placements(),
                 );
+            }
+        });
+    }
+    // A device foregrounded for longer than the TTL is still owed what ends after it leaves.
+    {
+        let port = port.clone();
+        cx.spawn(async move {
+            let mut every = tokio::time::interval(HELD_EVERY);
+            every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                every.tick().await;
+                port.mark_held();
             }
         });
     }
@@ -2148,6 +2232,61 @@ mod tests {
             ["c1", "c2"],
             "under the cap again, an account grows"
         );
+    }
+
+    /// Review B: a phone foregrounded past the TTL, then backgrounded, is still
+    /// remembered; a tab's reconnects are one record and never push it out.
+    #[test]
+    fn a_device_is_remembered_from_when_it_last_held_the_account() {
+        let start = Instant::now()
+            .checked_sub(UNHEARD_TTL + Duration::from_secs(120))
+            .expect("uptime");
+        let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
+        let mut devices = Devices::default();
+        devices.joined(&device("phone"), 1, Arc::default(), at(0));
+        devices.held(&[1], at(31));
+        for socket in 10..40 {
+            devices.joined(&device("tab"), socket, Arc::default(), at(31));
+        }
+        devices.held(&[39], at(32));
+        let registrations: Vec<_> = devices.registrations().cloned().collect();
+        assert_eq!(registrations, [device("phone"), device("tab")]);
+        assert_eq!(devices.of(39).0, device("tab"));
+        assert_eq!(
+            devices.of(10).0,
+            Device::Socket(10),
+            "only its latest sockets"
+        );
+        devices.held(&[39], at(31 + 30));
+        let registrations: Vec<_> = devices.registrations().cloned().collect();
+        assert_eq!(registrations, [device("tab")], "30 min after it last held");
+    }
+
+    #[test]
+    fn a_device_keeps_only_its_latest_sends_and_proofs_stay_bounded() {
+        let mut kept = kept_for(Duration::ZERO);
+        for socket in 0..10 {
+            kept.sent(device("phone"), sent_on(socket));
+        }
+        assert_eq!(kept.owed[0].sent.len(), DEVICE_SOCKETS);
+        assert_eq!(kept.owed[0].sent[0].socket, 10 - DEVICE_SOCKETS as u64);
+        for name in 0..KNOWN_DEVICES + 10 {
+            kept.sent(device(&name.to_string()), sent_on(100));
+        }
+        kept.settle(|sent| sent.socket == 100);
+        assert_eq!(kept.heard.len(), KNOWN_DEVICES);
+    }
+
+    #[test]
+    fn given_back_places_do_not_pile_up_behind_a_long_kept_one() {
+        let budget = budget(usize::MAX);
+        let held = Counted::new(budget, Instant::now());
+        for _ in 0..10_000 {
+            drop(Counted::new(budget, Instant::now()));
+        }
+        assert!(budget.state.lock().unwrap().by_age.len() < 200);
+        assert_eq!(budget.kept(), 1);
+        drop(held);
     }
 
     /// An idle account's expired outcomes must not hold the box's places.

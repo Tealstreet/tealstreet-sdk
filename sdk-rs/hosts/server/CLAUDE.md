@@ -528,7 +528,8 @@ dropped; at 4096 across the box an account replaces its own oldest instead of
 growing (at most one over per account), and any insert first gives back the places
 of expired outcomes on the box. Delivery is per device: the init `instanceId`
 across its sockets, else the bare socket. An outcome stays owed to every device it
-was sent to, plus each registration that joined within the TTL, until that device
+was sent to, plus each registration that held the account within the TTL (one
+record per device, marked held every 60 s while it holds), until that device
 proves it; one device's proof never cancels another's. Only a Pong echoing a
 keepalive Ping written after the frame proves it (`out::Delivery`); no other
 inbound frame does. `Joined` carries the joining socket's own outbox and queue, so
@@ -537,7 +538,10 @@ is gone hands its debt to the next joiner. Entries are freed with the algo host;
 dispose or router fence moves the still-owed ones into the next init's notice.
 Replay is in memory: a box restart or drain loses it, as does a lease that moves the
 account to another box. NX never re-places orders on a repeated end (attached TP/SL
-is keyed by the chase's `clientId`), but a repeat can repeat a toast.
+is keyed by the chase's `clientId`), but a repeat can repeat a toast. Known
+regression: NX mints a new `instanceId` per worker, so a reloaded tab is a new
+device and is replayed an end it already proved while another device still owes
+it; only an NX seen-set by algo id, or a stable client id, removes that.
 
 `twap:complete` (`{id, end: "completed" | "stopped", ordersExecuted,
 ordersCount}`) is `TwapEffect::Ended`: every slice handed off, or the user's
