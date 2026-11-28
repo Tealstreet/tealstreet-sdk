@@ -1920,3 +1920,50 @@ exceeds 18087936 bytes`.
 | weex | 2194671 | 2181120 | 2205696 |
 | woo | 2936683 | 2920448 | 2947072 |
 | combined | 18092676 | 18087936 | 18103296 |
+
+## 2026-11-28 — #3850 engine by-symbol cancel gate and shutdown cancel windows raise every family cap and the combined cap
+
+Two further #3850 changes ship in every venue's wasm: the engine now refuses an
+unanswered `CancelOrdersWithSymbols` NotSent before it takes an order lock
+(`Venue::answers_cancel_with_symbols`, with per-venue overrides), and each TWAP
+disposal or nuke bounds its slice cancels by its own shutdown window. Six
+families and the combined package measured above their ceilings and every other
+family sat within its 10 KiB reserve, so all are raised. Rule-17 raise per
+`harness/CLAUDE.md`, generated with `update-wasm-caps.mjs` from PR run
+46189004522 (sealed source `dd3cbdc17ae8a1462b53078fc1785d02f82aff11`, the merge
+of PR head `c7ef75e6bd2b45d6af20bdd0847dc95080419a55` into master
+`71d871bf1bdb2533d7066cc68909ee8bd4ee8ac4`). The run's combined package was not
+uploaded (its replay job failed on the same cap), so the combined cap is
+`nextWasmCap` over the size its `combined consumers` job logged: `combined wasm
+18111116 exceeds 18103296 bytes`.
+
+| family | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| apexomni | 2275900 | 2276352 | 2286592 |
+| asterdex | 2426937 | 2425856 | 2438144 |
+| backpack | 2249657 | 2249728 | 2259968 |
+| binance | 2460314 | 2460672 | 2470912 |
+| bingx | 2349803 | 2350080 | 2360320 |
+| bitget | 2973447 | 2974720 | 2983936 |
+| bitrue | 2082320 | 2082816 | 2093056 |
+| bitunix | 2177316 | 2178048 | 2188288 |
+| blofin | 2247030 | 2247680 | 2257920 |
+| bybit | 2776201 | 2777088 | 2787328 |
+| coinbase | 2515192 | 2515968 | 2526208 |
+| cryptocom | 1984603 | 1984512 | 1995776 |
+| grvt | 2213940 | 2213888 | 2225152 |
+| hyperliquid | 2476191 | 2477056 | 2487296 |
+| kraken | 2460187 | 2460672 | 2470912 |
+| kucoin | 2038567 | 2038784 | 2049024 |
+| kucoinspot | 2746890 | 2742272 | 2757632 |
+| lighter | 2456776 | 2457600 | 2467840 |
+| mexc | 2128329 | 2127872 | 2139136 |
+| okx | 2246778 | 2247680 | 2257920 |
+| orderly | 1943939 | 1944576 | 1954816 |
+| paradex | 2487826 | 2488320 | 2498560 |
+| phemex | 2297646 | 2297856 | 2308096 |
+| polymarket | 1815271 | 1815552 | 1825792 |
+| txflow | 2323123 | 2323456 | 2333696 |
+| weex | 2205099 | 2205696 | 2215936 |
+| woo | 2952590 | 2947072 | 2963456 |
+| combined | 18111116 | 18103296 | 18121728 |
