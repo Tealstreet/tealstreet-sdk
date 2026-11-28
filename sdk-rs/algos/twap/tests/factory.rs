@@ -2739,7 +2739,12 @@ async fn a_slice_landing_late_in_disposal_is_named_inside_the_deadline() {
             tokio::time::timeout_at(deadline, factory.placements_settled())
                 .await
                 .expect("the late slice's unanswered cancel must be told before disposal");
-            assert_eq!(errors(&port).len(), 1, "{:?}", errors(&port));
+            assert_eq!(
+                errors(&port),
+                [json!(
+                    "We couldn’t confirm TWAP BTCUSDT’s limit orders were cancelled: buy 1 at 100 (order order-1). Check your open orders before trying again."
+                )]
+            );
         })
         .await;
 }
@@ -2801,7 +2806,16 @@ async fn slices_landing_at_different_times_in_disposal_are_each_named_inside_the
             tokio::time::timeout_at(deadline, factory.placements_settled())
                 .await
                 .expect("every late slice's unanswered cancel must be told before disposal");
-            assert_eq!(errors(&port).len(), 3, "{:?}", errors(&port));
+            let told = errors(&port);
+            assert_eq!(told.len(), 3, "{told:?}");
+            for order in orders {
+                assert!(
+                    told.iter().any(|error| error.as_str().is_some_and(|text| text
+                        .starts_with("We couldn’t confirm TWAP BTCUSDT’s limit orders were cancelled: buy 1 at 100")
+                        && text.contains(&format!("(order {order})")))),
+                    "{order} is not named: {told:?}"
+                );
+            }
         })
         .await;
 }
@@ -2906,4 +2920,48 @@ async fn a_disposal_after_a_nuke_gets_its_own_cancel_window() {
             );
         })
         .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn typed_start_after_a_nuke_keeps_its_cancels_bounded_by_their_own_8s() {
+    for nuked in [false, true] {
+        LocalSet::new()
+            .run_until(async {
+                let port = Rc::new(Port::default());
+                port.store.borrow_mut().tickers.insert(
+                    "BTCUSDT".into(),
+                    Ticker {
+                        id: "BTCUSDT".into(),
+                        symbol: "BTCUSDT".into(),
+                        bid: 100.0,
+                        ask: 100.5,
+                        last: 100.25,
+                        ..Ticker::default()
+                    },
+                );
+                port.ok_ids.borrow_mut().push_back("order-a".to_owned());
+                let cx = AlgoCx::new(port.clone(), Scope::new());
+                let factory = TwapFactory::new("a", cx.clone(), Rc::new(Chasers::default()));
+                if nuked {
+                    factory.stop_for_nuke();
+                    tokio::time::advance(Duration::from_secs(9)).await;
+                    settle().await;
+                }
+                let options: safe_cex_algo_twap::TwapOptions =
+                    serde_json::from_str(&twap_options(json!({ "useLimitOrders": true }))).unwrap();
+                let id = factory.start(options).unwrap();
+                settle().await;
+                port.store.borrow_mut().orders.push(open_order("order-a"));
+                port.answer_ms.set(1_000);
+                assert!(factory.stop(&id));
+                settle().await;
+                assert!(
+                    errors(&port).is_empty(),
+                    "nuked={nuked}: {:?}",
+                    errors(&port)
+                );
+                assert_eq!(factory.pending_placements(), 1, "nuked={nuked}");
+            })
+            .await;
+    }
 }
