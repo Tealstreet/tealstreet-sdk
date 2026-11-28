@@ -2469,3 +2469,31 @@ fn review_a_a_lost_order_partly_filled_on_the_stream_stays_cancellable() {
         cancel.url
     );
 }
+
+#[test]
+fn review_b_d_a_partly_filled_lost_rows_cancel_answered_unknown_order_forgets_its_copy() {
+    let mut h = ready();
+    lose_usd_m_rows(&mut h);
+    h.message("/private/ws", r#"{"e":"ORDER_TRADE_UPDATE","E":1568879465651,"T":1568879465650,"o":{"s":"BTCUSDT","c":"abc","S":"BUY","o":"LIMIT","f":"GTC","q":"0.004","p":"90000","ap":"90000","sp":"0","x":"TRADE","X":"PARTIALLY_FILLED","i":8389765519993909000,"l":"0.001","z":"0.002","L":"90000","T":1568879465650,"t":2,"b":"0","a":"0","m":false,"R":false,"wt":"CONTRACT_PRICE","ot":"LIMIT","ps":"BOTH","cp":false,"rp":"0"}}"#);
+    // The final fill's frame is missed; the cancel finds the order gone.
+    h.event(Event::Command(Command::CancelOrders {
+        command: 76,
+        ids: vec!["8389765519993909000".into()],
+    }));
+    let cancel = h.take("/fapi/v1/order?");
+    h.reply(
+        cancel.id,
+        400,
+        "",
+        r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+    );
+    assert!(
+        h.result(76).is_some_and(|result| result.is_ok()),
+        "-2011 is reported as a cancel success"
+    );
+    let kept = h.engine.store().lost_order("8389765519993909000").cloned();
+    assert!(
+        kept.is_none(),
+        "-2011 answered, yet the copy stays cancellable: {kept:?}"
+    );
+}

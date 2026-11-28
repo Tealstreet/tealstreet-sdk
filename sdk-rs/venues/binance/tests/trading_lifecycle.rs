@@ -801,6 +801,38 @@ fn review_b_b_a_lost_rows_cancel_answered_filled_forgets_its_copy() {
 }
 
 #[test]
+fn review_b_d_a_lost_rows_cancel_answered_unknown_order_forgets_its_copy() {
+    for variant in [Variant::Spot, Variant::CoinM] {
+        let mut h = ready(variant);
+        lose_rows(&mut h, variant);
+        h.event(Event::Command(Command::CancelOrders {
+            command: 94,
+            ids: vec![id(variant).into()],
+        }));
+        let cancel = h.take(path(variant));
+        h.reply(
+            cancel.id,
+            400,
+            "",
+            r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+        );
+        assert!(
+            h.result(94).is_some_and(|result| result.is_ok()),
+            "{variant:?}: -2011 is reported as a cancel success"
+        );
+        // The venue no longer has the order: its stale copy must not stay cancellable.
+        h.event(Event::Command(Command::CancelOrders {
+            command: 95,
+            ids: vec![id(variant).into()],
+        }));
+        assert!(
+            !h.has_request(path(variant)),
+            "{variant:?}: -2011 answered, yet a second cancel reached the wire"
+        );
+    }
+}
+
+#[test]
 fn an_id_never_listed_is_refused_unsent() {
     let mut h = ready(Variant::CoinM);
     h.event(Event::Command(Command::CancelOrders {

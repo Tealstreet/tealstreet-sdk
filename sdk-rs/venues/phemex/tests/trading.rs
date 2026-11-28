@@ -5166,3 +5166,32 @@ fn review_b_b_a_lost_rows_cancel_answered_filled_forgets_its_copy() {
         assert!(!kept, "{status}: copy kept");
     }
 }
+
+#[test]
+fn review_b_d_a_lost_brackets_cancel_answered_filled_forgets_its_legs() {
+    let mut e = engine();
+    e.store_mut().upsert_order(order("old"));
+    for leg in ["old__stop_loss", "old__take_profit"] {
+        let mut row = order(leg);
+        row.kind = OrderType::StopLoss;
+        e.store_mut().upsert_order(row);
+    }
+    e.store_mut().set_orders(vec![]);
+    assert!(e.store().lost_order("old__stop_loss").is_some());
+    let a = command(
+        &mut e,
+        Command::CancelOrders {
+            command: 1,
+            ids: vec!["old".into()],
+        },
+    );
+    let r = &writes(&a)[0];
+    respond(
+        &mut e,
+        r,
+        json!({"code":0,"data":{"orderID":"old","ordStatus":"Filled","bizError":0}}),
+    );
+    for leg in ["old__stop_loss", "old__take_profit"] {
+        assert!(e.store().lost_order(leg).is_none(), "{leg} kept");
+    }
+}
