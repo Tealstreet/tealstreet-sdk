@@ -1440,6 +1440,41 @@ async fn a_proved_handed_debt_is_not_replayed_to_later_devices() {
         .await;
 }
 
+/// A bare client heard the end live and died before its Pong; the proved tab
+/// stays. A fresh tab (a new `instanceId`, so never that bare client) is
+/// replayed it and proves it: the bare client returning must still be owed it.
+#[tokio::test]
+async fn a_bare_clients_debt_is_not_taken_by_a_fresh_named_tab() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (tab, tab_delivery) = algos.socket();
+            algos.join(tab, "tab");
+            let (bare, _) = algos.socket();
+            algos.join_bare(bare);
+            algos.chase_ended(|_| {}).await;
+            assert_eq!(algos.sockets.ends(bare), 1, "the bare client heard it live");
+            pong(&tab_delivery);
+            algos.leave(bare);
+            let (fresh, fresh_delivery) = algos.socket();
+            algos.join(fresh, "fresh-tab");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(fresh), 1, "the fresh tab is replayed it");
+            pong(&fresh_delivery);
+            let (bare_again, _) = algos.socket();
+            algos.join_bare(bare_again);
+            algos.settle().await;
+            assert_eq!(
+                algos.sockets.ends(bare_again),
+                1,
+                "{:?}",
+                algos.sockets.sent
+            );
+        })
+        .await;
+}
+
 /// Another device took the signing seat before this join was read: the replay
 /// still goes to the socket that joined, never to whoever signs.
 #[tokio::test]

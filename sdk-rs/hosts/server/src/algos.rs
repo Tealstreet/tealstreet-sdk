@@ -2388,6 +2388,30 @@ mod tests {
         assert!(kept.owed.iter().any(|owed| owed.device == device("phone")));
     }
 
+    /// The phone was sent the end live and slept before its Pong. 256 reloads
+    /// evict its name; they prove, then one fresh tab takes the anonymous debt and
+    /// proves it. The phone, never proved, must still be replayed it on waking.
+    #[test]
+    fn an_evicted_phones_debt_is_not_settled_by_another_devices_proof() {
+        let mut kept = Unheard {
+            waiting: 0,
+            owed: vec![owed("phone", vec![sent_on(0)])],
+            ..kept_for(Duration::ZERO)
+        };
+        for reload in 1..=OWED_DEVICES as u64 {
+            kept.sent(device(&format!("worker-{reload}")), sent_on(reload));
+        }
+        assert!(!kept.owed.iter().any(|owed| owed.device == device("phone")));
+        let reloads_proved = |sent: &Sent| (1..=OWED_DEVICES as u64).contains(&sent.socket);
+        assert!(still_owed(&mut kept, reloads_proved));
+        kept.sent(device("fresh-tab"), sent_on(1000));
+        assert!(
+            still_owed(&mut kept, |sent: &Sent| sent.socket >= 1),
+            "only the fresh tab proved it; the phone never did"
+        );
+        assert!(kept.owed_on(&device("phone"), 2000));
+    }
+
     #[test]
     fn a_device_keeps_only_its_latest_sends_and_proofs_stay_bounded() {
         let mut kept = kept_for(Duration::ZERO);
