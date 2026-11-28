@@ -124,14 +124,11 @@ pub(super) fn now_ms() -> f64 {
         .map_or(0.0, |elapsed| elapsed.as_millis() as f64)
 }
 
-/// `"code":-1003` exactly: not `-10030`, and not the digits elsewhere in a message.
+/// A JSON body whose `code` is the integer -1003: not `-10030`, not `-1003e1`, and not
+/// the digits elsewhere in a message. A truncated or non-JSON body is not one.
 fn ip_weight_code(body: &str) -> bool {
-    body.match_indices("\"code\":").any(|(at, key)| {
-        let value = body[at + key.len()..].trim_start();
-        value
-            .strip_prefix("-1003")
-            .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
-    })
+    serde_json::from_str::<serde_json::Value>(body)
+        .is_ok_and(|value| value.get("code").and_then(serde_json::Value::as_i64) == Some(-1003))
 }
 
 /// The IP a Binance refusal names, if any, and when its ban ends. Only an IP-wide
@@ -244,6 +241,18 @@ mod tests {
         assert_eq!(parse(429, queued, Some("30"), NOW), None);
         let lookalike = r#"{"code":-10030,"msg":"IP(1.2.3.4) -1003"}"#;
         assert_eq!(parse(429, lookalike, Some("30"), NOW), None);
+        // Spacing is JSON, not a different code; an exponent or a float is not -1003.
+        let spaced = r#"{"code" : -1003 ,"msg":"Too many requests; current limit of IP(1.2.3.4) is 2400 requests per minute."}"#;
+        assert_eq!(
+            parse(429, spaced, Some("30"), NOW),
+            Some((Some("1.2.3.4".into()), NOW + 30_000.0))
+        );
+        let exponent = r#"{"code":-1003e1,"msg":"Too many requests; current limit of IP(1.2.3.4) is 2400 requests per minute."}"#;
+        assert_eq!(parse(429, exponent, Some("30"), NOW), None);
+        let float = r#"{"code":-1003.0,"msg":"IP(1.2.3.4) banned"}"#;
+        assert_eq!(parse(429, float, Some("30"), NOW), None);
+        let not_json = r#"<html>"code":-1003 IP(1.2.3.4) banned until 1</html>"#;
+        assert_eq!(parse(429, not_json, Some("30"), NOW), None);
         assert_eq!(parse(403, &banned("1.2.3.4", NOW + 1.0), None, NOW), None);
         assert_eq!(
             parse(418, &banned("1.2.3.4", 1e30), None, NOW),
