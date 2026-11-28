@@ -39,6 +39,10 @@ struct Port {
     fail_elements: RefCell<Option<Vec<safe_cex_engine::write_plan::ElementOutcome>>>,
     /// Ids successive successful answers return; `order-1` once it is empty.
     ok_ids: RefCell<std::collections::VecDeque<String>>,
+    subscribers: RefCell<Vec<mpsc::UnboundedSender<Change>>>,
+    /// Refuse a by-id cancel naming any id the store has no row for, whole and before
+    /// sending, as Binance, Bybit, Hyperliquid and OKX do.
+    refuse_missing_by_id: Cell<bool>,
     answer_ms: Cell<u64>,
     held_answer: RefCell<Option<oneshot::Receiver<()>>>,
 }
@@ -48,13 +52,31 @@ impl AccountPort for Port {
         self.store.borrow()
     }
     fn subscribe(&self) -> mpsc::UnboundedReceiver<Change> {
-        mpsc::unbounded_channel().1
+        let (sender, receiver) = mpsc::unbounded_channel();
+        self.subscribers.borrow_mut().push(sender);
+        receiver
     }
     fn next_command_id(&self) -> CommandId {
         self.ids.set(self.ids.get() + 1);
         self.ids.get()
     }
     fn command(&self, command: Command) -> CommandFuture {
+        if let Command::CancelOrders { ids, .. } = &command
+            && self.refuse_missing_by_id.get()
+            && let Some(missing) = ids
+                .iter()
+                .find(|id| self.store.borrow().order(id).is_none())
+        {
+            let message = format!("Order {missing} not found; cancellation requires its symbol");
+            self.commands.borrow_mut().push(command);
+            return Box::pin(async move {
+                Err(VenueError {
+                    message,
+                    outcome: Some(safe_cex_engine::error::Outcome::NotSent),
+                    ..Default::default()
+                })
+            });
+        }
         self.commands.borrow_mut().push(command);
         let fail = self.fail.get();
         let outcome = self.fail_outcome.get();
@@ -104,6 +126,41 @@ impl AccountPort for Port {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities::BASE
+    }
+}
+
+impl Port {
+    /// One applied frame: the store already shows it when subscribers hear of it.
+    fn deliver(&self, change: Change) {
+        self.subscribers
+            .borrow()
+            .iter()
+            .for_each(|sender| drop(sender.send(change.clone())));
+    }
+}
+
+fn open_order(id: &str) -> safe_cex_engine::model::Order {
+    use safe_cex_engine::model::{Order, OrderSide, OrderStatus, OrderType};
+    Order {
+        id: id.into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTCUSDT".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        price: 100.0,
+        amount: 0.5,
+        filled: 0.0,
+        remaining: 0.5,
+        reduce_only: false,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 0.0,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
     }
 }
 
@@ -1927,17 +1984,125 @@ async fn an_unconfirmed_slice_cancel_is_told_and_never_resent() {
         .await;
 }
 
+/// A two-slice limit TWAP on a port that refuses a by-id cancel naming a lost row, with
+/// `order-a` then `order-b` placed and both shown open in the store.
+async fn two_resting_slices() -> (Rc<Port>, AlgoCx, TwapFactory) {
+    let port = Rc::new(Port::default());
+    port.refuse_missing_by_id.set(true);
+    port.store.borrow_mut().tickers.insert(
+        "BTCUSDT".into(),
+        Ticker {
+            id: "BTCUSDT".into(),
+            symbol: "BTCUSDT".into(),
+            bid: 100.0,
+            ask: 100.5,
+            last: 100.25,
+            ..Ticker::default()
+        },
+    );
+    port.ok_ids
+        .borrow_mut()
+        .extend(["order-a".to_owned(), "order-b".to_owned()]);
+    let cx = AlgoCx::new(port.clone(), Scope::new());
+    let factory = TwapFactory::new("a", cx.clone(), Rc::new(Chasers::default()));
+    factory
+        .handle(
+            "twap:start",
+            &twap_options(json!({ "useLimitOrders": true })),
+            &cx,
+        )
+        .unwrap();
+    settle().await;
+    port.store.borrow_mut().orders.push(open_order("order-a"));
+    tokio::time::advance(Duration::from_secs(30)).await;
+    settle().await;
+    port.store.borrow_mut().orders.push(open_order("order-b"));
+    assert_eq!(
+        factory.active_twaps("a")[0]["currentOrderIds"],
+        json!(["order-a", "order-b"])
+    );
+    (port, cx, factory)
+}
+
 #[tokio::test(start_paused = true)]
-async fn a_slice_gone_from_the_store_is_cancelled_in_the_form_the_venue_takes() {
+async fn a_lost_row_never_shares_a_by_id_cancel_with_a_resting_slice() {
     LocalSet::new()
         .run_until(async {
-            // BASE has no `cancel_with_symbols` (OKX, Binance): a by-symbol cancel would go
-            // unanswered there, so an unlisted slice is cancelled by id like a listed one.
-            let (port, cx, factory) = resting_limit_slice(false).await;
+            let (port, cx, factory) = two_resting_slices().await;
+            // order-a's row is gone (a snapshot replaced the list) with nothing seen ending it.
+            port.store
+                .borrow_mut()
+                .orders
+                .retain(|order| order.id != "order-a");
             let id = factory.active_twaps("a")[0]["id"].clone();
             factory.handle("twap:stop", &id.to_string(), &cx).unwrap();
             settle().await;
-            assert_eq!(cancelled_ids(&port), [(true, vec!["order-1".to_owned()])]);
+            assert_eq!(
+                cancelled_ids(&port),
+                [
+                    (true, vec!["order-b".to_owned()]),
+                    (false, vec!["order-a".to_owned()]),
+                ]
+            );
+            assert!(errors(&port).is_empty(), "{:?}", errors(&port));
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slice_seen_filled_then_evicted_is_neither_cancelled_nor_told_at_the_finish() {
+    use safe_cex_engine::model::OrderStatus;
+    LocalSet::new()
+        .run_until(async {
+            let (port, _cx, factory) = two_resting_slices().await;
+            // order-a fills: the frame shows it Closed; a later snapshot drops its row.
+            port.store.borrow_mut().orders[0].status = OrderStatus::Closed;
+            port.deliver(Change {
+                orders: true,
+                ..Change::default()
+            });
+            settle().await;
+            port.store
+                .borrow_mut()
+                .orders
+                .retain(|order| order.id != "order-a");
+            assert_eq!(
+                factory.active_twaps("a")[0]["currentOrderIds"],
+                json!(["order-b"])
+            );
+            // The last interval ends: the finish cancels only what may still rest.
+            tokio::time::advance(Duration::from_secs(30)).await;
+            settle().await;
+            assert!(factory.active_twaps("a").is_empty());
+            assert_eq!(cancelled_ids(&port), [(true, vec!["order-b".to_owned()])]);
+            assert!(errors(&port).is_empty(), "{:?}", errors(&port));
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_normal_finish_with_every_slice_filled_sends_and_says_nothing() {
+    use safe_cex_engine::model::OrderStatus;
+    LocalSet::new()
+        .run_until(async {
+            let (port, _cx, factory) = two_resting_slices().await;
+            for order in port.store.borrow_mut().orders.iter_mut() {
+                order.status = OrderStatus::Closed;
+            }
+            port.deliver(Change {
+                orders: true,
+                ..Change::default()
+            });
+            settle().await;
+            port.store.borrow_mut().orders.clear();
+            tokio::time::advance(Duration::from_secs(30)).await;
+            settle().await;
+            assert!(factory.active_twaps("a").is_empty());
+            assert!(
+                cancelled_ids(&port).is_empty(),
+                "{:?}",
+                cancelled_ids(&port)
+            );
             assert!(errors(&port).is_empty(), "{:?}", errors(&port));
         })
         .await;
@@ -1966,13 +2131,13 @@ async fn every_refused_slice_cancel_is_told_listed_or_not() {
                     let id = factory.active_twaps("a")[0]["id"].clone();
                     factory.handle("twap:stop", &id.to_string(), &cx).unwrap();
                     settle().await;
-                    assert_eq!(
-                        errors(&port),
-                        [json!(
-                            "TWAP BTCUSDT couldn’t cancel its limit orders: buy 0.5 at 100 (order order-1). rejected"
-                        )],
-                        "{listed} {outcome:?} {kind:?}"
-                    );
+                    // A lost row is cancelled by symbol on its own; its refusal proves nothing.
+                    let told = if listed {
+                        "TWAP BTCUSDT couldn’t cancel its limit orders: buy 0.5 at 100 (order order-1). rejected"
+                    } else {
+                        "We couldn’t confirm TWAP BTCUSDT’s limit orders were cancelled: buy 0.5 at 100 (order order-1). Check your open orders before trying again."
+                    };
+                    assert_eq!(errors(&port), [json!(told)], "{listed} {outcome:?} {kind:?}");
                     assert!(port.emits.borrow().iter().all(|(op, _)| op != "log"));
                 })
                 .await;
@@ -2008,6 +2173,9 @@ async fn a_batch_cancel_names_only_the_orders_its_elements_did_not_cancel() {
             settle().await;
             tokio::time::advance(Duration::from_secs(30)).await;
             settle().await;
+            for id in ["order-a", "order-b"] {
+                port.store.borrow_mut().orders.push(open_order(id));
+            }
             assert_eq!(
                 factory.active_twaps("a")[0]["currentOrderIds"],
                 json!(["order-a", "order-b"])
