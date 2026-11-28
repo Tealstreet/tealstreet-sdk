@@ -4755,7 +4755,8 @@ pub(crate) mod tests {
                 let (kept, notice) = ends_with_an_unheard_error(|_| dispose(None)).await;
                 assert_eq!((kept, notice), (1, None));
                 // No browser: the error moves to the next init's notice.
-                let (kept, notice) = ends_with_an_unheard_error(|stopped| dispose(Some(stopped))).await;
+                let (kept, notice) =
+                    ends_with_an_unheard_error(|stopped| dispose(Some(stopped))).await;
                 assert_eq!(kept, 1);
                 assert_eq!(notice.expect("kept for the next init").notices.len(), 1);
                 // A router fence keeps it after its own notice, as a dispose does.

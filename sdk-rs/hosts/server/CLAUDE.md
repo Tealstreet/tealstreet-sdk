@@ -521,6 +521,19 @@ non-signing tab that missed an algo's end reported it as lost. Both ends are
 kept as unheard, replayed with `replayed: true`, and survive a dispose like
 chase ends. Correlated `callMethod:done` replies stay on the signing socket.
 
+Unheard outcomes last 30 minutes from when they happened (`UNHEARD_TTL`; a replay
+never extends it): iOS suspends the mobile app for minutes, and a woken app that
+misses its chase's end reads it as lost. Each account keeps at most 32, oldest
+dropped; at 4096 across the box an account replaces its own oldest instead of
+growing, so the total passes the cap by at most one per account. A later frame on
+a told socket proves delivery and drops the entry: the signing link for COSIGNED,
+`Running::heard` for DELEGATED, which has no link. `Joined` names its socket and
+replays only to it. Entries are freed with the algo host; a dispose or router fence
+moves the still-owed ones into the next init's notice. Replay is in memory, so a
+lease that moves the account to another box does not carry it. NX never re-places
+orders on a repeated end (attached TP/SL is keyed by the chase's `clientId`), but a
+repeat can repeat a toast: replay only what no frame proved heard.
+
 `twap:complete` (`{id, end: "completed" | "stopped", ordersExecuted,
 ordersCount}`) is `TwapEffect::Ended`: every slice handed off, or the user's
 `twap:stop`. No completed TWAP is ever listed in `activeTWAPs`, so without it a

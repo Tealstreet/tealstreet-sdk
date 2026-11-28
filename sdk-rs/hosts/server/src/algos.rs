@@ -181,7 +181,10 @@ impl Running {
         let mut heard_by = self.heard_by.lock().unwrap();
         heard_by.insert(socket, Instant::now());
         if heard_by.len() > HEARD_SOCKETS
-            && let Some(oldest) = heard_by.iter().min_by_key(|(_, at)| **at).map(|(id, _)| *id)
+            && let Some(oldest) = heard_by
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(id, _)| *id)
         {
             heard_by.remove(&oldest);
         }
@@ -765,7 +768,10 @@ impl Port {
     /// frame follows it there, since this socket may be dying too.
     fn take_for_join(&self, socket: u64) -> Vec<String> {
         // DELEGATED has no signing link to name the joining socket.
-        let joining = self.signer.as_ref().map_or(socket, |signer| signer.socket());
+        let joining = self
+            .signer
+            .as_ref()
+            .map_or(socket, |signer| signer.socket());
         let holding = (self.broadcast)(None);
         let mut unheard = self.unheard.borrow_mut();
         unheard.retain(|error| self.still_unheard(error));
@@ -1841,11 +1847,18 @@ mod tests {
         let budget = budget(usize::MAX);
         let mut unheard = VecDeque::new();
         for i in 0..UNHEARD_PER_ACCOUNT + 3 {
-            keep(&mut unheard, kept_in(budget, Duration::ZERO, &i.to_string()));
+            keep(
+                &mut unheard,
+                kept_in(budget, Duration::ZERO, &i.to_string()),
+            );
         }
         assert_eq!(unheard.len(), UNHEARD_PER_ACCOUNT);
         assert_eq!(unheard.front().unwrap().frame, "3", "the oldest went first");
-        assert_eq!(budget.kept(), UNHEARD_PER_ACCOUNT, "each dropped one is freed");
+        assert_eq!(
+            budget.kept(),
+            UNHEARD_PER_ACCOUNT,
+            "each dropped one is freed"
+        );
         drop(unheard);
         assert_eq!(budget.kept(), 0);
     }
@@ -1858,7 +1871,11 @@ mod tests {
             keep(&mut a, kept_in(budget, Duration::ZERO, frame));
         }
         keep(&mut a, kept_in(budget, Duration::ZERO, "a4"));
-        let frames = |log: &VecDeque<Unheard>| log.iter().map(|kept| kept.frame.clone()).collect::<Vec<_>>();
+        let frames = |log: &VecDeque<Unheard>| {
+            log.iter()
+                .map(|kept| kept.frame.clone())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(frames(&a), ["a2", "a3", "a4"]);
         assert_eq!(budget.kept(), 3);
         // An account holding none still keeps its newest: past the cap by one per account.
@@ -1869,7 +1886,11 @@ mod tests {
         drop(a);
         keep(&mut c, kept_in(budget, Duration::ZERO, "c1"));
         keep(&mut c, kept_in(budget, Duration::ZERO, "c2"));
-        assert_eq!(frames(&c), ["c1", "c2"], "under the cap again, an account grows");
+        assert_eq!(
+            frames(&c),
+            ["c1", "c2"],
+            "under the cap again, an account grows"
+        );
     }
 
     /// iOS suspends a backgrounded app for minutes: Sam's chase filled during a
@@ -1879,11 +1900,17 @@ mod tests {
         let unheard = |_, _| false;
         assert!(still_owed(&kept_for(Duration::from_secs(4 * 60)), unheard));
         assert!(still_owed(&kept_for(Duration::from_secs(25 * 60)), unheard));
-        assert!(!still_owed(&kept_for(UNHEARD_TTL + Duration::from_secs(1)), unheard));
+        assert!(!still_owed(
+            &kept_for(UNHEARD_TTL + Duration::from_secs(1)),
+            unheard
+        ));
         let mut told = kept_for(Duration::from_secs(4 * 60));
         (told.owed, told.told) = (false, vec![2]);
         assert!(still_owed(&told, unheard));
-        assert!(!still_owed(&told, |_, _| true), "a frame since proves it heard");
+        assert!(
+            !still_owed(&told, |_, _| true),
+            "a frame since proves it heard"
+        );
     }
 
     #[test]
