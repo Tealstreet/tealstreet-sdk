@@ -673,3 +673,84 @@ async fn review_b3_a_fill_delivered_twice_counts_once() {
     })
     .await;
 }
+
+/// One placement lands as two 0.5-lot parts whose first rows show base units and,
+/// unless `marked`, no `filled_in_placement_units`, as MEXC's optimistic row does.
+fn place_split_in_lots(port: &Rc<FakePort>, marked: bool) {
+    let weak = Rc::downgrade(port);
+    let mut inner = std::mem::replace(
+        &mut *port.responder.borrow_mut(),
+        Box::new(|_| Ok("[]".into())),
+    );
+    let placed = Cell::new(false);
+    *port.responder.borrow_mut() = Box::new(move |command| match command {
+        Command::PlaceOrders { orders, .. } if !placed.replace(true) => {
+            let port = weak.upgrade().unwrap();
+            let price = orders[0].price.unwrap();
+            let mut store = port.store.borrow_mut();
+            for id in ["o1", "o2"] {
+                let mut row = order(id, price, 0.0005, 0.0, OrderStatus::Open);
+                if marked {
+                    row.extra = Some(safe_cex_engine::model::OrderExtra {
+                        filled_in_placement_units: Some(0.0),
+                        ..Default::default()
+                    });
+                }
+                store.orders.push(row);
+            }
+            Ok(r#"["o1","o2"]"#.into())
+        }
+        other => inner(other),
+    });
+}
+
+/// Review A @f7e231d1 A-F3: on MEXC (and BloFin, the same shape) a part's first row
+/// is in base units while its fills count in lots. A part that filled 0.2 lot of 0.5
+/// is not taken as covered: its lost row is cancelled before any replacement. The
+/// control marks the first rows in placement units from the start.
+#[tokio::test(start_paused = true)]
+async fn review_a_a_lot_venue_part_is_never_sized_from_a_base_unit_row() {
+    local(async {
+        for (venue, marked) in [("mexc", false), ("blofin", false), ("mexc", true)] {
+            let port = FakePort::new(venue);
+            port.capabilities.set(safe_cex_engine::Capabilities {
+                quantity_units: safe_cex_engine::QuantityUnits::NativePlacement,
+                ..safe_cex_engine::Capabilities::BASE
+            });
+            port.store
+                .borrow_mut()
+                .markets
+                .get_mut("BTCUSDT")
+                .unwrap()
+                .contract_size = Some(0.001);
+            accept_with_fills(&port, Ok("[]"));
+            place_split_in_lots(&port, marked);
+            let (_factory, _cx) = start(&port, BUY_ONE);
+            settle(1100).await;
+            for (id, filled) in [("o1", 0.0), ("o2", 0.2)] {
+                port.update_order(id, |order| {
+                    order.filled = filled * 0.001;
+                    order.remaining = order.amount - order.filled;
+                    order.extra = Some(safe_cex_engine::model::OrderExtra {
+                        filled_in_placement_units: Some(filled),
+                        ..Default::default()
+                    });
+                });
+                settle(10).await;
+            }
+            settle(1_100).await;
+            port.store
+                .borrow_mut()
+                .orders
+                .retain(|order| order.id != "o2");
+            port.set_ticker(101.0, 101.5);
+            settle(2_000).await;
+            assert!(
+                cancelled(&port, "o2"),
+                "{venue} marked {marked}: o2 rests 0.3 lot: {:?}",
+                port.commands.borrow()
+            );
+        }
+    })
+    .await;
+}
