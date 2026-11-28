@@ -1180,6 +1180,12 @@ export class RustEngineExchange extends BaseExchange {
   }
 
   private algoControlWatch?: AlgoControlWatch;
+  private seenEndsAccount?: string;
+
+  /** Names the account (its hosted `accountName`) whose chase ends this tab remembers across reloads. */
+  rememberSeenEndsFor(account: string) {
+    this.seenEndsAccount = account;
+  }
 
   /** The page clicks algo ops; only their account rows say they landed. */
   private watchAlgoControls() {
@@ -1188,7 +1194,7 @@ export class RustEngineExchange extends BaseExchange {
       subscribe: (listener) => this.store.subscribe(listener),
       resend: (op, data) => this.emitter.emit(op, data),
       tell: (message) => this.emitter.emit('error', message, { forceToast: true }),
-      seen: tabSeenEnds(this.name),
+      seen: tabSeenEnds(this.name, () => this.seenEndsAccount),
     });
     this.algoControlWatch = watch;
     for (const op of ALGO_CONTROL_OPS) this.on(op, (data: unknown) => watch.observe(op, data));

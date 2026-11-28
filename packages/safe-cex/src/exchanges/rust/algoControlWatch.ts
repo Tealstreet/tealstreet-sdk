@@ -35,11 +35,19 @@ const SEEN_ENDS_MAX = 256;
 /**
  * Chase ends this tab has heard, kept in its sessionStorage: a reloaded tab is a
  * new hosted device, which the server replays an end the tab already showed.
- * Without storage it remembers them for this page only.
+ * Keyed by venue and account, since chase ids repeat across accounts. Until the
+ * account is named, or without storage, it remembers them for this page only.
  */
-export const tabSeenEnds = (venue: string, now: () => number = Date.now): SeenEnds => {
+export const tabSeenEnds = (
+  venue: string,
+  account: () => string | undefined,
+  now: () => number = Date.now,
+): SeenEnds => {
   const page = new Set<string>();
-  const key = (id: string) => `${venue}\n${id}`;
+  const key = (id: string) => {
+    const name = account();
+    return name === undefined ? undefined : `${venue}\n${name}\n${id}`;
+  };
   const read = (): Array<[string, number]> => {
     try {
       const rows: unknown = JSON.parse(sessionStorage?.getItem(SEEN_ENDS_KEY) ?? '[]');
@@ -53,13 +61,18 @@ export const tabSeenEnds = (venue: string, now: () => number = Date.now): SeenEn
     }
   };
   return {
-    has: (id) => page.has(key(id)) || read().some(([seen]) => seen === key(id)),
+    has: (id) => {
+      const stored = key(id);
+      return page.has(id) || (stored !== undefined && read().some(([seen]) => seen === stored));
+    },
     add: (id) => {
-      page.add(key(id));
+      page.add(id);
       if (page.size > SEEN_ENDS_MAX) page.delete(page.values().next().value as string);
+      const stored = key(id);
+      if (stored === undefined) return;
       try {
-        const rows = read().filter(([seen]) => seen !== key(id));
-        rows.push([key(id), now()]);
+        const rows = read().filter(([seen]) => seen !== stored);
+        rows.push([stored, now()]);
         sessionStorage?.setItem(SEEN_ENDS_KEY, JSON.stringify(rows.slice(-SEEN_ENDS_MAX)));
       } catch {
         // A full or blocked storage leaves only this page's memory.

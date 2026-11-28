@@ -541,8 +541,10 @@ account to another box. NX never re-places orders on a repeated end (attached TP
 is keyed by the chase's `clientId`), but a repeat can repeat a toast. NX mints
 a new `instanceId` per worker, so a reloaded tab is a new device and is replayed
 an end it already proved while another device still owes it; the safe-cex
-`AlgoControlWatch` remembers each chase end a tab heard in its sessionStorage
-(`tabSeenEnds`) and never re-toasts it.
+`AlgoControlWatch` remembers each chase end a tab heard in its sessionStorage,
+keyed by venue and account (`tabSeenEnds`; chase ids repeat across accounts), and
+never re-toasts it. Bare-socket device records are evicted before registrations,
+but 64 reloads while a phone sleeps can still evict the phone's record.
 
 `twap:complete` (`{id, end: "completed" | "stopped", ordersExecuted,
 ordersCount}`) is `TwapEffect::Ended`: every slice handed off, or the user's

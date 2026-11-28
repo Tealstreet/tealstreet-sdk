@@ -235,12 +235,13 @@ describe('the chase ends a tab has heard', () => {
   it('survive a reload of the tab, per venue, until an hour has passed', () => {
     vi.stubGlobal('sessionStorage', storage());
     let now = 1_000;
-    tabSeenEnds('bybit', () => now).add('c1');
-    const reloaded = tabSeenEnds('bybit', () => now);
+    const main = () => 'main';
+    tabSeenEnds('bybit', main, () => now).add('c1');
+    const reloaded = tabSeenEnds('bybit', main, () => now);
     expect(reloaded.has('c1')).toBe(true);
-    expect(tabSeenEnds('okx', () => now).has('c1')).toBe(false);
+    expect(tabSeenEnds('okx', main, () => now).has('c1')).toBe(false);
     now += 60 * 60_000;
-    expect(tabSeenEnds('bybit', () => now).has('c1')).toBe(false);
+    expect(tabSeenEnds('bybit', main, () => now).has('c1')).toBe(false);
   });
 
   // Chase ids are a host's start ms plus its own counter: two accounts' chases can share one.
@@ -253,9 +254,9 @@ describe('the chase ends a tab has heard', () => {
 
   it('keep only the newest 256', () => {
     vi.stubGlobal('sessionStorage', storage());
-    const seen = tabSeenEnds('bybit');
+    const seen = tabSeenEnds('bybit', () => 'main');
     for (let i = 0; i < 300; i += 1) seen.add(`c${i}`);
-    const reloaded = tabSeenEnds('bybit');
+    const reloaded = tabSeenEnds('bybit', () => 'main');
     expect(reloaded.has('c0')).toBe(false);
     expect(reloaded.has('c299')).toBe(true);
   });
@@ -269,13 +270,23 @@ describe('the chase ends a tab has heard', () => {
         throw new Error('full');
       },
     });
-    const seen = tabSeenEnds('bybit');
+    const seen = tabSeenEnds('bybit', () => 'main');
     seen.add('c1');
     expect(seen.has('c1')).toBe(true);
     vi.stubGlobal('sessionStorage', undefined);
-    const bare = tabSeenEnds('bybit');
+    const bare = tabSeenEnds('bybit', () => 'main');
     bare.add('c2');
     expect(bare.has('c2')).toBe(true);
+  });
+
+  it('stay in this page until the account is named', () => {
+    vi.stubGlobal('sessionStorage', storage());
+    let name: string | undefined;
+    const seen = tabSeenEnds('bybit', () => name);
+    seen.add('c1');
+    expect(seen.has('c1')).toBe(true);
+    name = 'main';
+    expect(tabSeenEnds('bybit', () => name).has('c1')).toBe(false);
   });
 });
 

@@ -446,8 +446,15 @@ impl Devices {
         let known = match self.0.iter().position(|known| known.device == *device) {
             Some(index) => &mut self.0[index],
             None => {
+                // A bare socket is never owed anything once gone: it goes before any registration.
                 if self.0.len() == KNOWN_DEVICES
-                    && let Some(oldest) = (0..self.0.len()).min_by_key(|i| self.0[*i].held_at)
+                    && let Some(oldest) = (0..self.0.len()).min_by_key(|i| {
+                        let known = &self.0[*i];
+                        (
+                            matches!(known.device, Device::Registration(_)),
+                            known.held_at,
+                        )
+                    })
                 {
                     self.0.remove(oldest);
                 }
@@ -2260,6 +2267,24 @@ mod tests {
         devices.held(&[39], at(31 + 30));
         let registrations: Vec<_> = devices.registrations().cloned().collect();
         assert_eq!(registrations, [device("tab")], "30 min after it last held");
+    }
+
+    #[test]
+    fn bare_sockets_are_evicted_before_any_registration() {
+        let start = Instant::now()
+            .checked_sub(Duration::from_secs(60))
+            .expect("uptime");
+        let mut devices = Devices::default();
+        devices.joined(&device("phone"), 1, Arc::default(), start);
+        for socket in 2..KNOWN_DEVICES as u64 + 10 {
+            let later = start + Duration::from_millis(socket);
+            devices.joined(&Device::Socket(socket), socket, Arc::default(), later);
+        }
+        assert_eq!(devices.0.len(), KNOWN_DEVICES);
+        assert_eq!(
+            devices.registrations().cloned().collect::<Vec<_>>(),
+            [device("phone")]
+        );
     }
 
     #[test]
