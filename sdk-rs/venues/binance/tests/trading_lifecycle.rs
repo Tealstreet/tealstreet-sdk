@@ -783,6 +783,24 @@ fn a_lost_row_is_still_cancelled_by_its_id_and_symbol() {
 }
 
 #[test]
+fn review_b_b_a_lost_rows_cancel_answered_filled_forgets_its_copy() {
+    for variant in [Variant::Spot, Variant::CoinM] {
+        let mut h = ready(variant);
+        lose_rows(&mut h, variant);
+        h.event(Event::Command(Command::CancelOrders {
+            command: 93,
+            ids: vec![id(variant).into()],
+        }));
+        let cancel = h.take(path(variant));
+        h.reply(cancel.id, 200, "", &ack(variant, 12, "2", "FILLED"));
+        assert!(
+            h.engine.store().lost_order(id(variant)).is_none(),
+            "{variant:?}: the venue answered FILLED, yet the stale copy stays cancellable"
+        );
+    }
+}
+
+#[test]
 fn an_id_never_listed_is_refused_unsent() {
     let mut h = ready(Variant::CoinM);
     h.event(Event::Command(Command::CancelOrders {

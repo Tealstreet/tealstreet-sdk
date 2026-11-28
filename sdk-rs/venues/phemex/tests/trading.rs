@@ -5130,3 +5130,39 @@ fn a_trailing_entry_with_attached_legs_is_refused_before_any_write() {
     );
     assert_eq!(p(&writes(&a)[0], "stopLossRp").as_deref(), Some("70000"));
 }
+
+#[test]
+fn review_b_b_a_lost_rows_cancel_answered_filled_forgets_its_copy() {
+    for status in ["Filled", "Canceled"] {
+        let mut e = engine();
+        e.store_mut().upsert_order(order("old"));
+        e.store_mut().set_orders(vec![]);
+        let a = command(
+            &mut e,
+            Command::CancelOrders {
+                command: 1,
+                ids: vec!["old".into()],
+            },
+        );
+        let r = &writes(&a)[0];
+        respond(
+            &mut e,
+            r,
+            json!({"code":0,"data":{"orderID":"old","ordStatus":status,"bizError":0}}),
+        );
+        // The venue said the order is over: its stale Open copy must not stay cancellable.
+        let kept = e.store().lost_order("old").is_some();
+        let a = command(
+            &mut e,
+            Command::CancelOrders {
+                command: 2,
+                ids: vec!["old".into()],
+            },
+        );
+        assert!(
+            writes(&a).is_empty(),
+            "{status}: the venue answered the order over, yet a second cancel reached the wire"
+        );
+        assert!(!kept, "{status}: copy kept");
+    }
+}

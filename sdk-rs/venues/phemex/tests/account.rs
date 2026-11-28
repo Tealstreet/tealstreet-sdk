@@ -2640,3 +2640,115 @@ fn review_b_a_lost_row_a_snapshot_reports_filled_is_not_cancelled() {
         "a snapshot said the order filled, yet its stale copy reached the wire: {sent:?}"
     );
 }
+
+/// Sends a cancel for `id` and returns the g-orders requests it put on the wire.
+fn review_b_c_cancel_requests(e: &mut Engine<PhemexPerpetuals>, id: &str) -> Vec<String> {
+    e.drain_actions().for_each(drop);
+    e.handle(
+        NOW + 300.,
+        Event::Command(Command::CancelOrders {
+            command: 19,
+            ids: vec![id.into()],
+        }),
+    );
+    requests(&e.drain_actions().collect::<Vec<_>>())
+        .into_iter()
+        .filter(|r| r.url.contains("/g-orders"))
+        .map(|r| r.url)
+        .collect()
+}
+
+#[test]
+fn review_b_c_a_lost_row_an_unapplied_incremental_row_reports_filled_is_forgotten() {
+    let (mut e, a, s) = started();
+    seed(&mut e, &a);
+    authenticate(&mut e, s);
+    push_orders(&mut e, s, "snapshot", 1, &order("New", 5));
+    e.store_mut().set_orders(vec![]);
+    // An out-of-order Filled row is not applied as the row, yet the order is over.
+    let filled = order("Filled", 2)
+        .replace(r#""cumQty":"0""#, r#""cumQty":"0.3""#)
+        .replace(r#""leavesQty":"0.3""#, r#""leavesQty":"0""#);
+    push_orders(&mut e, s, "incremental", 2, &filled);
+    assert!(e.store().order("one").is_none());
+    assert!(e.store().lost_order("one").is_none());
+    let sent = review_b_c_cancel_requests(&mut e, "one");
+    assert!(
+        sent.is_empty(),
+        "a filled order's stale copy reached the wire: {sent:?}"
+    );
+}
+
+#[test]
+fn review_b_c_a_lost_bracket_finished_on_a_discarded_snapshot_forgets_its_legs() {
+    let (mut e, a, s) = started();
+    seed(&mut e, &a);
+    authenticate(&mut e, s);
+    let bracket = |status: &str, time: u64| {
+        order(status, time).replace(
+            r#""priceRp":"69000""#,
+            r#""priceRp":"69000","stopLossRp":"68000","takeProfitRp":"70000""#,
+        )
+    };
+    push_orders(&mut e, s, "snapshot", 1, &bracket("New", 1));
+    assert!(e.store().order("one__stop_loss").is_some());
+    e.store_mut().set_orders(vec![]);
+    assert!(e.store().lost_order("one__stop_loss").is_some());
+    push_orders(&mut e, s, "snapshot", 2, &bracket("Canceled", 2));
+    for leg in ["one__stop_loss", "one__take_profit"] {
+        assert!(e.store().lost_order(leg).is_none(), "{leg} kept");
+    }
+}
+
+#[test]
+fn review_a_a_lost_row_a_snapshot_after_reconnect_reports_filled_is_forgotten() {
+    let (mut e, a, s) = started();
+    seed(&mut e, &a);
+    authenticate(&mut e, s);
+    push_orders(&mut e, s, "snapshot", 1, &order("New", 1));
+    // A stale read drops the resting row; the store keeps its open copy.
+    e.store_mut().set_orders(vec![]);
+    assert!(e.store().lost_order("one").is_some());
+    e.drain_actions().for_each(drop);
+    e.handle(
+        NOW + 200.,
+        Event::WsClosed {
+            socket: s,
+            code: 1006,
+        },
+    );
+    let (retry, at) = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((timer, at_ms)),
+            _ => None,
+        })
+        .expect("reconnect timer");
+    e.handle(at, Event::TimerFired { timer: retry });
+    let fresh = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::WsConnect {
+                socket,
+                channel: Some(safe_cex_engine::SocketChannel::Private),
+                ..
+            } => Some(socket),
+            _ => None,
+        })
+        .expect("private reconnect");
+    authenticate(&mut e, fresh);
+    // The new connection's snapshot, applied in full, reports the order filled.
+    let filled = order("Filled", 2)
+        .replace(r#""cumQty":"0""#, r#""cumQty":"0.3""#)
+        .replace(r#""leavesQty":"0.3""#, r#""leavesQty":"0""#);
+    let other = order("New", 3).replace("\"one\"", "\"two\"");
+    push_orders(&mut e, fresh, "snapshot", 1, &format!("{filled},{other}"));
+    assert!(e.store().order("two").is_some(), "snapshot did not apply");
+    assert!(e.store().order("one").is_none());
+    assert!(e.store().lost_order("one").is_none());
+    let sent = review_b_c_cancel_requests(&mut e, "one");
+    assert!(
+        sent.is_empty(),
+        "a filled order's stale copy reached the wire: {sent:?}"
+    );
+}
