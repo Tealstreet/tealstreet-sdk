@@ -544,3 +544,53 @@ async fn review_b_a_partly_filled_lost_part_refused_unsent_is_told_possibly_open
     })
     .await;
 }
+
+/// Review A @b7ba38d2 F1: GRVT drops a finished row outright. A split part whose fill
+/// events cover it is done, so the requote sends it no cancel and the chase goes on.
+#[tokio::test(start_paused = true)]
+async fn review_a_a_grvt_lost_part_fully_filled_is_not_cancelled_and_the_chase_goes_on() {
+    local(async {
+        let port = FakePort::new("grvt");
+        port.without_symbol_cancel();
+        accept_with_fills(&port, Ok("[]"));
+        place_split(&port);
+        venue_refuses_unlisted(&port, false);
+        let (factory, _cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        port.store
+            .borrow_mut()
+            .orders
+            .retain(|order| order.id != "o2");
+        port.publish(Change {
+            orders: true,
+            fills: vec![Fill {
+                id: Some("fill-o2".into()),
+                side: OrderSide::Buy,
+                price: 100.0,
+                symbol: "BTCUSDT".into(),
+                order_id: "o2".into(),
+                amount: 0.5,
+            }],
+            ..Change::default()
+        });
+        // Past the hold that follows a partial fill.
+        settle(1_100).await;
+        port.set_ticker(101.0, 101.5);
+        settle(2_000).await;
+        assert!(!cancelled(&port, "o2"), "{:?}", port.commands.borrow());
+        assert_eq!(
+            port.placements().len(),
+            2,
+            "the chase replaces o1 and goes on"
+        );
+        assert!(
+            (port.placements()[1].1 - 0.5).abs() < 1e-9,
+            "{:?}",
+            port.placements()
+        );
+        assert!(port.errors().is_empty(), "{:?}", port.errors());
+        assert!(port.completes().is_empty(), "{:?}", port.completes());
+        assert_eq!(factory.book().active_chasers().len(), 1);
+    })
+    .await;
+}
