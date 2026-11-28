@@ -243,6 +243,14 @@ describe('the chase ends a tab has heard', () => {
     expect(tabSeenEnds('bybit', () => now).has('c1')).toBe(false);
   });
 
+  // Chase ids are a host's start ms plus its own counter: two accounts' chases can share one.
+  it('are each account\'s own, even on one venue with a colliding chase id', () => {
+    vi.stubGlobal('sessionStorage', storage());
+    tabSeenEnds('bybit', () => 'main').add('1a2b0001');
+    expect(tabSeenEnds('bybit', () => 'second').has('1a2b0001')).toBe(false);
+    expect(tabSeenEnds('bybit', () => 'main').has('1a2b0001')).toBe(true);
+  });
+
   it('keep only the newest 256', () => {
     vi.stubGlobal('sessionStorage', storage());
     const seen = tabSeenEnds('bybit');
