@@ -534,7 +534,8 @@ proves it; one device's proof never cancels another's. Only a Pong echoing a
 keepalive Ping written after the frame proves it (`out::Delivery`); no other
 inbound frame does. `Joined` carries the joining socket's own outbox and queue, so
 a replay reaches the joiner, not whoever signs. A device with no `instanceId` that
-is gone hands its debt to the next joiner. Entries are freed with the algo host; a
+is gone hands its debt to the joiner sent it then, or, if that joiner already proved
+it, to the next unproved device that joins. Entries are freed with the algo host; a
 dispose or router fence moves the still-owed ones into the next init's notice.
 Replay is in memory: a box restart or drain loses it, as does a lease that moves the
 account to another box. NX never re-places orders on a repeated end (attached TP/SL
@@ -545,7 +546,10 @@ an end it already proved while another device still owes it; the safe-cex
 keyed by venue and account (`tabSeenEnds`; chase ids repeat across accounts), and
 never re-toasts it. An account remembers at most 64 devices (`KNOWN_DEVICES`): a
 bare socket only while it holds the account, a registration 30 min past when it
-last held it, the oldest-held evicted first. A device's debt outlives its record,
+last held it; bare sockets are evicted before any registration, then the
+oldest-held. Each outcome remembers up to 256 devices that proved it
+(`HEARD_DEVICES`); past that the oldest proof is dropped and that device can be
+told again, a duplicate, never a loss. A device's debt outlives its record,
 so 64 reloads while a phone sleeps evict the phone's record but the reloads that
 never proved an end keep it owed; an end after that eviction is not owed to the
 phone. Expected duplicate: while an end is still owed to anyone, every device that

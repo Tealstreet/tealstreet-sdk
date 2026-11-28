@@ -299,6 +299,8 @@ const UNHEARD_TOTAL: usize = 4096;
 const UNHEARD_TTL: Duration = Duration::from_secs(30 * 60);
 /// Devices an account remembers, those that held it latest kept.
 const KNOWN_DEVICES: usize = 64;
+/// Devices an outcome remembers as having proved it, so none is told it twice.
+const HEARD_DEVICES: usize = 256;
 /// Sockets remembered per device, and sends kept per owed device: its latest.
 const DEVICE_SOCKETS: usize = 4;
 /// How often the devices holding the account are marked as holding it, so one
@@ -526,9 +528,10 @@ struct Owed {
 struct Unheard {
     /// When it happened: a replay never extends its life past `UNHEARD_TTL`.
     at: Instant,
-    /// No socket held the account: kept for whichever device joins, though no
-    /// known device is owed it. While kept for any reason, every device not yet
-    /// proved to have it is replayed it on joining, a new one too.
+    /// Kept for whichever device joins next, though no known device is owed it:
+    /// no socket held the account, or a gone bare client's debt found no joiner.
+    /// The next device sent it carries it. While kept for any reason, every
+    /// device not yet proved to have it is replayed it on joining, a new one too.
     anyone: bool,
     /// Each device not yet proved to have it: those told, and those that held
     /// the account within the TTL. A device's proof leaves the others owed, and a
@@ -555,16 +558,13 @@ impl Unheard {
         self.owed.retain(|owed| {
             let proved = owed.sent.iter().any(&proved);
             if proved {
-                if heard.len() == KNOWN_DEVICES {
+                if heard.len() == HEARD_DEVICES {
                     heard.remove(0);
                 }
                 heard.push(owed.device.clone());
             }
             !proved
         });
-        if !self.heard.is_empty() {
-            self.anyone = false;
-        }
     }
 
     /// Whether `device`, joining on `socket`, has yet to be sent it there.
@@ -576,16 +576,23 @@ impl Unheard {
     }
 
     /// A socket that named no registration and is gone can only come back as a
-    /// new socket, which is then owed it in its place.
-    fn forget_gone_sockets(&mut self, live: &[u64]) {
+    /// new socket. Its debt passes to the joiner just `sent` it, or else to
+    /// whichever unproved device joins next.
+    fn forget_gone_sockets(&mut self, live: &[u64], sent: bool) {
+        let owed = self.owed.len();
         self.owed.retain(|owed| match owed.device {
             Device::Socket(socket) => live.contains(&socket),
             Device::Registration(_) => true,
         });
+        if self.owed.len() < owed && !sent {
+            self.anyone = true;
+        }
     }
 
+    /// The device sent it now carries what `anyone` held for whoever joined.
     fn sent(&mut self, device: Device, sent: Sent) {
         owe(&mut self.owed, device, Some(sent));
+        self.anyone = false;
     }
 }
 
@@ -1044,7 +1051,8 @@ impl Port {
         self.prune(&mut unheard);
         let mut replay = Vec::new();
         for kept in unheard.iter_mut() {
-            if kept.owed_on(&device, socket) {
+            let owed = kept.owed_on(&device, socket);
+            if owed {
                 let frame = kept.frame.clone();
                 let sent = Sent::send(socket, Some(delivery.clone()), || {
                     outbox(frame.clone());
@@ -1052,7 +1060,7 @@ impl Port {
                 kept.sent(device.clone(), sent);
                 replay.push(frame);
             }
-            kept.forget_gone_sockets(&live);
+            kept.forget_gone_sockets(&live, owed);
         }
         self.prune(&mut unheard);
         replay
@@ -2348,11 +2356,11 @@ mod tests {
         }
         assert_eq!(kept.owed[0].sent.len(), DEVICE_SOCKETS);
         assert_eq!(kept.owed[0].sent[0].socket, 10 - DEVICE_SOCKETS as u64);
-        for name in 0..KNOWN_DEVICES + 10 {
+        for name in 0..HEARD_DEVICES + 10 {
             kept.sent(device(&name.to_string()), sent_on(100));
         }
         kept.settle(|sent| sent.socket == 100);
-        assert_eq!(kept.heard.len(), KNOWN_DEVICES);
+        assert_eq!(kept.heard.len(), HEARD_DEVICES);
     }
 
     #[test]
