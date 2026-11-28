@@ -30,11 +30,11 @@ fn venue_refuses_unlisted(port: &Rc<FakePort>, drops_symbol_route: bool) {
                     None => inner(command),
                 }
             }
-            Command::CancelOrdersWithSymbols { .. } => Err(VenueError::new(
-                "Cancellation with symbols is unsupported",
-            )
-            .kind(ErrorKind::Unsupported)
-            .outcome(Outcome::NotSent)),
+            Command::CancelOrdersWithSymbols { .. } => {
+                Err(VenueError::new("Cancellation with symbols is unsupported")
+                    .kind(ErrorKind::Unsupported)
+                    .outcome(Outcome::NotSent))
+            }
             other => inner(other),
         }
     });
@@ -60,8 +60,9 @@ fn by_id(port: &FakePort, id: &str) -> bool {
 
 fn told_open(port: &FakePort, id: &str) -> bool {
     port.errors().iter().any(|error| {
-        error.contains(&format!("couldn’t confirm cancellation of BTCUSDT order {id}"))
-            && error.contains("Cancel it from your open orders.")
+        error.contains(&format!(
+            "couldn’t confirm cancellation of BTCUSDT order {id}"
+        )) && error.contains("Cancel it from your open orders.")
     })
 }
 
@@ -78,7 +79,11 @@ async fn a_lost_row_goes_by_id_where_the_venue_plans_no_symbol_route_and_its_ref
             port.store.borrow_mut().orders.clear();
             stop(&factory, &cx);
             settle(100).await;
-            assert!(!symbol_routed(&port), "{venue}: {:?}", port.commands.borrow());
+            assert!(
+                !symbol_routed(&port),
+                "{venue}: {:?}",
+                port.commands.borrow()
+            );
             assert!(by_id(&port, "o1"), "{venue}: {:?}", port.commands.borrow());
             assert!(told_open(&port, "o1"), "{venue}: {:?}", port.errors());
             assert_eq!(completions(&port), 1, "{venue}");
@@ -183,7 +188,11 @@ async fn an_order_seen_filling_while_its_cancel_waits_stays_quiet_once_its_row_i
         port.remove_orders();
         settle(2_000).await;
         assert!(port.errors().is_empty(), "{:?}", port.errors());
-        assert_eq!(port.cancels(), ["o1"], "a finished order is not cancelled again");
+        assert_eq!(
+            port.cancels(),
+            ["o1"],
+            "a finished order is not cancelled again"
+        );
         assert_eq!(port.placements().len(), 1, "no replacement");
         assert_eq!(completions(&port), 1);
         assert!(factory.book().active_chasers().is_empty());
@@ -234,22 +243,60 @@ async fn shutdown_and_nuke_bound_a_cancel_that_never_answers_and_name_the_order(
             settle(1100).await;
             *port.unanswered.borrow_mut() = Some(Box::new(is_cancel));
             let book = factory.book();
-            let settled = tokio::time::timeout(
-                Duration::from_millis(ANSWER_BOUND_MS + 1_000),
-                async {
+            let settled =
+                tokio::time::timeout(Duration::from_millis(ANSWER_BOUND_MS + 1_000), async {
                     if nuke {
                         book.stop_for_nuke("nuked").await;
                     } else {
                         book.shutdown("disposed").await;
                     }
-                },
-            )
-            .await;
+                })
+                .await;
             assert!(settled.is_ok(), "nuke {nuke}: the cancel wait is bounded");
             assert!(told_open(&port, "o1"), "nuke {nuke}: {:?}", port.errors());
             assert_eq!(cancels_seen(&port), 1, "nuke {nuke}: nothing is resent");
             assert_eq!(completions(&port), 1, "nuke {nuke}");
         }
+    })
+    .await;
+}
+
+/// A stop's cancel is retried through an outage; meanwhile the order fills and a
+/// snapshot drops its row before the next attempt. It is not cancelled again,
+/// and its fills say how it ended.
+#[tokio::test(start_paused = true)]
+async fn an_order_that_fills_and_drops_its_row_between_cancel_retries_says_filled() {
+    local(async {
+        let port = FakePort::new("bybit");
+        accept_with_fills(&port, Ok(r#"[{"orderId":"o1","qty":1}]"#));
+        let (factory, cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        cancels_fail_until(&port, transport_down());
+        stop(&factory, &cx);
+        settle(100).await;
+        assert_eq!(cancels_seen(&port), 1);
+        port.update_order("o1", |order| {
+            order.status = OrderStatus::Closed;
+            order.filled = order.amount;
+            order.remaining = 0.0;
+        });
+        settle(10).await;
+        port.remove_orders();
+        settle(2_000).await;
+        assert_eq!(
+            cancels_seen(&port),
+            1,
+            "a finished order is not cancelled again"
+        );
+        let warnings = warnings(&port);
+        assert!(
+            warnings
+                .last()
+                .is_some_and(|warning| warning.contains("o1 filled 1 before its cancel")),
+            "{warnings:?}"
+        );
+        assert!(port.errors().is_empty(), "{:?}", port.errors());
+        assert_eq!(completions(&port), 1);
     })
     .await;
 }
