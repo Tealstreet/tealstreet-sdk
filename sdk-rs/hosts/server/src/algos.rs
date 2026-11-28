@@ -2316,6 +2316,31 @@ mod tests {
     }
 
     #[test]
+    fn a_gone_bare_socket_is_forgotten_at_once() {
+        let now = Instant::now();
+        let mut devices = Devices::default();
+        devices.joined(&Device::Socket(5), 5, Arc::default(), now);
+        devices.held(&[5], now);
+        assert_eq!(devices.0.len(), 1, "kept while it holds");
+        devices.held(&[], now);
+        assert_eq!(devices.0.len(), 0, "forgotten once gone");
+    }
+
+    /// Each NX reload is a new registration: 64 of them proving an end must not
+    /// push out the phone's earlier proof and replay it the end again.
+    #[test]
+    fn a_proved_phone_stays_heard_past_sixty_four_later_proofs() {
+        let mut kept = kept_for(Duration::ZERO);
+        kept.sent(device("phone"), sent_on(1));
+        kept.settle(|sent| sent.socket == 1);
+        for reload in 0..KNOWN_DEVICES {
+            kept.sent(device(&format!("tab-{reload}")), sent_on(100));
+        }
+        kept.settle(|sent| sent.socket == 100);
+        assert!(!kept.owed_on(&device("phone"), 2));
+    }
+
+    #[test]
     fn a_device_keeps_only_its_latest_sends_and_proofs_stay_bounded() {
         let mut kept = kept_for(Duration::ZERO);
         for socket in 0..10 {

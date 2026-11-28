@@ -1267,6 +1267,40 @@ async fn a_bare_clients_reconnects_do_not_forget_the_sleeping_phone() {
         .await;
 }
 
+/// A bare client heard the end live and died before its Pong. A tab that proved it
+/// rejoins first: the bare client's debt must survive for its next socket.
+#[tokio::test]
+async fn a_bare_clients_debt_survives_a_proved_tab_rejoining_first() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (tab, tab_delivery) = algos.socket();
+            algos.join(tab, "tab");
+            let (bare, _) = algos.socket();
+            algos.join_bare(bare);
+            algos.chase_ended(|_| {}).await;
+            assert_eq!(algos.sockets.ends(bare), 1, "the bare client heard it live");
+            pong(&tab_delivery);
+            algos.leave(bare);
+            algos.leave(tab);
+            let (tab_again, _) = algos.socket();
+            algos.join(tab_again, "tab");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(tab_again), 0, "the tab proved it");
+            let (bare_again, _) = algos.socket();
+            algos.join_bare(bare_again);
+            algos.settle().await;
+            assert_eq!(
+                algos.sockets.ends(bare_again),
+                1,
+                "{:?}",
+                algos.sockets.sent
+            );
+        })
+        .await;
+}
+
 /// Another device took the signing seat before this join was read: the replay
 /// still goes to the socket that joined, never to whoever signs.
 #[tokio::test]
