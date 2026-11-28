@@ -2325,10 +2325,8 @@ fn a_put_back_of_unknown_outcome_claims_no_protection() {
     assert!(!h.has_request("/fapi/v1/algoOrder"), "never loops");
 }
 
-#[test]
-fn usd_m_lost_limit_and_stop_rows_still_cancel_by_their_own_ids() {
-    let mut h = ready();
-    // A stale snapshot that misses both resting rows drops them.
+/// A stale snapshot that misses both resting rows drops them.
+fn lose_usd_m_rows(h: &mut Harness) {
     for _ in 0..120 {
         if h.has_request("/fapi/v1/openOrders") {
             break;
@@ -2337,7 +2335,44 @@ fn usd_m_lost_limit_and_stop_rows_still_cancel_by_their_own_ids() {
     }
     h.respond("/fapi/v1/openOrders", 200, "[]");
     h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
-    assert!(h.engine.store().order("2146760").is_none());
+    assert!(h.engine.store().lost_order("8389765519993909000").is_some());
+    assert!(h.engine.store().lost_order("2146760").is_some());
+}
+
+#[test]
+fn review_a_a_lost_order_filled_on_the_stream_is_forgotten_and_refused_unsent() {
+    let mut h = ready();
+    lose_usd_m_rows(&mut h);
+    h.message("/private/ws", r#"{"e":"ORDER_TRADE_UPDATE","E":1568879465651,"T":1568879465650,"o":{"s":"BTCUSDT","c":"abc","S":"BUY","o":"LIMIT","f":"GTC","q":"0.004","p":"90000","ap":"90000","sp":"0","x":"TRADE","X":"FILLED","i":8389765519993909000,"l":"0.003","z":"0.004","L":"90000","T":1568879465650,"t":1,"b":"0","a":"0","m":false,"R":false,"wt":"CONTRACT_PRICE","ot":"LIMIT","ps":"BOTH","cp":false,"rp":"0"}}"#);
+    assert!(
+        h.engine.store().lost_order("8389765519993909000").is_none(),
+        "{:?}",
+        h.engine.store().lost_order("8389765519993909000")
+    );
+    h.event(Event::Command(Command::CancelOrders {
+        command: 73,
+        ids: vec!["8389765519993909000".into()],
+    }));
+    assert!(!h.has_request("/fapi/v1/order?"), "{:?}", h.paths());
+    assert!(h.result(73).unwrap().is_err(), "{:?}", h.result(73));
+}
+
+#[test]
+fn review_a_a_lost_algo_order_triggered_on_the_stream_is_forgotten() {
+    let mut h = ready();
+    lose_usd_m_rows(&mut h);
+    h.message("/private/ws", r#"{"e":"ALGO_UPDATE","o":{"aid":2146760,"caid":"x","at":"CONDITIONAL","o":"STOP_MARKET","s":"BTCUSDT","S":"SELL","ps":"BOTH","f":"GTC","q":"0","X":"TRIGGERED","tp":"85000","p":"0","wt":"MARK_PRICE","R":false,"cp":true}}"#);
+    assert!(
+        h.engine.store().lost_order("2146760").is_none(),
+        "{:?}",
+        h.engine.store().lost_order("2146760")
+    );
+}
+
+#[test]
+fn usd_m_lost_limit_and_stop_rows_still_cancel_by_their_own_ids() {
+    let mut h = ready();
+    lose_usd_m_rows(&mut h);
     h.event(Event::Command(Command::CancelOrders {
         command: 71,
         ids: vec!["8389765519993909000".into()],

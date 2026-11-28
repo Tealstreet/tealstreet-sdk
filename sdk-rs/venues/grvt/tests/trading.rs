@@ -3785,3 +3785,29 @@ fn review_b_a_malformed_0x_id_never_seen_is_refused_unsent() {
         );
     }
 }
+
+#[test]
+fn review_a_a_lost_rows_refused_cancel_keeps_its_copy_for_a_retry() {
+    let mut e = boot();
+    seed(&mut e);
+    e.store_mut().set_orders(vec![]);
+    let cancel = |e: &mut Engine<Grvt>, command_id| {
+        http(
+            command(
+                e,
+                Command::CancelOrders {
+                    command: command_id,
+                    ids: vec!["42".into()],
+                },
+            ),
+            "cancel_order",
+        )
+    };
+    let r = cancel(&mut e, 99);
+    // The engine's own Canceling mark, with no row, is no news of the order.
+    let actions = reply(&mut e, &r, 200, r#"{"r":{"a":false}}"#);
+    assert!(done(&actions, 99).unwrap().is_err());
+    assert!(e.store().lost_order("42").is_some());
+    let retry = cancel(&mut e, 100);
+    assert_eq!(retry.body, r.body);
+}
