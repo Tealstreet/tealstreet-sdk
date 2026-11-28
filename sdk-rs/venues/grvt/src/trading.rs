@@ -1209,7 +1209,9 @@ impl Grvt {
                         Some(order) => order,
                         // A row the store lost may still rest. GRVT cancels by its own
                         // order id or our client id alone, with no symbol to get wrong.
-                        None if id.starts_with("0x") || valid_client(&id) => {
+                        None if matches!(native_identity(&id), Ok(Some(_)))
+                            || valid_client(&id) =>
+                        {
                             stand_in = CancelOrderRef {
                                 id: id.clone(),
                                 symbol: String::new(),

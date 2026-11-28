@@ -74,8 +74,8 @@ pub struct Store {
     /// Broad late-ACK fence: every row change advances it. Kept separate from
     /// the snapshot fence by docs/plans/RUST_ORDER_FENCE_DOMAINS.md.
     orders_revision: u64,
-    /// Open rows a snapshot dropped, oldest first, with when: the order may still
-    /// rest at the venue, so a cancel by its id can still name its symbol.
+    /// Open rows a snapshot dropped and nothing has shown since, oldest first, with
+    /// when: the order may still rest, so a cancel by its id can still name its symbol.
     lost_orders: VecDeque<(f64, Order)>,
     /// Selective read fence: only `invalidate_order_snapshots` advances it.
     order_snapshot_epoch: Epoch,
@@ -696,7 +696,7 @@ impl Store {
     }
 
     /// The last row of an order a snapshot dropped while it was still open, for a
-    /// day and among the latest 64; never one the store lists.
+    /// day and among the latest 64. Any later row of it, or its removal, forgets it.
     pub fn lost_order(&self, id: &str) -> Option<&Order> {
         if self.order(id).is_some() {
             return None;
@@ -706,6 +706,13 @@ impl Store {
             .rev()
             .find(|(at, order)| order.id == id && self.clock - at < LOST_ORDER_KEPT_MS)
             .map(|(_, order)| order)
+    }
+
+    fn forget_lost(&mut self, ids: &[&str]) {
+        if !self.lost_orders.is_empty() {
+            self.lost_orders
+                .retain(|(_, order)| !ids.contains(&order.id.as_str()));
+        }
     }
 
     /// Remembers the open rows of `before` the list no longer has.
@@ -954,6 +961,7 @@ impl Store {
     /// Insert or replace by id. A closed or canceled row stays, with its
     /// status, until the next snapshot replaces the list.
     pub fn upsert_order(&mut self, order: Order) {
+        self.forget_lost(&[order.id.as_str()]);
         self.orders_revision = self.orders_revision.saturating_add(1);
         self.read_covers.mutated(&order.symbol);
         match self
@@ -994,6 +1002,7 @@ impl Store {
     }
 
     pub fn remove_orders(&mut self, ids: &[&str]) {
+        self.forget_lost(ids);
         let before = self.orders.len();
         let covers = &mut self.read_covers;
         self.orders.retain(|order| {
