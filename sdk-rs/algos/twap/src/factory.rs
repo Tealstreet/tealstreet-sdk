@@ -375,8 +375,10 @@ impl Inner {
             inner.rescheduled.notify_one();
             return;
         }
-        // Subscribed now, before any slice can fill, so no order frame is missed.
+        // Subscribed now, before any slice can fill, so no order frame is missed; a
+        // restored TWAP's slices may already show ended.
         let mut changes = cx.port.subscribe();
+        Self::observe_slices(inner, cx);
         let (watcher, watch_cx) = (inner.clone(), cx.clone());
         cx.spawn(async move {
             while let Some(change) = changes.recv().await {
@@ -615,10 +617,13 @@ impl Inner {
             }
         }
         let capabilities = cx.port.capabilities();
-        for (sent, by_symbol) in [(listed, false), (lost, true)] {
+        let lost_by_symbol =
+            capabilities.cancel_with_symbols || cancels_lost_rows_by_symbol(&cx.port.store().venue);
+        for (sent, is_lost) in [(listed, false), (lost, true)] {
             if sent.is_empty() {
                 continue;
             }
+            let by_symbol = is_lost && lost_by_symbol;
             let orders = sent
                 .iter()
                 .flat_map(|slice| &slice.order_ids)
@@ -633,7 +638,7 @@ impl Inner {
             } else {
                 safe_cex_algos::cancel_command(&capabilities, command, orders)
             };
-            Self::send_cancel(inner, cx, symbol, side, sent, command, by_symbol);
+            Self::send_cancel(inner, cx, symbol, side, sent, command, is_lost);
         }
     }
 
@@ -711,6 +716,8 @@ impl Inner {
                 .placement_settled(twap_id, token, outcome, &mut *env)
         };
         Self::run(inner, cx, effects);
+        // Its fill frame may have come before this answer, while the id was unknown.
+        Self::observe_slices(inner, cx);
         inner.rescheduled.notify_one();
     }
 }
@@ -882,6 +889,16 @@ impl TwapChasers for Rc<ChaserBook> {
     fn remove(&self, _cx: &AlgoCx, chaser_id: &str) {
         ChaserBook::remove(self, chaser_id);
     }
+}
+
+/// Venues whose engines cancel, by id and symbol through a stand-in row, an order they
+/// hold no row for; the chaser keeps the same list (AGT-392). Elsewhere a lost row goes
+/// by id, alone: refused unsent there, so it cannot strand the slices beside it.
+fn cancels_lost_rows_by_symbol(venue: &str) -> bool {
+    venue.starts_with("bybit")
+        || venue == "hyrotrader"
+        || venue.starts_with("hyperliquid")
+        || venue.starts_with("bitget")
 }
 
 /// Filled or cancelled: a slice order nothing is left to do for.

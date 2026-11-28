@@ -179,13 +179,20 @@ A slice that ends is forgotten when it ends: the factory subscribes to the
 account's changes and drops any slice order the store shows `Closed` or
 `Canceled`, so a normal finish with filled slices sends and says nothing, even
 after a snapshot has dropped their rows. It reads order status, not summed fills,
-because fill amounts are not in slice units on every venue.
+because fill amounts are not in slice units on every venue. It checks again after
+each placement answers (a fill frame can arrive first, while the id is unknown) and
+when its driver starts, for slices a restored TWAP finds already ended.
 
 At the end the factory cancels only slices not known to have ended. Rows the store
 lists go in one cancel in the venue's own form (`cancel_command`). A lost row (no
-store row, never seen ending) goes in its own by-symbol cancel: a by-id cancel
-naming it is refused whole before sending by Binance, Bybit, Hyperliquid and OKX,
-which would strand the resting slices beside it. Each cancel is bounded by the
+store row, never seen ending) goes in its own cancel, never beside a resting slice:
+a by-id cancel naming it is refused whole before sending by Binance, Bybit,
+Hyperliquid and OKX, which would strand the slices beside it. It goes by symbol
+only where the engine cancels such a row (bybit*, hyrotrader, hyperliquid*,
+bitget*, and `cancel_with_symbols` venues), and by id elsewhere, where that
+refusal is toasted as unconfirmed. Other venues never plan `CancelOrdersWithSymbols`;
+the engine refuses it NotSent before it takes an order lock (`Venue::answers_cancel_with_symbols`),
+because on OKX an unanswered one held the lock and blocked cancel-all. Each cancel is bounded by the
 chaser's answer bound and counted in `placements_settled`, so disposal and nuke
 wait for it, never forever.
 
