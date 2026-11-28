@@ -793,19 +793,23 @@ fn a_placed_trigger_cancels_by_the_exact_numeric_id_its_ack_carried() {
             r#"{{"code":0,"msg":"","data":{{"order":{{"symbol":"BTC-USDT","orderId":{TRIGGER_ID},"side":"SELL","positionSide":"BOTH","type":"TRIGGER_MARKET","quantity":0.1,"stopPrice":55000,"workingType":"MARK_PRICE","reduceOnly":true,"status":"NEW"}}}}}}"#
         ),
     );
+    let placed = h
+        .done
+        .iter()
+        .find(|(id, _)| *id == 994)
+        .and_then(|(_, r)| r.as_ref().ok())
+        .unwrap_or_else(|| panic!("{:?}", h.done));
+    // The caller cancels by the id the place command returns, so pin that parse too.
+    let returned: Vec<String> = serde_json::from_str(placed).unwrap();
+    assert_eq!(returned, [TRIGGER_ID]);
     assert!(
-        h.done.iter().any(|(id, r)| *id == 994 && r.is_ok()),
-        "{:?}",
-        h.done
-    );
-    assert!(
-        h.engine.store().order(TRIGGER_ID).is_some(),
+        h.engine.store().order(&returned[0]).is_some(),
         "{:?}",
         h.engine.store().orders()
     );
     h.event(Event::Command(Command::CancelOrders {
         command: 995,
-        ids: vec![TRIGGER_ID.into()],
+        ids: returned,
     }));
     let cancel = h.take("/trade/order");
     assert_eq!(cancel.method, safe_cex_engine::Method::Delete);
