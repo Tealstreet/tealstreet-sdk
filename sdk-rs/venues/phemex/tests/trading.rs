@@ -1074,6 +1074,37 @@ fn a_lost_row_is_still_cancelled_by_its_id_and_symbol() {
 }
 
 #[test]
+fn a_hedged_lost_row_cancels_on_its_own_position_side() {
+    for (side, reduce_only, pos) in [
+        (OrderSide::Buy, false, "Long"),
+        (OrderSide::Sell, true, "Long"),
+        (OrderSide::Sell, false, "Short"),
+        (OrderSide::Buy, true, "Short"),
+    ] {
+        let mut e = engine_mode("Hedged");
+        let mut row = order("old");
+        row.side = side;
+        row.reduce_only = reduce_only;
+        e.store_mut().upsert_order(row);
+        e.store_mut().set_orders(vec![]);
+        let a = command(
+            &mut e,
+            Command::CancelOrders {
+                command: 1,
+                ids: vec!["old".into()],
+            },
+        );
+        let r = &writes(&a)[0];
+        assert_eq!(p(r, "symbol").as_deref(), Some("BTCUSDT"));
+        assert_eq!(
+            p(r, "posSide").as_deref(),
+            Some(pos),
+            "{side:?} {reduce_only}"
+        );
+    }
+}
+
+#[test]
 fn an_id_never_seen_is_refused_unsent() {
     let mut e = engine();
     let a = command(

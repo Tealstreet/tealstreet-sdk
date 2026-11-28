@@ -723,9 +723,10 @@ impl Store {
         self.lost_orders
             .retain(|(at, order)| clock - at < LOST_ORDER_KEPT_MS && !listed(&order.id));
         for order in before {
+            // Any row of it is newer evidence than a copy kept earlier.
+            self.lost_orders.retain(|(_, kept)| kept.id != order.id);
             let open = !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled);
             if open && !listed(&order.id) {
-                self.lost_orders.retain(|(_, kept)| kept.id != order.id);
                 if self.lost_orders.len() == LOST_ORDERS_KEPT {
                     self.lost_orders.pop_front();
                 }
@@ -982,9 +983,12 @@ impl Store {
 
     /// Mutate one order in place; returns whether it exists.
     pub fn update_order(&mut self, id: &str, update: impl FnOnce(&mut Order)) -> bool {
-        let Some(order) = self.orders.iter_mut().find(|order| order.id == id) else {
+        let Some(index) = self.orders.iter().position(|order| order.id == id) else {
+            // No row, no evidence: a cancel marking its lost order keeps the copy for a retry.
             return false;
         };
+        self.forget_lost(&[id]);
+        let order = &mut self.orders[index];
         self.orders_revision = self.orders_revision.saturating_add(1);
         let before = order.symbol.clone();
         update(order);
@@ -2184,6 +2188,39 @@ mod tests {
             store.lost_order("a").is_none(),
             "remove_orders must not resurrect the stale open copy"
         );
+    }
+
+    #[test]
+    fn review_a_a_kept_order_later_known_finished_or_removed_is_forgotten() {
+        let lost = |store: &mut Store| {
+            store.set_orders(vec![snapshot_order("x")]);
+            store.set_orders(vec![]);
+            assert!(store.lost_order("x").is_some());
+        };
+        let mut closed = snapshot_order("x");
+        closed.status = OrderStatus::Closed;
+        // Dropped, filled by a live update, dropped again.
+        let mut store = Store::default();
+        lost(&mut store);
+        store.upsert_order(closed.clone());
+        store.set_orders(vec![]);
+        assert!(store.lost_order("x").is_none());
+        // Dropped, filled, then removed as finished.
+        let mut store = Store::default();
+        lost(&mut store);
+        store.upsert_order(closed);
+        store.remove_orders(&["x"]);
+        assert!(store.lost_order("x").is_none());
+        // Dropped, then removed: the venue says it is gone.
+        let mut store = Store::default();
+        lost(&mut store);
+        store.remove_orders(&["x"]);
+        assert!(store.lost_order("x").is_none());
+        // A status mark with no row is no evidence: the copy stays for a retry.
+        let mut store = Store::default();
+        lost(&mut store);
+        assert!(!store.set_order_status("x", OrderStatus::Canceling));
+        assert!(store.lost_order("x").is_some());
     }
 
     /// Read covers (docs/plans/RUST_FRAME_FED_READ_COVER.md §2, H5 H8 H9 H10).

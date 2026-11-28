@@ -2324,3 +2324,37 @@ fn a_put_back_of_unknown_outcome_claims_no_protection() {
     assert!(error.message.contains("confirm"), "{}", error.message);
     assert!(!h.has_request("/fapi/v1/algoOrder"), "never loops");
 }
+
+#[test]
+fn usd_m_lost_limit_and_stop_rows_still_cancel_by_their_own_ids() {
+    let mut h = ready();
+    // A stale snapshot that misses both resting rows drops them.
+    for _ in 0..120 {
+        if h.has_request("/fapi/v1/openOrders") {
+            break;
+        }
+        h.advance(1_000.0);
+    }
+    h.respond("/fapi/v1/openOrders", 200, "[]");
+    h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
+    assert!(h.engine.store().order("2146760").is_none());
+    h.event(Event::Command(Command::CancelOrders {
+        command: 71,
+        ids: vec!["8389765519993909000".into()],
+    }));
+    let cancel = h.take("/fapi/v1/order?");
+    assert_eq!(cancel.method, Method::Delete);
+    assert!(cancel.url.contains("symbol=BTCUSDT"), "{}", cancel.url);
+    assert!(
+        cancel.url.contains("orderId=8389765519993909000"),
+        "{}",
+        cancel.url
+    );
+    h.event(Event::Command(Command::CancelOrders {
+        command: 72,
+        ids: vec!["2146760".into()],
+    }));
+    let cancel = h.take("/fapi/v1/algoOrder");
+    assert_eq!(cancel.method, Method::Delete);
+    assert!(cancel.url.contains("algoId=2146760"), "{}", cancel.url);
+}
