@@ -39,6 +39,16 @@ without one retain the existing envelope format. Restored TWAPs use the existing
 interruption pause and explicit-resume guard. No key, algo state, or deadline is
 persisted by this module, and chases are never automatically restored.
 
+An explicit Cosigned choice (`releaseDelegated`) erases the key and bars the account
+from DELEGATED for this same 48-hour window. **That bar is memory-only and does not
+survive a restart or a move to another box.** After either, the box has neither the
+key nor the bar, so it asks for the key again: a device still set to Delegated that
+missed its `mode_released` notice (parked, backgrounded or offline at the release)
+can hand the key over on its next connect, reverting the Cosigned choice without a
+user action. A device whose saved choice is Cosigned never offers Delegated, since
+its init asks for Cosigned. Persisting the bar is out of scope (lead decision,
+2026-11-28).
+
 Retained running or paused jobs continue to refuse idle release after the session
 resume grace ends. Drain and router-lease fences remain authoritative throughout
 retention.

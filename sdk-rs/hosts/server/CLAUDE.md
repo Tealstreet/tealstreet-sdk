@@ -149,16 +149,25 @@ reason "Cosigned was selected" (`Disposal::ModeReleased`) and rebuild the accoun
 as COSIGNED for the joining socket; resting venue orders stay. A release from a
 stale account is refused, and `stop` never revokes a resident a successor shares.
 Every live holder hears the algo finals; every other confirmed DELEGATED
-registration gets a permanent `mode_released` refusal tagged with its own instanceId.
+registration (never a COSIGNED one) gets a permanent `mode_released` refusal tagged
+with its own instanceId.
 The release also bars the account itself (`delegated_bars`, keyed by `(user,
 registry_name)`, so owner + venue scope + key id, never a client instanceId) for
 `DELEGATED_RETENTION`: parked, retained and offline devices are refused with
 `mode_released` when they return, and no new client instance slips past. The bar is
-inserted under the `accounts` lock in the same step as the currency check, and every
-DELEGATED publish and in-place upgrade checks it under that lock, so a racing Delegated
-join either makes the release stale or is refused. Only an init carrying
-`claimDelegated` (an explicit Delegated choice) lifts it, and only the bar it saw when
-it began: a release after that is the newer choice and wins. In-place handover that keeps algos running is not implemented (AGT-383). A proved DELEGATED join upgrades
+inserted under the `accounts` lock in the same step as the currency check and the
+release's own is-it-DELEGATED decision. Every DELEGATED publish checks it under that
+lock, and an in-place upgrade runs `upgrade_proven` itself under it, so a racing
+Delegated join either makes the release stale or is refused. Only an init carrying
+`claimDelegated` (an explicit Delegated choice) lifts it, and only the bar its
+`ProbePermit` saw when the init ARRIVED (snapshotted in `probe_permit`, before the
+proof's awaits): a release during the proof is the newer choice and wins. The bar is
+removed only once the DELEGATED mode is established; a claim whose upgrade fails
+(`Busy`) leaves it. **The bar is memory-only.** A box restart or a user move to
+another box clears it, and a parked or offline Delegated device that missed the
+`mode_released` frame can then hand its key over again on return (accepted by the
+lead as a limitation, 2026-11-28; `DELEGATED_RETENTION.md`). The caller contract is in
+`docs/plans/callers/delegated-action-frames.md` -> "Mode release and claim". In-place handover that keeps algos running is not implemented (AGT-383). A proved DELEGATED join upgrades
 a supported COSIGNED resident without replacing its actor, orders or algo jobs.
 Public-key handovers locally match the candidate to the original provider's
 completed Ethereum/Stark binding or canonical Ed25519 public identity. Schnorr

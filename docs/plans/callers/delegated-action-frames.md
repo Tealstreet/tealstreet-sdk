@@ -429,3 +429,30 @@ field before the closed schema is checked. The admitted,
 fingerprint-bound request receives typed `unsupported` before positive ACK, job
 admission or native IO. Other admission, age and fingerprint refusals still take
 precedence. LOCAL/COSIGNED method forwarding is unchanged.
+
+## Mode release and claim
+
+Two optional init booleans carry an explicit mode choice; neither is a frame of its own.
+
+- **`releaseDelegated: true`** on a COSIGNED init: the user just chose Cosigned. After
+  this socket's own possession proof the box erases the account's DELEGATED key, stops
+  its algos ("Cosigned was selected"; resting orders stay), rebuilds it as COSIGNED for
+  this socket and bars the account from DELEGATED for 48 hours.
+- **`claimDelegated: true`** on a DELEGATED init: the user just chose Delegated. It is
+  the only init that may lift that bar, and only the bar present when the init arrived.
+
+Every other confirmed DELEGATED registration of the account receives
+`{op:'error', data:[text, {initRefused:true, kind:'admission', reason:'mode_released',
+transient:false, requestedMode:'delegated', residentMode:'cosigned', attached:false}]}`,
+tagged with that registration's `instanceId`. A barred DELEGATED init gets the same
+refusal as its handover answer. Clients treat `mode_released` as permanent:
+stop re-asking, and tell the user to choose Delegated again.
+
+**The bar is only as strong as this rule: a client sets either flag only on the first
+init after the user's explicit choice in that client.** Never on a reconnect, a resume
+fallback, a key recheck, an automatic re-init, or a mode restored from settings, and
+never on a later socket than the one the choice was made on. A DELEGATED-only client
+(mobile) that never sends `claimDelegated` stays barred for 48 hours after a Cosigned
+choice elsewhere. The bar is memory-only, so a box restart or a move to another box
+clears it (`sdk-rs/hosts/server/DELEGATED_RETENTION.md`).
+
