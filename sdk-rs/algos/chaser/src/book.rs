@@ -1110,13 +1110,12 @@ impl ChaserBook {
             .map(|order| order.id.clone())
             .collect();
         // A split order's part whose row a snapshot dropped may still rest: replacing
-        // around it could overfill. A filled one is answered as gone or refused.
-        to_cancel.extend(
-            chase
-                .current()
-                .into_iter()
-                .filter(|id| self.store().order(id).is_none() && !self.known_closed(chase, id)),
-        );
+        // around it could overfill. One whose fills cover its row's size is done.
+        to_cancel.extend(chase.current().into_iter().filter(|id| {
+            self.store().order(id).is_none()
+                && !self.known_closed(chase, id)
+                && !chase.fully_filled(id)
+        }));
         if !to_cancel.is_empty() {
             self.log(chase, "cancelling orders");
             for (ids, error) in self.cancel(&chase.options.symbol, &to_cancel).await {
