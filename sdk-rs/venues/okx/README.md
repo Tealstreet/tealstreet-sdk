@@ -19,6 +19,20 @@ reads retain the same fee-field precedence, currency and missing-value handling.
 `tests/history.rs` covers charges, rebates, zero and missing fees through both
 endpoints. See the [OKX v5 fee definitions](https://www.okx.com/docs-v5/en/).
 
+## Fill history paging (AGT-390)
+
+A window read (a lower bound and no limit) walks
+[`fills`](https://www.okx.com/docs-v5/en/#order-book-trading-trade-get-transaction-details-last-3-days)
+then [`fills-history`](https://www.okx.com/docs-v5/en/#order-book-trading-trade-get-transaction-details-last-3-months)
+in pages of 100, newest first, by `after=<smallest billId seen>`. Both endpoints
+serve the same bills, so the archive continues below the recent endpoint's
+oldest one. Pages are paced 100 ms on `fills` (60 requests per 2 s) and 250 ms
+on `fills-history` (10 per 2 s). Each endpoint gets the orders axis's 50-page
+budget; a spent budget ends the window `pageBudget`, a repeated cursor
+`cursorStalled`, and a failed later page `laterPageFailed`, each keeping the
+accepted rows. A limited read still takes one page per endpoint, without a
+cursor. OKX no longer reports `pageFull`.
+
 ## Execution parity
 
 The retained TypeScript adapter is the authority for trading rules. This change

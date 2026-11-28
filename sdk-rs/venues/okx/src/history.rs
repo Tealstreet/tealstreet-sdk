@@ -24,6 +24,13 @@ const ORDER_RECENT_MS: f64 = 7.0 * 24.0 * 3_600_000.0;
 const CANCELED_ORDER_RETENTION_MS: f64 = 2.0 * 3_600_000.0;
 const ORDERS_RECENT: &str = "/api/v5/trade/orders-history";
 const ORDERS_ARCHIVE: &str = "/api/v5/trade/orders-history-archive";
+const FILLS_RECENT: &str = "/api/v5/trade/fills";
+const FILLS_ARCHIVE: &str = "/api/v5/trade/fills-history";
+/// Pages per source, as for orders: a window past it is reported `pageBudget`.
+const PAGE_CAP: usize = 50;
+const PAGE_PACING_MS: f64 = 100.0;
+/// fills-history allows 10 requests per 2 s per user; fills allows 60.
+const FILLS_ARCHIVE_PACING_MS: f64 = 250.0;
 
 #[derive(Default)]
 pub struct HistoryState {
@@ -46,7 +53,7 @@ pub struct Request {
     from: Option<f64>,
     to: Option<f64>,
     limit: usize,
-    /// A window with no limit: a full fills page flags incomplete, nothing truncates.
+    /// A window with no limit: fills page through it by bill id, nothing truncates.
     open_window: bool,
     pages: usize,
     rows_seen: usize,
@@ -482,7 +489,7 @@ impl Okx {
                 to_ms,
                 limit,
             } => (
-                "/api/v5/trade/fills",
+                FILLS_RECENT,
                 symbol,
                 order_id,
                 None,
@@ -971,6 +978,7 @@ impl Okx {
                     r.invalid = true;
                     return;
                 };
+                r.cursor(row.bill_id);
                 let Some(m) = cx
                     .store
                     .market_by_id(row.inst_id)
@@ -1237,23 +1245,35 @@ impl Okx {
         }
         r.rows_seen += r.count;
         if matches!(r.rows, Rows::Fills(_)) {
-            if r.endpoint == "/api/v5/trade/fills" && r.count < r.limit {
-                r.endpoint = "/api/v5/trade/fills-history";
+            let recent = r.endpoint == FILLS_RECENT;
+            if r.open_window && r.count >= r.limit {
+                let pacing = if recent {
+                    PAGE_PACING_MS
+                } else {
+                    FILLS_ARCHIVE_PACING_MS
+                };
+                self.next_page(cx, r, PAGE_CAP, pacing);
+            } else if recent && r.count < r.limit {
+                // Both endpoints serve the same bills. A window continues below the
+                // recent endpoint's oldest one; a limited read keeps its single page.
+                r.after = if r.open_window {
+                    match (r.oldest.take(), r.after.take()) {
+                        (Some(a), Some(b)) => Some(if id_cmp(&a, &b).is_lt() { a } else { b }),
+                        (a, b) => a.or(b),
+                    }
+                } else {
+                    None
+                };
+                r.endpoint = FILLS_ARCHIVE;
+                r.pages = 0;
                 self.history_request(cx, r);
             } else {
-                // Each endpoint is read for one page; a full one may hide more rows.
-                if r.open_window && r.count >= r.limit {
-                    r.completion.incomplete(
-                        safe_cex_engine::history::IncompleteReason::PageFull,
-                        "history is INCOMPLETE: OKX fills read one page and it was full",
-                    );
-                }
                 r.finish(cx);
             }
             return;
         }
         let (cap, enough) = match &r.rows {
-            Rows::Orders(_) => (50, false),
+            Rows::Orders(_) => (PAGE_CAP, false),
             Rows::Income(_) => (200, r.rows_seen >= r.limit),
             Rows::Trades(_) => {
                 r.finish(cx);
@@ -1286,13 +1306,19 @@ impl Okx {
                 r.rows_seen = 0;
                 // Both sources share the original root/deadline and the existing
                 // 100ms history continuation pacing.
-                let timer = cx.set_timer(100.0);
+                let timer = cx.set_timer(PAGE_PACING_MS);
                 self.history.delayed.push((timer, r));
                 return;
             }
             r.finish(cx);
             return;
         }
+        self.next_page(cx, r, cap, PAGE_PACING_MS);
+    }
+
+    /// Queues the page below the smallest id seen, unless the source's page
+    /// budget is spent or the cursor did not advance; either ends the read incomplete.
+    fn next_page(&mut self, cx: &mut Cx<'_, Pending>, mut r: Request, cap: usize, pacing_ms: f64) {
         if r.pages >= cap {
             if self.options.eea && r.instrument.is_none() {
                 let _ = cx.fail_context(
@@ -1329,7 +1355,7 @@ impl Okx {
             return;
         }
         r.after = r.oldest.take();
-        let timer = cx.set_timer(100.0);
+        let timer = cx.set_timer(pacing_ms);
         self.history.delayed.push((timer, r));
     }
 
