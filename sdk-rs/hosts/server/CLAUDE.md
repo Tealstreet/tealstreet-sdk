@@ -543,8 +543,14 @@ a new `instanceId` per worker, so a reloaded tab is a new device and is replayed
 an end it already proved while another device still owes it; the safe-cex
 `AlgoControlWatch` remembers each chase end a tab heard in its sessionStorage,
 keyed by venue and account (`tabSeenEnds`; chase ids repeat across accounts), and
-never re-toasts it. Bare-socket device records are evicted before registrations,
-but 64 reloads while a phone sleeps can still evict the phone's record.
+never re-toasts it. An account remembers at most 64 devices (`KNOWN_DEVICES`): a
+bare socket only while it holds the account, a registration 30 min past when it
+last held it, the oldest-held evicted first. A device's debt outlives its record,
+so 64 reloads while a phone sleeps evict the phone's record but the reloads that
+never proved an end keep it owed; an end after that eviction is not owed to the
+phone. Expected duplicate: while an end is still owed to anyone, every device that
+has not proved it is replayed it on joining, so a fresh tab or browser within the
+30 min shows "while you were away" for an end the user already saw elsewhere.
 
 `twap:complete` (`{id, end: "completed" | "stopped", ordersExecuted,
 ordersCount}`) is `TwapEffect::Ended`: every slice handed off, or the user's

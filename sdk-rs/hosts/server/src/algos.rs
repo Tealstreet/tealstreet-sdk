@@ -474,20 +474,25 @@ impl Devices {
         known.held_at = now;
     }
 
-    /// The devices behind `live` hold the account now; those that held it last
-    /// longer than the TTL ago are forgotten.
+    /// The devices behind `live` hold the account now. A registration is forgotten
+    /// once it last held the account longer than the TTL ago; a bare socket as soon
+    /// as it leaves, since it can never be owed anything again.
     fn held(&mut self, live: &[u64], now: Instant) {
-        for known in &mut self.0 {
-            if known
+        self.0.retain_mut(|known| {
+            let holding = known
                 .sockets
                 .iter()
-                .any(|(socket, _)| live.contains(socket))
-            {
+                .any(|(socket, _)| live.contains(socket));
+            if holding {
                 known.held_at = now;
             }
-        }
-        self.0
-            .retain(|known| now.saturating_duration_since(known.held_at) < UNHEARD_TTL);
+            match known.device {
+                Device::Registration(_) => {
+                    now.saturating_duration_since(known.held_at) < UNHEARD_TTL
+                }
+                Device::Socket(_) => holding,
+            }
+        });
     }
 
     /// The device behind `socket` and its numbered queue, as its join named them.
@@ -521,10 +526,14 @@ struct Owed {
 struct Unheard {
     /// When it happened: a replay never extends its life past `UNHEARD_TTL`.
     at: Instant,
-    /// No socket held the account: a device it never knew is owed it too.
+    /// No socket held the account: kept for whichever device joins, though no
+    /// known device is owed it. While kept for any reason, every device not yet
+    /// proved to have it is replayed it on joining, a new one too.
     anyone: bool,
     /// Each device not yet proved to have it: those told, and those that held
-    /// the account within the TTL. A device's proof leaves the others owed.
+    /// the account within the TTL. A device's proof leaves the others owed, and a
+    /// debt outlives the device's record in `Devices`: a registration evicted
+    /// past `KNOWN_DEVICES` still keeps the entry, and so the sleeping phone's replay.
     owed: Vec<Owed>,
     /// Devices proved to have it, never told again.
     heard: Vec<Device>,
