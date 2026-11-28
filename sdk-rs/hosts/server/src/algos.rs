@@ -2387,6 +2387,48 @@ mod tests {
         assert_eq!(devices.bare_departed(), 0, "for the TTL");
     }
 
+    /// a named device leaving is no bare departure.
+    #[test]
+    fn review_b_a_named_leave_is_not_a_bare_departure() {
+        let now = Instant::now();
+        let mut devices = Devices::default();
+        devices.joined(&device("tab"), 5, Arc::default(), now);
+        devices.held(&[5], now);
+        devices.held(&[], now);
+        assert_eq!(devices.bare_departed(), 0);
+    }
+
+    /// a flapping bare client's departures stay bounded.
+    #[test]
+    fn review_b_bare_departures_stay_bounded() {
+        let now = Instant::now();
+        let mut devices = Devices::default();
+        for socket in 0..10_000 {
+            devices.joined(&Device::Socket(socket), socket, Arc::default(), now);
+            devices.held(&[socket], now);
+            devices.held(&[], now);
+        }
+        assert_eq!(devices.bare_departed(), KNOWN_DEVICES);
+        assert!(devices.known.is_empty());
+    }
+
+    /// 64 bare sockets hold, and a 65th joining evicts the
+    /// oldest one's record while it still holds. That socket leaving later is
+    /// still a bare departure: it only returns as a new bare socket.
+    #[test]
+    fn review_b_a_bare_socket_evicted_while_holding_still_departs() {
+        let now = Instant::now();
+        let mut devices = Devices::default();
+        let live: Vec<u64> = (1..=KNOWN_DEVICES as u64 + 1).collect();
+        for (at, socket) in live.iter().enumerate() {
+            let at = now + Duration::from_millis(at as u64);
+            devices.joined(&Device::Socket(*socket), *socket, Arc::default(), at);
+        }
+        let later = now + Duration::from_secs(1);
+        devices.held(&live[1..], later);
+        assert_eq!(devices.bare_departed(), 1, "socket 1 left");
+    }
+
     /// Each NX reload is a new registration: 64 of them proving an end must not
     /// push out the phone's earlier proof and replay it the end again.
     #[test]
