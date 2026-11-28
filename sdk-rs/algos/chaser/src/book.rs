@@ -109,8 +109,8 @@ fn cancel_answer_hides_fills(venue: &str) -> bool {
     venue.starts_with("binance") || venue == "asterdex"
 }
 /// Venues whose engines plan a symbol-routed cancel of an order they hold no row for,
-/// naming only that id. Binance, GRVT, Paradex and Phemex refuse that form, and OKX and
-/// others never answer it, which leaves the engine's order lock held: they get it by id.
+/// naming only that id. Elsewhere it goes by id: Paradex cancels that; Binance, GRVT,
+/// Phemex and OKX refuse it unsent, so the order is reported, never cancelled.
 pub fn cancels_lost_rows_by_symbol(venue: &str) -> bool {
     venue.starts_with("bybit")
         || venue.starts_with("hyperliquid")
@@ -1103,15 +1103,13 @@ impl ChaserBook {
             .map(|order| order.id.clone())
             .collect();
         // A split order's part whose row a snapshot dropped may still rest: replacing
-        // around it could overfill. Venues that track fills drop filled rows unseen.
-        if !fill_tracked {
-            to_cancel.extend(
-                chase
-                    .current()
-                    .into_iter()
-                    .filter(|id| self.store().order(id).is_none() && !self.known_closed(chase, id)),
-            );
-        }
+        // around it could overfill. A filled one is answered as gone or refused.
+        to_cancel.extend(
+            chase
+                .current()
+                .into_iter()
+                .filter(|id| self.store().order(id).is_none() && !self.known_closed(chase, id)),
+        );
         if !to_cancel.is_empty() {
             self.log(chase, "cancelling orders");
             for (ids, error) in self.cancel(&chase.options.symbol, &to_cancel).await {
@@ -1133,7 +1131,16 @@ impl ChaserBook {
                     .any(|phrase| message.contains(phrase));
                 let finished_meanwhile = ids.iter().all(|id| self.known_closed(chase, id));
                 if !(fill_tracked && filled_or_gone) && !finished_meanwhile {
-                    self.error("The chase stopped because its orders couldn’t be cancelled. Check your open orders.");
+                    // A lost row most often filled: the completion reads its fills and says
+                    // which, filled or still open, without sending its cancel again.
+                    if ids.iter().all(|id| self.store().order(id).is_none()) {
+                        for id in &ids {
+                            chase.note_cancel_refused(id, &chase.options.symbol, error.clone());
+                            chase.drop_current(id);
+                        }
+                    } else {
+                        self.error("The chase stopped because its orders couldn’t be cancelled. Check your open orders.");
+                    }
                     chase.mark_complete("Failed to cancel orders");
                     return Ok(());
                 }

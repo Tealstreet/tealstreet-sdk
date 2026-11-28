@@ -428,7 +428,9 @@ async fn a_fill_tracked_requote_cancels_a_resting_lost_part_before_replacing() {
             port.without_symbol_cancel();
             accept_with_fills(&port, Ok("[]"));
             place_split(&port);
-            venue_refuses_unlisted(&port, false);
+            if venue == "grvt" {
+                venue_refuses_unlisted(&port, false);
+            }
             let (_factory, _cx) = start(&port, BUY_ONE);
             settle(1100).await;
             port.store
@@ -441,6 +443,22 @@ async fn a_fill_tracked_requote_cancels_a_resting_lost_part_before_replacing() {
                 cancelled(&port, "o2"),
                 "{venue}: {:?}",
                 port.commands.borrow()
+            );
+            let commands = port.commands.borrow();
+            let o2_cancel = commands.iter().position(|command| {
+                matches!(command, Command::CancelOrdersWithSymbols { orders, .. } if orders[0].id == "o2")
+                    || matches!(command, Command::CancelOrders { ids, .. } if ids == &["o2".to_string()])
+            });
+            let replacement = commands
+                .iter()
+                .enumerate()
+                .filter(|(_, command)| matches!(command, Command::PlaceOrders { .. }))
+                .nth(1)
+                .map(|(index, _)| index);
+            drop(commands);
+            assert!(
+                replacement.is_none_or(|replacement| o2_cancel.is_some_and(|o2| o2 < replacement)),
+                "{venue}: replaced around o2"
             );
             if venue == "grvt" {
                 assert_eq!(port.placements().len(), 1, "{venue}: no replacement");
