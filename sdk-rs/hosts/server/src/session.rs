@@ -385,12 +385,14 @@ impl Session {
         self.taken_over.clone()
     }
 
-    /// Any frame from the browser: its sockets' signs are still being heard.
+    /// Any frame from the browser: its sockets' signs are still being heard,
+    /// and the algo outcomes sent before it arrived.
     pub fn heard(&self) {
         for joined in self.joined.values() {
             if let Some(link) = &joined.account.link {
                 link.heard(self.socket);
             }
+            joined.account.running.heard(self.socket);
         }
     }
 
@@ -1799,7 +1801,9 @@ impl Session {
         match self.client(&account, out.clone(), interval).await {
             Ok(client) => {
                 if let Some(algos) = &account.algos {
-                    let _ = algos.send(crate::algos::AlgoInput::Joined);
+                    let _ = algos.send(crate::algos::AlgoInput::Joined {
+                        socket: self.socket,
+                    });
                 }
                 self.joined.insert(
                     name.clone(),
@@ -5356,7 +5360,9 @@ mod tests {
                         .algos
                         .as_ref()
                         .unwrap()
-                        .send(crate::algos::AlgoInput::Joined)
+                        .send(crate::algos::AlgoInput::Joined {
+                            socket: session.socket,
+                        })
                         .unwrap();
                 };
                 joined();
@@ -5661,7 +5667,9 @@ mod tests {
                         .count()
                 };
                 assert_eq!(errors(), 1, "the new error went straight to the new socket");
-                algos.send(crate::algos::AlgoInput::Joined).unwrap();
+                algos
+                    .send(crate::algos::AlgoInput::Joined { socket: 8 })
+                    .unwrap();
                 settle().await;
                 assert_eq!(
                     errors(),

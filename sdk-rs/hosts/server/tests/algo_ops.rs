@@ -141,6 +141,7 @@ struct Algos {
     owner: Arc<safe_cex_exchange_server::twap_owner::Binding>,
     /// The sockets holding the account: none while the device is away.
     live: Arc<Mutex<Vec<u64>>>,
+    running: Arc<algos::Running>,
 }
 
 impl Algos {
@@ -203,6 +204,7 @@ impl Algos {
         let (inbox, inbox_rx) = mpsc::unbounded_channel();
         let live = Arc::new(Mutex::new(vec![1]));
         let holders = live.clone();
+        let running = Arc::new(algos::Running::default());
         tokio::task::spawn_local(algos::run(
             handle,
             1,
@@ -230,7 +232,7 @@ impl Algos {
             None,
             PlacedSymbols::default(),
             Arc::new(AtomicBool::new(true)),
-            Default::default(),
+            running.clone(),
             owner.clone(),
             inbox_rx,
         ));
@@ -244,6 +246,7 @@ impl Algos {
             commands,
             owner,
             live,
+            running,
         }
     }
 
@@ -816,7 +819,7 @@ async fn a_joining_socket_sees_the_running_chases_again() {
             algos
                 .next("frame", |data| !active_chasers(data).is_empty())
                 .await;
-            algos.inbox.send(AlgoInput::Joined).unwrap();
+            algos.inbox.send(AlgoInput::Joined { socket: 1 }).unwrap();
             let store = algos
                 .next("frame", |data| !active_chasers(data).is_empty())
                 .await;
@@ -972,12 +975,36 @@ async fn a_chase_that_ended_while_the_device_was_away_is_replayed_to_its_next_so
                 "no socket held the account: {:?}",
                 algos.seen
             );
-            *algos.live.lock().unwrap() = vec![2];
-            algos.inbox.send(AlgoInput::Joined).unwrap();
+            let replays = |algos: &Algos| {
+                algos
+                    .seen
+                    .iter()
+                    .filter(|d| d["op"] == "chaser:complete")
+                    .count()
+            };
+            let join = |algos: &mut Algos, socket| {
+                *algos.live.lock().unwrap() = vec![socket];
+                algos.inbox.send(AlgoInput::Joined { socket }).unwrap();
+            };
+            join(&mut algos, 2);
             let end = algos.next("chaser:complete", |_| true).await;
             let event = first(&end["data"]);
             assert_eq!(event["id"], id);
             assert_eq!(event["replayed"], true);
+            // Socket 2 died before sending anything: the next socket is owed it too.
+            join(&mut algos, 3);
+            algos.next("chaser:complete", |_| true).await;
+            // Then a frame from socket 3 proves it arrived: later sockets are told nothing.
+            algos.running.heard(3);
+            join(&mut algos, 4);
+            algos.inbox.send(AlgoInput::Joined { socket: 4 }).unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            while let Ok(text) = algos.out.try_recv() {
+                algos
+                    .seen
+                    .push(serde_json::from_str::<Value>(&text).unwrap()["d"].clone());
+            }
+            assert_eq!(replays(&algos), 2, "{:?}", algos.seen);
         })
         .await;
 }

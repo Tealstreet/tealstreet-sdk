@@ -34,7 +34,7 @@ pub enum AlgoInput {
         action: Option<Box<crate::order_actions::NukeReceipt>>,
     },
     /// A socket joined (a resume or another tab): resend the algo store rows.
-    Joined,
+    Joined { socket: u64 },
     /// Revoke local scheduling without canceling exchange orders or replaying work.
     RouterFence { stopped: StopNotice },
     /// The account is going away: settle algos, then dispose the engine.
@@ -143,6 +143,10 @@ pub struct Running {
     lease: OnceLock<crate::router_lease::Permit>,
     lease_parked: AtomicBool,
     restores: OnceLock<crate::interruption::RestoreGuard>,
+    /// When each socket holding the account last sent a frame: DELEGATED has no
+    /// signing link to prove its outcomes arrived.
+    heard_by: Mutex<HashMap<u64, Instant>>,
+    unheard_budget: &'static UnheardBudget,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
 }
@@ -158,9 +162,37 @@ impl Running {
             lease: OnceLock::new(),
             lease_parked: AtomicBool::new(false),
             restores: OnceLock::new(),
+            heard_by: Mutex::default(),
+            unheard_budget: &UNHEARD,
             #[cfg(all(test, feature = "delegated-order-frames"))]
             nuke_read_pause: Mutex::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_unheard_budget(mut self, cap: usize) -> (Self, &'static UnheardBudget) {
+        let budget = Box::leak(Box::new(UnheardBudget::new(cap)));
+        self.unheard_budget = budget;
+        (self, budget)
+    }
+
+    /// Any frame from `socket`: whatever was sent to it before has arrived.
+    pub fn heard(&self, socket: u64) {
+        let mut heard_by = self.heard_by.lock().unwrap();
+        heard_by.insert(socket, Instant::now());
+        if heard_by.len() > HEARD_SOCKETS
+            && let Some(oldest) = heard_by.iter().min_by_key(|(_, at)| **at).map(|(id, _)| *id)
+        {
+            heard_by.remove(&oldest);
+        }
+    }
+
+    fn heard_since(&self, socket: u64, sent: Instant) -> bool {
+        self.heard_by
+            .lock()
+            .unwrap()
+            .get(&socket)
+            .is_some_and(|at| *at > sent)
     }
 
     #[cfg(all(test, feature = "delegated-order-frames"))]
@@ -271,13 +303,65 @@ impl Default for Running {
 /// How often the algo host recounts its chases and TWAPs: a chase ends on its own task.
 const RECOUNT_EVERY: Duration = Duration::from_millis(250);
 
-/// Errors kept for a browser that may not have seen them, oldest dropped first.
-const UNHEARD_ERRORS: usize = 32;
-/// Two resume windows: later, no socket that missed it can still come back.
-const UNHEARD_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+/// Outcomes one account keeps for a browser that may not have seen them, oldest dropped first.
+const UNHEARD_PER_ACCOUNT: usize = 32;
+/// Outcomes kept across every account on the box. Past it an account replaces its
+/// own oldest instead of growing, so the total passes it by at most one per account.
+const UNHEARD_TOTAL: usize = 4096;
+/// iOS suspends a backgrounded app for minutes to tens of minutes. A device that
+/// wakes within this still hears how its chase or TWAP ended, not that it was lost.
+const UNHEARD_TTL: Duration = Duration::from_secs(30 * 60);
+/// Sockets an account remembers hearing from, as the signing link does.
+const HEARD_SOCKETS: usize = 16;
+
+/// The box's kept outcomes, counted across accounts.
+pub(crate) struct UnheardBudget {
+    kept: AtomicUsize,
+    cap: usize,
+}
+
+impl UnheardBudget {
+    const fn new(cap: usize) -> Self {
+        Self {
+            kept: AtomicUsize::new(0),
+            cap,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept(&self) -> usize {
+        self.kept.load(Ordering::Relaxed)
+    }
+}
+
+static UNHEARD: UnheardBudget = UnheardBudget::new(UNHEARD_TOTAL);
+
+/// One kept outcome's place in the box's budget, freed when it is dropped.
+struct Counted(&'static UnheardBudget);
+
+impl Counted {
+    fn new(budget: &'static UnheardBudget) -> Self {
+        budget.kept.fetch_add(1, Ordering::Relaxed);
+        Self(budget)
+    }
+
+    /// The box was already at its cap without this one.
+    fn over_cap(&self) -> bool {
+        self.0.kept.load(Ordering::Relaxed) > self.0.cap
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.kept.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// An error someone may not have seen.
 struct Unheard {
+    /// When it happened: a replay never extends its life past `UNHEARD_TTL`.
+    at: Instant,
+    /// When it last went out, which a later frame on a told socket proves heard.
     sent: Instant,
     /// The sockets it went to, any of which can be dead and look live for 30s.
     told: Vec<u64>,
@@ -291,12 +375,21 @@ struct Unheard {
     retrying: Option<String>,
     /// A chase's end: kept past a dispose for the account's next init.
     end: bool,
+    counted: Counted,
+}
+
+/// Keeps `entry`, dropping this account's oldest at its cap or at the box's.
+fn keep(unheard: &mut VecDeque<Unheard>, entry: Unheard) {
+    if unheard.len() >= UNHEARD_PER_ACCOUNT || entry.counted.over_cap() {
+        unheard.pop_front();
+    }
+    unheard.push_back(entry);
 }
 
 /// Whether `kept` may still be unheard: it is young enough, and some socket it
 /// went to has sent no frame since.
 fn still_owed(kept: &Unheard, heard: impl Fn(u64, Instant) -> bool) -> bool {
-    kept.sent.elapsed() < UNHEARD_TTL
+    kept.at.elapsed() < UNHEARD_TTL
         && (kept.owed || !kept.told.iter().all(|socket| heard(*socket, kept.sent)))
 }
 
@@ -621,6 +714,7 @@ impl Port {
             self.signer
                 .as_ref()
                 .is_some_and(|signer| signer.heard_since(socket, sent))
+                || self.running.heard_since(socket, sent)
         })
     }
 
@@ -634,23 +728,24 @@ impl Port {
     ) {
         let mut unheard = self.unheard.borrow_mut();
         unheard.retain(|error| self.still_unheard(error));
-        if unheard.len() == UNHEARD_ERRORS {
-            unheard.pop_front();
-        }
-        unheard.push_back(Unheard {
-            sent: Instant::now(),
+        let now = Instant::now();
+        let entry = Unheard {
+            at: now,
+            sent: now,
             owed: holding.parked || holding.live.is_empty(),
             told: holding.live,
             error,
             frame,
             retrying,
             end,
-        });
+            counted: Counted::new(self.running.unheard_budget),
+        };
+        keep(&mut unheard, entry);
     }
 
-    /// The errors no frame followed, once.
-    /// At a dispose with no browser: the unheard errors' messages and chase ends' frames.
-    fn take_unheard_for_dispose(&self) -> (Vec<String>, Vec<String>) {
+    /// At a dispose or fence with no browser: the unheard errors as one notice,
+    /// and the chase ends' frames.
+    fn take_unheard_for_dispose(&self) -> (Option<Notice>, Vec<String>) {
         let mut errors = Vec::new();
         let mut ends = Vec::new();
         for kept in self.unheard.borrow_mut().drain(..) {
@@ -658,30 +753,19 @@ impl Port {
                 continue;
             }
             match kept.error {
-                Some(error) => errors.push(error),
+                Some(error) => errors.push(serde_json::from_str(&error).unwrap_or(error)),
                 None if kept.end => ends.push(kept.frame),
                 None => {}
             }
         }
-        (errors, ends)
+        (errors_notice(errors), ends)
     }
 
-    fn take_unheard(&self) -> Vec<String> {
-        self.unheard
-            .borrow_mut()
-            .drain(..)
-            .filter(|error| self.still_unheard(error))
-            .filter_map(|error| error.error)
-            .collect()
-    }
-
-    /// For a joining socket: the unheard errors it was not sent. Each stays kept
-    /// until a frame follows it there, since this socket may be dying too.
-    fn take_for_join(&self) -> Vec<String> {
-        let Some(signer) = &self.signer else {
-            return self.take_unheard();
-        };
-        let joining = signer.socket();
+    /// For a joining socket: the outcomes it was not sent. Each stays kept until a
+    /// frame follows it there, since this socket may be dying too.
+    fn take_for_join(&self, socket: u64) -> Vec<String> {
+        // DELEGATED has no signing link to name the joining socket.
+        let joining = self.signer.as_ref().map_or(socket, |signer| signer.socket());
         let holding = (self.broadcast)(None);
         let mut unheard = self.unheard.borrow_mut();
         unheard.retain(|error| self.still_unheard(error));
@@ -1147,8 +1231,12 @@ pub(crate) async fn run_with_identity(
                     let paused = twap.active_twaps(&name);
                     // No cancellation cleanup: already-dispatched orders may still rest or fill.
                     scope.dispose();
-                    let kept: Kept = "The server connection expired: chases stopped and TWAPs paused without cancelling existing orders. Check your open orders before restarting them.".into();
+                    let mut kept: Kept = "The server connection expired: chases stopped and TWAPs paused without cancelling existing orders. Check your open orders before restarting them.".into();
                     for frame in kept.frames(&name) { (port.broadcast)(Some(frame)); }
+                    // Outcomes from before the fence are still owed to the next init, as at a dispose.
+                    let (errors, ends) = port.take_unheard_for_dispose();
+                    kept.notices.extend(errors);
+                    kept.ends = ends;
                     handle.store_algos(&Vec::<safe_cex_chaser::ActiveChaser>::new(), &paused);
                     handle.flush_store_frames().await;
                     stopped(kept);
@@ -1427,10 +1515,10 @@ pub(crate) async fn run_with_identity(
                 }
                 // Chases and TWAPs run on through a socket drop, until the
                 // resume window expires (Dispose) or the browser is back.
-                Some(AlgoInput::Joined) => {
+                Some(AlgoInput::Joined { socket }) => {
                     publish();
                     // What it stopped for while the browser was gone, once.
-                    for frame in port.take_for_join() {
+                    for frame in port.take_for_join(socket) {
                         crate::state::Log::info(&format!("algo notice replayed {name}: {frame}"));
                         (port.emit)(frame);
                     }
@@ -1461,14 +1549,7 @@ pub(crate) async fn run_with_identity(
     let stop_notices = |may_rest| stop_notices(&chasers, &twaps, &port.store(), reason, may_rest);
     let (stopped_notices, unsettled_notices) = (stop_notices(false), stop_notices(true));
     // Kept for the next init only when no browser is there to be sent them.
-    let unheard_notices = || -> (Option<Notice>, Vec<String>) {
-        let (errors, ends) = port.take_unheard_for_dispose();
-        let errors = errors
-            .into_iter()
-            .map(|data| serde_json::from_str(&data).unwrap_or(data))
-            .collect();
-        (errors_notice(errors), ends)
-    };
+    let unheard_notices = || port.take_unheard_for_dispose();
     let mut kept = Kept::default();
     match &stopped {
         Some(stopped) => {
@@ -1687,6 +1768,7 @@ mod tests {
         let kept = |op: &str, message: &str| {
             let data = serde_json::to_string(message).unwrap();
             Unheard {
+                at: Instant::now(),
                 sent: Instant::now(),
                 told: Vec::new(),
                 owed: true,
@@ -1694,6 +1776,7 @@ mod tests {
                 frame: data.clone(),
                 retrying: retrying_of(op, &data),
                 end: false,
+                counted: Counted::new(&UNHEARD),
             }
         };
         // The chaser's own retry warning (book.rs), so the prefix parser is pinned to real copy.
@@ -1723,16 +1806,70 @@ mod tests {
         assert_eq!(unheard.len(), 1, "the chase's end stays");
     }
 
-    fn kept_for(age: Duration) -> Unheard {
+    fn kept_in(budget: &'static UnheardBudget, age: Duration, frame: &str) -> Unheard {
+        let at = Instant::now().checked_sub(age).expect("uptime");
         Unheard {
-            sent: Instant::now().checked_sub(age).expect("uptime"),
+            at,
+            sent: at,
             told: Vec::new(),
             owed: true,
             error: None,
-            frame: r#"{"t":"msg"}"#.into(),
+            frame: frame.into(),
             retrying: None,
             end: true,
+            counted: Counted::new(budget),
         }
+    }
+
+    fn kept_for(age: Duration) -> Unheard {
+        kept_in(&UNHEARD, age, r#"{"t":"msg"}"#)
+    }
+
+    fn budget(cap: usize) -> &'static UnheardBudget {
+        Box::leak(Box::new(UnheardBudget::new(cap)))
+    }
+
+    #[test]
+    fn a_replay_does_not_extend_an_outcome_past_its_ttl() {
+        let mut replayed = kept_for(UNHEARD_TTL + Duration::from_secs(1));
+        replayed.sent = Instant::now();
+        assert!(!still_owed(&replayed, |_, _| false));
+    }
+
+    #[test]
+    fn an_account_keeps_its_newest_outcomes_up_to_its_cap() {
+        let budget = budget(usize::MAX);
+        let mut unheard = VecDeque::new();
+        for i in 0..UNHEARD_PER_ACCOUNT + 3 {
+            keep(&mut unheard, kept_in(budget, Duration::ZERO, &i.to_string()));
+        }
+        assert_eq!(unheard.len(), UNHEARD_PER_ACCOUNT);
+        assert_eq!(unheard.front().unwrap().frame, "3", "the oldest went first");
+        assert_eq!(budget.kept(), UNHEARD_PER_ACCOUNT, "each dropped one is freed");
+        drop(unheard);
+        assert_eq!(budget.kept(), 0);
+    }
+
+    #[test]
+    fn at_the_box_cap_an_account_replaces_its_oldest_instead_of_growing() {
+        let budget = budget(3);
+        let (mut a, mut b, mut c) = (VecDeque::new(), VecDeque::new(), VecDeque::new());
+        for frame in ["a1", "a2", "a3"] {
+            keep(&mut a, kept_in(budget, Duration::ZERO, frame));
+        }
+        keep(&mut a, kept_in(budget, Duration::ZERO, "a4"));
+        let frames = |log: &VecDeque<Unheard>| log.iter().map(|kept| kept.frame.clone()).collect::<Vec<_>>();
+        assert_eq!(frames(&a), ["a2", "a3", "a4"]);
+        assert_eq!(budget.kept(), 3);
+        // An account holding none still keeps its newest: past the cap by one per account.
+        keep(&mut b, kept_in(budget, Duration::ZERO, "b1"));
+        keep(&mut b, kept_in(budget, Duration::ZERO, "b2"));
+        assert_eq!(frames(&b), ["b2"]);
+        assert_eq!(budget.kept(), 4);
+        drop(a);
+        keep(&mut c, kept_in(budget, Duration::ZERO, "c1"));
+        keep(&mut c, kept_in(budget, Duration::ZERO, "c2"));
+        assert_eq!(frames(&c), ["c1", "c2"], "under the cap again, an account grows");
     }
 
     /// iOS suspends a backgrounded app for minutes: Sam's chase filled during a

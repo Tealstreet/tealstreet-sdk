@@ -4699,6 +4699,78 @@ pub(crate) mod tests {
         account
     }
 
+    /// An account whose algo host kept one algo error no frame followed, counted in
+    /// its own budget, and how it ends.
+    async fn ends_with_an_unheard_error(
+        end: impl FnOnce(crate::algos::StopNotice) -> crate::algos::AlgoInput,
+    ) -> (usize, Option<crate::algos::Kept>) {
+        let (running, budget) = crate::algos::Running::default().with_unheard_budget(64);
+        let link = SignerLink::new(7, Arc::new(|_| true));
+        let (account, inbox) =
+            held_account_on(Idle, Some(link.clone()), String::new(), Arc::new(running));
+        let account = run_algos(account, link, inbox);
+        let settle = || tokio::time::sleep(Duration::from_millis(200));
+        settle().await;
+        let algos = account.algos.as_ref().unwrap();
+        algos
+            .send(crate::algos::AlgoInput::Op {
+                op: "chaser:start".into(),
+                data: "not a chase".into(),
+                origin: "test".into(),
+                twap_owner: account.twap_owner.snapshot(),
+                action: None,
+            })
+            .unwrap();
+        settle().await;
+        let kept_before = budget.kept();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tx = Mutex::new(Some(tx));
+        algos
+            .send(end(Box::new(move |kept| {
+                if let Some(tx) = tx.lock().unwrap().take() {
+                    let _ = tx.send(kept);
+                }
+            })))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while budget.kept() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the account's kept outcomes are freed once its algo host ends");
+        (kept_before, rx.await.ok())
+    }
+
+    #[tokio::test]
+    async fn a_disposed_or_fenced_account_frees_its_unheard_outcomes() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dispose = |stopped| crate::algos::AlgoInput::Dispose {
+                    reason: "no browser".into(),
+                    stopped,
+                    server_stopped: None,
+                };
+                // A live browser: nothing is kept past the dispose.
+                let (kept, notice) = ends_with_an_unheard_error(|_| dispose(None)).await;
+                assert_eq!((kept, notice), (1, None));
+                // No browser: the error moves to the next init's notice.
+                let (kept, notice) = ends_with_an_unheard_error(|stopped| dispose(Some(stopped))).await;
+                assert_eq!(kept, 1);
+                assert_eq!(notice.expect("kept for the next init").notices.len(), 1);
+                // A router fence keeps it after its own notice, as a dispose does.
+                let (kept, notice) = ends_with_an_unheard_error(|stopped| {
+                    crate::algos::AlgoInput::RouterFence { stopped }
+                })
+                .await;
+                assert_eq!(kept, 1);
+                let notices = notice.expect("the fence's notice").notices;
+                assert_eq!(notices.len(), 2, "{notices:?}");
+                assert!(notices[0].text.starts_with("The server connection expired"));
+            })
+            .await;
+    }
+
     /// Another live socket holding `account`, which then signs through it.
     pub(crate) fn hold_live(account: &Account, id: u64, outbox: Outbox) {
         account.hold(
