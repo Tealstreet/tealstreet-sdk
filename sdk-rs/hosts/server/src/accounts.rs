@@ -807,8 +807,8 @@ impl InitAuthority {
 struct InitAttempt<'a> {
     pending: &'a PendingInits,
     bars: &'a Mutex<DelegatedBars>,
-    /// A DELEGATED claim: the bar this init's choice saw at its start (`None`: no bar).
-    /// It lifts only that bar; one set after it began is a newer choice and wins.
+    /// A DELEGATED claim: the bar its `ProbePermit` saw on arrival (`None`: no bar).
+    /// It lifts only that bar; one set after it arrived is a newer choice and wins.
     claim: Option<Option<tokio::time::Instant>>,
     key: (String, String),
     authority: InitAuthority,
@@ -852,6 +852,7 @@ impl InitAttempt<'_> {
         }
         if account.delegated().is_some() {
             self.check_delegated_bar()?;
+            self.lift_delegated_bar();
         }
         let replaced = accounts.insert(self.key.clone(), account.clone());
         self.forget(&mut pending);
@@ -867,14 +868,20 @@ impl InitAttempt<'_> {
         let mut bars = self.bars.lock().unwrap();
         let now = tokio::time::Instant::now();
         bars.retain(|_, until| *until > now);
-        let Some(until) = bars.get(&self.key).copied() else {
-            return Ok(());
-        };
-        if self.claim == Some(Some(until)) {
-            bars.remove(&self.key);
-            return Ok(());
+        match bars.get(&self.key) {
+            Some(until) if self.claim != Some(Some(*until)) => Err(DELEGATED_RELEASED.into()),
+            _ => Ok(()),
         }
-        Err(DELEGATED_RELEASED.into())
+    }
+
+    /// Removes the bar this claim saw, once its DELEGATED mode is actually established.
+    fn lift_delegated_bar(&self) {
+        let mut bars = self.bars.lock().unwrap();
+        if let Some(seen) = self.claim.flatten()
+            && bars.get(&self.key) == Some(&seen)
+        {
+            bars.remove(&self.key);
+        }
     }
 }
 
@@ -1828,10 +1835,10 @@ impl Registry {
         if apply.is_some() {
             attempt.authority.admission_expires_at = token.as_ref().map(|(_, expiry)| *expiry);
         }
-        if delegated && init.claim_delegated == Some(true) {
-            attempt.claim = Some(self.delegated_bar(&attempt.key));
-        }
         if let Some(proof) = proof {
+            if delegated {
+                attempt.claim = proof.claim;
+            }
             proof
                 .check(user, init)
                 .map_err(|_| "Account verification expired".to_owned())?;
@@ -1890,13 +1897,11 @@ impl Registry {
                             return Err("Signer registration changed during verification".into());
                         }
                     }
-                    if !delegated
-                        && init.release_delegated == Some(true)
-                        && account.delegated().is_some()
-                    {
+                    if !delegated && init.release_delegated == Some(true) {
                         attempt.authority.check_admission()?;
-                        self.release_delegated(&account, holder, outbox.clone())?;
-                        break 'existing;
+                        if self.release_delegated(&account, holder, outbox.clone())? {
+                            break 'existing;
+                        }
                     }
                     if delegated && account.delegated().is_none() {
                         let resident = match setup {
@@ -1915,21 +1920,25 @@ impl Registry {
                         {
                             return Err("Account is retiring; account not attached".into());
                         }
-                        {
+                        // One step under the accounts lock with a release's mode decision, so
+                        // an upgrade cannot land after a release read this account as COSIGNED.
+                        let upgraded = {
                             let _accounts = self.accounts.lock().unwrap();
                             attempt.check_delegated_bar()?;
-                        }
-                        let upgraded =
-                            match (public, attempt.authority.proved_registration.as_deref()) {
-                                (Some(proof), _) => account
-                                    .signing
-                                    .upgrade_proven(resident, Some(&proof.public)),
-                                (None, Some(public)) => {
-                                    account.signing.upgrade_proven(resident, Some(public))
+                            let upgraded =
+                                match (public, attempt.authority.proved_registration.as_deref()) {
+                                    (Some(proof), _) => account
+                                        .signing
+                                        .upgrade_proven(resident, Some(&proof.public)),
+                                    (None, Some(public)) => {
+                                        account.signing.upgrade_proven(resident, Some(public))
+                                    }
+                                    (None, None) => account.signing.upgrade(resident),
                                 }
-                                (None, None) => account.signing.upgrade(resident),
-                            }
-                            .map_err(|reason| reason.reason().to_owned())?;
+                                .map_err(|reason| reason.reason().to_owned())?;
+                            attempt.lift_delegated_bar();
+                            upgraded
+                        };
                         if upgraded {
                             account.broadcast_signing_mode();
                         }
@@ -2788,12 +2797,13 @@ impl Registry {
     /// Resting venue orders stay; the caller then builds the account as COSIGNED.
     /// `stop` revokes the key unless a successor already holds the same resident. Every live
     /// holder hears the algo finals; every other confirmed registration is told it was released.
+    /// `Ok(false)`: the account holds no DELEGATED key, so the join attaches as usual.
     fn release_delegated(
         &self,
         account: &Arc<Account>,
         holder: u64,
         outbox: Outbox,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         const CHANGED: &str = "The account registration changed; account not attached";
         let key = (account.user.clone(), account.registry_name().to_owned());
         {
@@ -2805,6 +2815,9 @@ impl Registry {
                 .is_some_and(|current| Arc::ptr_eq(current, account))
             {
                 return Err(CHANGED.into());
+            }
+            if account.delegated().is_none() {
+                return Ok(false);
             }
             let until = tokio::time::Instant::now() + retention::DELEGATED_RETENTION;
             self.delegated_bars
@@ -2820,7 +2833,9 @@ impl Registry {
             .unwrap()
             .confirmed
             .iter()
-            .filter(|((id, _), _)| *id != holder)
+            .filter(|((id, _), (requested, _, _))| {
+                *id != holder && *requested == crate::envelope::AccountSigningMode::Delegated
+            })
             .map(|((_, label), (_, out, instance))| (label.clone(), out.clone(), instance.clone()))
             .collect();
         let mut told = account.live_outboxes();
@@ -2846,7 +2861,7 @@ impl Registry {
         if self.accounts.lock().unwrap().contains_key(&key) {
             return Err(CHANGED.into());
         }
-        Ok(())
+        Ok(true)
     }
 
     #[cfg(test)]

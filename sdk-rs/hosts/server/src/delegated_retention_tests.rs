@@ -1905,26 +1905,71 @@ async fn a_released_account_is_not_quietly_upgraded_back_to_delegated() {
                 "a quiet join leaves the bar in place"
             );
             // This harness never answers the Cosigned account's browser signatures, so the
-            // upgrade itself stays transiently Busy; what matters is that the claim passed the bar.
+            // in-place upgrade stays transiently Busy: a claim that set up no Delegated mode.
             let chosen = delegated_joined_as(&registry, &delegated_claim("registration-7"), 12)
                 .await
                 .map(|account| account.delegated().is_some());
             assert!(
                 matches!(
                     chosen,
-                    Ok(true)
-                        | Err(crate::delegated::probe::ProbeRefusal {
-                            transient: true,
-                            ..
-                        })
+                    Err(crate::delegated::probe::ProbeRefusal {
+                        transient: true,
+                        ..
+                    })
                 ),
-                "the explicit choice is past the bar: {chosen:?}"
+                "the explicit choice passes the bar but the upgrade is busy: {chosen:?}"
             );
             assert!(
-                !registry.delegated_barred("A", &delegated_reinit("phone")),
-                "an explicit Delegated choice lifts the bar for every device"
+                registry.delegated_barred("A", &delegated_reinit("phone")),
+                "a claim whose upgrade failed leaves the bar for every other device"
             );
             registry.dispose(&joined, Disposal::PageDisposed);
+            let chosen = delegated_joined_as(&registry, &delegated_claim("registration-7"), 13)
+                .await
+                .unwrap();
+            assert!(chosen.delegated().is_some(), "the explicit choice is Delegated");
+            assert!(
+                !registry.delegated_barred("A", &delegated_reinit("phone")),
+                "an established Delegated choice lifts the bar for every device"
+            );
+            registry.dispose(&chosen, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// Review B on #3844 (round 3): the proof can take seconds, and a Cosigned pick made
+// meanwhile is the newer choice, so the claim may lift only the bar it saw on arrival.
+#[tokio::test]
+async fn a_release_during_a_claims_proof_is_the_newer_choice_and_keeps_its_bar() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let claim = delegated_claim("phone");
+            let permit = registry.probe_permit("A", &claim).unwrap().verified_fixture(12);
+            registry.bar_for_test("A", &claim);
+            let joined = registry
+                .obtain_probed_join(
+                    "A",
+                    &claim,
+                    12,
+                    Some(("synthetic-valid-token".into(), u64::MAX)),
+                    Arc::new(|_| true),
+                    Some(DelegatedPair::new(
+                        claim.key.clone(),
+                        "synthetic-secret".into(),
+                        None,
+                    )),
+                    permit,
+                )
+                .await;
+            assert!(
+                joined.is_err(),
+                "no Delegated account over a newer release"
+            );
+            assert!(
+                registry.delegated_barred("A", &delegated_reinit("phone")),
+                "the newer release's bar stays"
+            );
         })
         .await;
 }
@@ -1950,10 +1995,34 @@ async fn a_release_tells_every_other_delegated_registration_and_bars_its_silent_
                 phone,
                 Some("phone"),
             );
+            let (tab, tab_frames) = capture();
+            resident_account.hold(
+                10,
+                Live {
+                    outbox: tab.clone(),
+                    token: None,
+                },
+            );
+            resident_account.confirm_signing_mode(
+                10,
+                &resident_account.name,
+                Cosigned,
+                tab,
+                Some("cosigned-tab"),
+            );
             frames.lock().unwrap().clear();
+            tab_frames.lock().unwrap().clear();
             let joined = verified_cosigned_join(&registry, &cosigned_join(true))
                 .await
                 .unwrap();
+            assert!(
+                !tab_frames
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|frame| frame["d"]["data"][1]["reason"] == "mode_released"),
+                "a Cosigned registration is never refused as a released Delegated one"
+            );
             let released: Vec<_> = frames
                 .lock()
                 .unwrap()
