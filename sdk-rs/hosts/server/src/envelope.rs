@@ -500,7 +500,7 @@ pub fn delegated_released(account_name: &str) -> String {
         account_name,
         "error",
         json!([
-            "Cosigned was chosen for this account on another device, so Delegated stopped here. Choose Delegated again to switch back.",
+            "Cosigned was chosen for this account in another tab or on another device, so Delegated stopped here. Choose Delegated again to switch back.",
             {
                 "forceToast": true,
                 "initRefused": true,

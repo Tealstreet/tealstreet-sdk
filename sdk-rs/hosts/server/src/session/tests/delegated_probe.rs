@@ -624,3 +624,34 @@ async fn a_released_account_refuses_any_quiet_delegated_init_but_an_explicit_cho
         "an explicit Delegated choice still proves and joins"
     );
 }
+
+// Review B on #3844 (round 4): a bar met after the proof (a release during it) used to reach
+// the client as a generic transient refusal. It is the same `mode_released` as on arrival.
+#[tokio::test]
+async fn a_release_during_the_proof_is_answered_mode_released() {
+    let f = fixture().await;
+    let (mut session, mut sent) = user_session(f.registry.clone(), "alice");
+    let mut results = session.take_verified();
+    let mut chosen = payload(&mut session, Some("fresh-registration"));
+    chosen.claim_delegated = Some(true);
+    session.init(chosen.clone()).await.unwrap();
+    let completed = tokio::time::timeout(Duration::from_secs(5), results.recv())
+        .await
+        .expect("probe settles")
+        .unwrap();
+    f.registry.bar_for_test("alice", &chosen);
+    while sent.try_recv().is_ok() {}
+    session.verification_completed(completed).await.unwrap();
+    let replies: Vec<Value> = std::iter::from_fn(|| sent.try_recv().ok())
+        .map(|text| serde_json::from_str::<Value>(&text).unwrap())
+        .collect();
+    assert!(
+        replies
+            .iter()
+            .any(|frame| frame["d"]["data"][1]["reason"] == "mode_released"
+                && frame["d"]["data"][1]["transient"] == false),
+        "{replies:?}"
+    );
+    assert!(!session.joined.contains_key("acct"));
+    session.close();
+}

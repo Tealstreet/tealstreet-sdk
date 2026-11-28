@@ -1784,6 +1784,16 @@ async fn a_release_from_a_stale_account_never_revokes_a_successor_sharing_the_re
                     shared.clone()
                 });
             assert!(!Arc::ptr_eq(&stale, &successor));
+            let (phone, frames) = capture();
+            successor.hold(
+                8,
+                Live {
+                    outbox: phone.clone(),
+                    token: None,
+                },
+            );
+            successor.confirm_signing_mode(8, &successor.name, Delegated, phone, Some("phone"));
+            frames.lock().unwrap().clear();
             let provider = successor.delegated().unwrap().provider();
             let key = KeyRef("primary.signing".into());
             assert!(
@@ -1794,6 +1804,16 @@ async fn a_release_from_a_stale_account_never_revokes_a_successor_sharing_the_re
             assert_eq!(
                 provider.can_sign(&key, Algorithm::HmacSha256),
                 Capability::Supported
+            );
+            // Review B (round 4): a stale release must not bar, or tell, the live successor.
+            assert!(!registry.delegated_barred("A", &delegated_reinit("phone")));
+            assert!(
+                !frames
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|frame| frame["d"]["data"][1]["reason"] == "mode_released"),
+                "the successor's device is never told Cosigned was chosen"
             );
             registry.dispose(&successor, Disposal::PageDisposed);
         })
@@ -1876,7 +1896,7 @@ async fn a_release_bars_a_parked_device_until_the_retention_window_lapses() {
             advance(retention::DELEGATED_RETENTION + Duration::from_secs(1)).await;
             assert!(
                 !registry.delegated_barred("A", &delegated_reinit("registration-7")),
-                "the bar lapses with the window a released device could return in"
+                "the bar lapses after the retention window; a device returning later may hand its key over again"
             );
             registry.dispose(&joined, Disposal::PageDisposed);
         })
@@ -1904,11 +1924,13 @@ async fn a_released_account_is_not_quietly_upgraded_back_to_delegated() {
                 registry.delegated_barred("A", &delegated_reinit("registration-7")),
                 "a quiet join leaves the bar in place"
             );
-            // This harness never answers the Cosigned account's browser signatures, so the
-            // in-place upgrade stays transiently Busy: a claim that set up no Delegated mode.
+            // An in-flight signature keeps the in-place upgrade transiently Busy: a claim
+            // that set up no Delegated mode.
+            let in_flight = joined.signing.hold_signing_for_test();
             let chosen = delegated_joined_as(&registry, &delegated_claim("registration-7"), 12)
                 .await
                 .map(|account| account.delegated().is_some());
+            drop(in_flight);
             assert!(
                 matches!(
                     chosen,
@@ -1927,7 +1949,10 @@ async fn a_released_account_is_not_quietly_upgraded_back_to_delegated() {
             let chosen = delegated_joined_as(&registry, &delegated_claim("registration-7"), 13)
                 .await
                 .unwrap();
-            assert!(chosen.delegated().is_some(), "the explicit choice is Delegated");
+            assert!(
+                chosen.delegated().is_some(),
+                "the explicit choice is Delegated"
+            );
             assert!(
                 !registry.delegated_barred("A", &delegated_reinit("phone")),
                 "an established Delegated choice lifts the bar for every device"
@@ -1945,7 +1970,10 @@ async fn a_release_during_a_claims_proof_is_the_newer_choice_and_keeps_its_bar()
         .run_until(async {
             let registry = tests::registry();
             let claim = delegated_claim("phone");
-            let permit = registry.probe_permit("A", &claim).unwrap().verified_fixture(12);
+            let permit = registry
+                .probe_permit("A", &claim)
+                .unwrap()
+                .verified_fixture(12);
             registry.bar_for_test("A", &claim);
             let joined = registry
                 .obtain_probed_join(
@@ -1962,10 +1990,7 @@ async fn a_release_during_a_claims_proof_is_the_newer_choice_and_keeps_its_bar()
                     permit,
                 )
                 .await;
-            assert!(
-                joined.is_err(),
-                "no Delegated account over a newer release"
-            );
+            assert!(joined.is_err(), "no Delegated account over a newer release");
             assert!(
                 registry.delegated_barred("A", &delegated_reinit("phone")),
                 "the newer release's bar stays"
@@ -2140,6 +2165,29 @@ async fn a_racing_release_and_plain_join_never_leave_a_delegated_key() {
             {
                 registry.dispose(&account, Disposal::PageDisposed);
             }
+        })
+        .await;
+}
+
+// Review B on #10541: the release stops TWAPs with no twap:complete, and the owner binding
+// survives the rebuild, so a device's saved copy would restart under Cosigned.
+#[tokio::test]
+async fn a_twap_the_release_stopped_is_never_restored_on_the_rebuilt_account() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (resident_account, _inbox) = resident(&registry, "A");
+            resident_account.running.refresh(
+                &[],
+                &[serde_json::json!({"id": "released-twap", "status": "running"})],
+                0,
+            );
+            let joined = verified_cosigned_join(&registry, &cosigned_join(true))
+                .await
+                .unwrap();
+            assert!(joined.running.released_twap("released-twap"));
+            assert!(!joined.running.released_twap("started-under-cosigned"));
+            registry.dispose(&joined, Disposal::PageDisposed);
         })
         .await;
 }

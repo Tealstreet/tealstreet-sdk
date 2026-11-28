@@ -271,8 +271,32 @@ pub struct Live {
 
 /// Accounts an explicit Cosigned choice released, by `(user, registry_name)`: owner, venue
 /// scope and key id, so no client instance id can slip past it. Each bar lapses with the
-/// DELEGATED retention window, the longest a released device could still return.
+/// DELEGATED retention window, as long as the box would have kept the key; a device that
+/// returns later than that can hand its key over again.
 type DelegatedBars = HashMap<(String, String), tokio::time::Instant>;
+
+/// The TWAP ids each release stopped, by the same key and deadline as its bar. A client's
+/// saved copy of one is never restored: the box answers it with `twap:complete`.
+pub(crate) type ReleasedTwaps = Arc<
+    Mutex<HashMap<(String, String), (tokio::time::Instant, std::collections::HashSet<String>)>>,
+>;
+
+/// One account's view of `ReleasedTwaps`.
+pub(crate) struct ReleasedTwapGuard {
+    released: ReleasedTwaps,
+    key: (String, String),
+}
+
+impl ReleasedTwapGuard {
+    pub(crate) fn contains(&self, twap: &str) -> bool {
+        let mut released = self.released.lock().unwrap();
+        let now = tokio::time::Instant::now();
+        released.retain(|_, (until, _)| *until > now);
+        released
+            .get(&self.key)
+            .is_some_and(|(_, twaps)| twaps.contains(twap))
+    }
+}
 
 type Confirmed = (
     crate::envelope::AccountSigningMode,
@@ -886,8 +910,7 @@ impl InitAttempt<'_> {
 }
 
 /// A DELEGATED join of an account an explicit Cosigned choice released.
-pub(crate) const DELEGATED_RELEASED: &str =
-    "Cosigned was chosen for this account on another device; choose Delegated again to switch back";
+pub(crate) const DELEGATED_RELEASED: &str = "Cosigned was chosen for this account in another tab or on another device; choose Delegated again to switch back";
 
 impl Drop for InitAttempt<'_> {
     fn drop(&mut self) {
@@ -911,6 +934,7 @@ pub struct Registry {
     /// Only an init carrying an explicit Delegated choice (`claimDelegated`) lifts one.
     /// Lock order: `accounts` before this.
     delegated_bars: Mutex<DelegatedBars>,
+    released_twaps: ReleasedTwaps,
     /// Resumable sessions still open, by resume id: a resume of one whose drop
     /// the server has not seen yet (no close frame) takes it over.
     open: Mutex<HashMap<String, OpenSession>>,
@@ -1322,6 +1346,7 @@ impl Registry {
             proof_queues: Default::default(),
             parked: Mutex::default(),
             delegated_bars: Mutex::default(),
+            released_twaps: ReleasedTwaps::default(),
             open: Mutex::default(),
             threads,
             ids: AtomicU64::new(1),
@@ -1923,7 +1948,13 @@ impl Registry {
                         // One step under the accounts lock with a release's mode decision, so
                         // an upgrade cannot land after a release read this account as COSIGNED.
                         let upgraded = {
-                            let _accounts = self.accounts.lock().unwrap();
+                            let accounts = self.accounts.lock().unwrap();
+                            if !accounts
+                                .get(&(account.user.clone(), account.registry_name().to_owned()))
+                                .is_some_and(|current| Arc::ptr_eq(current, &account))
+                            {
+                                return Err("Account is retiring; account not attached".into());
+                            }
                             attempt.check_delegated_bar()?;
                             let upgraded =
                                 match (public, attempt.authority.proved_registration.as_deref()) {
@@ -2255,6 +2286,7 @@ impl Registry {
             running.attach_lease(lease.clone());
         }
         running.attach_restores(self.interruptions.account(user, registry_name));
+        running.attach_released(self.released_twap_guard(user, registry_name));
         let algo_running = running.clone();
         let algo_identity = identity.clone();
         // A weak signer: the algo host must never extend the key owner's life.
@@ -2809,7 +2841,7 @@ impl Registry {
         {
             // One step with the currency check: a DELEGATED publish or upgrade that wins the
             // accounts lock first makes this release stale, and one that loses it sees the bar.
-            let accounts = self.accounts.lock().unwrap();
+            let mut accounts = self.accounts.lock().unwrap();
             if !accounts
                 .get(&key)
                 .is_some_and(|current| Arc::ptr_eq(current, account))
@@ -2824,6 +2856,21 @@ impl Registry {
                 .lock()
                 .unwrap()
                 .insert(key.clone(), until);
+            let twaps = account
+                .running
+                .jobs()
+                .0
+                .into_iter()
+                .filter(|job| job.kind == "twap");
+            let mut released = self.released_twaps.lock().unwrap();
+            let entry = released
+                .entry(key.clone())
+                .or_insert_with(|| (until, Default::default()));
+            entry.0 = until;
+            entry.1.extend(twaps.map(|job| job.id));
+            drop(released);
+            // In the same step: no join can attach to the released account and miss the notice.
+            accounts.remove(&key);
         }
         // Parked, retained and offline registrations hold no outbox; the bar refuses them
         // with `mode_released` when they return.
@@ -2862,6 +2909,13 @@ impl Registry {
             return Err(CHANGED.into());
         }
         Ok(true)
+    }
+
+    fn released_twap_guard(&self, user: &str, registry_name: &str) -> ReleasedTwapGuard {
+        ReleasedTwapGuard {
+            released: self.released_twaps.clone(),
+            key: (user.to_owned(), registry_name.to_owned()),
+        }
     }
 
     #[cfg(test)]
@@ -4145,6 +4199,9 @@ pub mod testing {
                 .interruptions
                 .account(&account.user, account.registry_name()),
         );
+        account
+            .running
+            .attach_released(registry.released_twap_guard(&account.user, account.registry_name()));
         if let Some(user) = registry.router_leases.get(&account.user) {
             account.running.attach_lease(user.permit());
         }

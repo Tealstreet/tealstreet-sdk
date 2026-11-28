@@ -636,6 +636,8 @@ impl Session {
                         )
                     } else if refusal.unavailable {
                         envelope::init_proof_unavailable(&completed.account_name)
+                    } else if refusal.released {
+                        envelope::delegated_released(&completed.account_name)
                     } else {
                         match refusal.transition {
                             Some(reason) => envelope::init_mode_transition_refused(

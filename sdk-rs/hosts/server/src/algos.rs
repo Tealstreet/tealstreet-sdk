@@ -143,6 +143,7 @@ pub struct Running {
     lease: OnceLock<crate::router_lease::Permit>,
     lease_parked: AtomicBool,
     restores: OnceLock<crate::interruption::RestoreGuard>,
+    released: OnceLock<crate::accounts::ReleasedTwapGuard>,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
 }
@@ -158,6 +159,7 @@ impl Running {
             lease: OnceLock::new(),
             lease_parked: AtomicBool::new(false),
             restores: OnceLock::new(),
+            released: OnceLock::new(),
             #[cfg(all(test, feature = "delegated-order-frames"))]
             nuke_read_pause: Mutex::default(),
         }
@@ -181,6 +183,15 @@ impl Running {
 
     pub(crate) fn attach_restores(&self, guard: crate::interruption::RestoreGuard) {
         let _ = self.restores.set(guard);
+    }
+    pub(crate) fn attach_released(&self, guard: crate::accounts::ReleasedTwapGuard) {
+        let _ = self.released.set(guard);
+    }
+    /// A TWAP an explicit Cosigned choice stopped on this account; no saved copy restores it.
+    pub(crate) fn released_twap(&self, twap: &str) -> bool {
+        self.released
+            .get()
+            .is_some_and(|guard| guard.contains(twap))
     }
     fn restore_epoch(&self) -> crate::interruption::RestoreEpoch {
         let lease = self
@@ -488,6 +499,19 @@ impl AccountPort for Port {
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         *self.handle.capabilities()
     }
+}
+
+/// Removes restore rows the release stopped; returns their ids.
+fn drop_released_restores(rows: &mut Vec<Value>, released: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut dropped = Vec::new();
+    rows.retain(|row| match row.get("id").and_then(Value::as_str) {
+        Some(id) if released(id) => {
+            dropped.push(id.to_owned());
+            false
+        }
+        _ => true,
+    });
+    dropped
 }
 
 /// An algo's reply as the worker posted it: `{op, data}` with `data` verbatim.
@@ -1195,6 +1219,11 @@ pub(crate) async fn run_with_identity(
                     }
                     let epoch = running.restore_epoch();
                     if op == "twap:state" && let Ok(mut rows) = serde_json::from_str::<Vec<Value>>(&data) {
+                        // A client's saved copy of a TWAP the release stopped ends here, so
+                        // every device forgets it rather than restarting it under Cosigned.
+                        for id in drop_released_restores(&mut rows, |id| running.released_twap(id)) {
+                            port.emit("twap:complete", serde_json::json!({"id": id, "end": "stopped"}).to_string());
+                        }
                         for row in &mut rows {
                             let pause = row.get("id").and_then(Value::as_str).is_some_and(|id|
                                 running.restores.get().is_some_and(|guard| guard.must_pause(id, epoch)));
@@ -1715,6 +1744,18 @@ mod tests {
         .unwrap();
         drop_superseded(&mut unheard, "error", &failed);
         assert_eq!(unheard.len(), 1, "the chase's end stays");
+    }
+
+    #[test]
+    fn a_released_twap_is_dropped_from_a_restore_and_reported() {
+        let mut rows = vec![
+            serde_json::json!({"id": "released", "state": {"status": "running"}}),
+            serde_json::json!({"id": "kept", "state": {"status": "running"}}),
+        ];
+        let dropped = drop_released_restores(&mut rows, |id| id == "released");
+        assert_eq!(dropped, ["released"]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "kept");
     }
 
     #[test]

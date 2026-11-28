@@ -665,6 +665,10 @@ impl Registry {
                         .unwrap_or_default();
                     return ProbeRefusal::settings(conflict);
                 }
+                // A bar met after the proof is the same answer as one met on arrival.
+                if error == crate::accounts::DELEGATED_RELEASED {
+                    return ProbeRefusal::RELEASED;
+                }
                 for reason in [
                     crate::envelope::ModeTransitionRefusal::Busy,
                     crate::envelope::ModeTransitionRefusal::Unavailable,
