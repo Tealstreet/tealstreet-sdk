@@ -139,6 +139,8 @@ struct Algos {
     pending_events: Vec<Value>,
     commands: Arc<Mutex<Vec<String>>>,
     owner: Arc<safe_cex_exchange_server::twap_owner::Binding>,
+    /// The sockets holding the account: none while the device is away.
+    live: Arc<Mutex<Vec<u64>>>,
 }
 
 impl Algos {
@@ -199,6 +201,8 @@ impl Algos {
             }
         });
         let (inbox, inbox_rx) = mpsc::unbounded_channel();
+        let live = Arc::new(Mutex::new(vec![1]));
+        let holders = live.clone();
         tokio::task::spawn_local(algos::run(
             handle,
             1,
@@ -214,11 +218,12 @@ impl Algos {
                 }
             }),
             Box::new(move |text| {
-                if let Some(text) = text {
+                let live = holders.lock().unwrap().clone();
+                if let Some(text) = text.filter(|_| !live.is_empty()) {
                     let _ = tx.send(text);
                 }
                 safe_cex_exchange_server::algos::Holding {
-                    live: vec![1],
+                    live,
                     parked: false,
                 }
             }),
@@ -238,6 +243,7 @@ impl Algos {
             pending_events: Vec::new(),
             commands,
             owner,
+            live,
         }
     }
 
@@ -937,6 +943,39 @@ async fn a_chase_that_ended_with_no_browser_is_kept_past_the_dispose() {
             let end: Value = serde_json::from_str(end).unwrap();
             assert_eq!(end["d"]["op"], "chaser:complete");
             let event = first(&end["d"]["data"]);
+            assert_eq!(event["id"], id);
+            assert_eq!(event["replayed"], true);
+        })
+        .await;
+}
+
+/// Mobile is DELEGATED, whose algo host has no signing link. The chase ended while
+/// the phone was suspended, holding no socket; the woken app's socket must hear it.
+#[tokio::test]
+async fn a_chase_that_ended_while_the_device_was_away_is_replayed_to_its_next_socket() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.op("chaser:start", web_chase(None));
+            let store = algos
+                .next("frame", |data| !active_chasers(data).is_empty())
+                .await;
+            let id = active_chasers(&store["data"])[0]["id"].clone();
+            algos.live.lock().unwrap().clear();
+            algos.op("chaser:terminate", id.clone());
+            algos
+                .next("frame", |data| active_chasers(data).is_empty())
+                .await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(
+                !algos.seen.iter().any(|d| d["op"] == "chaser:complete"),
+                "no socket held the account: {:?}",
+                algos.seen
+            );
+            *algos.live.lock().unwrap() = vec![2];
+            algos.inbox.send(AlgoInput::Joined).unwrap();
+            let end = algos.next("chaser:complete", |_| true).await;
+            let event = first(&end["data"]);
             assert_eq!(event["id"], id);
             assert_eq!(event["replayed"], true);
         })

@@ -293,6 +293,13 @@ struct Unheard {
     end: bool,
 }
 
+/// Whether `kept` may still be unheard: it is young enough, and some socket it
+/// went to has sent no frame since.
+fn still_owed(kept: &Unheard, heard: impl Fn(u64, Instant) -> bool) -> bool {
+    kept.sent.elapsed() < UNHEARD_TTL
+        && (kept.owed || !kept.told.iter().all(|socket| heard(*socket, kept.sent)))
+}
+
 /// A page that was away must not hear that a cancel is still retrying once
 /// its end is known.
 fn drop_superseded(unheard: &mut VecDeque<Unheard>, op: &str, data: &str) {
@@ -610,12 +617,11 @@ fn shutdown_result(deadline_passed: bool, errors_raised: bool) -> Value {
 
 impl Port {
     fn still_unheard(&self, error: &Unheard) -> bool {
-        let heard = |socket: &u64| {
+        still_owed(error, |socket, sent| {
             self.signer
                 .as_ref()
-                .is_some_and(|signer| signer.heard_since(*socket, error.sent))
-        };
-        error.sent.elapsed() < UNHEARD_TTL && (error.owed || !error.told.iter().all(heard))
+                .is_some_and(|signer| signer.heard_since(socket, sent))
+        })
     }
 
     fn keep_unheard(
@@ -1715,6 +1721,32 @@ mod tests {
         .unwrap();
         drop_superseded(&mut unheard, "error", &failed);
         assert_eq!(unheard.len(), 1, "the chase's end stays");
+    }
+
+    fn kept_for(age: Duration) -> Unheard {
+        Unheard {
+            sent: Instant::now().checked_sub(age).expect("uptime"),
+            told: Vec::new(),
+            owed: true,
+            error: None,
+            frame: r#"{"t":"msg"}"#.into(),
+            retrying: None,
+            end: true,
+        }
+    }
+
+    /// iOS suspends a backgrounded app for minutes: Sam's chase filled during a
+    /// 4-minute suspension, and the woken app read it as lost.
+    #[test]
+    fn an_outcome_kept_through_a_minutes_long_suspension_is_still_owed() {
+        let unheard = |_, _| false;
+        assert!(still_owed(&kept_for(Duration::from_secs(4 * 60)), unheard));
+        assert!(still_owed(&kept_for(Duration::from_secs(25 * 60)), unheard));
+        assert!(!still_owed(&kept_for(UNHEARD_TTL + Duration::from_secs(1)), unheard));
+        let mut told = kept_for(Duration::from_secs(4 * 60));
+        (told.owed, told.told) = (false, vec![2]);
+        assert!(still_owed(&told, unheard));
+        assert!(!still_owed(&told, |_, _| true), "a frame since proves it heard");
     }
 
     #[test]
