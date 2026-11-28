@@ -440,6 +440,24 @@ impl TwapBook {
         Ok(id)
     }
 
+    /// Every limit slice order a TWAP here still holds, ended or not.
+    pub fn limit_order_ids(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .flat_map(|entry| entry.instance.current_order_ids())
+            .collect()
+    }
+
+    /// Forget the slice orders `ended` proves terminal, and persist the change.
+    pub fn forget_ended_orders(&mut self, ended: impl Fn(&str) -> bool) -> Vec<TwapEffect> {
+        let mut effects = Vec::new();
+        for entry in &mut self.entries {
+            entry.instance.forget_ended(&ended);
+        }
+        self.settle(&mut effects);
+        effects
+    }
+
     /// Each managed TWAP's resting limit slices, for a report that cannot cancel them.
     pub fn resting_slices(&self) -> Vec<(String, OrderSide, Vec<LimitSlice>)> {
         self.managed_entries()

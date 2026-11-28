@@ -256,6 +256,21 @@ impl TwapInstance {
         self.report_unknown(effects);
     }
 
+    /// Drop the orders `ended` proves terminal: a slice seen filled or cancelled is never
+    /// cancelled or reported at the TWAP's end. True when any was dropped.
+    pub(crate) fn forget_ended(&mut self, ended: &dyn Fn(&str) -> bool) -> bool {
+        let before = self.current_order_ids().len();
+        for slice in &mut self.state.limit_slices {
+            slice.order_ids.retain(|id| !ended(id));
+        }
+        self.state
+            .limit_slices
+            .retain(|slice| !slice.order_ids.is_empty());
+        let dropped = self.current_order_ids().len() != before;
+        self.state_changed |= dropped;
+        dropped
+    }
+
     /// Direct limit orders this TWAP placed (`currentOrderIds`).
     pub fn current_order_ids(&self) -> Vec<String> {
         self.state

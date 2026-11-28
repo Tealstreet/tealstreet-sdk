@@ -175,19 +175,27 @@ restored TWAP still owns and cancels them, and a row in its last interval
 the last slice is placed: the TWAP stays `running` for that slice's interval and
 completes at its stated duration, then cancels what still rests.
 
-The factory sends one cancel for every slice the store does not show closed
-(a lost row still rests at the venue), in the venue's own form
-(`cancel_command`): a by-symbol cancel is never answered by OKX and refused by
-Binance. It is bounded by the chaser's answer bound and counted in
-`placements_settled`, so disposal and nuke wait for it, never forever.
+A slice that ends is forgotten when it ends: the factory subscribes to the
+account's changes and drops any slice order the store shows `Closed` or
+`Canceled`, so a normal finish with filled slices sends and says nothing, even
+after a snapshot has dropped their rows. It reads order status, not summed fills,
+because fill amounts are not in slice units on every venue.
 
-No refusal proves an order gone. Each venue's own not-found or already-filled
-codes are `Satisfied(Cancel)` in its code table (Bybit 110001/170213, OKX 51400,
-Hyperliquid's "never placed, already canceled, or filled"), so the cancel
-succeeds and nothing is said. Binance's -2011 is deliberately not one: its own
-comment says it is no proof. Every order a failed cancel did not cancel is
-toasted, naming it, read per order from the answer's elements: refused, or with
-the standard check-your-orders wording when unconfirmed. Never resent.
+At the end the factory cancels only slices not known to have ended. Rows the store
+lists go in one cancel in the venue's own form (`cancel_command`). A lost row (no
+store row, never seen ending) goes in its own by-symbol cancel: a by-id cancel
+naming it is refused whole before sending by Binance, Bybit, Hyperliquid and OKX,
+which would strand the resting slices beside it. Each cancel is bounded by the
+chaser's answer bound and counted in `placements_settled`, so disposal and nuke
+wait for it, never forever.
+
+No refusal proves an order gone. A venue's own not-found or already-filled answer
+makes its cancel succeed: Bybit 110001/170213 and OKX 51400 are `Satisfied(Cancel)`
+in their code tables, Hyperliquid treats "never placed, already canceled, or
+filled" as success, and Binance marks an ordinary order cancelled on -2011. Every
+order a failed cancel left uncancelled and not seen ending is toasted, naming it,
+per element: refused, or with the standard check-your-orders wording when
+unconfirmed. A lost row's refusal is always unconfirmed. Never resent.
 
 An Unknown halt still issues no write (#3355 above). Instead it names each
 resting slice by side, size, price and order id, as do a refused restore and an

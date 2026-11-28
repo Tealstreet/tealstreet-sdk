@@ -375,6 +375,16 @@ impl Inner {
             inner.rescheduled.notify_one();
             return;
         }
+        // Subscribed now, before any slice can fill, so no order frame is missed.
+        let mut changes = cx.port.subscribe();
+        let (watcher, watch_cx) = (inner.clone(), cx.clone());
+        cx.spawn(async move {
+            while let Some(change) = changes.recv().await {
+                if change.orders || !change.fills.is_empty() {
+                    Self::observe_slices(&watcher, &watch_cx);
+                }
+            }
+        });
         let (inner, cx) = (inner.clone(), cx.clone());
         cx.clone().spawn(async move {
             loop {
@@ -395,6 +405,30 @@ impl Inner {
                 }
             }
         });
+    }
+
+    /// A frame applied: forget every slice order the store now shows filled or cancelled.
+    /// Status, not summed fills: fill amounts are not in slice units on every venue, and
+    /// a wrong sum would leave a live slice unmanaged. A snapshot may later drop the row.
+    fn observe_slices(inner: &Rc<Self>, cx: &AlgoCx) {
+        let ended: Vec<String> = {
+            let store = cx.port.store();
+            inner
+                .book
+                .borrow()
+                .limit_order_ids()
+                .into_iter()
+                .filter(|id| store.order(id).is_some_and(ended))
+                .collect()
+        };
+        if ended.is_empty() {
+            return;
+        }
+        let effects = inner
+            .book
+            .borrow_mut()
+            .forget_ended_orders(|id| ended.iter().any(|ended| ended == id));
+        Self::run(inner, cx, effects);
     }
 
     /// The timer for `due_at` fired, so the book sees at least that time.
@@ -551,10 +585,11 @@ impl Inner {
         true
     }
 
-    /// One cancel, in the venue's own form, for every slice the store does not show
-    /// closed: a lost row still rests at the venue. No refusal proves an order gone (a
-    /// venue's not-found code is `Satisfied(Cancel)` in its table and succeeds), so every
-    /// order the answer did not cancel is told, per element. Bounded; never retried.
+    /// Cancel every slice not known to have ended. Rows the store lists go in one cancel in
+    /// the venue's form; a lost row goes alone, by symbol, because a by-id cancel naming it
+    /// is refused whole (Binance, Bybit, Hyperliquid, OKX) and would strand the rest. No
+    /// refusal proves an order gone (a venue's not-found code is `Satisfied(Cancel)` and
+    /// succeeds), so every order left uncancelled is told, per element. Bounded; never resent.
     fn cancel_slices(
         inner: &Rc<Self>,
         cx: &AlgoCx,
@@ -562,43 +597,56 @@ impl Inner {
         side: OrderSide,
         slices: Vec<LimitSlice>,
     ) {
-        let sent: Vec<LimitSlice> = {
+        let (mut listed, mut lost) = (Vec::new(), Vec::new());
+        {
             let store = cx.port.store();
-            slices
-                .iter()
-                .flat_map(|slice| {
-                    slice
-                        .order_ids
-                        .iter()
-                        .filter(|id| {
-                            !store.order(id).is_some_and(|order| {
-                                matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
-                            })
-                        })
-                        .map(|id| LimitSlice {
-                            order_ids: vec![id.clone()],
-                            ..slice.clone()
-                        })
-                })
-                .collect()
-        };
-        if sent.is_empty() {
-            return;
+            for slice in &slices {
+                for id in &slice.order_ids {
+                    let row = LimitSlice {
+                        order_ids: vec![id.clone()],
+                        ..slice.clone()
+                    };
+                    match store.order(id) {
+                        Some(order) if ended(order) => {}
+                        Some(_) => listed.push(row),
+                        None => lost.push(row),
+                    }
+                }
+            }
         }
-        let orders = sent
-            .iter()
-            .flat_map(|slice| &slice.order_ids)
-            .map(|id| CancelOrderRef {
-                id: id.clone(),
-                symbol: symbol.to_owned(),
-            })
-            .collect();
-        // Not `CancelOrdersWithSymbols` unconditionally: OKX never answers it, Binance refuses it.
-        let command = safe_cex_algos::cancel_command(
-            &cx.port.capabilities(),
-            cx.port.next_command_id(),
-            orders,
-        );
+        let capabilities = cx.port.capabilities();
+        for (sent, by_symbol) in [(listed, false), (lost, true)] {
+            if sent.is_empty() {
+                continue;
+            }
+            let orders = sent
+                .iter()
+                .flat_map(|slice| &slice.order_ids)
+                .map(|id| CancelOrderRef {
+                    id: id.clone(),
+                    symbol: symbol.to_owned(),
+                })
+                .collect();
+            let command = cx.port.next_command_id();
+            let command = if by_symbol {
+                Command::CancelOrdersWithSymbols { command, orders }
+            } else {
+                safe_cex_algos::cancel_command(&capabilities, command, orders)
+            };
+            Self::send_cancel(inner, cx, symbol, side, sent, command, by_symbol);
+        }
+    }
+
+    /// A lost row's refusal is unconfirmed, never a definite failure: only the venue saw it.
+    fn send_cancel(
+        inner: &Rc<Self>,
+        cx: &AlgoCx,
+        symbol: &str,
+        side: OrderSide,
+        sent: Vec<LimitSlice>,
+        command: Command,
+        lost: bool,
+    ) {
         let future = cx.port.command(command);
         inner.placing.set(inner.placing.get() + 1);
         let (inner, task_cx, symbol) = (inner.clone(), cx.clone(), symbol.to_owned());
@@ -614,7 +662,17 @@ impl Inner {
             let Err(error) = result else {
                 return;
             };
-            let (refused, unknown) = uncancelled(&error, sent);
+            let (mut refused, mut unknown) = uncancelled(&error, sent);
+            // Seen ending while its cancel was out: nothing is left to tell.
+            {
+                let store = task_cx.port.store();
+                let open = |slice: &LimitSlice| !store.order(&slice.order_ids[0]).is_some_and(ended);
+                refused.retain(open);
+                unknown.retain(open);
+            }
+            if lost {
+                unknown.append(&mut refused);
+            }
             if !refused.is_empty() {
                 report(
                     &task_cx,
@@ -824,6 +882,11 @@ impl TwapChasers for Rc<ChaserBook> {
     fn remove(&self, _cx: &AlgoCx, chaser_id: &str) {
         ChaserBook::remove(self, chaser_id);
     }
+}
+
+/// Filled or cancelled: a slice order nothing is left to do for.
+fn ended(order: &safe_cex_engine::model::Order) -> bool {
+    matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
 }
 
 /// The orders, one per slice row in the order sent, that a failed cancel did not
