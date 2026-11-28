@@ -352,40 +352,92 @@ const TRADE_FIELDS: &[Field] = &[
     ("quoteQty", Wire::Text, Presence::Nullable),
 ];
 
-fn json_kind(value: &serde_json::Value) -> &'static str {
-    match value {
-        serde_json::Value::Null => "null",
-        serde_json::Value::Bool(_) => "a boolean",
-        serde_json::Value::Number(_) => "a number",
-        serde_json::Value::String(_) => "a string",
-        serde_json::Value::Array(_) => "an array",
-        serde_json::Value::Object(_) => "an object",
+/// A JSON value's kind, decoded without keeping the value.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Null,
+    Flag,
+    Unsigned,
+    Number,
+    Text,
+    Array,
+    Object,
+}
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Null => "null",
+            Self::Flag => "a boolean",
+            Self::Unsigned | Self::Number => "a number",
+            Self::Text => "a string",
+            Self::Array => "an array",
+            Self::Object => "an object",
+        }
+    }
+}
+impl<'de> Deserialize<'de> for Kind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+        struct KindOf;
+        impl<'de> Visitor<'de> for KindOf {
+            type Value = Kind;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Kind, E> {
+                Ok(Kind::Null)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Kind, E> {
+                Ok(Kind::Flag)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Kind, E> {
+                Ok(Kind::Unsigned)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Kind, E> {
+                Ok(Kind::Number)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Kind, E> {
+                Ok(Kind::Number)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Kind, E> {
+                Ok(Kind::Text)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Kind, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Kind::Array)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Kind, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Kind::Object)
+            }
+        }
+        deserializer.deserialize_any(KindOf)
     }
 }
 
 /// Names the first field a row that did not decode lacks or mistypes. Only
 /// field names and JSON kinds reach the text, never a row value.
 fn decode_cause(item: &str, fields: &[Field]) -> String {
-    let Ok(serde_json::Value::Object(row)) = serde_json::from_str(item) else {
+    let Ok(row) = serde_json::from_str::<HashMap<String, Kind>>(item) else {
         return "a row is not an object".into();
     };
     for &(name, wire, presence) in fields {
-        let Some(value) = row.get(name) else {
+        let Some(&kind) = row.get(name) else {
             if presence == Presence::Required {
                 return format!("{name} is missing");
             }
             continue;
         };
-        let fits = match (wire, value) {
-            (_, serde_json::Value::Null) => presence == Presence::Nullable,
-            (Wire::Text, value) => value.is_string(),
-            (Wire::Number, value) => value.is_number(),
-            (Wire::Unsigned, value) => value.is_u64(),
-            (Wire::UnsignedOrText, value) => value.is_u64() || value.is_string(),
-            (Wire::Flag, value) => value.is_boolean(),
+        let fits = match (wire, kind) {
+            (_, Kind::Null) => presence == Presence::Nullable,
+            (Wire::Text, kind) => kind == Kind::Text,
+            (Wire::Number, kind) => matches!(kind, Kind::Unsigned | Kind::Number),
+            (Wire::Unsigned, kind) => kind == Kind::Unsigned,
+            (Wire::UnsignedOrText, kind) => matches!(kind, Kind::Unsigned | Kind::Text),
+            (Wire::Flag, kind) => kind == Kind::Flag,
         };
         if !fits {
-            return format!("{name} is {}", json_kind(value));
+            return format!("{name} is {}", kind.name());
         }
     }
     "a row did not decode".into()
