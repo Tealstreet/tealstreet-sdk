@@ -14,7 +14,8 @@ use safe_cex_algos::{AlgoCx, AlgoFactory};
 pub use amend::{ChaserAmendment, ChaserUpdate};
 pub use book::{
     ANSWER_BOUND_MS, ChaserBook, KEPT_ORDER_STOP_REASON, MAX_CHASES_PER_ACCOUNT, Progress,
-    SIGNER_OFFLINE_STOP_REASON, UNCONFIRMED_ORDER_STOP_REASON, retrying_order, settled_orders,
+    SIGNER_OFFLINE_STOP_REASON, UNCONFIRMED_ORDER_STOP_REASON, cancels_lost_rows_by_symbol,
+    retrying_order, settled_orders,
 };
 pub use chase::{
     ActiveChaser, ChaserComplete, ChaserOptions, Terminate, TerminateKind, adjust, placement_filled,

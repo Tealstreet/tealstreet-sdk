@@ -177,6 +177,8 @@ pub struct Chase {
     pub scope: Scope,
     /// The change watcher and timers, disposed first by cleanup.
     pub watch_scope: Scope,
+    /// Notes finished orders until the completion is out, past the supervisor's scope.
+    pub end_watch: Scope,
     /// Wakes the supervisor: a change arrived or the chase stopped.
     pub wake: Notify,
     pub dirty: Cell<Dirty>,
@@ -210,6 +212,7 @@ impl Chase {
         options: ChaserOptions,
         store: &AlgoStore,
         scope: Scope,
+        end_watch: Scope,
         started_ms: f64,
     ) -> Self {
         let target_position_contracts = (!options.reduce_only()).then(|| {
@@ -229,6 +232,7 @@ impl Chase {
             target_position_contracts,
             scope,
             watch_scope,
+            end_watch,
             wake: Notify::new(),
             dirty: Cell::new(Dirty::default()),
             needs_reconcile: Cell::new(false),
@@ -410,10 +414,6 @@ impl Chase {
 
     pub fn take_cancel_refused(&self) -> Vec<(String, String, VenueError)> {
         std::mem::take(&mut self.state.borrow_mut().cancel_refused)
-    }
-
-    pub fn complete_emission_claimed(&self) -> bool {
-        self.state.borrow().complete_emitted
     }
 
     pub fn claim_complete_emission(&self) -> bool {

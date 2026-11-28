@@ -108,14 +108,14 @@ const FILL_TRACKED_VENUES: [&str; 3] = ["hyperliquid", "grvt", "bybitdemo"];
 fn cancel_answer_hides_fills(venue: &str) -> bool {
     venue.starts_with("binance") || venue == "asterdex"
 }
-/// Venues whose engines cancel an order they hold no row for by its id and symbol,
-/// through a stand-in row. Elsewhere that form is refused or, on OKX and others,
-/// never answered, which leaves the engine's order lock held.
-fn cancels_lost_rows_by_symbol(venue: &str) -> bool {
+/// Venues whose engines plan a symbol-routed cancel of an order they hold no row for,
+/// naming only that id. Binance, GRVT, Paradex and Phemex refuse that form, and OKX and
+/// others never answer it, which leaves the engine's order lock held: they get it by id.
+pub fn cancels_lost_rows_by_symbol(venue: &str) -> bool {
     venue.starts_with("bybit")
-        || venue == "hyrotrader"
         || venue.starts_with("hyperliquid")
         || venue.starts_with("bitget")
+        || matches!(venue, "hyrotrader" | "txflow" | "krakenspot" | "polymarket")
 }
 /// Venues whose order amounts are lots; their fills read in base units.
 fn amounts_in_lots(venue: &str) -> bool {
@@ -277,6 +277,7 @@ impl ChaserBook {
             id,
             options,
             &self.cx.port.store(),
+            self.cx.scope.child(),
             self.cx.scope.child(),
             self.cx.now_ms(),
         ));
@@ -489,14 +490,11 @@ impl ChaserBook {
     fn spawn_end_watch(self: &Rc<Self>, chase: &Rc<Chase>) {
         let mut changes = self.cx.port.subscribe();
         let book = self.clone();
-        let chase = chase.clone();
-        self.cx.spawn(async move {
+        let watched = chase.clone();
+        chase.end_watch.spawn(async move {
             while let Some(change) = changes.recv().await {
-                if chase.complete_emission_claimed() {
-                    return;
-                }
                 if change.orders {
-                    book.observe_ended(&chase);
+                    book.observe_ended(&watched);
                 }
             }
         });
@@ -714,42 +712,58 @@ impl ChaserBook {
         self.cx.port.command(build(id)).await
     }
 
-    /// A row the store lost (a stale snapshot, a reconnect) may still rest at the
-    /// venue. It goes in its own cancel, so the venue cannot refuse the listed ones
-    /// with it: by symbol where the venue plans that, else by id, often refused unsent.
-    async fn cancel(&self, symbol: &str, ids: &[String]) -> Result<String, VenueError> {
+    /// The refusal of each cancel command that failed, with its ids. A row the store
+    /// lost (a stale snapshot, a reconnect) may still rest, so it goes in its own command
+    /// and cannot get the listed ones refused: by symbol where the venue plans that, else by id.
+    async fn cancel(&self, symbol: &str, ids: &[String]) -> Vec<(Vec<String>, VenueError)> {
         let (listed, lost): (Vec<String>, Vec<String>) = ids
             .iter()
             .cloned()
             .partition(|id| self.store().order(id).is_some());
         let capabilities = self.cx.port.capabilities();
         let lost_by_symbol = cancels_lost_rows_by_symbol(&self.store().venue);
-        let mut answer = None;
+        let mut refusals = Vec::new();
         for (ids, lost) in [(listed, false), (lost, true)] {
             if ids.is_empty() {
                 continue;
             }
             let orders = ids
-                .into_iter()
+                .iter()
                 .map(|id| CancelOrderRef {
-                    id,
+                    id: id.clone(),
                     symbol: symbol.into(),
                 })
                 .collect();
-            let result = self
-                .command(|command| {
-                    if lost && lost_by_symbol {
-                        Command::CancelOrdersWithSymbols { command, orders }
-                    } else {
-                        safe_cex_algos::cancel_command(&capabilities, command, orders)
-                    }
-                })
-                .await;
-            if answer.as_ref().is_none_or(Result::is_ok) {
-                answer = Some(result);
+            let sent = self.command(|command| {
+                if lost && lost_by_symbol {
+                    Command::CancelOrdersWithSymbols { command, orders }
+                } else {
+                    safe_cex_algos::cancel_command(&capabilities, command, orders)
+                }
+            });
+            // A cancel that got no answer in time is a timeout, tried again like a lost link.
+            let answer = safe_cex_algos::executor::timeout(ANSWER_BOUND_MS, sent)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(VenueError::new(format!(
+                        "The cancel got no answer in {} s",
+                        ANSWER_BOUND_MS / 1000
+                    ))
+                    .kind(ErrorKind::Timeout)
+                    .outcome(Outcome::Unknown))
+                });
+            if let Err(error) = answer {
+                refusals.push((ids, error));
             }
         }
-        answer.unwrap_or_else(|| Ok("null".into()))
+        refusals
+    }
+
+    async fn cancel_one(&self, symbol: &str, id: &str) -> Result<(), VenueError> {
+        match self.cancel(symbol, &[id.to_owned()]).await.pop() {
+            Some((_, error)) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// The venue's fills for `ids`, applied; a fill the account had not shown
@@ -777,20 +791,6 @@ impl ChaserBook {
             .filter(|position| position.symbol == chase.options.symbol)
             .map(|position| position.contracts.abs())
             .sum()
-    }
-
-    /// A cancel that got no answer in time is a timeout, tried again like a lost link.
-    async fn bounded_cancel(&self, symbol: &str, ids: &[String]) -> Result<String, VenueError> {
-        safe_cex_algos::executor::timeout(ANSWER_BOUND_MS, self.cancel(symbol, ids))
-            .await
-            .unwrap_or_else(|_| {
-                Err(VenueError::new(format!(
-                    "The cancel got no answer in {} s",
-                    ANSWER_BOUND_MS / 1000
-                ))
-                .kind(ErrorKind::Timeout)
-                .outcome(Outcome::Unknown))
-            })
     }
 
     async fn run(self: Rc<Self>, chase: Rc<Chase>) {
@@ -1095,16 +1095,26 @@ impl ChaserBook {
             return Ok(());
         }
         let fill_tracked = self.fill_tracked();
-        let to_cancel: Vec<String> = orders
+        let mut to_cancel: Vec<String> = orders
             .iter()
             .filter(|order| {
                 order.status != OrderStatus::Closed && order.status != OrderStatus::Canceled
             })
             .map(|order| order.id.clone())
             .collect();
+        // A split order's part whose row a snapshot dropped may still rest: replacing
+        // around it could overfill. Venues that track fills drop filled rows unseen.
+        if !fill_tracked {
+            to_cancel.extend(
+                chase
+                    .current()
+                    .into_iter()
+                    .filter(|id| self.store().order(id).is_none() && !self.known_closed(chase, id)),
+            );
+        }
         if !to_cancel.is_empty() {
             self.log(chase, "cancelling orders");
-            if let Err(error) = self.bounded_cancel(&chase.options.symbol, &to_cancel).await {
+            for (ids, error) in self.cancel(&chase.options.symbol, &to_cancel).await {
                 if stop_twap_unknown_cancel(chase, &error) {
                     return Ok(());
                 }
@@ -1121,7 +1131,7 @@ impl ChaserBook {
                 let filled_or_gone = ["already canceled", "already filled", "never placed"]
                     .iter()
                     .any(|phrase| message.contains(phrase));
-                let finished_meanwhile = to_cancel.iter().all(|id| self.known_closed(chase, id));
+                let finished_meanwhile = ids.iter().all(|id| self.known_closed(chase, id));
                 if !(fill_tracked && filled_or_gone) && !finished_meanwhile {
                     self.error("The chase stopped because its orders couldn’t be cancelled. Check your open orders.");
                     chase.mark_complete("Failed to cancel orders");
@@ -1596,9 +1606,7 @@ impl ChaserBook {
         for id in chase.take_current() {
             if !self.known_closed(&chase, &id) {
                 let symbol = self.order_symbol(&chase, &id);
-                if let Err(error) = self
-                    .bounded_cancel(&symbol, std::slice::from_ref(&id))
-                    .await
+                if let Err(error) = self.cancel_one(&symbol, &id).await
                     && self.cancel_failed(&chase, &symbol, std::slice::from_ref(&id), &error)
                 {
                     chase.note_order_may_be_open();
@@ -1656,10 +1664,7 @@ impl ChaserBook {
                 }
                 break;
             }
-            let error = match self
-                .bounded_cancel(&symbol, std::slice::from_ref(&id.to_owned()))
-                .await
-            {
+            let error = match self.cancel_one(&symbol, id).await {
                 Ok(_) => {
                     if retrying {
                         ended = self.tell_retried_end(chase, &symbol, id, None).await;
@@ -1866,6 +1871,7 @@ impl ChaserBook {
                 order_may_be_open: chase.order_may_be_open(),
             },
         ));
+        chase.end_watch.dispose();
     }
 
     /// What the position grew by since the chase started, as the web's fallback.
