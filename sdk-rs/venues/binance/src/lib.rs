@@ -554,7 +554,9 @@ impl BinanceFutures {
                 })
                 .filter(|ms| *ms > 0.0)
                 .map_or(WEIGHT_PAUSE_MS, |ms| ms.min(MAX_BAN_PAUSE_MS));
-            if !response.body.contains("-1015") {
+            // The tunnel marks a refusal relayed from its pool: the next send may leave
+            // another IP, so chart history is not stopped for it (TEALSTREET-NEXT-EH0).
+            if !response.body.contains("-1015") && response.header(POOL_REFUSAL_HEADER).is_none() {
                 self.ip_limited_until = self.ip_limited_until.max(now + pause);
             }
             Some(pause)
@@ -1424,6 +1426,8 @@ fn kline_candle(open_time_ms: f64, o: &str, h: &str, l: &str, c: &str, v: &str) 
 }
 
 /// The epoch-ms end of a `-1003` ban: "IP(1.2.3.4) banned until 1795867733681."
+const POOL_REFUSAL_HEADER: &str = "x-tealstreet-egress-pool";
+
 fn banned_until(body: &str) -> Option<f64> {
     let rest = &body[body.find("banned until ")? + "banned until ".len()..];
     let digits = rest

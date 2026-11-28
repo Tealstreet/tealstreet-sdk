@@ -106,3 +106,23 @@ fn an_order_rate_429_or_heavy_weight_leaves_chart_history_alone() {
     fetch(&mut h, 3);
     assert!(h.has_request("/klines"), "{:?}", h.failures);
 }
+
+#[test]
+fn a_ban_relayed_from_the_tunnel_pool_leaves_chart_history_alone() {
+    let mut h = public();
+    fetch(&mut h, 1);
+    answer_klines(
+        &mut h,
+        418,
+        "retry-after: 399\r\nx-tealstreet-egress-pool: 1",
+        &format!(
+            r#"{{"code":-1003,"msg":"Way too many requests; IP(108.61.162.122) banned until {BANNED_UNTIL:.0}."}}"#
+        ),
+    );
+    h.failures.clear();
+
+    // The next send may leave another fleet IP, so it goes out.
+    h.now = NOW + 60_000.0;
+    fetch(&mut h, 2);
+    assert!(h.has_request("/klines"), "{:?}", h.failures);
+}

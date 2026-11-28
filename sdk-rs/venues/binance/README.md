@@ -142,3 +142,6 @@ A 418, or a 429 that is not `-1015`, stops `FetchCandles` until the body's
 window fails `RateLimited`/`NotSent` with `retry_after_ms` and sends nothing:
 every chart click used to send again and renew the ban (TEALSTREET-NEXT-EH0).
 The used-weight brake at 1,920 pauses background reads only, never chart history.
+A refusal carrying `x-tealstreet-egress-pool` came from the tradetunnel's
+fleet pool, whose next send may leave another IP (NX #10554), so it never
+stops chart history.
