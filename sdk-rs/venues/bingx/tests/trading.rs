@@ -2026,6 +2026,64 @@ fn last_price_trigger_amendment_uses_last_and_preserves_the_native_source() {
     assert!(h.body().contains("\"workingType\":\"CONTRACT_PRICE\""));
 }
 
+// TEALSTREET-NEXT-EJ9: a limit trigger placed on BingX itself (STOP, TAKE_PROFIT,
+// TRIGGER_LIMIT) maps to a stop/TP the chart lets the user drag. It cannot be
+// moved safely, so the refusal must be clear to the user and send nothing.
+#[test]
+fn limit_trigger_amendment_refuses_clearly_before_any_request() {
+    for (native, kind) in [
+        ("STOP", OrderType::StopLoss),
+        ("TAKE_PROFIT", OrderType::TakeProfit),
+        ("TRIGGER_LIMIT", OrderType::StopLoss),
+    ] {
+        let mut trigger = order();
+        trigger.kind = kind;
+        trigger.side = OrderSide::Sell;
+        trigger.price = 90.0;
+        trigger.trigger_type = Some(StopTriggerType::MarkPrice);
+        let mut h = Harness::new(Some((trigger, native)));
+        h.engine.store_mut().set_positions(vec![position()]);
+        h.command(Command::AmendOrder {
+            command: 1,
+            id: order().id,
+            price: Some(91.0),
+            amount: None,
+        });
+        assert!(h.requests.is_empty(), "{native}: must not cancel the order");
+        assert_eq!(
+            h.done[0].as_ref().unwrap_err(),
+            "BingX can't move a limit stop-loss or take-profit order. Cancel it and place it again.",
+            "{native}"
+        );
+        assert_eq!(
+            h.engine.store().order(&order().id).unwrap().status,
+            OrderStatus::Open
+        );
+    }
+}
+
+#[test]
+fn trigger_amendment_refuses_a_size_change_clearly() {
+    let mut trigger = order();
+    trigger.kind = OrderType::StopLoss;
+    trigger.side = OrderSide::Sell;
+    trigger.price = 90.0;
+    trigger.trigger_type = Some(StopTriggerType::MarkPrice);
+    let mut h = Harness::new(Some((trigger, "STOP_MARKET")));
+    h.engine.store_mut().set_positions(vec![position()]);
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: order().id,
+        price: None,
+        amount: Some(0.5),
+    });
+    assert!(h.requests.is_empty());
+    assert_eq!(
+        h.done[0].as_ref().unwrap_err(),
+        "BingX changes only the trigger price of a stop-loss or take-profit order"
+    );
+}
+
 #[test]
 fn trigger_amendment_requires_its_reconciled_supported_and_valid_source_before_cancellation() {
     for (source, last, mark, missing_ticker) in [
