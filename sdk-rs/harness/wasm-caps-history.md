@@ -1923,3 +1923,27 @@ generated with `update-wasm-caps.mjs` from PR run 46179747894 (sealed source
 | family | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | coinbase | 2498267 | 2497536 | 2508800 |
+
+## 2026-11-28 — #3855 review fixes raise the asterdex, hyperliquid and polymarket caps
+
+Both delta reviews on `b7ba38d2` (Review A F1/F2, Review B c) are fixed in
+`ba8e9cc2` and `008d282a`:
+- a refused lost part counts as finished only by the venue's own answer or by
+  fills covering its row's size, which the chase now remembers;
+- otherwise it is named as possibly open;
+- a requote leaves alone a lost part its fills already cover.
+
+That adds about 1 KB per family over `2edbed03`. asterdex, hyperliquid and
+polymarket now measure over their ceilings. Every other family passes under its
+current cap; binance, bitget and orderly keep under 1 KB of reserve. Rule-17 raise
+per `harness/CLAUDE.md`, generated with `update-wasm-caps.mjs` from PR run
+46182360462 (sealed source `7d94ca0af22b5fbc02ad07b16eb853e62c933d68`, the merge
+of PR head `008d282a49476e45d5946b60287ebb3da2ae6bdb` into master
+`112dd3d21a2bdaa35c3f3ee09d4704e3a3cff432`), filtered to the families measured
+above their ceiling.
+
+| family | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| asterdex | 2410318 | 2409472 | 2420736 |
+| hyperliquid | 2460446 | 2459648 | 2470912 |
+| polymarket | 1799694 | 1799168 | 1810432 |
