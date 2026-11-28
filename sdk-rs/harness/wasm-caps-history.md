@@ -1966,3 +1966,19 @@ of PR head `708d2e5649b13e1c570d3931cdb4ea784a57c02a` into master
 | family | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | orderly | 1928530 | 1928192 | 1939456 |
+
+## 2026-11-28 — #3855 placement-unit sizing raises the binance cap
+
+Review A's A-F3 on `f7e231d1` is fixed in `e2330a2a`: a part's size comes only
+from rows known to be in placement units, so a lot venue never sizes a part from
+a base-unit row. That adds about 0.4 KB per family. binance, with 455 B of reserve
+left, now measures 182 B over its ceiling. Every other family passes under its
+current cap; bitget keeps 336 B of reserve. Rule-17 raise per `harness/CLAUDE.md`,
+generated with `update-wasm-caps.mjs` from PR run 46187694777 (sealed source
+`62c10e253af69f8b25a70d7649ba4783de88358a`, the merge of PR head
+`e2330a2a0e844e5345bd12f06e946a1c28af0697` into master
+`112dd3d21a2bdaa35c3f3ee09d4704e3a3cff432`), filtered to binance.
+
+| family | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| binance | 2445494 | 2445312 | 2456576 |
