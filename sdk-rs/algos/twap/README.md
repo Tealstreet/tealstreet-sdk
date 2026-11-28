@@ -191,13 +191,17 @@ store row, never seen ending) goes in its own cancel, never beside a resting sli
 a by-id cancel naming it is refused whole before sending by Binance, Bybit,
 Hyperliquid and OKX, which would strand the slices beside it. It goes by symbol
 only where the engine cancels such a row (bybit*, hyrotrader, hyperliquid*,
-bitget*, and `cancel_with_symbols` venues), and by id elsewhere, where that
+bitget*, txflow, and `cancel_with_symbols` venues), and by id elsewhere, where that
 refusal is toasted as unconfirmed. Other venues never plan `CancelOrdersWithSymbols`;
 the engine refuses it NotSent before it takes an order lock (`Venue::answers_cancel_with_symbols`),
 because on OKX an unanswered one held the lock and blocked cancel-all. Each cancel is bounded by
 `CANCEL_BOUND_MS` (8 s) and counted in `placements_settled`, so disposal and nuke
-wait for it, never forever. Both hosts assert it is under their 10 s shutdown
-deadline, so an unanswered cancel names its slices before the scope is disposed.
+wait for it, never forever. Once disposal or a nuke begins (`terminate_all`), every
+cancel, including one for a slice that lands later, expires by that start plus
+8 s, or at once if that has passed. Both hosts assert 8 s is under their 10 s
+shutdown deadline, so an unanswered cancel names its slices before the scope is
+disposed, provided its slice's placement answered inside that deadline; a later
+answer finds the scope gone. A TWAP started or restored afterwards ends that window.
 
 No refusal proves an order gone. A venue's own not-found or already-filled answer
 makes its cancel succeed: Bybit 110001/170213 and OKX 51400 are `Satisfied(Cancel)`

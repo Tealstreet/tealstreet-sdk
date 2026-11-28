@@ -68,6 +68,9 @@ struct Inner {
     /// slice cancels awaiting theirs: disposal waits for both.
     placing: Cell<usize>,
     placed: Notify,
+    /// Open from disposal or a nuke: every slice cancel from then on, even one for a
+    /// slice that lands later, expires when it closes, [`crate::CANCEL_BOUND_MS`] in.
+    shutdown: RefCell<Option<Rc<ShutdownWindow>>>,
     owner_provider: RefCell<Option<OwnerProvider>>,
 }
 
@@ -127,6 +130,7 @@ impl TwapFactory {
                 client_ids: ClientIdMinter::default(),
                 placing: Cell::new(0),
                 placed: Notify::new(),
+                shutdown: RefCell::new(None),
                 owner_provider: RefCell::new(None),
             }),
         }
@@ -174,6 +178,16 @@ impl TwapFactory {
     /// spawned. Chase slices are the chaser book's: await `ChaserBook::shutdown`
     /// before disposing the account scope.
     pub fn terminate_all(&self) {
+        if self.inner.shutdown.borrow().is_none() {
+            let window = Rc::new(ShutdownWindow::default());
+            *self.inner.shutdown.borrow_mut() = Some(window.clone());
+            let closes = safe_cex_algos::executor::sleep_from_now(crate::CANCEL_BOUND_MS);
+            self.inner.cx.spawn(async move {
+                closes.await;
+                window.closed.set(true);
+                window.closing.notify_waiters();
+            });
+        }
         let effects = self.inner.book.borrow_mut().terminate_all();
         Inner::run(&self.inner, &self.inner.cx, effects);
         self.inner.rescheduled.notify_one();
@@ -284,6 +298,10 @@ impl AlgoFactory for TwapFactory {
             return Err("TWAP job is not amendable: its account is stopping".into());
         }
         Inner::refresh_owner(&self.inner, cx);
+        // A TWAP starting or restored after a nuke: that shutdown is over.
+        if matches!(op, "twap:start" | "twap:state") {
+            self.inner.shutdown.borrow_mut().take();
+        }
         let data: Value = serde_json::from_str(data).map_err(|error| format!("{op}: {error}"))?;
         if op == "twap:amend" {
             let amendment = crate::TwapAmendment::parse(&data)?;
@@ -372,6 +390,8 @@ impl Inner {
 
     fn ensure_driver(inner: &Rc<Self>, cx: &AlgoCx) {
         if inner.driver_started.replace(true) {
+            // A restore after the driver started may hold slices that already ended.
+            Self::observe_slices(inner, cx);
             inner.rescheduled.notify_one();
             return;
         }
@@ -652,14 +672,32 @@ impl Inner {
         command: Command,
         lost: bool,
     ) {
+        let shutdown = inner.shutdown.borrow().clone();
         let future = cx.port.command(command);
         inner.placing.set(inner.placing.get() + 1);
         let (inner, task_cx, symbol) = (inner.clone(), cx.clone(), symbol.to_owned());
         cx.spawn(async move {
-            let result =
-                safe_cex_algos::executor::timeout(crate::CANCEL_BOUND_MS, future)
-                    .await
-                    .unwrap_or_else(|_| {
+            let answer = async {
+                let closed = async {
+                    match shutdown {
+                        Some(window) => window.closed().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let (mut future, mut closed) = (std::pin::pin!(future), std::pin::pin!(closed));
+                std::future::poll_fn(|poll_cx| {
+                    if let std::task::Poll::Ready(result) = future.as_mut().poll(poll_cx) {
+                        return std::task::Poll::Ready(Some(result));
+                    }
+                    closed.as_mut().poll(poll_cx).map(|()| None)
+                })
+                .await
+            };
+            let result = safe_cex_algos::executor::timeout(crate::CANCEL_BOUND_MS, answer)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| {
                         Err(VenueError::new("The cancel got no answer").outcome(Outcome::Unknown))
                     });
             inner.placing.set(inner.placing.get() - 1);
@@ -891,14 +929,31 @@ impl TwapChasers for Rc<ChaserBook> {
     }
 }
 
+/// Disposal's or a nuke's window for slice cancels to answer before the host disposes.
+#[derive(Default)]
+struct ShutdownWindow {
+    closed: Cell<bool>,
+    closing: Notify,
+}
+
+impl ShutdownWindow {
+    async fn closed(&self) {
+        while !self.closed.get() {
+            self.closing.notified().await;
+        }
+    }
+}
+
 /// Venues whose engines cancel, by id and symbol through a stand-in row, an order they
-/// hold no row for; the chaser keeps the same list (AGT-392). Elsewhere a lost row goes
-/// by id, alone: refused unsent there, so it cannot strand the slices beside it.
+/// hold no row for; the chaser keeps the same list (AGT-392), and this becomes its
+/// `cancels_lost_rows_by_symbol` once #3855 lands. Elsewhere a lost row goes by id,
+/// alone: refused unsent there, so it cannot strand the slices beside it.
 fn cancels_lost_rows_by_symbol(venue: &str) -> bool {
     venue.starts_with("bybit")
         || venue == "hyrotrader"
         || venue.starts_with("hyperliquid")
         || venue.starts_with("bitget")
+        || venue == "txflow"
 }
 
 /// Filled or cancelled: a slice order nothing is left to do for.
