@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::LocalSet;
 
+type EmitHook = Box<dyn Fn(&str)>;
+
 #[derive(Default)]
 struct Port {
     store: RefCell<AlgoStore>,
@@ -32,7 +34,7 @@ struct Port {
     /// Order ids a failing answer reports as placed (a known partial).
     fail_partial: RefCell<Option<Vec<String>>>,
     /// Runs on each emit, so a test can change the owner between two effects.
-    on_emit: RefCell<Option<Box<dyn Fn(&str)>>>,
+    on_emit: RefCell<Option<EmitHook>>,
     answer_ms: Cell<u64>,
     held_answer: RefCell<Option<oneshot::Receiver<()>>>,
 }
@@ -2000,6 +2002,12 @@ async fn slices_whose_cancel_an_owner_change_drops_are_named() {
                 *port.held_answer.borrow_mut() = Some(pending);
                 answer
             };
+            // The slice will land as a known partial after the stop; the owner changes while
+            // its failure is reported, before the cancel that follows it in the same batch.
+            port.fail.set(true);
+            port.fail_outcome
+                .set(Some(safe_cex_engine::error::Outcome::Rejected));
+            *port.fail_partial.borrow_mut() = Some(vec!["order-7".into()]);
             factory
                 .handle(
                     "twap:start",
@@ -2010,12 +2018,6 @@ async fn slices_whose_cancel_an_owner_change_drops_are_named() {
             settle().await;
             let id = factory.active_twaps("a")[0]["id"].clone();
             factory.handle("twap:stop", &id.to_string(), &cx).unwrap();
-            // The slice lands as a known partial after the stop; the owner changes while its
-            // failure is reported, before the cancel that follows it in the same batch.
-            port.fail.set(true);
-            port.fail_outcome
-                .set(Some(safe_cex_engine::error::Outcome::Rejected));
-            *port.fail_partial.borrow_mut() = Some(vec!["order-7".into()]);
             *port.on_emit.borrow_mut() = Some(Box::new({
                 let owner = owner.clone();
                 move |op| {

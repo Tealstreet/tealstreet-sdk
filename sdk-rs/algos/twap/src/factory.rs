@@ -418,8 +418,27 @@ impl Inner {
 
     fn run(inner: &Rc<Self>, cx: &AlgoCx, effects: Vec<TwapEffect>) -> bool {
         let mut dispatched = false;
-        for effect in effects {
+        let mut effects = effects.into_iter();
+        while let Some(effect) = effects.next() {
             if Self::refresh_owner(inner, cx) {
+                // Not ours to cancel under the new owner: name the slices instead.
+                for effect in std::iter::once(effect).chain(effects) {
+                    if let TwapEffect::CancelSlices {
+                        symbol,
+                        side,
+                        slices,
+                        ..
+                    } = effect
+                    {
+                        report(
+                            cx,
+                            &format!(
+                                "TWAP {symbol}’s limit orders are still open: {}.",
+                                crate::describe_slices(side, &slices)
+                            ),
+                        );
+                    }
+                }
                 return dispatched;
             }
             match effect {
@@ -596,8 +615,15 @@ impl Inner {
                     return;
                 };
                 let orders = crate::describe_slices(side, &slices);
-                if crate::known_refusal(&error) && !listed {
-                    eprintln!("[TWAP] {symbol} slice cancel refused, not open: {orders}");
+                if !listed && venue_says_not_open(&error) {
+                    task_cx.port.emit(
+                        "log",
+                        json!(format!(
+                            "TWAP {symbol}’s limit order wasn’t cancelled; the venue says it isn’t open (it may have filled): {orders}. {}",
+                            error.message
+                        ))
+                        .to_string(),
+                    );
                 } else if crate::known_refusal(&error) {
                     report(
                         &task_cx,
@@ -805,6 +831,19 @@ impl TwapChasers for Rc<ChaserBook> {
     fn remove(&self, _cx: &AlgoCx, chaser_id: &str) {
         ChaserBook::remove(self, chaser_id);
     }
+}
+
+/// The venue answered a cancel for an order the store no longer lists and refused it:
+/// at a finish that is nearly always a filled slice, so it is logged, not toasted.
+/// A refusal that never reached the venue, or one for limits or keys, proves nothing.
+fn venue_says_not_open(error: &VenueError) -> bool {
+    use safe_cex_engine::error::ErrorKind;
+    crate::known_refusal(error)
+        && error.outcome == Some(Outcome::Rejected)
+        && matches!(
+            error.kind,
+            None | Some(ErrorKind::Rejected | ErrorKind::InvalidInput)
+        )
 }
 
 /// A limit slice that answered after the account connection changed belongs to no

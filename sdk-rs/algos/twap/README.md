@@ -177,16 +177,20 @@ completes at its stated duration, then cancels what still rests.
 
 The factory sends one cancel for the slices the store lists open and one by
 symbol for those it does not list (a lost row still rests at the venue). Both are
-counted in `placements_settled`, so disposal and nuke wait for them. A refusal of
-an unlisted slice means it was already filled or cancelled, and stays quiet. A
-refusal of a listed slice is reported, and an unconfirmed cancel is reported with
+counted in `placements_settled`, so disposal and nuke wait for them. A venue
+`Rejected` answer for an unlisted slice (no limit or key kind) nearly always means
+it already filled; it is named in the exchange log (`log`), not toasted, because
+the engine has no typed not-found to prove it. Every other refusal of an unlisted
+slice (`NotSent`, rate-limited, auth) proves nothing and is toasted naming the
+order. A refusal of a listed slice is reported, and an unconfirmed cancel is reported with
 the standard check-your-orders wording. Neither is ever resent.
 
 An Unknown halt still issues no write (#3355 above). Instead it names each
 resting slice by side, size, price and order id, as do a refused restore and an
 owner change, which may not write for another owner.
 A limit slice whose placement answers after an owner change is named the same
-way, never cancelled. On a restore, the TS wrapper adopts an in-flight slice it
+way, never cancelled. So is a slice whose `CancelSlices` an owner change
+drops from the same effect batch. On a restore, the TS wrapper adopts an in-flight slice it
 finds by client id into `limitSlices`, and a restore the user stops while it
 waits for its lock is still sent (paused, then stopped) when it holds slices or
 is placing one, so the algos cancel them. That stop intent is persisted on the row
