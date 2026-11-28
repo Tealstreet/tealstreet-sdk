@@ -2145,6 +2145,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn review_b_a_lost_row_known_filled_after_relisting_is_not_kept() {
+        let mut store = Store::default();
+        store.set_orders(vec![snapshot_order("a")]);
+        store.set_orders(vec![]);
+        assert!(store.lost_order("a").is_some());
+        // The order is relisted by a stream update, then known filled.
+        let mut filled = snapshot_order("a");
+        filled.status = OrderStatus::Closed;
+        filled.filled = 2.0;
+        store.upsert_order(filled);
+        store.set_orders(vec![]);
+        assert!(
+            store.lost_order("a").is_none(),
+            "a row known filled resurfaces as an open lost row: {:?}",
+            store.lost_order("a").map(|o| o.status)
+        );
+    }
+
+    #[test]
+    fn review_b_a_relisted_row_removed_as_finished_is_not_kept() {
+        let mut store = Store::default();
+        store.set_orders(vec![snapshot_order("a")]);
+        store.set_orders(vec![]);
+        store.upsert_order(snapshot_order("a"));
+        store.remove_orders(&["a"]);
+        assert!(
+            store.lost_order("a").is_none(),
+            "remove_orders must not resurrect the stale open copy"
+        );
+    }
+
     /// Read covers (docs/plans/RUST_FRAME_FED_READ_COVER.md §2, H5 H8 H9 H10).
     mod read_covers {
         use super::*;

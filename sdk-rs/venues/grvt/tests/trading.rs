@@ -3766,3 +3766,22 @@ fn an_id_never_seen_is_cancelled_only_in_grvts_own_id_forms() {
     );
     assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
 }
+
+#[test]
+fn review_b_a_malformed_0x_id_never_seen_is_refused_unsent() {
+    let mut e = boot();
+    e.store_mut().set_orders(vec![]);
+    for id in ["0x", "0xnothex", "0x0123456789abcdef0123456789abcdef0"] {
+        let actions = command(
+            &mut e,
+            Command::CancelOrders {
+                command: 98,
+                ids: vec![id.into()],
+            },
+        );
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::Http(_))),
+            "{id} reached the wire"
+        );
+    }
+}
