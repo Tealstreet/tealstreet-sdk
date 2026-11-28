@@ -69,7 +69,15 @@ fn told_open(port: &FakePort, id: &str) -> bool {
 #[tokio::test(start_paused = true)]
 async fn a_lost_row_goes_by_id_where_the_venue_plans_no_symbol_route_and_its_refusal_is_told() {
     local(async {
-        for (venue, drops_symbol_route) in [("okx", true), ("okxeu", true), ("binance", false)] {
+        // Binance, GRVT, Paradex and Phemex refuse the symbol form; OKX never answers it.
+        for (venue, drops_symbol_route) in [
+            ("okx", true),
+            ("okxeu", true),
+            ("binance", false),
+            ("grvt", false),
+            ("paradex", false),
+            ("phemex", false),
+        ] {
             let port = FakePort::new(venue);
             port.without_symbol_cancel();
             port.accept_placements();
@@ -99,12 +107,18 @@ async fn a_lost_row_goes_by_symbol_only_on_venues_that_plan_it() {
     local(async {
         for venue in [
             "bybit",
+            "bybitdemo",
+            "bybitinverse",
             "bybitspot",
             "hyrotrader",
             "hyperliquid",
             "hyperliquidspot",
             "bitget",
+            "bitgetinverse",
             "bitgetusdc",
+            "txflow",
+            "krakenspot",
+            "polymarket",
         ] {
             let port = FakePort::new(venue);
             port.without_symbol_cancel();
@@ -297,6 +311,98 @@ async fn an_order_that_fills_and_drops_its_row_between_cancel_retries_says_fille
         );
         assert!(port.errors().is_empty(), "{:?}", port.errors());
         assert_eq!(completions(&port), 1);
+    })
+    .await;
+}
+
+/// One placement lands as two parts; a snapshot then drops the second part's row.
+fn place_split(port: &Rc<FakePort>) {
+    let weak = Rc::downgrade(port);
+    let mut inner = std::mem::replace(
+        &mut *port.responder.borrow_mut(),
+        Box::new(|_| Ok("[]".into())),
+    );
+    let placed = Cell::new(false);
+    *port.responder.borrow_mut() = Box::new(move |command| match command {
+        Command::PlaceOrders { orders, .. } if !placed.replace(true) => {
+            let port = weak.upgrade().unwrap();
+            let price = orders[0].price.unwrap();
+            let mut store = port.store.borrow_mut();
+            store
+                .orders
+                .push(order("o1", price, 0.5, 0.0, OrderStatus::Open));
+            store
+                .orders
+                .push(order("o2", price, 0.5, 0.0, OrderStatus::Open));
+            Ok(r#"["o1","o2"]"#.into())
+        }
+        other => inner(other),
+    });
+}
+
+/// The requote cancels the lost part on its own, by id on OKX. Its refusal stops the
+/// chase before any replacement, while the listed part's cancel stands.
+#[tokio::test(start_paused = true)]
+async fn a_requote_cancels_a_split_orders_lost_part_on_its_own_and_keeps_its_refusal() {
+    local(async {
+        let port = FakePort::new("okx");
+        port.without_symbol_cancel();
+        port.accept_placements();
+        place_split(&port);
+        venue_refuses_unlisted(&port, true);
+        let (factory, _cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        port.store
+            .borrow_mut()
+            .orders
+            .retain(|order| order.id != "o2");
+        port.set_ticker(101.0, 101.5);
+        settle(2_000).await;
+        assert!(by_id(&port, "o1"), "{:?}", port.commands.borrow());
+        assert!(by_id(&port, "o2"), "{:?}", port.commands.borrow());
+        assert!(!symbol_routed(&port), "{:?}", port.commands.borrow());
+        assert_eq!(
+            port.placements().len(),
+            1,
+            "no replacement around a resting part"
+        );
+        assert!(told_open(&port, "o2"), "{:?}", port.errors());
+        assert!(!told_open(&port, "o1"), "{:?}", port.errors());
+        assert_eq!(completions(&port), 1);
+        assert!(factory.book().active_chasers().is_empty());
+    })
+    .await;
+}
+
+fn live_subscriptions(port: &FakePort) -> usize {
+    port.subscribers
+        .borrow()
+        .iter()
+        .filter(|subscriber| !subscriber.is_closed())
+        .count()
+}
+
+/// Its row closes and is dropped while the completion reads the venue's fills:
+/// the refused cancel is not told, and every watch closes with the completion.
+#[tokio::test(start_paused = true)]
+async fn the_end_watch_covers_the_completion_and_closes_with_it() {
+    local(async {
+        let port = FakePort::new("bybit");
+        accept_with_fills(&port, Ok("[]"));
+        let (factory, cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        port.refuse_cancels();
+        port.query_answer_ms.set(500);
+        stop(&factory, &cx);
+        settle(100).await;
+        assert!(port.completes().is_empty(), "the fills read is still out");
+        port.update_order("o1", |order| order.status = OrderStatus::Canceled);
+        settle(10).await;
+        port.remove_orders();
+        settle(1_000).await;
+        assert!(port.errors().is_empty(), "{:?}", port.errors());
+        assert_eq!(completions(&port), 1);
+        assert_eq!(live_subscriptions(&port), 0, "no watch outlives its chase");
     })
     .await;
 }
