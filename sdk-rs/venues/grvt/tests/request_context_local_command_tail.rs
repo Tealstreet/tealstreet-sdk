@@ -25,6 +25,9 @@ impl Venue for Probe {
     fn capabilities(&self) -> Capabilities {
         self.inner.capabilities()
     }
+    fn answers_cancel_with_symbols(&self) -> bool {
+        self.inner.answers_cancel_with_symbols()
+    }
     fn start(&mut self, cx: &mut Cx<'_, Pending>) {
         // Seed only the Store prerequisite; no account login or tested terminal is simulated.
         cx.store.set_markets(vec![market()]);

@@ -45,6 +45,15 @@ for (const command of [
       assert.deepEqual(actions, [{ op: 'done', command: 73,
         error: 'symbol-aware amendment is unsupported by this venue',
         detail: { message: 'symbol-aware amendment is unsupported by this venue' } }]);
+    } else if (command.op === 'cancelOrdersWithSymbols') {
+      // Refused NotSent before its order lock: an unanswered one held it until restart.
+      assert.equal(actions.length, 1);
+      const [result] = actions;
+      assert.equal(result.op, 'done');
+      assert.equal(result.command, 73);
+      assert.equal(result.error, 'symbol-routed cancellation is unsupported by this venue');
+      assert.equal(result.detail.kind, 'unsupported');
+      assert.equal(result.detail.outcome, 'notSent');
     } else {
       assert.deepEqual(actions, [{ op: 'event', level: 'warn', code: 'command.unsupported',
         message: 'unsupported BingX command' }]);
@@ -53,8 +62,8 @@ for (const command of [
 }
 
 // Nonterminal native warnings still use the unchanged host deadline, never resend.
+// cancelOrdersWithSymbols is no longer one: the engine refuses it at once (#3850).
 for (const command of [
-  { op: 'cancelOrdersWithSymbols', orders: [{ id: 'offline-codec-probe', symbol: '__codec_probe__' }] },
   { op: 'fetchOrderBook', symbol: '__codec_probe__', limit: 1 },
 ]) {
   test(`host bounds unadvertised ${command.op} with its normal deadline`, async () => {
