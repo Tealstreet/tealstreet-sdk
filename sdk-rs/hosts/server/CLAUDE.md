@@ -538,10 +538,11 @@ is gone hands its debt to the next joiner. Entries are freed with the algo host;
 dispose or router fence moves the still-owed ones into the next init's notice.
 Replay is in memory: a box restart or drain loses it, as does a lease that moves the
 account to another box. NX never re-places orders on a repeated end (attached TP/SL
-is keyed by the chase's `clientId`), but a repeat can repeat a toast. Known
-regression: NX mints a new `instanceId` per worker, so a reloaded tab is a new
-device and is replayed an end it already proved while another device still owes
-it; only an NX seen-set by algo id, or a stable client id, removes that.
+is keyed by the chase's `clientId`), but a repeat can repeat a toast. NX mints
+a new `instanceId` per worker, so a reloaded tab is a new device and is replayed
+an end it already proved while another device still owes it; the safe-cex
+`AlgoControlWatch` remembers each chase end a tab heard in its sessionStorage
+(`tabSeenEnds`) and never re-toasts it.
 
 `twap:complete` (`{id, end: "completed" | "stopped", ordersExecuted,
 ordersCount}`) is `TwapEffect::Ended`: every slice handed off, or the user's
