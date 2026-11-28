@@ -58,8 +58,12 @@ Two more cases let such a device hand the key over again on the same box:
   a signer failure, proxy-token expiry or a settings rebuild that erased the key.
   There is no key to release, so there is nothing to bar.
 
-The TWAP ids a release stopped are kept for the same 48 hours; a client's saved copy
-of one is answered `twap:complete` instead of being restored.
+The TWAP ids a release stopped (those listed when it ran, plus any its `Dispose` stops)
+are kept for the same 48 hours; a client's saved copy of one is answered `twap:complete`
+instead of being restored. Like the bar, this record is memory-only: a box restart or a
+user move to another box loses it, and so does the 48 h lapse. After any of those a
+device's saved copy of a released TWAP restores as running, unless a router
+interruption marker happens to cover that id, which restores it paused.
 
 Retained running or paused jobs continue to refuse idle release after the session
 resume grace ends. Drain and router-lease fences remain authoritative throughout

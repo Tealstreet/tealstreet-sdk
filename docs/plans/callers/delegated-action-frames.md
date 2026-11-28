@@ -457,7 +457,10 @@ not apply. A refused or `Busy` claim is not retried with the flag: the automatic
 meets the bar and is told `mode_released`, and the user chooses again. A DELEGATED-only
 client (mobile) that never sends `claimDelegated` stays barred for 48 hours after a
 Cosigned choice elsewhere. A restored TWAP the release stopped is answered with
-`twap:complete` (`end: "stopped"`); the client should forget its saved copy. The bar has
-gaps (restart, box move, the 48 h lapse, no resident to release): see
+`twap:complete` (`end: "stopped"`); the client should forget its saved copy. That
+record, like the bar, lives only in the box's memory: after a box restart, a move to
+another box or 48 hours, a saved copy restores as running (paused only if a router
+interruption marker covers it), so a client must not rely on the box to forget it. The
+bar has gaps (restart, box move, the 48 h lapse, no resident to release): see
 `sdk-rs/hosts/server/DELEGATED_RETENTION.md`.
 

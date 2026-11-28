@@ -288,6 +288,22 @@ pub(crate) struct ReleasedTwapGuard {
 }
 
 impl ReleasedTwapGuard {
+    #[cfg(test)]
+    pub(crate) fn for_test(released: ReleasedTwaps, key: (String, String)) -> Self {
+        Self { released, key }
+    }
+
+    /// Adds TWAPs to this account's live release; after the record lapses there is none.
+    pub(crate) fn record(&self, twaps: impl IntoIterator<Item = String>) {
+        let mut released = self.released.lock().unwrap();
+        let now = tokio::time::Instant::now();
+        if let Some((until, ids)) = released.get_mut(&self.key)
+            && *until > now
+        {
+            ids.extend(twaps);
+        }
+    }
+
     pub(crate) fn contains(&self, twap: &str) -> bool {
         let mut released = self.released.lock().unwrap();
         let now = tokio::time::Instant::now();
@@ -2869,6 +2885,8 @@ impl Registry {
             entry.0 = until;
             entry.1.extend(twaps.map(|job| job.id));
             drop(released);
+            // A TWAP the host starts before it reads `Dispose` is recorded from its final list.
+            account.running.mark_released();
             // In the same step: no join can attach to the released account and miss the notice.
             accounts.remove(&key);
         }
@@ -2926,6 +2944,17 @@ impl Registry {
             .lock()
             .unwrap()
             .insert((user.to_owned(), name), until);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release_twaps_for_test(&self, user: &str, init: &InitPayload, twaps: &[&str]) {
+        let name = identity::registry_name(user, init).unwrap();
+        let until = tokio::time::Instant::now() + retention::DELEGATED_RETENTION;
+        let twaps = twaps.iter().map(|twap| (*twap).to_owned()).collect();
+        self.released_twaps
+            .lock()
+            .unwrap()
+            .insert((user.to_owned(), name), (until, twaps));
     }
 
     /// The live bar on this account, if an explicit Cosigned choice released it.

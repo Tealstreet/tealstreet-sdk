@@ -169,8 +169,11 @@ removed only once the DELEGATED mode is established; a claim whose upgrade fails
 (`ProbeRefusal::RELEASED`), never a generic transient refusal. The release removes the
 account from `accounts` in the same locked step, so no join attaches to it unnoticed,
 and records the TWAP ids it stopped (`ReleasedTwaps`): the algo host drops a restore of
-one and answers `twap:complete`, so no device restarts it under Cosigned. **The bar
-is memory-only and has gaps:** a box restart, a user move to another box, the 48 h
+one and answers `twap:complete`, so no device restarts it under Cosigned. The release's
+snapshot misses a TWAP queued ahead of its `Dispose`, so it also marks `Running` and the
+host records its final `active_twaps` when it reads that `Dispose`. **The bar and this
+record are memory-only and have gaps** (after one, a saved copy of a released TWAP
+restores as running): a box restart, a user move to another box, the 48 h
 lapse, and a Cosigned choice made while this box holds no DELEGATED resident for the
 account all let a Delegated device that missed `mode_released` hand its key over again
 (accepted by the lead as a limitation, 2026-11-28; `DELEGATED_RETENTION.md`). The caller contract is in
