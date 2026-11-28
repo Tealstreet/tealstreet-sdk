@@ -843,3 +843,31 @@ fn an_id_never_listed_is_refused_unsent() {
     let refusal = h.result(94).unwrap().as_ref().unwrap_err();
     assert!(refusal.contains("Order 999 not found"), "{refusal}");
 }
+
+#[test]
+fn review_b_e_a_reused_ids_lost_resting_copy_survives_the_old_orders_unknown_answer() {
+    let mut h = ready(Variant::Spot);
+    lose_rows(&mut h, Variant::Spot);
+    h.event(Event::Command(Command::CancelOrders {
+        command: 96,
+        ids: vec!["maker".into()],
+    }));
+    let cancel = h.take("/api/v3/order");
+    // While the old order's cancel is in flight, the id is reused by a resting order
+    // (native 15) that a stale snapshot then drops too.
+    reuse_spot_id(&mut h);
+    lose_rows(&mut h, Variant::Spot);
+    let resting = h.engine.store().lost_order("maker").cloned();
+    assert!(resting.is_some(), "the reused order's copy is kept");
+    h.reply(
+        cancel.id,
+        400,
+        "",
+        r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+    );
+    let kept = h.engine.store().lost_order("maker").cloned();
+    assert_eq!(
+        kept, resting,
+        "-2011 for native 12 forgot the copy of native 15, which still rests"
+    );
+}
