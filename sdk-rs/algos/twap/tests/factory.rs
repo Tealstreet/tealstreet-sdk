@@ -2741,3 +2741,167 @@ async fn a_slice_landing_late_in_disposal_is_named_inside_the_deadline() {
         })
         .await;
 }
+
+/// A one-slice limit TWAP whose placement answers once the returned sender fires.
+fn start_held_limit_twap(port: &Port, factory: &TwapFactory, cx: &AlgoCx) -> oneshot::Sender<()> {
+    let (answer, pending) = oneshot::channel();
+    *port.held_answer.borrow_mut() = Some(pending);
+    factory
+        .handle(
+            "twap:start",
+            &twap_options(json!({ "useLimitOrders": true, "ordersCount": 1 })),
+            cx,
+        )
+        .unwrap();
+    answer
+}
+
+#[tokio::test(start_paused = true)]
+async fn slices_landing_at_different_times_in_disposal_are_each_named_inside_the_deadline() {
+    LocalSet::new()
+        .run_until(async {
+            let port = Rc::new(Port::default());
+            port.store.borrow_mut().tickers.insert(
+                "BTCUSDT".into(),
+                Ticker {
+                    id: "BTCUSDT".into(),
+                    symbol: "BTCUSDT".into(),
+                    bid: 100.0,
+                    ask: 100.5,
+                    last: 100.25,
+                    ..Ticker::default()
+                },
+            );
+            let orders = ["order-1", "order-2", "order-3"];
+            port.ok_ids.borrow_mut().extend(orders.map(str::to_owned));
+            let cx = AlgoCx::new(port.clone(), Scope::new());
+            let factory = TwapFactory::new("a", cx.clone(), Rc::new(Chasers::default()));
+            let mut placements = Vec::new();
+            for _ in orders {
+                placements.push(start_held_limit_twap(&port, &factory, &cx));
+                settle().await;
+            }
+            factory.terminate_all();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let (mut unanswered, mut at) = (Vec::new(), 0);
+            for ((placement, order), lands_at) in placements.into_iter().zip(orders).zip([2, 6, 9])
+            {
+                tokio::time::advance(Duration::from_secs(lands_at - at)).await;
+                at = lands_at;
+                let (never, cancel) = oneshot::channel::<()>();
+                unanswered.push(never);
+                *port.held_answer.borrow_mut() = Some(cancel);
+                port.store.borrow_mut().orders.push(open_order(order));
+                placement.send(()).unwrap();
+                settle().await;
+            }
+            assert_eq!(cancelled_ids(&port).len(), 3, "{:?}", cancelled_ids(&port));
+            tokio::time::timeout_at(deadline, factory.placements_settled())
+                .await
+                .expect("every late slice's unanswered cancel must be told before disposal");
+            assert_eq!(errors(&port).len(), 3, "{:?}", errors(&port));
+        })
+        .await;
+}
+
+/// What a typed (exec `twap`) start's own stop is told, after a nuke or not.
+async fn typed_limit_twap_stop_after(nuke: bool) -> Vec<Value> {
+    let (port, _cx, factory) = resting_limit_slice(true).await;
+    if nuke {
+        factory.stop_for_nuke();
+        factory.placements_settled().await;
+    }
+    tokio::time::advance(Duration::from_secs(60)).await;
+    settle().await;
+    let before = errors(&port).len();
+    port.ok_ids.borrow_mut().push_back("order-2".to_owned());
+    let options: safe_cex_algo_twap::TwapOptions = serde_json::from_str(&twap_options(
+        json!({ "useLimitOrders": true, "ordersCount": 1, "origin": "cli" }),
+    ))
+    .unwrap();
+    let id = factory.start(options).unwrap();
+    settle().await;
+    port.store.borrow_mut().orders.push(open_order("order-2"));
+    // The venue answers this TWAP's cancel 100 ms after it is sent.
+    port.answer_ms.set(100);
+    assert!(factory.stop(&id));
+    settle().await;
+    factory.placements_settled().await;
+    assert!(
+        cancelled_ids(&port)
+            .iter()
+            .any(|(_, ids)| ids == &["order-2".to_owned()]),
+        "{:?}",
+        cancelled_ids(&port)
+    );
+    errors(&port).split_off(before)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_typed_start_without_a_nuke_hears_its_cancel_answer() {
+    LocalSet::new()
+        .run_until(async {
+            let told = typed_limit_twap_stop_after(false).await;
+            assert!(told.is_empty(), "{told:?}");
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_typed_start_after_a_nuke_gets_a_fresh_cancel_window() {
+    LocalSet::new()
+        .run_until(async {
+            let told = typed_limit_twap_stop_after(true).await;
+            assert!(
+                told.is_empty(),
+                "a closed nuke window cut its cancel short: {told:?}"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_disposal_after_a_nuke_gets_its_own_cancel_window() {
+    LocalSet::new()
+        .run_until(async {
+            let (port, _cx, factory) = resting_limit_slice(true).await;
+            factory.stop_for_nuke();
+            factory.placements_settled().await;
+            tokio::time::advance(Duration::from_secs(60)).await;
+            settle().await;
+            let before = errors(&port).len();
+            let placement = {
+                let (answer, pending) = oneshot::channel();
+                *port.held_answer.borrow_mut() = Some(pending);
+                answer
+            };
+            port.ok_ids.borrow_mut().push_back("order-2".to_owned());
+            let options: safe_cex_algo_twap::TwapOptions = serde_json::from_str(&twap_options(
+                json!({ "useLimitOrders": true, "ordersCount": 1, "origin": "cli" }),
+            ))
+            .unwrap();
+            factory.start(options).unwrap();
+            settle().await;
+            factory.terminate_all();
+            tokio::time::advance(Duration::from_secs(5)).await;
+            port.store.borrow_mut().orders.push(open_order("order-2"));
+            // The slice lands 5 s into the disposal; its cancel is answered in 100 ms.
+            port.answer_ms.set(100);
+            placement.send(()).unwrap();
+            settle().await;
+            factory.placements_settled().await;
+            assert!(
+                cancelled_ids(&port)
+                    .iter()
+                    .any(|(_, ids)| ids == &["order-2".to_owned()]),
+                "{:?}",
+                cancelled_ids(&port)
+            );
+            let told = errors(&port).split_off(before);
+            assert!(
+                told.is_empty(),
+                "the nuke's closed window cut it short: {told:?}"
+            );
+        })
+        .await;
+}
