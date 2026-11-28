@@ -2887,8 +2887,16 @@ impl PhemexPerpetuals {
         for id in accepted {
             self.trading.acknowledged.remove(id);
         }
-        for id in finalized.keys() {
+        for (id, status) in finalized {
             self.account.terminal(id, cx.now);
+            // A lost row has no row to finish: its kept copy, and its legs', end instead.
+            if matches!(status, OrderStatus::Closed | OrderStatus::Canceled)
+                && cx.store.order(id).is_none()
+            {
+                let legs = [format!("{id}__stop_loss"), format!("{id}__take_profit")];
+                cx.store
+                    .forget_lost_orders(&[id.as_str(), legs[0].as_str(), legs[1].as_str()]);
+            }
         }
         for o in before {
             if native(&o.id).is_ok_and(|id| gone.contains(id)) {

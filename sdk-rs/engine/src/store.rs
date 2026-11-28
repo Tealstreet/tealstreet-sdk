@@ -985,8 +985,9 @@ impl Store {
     /// Mutate one order in place; returns whether it exists.
     pub fn update_order(&mut self, id: &str, update: impl FnOnce(&mut Order)) -> bool {
         let Some(index) = self.orders.iter().position(|order| order.id == id) else {
-            // News of a lost order (a fill, a trigger, its end) forgets its copy. Only the
-            // engine's own Canceling mark, sent with a cancel, keeps it for a retry.
+            // News of a lost order (its fill, a trigger, its end) forgets its copy, but for
+            // the engine's own Canceling mark, kept for a retry, and a partial fill, whose
+            // remainder still rests and stays cancellable with its new size.
             if let Some(kept) = self
                 .lost_orders
                 .iter()
@@ -994,8 +995,14 @@ impl Store {
             {
                 let mut marked = self.lost_orders[kept].1.clone();
                 update(&mut marked);
-                if marked.status != OrderStatus::Canceling {
-                    self.lost_orders.remove(kept);
+                match marked.status {
+                    OrderStatus::Canceling => {}
+                    OrderStatus::Open if marked.filled < marked.amount => {
+                        self.lost_orders[kept].1 = marked;
+                    }
+                    _ => {
+                        self.lost_orders.remove(kept);
+                    }
                 }
             }
             return false;
@@ -2234,14 +2241,13 @@ mod tests {
         lost(&mut store);
         assert!(!store.set_order_status("x", OrderStatus::Canceling));
         assert!(store.lost_order("x").is_some());
-        // Any other news with no row, such as a fill on the stream, forgets it.
+        // A partial fill with no row keeps the remainder cancellable, at its new size.
         assert!(!store.update_order("x", |order| order.filled = 1.0));
+        assert_eq!(store.lost_order("x").map(|order| order.filled), Some(1.0));
+        // A full fill, or any end, forgets it.
+        assert!(!store.update_order("x", |order| order.filled = 2.0));
         assert!(store.lost_order("x").is_none());
-        for status in [
-            OrderStatus::Closed,
-            OrderStatus::Canceled,
-            OrderStatus::Open,
-        ] {
+        for status in [OrderStatus::Closed, OrderStatus::Canceled] {
             let mut store = Store::default();
             lost(&mut store);
             assert!(!store.set_order_status("x", status));
