@@ -2113,3 +2113,19 @@ above their ceiling.
 | bitget | 2984206 | 2983936 | 2995200 |
 | kucoinspot | 2763400 | 2757632 | 2774016 |
 | woo | 2969222 | 2963456 | 2979840 |
+
+## 2026-11-28 — #3855 merged with #3850 raises the combined cap
+
+The same merge also puts the combined package 5197 B over its ceiling (PR run
+46200606787, job 141152197923, PR head
+`5a0afe6fda195de933fea172b25af58a2dd8190d`: "combined wasm 18126925 exceeds
+18121728 bytes", web and Node modules both 18126925 B, sha256 `bab867f3`). A
+combined package over its cap is not retained as an artifact (the upload step
+follows the budget check), so the measurement comes from that job's budget
+report. Rule-17 raise per `harness/CLAUDE.md`, at measured + 10 KiB rounded up to
+a KiB with `wasm-budget.mjs` `nextWasmCap`, the formula `update-wasm-caps.mjs`
+applies.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18126925 | 18121728 | 18138112 |
