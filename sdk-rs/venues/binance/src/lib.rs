@@ -1429,6 +1429,10 @@ fn buffered(event: &DepthEvent<'_>) -> BufferedDepth {
 }
 
 impl Venue for BinanceFutures {
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn write_failure_text() -> Option<fn(&VenueError) -> String> {
         Some(trading::terminal_failure_text)
     }

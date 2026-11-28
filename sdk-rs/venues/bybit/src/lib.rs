@@ -2923,6 +2923,10 @@ impl BybitLinear {
 }
 
 impl Venue for BybitLinear {
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn http_pacing(&self) -> &[safe_cex_engine::request_context::Pacing] {
         &[history::ORDER_HISTORY_PACING, pacing::WRITE, pacing::BATCH]
     }
