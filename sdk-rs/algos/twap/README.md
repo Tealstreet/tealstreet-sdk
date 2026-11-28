@@ -172,8 +172,10 @@ whose placement lands after the stop.
 The slices persist in `TwapState.limitSlices` (`orderIds`, `price`, `size`), so a
 restored TWAP still owns and cancels them, and a row in its last interval
 (no sizes left, slices held) is restorable. Finishing does not complete when
-the last slice is placed: the TWAP stays `running` for that slice's interval and
-completes at its stated duration, then cancels what still rests.
+the last slice is placed: the TWAP stays `running` for one slice interval after
+that placement settles (its timer and the saved `nextOrderAt` share that deadline),
+then cancels what still rests. If every slice ends first, it completes then rather
+than saving a row with nothing left, which a restore would refuse.
 
 A slice that ends is forgotten when it ends: the factory subscribes to the
 account's changes and drops any slice order the store shows `Closed` or
@@ -192,9 +194,10 @@ only where the engine cancels such a row (bybit*, hyrotrader, hyperliquid*,
 bitget*, and `cancel_with_symbols` venues), and by id elsewhere, where that
 refusal is toasted as unconfirmed. Other venues never plan `CancelOrdersWithSymbols`;
 the engine refuses it NotSent before it takes an order lock (`Venue::answers_cancel_with_symbols`),
-because on OKX an unanswered one held the lock and blocked cancel-all. Each cancel is bounded by the
-chaser's answer bound and counted in `placements_settled`, so disposal and nuke
-wait for it, never forever.
+because on OKX an unanswered one held the lock and blocked cancel-all. Each cancel is bounded by
+`CANCEL_BOUND_MS` (8 s) and counted in `placements_settled`, so disposal and nuke
+wait for it, never forever. Both hosts assert it is under their 10 s shutdown
+deadline, so an unanswered cancel names its slices before the scope is disposed.
 
 No refusal proves an order gone. A venue's own not-found or already-filled answer
 makes its cancel succeed: Bybit 110001/170213 and OKX 51400 are `Satisfied(Cancel)`

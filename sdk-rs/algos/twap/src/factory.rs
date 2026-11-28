@@ -657,7 +657,7 @@ impl Inner {
         let (inner, task_cx, symbol) = (inner.clone(), cx.clone(), symbol.to_owned());
         cx.spawn(async move {
             let result =
-                safe_cex_algos::executor::timeout(safe_cex_chaser::ANSWER_BOUND_MS, future)
+                safe_cex_algos::executor::timeout(crate::CANCEL_BOUND_MS, future)
                     .await
                     .unwrap_or_else(|_| {
                         Err(VenueError::new("The cancel got no answer").outcome(Outcome::Unknown))

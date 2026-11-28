@@ -837,6 +837,10 @@ impl TwapBook {
     }
 }
 
+/// How long a limit-slice cancel may go unanswered before it is reported unconfirmed.
+/// Under the hosts' 10 s shutdown deadline, so disposal still names the slices.
+pub const CANCEL_BOUND_MS: u64 = 8_000;
+
 /// A row that is not restored leaves its limit slices to the user: name them.
 fn still_open(entry: &PersistedTwap) -> String {
     if entry.state.limit_slices.is_empty() {

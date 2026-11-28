@@ -528,8 +528,9 @@ page reads a normal finish as a lost TWAP (AGT-58). A halt on an unknown outcome
 (`twap:outcome` tells it) and an account disposal (`terminate_all`) send none:
 a disposal must never read as a normal end.
 With "Limit orders" slices, `completed` arrives one slice interval after the
-last slice, at the TWAP's stated duration, once cancels for its unfilled slices
-have been requested. It does not prove none still rests: those cancels settle
+last slice's placement settles, once cancels for its unfilled slices have been
+requested. The stated duration is the target: a late placement answer delays
+completion by the same amount, and if every slice fills first it completes then. It does not prove none still rests: those cancels settle
 afterwards, and a failed one is reported on its own (`algos/twap/README.md` →
 "Limit slices end with their TWAP").
 

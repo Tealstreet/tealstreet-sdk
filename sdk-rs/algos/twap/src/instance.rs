@@ -268,6 +268,16 @@ impl TwapInstance {
             .retain(|slice| !slice.order_ids.is_empty());
         let dropped = self.current_order_ids().len() != before;
         self.state_changed |= dropped;
+        // Its last interval with every slice ended: nothing is left to place or cancel.
+        let running = matches!(self.state.status, TwapStatus::Running | TwapStatus::Paused);
+        if dropped
+            && running
+            && self.state.orders_sizes.is_empty()
+            && self.state.in_flight.is_none()
+            && self.state.limit_slices.is_empty()
+        {
+            self.complete();
+        }
         dropped
     }
 
@@ -774,13 +784,18 @@ impl TwapInstance {
     fn finish_slice(&mut self, orders_executed: u32, next_order_at: f64, wait_ms: f64, now: f64) {
         self.state.orders_executed = orders_executed;
         self.state_changed = true;
-        // Resting limit slices get the last slice's interval to fill, so the TWAP ends
-        // at its stated duration; the wake then finds no slice left and completes.
-        if self.state.orders_sizes.is_empty() && self.state.limit_slices.is_empty() {
-            self.complete();
-            return;
+        // Resting limit slices get one slice interval after the last placement settles
+        // to fill; the wake then finds no slice left and completes.
+        if self.state.orders_sizes.is_empty() {
+            if self.state.limit_slices.is_empty() {
+                self.complete();
+                return;
+            }
+            // Saved as the timer's own deadline, so a restore waits the same interval.
+            self.state.next_order_at = now + wait_ms;
+        } else {
+            self.state.next_order_at = next_order_at;
         }
-        self.state.next_order_at = next_order_at;
         self.slice_due_at = Some(now + wait_ms);
     }
 

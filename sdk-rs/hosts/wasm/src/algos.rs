@@ -36,6 +36,8 @@ fn is_algo_command(id: CommandId) -> bool {
 
 /// Bound on settling chaser cancels before the scope is disposed anyway.
 const SHUTDOWN_DEADLINE_MS: u64 = 10_000;
+// An unanswered TWAP cancel is reported, naming its slices, before disposal.
+const _: () = assert!(safe_cex_algo_twap::CANCEL_BOUND_MS < SHUTDOWN_DEADLINE_MS);
 
 /// Run-then-submit rounds per host call: each round's completions may queue
 /// more commands; past this the rest wait for the next call.

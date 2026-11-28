@@ -2576,10 +2576,13 @@ async fn a_restored_slice_already_ended_is_forgotten_when_the_driver_starts() {
     LocalSet::new()
         .run_until(async {
             let port = Rc::new(Port::default());
-            port.store.borrow_mut().orders.push(safe_cex_engine::model::Order {
-                status: OrderStatus::Closed,
-                ..open_order("o1")
-            });
+            port.store
+                .borrow_mut()
+                .orders
+                .push(safe_cex_engine::model::Order {
+                    status: OrderStatus::Closed,
+                    ..open_order("o1")
+                });
             let cx = AlgoCx::new(port.clone(), Scope::new());
             let factory = TwapFactory::with_owner(
                 "a",
