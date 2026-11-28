@@ -134,7 +134,7 @@ import { parseLighterApiKeyIndex } from '../lighter/lighter.utils';
 import { BROKER_ID as OKX_BROKER_ID } from '../okx/okx.types';
 import { BROKER_ID as PHEMEX_BROKER_ID } from '../phemex/phemex.types';
 import { txflowClientOrderIdRule } from '../txflow/txflow.client-id';
-import { AlgoControlWatch } from './algoControlWatch';
+import { AlgoControlWatch, tabSeenEnds } from './algoControlWatch';
 import { mapAsterDEXSignerSetup } from './asterdexSignerSetup';
 import { assertBetaAccount, assertBetaVenue, BETA_VENUES, isBetaVenue } from './betaVenues';
 import {
@@ -1188,6 +1188,7 @@ export class RustEngineExchange extends BaseExchange {
       subscribe: (listener) => this.store.subscribe(listener),
       resend: (op, data) => this.emitter.emit(op, data),
       tell: (message) => this.emitter.emit('error', message, { forceToast: true }),
+      seen: tabSeenEnds(this.name),
     });
     this.algoControlWatch = watch;
     for (const op of ALGO_CONTROL_OPS) this.on(op, (data: unknown) => watch.observe(op, data));

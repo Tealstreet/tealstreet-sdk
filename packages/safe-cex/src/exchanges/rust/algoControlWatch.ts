@@ -24,6 +24,55 @@ export type ChaseEnd = {
   replayed?: boolean;
 };
 
+/** Chase ends this tab has heard, live or replayed. */
+export type SeenEnds = { has: (id: string) => boolean; add: (id: string) => void };
+
+const SEEN_ENDS_KEY = 'tealstreet:seenChaseEnds';
+/** Past the hosted server's 30-minute replay window (`UNHEARD_TTL`). */
+const SEEN_ENDS_KEEP_MS = 60 * 60_000;
+const SEEN_ENDS_MAX = 256;
+
+/**
+ * Chase ends this tab has heard, kept in its sessionStorage: a reloaded tab is a
+ * new hosted device, which the server replays an end the tab already showed.
+ * Without storage it remembers them for this page only.
+ */
+export const tabSeenEnds = (venue: string, now: () => number = Date.now): SeenEnds => {
+  const page = new Set<string>();
+  const key = (id: string) => `${venue}\n${id}`;
+  const read = (): Array<[string, number]> => {
+    try {
+      const rows: unknown = JSON.parse(sessionStorage?.getItem(SEEN_ENDS_KEY) ?? '[]');
+      if (!Array.isArray(rows)) return [];
+      return rows.filter(
+        (row): row is [string, number] =>
+          Array.isArray(row) && typeof row[0] === 'string' && typeof row[1] === 'number' && now() - row[1] < SEEN_ENDS_KEEP_MS,
+      );
+    } catch {
+      return [];
+    }
+  };
+  return {
+    has: (id) => page.has(key(id)) || read().some(([seen]) => seen === key(id)),
+    add: (id) => {
+      page.add(key(id));
+      if (page.size > SEEN_ENDS_MAX) page.delete(page.values().next().value as string);
+      try {
+        const rows = read().filter(([seen]) => seen !== key(id));
+        rows.push([key(id), now()]);
+        sessionStorage?.setItem(SEEN_ENDS_KEY, JSON.stringify(rows.slice(-SEEN_ENDS_MAX)));
+      } catch {
+        // A full or blocked storage leaves only this page's memory.
+      }
+    },
+  };
+};
+
+const pageSeenEnds = (): SeenEnds => {
+  const ids = new Set<string>();
+  return { has: (id) => ids.has(id), add: (id) => void ids.add(id) };
+};
+
 /** A stop the user was told was uncertain: they are owed how it ended. */
 type Owed = { label: string; done?: () => void };
 
@@ -56,6 +105,8 @@ type AlgoWatchHost = {
   /** Sends the op again through the account's bridge, as the original click did. */
   resend: (op: string, data: unknown) => void;
   tell: (message: string) => void;
+  /** Chase ends heard before, by this tab; this page's alone when absent. */
+  seen?: SeenEnds;
 };
 
 const chaserStopped = (rows: Rows, id: string) => {
@@ -81,14 +132,15 @@ export class AlgoControlWatch {
   /** Chases the rows show running, and those whose completion came. */
   private running = new Map<string, ActiveChaser>();
   private readonly ended = new Set<string>();
-  /** Chase ends already told to a page that was away. */
-  private readonly toldAway = new Set<string>();
+  /** Chase ends already heard, so a replay of one is not told as news. */
+  private readonly seen: SeenEnds;
   /** Chases a stop was sent for: whoever sent it reports how they end. */
   private readonly stopSent = new Set<string>();
   private readonly unended = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly stopTracking: () => void;
 
   constructor(private readonly host: AlgoWatchHost) {
+    this.seen = host.seen ?? pageSeenEnds();
     this.stopTracking = host.subscribe(() => this.trackChases());
     this.trackChases();
   }
@@ -175,11 +227,12 @@ export class AlgoControlWatch {
       for (const check of [...this.checks]) check();
       this.completedChaseSymbols.delete(event.symbol);
     }
+    const heardBefore = event.id !== undefined && this.seen.has(event.id);
+    if (event.id !== undefined) this.seen.add(event.id);
     const owed = event.id === undefined ? undefined : this.owed.get(event.id);
     if (!owed || event.id === undefined) {
-      // Once per chase: a later rejoin may replay the same end again.
-      if (event.replayed && !event.outcomeTold && event.id !== undefined && !this.toldAway.has(event.id)) {
-        this.toldAway.add(event.id);
+      // Once per chase, across a rejoin or a reload of this tab: either may replay it.
+      if (event.replayed && !event.outcomeTold && event.id !== undefined && !heardBefore) {
         this.host.tell(awayOutcome(event));
       }
       return;

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { OrderSide } from '../types';
 import { TwapStatus } from '../webworker/twap/TwapStatus';
-import { AlgoControlWatch, type SeenEnds } from '../exchanges/rust/algoControlWatch';
+import { AlgoControlWatch, type SeenEnds, tabSeenEnds } from '../exchanges/rust/algoControlWatch';
 
 const chaser = (id: string, isStopped = false) => ({ id, symbol: 'BTCUSDT', side: OrderSide.Buy, isStopped }) as never;
 const twap = (id: string, status: TwapStatus) => ({ id, status }) as never;
@@ -218,6 +218,56 @@ describe('a chase that ended while the page was away', () => {
     watch.chaseCompleted({ id: 'c1', symbol: 'BTCUSDT', size: 1, filled: 1 });
     watch.chaseCompleted({ id: 'c2', symbol: 'BTCUSDT', size: 1, filled: 1, replayed: true, outcomeTold: true });
     expect(told).toEqual([]);
+  });
+});
+
+describe('the chase ends a tab has heard', () => {
+  const storage = () => {
+    const items = new Map<string, string>();
+    return {
+      getItem: (key: string) => items.get(key) ?? null,
+      setItem: (key: string, value: string) => void items.set(key, value),
+      removeItem: (key: string) => void items.delete(key),
+    };
+  };
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('survive a reload of the tab, per venue, until an hour has passed', () => {
+    vi.stubGlobal('sessionStorage', storage());
+    let now = 1_000;
+    tabSeenEnds('bybit', () => now).add('c1');
+    const reloaded = tabSeenEnds('bybit', () => now);
+    expect(reloaded.has('c1')).toBe(true);
+    expect(tabSeenEnds('okx', () => now).has('c1')).toBe(false);
+    now += 60 * 60_000;
+    expect(tabSeenEnds('bybit', () => now).has('c1')).toBe(false);
+  });
+
+  it('keep only the newest 256', () => {
+    vi.stubGlobal('sessionStorage', storage());
+    const seen = tabSeenEnds('bybit');
+    for (let i = 0; i < 300; i += 1) seen.add(`c${i}`);
+    const reloaded = tabSeenEnds('bybit');
+    expect(reloaded.has('c0')).toBe(false);
+    expect(reloaded.has('c299')).toBe(true);
+  });
+
+  it('fall back to this page alone when storage throws or is missing', () => {
+    vi.stubGlobal('sessionStorage', {
+      getItem: () => {
+        throw new Error('blocked');
+      },
+      setItem: () => {
+        throw new Error('full');
+      },
+    });
+    const seen = tabSeenEnds('bybit');
+    seen.add('c1');
+    expect(seen.has('c1')).toBe(true);
+    vi.stubGlobal('sessionStorage', undefined);
+    const bare = tabSeenEnds('bybit');
+    bare.add('c2');
+    expect(bare.has('c2')).toBe(true);
   });
 });
 
