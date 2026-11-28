@@ -2330,9 +2330,10 @@ async fn an_unanswered_slice_cancel_is_bounded_and_told() {
             factory.handle("twap:stop", &id.to_string(), &cx).unwrap();
             settle().await;
             assert_eq!(factory.pending_placements(), 1);
-            tokio::time::timeout(Duration::from_secs(60), factory.placements_settled())
+            // Inside the hosts' 10 s shutdown deadline, so disposal still names the slice.
+            tokio::time::timeout(Duration::from_millis(9_999), factory.placements_settled())
                 .await
-                .expect("disposal must not wait forever on an unanswered cancel");
+                .expect("an unanswered cancel must settle inside the shutdown deadline");
             assert_eq!(
                 errors(&port),
                 [json!(
@@ -2565,6 +2566,51 @@ async fn a_limit_slice_landing_after_an_owner_change_is_named_and_not_cancelled(
                 "TWAP BTCUSDT’s limit order placed as the account connection changed is still open: buy 0.5 at 100 (order order-1)."
             )), "{:?}", errors(&port));
             cx.scope.dispose();
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restored_slice_already_ended_is_forgotten_when_the_driver_starts() {
+    use safe_cex_engine::model::OrderStatus;
+    LocalSet::new()
+        .run_until(async {
+            let port = Rc::new(Port::default());
+            port.store.borrow_mut().orders.push(safe_cex_engine::model::Order {
+                status: OrderStatus::Closed,
+                ..open_order("o1")
+            });
+            let cx = AlgoCx::new(port.clone(), Scope::new());
+            let factory = TwapFactory::with_owner(
+                "a",
+                safe_cex_algo_twap::TwapOwner {
+                    owner_id: "restorer".into(),
+                    generation: 7,
+                },
+                cx.clone(),
+                Rc::new(Chasers::default()),
+            );
+            let options: Value =
+                serde_json::from_str(&twap_options(json!({ "useLimitOrders": true }))).unwrap();
+            // Its last interval, with the one slice filled while nothing was running.
+            let restore = json!([{
+                "id": "restored", "ownerId": "restorer", "ownerGeneration": 7, "options": options,
+                "state": { "accountName": "a", "activeMarket": { "symbol": "BTCUSDT" },
+                    "size": 1, "ordersSizes": [], "side": "buy", "status": "running",
+                    "ordersCount": 2, "ordersExecuted": 2, "nextOrderAt": cx.now_ms() + 30_000.0,
+                    "limitSlices": [{ "orderIds": ["o1"], "price": 100, "size": 0.5 }] }
+            }]);
+            factory
+                .handle("twap:state", &restore.to_string(), &cx)
+                .unwrap();
+            settle().await;
+            // A later order read drops the closed row without a change the factory sees.
+            port.store.borrow_mut().orders.clear();
+            tokio::time::advance(Duration::from_secs(31)).await;
+            settle().await;
+            assert!(cancelled_ids(&port).is_empty());
+            assert!(errors(&port).is_empty(), "{:?}", errors(&port));
+            assert!(factory.active_twaps("a").is_empty());
         })
         .await;
 }

@@ -203,3 +203,28 @@ fn a_twap_restored_in_its_last_interval_completes_and_cancels_once() {
     assert!(restored.wake_at().is_none());
     assert!(cancelled(&restored.wake(&mut env, &view)).is_empty());
 }
+
+#[test]
+fn a_last_interval_whose_slices_all_fill_completes_rather_than_saving_an_empty_row() {
+    let (mut book, mut env, view, id) = one_slice_resting("o1");
+    env.advance(INTERVAL_MS);
+    let second = book.wake(&mut env, &view);
+    settle_all(&mut book, &mut env, &id, &second, Ok(vec!["o2".into()]));
+    let filled = book.forget_ended_orders(|_| true);
+    assert!(cancelled(&filled).is_empty());
+    assert_eq!(ended(&filled), Some(TwapEnd::Completed));
+    assert!(book.get(&id).is_none());
+    assert!(book.serialize_state().get(&id).is_none());
+}
+
+#[test]
+fn the_last_interval_saves_the_deadline_its_timer_uses() {
+    let (mut book, mut env, view, id) = one_slice_resting("o1");
+    env.advance(INTERVAL_MS);
+    let second = book.wake(&mut env, &view);
+    // The last placement answers ten seconds late.
+    env.advance(10_000.0);
+    settle_all(&mut book, &mut env, &id, &second, Ok(vec!["o2".into()]));
+    let saved = book.serialize_state()[&id]["state"]["nextOrderAt"].as_f64();
+    assert_eq!(saved, book.wake_at());
+}
