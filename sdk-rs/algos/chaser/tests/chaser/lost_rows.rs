@@ -1,0 +1,255 @@
+//! A chase order the store holds no row for (AGT-392): a snapshot dropped it, or
+//! it filled before its placement answer. Its cancel goes in a form the venue
+//! plans, and only a row seen finishing counts as gone.
+use super::*;
+use safe_cex_chaser::ANSWER_BOUND_MS;
+
+/// The venue's refusals for an id its store lacks: a by-id cancel is refused
+/// whole before sending (Binance, Bybit, Hyperliquid, OKX), and the
+/// symbol-routed form goes unanswered (OKX) or is refused (Binance).
+fn venue_refuses_unlisted(port: &Rc<FakePort>, drops_symbol_route: bool) {
+    let weak = Rc::downgrade(port);
+    let mut inner = std::mem::replace(
+        &mut *port.responder.borrow_mut(),
+        Box::new(|_| Ok("[]".into())),
+    );
+    *port.responder.borrow_mut() = Box::new(move |command| {
+        let port = weak.upgrade().unwrap();
+        match command {
+            Command::CancelOrders { ids, .. } => {
+                let missing = ids
+                    .iter()
+                    .find(|id| port.store.borrow().order(id).is_none())
+                    .cloned();
+                match missing {
+                    Some(id) => Err(VenueError::new(format!(
+                        "Order {id} not found; cancellation requires its symbol"
+                    ))
+                    .kind(ErrorKind::InvalidInput)
+                    .outcome(Outcome::NotSent)),
+                    None => inner(command),
+                }
+            }
+            Command::CancelOrdersWithSymbols { .. } => Err(VenueError::new(
+                "Cancellation with symbols is unsupported",
+            )
+            .kind(ErrorKind::Unsupported)
+            .outcome(Outcome::NotSent)),
+            other => inner(other),
+        }
+    });
+    if drops_symbol_route {
+        *port.unanswered.borrow_mut() = Some(Box::new(|command| {
+            matches!(command, Command::CancelOrdersWithSymbols { .. })
+        }));
+    }
+}
+
+fn symbol_routed(port: &FakePort) -> bool {
+    port.commands
+        .borrow()
+        .iter()
+        .any(|command| matches!(command, Command::CancelOrdersWithSymbols { .. }))
+}
+
+fn by_id(port: &FakePort, id: &str) -> bool {
+    port.commands.borrow().iter().any(
+        |command| matches!(command, Command::CancelOrders { ids, .. } if ids == &[id.to_string()]),
+    )
+}
+
+fn told_open(port: &FakePort, id: &str) -> bool {
+    port.errors().iter().any(|error| {
+        error.contains(&format!("couldn’t confirm cancellation of BTCUSDT order {id}"))
+            && error.contains("Cancel it from your open orders.")
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_row_goes_by_id_where_the_venue_plans_no_symbol_route_and_its_refusal_is_told() {
+    local(async {
+        for (venue, drops_symbol_route) in [("okx", true), ("okxeu", true), ("binance", false)] {
+            let port = FakePort::new(venue);
+            port.without_symbol_cancel();
+            port.accept_placements();
+            venue_refuses_unlisted(&port, drops_symbol_route);
+            let (factory, cx) = start(&port, BUY_ONE);
+            settle(1100).await;
+            port.store.borrow_mut().orders.clear();
+            stop(&factory, &cx);
+            settle(100).await;
+            assert!(!symbol_routed(&port), "{venue}: {:?}", port.commands.borrow());
+            assert!(by_id(&port, "o1"), "{venue}: {:?}", port.commands.borrow());
+            assert!(told_open(&port, "o1"), "{venue}: {:?}", port.errors());
+            assert_eq!(completions(&port), 1, "{venue}");
+            assert_eq!(cancels_seen(&port), 1, "{venue}: nothing is resent");
+            assert!(factory.book().active_chasers().is_empty(), "{venue}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_lost_row_goes_by_symbol_only_on_venues_that_plan_it() {
+    local(async {
+        for venue in [
+            "bybit",
+            "bybitspot",
+            "hyrotrader",
+            "hyperliquid",
+            "hyperliquidspot",
+            "bitget",
+            "bitgetusdc",
+        ] {
+            let port = FakePort::new(venue);
+            port.without_symbol_cancel();
+            port.accept_placements();
+            let (factory, cx) = start(&port, BUY_ONE);
+            settle(1100).await;
+            port.store.borrow_mut().orders.clear();
+            stop(&factory, &cx);
+            settle(100).await;
+            let commands = port.commands.borrow();
+            assert!(
+                commands.iter().any(|command| matches!(
+                    command,
+                    Command::CancelOrdersWithSymbols { orders, .. }
+                        if orders.len() == 1 && orders[0].id == "o1" && orders[0].symbol == "BTCUSDT"
+                )),
+                "{venue}: {commands:?}"
+            );
+            assert!(
+                !commands
+                    .iter()
+                    .any(|command| matches!(command, Command::CancelOrders { .. })),
+                "{venue}: {commands:?}"
+            );
+        }
+    })
+    .await;
+}
+
+/// The engine's own refusal of an id it holds no row for proves nothing about the order.
+#[tokio::test(start_paused = true)]
+async fn an_engine_refusal_of_a_lost_row_is_told_not_taken_as_gone() {
+    local(async {
+        for refusal in [
+            "Order not found: o1",
+            "Order not found",
+            "Order not found; cancellation requires a reconciled order",
+        ] {
+            let port = FakePort::new("kucoin");
+            port.without_symbol_cancel();
+            port.accept_placements();
+            cancels_fail_until(
+                &port,
+                VenueError::new(refusal)
+                    .kind(ErrorKind::InvalidInput)
+                    .outcome(Outcome::NotSent),
+            );
+            let (factory, cx) = start(&port, BUY_ONE);
+            settle(1100).await;
+            port.store.borrow_mut().orders.clear();
+            stop(&factory, &cx);
+            settle(100).await;
+            assert!(told_open(&port, "o1"), "{refusal}: {:?}", port.errors());
+            assert_eq!(completions(&port), 1);
+        }
+    })
+    .await;
+}
+
+/// The order fills while the requote's cancel waits, then a snapshot drops its
+/// row before the refusal arrives: it was seen finishing, so nothing is told.
+#[tokio::test(start_paused = true)]
+async fn an_order_seen_filling_while_its_cancel_waits_stays_quiet_once_its_row_is_dropped() {
+    local(async {
+        let port = FakePort::new("okx");
+        port.without_symbol_cancel();
+        accept_with_fills(&port, Ok(r#"[{"orderId":"o1","qty":1}]"#));
+        let (factory, _cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        port.refuse_cancels();
+        port.cancel_answer_ms.set(500);
+        port.set_ticker(101.0, 101.5);
+        settle(100).await;
+        assert_eq!(port.cancels(), ["o1"]);
+        port.update_order("o1", |order| {
+            order.status = OrderStatus::Closed;
+            order.filled = order.amount;
+            order.remaining = 0.0;
+        });
+        settle(10).await;
+        port.remove_orders();
+        settle(2_000).await;
+        assert!(port.errors().is_empty(), "{:?}", port.errors());
+        assert_eq!(port.cancels(), ["o1"], "a finished order is not cancelled again");
+        assert_eq!(port.placements().len(), 1, "no replacement");
+        assert_eq!(completions(&port), 1);
+        assert!(factory.book().active_chasers().is_empty());
+    })
+    .await;
+}
+
+/// A requote's replacement fills before its placement answer: the fill frame
+/// names an id the chase does not know yet, and a snapshot then drops the row.
+#[tokio::test(start_paused = true)]
+async fn a_replacement_closed_before_its_placement_answer_is_known_finished() {
+    local(async {
+        let port = FakePort::new("okx");
+        port.without_symbol_cancel();
+        accept_with_fills(&port, Ok(r#"[{"orderId":"o2","qty":1}]"#));
+        venue_refuses_unlisted(&port, true);
+        let (factory, cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        port.place_answer_ms.set(500);
+        port.set_ticker(101.0, 101.5);
+        settle(100).await;
+        assert_eq!(port.placements().len(), 2);
+        port.update_order("o2", |order| {
+            order.status = OrderStatus::Closed;
+            order.filled = order.amount;
+            order.remaining = 0.0;
+        });
+        settle(450).await;
+        port.remove_orders();
+        settle(10).await;
+        stop(&factory, &cx);
+        settle(2_000).await;
+        assert!(port.errors().is_empty(), "{:?}", port.errors());
+        assert_eq!(port.cancels(), ["o1"], "o2 finished: no cancel");
+        assert_eq!(completions(&port), 1);
+    })
+    .await;
+}
+
+/// Disposal and a nuke try each cancel once, within the answer bound.
+#[tokio::test(start_paused = true)]
+async fn shutdown_and_nuke_bound_a_cancel_that_never_answers_and_name_the_order() {
+    local(async {
+        for nuke in [true, false] {
+            let port = FakePort::new("bybit");
+            port.accept_placements();
+            let (factory, _cx) = start(&port, BUY_ONE);
+            settle(1100).await;
+            *port.unanswered.borrow_mut() = Some(Box::new(is_cancel));
+            let book = factory.book();
+            let settled = tokio::time::timeout(
+                Duration::from_millis(ANSWER_BOUND_MS + 1_000),
+                async {
+                    if nuke {
+                        book.stop_for_nuke("nuked").await;
+                    } else {
+                        book.shutdown("disposed").await;
+                    }
+                },
+            )
+            .await;
+            assert!(settled.is_ok(), "nuke {nuke}: the cancel wait is bounded");
+            assert!(told_open(&port, "o1"), "nuke {nuke}: {:?}", port.errors());
+            assert_eq!(cancels_seen(&port), 1, "nuke {nuke}: nothing is resent");
+            assert_eq!(completions(&port), 1, "nuke {nuke}");
+        }
+    })
+    .await;
+}
