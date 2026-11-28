@@ -823,7 +823,7 @@ function applyTsCorrectionsToShadow(ts) {
   }
   if (ts.account && values.venue === 'bybitinverse') {
     const upnl = ts.account.positions.reduce(
-      (sum, p) => sum + (p.contracts > 0 ? (p.unrealizedPnl * p.notional) / p.contracts : 0),
+      (sum, p) => sum + (p.contracts > 0 ? ((p.extra?.unrealizedPnlNative ?? p.unrealizedPnl) * p.notional) / p.contracts : 0),
       0,
     );
     ts.account.balance.total = Math.round((ts.account.balance.total + ts.account.balance.upnl - upnl) * 1e8) / 1e8;

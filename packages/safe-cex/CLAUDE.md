@@ -1677,9 +1677,12 @@ compute `notionalUSD / (mark || last)` — so that product equals
 `notional * entry / mark` and drifts with the market. It is only the notional
 at `mark == entry`.
 
-On top of that, **bybitinverse and bitgetinverse leave `unrealizedPnl`
-base-denominated** (okx converts; these two do not), so on those
-venues the numerator of any return calculation is in the wrong currency.
+**`unrealizedPnl` is quote-valued (USD) on every venue since AGT-391.**
+bybitinverse, binanceinverse and bitgetinverse hold settle-coin PnL natively;
+the engine's output boundary (`position_output::unrealized_pnl`) publishes it at
+the row's sizing price, `notional / contracts`, and keeps the coin amount in
+`extra.unrealizedPnlNative`. OKX converts in its mapper. The ROE divisor above
+still drifts with the mark, so the numerator is fixed and the ratio is not.
 
 That false rule was used to DELETE a correct refusal from the CLI's `$roe` on
 2026-09-30. The refusal is back. Treat inverse as unsolved in the price/PnL

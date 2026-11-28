@@ -25,7 +25,7 @@ pub struct Snapshot {
 pub fn project(store: &safe_cex_engine::Store) -> Snapshot {
     Snapshot {
         orders: store.orders().to_vec(),
-        positions: store.positions().to_vec(),
+        positions: store.public_positions(),
         tickers: store.tickers().to_vec(),
         markets: store.markets().to_vec(),
         balance: store.balance().clone(),
