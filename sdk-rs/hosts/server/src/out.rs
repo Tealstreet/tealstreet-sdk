@@ -1,8 +1,7 @@
 //! A socket's bounded outbound queue. A client that stops reading fills it;
 //! the socket then closes with 1013 rather than buffering without limit.
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::{Notify, mpsc};
 
 pub const OUTBOUND_CAPACITY: usize = 1024;
@@ -23,39 +22,9 @@ struct DeliveryState {
     proven: u64,
     /// The last frame dropped unwritten: a retired account's output.
     dropped: u64,
-    closed_at: Option<Instant>,
 }
 
-/// Each open socket's delivery, and a closed one's for as long as a proof it got
-/// can still matter.
-static DELIVERIES: LazyLock<Mutex<HashMap<u64, Arc<Delivery>>>> = LazyLock::new(Mutex::default);
-
-/// How long a closed socket's proofs are remembered: as long as an algo outcome is kept.
-const CLOSED_DELIVERY_KEPT: Duration = Duration::from_secs(30 * 60);
-
 impl Delivery {
-    /// Publishes `delivery` as socket `socket`'s, so frames sent to it can be proved.
-    pub fn register(socket: u64, delivery: &Arc<Self>) {
-        let mut deliveries = DELIVERIES.lock().unwrap();
-        deliveries.retain(|_, kept| {
-            kept.state
-                .lock()
-                .unwrap()
-                .closed_at
-                .is_none_or(|at| at.elapsed() < CLOSED_DELIVERY_KEPT)
-        });
-        deliveries.insert(socket, delivery.clone());
-    }
-
-    /// Socket `socket`'s delivery, while it is open or recently closed.
-    pub fn of(socket: u64) -> Option<Arc<Self>> {
-        DELIVERIES.lock().unwrap().get(&socket).cloned()
-    }
-
-    pub fn close(&self) {
-        self.state.lock().unwrap().closed_at = Some(Instant::now());
-    }
-
     /// The number of the last frame queued.
     pub fn queued(&self) -> u64 {
         self.state.lock().unwrap().queued
@@ -427,6 +396,11 @@ impl Out {
         if let Some(pending) = &self.pending_signs {
             *pending.lock().unwrap() = PendingSigns::Retired;
         }
+    }
+
+    /// This socket's delivery ledger, shared by every account's output on it.
+    pub fn delivery(&self) -> Arc<Delivery> {
+        self.delivery.clone()
     }
 
     pub(crate) fn outbox(&self) -> safe_cex_remote_signer::Outbox {

@@ -41,6 +41,8 @@ pub enum AlgoInput {
         device: Option<Arc<str>>,
         /// The joining socket's own output, whoever signs.
         outbox: safe_cex_remote_signer::Outbox,
+        /// Its numbered queue, whose Pongs prove what reached the client.
+        delivery: Arc<crate::out::Delivery>,
     },
     /// Revoke local scheduling without canceling exchange orders or replaying work.
     RouterFence { stopped: StopNotice },
@@ -150,9 +152,6 @@ pub struct Running {
     lease: OnceLock<crate::router_lease::Permit>,
     lease_parked: AtomicBool,
     restores: OnceLock<crate::interruption::RestoreGuard>,
-    /// When each socket holding the account last sent a frame: DELEGATED has no
-    /// signing link to prove its outcomes arrived.
-    heard_by: Mutex<HashMap<u64, Instant>>,
     unheard_budget: &'static UnheardBudget,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
@@ -169,7 +168,6 @@ impl Running {
             lease: OnceLock::new(),
             lease_parked: AtomicBool::new(false),
             restores: OnceLock::new(),
-            heard_by: Mutex::default(),
             unheard_budget: &UNHEARD,
             #[cfg(all(test, feature = "delegated-order-frames"))]
             nuke_read_pause: Mutex::default(),
@@ -181,28 +179,6 @@ impl Running {
         let budget = Box::leak(Box::new(UnheardBudget::new(cap)));
         self.unheard_budget = budget;
         (self, budget)
-    }
-
-    /// Any frame from `socket`: whatever was sent to it before has arrived.
-    pub fn heard(&self, socket: u64) {
-        let mut heard_by = self.heard_by.lock().unwrap();
-        heard_by.insert(socket, Instant::now());
-        if heard_by.len() > HEARD_SOCKETS
-            && let Some(oldest) = heard_by
-                .iter()
-                .min_by_key(|(_, at)| **at)
-                .map(|(id, _)| *id)
-        {
-            heard_by.remove(&oldest);
-        }
-    }
-
-    fn heard_since(&self, socket: u64, sent: Instant) -> bool {
-        self.heard_by
-            .lock()
-            .unwrap()
-            .get(&socket)
-            .is_some_and(|at| *at > sent)
     }
 
     #[cfg(all(test, feature = "delegated-order-frames"))]
@@ -321,62 +297,146 @@ const UNHEARD_TOTAL: usize = 4096;
 /// iOS suspends a backgrounded app for minutes to tens of minutes. A device that
 /// wakes within this still hears how its chase or TWAP ended, not that it was lost.
 const UNHEARD_TTL: Duration = Duration::from_secs(30 * 60);
-/// Sockets an account remembers hearing from, as the signing link does.
-const HEARD_SOCKETS: usize = 16;
+/// Sockets an account remembers having joined, newest kept.
+const KNOWN_SOCKETS: usize = 16;
 
-/// The box's kept outcomes, counted across accounts.
+/// The box's kept outcomes, counted across accounts. Each insert first gives back
+/// the places of expired ones, whichever account still holds them.
 pub(crate) struct UnheardBudget {
-    kept: AtomicUsize,
+    state: Mutex<BudgetState>,
     cap: usize,
+}
+
+struct BudgetState {
+    kept: usize,
+    /// Each kept outcome's place, oldest first; a place goes false once given back.
+    by_age: VecDeque<(Instant, Arc<AtomicBool>)>,
 }
 
 impl UnheardBudget {
     const fn new(cap: usize) -> Self {
         Self {
-            kept: AtomicUsize::new(0),
+            state: Mutex::new(BudgetState {
+                kept: 0,
+                by_age: VecDeque::new(),
+            }),
             cap,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn kept(&self) -> usize {
-        self.kept.load(Ordering::Relaxed)
+        self.state.lock().unwrap().kept
     }
 }
 
 static UNHEARD: UnheardBudget = UnheardBudget::new(UNHEARD_TOTAL);
 
-/// One kept outcome's place in the box's budget, freed when it is dropped.
-struct Counted(&'static UnheardBudget);
+/// One kept outcome's place in the box's budget, given back when it is dropped
+/// or, once expired, by the next insert anywhere on the box.
+struct Counted {
+    budget: &'static UnheardBudget,
+    place: Arc<AtomicBool>,
+}
 
 impl Counted {
-    fn new(budget: &'static UnheardBudget) -> Self {
-        budget.kept.fetch_add(1, Ordering::Relaxed);
-        Self(budget)
+    fn new(budget: &'static UnheardBudget, at: Instant) -> Self {
+        let place = Arc::new(AtomicBool::new(true));
+        let mut state = budget.state.lock().unwrap();
+        while let Some((kept_at, oldest)) = state.by_age.front() {
+            let given_back = !oldest.load(Ordering::Relaxed);
+            if !given_back && kept_at.elapsed() < UNHEARD_TTL {
+                break;
+            }
+            if oldest.swap(false, Ordering::Relaxed) {
+                state.kept -= 1;
+            }
+            state.by_age.pop_front();
+        }
+        state.by_age.push_back((at, place.clone()));
+        state.kept += 1;
+        Self { budget, place }
     }
 
     /// The box was already at its cap without this one.
     fn over_cap(&self) -> bool {
-        self.0.kept.load(Ordering::Relaxed) > self.0.cap
+        self.budget.state.lock().unwrap().kept > self.budget.cap
     }
 }
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        self.0.kept.fetch_sub(1, Ordering::Relaxed);
+        if self.place.swap(false, Ordering::Relaxed) {
+            self.budget.state.lock().unwrap().kept -= 1;
+        }
     }
 }
 
-/// An error someone may not have seen.
+/// One client: its init `instanceId` across its sockets, or a socket that named none.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Device {
+    Registration(Arc<str>),
+    Socket(u64),
+}
+
+/// One send of a kept outcome: queued on `socket` after frame `before`, by `after`.
+#[derive(Clone)]
+struct Sent {
+    socket: u64,
+    /// That socket's numbered queue; a socket that never joined has none to prove by.
+    delivery: Option<Arc<crate::out::Delivery>>,
+    before: u64,
+    after: u64,
+}
+
+impl Sent {
+    /// Sends through `send`, numbered on `delivery`.
+    fn send(socket: u64, delivery: Option<Arc<crate::out::Delivery>>, send: impl FnOnce()) -> Self {
+        let queued = || delivery.as_ref().map_or(0, |delivery| delivery.queued());
+        let before = queued();
+        send();
+        let after = queued();
+        Self {
+            socket,
+            delivery,
+            before,
+            after,
+        }
+    }
+
+    /// A Pong to a Ping written after it: the socket's client received it.
+    fn proved(&self) -> bool {
+        self.delivery
+            .as_ref()
+            .is_some_and(|delivery| delivery.proves(self.before, self.after))
+    }
+}
+
+/// A socket that joined the account within the TTL.
+struct JoinedSocket {
+    socket: u64,
+    device: Device,
+    delivery: Arc<crate::out::Delivery>,
+    at: Instant,
+}
+
+/// A device a kept outcome is owed to, and its sends there.
+struct Owed {
+    device: Device,
+    sent: Vec<Sent>,
+}
+
+/// An outcome someone may not have seen.
 struct Unheard {
     /// When it happened: a replay never extends its life past `UNHEARD_TTL`.
     at: Instant,
-    /// When it last went out, which a later frame on a told socket proves heard.
-    sent: Instant,
-    /// The sockets it went to, any of which can be dead and look live for 30s.
-    told: Vec<u64>,
-    /// A parked session, or nobody at all, was not told.
-    owed: bool,
+    /// No socket held the account: a device it never knew is owed it too.
+    anyone: bool,
+    /// Each device not yet proved to have it: those told, and those that held
+    /// the account within the TTL. A device's proof leaves the others owed.
+    owed: Vec<Owed>,
+    /// Devices proved to have it, never told again.
+    heard: Vec<Device>,
     /// An error's message, for the stop notice; None for an outcome notice.
     error: Option<String>,
     /// The frame replayed to a page that missed it.
@@ -388,6 +448,50 @@ struct Unheard {
     counted: Counted,
 }
 
+impl Unheard {
+    /// Moves each device whose send was proved from owed to heard.
+    fn settle(&mut self, proved: impl Fn(&Sent) -> bool) {
+        let heard = &mut self.heard;
+        self.owed.retain(|owed| {
+            let proved = owed.sent.iter().any(&proved);
+            if proved {
+                heard.push(owed.device.clone());
+            }
+            !proved
+        });
+        if !self.heard.is_empty() {
+            self.anyone = false;
+        }
+    }
+
+    /// Whether `device`, joining on `socket`, has yet to be sent it there.
+    fn owed_on(&self, device: &Device, socket: u64) -> bool {
+        !self.heard.contains(device)
+            && !self.owed.iter().any(|owed| {
+                owed.device == *device && owed.sent.iter().any(|sent| sent.socket == socket)
+            })
+    }
+
+    /// A socket that named no registration and is gone can only come back as a
+    /// new socket, which is then owed it in its place.
+    fn forget_gone_sockets(&mut self, live: &[u64]) {
+        self.owed.retain(|owed| match owed.device {
+            Device::Socket(socket) => live.contains(&socket),
+            Device::Registration(_) => true,
+        });
+    }
+
+    fn sent(&mut self, device: Device, sent: Sent) {
+        match self.owed.iter_mut().find(|owed| owed.device == device) {
+            Some(owed) => owed.sent.push(sent),
+            None => self.owed.push(Owed {
+                device,
+                sent: vec![sent],
+            }),
+        }
+    }
+}
+
 /// Keeps `entry`, dropping this account's oldest at its cap or at the box's.
 fn keep(unheard: &mut VecDeque<Unheard>, entry: Unheard) {
     if unheard.len() >= UNHEARD_PER_ACCOUNT || entry.counted.over_cap() {
@@ -396,11 +500,10 @@ fn keep(unheard: &mut VecDeque<Unheard>, entry: Unheard) {
     unheard.push_back(entry);
 }
 
-/// Whether `kept` may still be unheard: it is young enough, and some socket it
-/// went to has sent no frame since.
-fn still_owed(kept: &Unheard, heard: impl Fn(u64, Instant) -> bool) -> bool {
-    kept.at.elapsed() < UNHEARD_TTL
-        && (kept.owed || !kept.told.iter().all(|socket| heard(*socket, kept.sent)))
+/// Whether `kept` is still owed to anyone, once its proved sends are settled.
+fn still_owed(kept: &mut Unheard, proved: impl Fn(&Sent) -> bool) -> bool {
+    kept.settle(proved);
+    kept.at.elapsed() < UNHEARD_TTL && (kept.anyone || !kept.owed.is_empty())
 }
 
 /// A page that was away must not hear that a cancel is still retrying once
@@ -463,9 +566,10 @@ struct Port {
     emit: Emit,
     broadcast: Broadcast,
     placed: crate::accounts::PlacedSymbols,
-    signer: Option<Arc<safe_cex_remote_signer::SignerLink>>,
-    /// A send proves nothing until a frame follows it on that socket.
+    /// A send proves nothing until the socket's Pong answers a later Ping.
     unheard: RefCell<VecDeque<Unheard>>,
+    /// Sockets that joined, newest last: their device and numbered queue.
+    joined: RefCell<VecDeque<JoinedSocket>>,
     /// Errors raised so far, to tell whether a shutdown raised any.
     errors: Cell<u64>,
     running: Arc<Running>,
@@ -579,8 +683,7 @@ impl AccountPort for Port {
             self.errors.set(self.errors.get() + 1);
             crate::state::Log::warn(&format!("algo error {}: {data}", self.name));
             let frame = algo_error(&self.name, &data);
-            let holding = (self.broadcast)(Some(frame.clone()));
-            self.keep_unheard(Some(data), frame, holding, None, false);
+            self.keep_unheard(Some(data), frame.clone(), frame, None, false);
             return;
         }
         let retrying = retrying_of(op, &data);
@@ -588,8 +691,8 @@ impl AccountPort for Port {
             // Every tab, as errors are: a non-signing tab that never hears a chase
             // end reports it as lost ("Hosted server stopped reporting it").
             let replay = algo_msg(&self.name, op, replayed(op, &data));
-            let holding = (self.broadcast)(Some(algo_msg(&self.name, op, data)));
-            self.keep_unheard(None, replay, holding, retrying, is_algo_end(op));
+            let live = algo_msg(&self.name, op, data);
+            self.keep_unheard(None, live, replay, retrying, is_algo_end(op));
             return;
         }
         // Every tab on the account, not only the one that signs.
@@ -719,36 +822,90 @@ fn shutdown_result(deadline_passed: bool, errors_raised: bool) -> Value {
 }
 
 impl Port {
-    fn still_unheard(&self, error: &Unheard) -> bool {
-        still_owed(error, |socket, sent| {
-            self.signer
-                .as_ref()
-                .is_some_and(|signer| signer.heard_since(socket, sent))
-                || self.running.heard_since(socket, sent)
-        })
+    /// Drops what no device is owed any more.
+    fn prune(&self, unheard: &mut VecDeque<Unheard>) {
+        unheard.retain_mut(|kept| still_owed(kept, Sent::proved));
     }
 
+    /// The device behind `socket` and its numbered queue, as its join named them.
+    fn joined_as(&self, socket: u64) -> (Device, Option<Arc<crate::out::Delivery>>) {
+        self.joined
+            .borrow()
+            .iter()
+            .rev()
+            .find(|joined| joined.socket == socket)
+            .map_or((Device::Socket(socket), None), |joined| {
+                (joined.device.clone(), Some(joined.delivery.clone()))
+            })
+    }
+
+    /// Sends `live` to every live holder and keeps `replay` for each device that
+    /// may have missed it: those told, until proved, and those known but away.
     fn keep_unheard(
         &self,
         error: Option<String>,
-        frame: String,
-        holding: Holding,
+        live: String,
+        replay: String,
         retrying: Option<String>,
         end: bool,
     ) {
-        let mut unheard = self.unheard.borrow_mut();
-        unheard.retain(|error| self.still_unheard(error));
+        let holders: Vec<_> = (self.broadcast)(None)
+            .live
+            .into_iter()
+            .map(|socket| {
+                let (device, delivery) = self.joined_as(socket);
+                let before = delivery.as_ref().map_or(0, |delivery| delivery.queued());
+                (socket, device, delivery, before)
+            })
+            .collect();
+        let holding = (self.broadcast)(Some(live));
+        let mut owed: Vec<Owed> = Vec::new();
+        for socket in &holding.live {
+            let (device, delivery, before) = match holders.iter().find(|held| held.0 == *socket) {
+                Some((_, device, delivery, before)) => (device.clone(), delivery.clone(), *before),
+                // Joined between the two reads: its send cannot be bounded, so never proved.
+                None => (self.joined_as(*socket).0, None, 0),
+            };
+            let after = delivery.as_ref().map_or(0, |delivery| delivery.queued());
+            let sent = Sent {
+                socket: *socket,
+                delivery,
+                before,
+                after,
+            };
+            match owed.iter_mut().find(|owed| owed.device == device) {
+                Some(owed) => owed.sent.push(sent),
+                None => owed.push(Owed {
+                    device,
+                    sent: vec![sent],
+                }),
+            }
+        }
+        // Only a registration comes back; a socket that left never does.
+        for joined in self.joined.borrow().iter() {
+            if matches!(joined.device, Device::Registration(_))
+                && joined.at.elapsed() < UNHEARD_TTL
+                && !owed.iter().any(|owed| owed.device == joined.device)
+            {
+                owed.push(Owed {
+                    device: joined.device.clone(),
+                    sent: Vec::new(),
+                });
+            }
+        }
         let now = Instant::now();
+        let mut unheard = self.unheard.borrow_mut();
+        self.prune(&mut unheard);
         let entry = Unheard {
             at: now,
-            sent: now,
-            owed: holding.parked || holding.live.is_empty(),
-            told: holding.live,
+            anyone: holding.live.is_empty(),
+            owed,
+            heard: Vec::new(),
             error,
-            frame,
+            frame: replay,
             retrying,
             end,
-            counted: Counted::new(self.running.unheard_budget),
+            counted: Counted::new(self.running.unheard_budget, now),
         };
         keep(&mut unheard, entry);
     }
@@ -758,8 +915,8 @@ impl Port {
     fn take_unheard_for_dispose(&self) -> (Option<Notice>, Vec<String>) {
         let mut errors = Vec::new();
         let mut ends = Vec::new();
-        for kept in self.unheard.borrow_mut().drain(..) {
-            if !self.still_unheard(&kept) {
+        for mut kept in self.unheard.borrow_mut().drain(..) {
+            if !still_owed(&mut kept, Sent::proved) {
                 continue;
             }
             match kept.error {
@@ -771,28 +928,45 @@ impl Port {
         (errors_notice(errors), ends)
     }
 
-    /// For a joining socket: the outcomes it was not sent. Each stays kept until a
-    /// frame follows it there, since this socket may be dying too.
-    fn take_for_join(&self, socket: u64) -> Vec<String> {
-        // DELEGATED has no signing link to name the joining socket.
-        let joining = self
-            .signer
-            .as_ref()
-            .map_or(socket, |signer| signer.socket());
-        let holding = (self.broadcast)(None);
-        let mut unheard = self.unheard.borrow_mut();
-        unheard.retain(|error| self.still_unheard(error));
-        let mut replay = Vec::new();
-        for error in unheard
-            .iter_mut()
-            .filter(|error| !error.told.contains(&joining))
+    /// Replays to a joining socket, through its own outbox, what its device was
+    /// not yet sent there. Each stays kept until that socket's Pong proves it.
+    fn replay_for_join(
+        &self,
+        socket: u64,
+        device: Option<Arc<str>>,
+        outbox: &safe_cex_remote_signer::Outbox,
+        delivery: Arc<crate::out::Delivery>,
+    ) -> Vec<String> {
+        let device = device.map_or(Device::Socket(socket), Device::Registration);
         {
-            error.sent = Instant::now();
-            error.told.retain(|socket| holding.live.contains(socket));
-            error.told.push(joining);
-            error.owed = holding.parked;
-            replay.push(error.frame.clone());
+            let mut joined = self.joined.borrow_mut();
+            joined.retain(|known| known.socket != socket && known.at.elapsed() < UNHEARD_TTL);
+            if joined.len() == KNOWN_SOCKETS {
+                joined.pop_front();
+            }
+            joined.push_back(JoinedSocket {
+                socket,
+                device: device.clone(),
+                delivery: delivery.clone(),
+                at: Instant::now(),
+            });
         }
+        let live = (self.broadcast)(None).live;
+        let mut unheard = self.unheard.borrow_mut();
+        self.prune(&mut unheard);
+        let mut replay = Vec::new();
+        for kept in unheard.iter_mut() {
+            if kept.owed_on(&device, socket) {
+                let frame = kept.frame.clone();
+                let sent = Sent::send(socket, Some(delivery.clone()), || {
+                    outbox(frame.clone());
+                });
+                kept.sent(device.clone(), sent);
+                replay.push(frame);
+            }
+            kept.forget_gone_sockets(&live);
+        }
+        self.prune(&mut unheard);
         replay
     }
 
@@ -1087,8 +1261,8 @@ pub(crate) async fn run_with_identity(
         emit,
         broadcast,
         placed: placed.clone(),
-        signer: link_signer.clone(),
         unheard: RefCell::default(),
+        joined: RefCell::default(),
         errors: Cell::new(0),
         running: running.clone(),
         tap: tap.clone(),
@@ -1528,12 +1702,11 @@ pub(crate) async fn run_with_identity(
                 }
                 // Chases and TWAPs run on through a socket drop, until the
                 // resume window expires (Dispose) or the browser is back.
-                Some(AlgoInput::Joined { socket, .. }) => {
+                Some(AlgoInput::Joined { socket, device, outbox, delivery }) => {
                     publish();
-                    // What it stopped for while the browser was gone, once.
-                    for frame in port.take_for_join(socket) {
+                    // What it stopped for while the browser was gone, to the socket that joined.
+                    for frame in port.replay_for_join(socket, device, &outbox, delivery) {
                         crate::state::Log::info(&format!("algo notice replayed {name}: {frame}"));
-                        (port.emit)(frame);
                     }
                 }
                 Some(AlgoInput::Dispose { reason, stopped, server_stopped }) => {
@@ -1781,15 +1954,9 @@ mod tests {
         let kept = |op: &str, message: &str| {
             let data = serde_json::to_string(message).unwrap();
             Unheard {
-                at: Instant::now(),
-                sent: Instant::now(),
-                told: Vec::new(),
-                owed: true,
-                error: None,
-                frame: data.clone(),
                 retrying: retrying_of(op, &data),
                 end: false,
-                counted: Counted::new(&UNHEARD),
+                ..kept_in(&UNHEARD, Duration::ZERO, &data)
             }
         };
         // The chaser's own retry warning (book.rs), so the prefix parser is pinned to real copy.
@@ -1823,14 +1990,14 @@ mod tests {
         let at = Instant::now().checked_sub(age).expect("uptime");
         Unheard {
             at,
-            sent: at,
-            told: Vec::new(),
-            owed: true,
+            anyone: true,
+            owed: Vec::new(),
+            heard: Vec::new(),
             error: None,
             frame: frame.into(),
             retrying: None,
             end: true,
-            counted: Counted::new(budget),
+            counted: Counted::new(budget, at),
         }
     }
 
@@ -1842,11 +2009,94 @@ mod tests {
         Box::leak(Box::new(UnheardBudget::new(cap)))
     }
 
+    fn device(name: &str) -> Device {
+        Device::Registration(name.into())
+    }
+
+    fn sent_on(socket: u64) -> Sent {
+        Sent {
+            socket,
+            delivery: None,
+            before: 0,
+            after: 1,
+        }
+    }
+
+    fn owed(name: &str, sent: Vec<Sent>) -> Owed {
+        Owed {
+            device: device(name),
+            sent,
+        }
+    }
+
+    const UNPROVED: fn(&Sent) -> bool = |_| false;
+
+    /// iOS suspends a backgrounded app for minutes: a chase filled during a
+    /// 4-minute suspension, and the woken app read it as lost.
+    #[test]
+    fn an_outcome_kept_through_a_minutes_long_suspension_is_still_owed() {
+        assert!(still_owed(
+            &mut kept_for(Duration::from_secs(4 * 60)),
+            UNPROVED
+        ));
+        assert!(still_owed(
+            &mut kept_for(Duration::from_secs(25 * 60)),
+            UNPROVED
+        ));
+        assert!(!still_owed(
+            &mut kept_for(UNHEARD_TTL + Duration::from_secs(1)),
+            UNPROVED
+        ));
+    }
+
     #[test]
     fn a_replay_does_not_extend_an_outcome_past_its_ttl() {
         let mut replayed = kept_for(UNHEARD_TTL + Duration::from_secs(1));
-        replayed.sent = Instant::now();
-        assert!(!still_owed(&replayed, |_, _| false));
+        replayed.sent(device("phone"), sent_on(2));
+        assert!(!still_owed(&mut replayed, UNPROVED));
+    }
+
+    /// The tab heard the end; the phone, asleep, was only known to the account.
+    #[test]
+    fn one_device_proving_an_outcome_leaves_it_owed_to_the_others() {
+        let mut kept = Unheard {
+            anyone: false,
+            owed: vec![owed("tab", vec![sent_on(1)]), owed("phone", Vec::new())],
+            ..kept_for(Duration::ZERO)
+        };
+        let tab_proved = |sent: &Sent| sent.socket == 1;
+        assert!(still_owed(&mut kept, tab_proved));
+        assert_eq!(kept.heard, [device("tab")]);
+        assert!(
+            !kept.owed_on(&device("tab"), 3),
+            "the tab is never told again"
+        );
+        assert!(kept.owed_on(&device("phone"), 4));
+        kept.sent(device("phone"), sent_on(4));
+        assert!(
+            !kept.owed_on(&device("phone"), 4),
+            "nor the same socket twice"
+        );
+        assert!(
+            kept.owed_on(&device("phone"), 5),
+            "a new socket of an unproved device"
+        );
+        assert!(still_owed(&mut kept, tab_proved));
+        assert!(!still_owed(&mut kept, |sent: &Sent| sent.socket == 4));
+    }
+
+    /// Nobody held the account: a device it never knew is owed it, until one proves it.
+    #[test]
+    fn with_nobody_there_any_device_is_owed_it_until_one_proves_it() {
+        let mut kept = kept_for(Duration::ZERO);
+        assert!(still_owed(&mut kept, UNPROVED));
+        assert!(kept.owed_on(&device("new"), 1));
+        kept.sent(device("new"), sent_on(1));
+        assert!(
+            still_owed(&mut kept, UNPROVED),
+            "a send alone proves nothing"
+        );
+        assert!(!still_owed(&mut kept, |_| true));
     }
 
     #[test]
@@ -1900,24 +2150,19 @@ mod tests {
         );
     }
 
-    /// iOS suspends a backgrounded app for minutes: Sam's chase filled during a
-    /// 4-minute suspension, and the woken app read it as lost.
+    /// An idle account's expired outcomes must not hold the box's places.
     #[test]
-    fn an_outcome_kept_through_a_minutes_long_suspension_is_still_owed() {
-        let unheard = |_, _| false;
-        assert!(still_owed(&kept_for(Duration::from_secs(4 * 60)), unheard));
-        assert!(still_owed(&kept_for(Duration::from_secs(25 * 60)), unheard));
-        assert!(!still_owed(
-            &kept_for(UNHEARD_TTL + Duration::from_secs(1)),
-            unheard
-        ));
-        let mut told = kept_for(Duration::from_secs(4 * 60));
-        (told.owed, told.told) = (false, vec![2]);
-        assert!(still_owed(&told, unheard));
-        assert!(
-            !still_owed(&told, |_, _| true),
-            "a frame since proves it heard"
-        );
+    fn any_insert_gives_back_the_places_of_expired_outcomes_on_the_box() {
+        let budget = budget(1);
+        let mut idle = VecDeque::from([kept_in(budget, UNHEARD_TTL, "expired")]);
+        assert_eq!(budget.kept(), 1);
+        let mut busy = VecDeque::new();
+        keep(&mut busy, kept_in(budget, Duration::ZERO, "b1"));
+        assert_eq!(budget.kept(), 1, "the expired one's place went back");
+        keep(&mut busy, kept_in(budget, Duration::ZERO, "b2"));
+        assert_eq!(busy.len(), 1, "at the cap");
+        idle.clear();
+        assert_eq!(budget.kept(), 1, "a place is given back once");
     }
 
     #[test]

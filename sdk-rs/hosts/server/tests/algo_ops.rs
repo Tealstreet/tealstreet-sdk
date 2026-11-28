@@ -144,7 +144,6 @@ struct Algos {
     tx: mpsc::WeakUnboundedSender<String>,
     /// The sockets holding the account, oldest first: none while the device is away.
     live: Arc<Mutex<Vec<u64>>>,
-    running: Arc<algos::Running>,
     sockets: Sockets,
 }
 
@@ -156,8 +155,8 @@ struct Sockets {
     sent: Arc<Mutex<Vec<(u64, Value)>>>,
 }
 
-/// Socket ids are box-wide: each test takes its own.
-static NEXT_SOCKET: AtomicU64 = AtomicU64::new(1 << 40);
+/// Socket ids for the sockets a test adds, apart from the bare socket 1.
+static NEXT_SOCKET: AtomicU64 = AtomicU64::new(2);
 
 impl Sockets {
     fn send(&self, socket: u64, text: String, tx: &mpsc::UnboundedSender<String>) {
@@ -304,7 +303,6 @@ impl Algos {
             commands,
             owner,
             live,
-            running,
             sockets,
             tx: tx_for_sockets,
         }
@@ -315,7 +313,6 @@ impl Algos {
         let id = NEXT_SOCKET.fetch_add(1, Ordering::Relaxed);
         let (out, mut rx, _) = Out::channel(64);
         let delivery = rx.delivery().clone();
-        Delivery::register(id, &delivery);
         self.sockets.outs.lock().unwrap().insert(id, out);
         let (sockets, tx) = (self.sockets.clone(), self.tx.clone());
         tokio::task::spawn_local(async move {
@@ -337,14 +334,23 @@ impl Algos {
             live.push(socket);
         }
         let out = self.sockets.outs.lock().unwrap().get(&socket).cloned();
-        let outbox: safe_cex_remote_signer::Outbox = match out {
-            Some(out) => Arc::new(move |text| out.send(text)),
+        let (outbox, delivery): (safe_cex_remote_signer::Outbox, _) = match out {
+            Some(out) => (
+                Arc::new({
+                    let out = out.clone();
+                    move |text| out.send(text)
+                }),
+                out.delivery(),
+            ),
             None => {
                 let (sockets, tx) = (self.sockets.clone(), self.tx.clone());
-                Arc::new(move |text: String| {
-                    sockets.record(socket, &text);
-                    tx.upgrade().is_some_and(|tx| tx.send(text).is_ok())
-                })
+                (
+                    Arc::new(move |text: String| {
+                        sockets.record(socket, &text);
+                        tx.upgrade().is_some_and(|tx| tx.send(text).is_ok())
+                    }),
+                    Arc::default(),
+                )
             }
         };
         self.inbox
@@ -352,6 +358,7 @@ impl Algos {
                 socket,
                 device: Some(device.into()),
                 outbox,
+                delivery,
             })
             .unwrap();
     }
@@ -1121,7 +1128,6 @@ async fn a_chase_that_ended_while_the_device_was_away_is_replayed_to_its_next_so
             assert_eq!(algos.sockets.ends(again), 1);
             // Its Pong proves it arrived: the phone's later sockets are told nothing.
             pong(&delivery);
-            algos.running.heard(again);
             algos.leave(again);
             let (later, _) = algos.socket();
             algos.join(later, "phone");
@@ -1146,7 +1152,6 @@ async fn a_tab_hearing_a_chase_end_leaves_it_owed_to_the_sleeping_phone() {
             algos.chase_ended(|algos| algos.leave(asleep)).await;
             assert_eq!(algos.sockets.ends(tab), 1, "the tab heard it live");
             pong(&tab_delivery);
-            algos.running.heard(tab);
             let (woken, _) = algos.socket();
             algos.join(woken, "phone");
             algos.settle().await;

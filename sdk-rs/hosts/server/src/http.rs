@@ -940,7 +940,6 @@ async fn serve(
         .map(|(_, expires_at_ms)| *expires_at_ms);
     let user = identity.user.clone();
     let mut session = Session::new(app.registry.clone(), app.metrics.clone(), identity, out);
-    crate::out::Delivery::register(session.socket, outgoing.delivery());
     // Session now owns its live count; the pending upgrade never leaves a zero-count gap.
     drop(pending_socket);
     let mut loaded = session.take_loaded();
@@ -1056,7 +1055,6 @@ async fn serve(
             }
         }
     }
-    outgoing.delivery().close();
     session.close();
     app.metrics.connections.fetch_sub(1, Ordering::Relaxed);
 }
