@@ -1161,6 +1161,37 @@ async fn a_tab_hearing_a_chase_end_leaves_it_owed_to_the_sleeping_phone() {
         .await;
 }
 
+/// A flapping tab's reconnects must not push the sleeping phone out of what the
+/// account remembers, nor may the phone's own join age it out while it still holds.
+#[tokio::test]
+async fn a_tabs_reconnects_do_not_forget_the_sleeping_phone() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (phone, _) = algos.socket();
+            algos.join(phone, "phone");
+            let mut tab = None;
+            for _ in 0..16 {
+                if let Some((old, _)) = tab {
+                    algos.leave(old);
+                }
+                let socket = algos.socket();
+                algos.join(socket.0, "tab");
+                tab = Some(socket);
+            }
+            let (tab, tab_delivery) = tab.unwrap();
+            algos.chase_ended(|algos| algos.leave(phone)).await;
+            assert_eq!(algos.sockets.ends(tab), 1, "the tab heard it live");
+            pong(&tab_delivery);
+            let (woken, _) = algos.socket();
+            algos.join(woken, "phone");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(woken), 1, "{:?}", algos.sockets.sent);
+        })
+        .await;
+}
+
 /// Another device took the signing seat before this join was read: the replay
 /// still goes to the socket that joined, never to whoever signs.
 #[tokio::test]
