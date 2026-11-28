@@ -1,5 +1,6 @@
 """Adversarial controls for the shrinking provenance inventory; no Rust build."""
 import importlib.util
+import itertools
 import json
 import os
 import pathlib
@@ -1051,6 +1052,51 @@ class DataMacroModuleProvenance(unittest.TestCase):
                                                consumer_suffix='}'))
         ordinary = 'use external::install as format; mod child {'
         self.assertEqual(self.inventory(consumer_prefix=ordinary, consumer_suffix='}'), {})
+
+
+class GitFixtureIsolation(unittest.TestCase):
+    """PR #3858: an inherited GIT_DIR sent fixture commits into a real checkout."""
+
+    def test_fixture_repositories_ignore_inherited_git_environment(self):
+        with tempfile.TemporaryDirectory() as directory:
+            sentinel = pathlib.Path(directory)
+            clean = {key: value for key, value in os.environ.items() if not key.startswith('GIT_')}
+            clean.update(HOME=directory, XDG_CONFIG_HOME=directory, GIT_CONFIG_NOSYSTEM='1')
+
+            def sentinel_git(*args):
+                return subprocess.run(['git', '-C', directory, '-c', 'user.name=Sentinel',
+                                       '-c', 'user.email=sentinel@example.invalid', *args],
+                                      check=True, capture_output=True, text=True, env=clean).stdout
+
+            sentinel_git('init', '-q', '-b', 'master')
+            (sentinel / 'tracked').write_text('sentinel')
+            sentinel_git('add', 'tracked')
+            sentinel_git('commit', '-qm', 'sentinel')
+
+            def snapshot():
+                return [sentinel_git('for-each-ref', '--format=%(refname) %(objectname)'),
+                        sentinel_git('symbolic-ref', 'HEAD'),
+                        sentinel_git('cat-file', '--batch-all-objects', '--batch-check'),
+                        sentinel_git('status', '--porcelain', '--untracked-files=all')]
+
+            before = snapshot()
+            git_dir = str(sentinel / '.git')
+            # A bare GIT_DIR is the incident shape: the fixture tree commits onto sentinel refs.
+            poisonings = [{'GIT_DIR': git_dir},
+                          {'GIT_DIR': git_dir, 'GIT_WORK_TREE': directory, 'GIT_COMMON_DIR': git_dir,
+                           'GIT_INDEX_FILE': str(sentinel / '.git/index')}]
+            fixtures = [
+                RequestContextBan('test_branch_merging_tip_inherits_reviewed_inventory_from_either_parent'),
+                RequestContextBan('test_real_git_baselines_resolve_from_sdk_subdirectory_and_block_committed_growth'),
+                DataMacroModuleProvenance('test_single_hop_private_imports_do_not_reexport_macros_to_sibling'),
+            ]
+            for poisoned, fixture in itertools.product(poisonings, fixtures):
+                with self.subTest(fixture.id(), poisoned=sorted(poisoned)):
+                    try:
+                        with mock.patch.dict(os.environ, poisoned):
+                            getattr(fixture, fixture._testMethodName)()
+                    finally:
+                        self.assertEqual(snapshot(), before)
 
 
 if __name__ == '__main__':
