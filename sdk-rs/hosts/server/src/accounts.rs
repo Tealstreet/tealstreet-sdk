@@ -275,11 +275,82 @@ pub struct Live {
 /// returns later than that can hand its key over again.
 type DelegatedBars = HashMap<(String, String), tokio::time::Instant>;
 
-/// The TWAP ids each release stopped, by the same key and deadline as its bar. A client's
-/// saved copy of one is never restored: the box answers it with `twap:complete`.
-pub(crate) type ReleasedTwaps = Arc<
-    Mutex<HashMap<(String, String), (tokio::time::Instant, std::collections::HashSet<String>)>>,
->;
+/// The TWAP ids each release stopped, by the bar's key, each until its own release's
+/// deadline. A client's saved copy of one is never restored: the box answers it with
+/// `twap:complete`. Bounded like `interruption`'s per-user state.
+pub(crate) type ReleasedTwaps = Arc<Mutex<ReleasedTwapRecord>>;
+
+#[derive(Default)]
+pub(crate) struct ReleasedTwapRecord {
+    by_account: HashMap<(String, String), HashMap<String, tokio::time::Instant>>,
+}
+
+impl ReleasedTwapRecord {
+    const MAX_ACCOUNTS: usize = 4096;
+    /// Several releases' worth of `MAX_TWAPS_PER_ACCOUNT`; past it the soonest to lapse go.
+    const MAX_PER_ACCOUNT: usize = 64;
+    /// Engine TWAP ids are UUIDs; a longer client-chosen id is not recorded (it restores).
+    const MAX_ID_LEN: usize = 128;
+
+    pub(crate) fn record(
+        &mut self,
+        key: &(String, String),
+        twaps: impl IntoIterator<Item = String>,
+        until: tokio::time::Instant,
+    ) {
+        let now = tokio::time::Instant::now();
+        self.by_account.retain(|_, ids| {
+            ids.retain(|_, lapses| *lapses > now);
+            !ids.is_empty()
+        });
+        if until <= now {
+            return;
+        }
+        let ids = self.by_account.entry(key.clone()).or_default();
+        for twap in twaps
+            .into_iter()
+            .filter(|twap| twap.len() <= Self::MAX_ID_LEN)
+        {
+            let lapses = ids.entry(twap).or_insert(until);
+            *lapses = (*lapses).max(until);
+        }
+        while ids.len() > Self::MAX_PER_ACCOUNT {
+            let soonest = ids
+                .iter()
+                .min_by_key(|(_, lapses)| **lapses)
+                .map(|(id, _)| id.clone());
+            ids.remove(&soonest.unwrap());
+        }
+        if ids.is_empty() {
+            self.by_account.remove(key);
+        }
+        while self.by_account.len() > Self::MAX_ACCOUNTS {
+            let soonest = self
+                .by_account
+                .iter()
+                .filter(|(account, _)| *account != key)
+                .min_by_key(|(_, ids)| ids.values().max().copied())
+                .map(|(account, _)| account.clone());
+            self.by_account.remove(&soonest.unwrap());
+        }
+    }
+
+    fn contains(&self, key: &(String, String), twap: &str) -> bool {
+        let now = tokio::time::Instant::now();
+        self.by_account
+            .get(key)
+            .and_then(|ids| ids.get(twap))
+            .is_some_and(|lapses| *lapses > now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> (usize, usize) {
+        (
+            self.by_account.len(),
+            self.by_account.values().map(HashMap::len).sum(),
+        )
+    }
+}
 
 /// One account's view of `ReleasedTwaps`.
 pub(crate) struct ReleasedTwapGuard {
@@ -293,24 +364,20 @@ impl ReleasedTwapGuard {
         Self { released, key }
     }
 
-    /// Adds TWAPs to this account's live release; after the record lapses there is none.
-    pub(crate) fn record(&self, twaps: impl IntoIterator<Item = String>) {
-        let mut released = self.released.lock().unwrap();
-        let now = tokio::time::Instant::now();
-        if let Some((until, ids)) = released.get_mut(&self.key)
-            && *until > now
-        {
-            ids.extend(twaps);
-        }
+    /// Records TWAPs a release stopped, each until that release's deadline.
+    pub(crate) fn record(
+        &self,
+        twaps: impl IntoIterator<Item = String>,
+        until: tokio::time::Instant,
+    ) {
+        self.released
+            .lock()
+            .unwrap()
+            .record(&self.key, twaps, until);
     }
 
     pub(crate) fn contains(&self, twap: &str) -> bool {
-        let mut released = self.released.lock().unwrap();
-        let now = tokio::time::Instant::now();
-        released.retain(|_, (until, _)| *until > now);
-        released
-            .get(&self.key)
-            .is_some_and(|(_, twaps)| twaps.contains(twap))
+        self.released.lock().unwrap().contains(&self.key, twap)
     }
 }
 
@@ -2878,15 +2945,12 @@ impl Registry {
                 .0
                 .into_iter()
                 .filter(|job| job.kind == "twap");
-            let mut released = self.released_twaps.lock().unwrap();
-            let entry = released
-                .entry(key.clone())
-                .or_insert_with(|| (until, Default::default()));
-            entry.0 = until;
-            entry.1.extend(twaps.map(|job| job.id));
-            drop(released);
+            self.released_twaps
+                .lock()
+                .unwrap()
+                .record(&key, twaps.map(|job| job.id), until);
             // A TWAP the host starts before it reads `Dispose` is recorded from its final list.
-            account.running.mark_released();
+            account.running.mark_released(until);
             // In the same step: no join can attach to the released account and miss the notice.
             accounts.remove(&key);
         }
@@ -2950,11 +3014,11 @@ impl Registry {
     pub(crate) fn release_twaps_for_test(&self, user: &str, init: &InitPayload, twaps: &[&str]) {
         let name = identity::registry_name(user, init).unwrap();
         let until = tokio::time::Instant::now() + retention::DELEGATED_RETENTION;
-        let twaps = twaps.iter().map(|twap| (*twap).to_owned()).collect();
+        let twaps = twaps.iter().map(|twap| (*twap).to_owned());
         self.released_twaps
             .lock()
             .unwrap()
-            .insert((user.to_owned(), name), (until, twaps));
+            .record(&(user.to_owned(), name), twaps, until);
     }
 
     /// The live bar on this account, if an explicit Cosigned choice released it.

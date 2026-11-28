@@ -171,7 +171,10 @@ account from `accounts` in the same locked step, so no join attaches to it unnot
 and records the TWAP ids it stopped (`ReleasedTwaps`): the algo host drops a restore of
 one and answers `twap:complete`, so no device restarts it under Cosigned. The release's
 snapshot misses a TWAP queued ahead of its `Dispose`, so it also marks `Running` and the
-host records its final `active_twaps` when it reads that `Dispose`. **The bar and this
+host records its final `active_twaps` when it reads that `Dispose` (or the
+`RouterFence` a lease-fenced account gets instead). Each id lapses on its own release's
+deadline and `ReleasedTwapRecord` is capped per account, per id length and per box, so
+an account cycling Delegated/Cosigned cannot grow it. **The bar and this
 record are memory-only and have gaps** (after one, a saved copy of a released TWAP
 restores as running): a box restart, a user move to another box, the 48 h
 lapse, and a Cosigned choice made while this box holds no DELEGATED resident for the

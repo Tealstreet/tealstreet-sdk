@@ -144,8 +144,8 @@ pub struct Running {
     lease_parked: AtomicBool,
     restores: OnceLock<crate::interruption::RestoreGuard>,
     released: OnceLock<crate::accounts::ReleasedTwapGuard>,
-    /// Set by an explicit Cosigned choice before it queues `Dispose`.
-    release_marked: AtomicBool,
+    /// Set by an explicit Cosigned choice, with its deadline, before it queues `Dispose`.
+    release_marked: Mutex<Option<tokio::time::Instant>>,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
 }
@@ -162,7 +162,7 @@ impl Running {
             lease_parked: AtomicBool::new(false),
             restores: OnceLock::new(),
             released: OnceLock::new(),
-            release_marked: AtomicBool::new(false),
+            release_marked: Mutex::new(None),
             #[cfg(all(test, feature = "delegated-order-frames"))]
             nuke_read_pause: Mutex::default(),
         }
@@ -190,20 +190,22 @@ impl Running {
     pub(crate) fn attach_released(&self, guard: crate::accounts::ReleasedTwapGuard) {
         let _ = self.released.set(guard);
     }
-    pub(crate) fn mark_released(&self) {
-        self.release_marked.store(true, Ordering::SeqCst);
+    pub(crate) fn mark_released(&self, until: tokio::time::Instant) {
+        *self.release_marked.lock().unwrap() = Some(until);
     }
-    /// The TWAPs a release's `Dispose` stops, from the host's last list before it stops them.
+    /// The TWAPs a release's `Dispose` or fence stops, from the host's last list before it
+    /// stops them.
     fn record_released_twaps(&self, twaps: &[Value]) {
-        if !self.release_marked.load(Ordering::SeqCst) {
+        let Some(until) = *self.release_marked.lock().unwrap() else {
             return;
-        }
+        };
         if let Some(guard) = self.released.get() {
             guard.record(
                 twaps
                     .iter()
                     .filter_map(|row| row.get("id").and_then(Value::as_str))
                     .map(str::to_owned),
+                until,
             );
         }
     }
@@ -1183,6 +1185,7 @@ pub(crate) async fn run_with_identity(
                         }
                     }
                     let paused = twap.active_twaps(&name);
+                    running.record_released_twaps(&paused);
                     // No cancellation cleanup: already-dispatched orders may still rest or fill.
                     scope.dispose();
                     let kept: Kept = "The server connection expired: chases stopped and TWAPs paused without cancelling existing orders. Check your open orders before restarting them.".into();
@@ -1773,13 +1776,8 @@ mod tests {
     async fn only_a_release_records_the_twaps_its_dispose_stops() {
         let key = ("alice".to_owned(), "acct".to_owned());
         let released: crate::accounts::ReleasedTwaps = Default::default();
-        released.lock().unwrap().insert(
-            key.clone(),
-            (
-                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
-                Default::default(),
-            ),
-        );
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+
         let running = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
         running.attach_released(crate::accounts::ReleasedTwapGuard::for_test(released, key));
         running.record_released_twaps(&[serde_json::json!({"id": "plain-dispose"})]);
@@ -1787,7 +1785,7 @@ mod tests {
             !running.released_twap("plain-dispose"),
             "only a release records"
         );
-        running.mark_released();
+        running.mark_released(until);
         running.record_released_twaps(&[serde_json::json!({"id": "started-late"})]);
         assert!(running.released_twap("started-late"));
     }

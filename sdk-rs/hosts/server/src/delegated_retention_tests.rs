@@ -2191,3 +2191,154 @@ async fn a_twap_the_release_stopped_is_never_restored_on_the_rebuilt_account() {
         })
         .await;
 }
+
+const TWAP_MARKET: &str = r#"{"id":"BTCUSDT","symbol":"BTCUSDT","base":"BTC","quote":"USDT","active":true,"precision":{"amount":0.001,"price":0.1},"limits":{"amount":{"min":0.001,"max":1000},"leverage":{"min":1,"max":100}},"isPerpetual":true}"#;
+
+fn start_twap(account: &Account) {
+    testing::algo_op(
+        account,
+        "twap:start",
+        &format!(
+            r#"{{"accountName":"{}","activeMarket":{TWAP_MARKET},"size":0.1,"duration":600,"ordersCount":10,"side":"buy","chaserDelay":500,"reduceOnly":false,"randomnessPercentage":0,"useLimitOrders":false,"useChaserOrders":false,"origin":"web"}}"#,
+            account.name
+        ),
+    );
+}
+
+fn started_twap(account: &Account) -> String {
+    let (jobs, _) = account.running.jobs();
+    jobs.iter()
+        .find(|job| job.kind == "twap")
+        .expect("the TWAP started")
+        .id
+        .clone()
+}
+
+// Review B on #3844 @d401b068: a release on a lease-fenced account hands the host
+// `RouterFence`, not `Dispose`, and that branch returned before it recorded its final list.
+#[tokio::test]
+async fn a_fenced_release_records_the_twaps_its_fence_stops() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
+            let account = tests::held_account_counted(&registry, link, String::new());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            start_twap(&account);
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let twap = started_twap(&account);
+            // The release's snapshot missed it (started after), as in the queued-start race.
+            account
+                .running
+                .mark_released(tokio::time::Instant::now() + RETAIN);
+            account
+                .algos
+                .as_ref()
+                .unwrap()
+                .send(crate::algos::AlgoInput::RouterFence {
+                    stopped: Box::new(|_| {}),
+                })
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(
+                account.running.released_twap(&twap),
+                "a TWAP the fenced release stopped must not restore"
+            );
+        })
+        .await;
+}
+
+// Review B on #3844 @d401b068: each release reset its account's single deadline, so an
+// account that keeps cycling never lapsed and its id set only grew.
+#[tokio::test]
+async fn an_earlier_releases_twaps_lapse_on_their_own_deadline() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (resident_account, _inbox) = resident(&registry, "A");
+            let key = (
+                resident_account.user.clone(),
+                resident_account.registry_name().to_owned(),
+            );
+            registry.released_twaps.lock().unwrap().record(
+                &key,
+                ["earlier-twap".to_owned()],
+                tokio::time::Instant::now() + Duration::from_millis(300),
+            );
+            resident_account.running.refresh(
+                &[],
+                &[serde_json::json!({"id": "released-twap", "status": "running"})],
+                0,
+            );
+            let joined = verified_cosigned_join(&registry, &cosigned_join(true))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert!(joined.running.released_twap("released-twap"));
+            assert!(
+                !joined.running.released_twap("earlier-twap"),
+                "an earlier release's record outlived its own 48 h"
+            );
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// Review B on #3844 @d401b068: the record is bounded per account, per id and per box.
+#[test]
+fn the_released_twap_record_is_bounded() {
+    let mut record = ReleasedTwapRecord::default();
+    let until = tokio::time::Instant::now() + RETAIN;
+    let key = ("A".to_owned(), "acct".to_owned());
+    for cycle in 0..10 {
+        record.record(&key, (0..20).map(|n| format!("{cycle}-{n}")), until);
+    }
+    record.record(&key, ["x".repeat(129)], until);
+    assert_eq!(record.len(), (1, 64), "ids per account are capped");
+    assert!(
+        !record.contains(&key, &"x".repeat(129)),
+        "an oversized id is not kept"
+    );
+    for user in 0..5000 {
+        record.record(
+            &(user.to_string(), "acct".to_owned()),
+            ["t".to_owned()],
+            until,
+        );
+    }
+    assert_eq!(record.len().0, 4096, "accounts per box are capped");
+}
+
+// Review B on #3844 @d401b068: nothing failed if the release stopped marking `Running`.
+// The release's snapshot is stale here, so only the host's final list can record the TWAP.
+#[tokio::test]
+async fn a_release_records_a_twap_its_snapshot_missed() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (resident_account, inbox) = resident(&registry, "A");
+            let resident_account = testing::run_algos(
+                resident_account,
+                safe_cex_remote_signer::SignerLink::new(0, Arc::new(|_| false)),
+                inbox,
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            start_twap(&resident_account);
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let twap = started_twap(&resident_account);
+            resident_account.running.refresh(&[], &[], 0);
+            let joined = verified_cosigned_join(&registry, &cosigned_join(true))
+                .await
+                .unwrap();
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(
+                joined.running.released_twap(&twap),
+                "the host records the TWAP its Dispose stops"
+            );
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}

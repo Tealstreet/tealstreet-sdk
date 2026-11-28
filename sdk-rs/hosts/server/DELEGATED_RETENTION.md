@@ -59,8 +59,10 @@ Two more cases let such a device hand the key over again on the same box:
   There is no key to release, so there is nothing to bar.
 
 The TWAP ids a release stopped (those listed when it ran, plus any its `Dispose` stops)
-are kept for the same 48 hours; a client's saved copy of one is answered `twap:complete`
-instead of being restored. Like the bar, this record is memory-only: a box restart or a
+are kept, each for 48 hours from the release that stopped it; a client's saved copy of
+one is answered `twap:complete` instead of being restored. The record is bounded (64
+ids per account, the soonest to lapse dropped first; 4096 accounts per box; ids over
+128 bytes are not kept), and whatever it drops restores like any saved copy. Like the bar, this record is memory-only: a box restart or a
 user move to another box loses it, and so does the 48 h lapse. After any of those a
 device's saved copy of a released TWAP restores as running, unless a router
 interruption marker happens to cover that id, which restores it paused.
