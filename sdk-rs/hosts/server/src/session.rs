@@ -5370,8 +5370,9 @@ mod tests {
                     "shown even with the reconnect still settling: {errors:?}"
                 );
 
-                // Once a Pong shows this socket got them, a re-join has nothing to say,
-                // and nor does another socket: the session's join handed over its queue.
+                // Once a Pong shows this socket got them, a same-socket re-join has nothing
+                // to say. Socket 7 left with no instanceId, so another bare socket still
+                // gets a duplicate: bare clients cannot be told apart.
                 pong(&session.out.delivery());
                 let other = Arc::new(Mutex::new(Vec::<String>::new()));
                 let record = other.clone();
@@ -5390,7 +5391,11 @@ mod tests {
                     })
                     .unwrap();
                 settle().await;
-                assert!(other.lock().unwrap().is_empty(), "{other:?}");
+                assert_eq!(
+                    other.lock().unwrap().len(),
+                    2,
+                    "the two kept errors, again: {other:?}"
+                );
                 let joined = || {
                     account
                         .algos

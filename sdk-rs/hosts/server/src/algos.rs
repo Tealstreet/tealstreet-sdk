@@ -440,8 +440,11 @@ struct KnownDevice {
 struct Devices {
     known: VecDeque<KnownDevice>,
     /// When each bare socket left, within the TTL: it returns only as a new bare
-    /// socket, so an end after it left is owed to a bare joiner, not any joiner.
+    /// socket, so an end after it left is held for every bare joiner.
     bare_left: VecDeque<Instant>,
+    /// When a cap last dropped a record or departure: a later end may be owed to a
+    /// device the account no longer knows, so it is held to its expiry.
+    overflowed_at: Option<Instant>,
 }
 
 impl Devices {
@@ -464,8 +467,13 @@ impl Devices {
                             known.held_at,
                         )
                     })
+                    && let Some(dropped) = self.known.remove(oldest)
                 {
-                    self.known.remove(oldest);
+                    // A bare socket dropped while holding can only leave unseen.
+                    if matches!(dropped.device, Device::Socket(_)) {
+                        self.depart_bare(now);
+                    }
+                    self.overflowed_at = Some(now);
                 }
                 self.known.push_back(KnownDevice {
                     device: device.clone(),
@@ -487,7 +495,7 @@ impl Devices {
     /// once it last held the account longer than the TTL ago; a bare socket's record
     /// as soon as it leaves, leaving only the time it left.
     fn held(&mut self, live: &[u64], now: Instant) {
-        let bare_left = &mut self.bare_left;
+        let mut departed = 0;
         self.known.retain_mut(|known| {
             let holding = known
                 .sockets
@@ -501,22 +509,35 @@ impl Devices {
                     now.saturating_duration_since(known.held_at) < UNHEARD_TTL
                 }
                 Device::Socket(_) => {
-                    if !holding {
-                        if bare_left.len() == KNOWN_DEVICES {
-                            bare_left.pop_front();
-                        }
-                        bare_left.push_back(now);
-                    }
+                    departed += usize::from(!holding);
                     holding
                 }
             }
         });
-        bare_left.retain(|left| now.saturating_duration_since(*left) < UNHEARD_TTL);
+        for _ in 0..departed {
+            self.depart_bare(now);
+        }
+        self.bare_left
+            .retain(|left| now.saturating_duration_since(*left) < UNHEARD_TTL);
     }
 
-    /// Bare sockets that left within the TTL: each is owed an end that follows.
+    fn depart_bare(&mut self, now: Instant) {
+        if self.bare_left.len() == KNOWN_DEVICES {
+            self.bare_left.pop_front();
+            self.overflowed_at = Some(now);
+        }
+        self.bare_left.push_back(now);
+    }
+
+    /// Bare sockets that left within the TTL.
     fn bare_departed(&self) -> usize {
         self.bare_left.len()
+    }
+
+    /// Whether a cap dropped a record or departure within the TTL.
+    fn overflowed(&self, now: Instant) -> bool {
+        self.overflowed_at
+            .is_some_and(|at| now.saturating_duration_since(at) < UNHEARD_TTL)
     }
 
     /// The device behind `socket` and its numbered queue, as its join named them.
@@ -552,17 +573,20 @@ struct Owed {
 /// - `owed`: a named device (told, or a registration away). Only its own Pong.
 /// - `unheld_waiting`: nobody held the account and no bare client left within the
 ///   TTL. Any joiner not owed it takes it; then only that joiner's Pong settles it.
-/// - `bare_waiting`: a bare socket gone, told it or left before it (one each),
-///   which only returns as a new bare socket. Only a bare joiner not owed it takes
-///   one; then only its Pong settles it. A bare client that already came back may
-///   be told it again: a duplicate, never a loss.
-/// - `evicted`: a named device dropped past `OWED_DEVICES`. Nobody: it holds the
+/// - `bare_held`: a bare client gone, told it or left within the TTL before it.
+///   Nobody: bare clients cannot be told apart, so any bare join paying another's
+///   debt could lose it. It holds the entry to its expiry, so a bare client may be
+///   told it more than once within 30 min, never zero times.
+/// - `evicted`: a named device dropped past `OWED_DEVICES`, or a `Devices` cap
+///   that dropped a record or departure within the TTL. Nobody: it holds the
 ///   entry to its expiry, so the device is replayed it whenever it returns.
+///
+/// Named devices settle precisely; only the unrecordable is held to expiry.
 struct Unheard {
     /// When it happened: a replay never extends its life past `UNHEARD_TTL`.
     at: Instant,
     unheld_waiting: usize,
-    bare_waiting: usize,
+    bare_held: bool,
     evicted: bool,
     /// Each device not yet proved to have it: those told, and those that held
     /// the account within the TTL. A device's proof leaves the others owed, and a
@@ -607,26 +631,22 @@ impl Unheard {
     }
 
     /// A socket that named no registration and is gone can only come back as a
-    /// new bare socket: each one's debt waits for such a joiner.
+    /// new bare socket, unrecognisable: its debt holds the entry to its expiry.
     fn forget_gone_sockets(&mut self, live: &[u64]) {
         let owed = self.owed.len();
         self.owed.retain(|owed| match owed.device {
             Device::Socket(socket) => live.contains(&socket),
             Device::Registration(_) => true,
         });
-        self.bare_waiting += owed - self.owed.len();
+        self.bare_held |= self.owed.len() < owed;
     }
 
-    /// A device not yet owed it takes one waiting debt it may carry: a bare one
-    /// takes a bare debt first. Past `OWED_DEVICES` the oldest device already sent
-    /// it, else the oldest, is evicted and holds the entry to its expiry.
+    /// A device not yet owed it takes the unheld debt, if any. Past `OWED_DEVICES`
+    /// the oldest device already sent it, else the oldest, is evicted and holds the
+    /// entry to its expiry.
     fn sent(&mut self, device: Device, sent: Sent) {
         if !self.owed.iter().any(|owed| owed.device == device) {
-            if matches!(device, Device::Socket(_)) && self.bare_waiting > 0 {
-                self.bare_waiting -= 1;
-            } else {
-                self.unheld_waiting = self.unheld_waiting.saturating_sub(1);
-            }
+            self.unheld_waiting = self.unheld_waiting.saturating_sub(1);
             if self.owed.len() == OWED_DEVICES {
                 let oldest = self.owed.iter().position(|owed| !owed.sent.is_empty());
                 self.owed.remove(oldest.unwrap_or(0));
@@ -670,10 +690,7 @@ fn keep(unheard: &mut VecDeque<Unheard>, entry: Unheard) {
 fn still_owed(kept: &mut Unheard, proved: impl Fn(&Sent) -> bool) -> bool {
     kept.settle(proved);
     kept.at.elapsed() < UNHEARD_TTL
-        && (kept.unheld_waiting > 0
-            || kept.bare_waiting > 0
-            || kept.evicted
-            || !kept.owed.is_empty())
+        && (kept.unheld_waiting > 0 || kept.bare_held || kept.evicted || !kept.owed.is_empty())
 }
 
 /// A page that was away must not hear that a cancel is still retrying once
@@ -1044,15 +1061,19 @@ impl Port {
             owe(&mut owed, device.clone(), None);
         }
         let now = Instant::now();
-        // A bare client that left before this end comes back only as a bare joiner.
-        let bare_departed = self.devices.borrow().bare_departed();
+        // A bare client that left before this end comes back unrecognised, and a cap
+        // may have dropped a device the end is owed to: both hold it to expiry.
+        let (bare_departed, overflowed) = {
+            let devices = self.devices.borrow();
+            (devices.bare_departed() > 0, devices.overflowed(now))
+        };
         let mut unheard = self.unheard.borrow_mut();
         self.prune(&mut unheard);
         let entry = Unheard {
             at: now,
-            unheld_waiting: usize::from(holding.live.is_empty() && bare_departed == 0),
-            bare_waiting: bare_departed,
-            evicted: false,
+            unheld_waiting: usize::from(holding.live.is_empty() && !bare_departed),
+            bare_held: bare_departed,
+            evicted: overflowed,
             owed,
             heard: Vec::new(),
             error,
@@ -2147,7 +2168,7 @@ mod tests {
         Unheard {
             at,
             unheld_waiting: 1,
-            bare_waiting: 0,
+            bare_held: false,
             evicted: false,
             owed: Vec::new(),
             heard: Vec::new(),
@@ -2512,7 +2533,7 @@ mod tests {
         for age in [UNHEARD_TTL, UNHEARD_TTL + Duration::from_secs(1)] {
             let mut expired = Unheard {
                 unheld_waiting: 0,
-                bare_waiting: 3,
+                bare_held: true,
                 evicted: true,
                 owed: vec![owed("phone", Vec::new())],
                 ..kept_for(age)

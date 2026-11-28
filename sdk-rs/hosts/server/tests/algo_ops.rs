@@ -1409,10 +1409,10 @@ async fn a_handed_debt_survives_its_joiner_dying_before_its_pong() {
         .await;
 }
 
-/// once the handed debt is proved, `anyone` must not
-/// keep replaying the end to every new device for the rest of the 30 min.
+/// A gone bare client's debt cannot be paid by any one bare join, since bare
+/// clients cannot be told apart: a later device is replayed it too, a duplicate.
 #[tokio::test]
-async fn a_proved_handed_debt_is_not_replayed_to_later_devices() {
+async fn a_gone_bare_clients_debt_still_reaches_later_devices_as_a_duplicate() {
     LocalSet::new()
         .run_until(async {
             let mut algos = Algos::start().await;
@@ -1435,7 +1435,7 @@ async fn a_proved_handed_debt_is_not_replayed_to_later_devices() {
             let (fresh, _) = algos.socket();
             algos.join(fresh, "fresh-tab");
             algos.settle().await;
-            assert_eq!(algos.sockets.ends(fresh), 0, "{:?}", algos.sockets.sent);
+            assert_eq!(algos.sockets.ends(fresh), 1, "{:?}", algos.sockets.sent);
         })
         .await;
 }
@@ -1509,7 +1509,7 @@ async fn review_b_an_unheld_debt_is_not_taken_from_a_gone_bare_client_by_a_fresh
 
 /// two bare clients heard the end live and died before
 /// their Pongs while the proved tab stays. A fresh named tab proves its replay:
-/// it must take neither bare debt, so each bare client gets exactly one end.
+/// that pays neither bare debt, so each bare client is told it, and so is a third.
 #[tokio::test]
 async fn review_b_two_gone_bare_clients_and_a_fresh_named_tab() {
     LocalSet::new()
@@ -1554,12 +1554,17 @@ async fn review_b_two_gone_bare_clients_and_a_fresh_named_tab() {
             let (third, _) = algos.socket();
             algos.join_bare(third);
             algos.settle().await;
-            assert_eq!(algos.sockets.ends(third), 0, "both bare debts are settled");
+            assert_eq!(
+                algos.sockets.ends(third),
+                1,
+                "bare debts hold the entry: a duplicate"
+            );
         })
         .await;
 }
 
-/// Control for (b): the bare client returning first takes the unheld debt.
+/// The only holder, a bare client, left before the end: returning, it is told it,
+/// and the entry stays to its expiry, so a later fresh tab gets a duplicate.
 #[tokio::test]
 async fn review_b_an_unheld_debt_reaches_a_returning_bare_client() {
     LocalSet::new()
@@ -1577,7 +1582,7 @@ async fn review_b_an_unheld_debt_reaches_a_returning_bare_client() {
             let (fresh, _) = algos.socket();
             algos.join(fresh, "fresh-tab");
             algos.settle().await;
-            assert_eq!(algos.sockets.ends(fresh), 0, "the unheld debt is settled");
+            assert_eq!(algos.sockets.ends(fresh), 1, "a bare debt holds the entry");
         })
         .await;
 }
@@ -1643,8 +1648,8 @@ async fn review_b_the_sixty_fifth_gone_bare_client_is_owed_its_end() {
 }
 
 /// one bare client flapped twice before the end, so
-/// two departures are owed. It returns, is told and proves; the next bare joiner
-/// gets the documented duplicate, and once that is proved no third is told.
+/// two departures are recorded. Every bare joiner within the TTL is told it: bare
+/// clients cannot be told apart, so a duplicate is the price of never losing one.
 #[tokio::test]
 async fn review_b_a_flapping_bare_clients_duplicate_is_bounded_by_its_departures() {
     LocalSet::new()
@@ -1667,7 +1672,7 @@ async fn review_b_a_flapping_bare_clients_duplicate_is_bounded_by_its_departures
                 pong(&delivery);
                 algos.leave(returned);
             }
-            assert_eq!(told, [1, 1, 0], "{:?}", algos.sockets.sent);
+            assert_eq!(told, [1, 1, 1], "{:?}", algos.sockets.sent);
         })
         .await;
 }
