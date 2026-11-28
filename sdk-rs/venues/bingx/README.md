@@ -48,6 +48,11 @@ notional and quantity rules to the venue. These known partial-placement cases
 retain the pre-existing behavior rather than adding a new validation gate.
 Protective put-back, restore and replacement behavior is unchanged.
 
+Only STOP_MARKET, TAKE_PROFIT_MARKET and TRIGGER_MARKET stops move. The limit
+triggers STOP, TAKE_PROFIT and TRIGGER_LIMIT (placed on BingX itself; they map to
+stop-loss/take-profit) refuse `notSent` before any request with static,
+user-facing text, as do trigger size changes. NX groups those texts as a warning.
+
 Lot allocation follows `bingx.exchange.ts:1544-1564`: take
 `ceil(amount / maxQty)` equal rounded lots, then append the rounded native
 remainder when nonzero. Each quantity is rounded independently, so their sum
