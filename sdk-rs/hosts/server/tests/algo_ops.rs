@@ -9,9 +9,10 @@ use safe_cex_engine::{Command, Cx, HttpRequest, Response, SocketId, TimerId, Ven
 use safe_cex_exchange_server::accounts::PlacedSymbols;
 use safe_cex_exchange_server::algos::{self, AlgoInput};
 use safe_cex_exchange_server::audit::Who;
+use safe_cex_exchange_server::out::{Delivery, Out};
 use safe_cex_native::{Events, Host, HostEvent, ServerConfig, Transport};
 use serde_json::{Value, json};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -139,9 +140,56 @@ struct Algos {
     pending_events: Vec<Value>,
     commands: Arc<Mutex<Vec<String>>>,
     owner: Arc<safe_cex_exchange_server::twap_owner::Binding>,
-    /// The sockets holding the account: none while the device is away.
+    /// Weak, so the host's own end still closes the stream.
+    tx: mpsc::WeakUnboundedSender<String>,
+    /// The sockets holding the account, oldest first: none while the device is away.
     live: Arc<Mutex<Vec<u64>>>,
     running: Arc<algos::Running>,
+    sockets: Sockets,
+}
+
+/// Sockets with their own numbered queue, as `http.rs` serves them; any other
+/// socket id is a bare test socket. Every frame each one is sent is recorded.
+#[derive(Clone, Default)]
+struct Sockets {
+    outs: Arc<Mutex<std::collections::HashMap<u64, Out>>>,
+    sent: Arc<Mutex<Vec<(u64, Value)>>>,
+}
+
+/// Socket ids are box-wide: each test takes its own.
+static NEXT_SOCKET: AtomicU64 = AtomicU64::new(1 << 40);
+
+impl Sockets {
+    fn send(&self, socket: u64, text: String, tx: &mpsc::UnboundedSender<String>) {
+        let out = self.outs.lock().unwrap().get(&socket).cloned();
+        match out {
+            Some(out) => {
+                out.send(text);
+            }
+            None => {
+                self.record(socket, &text);
+                let _ = tx.send(text);
+            }
+        }
+    }
+
+    fn record(&self, socket: u64, text: &str) {
+        let message: Value = serde_json::from_str(text).unwrap();
+        self.sent
+            .lock()
+            .unwrap()
+            .push((socket, message["d"].clone()));
+    }
+
+    /// The `chaser:complete` frames socket `socket` was sent.
+    fn ends(&self, socket: u64) -> usize {
+        self.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(to, d)| *to == socket && d["op"] == "chaser:complete")
+            .count()
+    }
 }
 
 impl Algos {
@@ -176,6 +224,7 @@ impl Algos {
         let mut frames = handle.join(2, true).await.unwrap();
         let (tx, out) = mpsc::unbounded_channel::<String>();
         let frame_tx = tx.clone();
+        let tx_for_sockets = tx.downgrade();
         tokio::task::spawn_local(async move {
             let mut rows = json!({"activeChasers":[], "activeTWAPs":[]});
             while let Some(item) = frames.outgoing.recv().await {
@@ -205,6 +254,9 @@ impl Algos {
         let live = Arc::new(Mutex::new(vec![1]));
         let holders = live.clone();
         let running = Arc::new(algos::Running::default());
+        let sockets = Sockets::default();
+        let (emitted, broadcast) = (sockets.clone(), sockets.clone());
+        let signing = live.clone();
         tokio::task::spawn_local(algos::run(
             handle,
             1,
@@ -213,16 +265,22 @@ impl Algos {
                 account: "acct".into(),
                 venue: "bybit".into(),
             },
+            // As `Account::notify`: the newest holder signs.
             Box::new({
                 let tx = tx.clone();
-                move |text| {
-                    let _ = tx.send(text);
+                move |text| match signing.lock().unwrap().last() {
+                    Some(socket) => emitted.send(*socket, text, &tx),
+                    None => {
+                        let _ = tx.send(text);
+                    }
                 }
             }),
             Box::new(move |text| {
                 let live = holders.lock().unwrap().clone();
-                if let Some(text) = text.filter(|_| !live.is_empty()) {
-                    let _ = tx.send(text);
+                if let Some(text) = text {
+                    for socket in &live {
+                        broadcast.send(*socket, text.clone(), &tx);
+                    }
                 }
                 safe_cex_exchange_server::algos::Holding {
                     live,
@@ -247,7 +305,83 @@ impl Algos {
             owner,
             live,
             running,
+            sockets,
+            tx: tx_for_sockets,
         }
+    }
+
+    /// A new socket with its own numbered queue, published for delivery proof.
+    fn socket(&self) -> (u64, Arc<Delivery>) {
+        let id = NEXT_SOCKET.fetch_add(1, Ordering::Relaxed);
+        let (out, mut rx, _) = Out::channel(64);
+        let delivery = rx.delivery().clone();
+        Delivery::register(id, &delivery);
+        self.sockets.outs.lock().unwrap().insert(id, out);
+        let (sockets, tx) = (self.sockets.clone(), self.tx.clone());
+        tokio::task::spawn_local(async move {
+            while let Some(text) = rx.recv().await {
+                sockets.record(id, &text);
+                if let Some(tx) = tx.upgrade() {
+                    let _ = tx.send(text);
+                }
+            }
+        });
+        (id, delivery)
+    }
+
+    /// `socket` joins as `device`: it holds the account, newest, and signs.
+    fn join(&self, socket: u64, device: &str) {
+        {
+            let mut live = self.live.lock().unwrap();
+            live.retain(|held| *held != socket);
+            live.push(socket);
+        }
+        let out = self.sockets.outs.lock().unwrap().get(&socket).cloned();
+        let outbox: safe_cex_remote_signer::Outbox = match out {
+            Some(out) => Arc::new(move |text| out.send(text)),
+            None => {
+                let (sockets, tx) = (self.sockets.clone(), self.tx.clone());
+                Arc::new(move |text: String| {
+                    sockets.record(socket, &text);
+                    tx.upgrade().is_some_and(|tx| tx.send(text).is_ok())
+                })
+            }
+        };
+        self.inbox
+            .send(AlgoInput::Joined {
+                socket,
+                device: Some(device.into()),
+                outbox,
+            })
+            .unwrap();
+    }
+
+    fn leave(&self, socket: u64) {
+        self.live.lock().unwrap().retain(|held| *held != socket);
+    }
+
+    /// Lets queued frames and replays reach their sockets.
+    async fn settle(&mut self) {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        while let Ok(text) = self.out.try_recv() {
+            self.seen
+                .push(serde_json::from_str::<Value>(&text).unwrap()["d"].clone());
+        }
+    }
+
+    /// A chase started and then stopped by the page; returns its id.
+    async fn chase_ended(&mut self, before_end: impl FnOnce(&Self)) -> Value {
+        self.op("chaser:start", web_chase(None));
+        let store = self
+            .next("frame", |data| !active_chasers(data).is_empty())
+            .await;
+        let id = active_chasers(&store["data"])[0]["id"].clone();
+        before_end(self);
+        self.op("chaser:terminate", id.clone());
+        self.next("frame", |data| active_chasers(data).is_empty())
+            .await;
+        self.settle().await;
+        id
     }
 
     /// As `session.rs`: the web's `{op, data}` with `data` re-serialized.
@@ -291,6 +425,11 @@ impl Algos {
         .await
         .unwrap_or_else(|_| panic!("no {op}; saw {:?}", self.seen))
     }
+}
+
+/// The client's socket answering the keepalive Ping the server writes next.
+fn pong(delivery: &Delivery) {
+    delivery.ponged(&delivery.ping());
 }
 
 /// The listener's first argument: exchangeAccountController spreads an array
@@ -819,7 +958,7 @@ async fn a_joining_socket_sees_the_running_chases_again() {
             algos
                 .next("frame", |data| !active_chasers(data).is_empty())
                 .await;
-            algos.inbox.send(AlgoInput::Joined { socket: 1 }).unwrap();
+            algos.join(1, "web");
             let store = algos
                 .next("frame", |data| !active_chasers(data).is_empty())
                 .await;
@@ -959,52 +1098,84 @@ async fn a_chase_that_ended_while_the_device_was_away_is_replayed_to_its_next_so
     LocalSet::new()
         .run_until(async {
             let mut algos = Algos::start().await;
-            algos.op("chaser:start", web_chase(None));
-            let store = algos
-                .next("frame", |data| !active_chasers(data).is_empty())
+            let (asleep, _) = algos.socket();
+            algos.join(asleep, "phone");
+            let id = algos
+                .chase_ended(|algos| {
+                    algos.leave(1);
+                    algos.leave(asleep);
+                })
                 .await;
-            let id = active_chasers(&store["data"])[0]["id"].clone();
-            algos.live.lock().unwrap().clear();
-            algos.op("chaser:terminate", id.clone());
-            algos
-                .next("frame", |data| active_chasers(data).is_empty())
-                .await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            assert!(
-                !algos.seen.iter().any(|d| d["op"] == "chaser:complete"),
-                "no socket held the account: {:?}",
-                algos.seen
-            );
-            let replays = |algos: &Algos| {
-                algos
-                    .seen
-                    .iter()
-                    .filter(|d| d["op"] == "chaser:complete")
-                    .count()
-            };
-            let join = |algos: &mut Algos, socket| {
-                *algos.live.lock().unwrap() = vec![socket];
-                algos.inbox.send(AlgoInput::Joined { socket }).unwrap();
-            };
-            join(&mut algos, 2);
+            assert_eq!(algos.sockets.ends(asleep), 0, "no socket held the account");
+            let (woken, _) = algos.socket();
+            algos.join(woken, "phone");
             let end = algos.next("chaser:complete", |_| true).await;
             let event = first(&end["data"]);
             assert_eq!(event["id"], id);
             assert_eq!(event["replayed"], true);
-            // Socket 2 died before sending anything: the next socket is owed it too.
-            join(&mut algos, 3);
-            algos.next("chaser:complete", |_| true).await;
-            // Then a frame from socket 3 proves it arrived: later sockets are told nothing.
-            algos.running.heard(3);
-            join(&mut algos, 4);
-            algos.inbox.send(AlgoInput::Joined { socket: 4 }).unwrap();
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            while let Ok(text) = algos.out.try_recv() {
-                algos
-                    .seen
-                    .push(serde_json::from_str::<Value>(&text).unwrap()["d"].clone());
+            // That socket died before its client answered a Ping: the next is owed it too.
+            algos.leave(woken);
+            let (again, delivery) = algos.socket();
+            algos.join(again, "phone");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(again), 1);
+            // Its Pong proves it arrived: the phone's later sockets are told nothing.
+            pong(&delivery);
+            algos.running.heard(again);
+            algos.leave(again);
+            let (later, _) = algos.socket();
+            algos.join(later, "phone");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(later), 0, "{:?}", algos.sockets.sent);
+        })
+        .await;
+}
+
+/// A desktop tab heard the chase end live; the phone, asleep past its resume
+/// grace, held no socket. The tab's proof must not cost the phone its replay.
+#[tokio::test]
+async fn a_tab_hearing_a_chase_end_leaves_it_owed_to_the_sleeping_phone() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (tab, tab_delivery) = algos.socket();
+            algos.join(tab, "tab");
+            let (asleep, _) = algos.socket();
+            algos.join(asleep, "phone");
+            algos.chase_ended(|algos| algos.leave(asleep)).await;
+            assert_eq!(algos.sockets.ends(tab), 1, "the tab heard it live");
+            pong(&tab_delivery);
+            algos.running.heard(tab);
+            let (woken, _) = algos.socket();
+            algos.join(woken, "phone");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(woken), 1, "{:?}", algos.sockets.sent);
+            assert_eq!(algos.sockets.ends(tab), 1, "the tab is not told again");
+        })
+        .await;
+}
+
+/// Another device took the signing seat before this join was read: the replay
+/// still goes to the socket that joined, never to whoever signs.
+#[tokio::test]
+async fn a_join_replays_to_the_joining_socket_not_the_newest_holder() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (first_tab, _) = algos.socket();
+            algos.join(first_tab, "first");
+            algos.chase_ended(|_| {}).await;
+            let ((joining, _), (newest, _)) = (algos.socket(), algos.socket());
+            for socket in [joining, newest] {
+                algos.live.lock().unwrap().push(socket);
             }
-            assert_eq!(replays(&algos), 2, "{:?}", algos.seen);
+            algos.join(joining, "joining");
+            algos.join(newest, "newest");
+            algos.settle().await;
+            let ends = (algos.sockets.ends(joining), algos.sockets.ends(newest));
+            assert_eq!(ends, (1, 1), "{:?}", algos.sockets.sent);
         })
         .await;
 }

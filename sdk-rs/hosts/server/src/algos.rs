@@ -33,8 +33,15 @@ pub enum AlgoInput {
         request_id: Value,
         action: Option<Box<crate::order_actions::NukeReceipt>>,
     },
-    /// A socket joined (a resume or another tab): resend the algo store rows.
-    Joined { socket: u64 },
+    /// A socket joined (a resume or another tab): resend the algo store rows, and
+    /// replay to it what its device missed.
+    Joined {
+        socket: u64,
+        /// The client registration (init `instanceId`): one device across its sockets.
+        device: Option<Arc<str>>,
+        /// The joining socket's own output, whoever signs.
+        outbox: safe_cex_remote_signer::Outbox,
+    },
     /// Revoke local scheduling without canceling exchange orders or replaying work.
     RouterFence { stopped: StopNotice },
     /// The account is going away: settle algos, then dispose the engine.
@@ -1521,7 +1528,7 @@ pub(crate) async fn run_with_identity(
                 }
                 // Chases and TWAPs run on through a socket drop, until the
                 // resume window expires (Dispose) or the browser is back.
-                Some(AlgoInput::Joined { socket }) => {
+                Some(AlgoInput::Joined { socket, .. }) => {
                     publish();
                     // What it stopped for while the browser was gone, once.
                     for frame in port.take_for_join(socket) {

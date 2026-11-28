@@ -1803,6 +1803,8 @@ impl Session {
                 if let Some(algos) = &account.algos {
                     let _ = algos.send(crate::algos::AlgoInput::Joined {
                         socket: self.socket,
+                        device: out.instance_id().map(Arc::from),
+                        outbox: out.outbox(),
                     });
                 }
                 self.joined.insert(
@@ -5362,6 +5364,8 @@ mod tests {
                         .unwrap()
                         .send(crate::algos::AlgoInput::Joined {
                             socket: session.socket,
+                            device: None,
+                            outbox: session.out.outbox(),
                         })
                         .unwrap();
                 };
@@ -5668,7 +5672,11 @@ mod tests {
                 };
                 assert_eq!(errors(), 1, "the new error went straight to the new socket");
                 algos
-                    .send(crate::algos::AlgoInput::Joined { socket: 8 })
+                    .send(crate::algos::AlgoInput::Joined {
+                        socket: 8,
+                        device: None,
+                        outbox: outbox.clone(),
+                    })
                     .unwrap();
                 settle().await;
                 assert_eq!(
