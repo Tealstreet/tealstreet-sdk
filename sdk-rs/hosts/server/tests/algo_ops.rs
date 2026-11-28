@@ -1301,6 +1301,145 @@ async fn a_bare_clients_debt_survives_a_proved_tab_rejoining_first() {
         .await;
 }
 
+/// a bare client heard the end live and died before its
+/// Pong while the phone slept. The phone wakes first and proves its own replay:
+/// that proof must not also settle the bare client's debt.
+#[tokio::test]
+async fn a_bare_clients_debt_survives_the_sleeping_phone_waking_first() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (phone, _) = algos.socket();
+            algos.join(phone, "phone");
+            algos.leave(phone);
+            let (bare, _) = algos.socket();
+            algos.join_bare(bare);
+            algos.chase_ended(|_| {}).await;
+            assert_eq!(algos.sockets.ends(bare), 1, "the bare client heard it live");
+            algos.leave(bare);
+            let (woken, woken_delivery) = algos.socket();
+            algos.join(woken, "phone");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(woken), 1, "the phone is replayed it");
+            pong(&woken_delivery);
+            let (bare_again, _) = algos.socket();
+            algos.join_bare(bare_again);
+            algos.settle().await;
+            assert_eq!(
+                algos.sockets.ends(bare_again),
+                1,
+                "{:?}",
+                algos.sockets.sent
+            );
+        })
+        .await;
+}
+
+/// two bare clients heard the end live and both died
+/// before their Pongs. The first to come back proving it must leave the other owed.
+#[tokio::test]
+async fn two_gone_bare_clients_are_each_owed_their_end() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (first_bare, _) = algos.socket();
+            algos.join_bare(first_bare);
+            let (second_bare, _) = algos.socket();
+            algos.join_bare(second_bare);
+            algos.chase_ended(|_| {}).await;
+            assert_eq!(algos.sockets.ends(first_bare), 1);
+            assert_eq!(algos.sockets.ends(second_bare), 1);
+            algos.leave(first_bare);
+            algos.leave(second_bare);
+            let (first_again, first_delivery) = algos.socket();
+            algos.join_bare(first_again);
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(first_again), 1);
+            pong(&first_delivery);
+            let (second_again, _) = algos.socket();
+            algos.join_bare(second_again);
+            algos.settle().await;
+            assert_eq!(
+                algos.sockets.ends(second_again),
+                1,
+                "{:?}",
+                algos.sockets.sent
+            );
+        })
+        .await;
+}
+
+/// the bare client's debt was kept for anyone after a
+/// proved tab rejoined; the bare socket next sent it dies before its Pong. Its
+/// debt must carry on to the following socket.
+#[tokio::test]
+async fn a_handed_debt_survives_its_joiner_dying_before_its_pong() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (tab, tab_delivery) = algos.socket();
+            algos.join(tab, "tab");
+            let (bare, _) = algos.socket();
+            algos.join_bare(bare);
+            algos.chase_ended(|_| {}).await;
+            pong(&tab_delivery);
+            algos.leave(bare);
+            algos.leave(tab);
+            let (tab_again, _) = algos.socket();
+            algos.join(tab_again, "tab");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(tab_again), 0, "the tab proved it");
+            let (dies, _) = algos.socket();
+            algos.join_bare(dies);
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(dies), 1);
+            algos.leave(dies);
+            let (tab_third, _) = algos.socket();
+            algos.join(tab_third, "tab");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(tab_third), 0, "the tab proved it");
+            let (bare_last, _) = algos.socket();
+            algos.join_bare(bare_last);
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(bare_last), 1, "{:?}", algos.sockets.sent);
+        })
+        .await;
+}
+
+/// once the handed debt is proved, `anyone` must not
+/// keep replaying the end to every new device for the rest of the 30 min.
+#[tokio::test]
+async fn a_proved_handed_debt_is_not_replayed_to_later_devices() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (tab, tab_delivery) = algos.socket();
+            algos.join(tab, "tab");
+            let (bare, _) = algos.socket();
+            algos.join_bare(bare);
+            algos.chase_ended(|_| {}).await;
+            pong(&tab_delivery);
+            algos.leave(bare);
+            algos.leave(tab);
+            let (tab_again, _) = algos.socket();
+            algos.join(tab_again, "tab");
+            let (bare_again, bare_delivery) = algos.socket();
+            algos.join_bare(bare_again);
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(bare_again), 1);
+            pong(&bare_delivery);
+            let (fresh, _) = algos.socket();
+            algos.join(fresh, "fresh-tab");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(fresh), 0, "{:?}", algos.sockets.sent);
+        })
+        .await;
+}
+
 /// Another device took the signing seat before this join was read: the replay
 /// still goes to the socket that joined, never to whoever signs.
 #[tokio::test]

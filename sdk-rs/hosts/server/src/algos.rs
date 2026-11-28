@@ -2258,7 +2258,7 @@ mod tests {
         );
     }
 
-    /// Review B: a phone foregrounded past the TTL, then backgrounded, is still
+    /// A phone foregrounded past the TTL, then backgrounded, is still
     /// remembered; a tab's reconnects are one record and never push it out.
     #[test]
     fn a_device_is_remembered_from_when_it_last_held_the_account() {
@@ -2346,6 +2346,18 @@ mod tests {
         }
         kept.settle(|sent| sent.socket == 100);
         assert!(!kept.owed_on(&device("phone"), 2));
+    }
+
+    /// A crash-looping client minting a new `instanceId`
+    /// per socket, never answering a Ping, must not grow each kept outcome's debts
+    /// without bound for 30 min (32 per account, 4096 per box).
+    #[test]
+    fn unproved_devices_owed_an_outcome_stay_bounded() {
+        let mut kept = kept_for(Duration::ZERO);
+        for reload in 0..10_000u64 {
+            kept.sent(device(&format!("worker-{reload}")), sent_on(reload));
+        }
+        assert!(kept.owed.len() <= HEARD_DEVICES, "{}", kept.owed.len());
     }
 
     #[test]
