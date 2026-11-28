@@ -473,15 +473,22 @@ impl ChaserBook {
             })
     }
 
-    /// Remembers each order of the chase whose row shows it finished.
-    fn observe_ended(&self, chase: &Chase) {
+    /// Remembers what the chase's rows show, for after a snapshot drops one: each
+    /// order seen finished, and its size where the row is in placement units.
+    fn observe_rows(&self, chase: &Chase) {
         let ever = chase.ever();
         let store = self.store();
-        for order in store.orders.iter().filter(|order| {
-            ever.contains(&order.id)
-                && matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
-        }) {
-            chase.note_ended(&order.id);
+        for order in store.orders.iter().filter(|order| ever.contains(&order.id)) {
+            if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                chase.note_ended(&order.id);
+            }
+            if order
+                .extra
+                .as_ref()
+                .is_none_or(|extra| extra.filled_in_placement_units.is_none())
+            {
+                chase.note_row_amount(&order.id, order.amount);
+            }
         }
     }
 
@@ -494,7 +501,7 @@ impl ChaserBook {
         chase.end_watch.spawn(async move {
             while let Some(change) = changes.recv().await {
                 if change.orders {
-                    book.observe_ended(&watched);
+                    book.observe_rows(&watched);
                 }
             }
         });
@@ -503,7 +510,7 @@ impl ChaserBook {
     fn set_current(&self, chase: &Chase, ids: Vec<String>) {
         chase.set_current(ids);
         // A fill frame can beat the placement answer, before the chase knew the id.
-        self.observe_ended(chase);
+        self.observe_rows(chase);
     }
 
     /// A stopping chase's cancel the venue refused leaves the order open: say so,
@@ -1842,12 +1849,18 @@ impl ChaserBook {
         };
         for (id, symbol, error) in chase.take_cancel_refused() {
             let order_filled = chase.filled_by(&id);
-            if order_filled > 0.0 {
+            // An unsent refusal says nothing: only fills covering the whole order end it.
+            if order_filled > 0.0 && (venue_answered(&error) || chase.fully_filled(&id)) {
                 self.warn(&format!(
                     "Chaser stopped: {symbol} order {id} filled {order_filled} before its cancel got through"
                 ));
             } else if self.cancel_failed(chase, &symbol, std::slice::from_ref(&id), &error) {
                 chase.note_order_may_be_open();
+                if order_filled > 0.0 {
+                    self.warn(&format!(
+                        "Chaser stopped: {symbol} order {id} filled {order_filled}; it may still be open"
+                    ));
+                }
             }
         }
         let event = ChaserComplete {

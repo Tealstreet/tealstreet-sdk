@@ -145,6 +145,8 @@ struct State {
     ever: Vec<String>,
     /// Orders a store row showed filled or cancelled: a later snapshot may drop the row.
     ended: Vec<String>,
+    /// Each order's size from its row, in placement units, kept after the row drops.
+    row_amounts: HashMap<String, f64>,
     filled_by: HashMap<String, f64>,
     /// Fill events per order: the same fills a row's `filled` reports.
     event_fills: HashMap<String, f64>,
@@ -490,6 +492,23 @@ impl Chase {
         if !state.ended.iter().any(|id| id == order_id) {
             state.ended.push(order_id.to_owned());
         }
+    }
+
+    pub fn note_row_amount(&self, order_id: &str, amount: f64) {
+        self.state
+            .borrow_mut()
+            .row_amounts
+            .insert(order_id.to_owned(), amount);
+    }
+
+    /// Fills cover the whole order its row showed: nothing of it can still rest.
+    pub fn fully_filled(&self, order_id: &str) -> bool {
+        let filled = self.filled_by(order_id);
+        let state = self.state.borrow();
+        state
+            .row_amounts
+            .get(order_id)
+            .is_some_and(|amount| *amount > 0.0 && filled >= amount * (1.0 - 1e-9))
     }
 
     pub fn seen_ended(&self, order_id: &str) -> bool {
