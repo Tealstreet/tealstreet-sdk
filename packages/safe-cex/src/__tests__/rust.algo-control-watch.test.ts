@@ -3,12 +3,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { OrderSide } from '../types';
 import { TwapStatus } from '../webworker/twap/TwapStatus';
-import { AlgoControlWatch } from '../exchanges/rust/algoControlWatch';
+import { AlgoControlWatch, type SeenEnds } from '../exchanges/rust/algoControlWatch';
 
 const chaser = (id: string, isStopped = false) => ({ id, symbol: 'BTCUSDT', side: OrderSide.Buy, isStopped }) as never;
 const twap = (id: string, status: TwapStatus) => ({ id, status }) as never;
 
-const setup = () => {
+/** What one tab's sessionStorage keeps across its reloads. */
+const tabSeen = (): SeenEnds => {
+  const ids = new Set<string>();
+  return { has: (id) => ids.has(id), add: (id) => void ids.add(id) };
+};
+
+const setup = (seen?: SeenEnds) => {
   const rows = { activeChasers: [] as never[], activeTWAPs: [] as never[] };
   const listeners = new Set<() => void>();
   const sent: Array<[string, unknown]> = [];
@@ -24,6 +30,7 @@ const setup = () => {
       watch.observe(op, data);
     },
     tell: (message) => told.push(message),
+    seen,
   });
   const update = (next: Partial<typeof rows>) => {
     Object.assign(rows, next);
@@ -190,6 +197,20 @@ describe('a chase that ended while the page was away', () => {
       'Chase on ETHUSDT stopped while you were away, after filling 0.4 of 1.',
       'Chase on SOLUSDT stopped while you were away, with nothing filled.',
     ]);
+  });
+
+  // A reloaded tab is a new hosted device; the server replays it an end this tab already showed.
+  it('is not told again after a reload, whether the tab heard it live or replayed', () => {
+    const seen = tabSeen();
+    const before = setup(seen);
+    before.watch.chaseCompleted({ id: 'c1', symbol: 'BTCUSDT', size: 1, filled: 1 });
+    before.watch.chaseCompleted({ id: 'c2', symbol: 'ETHUSDT', size: 1, filled: 1, replayed: true });
+    before.watch.dispose();
+    const reloaded = setup(seen);
+    reloaded.watch.chaseCompleted({ id: 'c1', symbol: 'BTCUSDT', size: 1, filled: 1, replayed: true });
+    reloaded.watch.chaseCompleted({ id: 'c2', symbol: 'ETHUSDT', size: 1, filled: 1, replayed: true });
+    expect(before.told).toEqual(['Chase on ETHUSDT filled 1 while you were away.']);
+    expect(reloaded.told).toEqual([]);
   });
 
   it('adds nothing for a live end, or one whose outcome the chaser already told', () => {
