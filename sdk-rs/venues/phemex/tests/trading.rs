@@ -1049,6 +1049,45 @@ fn cancel_row_rejection_rolls_back_and_does_not_retry() {
 }
 
 #[test]
+fn a_lost_row_is_still_cancelled_by_its_id_and_symbol() {
+    let mut e = engine();
+    e.store_mut().upsert_order(order("old"));
+    // A stale snapshot drops the resting row.
+    e.store_mut().set_orders(vec![]);
+    let a = command(
+        &mut e,
+        Command::CancelOrders {
+            command: 1,
+            ids: vec!["old".into()],
+        },
+    );
+    let r = &writes(&a)[0];
+    assert!(r.url.contains("/g-orders/cancel?"), "{}", r.url);
+    assert_eq!(p(r, "orderID").as_deref(), Some("old"));
+    assert_eq!(p(r, "symbol").as_deref(), Some("BTCUSDT"));
+    let a = respond(
+        &mut e,
+        r,
+        json!({"code":0,"data":{"orderID":"old","ordStatus":"Canceled","bizError":0}}),
+    );
+    assert!(done(&a).is_ok(), "{:?}", done(&a));
+}
+
+#[test]
+fn an_id_never_seen_is_refused_unsent() {
+    let mut e = engine();
+    let a = command(
+        &mut e,
+        Command::CancelOrders {
+            command: 1,
+            ids: vec!["stranger".into()],
+        },
+    );
+    assert!(writes(&a).is_empty());
+    assert!(done(&a).unwrap_err().contains("requires a cached order"));
+}
+
+#[test]
 fn replacement_preserves_brackets_postonly_and_remaining() {
     let mut e = engine();
     let mut parent = order("old");

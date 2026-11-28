@@ -965,6 +965,9 @@ impl PhemexPerpetuals {
                         .get(&base)
                         .filter(|_| self.live_acknowledged(cx, &base))
                 })
+                // A row a snapshot dropped may still rest: its last row names its symbol.
+                .or_else(|| cx.store.lost_order(&base))
+                .or_else(|| cx.store.lost_order(&id))
                 .ok_or(
                     "Phemex cancel requires a cached order to resolve symbol and position side",
                 )?;

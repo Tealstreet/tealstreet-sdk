@@ -734,3 +734,62 @@ fn historical_spot_lifecycle_before_trade_keeps_delivery_progress_and_the_new_ro
         }
     }
 }
+
+/// A stale open-orders snapshot that misses the resting rows drops them.
+fn lose_rows(h: &mut Harness, variant: Variant) {
+    let read = if variant == Variant::Spot {
+        "/api/v3/openOrders"
+    } else {
+        "/dapi/v1/openOrders"
+    };
+    for _ in 0..120 {
+        if h.has_request(read) {
+            break;
+        }
+        h.advance(1_000.0);
+    }
+    h.respond(read, 200, "[]");
+    if variant != Variant::Spot {
+        h.respond("/dapi/v1/openAlgoOrders", 200, "[]");
+    }
+}
+
+#[test]
+fn a_lost_row_is_still_cancelled_by_its_id_and_symbol() {
+    for variant in [Variant::Spot, Variant::CoinM] {
+        let mut h = ready(variant);
+        lose_rows(&mut h, variant);
+        assert!(h.engine.store().order(id(variant)).is_none(), "{variant:?}");
+        h.event(Event::Command(Command::CancelOrders {
+            command: 93,
+            ids: vec![id(variant).into()],
+        }));
+        assert!(h.result(93).is_none(), "{variant:?}: {:?}", h.result(93));
+        let cancel = h.take(path(variant));
+        let (symbol, named) = if variant == Variant::Spot {
+            ("symbol=BTCUSDT", "origClientOrderId=maker")
+        } else {
+            ("symbol=BTCUSD_PERP", "orderId=12")
+        };
+        assert!(cancel.url.contains(symbol), "{variant:?}: {}", cancel.url);
+        assert!(cancel.url.contains(named), "{variant:?}: {}", cancel.url);
+        h.reply(cancel.id, 200, "", &ack(variant, 12, "2", "CANCELED"));
+        assert!(
+            h.result(93).unwrap().is_ok(),
+            "{variant:?}: {:?}",
+            h.result(93)
+        );
+    }
+}
+
+#[test]
+fn an_id_never_listed_is_refused_unsent() {
+    let mut h = ready(Variant::CoinM);
+    h.event(Event::Command(Command::CancelOrders {
+        command: 94,
+        ids: vec!["999".into()],
+    }));
+    assert!(!h.has_request("/dapi/v1/order"));
+    let refusal = h.result(94).unwrap().as_ref().unwrap_err();
+    assert!(refusal.contains("Order 999 not found"), "{refusal}");
+}

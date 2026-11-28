@@ -517,9 +517,14 @@ impl BinanceFutures {
                 let orders = ids
                     .iter()
                     .map(|id| {
-                        cx.store.order(id).cloned().ok_or_else(|| {
-                            format!("Order {id} not found; cancellation requires its symbol")
-                        })
+                        // A row a snapshot dropped may still rest: its last row names its symbol.
+                        cx.store
+                            .order(id)
+                            .or_else(|| cx.store.lost_order(id))
+                            .cloned()
+                            .ok_or_else(|| {
+                                format!("Order {id} not found; cancellation requires its symbol")
+                            })
                     })
                     .collect::<Result<Vec<Order>, String>>();
                 (command, orders.map(|orders| self.plan_cancel(&orders)))

@@ -14,7 +14,7 @@ use crate::order_read_cover::{Covers, OrderReadMark, OrderReadScope};
 #[cfg(test)]
 use crate::wire::market_flag;
 use crate::wire::{self, FrameWriter, loaded_flag, section};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Captured provider rows retain receive time, so snapshots do not freshen their age.
 type PublicMessageStats = std::collections::BTreeMap<(u8, String), (bool, bool, Option<f64>)>;
@@ -74,6 +74,9 @@ pub struct Store {
     /// Broad late-ACK fence: every row change advances it. Kept separate from
     /// the snapshot fence by docs/plans/RUST_ORDER_FENCE_DOMAINS.md.
     orders_revision: u64,
+    /// Open rows a snapshot dropped, oldest first, with when: the order may still
+    /// rest at the venue, so a cancel by its id can still name its symbol.
+    lost_orders: VecDeque<(f64, Order)>,
     /// Selective read fence: only `invalidate_order_snapshots` advances it.
     order_snapshot_epoch: Epoch,
     /// Which read the rows are as fresh as, and which reads may replace them.
@@ -125,6 +128,10 @@ pub struct OrderSnapshotToken(
     #[cfg(feature = "repair-mutations")]
     pub(crate) u64,
 );
+
+/// How many dropped open rows [`Store::lost_order`] keeps, and for how long.
+const LOST_ORDERS_KEPT: usize = 64;
+const LOST_ORDER_KEPT_MS: f64 = 24. * 3600. * 1000.;
 
 /// Packed ticker delta field order; matches `TICKER_FIELDS` in
 /// `sdk-rs/hosts/wasm/js/wire.mjs`.
@@ -688,6 +695,38 @@ impl Store {
         self.orders.iter().find(|order| order.id == id)
     }
 
+    /// The last row of an order a snapshot dropped while it was still open, for a
+    /// day and among the latest 64; never one the store lists.
+    pub fn lost_order(&self, id: &str) -> Option<&Order> {
+        if self.order(id).is_some() {
+            return None;
+        }
+        self.lost_orders
+            .iter()
+            .rev()
+            .find(|(at, order)| order.id == id && self.clock - at < LOST_ORDER_KEPT_MS)
+            .map(|(_, order)| order)
+    }
+
+    /// Remembers the open rows of `before` the list no longer has.
+    fn note_lost(&mut self, before: Vec<Order>) {
+        let clock = self.clock;
+        let orders = &self.orders;
+        let listed = |id: &str| orders.iter().any(|order| order.id == id);
+        self.lost_orders
+            .retain(|(at, order)| clock - at < LOST_ORDER_KEPT_MS && !listed(&order.id));
+        for order in before {
+            let open = !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled);
+            if open && !listed(&order.id) {
+                self.lost_orders.retain(|(_, kept)| kept.id != order.id);
+                if self.lost_orders.len() == LOST_ORDERS_KEPT {
+                    self.lost_orders.pop_front();
+                }
+                self.lost_orders.push_back((clock, order));
+            }
+        }
+    }
+
     /// Late-ACK reconciliation only; logical reads use `begin_orders_snapshot`.
     pub(crate) fn orders_revision(&self) -> u64 {
         self.orders_revision
@@ -860,7 +899,8 @@ impl Store {
         );
         if next != self.orders {
             self.orders_revision = self.orders_revision.saturating_add(1);
-            self.orders = next;
+            let before = std::mem::replace(&mut self.orders, next);
+            self.note_lost(before);
             self.changes.orders = true;
         } else if self.read_covers.any() {
             // The cover moved: send it, beside the unchanged rows.
@@ -881,7 +921,8 @@ impl Store {
     /// Frame ingest: a data source's snapshot replaces every account section,
     /// so they start empty and unloaded (markets and tickers stay).
     pub fn reset_account(&mut self) {
-        self.orders.clear();
+        let before = std::mem::take(&mut self.orders);
+        self.note_lost(before);
         self.orders_revision = self.orders_revision.saturating_add(1);
         self.read_covers.reset();
         self.positions.clear();
@@ -904,7 +945,8 @@ impl Store {
     pub fn set_orders(&mut self, orders: Vec<Order>) {
         self.orders_revision = self.orders_revision.saturating_add(1);
         self.read_covers.mutated_all();
-        self.orders = orders;
+        let before = std::mem::replace(&mut self.orders, orders);
+        self.note_lost(before);
         self.changes.orders = true;
         self.set_loaded(|loaded| loaded.orders = true);
     }
@@ -2054,6 +2096,53 @@ mod tests {
             stop_loss: None,
             extra: None,
         }
+    }
+
+    #[test]
+    fn a_snapshot_dropping_an_open_row_keeps_it_as_lost_for_a_bounded_day() {
+        let mut store = Store::default();
+        let mut done = snapshot_order("done");
+        done.status = OrderStatus::Canceled;
+        store.set_orders(vec![snapshot_order("open"), done, snapshot_order("back")]);
+        assert!(
+            store.lost_order("open").is_none(),
+            "a listed row is not lost"
+        );
+        store.set_orders(vec![]);
+        assert_eq!(
+            store.lost_order("open").map(|o| o.symbol.as_str()),
+            Some("BTC/USDT")
+        );
+        assert!(
+            store.lost_order("done").is_none(),
+            "a finished row is not lost"
+        );
+        store.set_orders(vec![snapshot_order("back")]);
+        assert!(
+            store.lost_order("back").is_none(),
+            "a relisted row is not lost"
+        );
+        store.remove_orders(&["back"]);
+        assert!(
+            store.lost_order("back").is_none(),
+            "a removed row is gone, not lost"
+        );
+        store.set_orders(
+            (0..LOST_ORDERS_KEPT)
+                .map(|i| snapshot_order(&i.to_string()))
+                .collect(),
+        );
+        store.set_orders(vec![]);
+        assert!(
+            store.lost_order("open").is_none(),
+            "only the latest are kept"
+        );
+        assert!(store.lost_order("0").is_some());
+        store.set_clock(LOST_ORDER_KEPT_MS);
+        assert!(
+            store.lost_order("0").is_none(),
+            "a day later it is forgotten"
+        );
     }
 
     /// Read covers (docs/plans/RUST_FRAME_FED_READ_COVER.md §2, H5 H8 H9 H10).

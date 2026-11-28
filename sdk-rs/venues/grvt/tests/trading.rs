@@ -3705,3 +3705,64 @@ fn only_the_bracketed_orders_rows_are_named_in_a_mixed_batch() {
         ]
     );
 }
+
+#[test]
+fn a_lost_row_is_still_cancelled_by_its_client_id() {
+    let mut e = boot();
+    seed(&mut e);
+    // A stale snapshot drops the resting row.
+    e.store_mut().set_orders(vec![]);
+    let actions = command(
+        &mut e,
+        Command::CancelOrders {
+            command: 95,
+            ids: vec!["42".into()],
+        },
+    );
+    assert!(done(&actions, 95).is_none(), "{:?}", done(&actions, 95));
+    let r = http(actions, "cancel_order");
+    let body = r.body.as_deref().unwrap();
+    assert!(body.contains(r#""sa":"9007199254740993""#), "{body}");
+    assert!(
+        body.contains(r#""co":"42""#) || body.contains(r#""oi":"0x"#),
+        "{body}"
+    );
+    let actions = reply(&mut e, &r, 200, r#"{"r":{"a":true}}"#);
+    assert!(done(&actions, 95).unwrap().is_ok());
+}
+
+#[test]
+fn an_id_never_seen_is_cancelled_only_in_grvts_own_id_forms() {
+    let mut e = boot();
+    e.store_mut().set_orders(vec![]);
+    for (id, wire) in [("77", r#""co":"77""#), ("0xabc", r#""oi":"0xabc""#)] {
+        let r = http(
+            command(
+                &mut e,
+                Command::CancelOrders {
+                    command: 96,
+                    ids: vec![id.into()],
+                },
+            ),
+            "cancel_order",
+        );
+        assert!(r.body.as_deref().unwrap().contains(wire), "{:?}", r.body);
+        assert!(
+            done(&reply(&mut e, &r, 200, r#"{"r":{"a":true}}"#), 96)
+                .unwrap()
+                .is_ok()
+        );
+    }
+    let actions = command(
+        &mut e,
+        Command::CancelOrders {
+            command: 97,
+            ids: vec!["outsider".into()],
+        },
+    );
+    assert_eq!(
+        done(&actions, 97).unwrap().unwrap_err(),
+        "Unknown GRVT order to cancel"
+    );
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+}
