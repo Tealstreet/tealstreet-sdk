@@ -2431,6 +2431,67 @@ mod tests {
         assert!(kept.owed_on(&device("phone"), 2000));
     }
 
+    /// an eviction holds the entry only to its expiry.
+    #[test]
+    fn review_b_an_evicted_entry_does_not_outlive_the_ttl() {
+        let mut fresh = Unheard {
+            unheld_waiting: 0,
+            evicted: true,
+            ..kept_for(UNHEARD_TTL - Duration::from_secs(1))
+        };
+        assert!(still_owed(&mut fresh, |_| true));
+        for age in [UNHEARD_TTL, UNHEARD_TTL + Duration::from_secs(1)] {
+            let mut expired = Unheard {
+                unheld_waiting: 0,
+                bare_waiting: 3,
+                evicted: true,
+                owed: vec![owed("phone", Vec::new())],
+                ..kept_for(age)
+            };
+            assert!(!still_owed(&mut expired, UNPROVED), "{age:?}");
+        }
+        let budget = budget(usize::MAX);
+        let mut account = VecDeque::from([Unheard {
+            evicted: true,
+            ..kept_in(budget, UNHEARD_TTL, "expired")
+        }]);
+        account.retain_mut(|kept| still_owed(kept, UNPROVED));
+        assert!(account.is_empty());
+        assert_eq!(budget.kept(), 0);
+    }
+
+    /// a reload storm evicting on every kept outcome stays
+    /// within the per-account cap and each entry's device caps.
+    #[test]
+    fn review_b_a_reload_storm_keeps_evicted_entries_bounded() {
+        let budget = budget(UNHEARD_TOTAL);
+        let mut unheard = VecDeque::new();
+        for outcome in 0..UNHEARD_PER_ACCOUNT * 2 {
+            keep(
+                &mut unheard,
+                kept_in(budget, Duration::ZERO, &outcome.to_string()),
+            );
+        }
+        for reload in 1..(OWED_DEVICES + HEARD_DEVICES) as u64 * 2 {
+            for kept in unheard.iter_mut() {
+                kept.sent(device(&format!("worker-{reload}")), sent_on(reload));
+            }
+            unheard.retain_mut(|kept| still_owed(kept, |sent| sent.socket % 2 == 0));
+        }
+        assert_eq!(unheard.len(), UNHEARD_PER_ACCOUNT);
+        assert_eq!(budget.kept(), UNHEARD_PER_ACCOUNT);
+        for kept in &unheard {
+            assert!(kept.evicted);
+            assert!(kept.owed.len() <= OWED_DEVICES);
+            assert!(kept.heard.len() <= HEARD_DEVICES);
+            assert!(
+                kept.owed
+                    .iter()
+                    .all(|owed| owed.sent.len() <= DEVICE_SOCKETS)
+            );
+        }
+    }
+
     #[test]
     fn a_device_keeps_only_its_latest_sends_and_proofs_stay_bounded() {
         let mut kept = kept_for(Duration::ZERO);

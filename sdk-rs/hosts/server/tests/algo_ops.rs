@@ -1475,6 +1475,113 @@ async fn a_bare_clients_debt_is_not_taken_by_a_fresh_named_tab() {
         .await;
 }
 
+/// the only device, a bare client, held the account and
+/// dropped before the chase ended, so nobody held it. A fresh named tab (a new
+/// `instanceId`, never that bare client) is replayed it and proves it: the bare
+/// client reconnecting must still hear how its chase ended, as at hole (1).
+#[tokio::test]
+async fn review_b_an_unheld_debt_is_not_taken_from_a_gone_bare_client_by_a_fresh_tab() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (bare, _) = algos.socket();
+            algos.join_bare(bare);
+            algos.chase_ended(|algos| algos.leave(bare)).await;
+            assert_eq!(algos.sockets.ends(bare), 0, "no socket held the account");
+            let (fresh, fresh_delivery) = algos.socket();
+            algos.join(fresh, "fresh-tab");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(fresh), 1, "the fresh tab is replayed it");
+            pong(&fresh_delivery);
+            let (bare_again, _) = algos.socket();
+            algos.join_bare(bare_again);
+            algos.settle().await;
+            assert_eq!(
+                algos.sockets.ends(bare_again),
+                1,
+                "{:?}",
+                algos.sockets.sent
+            );
+        })
+        .await;
+}
+
+/// two bare clients heard the end live and died before
+/// their Pongs while the proved tab stays. A fresh named tab proves its replay:
+/// it must take neither bare debt, so each bare client gets exactly one end.
+#[tokio::test]
+async fn review_b_two_gone_bare_clients_and_a_fresh_named_tab() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (tab, tab_delivery) = algos.socket();
+            algos.join(tab, "tab");
+            let (first_bare, _) = algos.socket();
+            algos.join_bare(first_bare);
+            let (second_bare, _) = algos.socket();
+            algos.join_bare(second_bare);
+            algos.chase_ended(|_| {}).await;
+            pong(&tab_delivery);
+            algos.leave(first_bare);
+            algos.leave(second_bare);
+            let (fresh, fresh_delivery) = algos.socket();
+            algos.join(fresh, "fresh-tab");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(fresh), 1, "the fresh tab is replayed it");
+            pong(&fresh_delivery);
+            let (first_again, first_delivery) = algos.socket();
+            algos.join_bare(first_again);
+            algos.settle().await;
+            assert_eq!(
+                algos.sockets.ends(first_again),
+                1,
+                "{:?}",
+                algos.sockets.sent
+            );
+            pong(&first_delivery);
+            let (second_again, second_delivery) = algos.socket();
+            algos.join_bare(second_again);
+            algos.settle().await;
+            assert_eq!(
+                algos.sockets.ends(second_again),
+                1,
+                "{:?}",
+                algos.sockets.sent
+            );
+            pong(&second_delivery);
+            let (third, _) = algos.socket();
+            algos.join_bare(third);
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(third), 0, "both bare debts are settled");
+        })
+        .await;
+}
+
+/// Control for (b): the bare client returning first takes the unheld debt.
+#[tokio::test]
+async fn review_b_an_unheld_debt_reaches_a_returning_bare_client() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (bare, _) = algos.socket();
+            algos.join_bare(bare);
+            algos.chase_ended(|algos| algos.leave(bare)).await;
+            let (bare_again, delivery) = algos.socket();
+            algos.join_bare(bare_again);
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(bare_again), 1);
+            pong(&delivery);
+            let (fresh, _) = algos.socket();
+            algos.join(fresh, "fresh-tab");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(fresh), 0, "the unheld debt is settled");
+        })
+        .await;
+}
+
 /// Another device took the signing seat before this join was read: the replay
 /// still goes to the socket that joined, never to whoever signs.
 #[tokio::test]
