@@ -526,16 +526,22 @@ struct Owed {
     sent: Vec<Sent>,
 }
 
-/// An outcome someone may not have seen.
+/// An outcome someone may not have seen. It is kept, until `UNHEARD_TTL`, while
+/// any debt below is unsettled; while kept, every device not in `heard` is
+/// replayed it on joining. Debts, and who may settle each:
+/// - `owed`: a named device (told, or a registration away). Only its own Pong.
+/// - `unheld_waiting`: nobody held the account. Any joiner not owed it takes it,
+///   and then only that joiner's Pong settles it.
+/// - `bare_waiting`: a gone bare socket, which only returns as a new bare socket.
+///   Only a bare joiner not owed it takes one; then only its Pong settles it.
+/// - `evicted`: a named device dropped past `OWED_DEVICES`. Nobody: it holds the
+///   entry to its expiry, so the device is replayed it whenever it returns.
 struct Unheard {
     /// When it happened: a replay never extends its life past `UNHEARD_TTL`.
     at: Instant,
-    /// Debts no known device holds, each kept for one device that joins without
-    /// already being owed it: no socket held the account, a gone bare client's, or
-    /// one folded in past `OWED_DEVICES`. Each such joiner takes one, and its
-    /// proof settles only that one. While kept for any reason, every device not
-    /// yet proved to have it is replayed it on joining, a new one too.
-    waiting: usize,
+    unheld_waiting: usize,
+    bare_waiting: usize,
+    evicted: bool,
     /// Each device not yet proved to have it: those told, and those that held
     /// the account within the TTL. A device's proof leaves the others owed, and a
     /// debt outlives the device's record in `Devices`: a registration evicted
@@ -579,25 +585,30 @@ impl Unheard {
     }
 
     /// A socket that named no registration and is gone can only come back as a
-    /// new socket: each one's debt waits for a joiner not already owed it.
+    /// new bare socket: each one's debt waits for such a joiner.
     fn forget_gone_sockets(&mut self, live: &[u64]) {
         let owed = self.owed.len();
         self.owed.retain(|owed| match owed.device {
             Device::Socket(socket) => live.contains(&socket),
             Device::Registration(_) => true,
         });
-        self.waiting += owed - self.owed.len();
+        self.bare_waiting += owed - self.owed.len();
     }
 
-    /// A device not yet owed it takes one waiting debt. Past `OWED_DEVICES` the
-    /// oldest device already sent it, else the oldest, folds into `waiting`.
+    /// A device not yet owed it takes one waiting debt it may carry: a bare one
+    /// takes a bare debt first. Past `OWED_DEVICES` the oldest device already sent
+    /// it, else the oldest, is evicted and holds the entry to its expiry.
     fn sent(&mut self, device: Device, sent: Sent) {
         if !self.owed.iter().any(|owed| owed.device == device) {
-            self.waiting = self.waiting.saturating_sub(1);
+            if matches!(device, Device::Socket(_)) && self.bare_waiting > 0 {
+                self.bare_waiting -= 1;
+            } else {
+                self.unheld_waiting = self.unheld_waiting.saturating_sub(1);
+            }
             if self.owed.len() == OWED_DEVICES {
                 let oldest = self.owed.iter().position(|owed| !owed.sent.is_empty());
                 self.owed.remove(oldest.unwrap_or(0));
-                self.waiting += 1;
+                self.evicted = true;
             }
         }
         owe(&mut self.owed, device, Some(sent));
@@ -636,7 +647,11 @@ fn keep(unheard: &mut VecDeque<Unheard>, entry: Unheard) {
 /// Whether `kept` is still owed to some device, once its proved sends are settled.
 fn still_owed(kept: &mut Unheard, proved: impl Fn(&Sent) -> bool) -> bool {
     kept.settle(proved);
-    kept.at.elapsed() < UNHEARD_TTL && (kept.waiting > 0 || !kept.owed.is_empty())
+    kept.at.elapsed() < UNHEARD_TTL
+        && (kept.unheld_waiting > 0
+            || kept.bare_waiting > 0
+            || kept.evicted
+            || !kept.owed.is_empty())
 }
 
 /// A page that was away must not hear that a cancel is still retrying once
@@ -1011,7 +1026,9 @@ impl Port {
         self.prune(&mut unheard);
         let entry = Unheard {
             at: now,
-            waiting: usize::from(holding.live.is_empty()),
+            unheld_waiting: usize::from(holding.live.is_empty()),
+            bare_waiting: 0,
+            evicted: false,
             owed,
             heard: Vec::new(),
             error,
@@ -2105,7 +2122,9 @@ mod tests {
         let at = Instant::now().checked_sub(age).expect("uptime");
         Unheard {
             at,
-            waiting: 1,
+            unheld_waiting: 1,
+            bare_waiting: 0,
+            evicted: false,
             owed: Vec::new(),
             heard: Vec::new(),
             error: None,
@@ -2175,7 +2194,7 @@ mod tests {
     #[test]
     fn one_device_proving_an_outcome_leaves_it_owed_to_the_others() {
         let mut kept = Unheard {
-            waiting: 0,
+            unheld_waiting: 0,
             owed: vec![owed("tab", vec![sent_on(1)]), owed("phone", Vec::new())],
             ..kept_for(Duration::ZERO)
         };
@@ -2367,25 +2386,25 @@ mod tests {
         assert!(kept.owed.len() <= HEARD_DEVICES, "{}", kept.owed.len());
     }
 
-    /// Past the cap no debt is dropped: it waits as a count, and the phone that
-    /// was never sent it keeps its own name.
+    /// Past the cap no debt is dropped: an eviction holds the entry to its expiry,
+    /// and the phone that was never sent it keeps its own name.
     #[test]
     fn overflowing_debts_wait_as_a_count_and_keep_the_sleeping_phone() {
         let mut kept = Unheard {
-            waiting: 0,
+            unheld_waiting: 0,
             owed: vec![owed("phone", Vec::new())],
             ..kept_for(Duration::ZERO)
         };
         for reload in 0..OWED_DEVICES as u64 + 9 {
             kept.sent(device(&format!("worker-{reload}")), sent_on(reload));
-            assert_eq!(
-                kept.owed.len() + kept.waiting,
-                (reload as usize + 2).min(OWED_DEVICES + 1),
-                "an evicted debt waits, and the next joiner carries it"
-            );
         }
         assert_eq!(kept.owed.len(), OWED_DEVICES);
+        assert!(kept.evicted, "an evicted debt holds the entry");
         assert!(kept.owed.iter().any(|owed| owed.device == device("phone")));
+        assert!(
+            still_owed(&mut kept, |_| true),
+            "every named proof leaves it kept"
+        );
     }
 
     /// The phone was sent the end live and slept before its Pong. 256 reloads
@@ -2394,7 +2413,7 @@ mod tests {
     #[test]
     fn an_evicted_phones_debt_is_not_settled_by_another_devices_proof() {
         let mut kept = Unheard {
-            waiting: 0,
+            unheld_waiting: 0,
             owed: vec![owed("phone", vec![sent_on(0)])],
             ..kept_for(Duration::ZERO)
         };

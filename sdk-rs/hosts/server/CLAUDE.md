@@ -533,11 +533,13 @@ record per device, marked held every 60 s while it holds), until that device
 proves it; one device's proof never cancels another's. Only a Pong echoing a
 keepalive Ping written after the frame proves it (`out::Delivery`); no other
 inbound frame does. `Joined` carries the joining socket's own outbox and queue, so
-a replay reaches the joiner, not whoever signs. A device with no `instanceId` that
-is gone leaves its debt waiting, as a count: each later joiner not already owed it
-takes one, and its proof settles only that one, so one device's proof never clears
-another client's debt. An outcome names at most 256 owed devices (`OWED_DEVICES`);
-past that the oldest device already sent it is evicted and its debt waits too. Entries are freed with the algo host; a
+a replay reaches the joiner, not whoever signs. Debts not held by a named device are
+kept apart (the invariant is spelled out at `algos::Unheard`): nobody holding the
+account leaves one any joiner may take; a gone bare socket leaves one only a bare
+joiner may take, since it only returns as a new bare socket; each is then settled
+only by that joiner's own proof. An outcome names at most 256 owed devices
+(`OWED_DEVICES`); past that the oldest device already sent it is evicted, and the
+eviction holds the entry to its 30 min expiry, since no other proof may pay it. Entries are freed with the algo host; a
 dispose or router fence moves the still-owed ones into the next init's notice.
 Replay is in memory: a box restart or drain loses it, as does a lease that moves the
 account to another box. NX never re-places orders on a repeated end (attached TP/SL
