@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use safe_cex_algos::executor::Instant;
 use safe_cex_algos::{AlgoStore, Scope};
@@ -150,6 +150,7 @@ struct State {
     filled_by: HashMap<String, f64>,
     /// Fill events per order: the same fills a row's `filled` reports.
     event_fills: HashMap<String, f64>,
+    fill_ids: HashSet<String>,
     /// What each order was placed for, in placement units.
     placed: HashMap<String, f64>,
     remaining: f64,
@@ -350,11 +351,17 @@ impl Chase {
     }
 
     /// An incremental fill event. Malformed amounts never grow the remainder.
-    pub fn add_fill_amount(&self, order_id: &str, amount: f64) {
+    /// A fill event; one delivered again under the same fill id counts once.
+    pub fn add_fill_amount(&self, order_id: &str, fill_id: Option<&str>, amount: f64) {
         if !amount.is_finite() || amount <= 0.0 {
             return;
         }
         let mut state = self.state.borrow_mut();
+        if let Some(fill_id) = fill_id
+            && !state.fill_ids.insert(fill_id.to_owned())
+        {
+            return;
+        }
         state.last_partial_fill_at = Some(Instant::now());
         let events = state.event_fills.entry(order_id.into()).or_default();
         *events += amount;

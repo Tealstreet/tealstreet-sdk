@@ -203,6 +203,20 @@ fn venue_answered(error: &VenueError) -> bool {
         })
 }
 
+/// The venue's own answer says the order is no longer open: filled, cancelled or unknown to it.
+fn venue_says_gone(error: &VenueError) -> bool {
+    venue_answered(error)
+        && [
+            "already canceled",
+            "already filled",
+            "never placed",
+            "not exist",
+            "Order not found",
+        ]
+        .iter()
+        .any(|phrase| error.message.contains(phrase))
+}
+
 fn has_unknown_outcome(error: &VenueError) -> bool {
     use safe_cex_engine::write_plan::ElementResult;
     error.outcome == Some(Outcome::Unknown)
@@ -523,16 +537,7 @@ impl ChaserBook {
         ids: &[String],
         error: &VenueError,
     ) -> bool {
-        let gone = venue_answered(error)
-            && [
-                "already canceled",
-                "already filled",
-                "never placed",
-                "not exist",
-                "Order not found",
-            ]
-            .iter()
-            .any(|phrase| error.message.contains(phrase));
+        let gone = venue_says_gone(error);
         let open: Vec<&str> = ids
             .iter()
             .filter(|id| !self.known_closed(chase, id))
@@ -885,7 +890,7 @@ impl ChaserBook {
                     for fill in change.fills.iter().filter(|fill| {
                         ever.contains(&fill.order_id) && fill.symbol == chase.options.symbol
                     }) {
-                        chase.add_fill_amount(&fill.order_id, fill.amount);
+                        chase.add_fill_amount(&fill.order_id, fill.id.as_deref(), fill.amount);
                     }
                 }
                 if change.positions || change.resync {
@@ -1848,8 +1853,10 @@ impl ChaserBook {
         };
         for (id, symbol, error) in chase.take_cancel_refused() {
             let order_filled = chase.filled_by(&id);
-            // An unsent refusal says nothing: only fills covering the whole order end it.
-            if order_filled > 0.0 && (venue_answered(&error) || chase.fully_filled(&id)) {
+            // A refusal ends the order only if it says so; else fills covering it, or its row.
+            let ended =
+                venue_says_gone(&error) || chase.fully_filled(&id) || self.known_closed(chase, &id);
+            if order_filled > 0.0 && ended {
                 self.warn(&format!(
                     "Chaser stopped: {symbol} order {id} filled {order_filled} before its cancel got through"
                 ));
