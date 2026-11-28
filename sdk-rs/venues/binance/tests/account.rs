@@ -2393,3 +2393,59 @@ fn usd_m_lost_limit_and_stop_rows_still_cancel_by_their_own_ids() {
     assert_eq!(cancel.method, Method::Delete);
     assert!(cancel.url.contains("algoId=2146760"), "{}", cancel.url);
 }
+
+#[test]
+fn review_b_a_lost_row_the_stream_reports_filled_is_not_cancelled_as_success() {
+    let mut h = ready();
+    for _ in 0..120 {
+        if h.has_request("/fapi/v1/openOrders") {
+            break;
+        }
+        h.advance(1_000.0);
+    }
+    h.respond("/fapi/v1/openOrders", 200, "[]");
+    h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
+    assert!(h.engine.store().order("8389765519993909000").is_none());
+    // The stream reports the dropped order filled while the store lists no row of it.
+    h.message("/private/ws", r#"{"e":"ORDER_TRADE_UPDATE","E":1579276756100,"T":1579276756100,"o":{"s":"BTCUSDT","c":"abc","S":"BUY","o":"LIMIT","f":"GTC","q":"0.004","p":"90000","ap":"90000","sp":"0","x":"TRADE","X":"FILLED","i":8389765519993909000,"l":"0.003","z":"0.004","L":"90000","T":1579276756100,"t":7,"b":"0","a":"0","m":true,"R":false,"wt":"CONTRACT_PRICE","ot":"LIMIT","ps":"BOTH","cp":false,"rp":"0"}}"#);
+    h.event(Event::Command(Command::CancelOrders {
+        command: 73,
+        ids: vec!["8389765519993909000".into()],
+    }));
+    if h.has_request("/fapi/v1/order?") {
+        let cancel = h.take("/fapi/v1/order?");
+        h.reply(
+            cancel.id,
+            400,
+            "",
+            r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+        );
+        panic!(
+            "a filled order's cancel reached the wire; -2011 reported {:?}",
+            h.result(73)
+        );
+    }
+}
+
+#[test]
+fn review_b_a_lost_algo_the_stream_reports_triggered_is_not_cancelled() {
+    let mut h = ready();
+    for _ in 0..120 {
+        if h.has_request("/fapi/v1/openOrders") {
+            break;
+        }
+        h.advance(1_000.0);
+    }
+    h.respond("/fapi/v1/openOrders", 200, "[]");
+    h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
+    assert!(h.engine.store().order("2146760").is_none());
+    h.message("/private/ws", r#"{"e":"ALGO_UPDATE","T":1750515742297,"E":1750515742303,"o":{"caid":"x","aid":2146760,"at":"CONDITIONAL","o":"STOP_MARKET","s":"BTCUSDT","S":"SELL","ps":"BOTH","f":"GTC","q":"0","X":"TRIGGERED","ai":"99","ap":"0","aq":"0","act":"0","tp":"85000","p":"0","V":"EXPIRE_MAKER","wt":"MARK_PRICE","pm":"NONE","cp":true,"pP":false,"R":false,"tt":0,"it":0,"rm":""}}"#);
+    h.event(Event::Command(Command::CancelOrders {
+        command: 74,
+        ids: vec!["2146760".into()],
+    }));
+    assert!(
+        !h.has_request("/fapi/v1/algoOrder"),
+        "a triggered algo's stale copy reached the wire"
+    );
+}

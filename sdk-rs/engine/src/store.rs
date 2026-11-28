@@ -2248,6 +2248,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn review_b_a_no_row_terminal_status_forgets_the_kept_copy() {
+        for status in [OrderStatus::Closed, OrderStatus::Canceled] {
+            let mut store = Store::default();
+            store.set_orders(vec![snapshot_order("x")]);
+            store.set_orders(vec![]);
+            // A venue stream reports it finished while the store lists no row.
+            store.set_order_status("x", status);
+            assert!(
+                store.lost_order("x").is_none(),
+                "{status:?} left the open copy cancellable"
+            );
+        }
+    }
+
     /// Read covers (docs/plans/RUST_FRAME_FED_READ_COVER.md §2, H5 H8 H9 H10).
     mod read_covers {
         use super::*;

@@ -2607,3 +2607,36 @@ fn subscription_receipt_observes_authenticated_aop_data_but_not_pongs() {
     let rows = subscription_receipts(e.snapshot_frame(NOW + 201.));
     assert_eq!(receipt(&rows), (3, 101.));
 }
+
+#[test]
+fn review_b_a_lost_row_a_snapshot_reports_filled_is_not_cancelled() {
+    let (mut e, a, s) = started();
+    seed(&mut e, &a);
+    authenticate(&mut e, s);
+    push_orders(&mut e, s, "snapshot", 1, &order("New", 1));
+    assert!(e.store().order("one").is_some());
+    // A stale read drops the resting row; the store keeps its open copy.
+    e.store_mut().set_orders(vec![]);
+    let filled = order("Filled", 2)
+        .replace(r#""cumQty":"0""#, r#""cumQty":"0.3""#)
+        .replace(r#""leavesQty":"0.3""#, r#""leavesQty":"0""#);
+    push_orders(&mut e, s, "snapshot", 2, &filled);
+    assert!(e.store().order("one").is_none());
+    e.drain_actions().for_each(drop);
+    e.handle(
+        NOW + 200.,
+        Event::Command(Command::CancelOrders {
+            command: 9,
+            ids: vec!["one".into()],
+        }),
+    );
+    let sent: Vec<_> = requests(&e.drain_actions().collect::<Vec<_>>())
+        .into_iter()
+        .filter(|r| r.url.contains("/g-orders"))
+        .map(|r| r.url)
+        .collect();
+    assert!(
+        sent.is_empty(),
+        "a snapshot said the order filled, yet its stale copy reached the wire: {sent:?}"
+    );
+}
