@@ -3464,7 +3464,7 @@ impl BinanceFutures {
         for target in targets {
             let current = self.cancel_target_is_current(cx, target, strategy);
             self.observe_captured_cancel(cx, target, strategy, current);
-            if current || cx.store.order(&target.id).is_none() {
+            if current {
                 unchanged.push(target.id.clone());
             }
         }
