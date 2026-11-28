@@ -1906,3 +1906,20 @@ above their ceiling.
 | txflow | 2305385 | 2300928 | 2316288 |
 | weex | 2187237 | 2181120 | 2197504 |
 | woo | 2927175 | 2920448 | 2937856 |
+
+## 2026-11-28 — #3855 split lost-part cancel raises the coinbase cap
+
+Review B on #3855 found an overfill: a fill-tracked venue's requote skipped a split
+order's lost part. `2edbed03` now cancels that part on every venue, and lets a
+refused lost part wait for the completion's fills read instead of resending. That
+adds about 0.8 KB per family over `ecad244`. coinbase, which had 76 B of reserve
+left after the raise above, now measures 731 B over its ceiling. Every other
+family passes under its current cap. Rule-17 raise per `harness/CLAUDE.md`,
+generated with `update-wasm-caps.mjs` from PR run 46179747894 (sealed source
+`ef028f3abb86014c39595ec20c1ed264ad476436`, the merge of PR head
+`2edbed037c71cbb176003f85c24210bd82070b2d` into master
+`112dd3d21a2bdaa35c3f3ee09d4704e3a3cff432`), filtered to coinbase.
+
+| family | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| coinbase | 2498267 | 2497536 | 2508800 |
