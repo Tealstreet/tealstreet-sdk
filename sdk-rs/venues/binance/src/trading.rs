@@ -3313,12 +3313,13 @@ fn canceled_status(status: &str) -> bool {
 
 fn mark_canceled_preserving_closed(cx: &mut Cx<'_, Pending>, ids: &[String]) {
     for id in ids {
-        if cx
-            .store
-            .order(id)
-            .is_some_and(|order| order.status != OrderStatus::Closed)
-        {
-            cx.store.set_order_status(id, OrderStatus::Canceled);
+        match cx.store.order(id) {
+            Some(order) if order.status != OrderStatus::Closed => {
+                cx.store.set_order_status(id, OrderStatus::Canceled);
+            }
+            Some(_) => {}
+            // A lost row has no row to end: the venue's answer ends its kept copy.
+            None => cx.store.forget_lost_orders(&[id.as_str()]),
         }
     }
 }
@@ -3463,7 +3464,7 @@ impl BinanceFutures {
         for target in targets {
             let current = self.cancel_target_is_current(cx, target, strategy);
             self.observe_captured_cancel(cx, target, strategy, current);
-            if current {
+            if current || cx.store.order(&target.id).is_none() {
                 unchanged.push(target.id.clone());
             }
         }
