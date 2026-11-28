@@ -3,6 +3,7 @@
 //! become engine commands, chaser calls and wire replies.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use safe_cex_algos::{AlgoCx, AlgoFactory};
@@ -68,9 +69,10 @@ struct Inner {
     /// slice cancels awaiting theirs: disposal waits for both.
     placing: Cell<usize>,
     placed: Notify,
-    /// Open from disposal or a nuke: every slice cancel from then on, even one for a
-    /// slice that lands later, expires when it closes, [`crate::CANCEL_BOUND_MS`] in.
-    shutdown: RefCell<Option<Rc<ShutdownWindow>>>,
+    /// The TWAPs a disposal or nuke ended, each with that shutdown's own window: their
+    /// slice cancels, even for a slice that lands later, expire when it closes,
+    /// [`crate::CANCEL_BOUND_MS`] in. A TWAP started afterwards is in no window.
+    shutdown: RefCell<HashMap<String, Rc<ShutdownWindow>>>,
     owner_provider: RefCell<Option<OwnerProvider>>,
 }
 
@@ -130,7 +132,7 @@ impl TwapFactory {
                 client_ids: ClientIdMinter::default(),
                 placing: Cell::new(0),
                 placed: Notify::new(),
-                shutdown: RefCell::new(None),
+                shutdown: RefCell::new(HashMap::new()),
                 owner_provider: RefCell::new(None),
             }),
         }
@@ -178,16 +180,23 @@ impl TwapFactory {
     /// spawned. Chase slices are the chaser book's: await `ChaserBook::shutdown`
     /// before disposing the account scope.
     pub fn terminate_all(&self) {
-        if self.inner.shutdown.borrow().is_none() {
-            let window = Rc::new(ShutdownWindow::default());
-            *self.inner.shutdown.borrow_mut() = Some(window.clone());
-            let closes = safe_cex_algos::executor::sleep_from_now(crate::CANCEL_BOUND_MS);
-            self.inner.cx.spawn(async move {
+        let window = Rc::new(ShutdownWindow::default());
+        let closes = safe_cex_algos::executor::sleep_from_now(crate::CANCEL_BOUND_MS);
+        self.inner.cx.spawn({
+            let window = window.clone();
+            async move {
                 closes.await;
                 window.closed.set(true);
                 window.closing.notify_waiters();
-            });
+            }
+        });
+        let ids = self.inner.book.borrow().entry_ids();
+        let mut shutdown = self.inner.shutdown.borrow_mut();
+        shutdown.retain(|id, _| ids.contains(id));
+        for id in ids {
+            shutdown.insert(id, window.clone());
         }
+        drop(shutdown);
         let effects = self.inner.book.borrow_mut().terminate_all();
         Inner::run(&self.inner, &self.inner.cx, effects);
         self.inner.rescheduled.notify_one();
@@ -298,10 +307,6 @@ impl AlgoFactory for TwapFactory {
             return Err("TWAP job is not amendable: its account is stopping".into());
         }
         Inner::refresh_owner(&self.inner, cx);
-        // A TWAP starting or restored after a nuke: that shutdown is over.
-        if matches!(op, "twap:start" | "twap:state") {
-            self.inner.shutdown.borrow_mut().take();
-        }
         let data: Value = serde_json::from_str(data).map_err(|error| format!("{op}: {error}"))?;
         if op == "twap:amend" {
             let amendment = crate::TwapAmendment::parse(&data)?;
@@ -533,11 +538,11 @@ impl Inner {
                 }
                 TwapEffect::RemoveChaser { chaser_id, .. } => inner.chasers.remove(cx, &chaser_id),
                 TwapEffect::CancelSlices {
+                    twap_id,
                     symbol,
                     side,
                     slices,
-                    ..
-                } => Self::cancel_slices(inner, cx, &symbol, side, slices),
+                } => Self::cancel_slices(inner, cx, &twap_id, &symbol, side, slices),
                 TwapEffect::Log { message } => report(cx, &message),
                 TwapEffect::StateUpdate { data } => {
                     cx.port.emit("twap:stateUpdate", data.to_string())
@@ -615,6 +620,7 @@ impl Inner {
     fn cancel_slices(
         inner: &Rc<Self>,
         cx: &AlgoCx,
+        twap_id: &str,
         symbol: &str,
         side: OrderSide,
         slices: Vec<LimitSlice>,
@@ -658,7 +664,9 @@ impl Inner {
             } else {
                 safe_cex_algos::cancel_command(&capabilities, command, orders)
             };
-            Self::send_cancel(inner, cx, symbol, side, sent, command, is_lost);
+            let shutdown = inner.shutdown.borrow().get(twap_id).cloned();
+            let answer = before_closing(shutdown, cx.port.command(command));
+            Self::send_cancel(inner, cx, symbol, side, sent, answer, is_lost);
         }
     }
 
@@ -669,30 +677,12 @@ impl Inner {
         symbol: &str,
         side: OrderSide,
         sent: Vec<LimitSlice>,
-        command: Command,
+        answer: impl Future<Output = Option<Result<String, VenueError>>> + 'static,
         lost: bool,
     ) {
-        let shutdown = inner.shutdown.borrow().clone();
-        let future = cx.port.command(command);
         inner.placing.set(inner.placing.get() + 1);
         let (inner, task_cx, symbol) = (inner.clone(), cx.clone(), symbol.to_owned());
         cx.spawn(async move {
-            let answer = async {
-                let closed = async {
-                    match shutdown {
-                        Some(window) => window.closed().await,
-                        None => std::future::pending().await,
-                    }
-                };
-                let (mut future, mut closed) = (std::pin::pin!(future), std::pin::pin!(closed));
-                std::future::poll_fn(|poll_cx| {
-                    if let std::task::Poll::Ready(result) = future.as_mut().poll(poll_cx) {
-                        return std::task::Poll::Ready(Some(result));
-                    }
-                    closed.as_mut().poll(poll_cx).map(|()| None)
-                })
-                .await
-            };
             let result = safe_cex_algos::executor::timeout(crate::CANCEL_BOUND_MS, answer)
                 .await
                 .ok()
@@ -929,6 +919,27 @@ impl TwapChasers for Rc<ChaserBook> {
     }
 }
 
+/// `answer`, or `None` once its TWAP's shutdown window closes first.
+async fn before_closing<T>(
+    shutdown: Option<Rc<ShutdownWindow>>,
+    answer: impl Future<Output = T>,
+) -> Option<T> {
+    let closed = async {
+        match shutdown {
+            Some(window) => window.closed().await,
+            None => std::future::pending().await,
+        }
+    };
+    let (mut answer, mut closed) = (std::pin::pin!(answer), std::pin::pin!(closed));
+    std::future::poll_fn(|poll_cx| {
+        if let std::task::Poll::Ready(result) = answer.as_mut().poll(poll_cx) {
+            return std::task::Poll::Ready(Some(result));
+        }
+        closed.as_mut().poll(poll_cx).map(|()| None)
+    })
+    .await
+}
+
 /// Disposal's or a nuke's window for slice cancels to answer before the host disposes.
 #[derive(Default)]
 struct ShutdownWindow {
@@ -954,6 +965,8 @@ fn cancels_lost_rows_by_symbol(venue: &str) -> bool {
         || venue.starts_with("hyperliquid")
         || venue.starts_with("bitget")
         || venue == "txflow"
+        || venue == "krakenspot"
+        || venue == "polymarket"
 }
 
 /// Filled or cancelled: a slice order nothing is left to do for.

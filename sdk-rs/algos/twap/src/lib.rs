@@ -560,6 +560,14 @@ impl TwapBook {
             .map(|entry| &entry.instance)
     }
 
+    /// Every TWAP in the book: managed ones, and ended ones whose work is outstanding.
+    pub fn entry_ids(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .map(|entry| entry.instance.id.clone())
+            .collect()
+    }
+
     pub fn ids(&self) -> impl Iterator<Item = &str> {
         self.entries
             .iter()

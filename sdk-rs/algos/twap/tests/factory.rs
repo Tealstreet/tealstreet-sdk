@@ -2033,6 +2033,8 @@ async fn a_lost_row_never_shares_a_by_id_cancel_with_a_resting_slice() {
         ("hyperliquid", true),
         ("bitget", true),
         ("txflow", true),
+        ("krakenspot", true),
+        ("polymarket", true),
         ("okx", false),
         ("binance", false),
     ] {
