@@ -4,7 +4,6 @@ use std::rc::Rc;
 
 use safe_cex_algos::executor::Instant;
 use safe_cex_algos::{AlgoCx, AlgoStore, Change};
-use safe_cex_engine::QuantityUnits;
 use safe_cex_engine::engine::{Command, Query};
 use safe_cex_engine::error::{ErrorKind, Outcome, VenueError};
 use safe_cex_engine::model::{
@@ -494,7 +493,7 @@ impl ChaserBook {
     fn observe_rows(&self, chase: &Chase) {
         let ever = chase.ever();
         let store = self.store();
-        let base_rows = self.cx.port.capabilities().quantity_units == QuantityUnits::Base
+        let base_rows = safe_cex_algos::base_quantity_units(&self.cx.port.capabilities())
             && !amounts_in_lots(&store.venue);
         for order in store.orders.iter().filter(|order| ever.contains(&order.id)) {
             if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {

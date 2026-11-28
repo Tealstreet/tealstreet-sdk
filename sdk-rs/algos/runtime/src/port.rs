@@ -63,6 +63,12 @@ pub fn cancel_command(
     }
 }
 
+/// The venue's order rows and placements share one unit (base quantities), so a
+/// row's `amount` is a placement size.
+pub fn base_quantity_units(capabilities: &Capabilities) -> bool {
+    capabilities.quantity_units == safe_cex_engine::capabilities::QuantityUnits::Base
+}
+
 /// An amend in the form the venue accepts: with its symbol where the engine
 /// declares `amend_with_symbol`, else by id.
 pub fn amend_command(
