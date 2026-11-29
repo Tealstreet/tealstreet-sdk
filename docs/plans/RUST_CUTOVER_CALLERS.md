@@ -8521,10 +8521,13 @@ Before, it reported "Order amendment or cancellation is already in flight"
 with no outcome. Placements take a scope only where `guard_pending_placements`
 is set: AsterDEX, Bitget, Bitrue, BloFin, BreakoutProp, OKX and Phemex at this
 base. Native queues have no such cap, so the 65th concurrent order command is a
-disclosed difference. Genuine conflicts are unchanged: an amend or cancel
+disclosed difference. Genuine conflicts keep their text: an amend or cancel
 behind an in-flight command on the same order, or a placement behind an
 in-flight cancel-all, still report "Order amendment or cancellation is already
-in flight" with no outcome, and the uncertain cancel-all refusal is unchanged.
+in flight", and the uncertain cancel-all refusal is unchanged. Since
+TEALSTREET-NEXT-EKT that conflict refusal carries `outcome: NotSent` (no kind),
+like the uncertain-fence refusals: nothing was sent, so callers can show it
+calmly and branch on the outcome rather than the text.
 
 
 ## Orderly unsigned startup seed custody
