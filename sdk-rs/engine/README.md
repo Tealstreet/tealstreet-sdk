@@ -131,6 +131,12 @@ contract (`bybitinverse.exchange.ts:1628-1650`). That order is now refused, and
 the raise is reached only by closing rows and mixed batches.
 
 The engine Market has no minimum notional, so notional minimums (Hyperliquid's
-$10, Bybit's `minNotionalValue`) are still left to the venue. TWAP's start gate
-(`algos/twap`) still reads raw `limits.amount.min`, so on OKX and BloFin markets
-whose contract value is not 1 it can refuse a valid plan.
+$10, Bybit's `minNotionalValue`) are still left to the venue.
+
+`Venue::order_minimum` takes no `self`, so `Engine::order_minimum_rule` hands
+hosts the venue's rule as a function. The algo port carries it
+(`AccountPort::order_minimum`), and TWAP's start gate reads its minimum, in order
+units, through it. OKX's trailing-stop size edits use the same rule. A chaser
+whose placement the engine refused before sending stops with the engine's text,
+not "The venue refused the order". PARITY-EXCEPTION: TS `ChaserOrderManager.ts`
+words every `invalidInput` refusal that way.

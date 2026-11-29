@@ -809,6 +809,31 @@ fn refuse_placements(port: &FakePort, error: VenueError) -> Rc<Cell<u32>> {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_placement_below_the_minimum_ends_the_chase_with_the_engines_reason() {
+    // PARITY-EXCEPTION: TS ChaserOrderManager.ts:31-40 words every invalidInput refusal
+    // "The venue refused the order"; the engine refused this one before sending.
+    local(async {
+        let port = FakePort::new("bybit");
+        let reason = "Order size 0.0003 BTC is below Bybit's minimum of 0.001 BTC.";
+        let tries = refuse_placements(
+            &port,
+            safe_cex_engine::order_minimum::refused(reason.to_owned()),
+        );
+        let (_factory, _cx) = start(&port, BUY_ONE);
+        settle(30_000).await;
+        assert_eq!(tries.get(), 1);
+        assert_eq!(
+            port.errors(),
+            [format!(r#""Chaser for BTCUSDT stopped: {reason}""#)]
+        );
+        let completes = port.completes();
+        assert_eq!(completes.len(), 1);
+        assert_eq!(completes[0]["stopReason"], reason);
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_reduce_only_refused_for_position_ends_the_chase_on_its_first_placement() {
     local(async {
         let port = FakePort::new("bitget");
