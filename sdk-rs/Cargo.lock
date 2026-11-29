@@ -4286,6 +4286,7 @@ name = "safe-cex-venue-backpack"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "regex",
  "safe-cex-crypto",
  "safe-cex-engine",
  "safe-cex-venues",
@@ -4521,6 +4522,7 @@ dependencies = [
  "alloy-dyn-abi",
  "alloy-primitives",
  "base64 0.22.1",
+ "regex",
  "safe-cex-crypto",
  "safe-cex-engine",
  "serde",

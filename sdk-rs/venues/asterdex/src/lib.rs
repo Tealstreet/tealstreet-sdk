@@ -8,6 +8,7 @@ mod history;
 mod request;
 pub(crate) use request::command_read_root;
 pub mod sign;
+mod telemetry;
 mod trading;
 mod wire;
 
@@ -962,6 +963,10 @@ impl Venue for AsterDex {
     fn display_name(&self) -> Option<&str> {
         Some("AsterDEX")
     }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(telemetry::unknown)
+    }
+
     fn http_release_veto(
         &self,
         store: &safe_cex_engine::Store,
