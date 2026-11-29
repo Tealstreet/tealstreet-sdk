@@ -1273,6 +1273,14 @@ impl ChaserBook {
         Ok(filled)
     }
 
+    /// The market's size step, which the venue rounds a placement to.
+    fn amount_step(&self, chase: &Chase) -> Option<f64> {
+        self.store()
+            .markets
+            .get(&chase.options.symbol)
+            .map(|market| market.precision.amount)
+    }
+
     fn base_per_placement_unit(&self, chase: &Chase) -> f64 {
         let store = self.store();
         if !amounts_in_lots(&store.venue) {
@@ -1703,7 +1711,7 @@ impl ChaserBook {
         }
         // A refusal is settled only by the venue, the store or fills covering the order.
         if let Some(error) = refusal
-            && !chase.fully_filled(id)
+            && !chase.fully_filled(id, self.amount_step(chase))
             && self.cancel_failed(symbol, std::slice::from_ref(&id.to_owned()), error)
         {
             chase.note_order_may_be_open();

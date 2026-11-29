@@ -375,15 +375,19 @@ impl Chase {
             .unwrap_or(0.0)
     }
 
-    /// Fills cover the whole order as placed: nothing of it can still rest.
-    /// A split part's size is not known, so it is never covered.
-    pub fn fully_filled(&self, order_id: &str) -> bool {
+    /// Fills cover the whole order as the venue rests it, its placement rounded to
+    /// `step`: nothing of it can still rest. A split part's size is not known, so
+    /// it is never covered.
+    pub fn fully_filled(&self, order_id: &str, step: Option<f64>) -> bool {
         let filled = self.filled_by(order_id);
-        self.state
-            .borrow()
-            .placed
-            .get(order_id)
-            .is_some_and(|amount| *amount > 0.0 && filled >= amount * (1.0 - 1e-9))
+        let Some(placed) = self.state.borrow().placed.get(order_id).copied() else {
+            return false;
+        };
+        let rests = match step.filter(|step| step.is_finite() && *step > 0.0) {
+            Some(step) => adjust(placed, step),
+            None => placed,
+        };
+        rests > 0.0 && filled >= rests * (1.0 - 1e-9)
     }
 
     /// A stop cancel the venue refused: (order, symbol, refusal), told at completion.

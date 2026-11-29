@@ -3400,3 +3400,96 @@ async fn a_retried_refusal_of_a_partly_filled_order_stays_possibly_open() {
     })
     .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_retried_refusal_of_an_order_filled_at_its_rounded_size_says_filled() {
+    local(async {
+        let port = FakePort::new("binance");
+        // The venue rests 0.333 of a 0.3333333 slice at its 0.001 step, and it all fills.
+        accept_with_fills(&port, Ok(r#"[{"orderId":"o1","qty":0.333}]"#));
+        let (factory, cx) = start(
+            &port,
+            r#"{"symbol":"BTCUSDT","size":0.3333333,"side":"buy","maxAttempts":10,"delay":0,"clientId":"c1"}"#,
+        );
+        settle(1100).await;
+        let online = Rc::new(Cell::new(false));
+        let flag = online.clone();
+        let mut inner = std::mem::replace(
+            &mut *port.responder.borrow_mut(),
+            Box::new(|_| Ok("[]".into())),
+        );
+        *port.responder.borrow_mut() = Box::new(move |command| match command {
+            Command::CancelOrders { .. } | Command::CancelOrdersWithSymbols { .. } => {
+                Err(if flag.get() {
+                    VenueError::new("Unknown order sent.")
+                        .kind(ErrorKind::Rejected)
+                        .outcome(Outcome::Rejected)
+                } else {
+                    transport_down()
+                })
+            }
+            other => inner(other),
+        });
+        let id = stop(&factory, &cx);
+        settle(30_000).await;
+        online.set(true);
+        settle(10_000).await;
+        assert!(port.errors().is_empty(), "{:?}", port.errors());
+        let progress = factory.book().progress(&id).unwrap();
+        assert!(!progress.order_may_be_open, "o1 filled whole");
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_requote_part_seen_closed_then_dropped_does_not_overfill_the_next_requote() {
+    local(async {
+        let port = FakePort::new("bybit");
+        port.without_symbol_cancel();
+        accept_with_fills(&port, Ok("[]"));
+        let weak = Rc::downgrade(&port);
+        let mut inner = std::mem::replace(
+            &mut *port.responder.borrow_mut(),
+            Box::new(|_| Ok("[]".into())),
+        );
+        let placements = Cell::new(0);
+        *port.responder.borrow_mut() = Box::new(move |command| match command {
+            Command::PlaceOrders { orders, .. }
+                if placements.replace(placements.get() + 1) == 1 =>
+            {
+                let port = weak.upgrade().unwrap();
+                let price = orders[0].price.unwrap();
+                let mut store = port.store.borrow_mut();
+                store
+                    .orders
+                    .push(order("p1", price, 0.5, 0.0, OrderStatus::Open));
+                store
+                    .orders
+                    .push(order("p2", price, 0.5, 0.5, OrderStatus::Closed));
+                Ok(r#"["p1","p2"]"#.into())
+            }
+            other => inner(other),
+        });
+        let (_factory, _cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        port.set_ticker(101.0, 101.5);
+        settle(10).await;
+        {
+            let mut store = port.store.borrow_mut();
+            store.orders.retain(|order| order.id != "p2");
+            store.update_ids.orders += 1;
+        }
+        port.publish(Change {
+            orders: true,
+            ..Change::default()
+        });
+        settle(1_100).await;
+        port.set_ticker(102.0, 102.5);
+        settle(2_000).await;
+        let placed = port.placements();
+        assert!(placed.len() >= 3, "{placed:?}");
+        let total: f64 = placed[2..].iter().map(|(_, amount)| amount).sum();
+        assert!((total - 0.5).abs() < 1e-9, "replacement {placed:?}");
+    })
+    .await;
+}
