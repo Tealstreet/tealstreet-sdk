@@ -28,6 +28,9 @@ pins the six above-max cases and refusal propagation.
 Coinbase registers the engine's static Unknown hook and uses the same closed
 projection for native terminal Unknowns. Advanced Trade keeps its existing
 legacy dispatch; a managed engine probe tests the hook without migrating it.
+DRB transport and 408/429/5xx failures report through the hook; a DRB write
+the venue itself leaves unproven (an unlisted RPC error or an unproven ack)
+reports natively, with an empty `unknownIndices`.
 Each terminal Unknown emits once; definite refusals emit no Unknown event.
 
 Fields match NX #9262: `command` is `coinbase.<command ID>`, `request` is only

@@ -72,8 +72,8 @@ retry; account and prerequisite read retries are unchanged.
 ## Unknown-outcome telemetry
 
 Crypto.com opts into the engine's immutable Unknown-outcome hook. Native-decoded
-uncertainty retains reporting metadata on the existing owner-bound job and emits
-once when it halts the action; engine-owned failures use the terminal hook instead. Dispatch, pacing and retry decisions are unchanged.
+uncertainty emits once from the response that halts the action, since failing
+the plan seals it; engine-owned failures use the terminal hook instead. Dispatch, pacing and retry decisions are unchanged.
 
 `order.outcome_unknown` projects only NX #9262's closed fields: `command`
 (`cryptocom.<command ID>`), decimal internal `request`, literal `outcome=unknown`,
