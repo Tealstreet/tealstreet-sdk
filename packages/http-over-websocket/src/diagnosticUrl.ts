@@ -73,11 +73,36 @@ export const isDiagnosticSecretKey = (key: string, includeAuthTiming = false): b
   );
 };
 
+/**
+ * Text kept before a cut credential role (TEALSTREET-NEXT-E48) must be plainly free of
+ * values: ASCII words of at most 15 letters, numbers of at most 8 digits and `[tag]`
+ * tokens. Anything else (an assignment, quote, `%` escape, hex or base64 run, JWT,
+ * header name, marker or non-ASCII lookalike) fails, and the caller redacts the whole
+ * string as before. Fail closed: a kept prefix is the only text the cut can leak.
+ */
+export const isSafeDiagnosticPrefix = (text: string): boolean =>
+  text.split(/\s+/).every((token) => {
+    const word = token.replace(/^\(/, '').replace(/[.,:;!?)]+$/, '');
+    return (
+      word === '' ||
+      /^[A-Za-z]{1,15}$/.test(word) ||
+      /^\d{1,8}$/.test(word) ||
+      (/^\[[A-Za-z]{1,15}\]$/.test(word) && word !== REDACTED)
+    );
+  });
+
+/** A letters-only label of at most 15 characters cannot carry a value, so it may stay as context. */
+export const isRetainableDiagnosticLabel = (label: string): boolean =>
+  /^["']?[A-Za-z][A-Za-z._-]{0,14}["']?\s*[:=]\s*$/.test(label);
+
 const redactAssignments = (message: string): string => {
   // Serialized header tuples and compound auth values have ambiguous value boundaries,
   // so the sensitive span runs to the end; the text before it stays (TEALSTREET-NEXT-E48).
   for (const header of message.matchAll(/\[\s*["']([^"']+)["']\s*,/g)) {
-    if (isDiagnosticSecretKey(header[1], true)) return redactAssignments(message.slice(0, header.index)) + REDACTED;
+    if (isDiagnosticSecretKey(header[1], true)) {
+      const prefix = message.slice(0, header.index);
+      return redactAssignments(prefix) === prefix && isSafeDiagnosticPrefix(prefix) ? prefix + REDACTED : REDACTED;
+    }
   }
   const keys = /(?:^|[^A-Za-z0-9_.-])["']?([A-Za-z0-9_.-]+)["']?\s*[:=]\s*/g;
   let output = '';
@@ -91,11 +116,11 @@ const redactAssignments = (message: string): string => {
     }
     const start = keys.lastIndex;
     const tail = message.slice(start);
-    // A letters-only label cannot carry a high-entropy value, so it may stay as context.
     const labelOffset = match[0].search(/["']?[A-Za-z0-9_.-]+["']?\s*[:=]\s*$/);
-    const keepLabel = /^["']?[A-Za-z][A-Za-z._-]{0,31}["']?\s*[:=]\s*$/.test(match[0].slice(labelOffset));
-    const tailStart = keepLabel ? start : match.index + labelOffset;
-    const cutTail = () => output + message.slice(cursor, tailStart) + REDACTED;
+    const prefix = output + message.slice(cursor, match.index + labelOffset);
+    const label = isRetainableDiagnosticLabel(match[0].slice(labelOffset)) ? message.slice(match.index + labelOffset, start) : '';
+    // Any doubt about the kept prefix redacts the whole string, as before E48.
+    const cutTail = () => (isSafeDiagnosticPrefix(prefix) ? prefix + label + REDACTED : REDACTED);
     if (/^[{\[]/.test(tail) && !tail.startsWith(REDACTED)) return cutTail();
     const value = message.slice(start).match(/^("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,"'}&]+)/)?.[0];
     if (!value) continue;
@@ -129,7 +154,8 @@ const redactDiagnosticParameters = (message: string): string => {
     const safe = redactParameterValues(current);
     const decoded = decodeDiagnosticLayer(safe);
     if (decoded === safe) return safe;
-    if (redactParameterValues(decoded) !== decoded) return REDACTED;
+    // Decoded text is never emitted beside a redaction: `token%3DSECRET` must not become `=SECRET`.
+    if (safe !== current || redactParameterValues(decoded) !== decoded) return REDACTED;
     current = decoded;
   }
   return decodeDiagnosticLayer(current) === current ? redactParameterValues(current) : REDACTED;

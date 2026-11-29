@@ -1,5 +1,7 @@
 import {
   isDiagnosticSecretKey,
+  isRetainableDiagnosticLabel,
+  isSafeDiagnosticPrefix,
   redactDiagnosticSecrets,
   stripDiagnosticUrlQueries,
 } from '@tealstreet/http-over-websocket/src/diagnosticUrl';
@@ -39,9 +41,6 @@ const redactValueShapes = (value: string): string =>
 const isAuthOperation = (value: unknown): boolean =>
   typeof value === 'string' && /(?:^|[._:/-])(?:auth(?:ent\w*)?|login)(?:$|[._:/-])/i.test(value);
 
-// A letters-only label cannot carry a high-entropy value, so it may stay as context.
-const isRetainableLabel = (label: string): boolean => /^["']?[A-Za-z][A-Za-z._-]{0,31}["']?\s*[:=]$/.test(label);
-
 type CredentialRole = { start: number; label: string };
 
 // Earliest credential role in free text. Its value boundary is ambiguous, so
@@ -62,7 +61,7 @@ const findCredentialRole = (value: string, beforeRecord = false): CredentialRole
       // A marker is the label's whole value only when no record is glued to it.
       (beforeRecord || !/^[\s"']*\[REDACTED\](?![\s"']*[[{])/i.test(value.slice(match.index + match[0].length)))
     )
-      consider(match.index, isRetainableLabel(match[0]) ? `${match[0]} ` : '');
+      consider(match.index, isRetainableDiagnosticLabel(match[0]) ? `${match[0]} ` : '');
   }
   const args = value.search(/(?:args|params)["']?\s*[:=]/i);
   if (args >= 0) {
@@ -271,7 +270,9 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
   const scrubCredentialTail = (safe: string, beforeRecord = false): string | undefined => {
     const role = findCredentialRole(safe, beforeRecord);
     if (!role) return undefined;
-    return `${redactValueShapes(redactEncodedCredentials(safe.slice(0, role.start) + role.label))}[REDACTED]`;
+    // The kept prefix must be plainly value-free; any doubt redacts the whole string.
+    const prefix = safe.slice(0, role.start);
+    return isSafeDiagnosticPrefix(prefix) ? `${prefix}${role.label}[REDACTED]` : '[REDACTED]';
   };
   const text = (value: string): string => {
     if (isParserProjection(value)) return '[REDACTED]';
@@ -289,7 +290,7 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
           // A role in the prefix drops the record, even one the URL pass already scrubbed.
           const scrubbedPrefix = scrubCredentialTail(prefix, true);
           if (scrubbedPrefix !== undefined) return scrubbedPrefix;
-          if (findCredentialRole(rawPrefix, true)) return redactValueShapes(redactEncodedCredentials(prefix));
+          if (findCredentialRole(rawPrefix, true)) return '[REDACTED]';
           return redactValueShapes(redactEncodedCredentials(prefix)) + JSON.stringify(visit(parsed));
         }
       } catch {

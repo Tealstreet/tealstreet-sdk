@@ -238,7 +238,8 @@ completion. The timer rechecks monotonic elapsed time; `stop()` clears pending w
   prefixed JSON is parsed before escape decoding and reserialized after redaction;
   truncated auth text uses the same operation fields/namespaces as structured
   frames. A credential role in free text redacts from the role to the end,
-  keeping the text before it and a letters-only label (TEALSTREET-NEXT-E48). The
+  keeping the text before it only when `isSafeDiagnosticPrefix` (shared from
+  http-over-websocket) passes, else the whole string (TEALSTREET-NEXT-E48). The
   inner `scrub` returns whether it cut; the JSON-prefix branch drops the record on
   that flag, never by reading the output, and a label counts there even when its
   value is already a marker (Review B on SDK #3879). Header tuples require two strings and a valid HTTP header name, so
