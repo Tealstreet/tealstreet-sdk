@@ -1306,3 +1306,31 @@ fn review_engine_sealed_cancel_fanout_reports_no_placed_ids() {
         );
     }
 }
+
+#[test]
+fn signature_resend_engine_sealed_reports_once() {
+    for lose in [true, false] {
+        let mut e = engine();
+        let sent = command(&mut e, place());
+        let first = write(&sent, Method::Post, "/order").clone();
+        let resent = answer(&mut e, &first, 400, SIGNATURE);
+        let second = write(&resent, Method::Post, "/order").clone();
+        let done = if lose {
+            lost(&mut e, &second)
+        } else {
+            answer(&mut e, &second, 503, "busy")
+        };
+        let error = terminal(&done).expect("one terminal").unwrap_err();
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{lose}: {error:?}");
+        let mut events = unknown_events(&resent);
+        events.extend(unknown_events(&done));
+        assert_eq!(events.len(), 1, "{lose}: {events:?}");
+        assert!(
+            events[0]
+                .fields
+                .contains(&("request", second.id.0.to_string().into())),
+            "{lose}: {:?}",
+            events[0].fields
+        );
+    }
+}
