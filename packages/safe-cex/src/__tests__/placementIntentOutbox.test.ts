@@ -398,11 +398,16 @@ describe('caller-keyed row retention', () => {
       },
     };
   }
-  const submits = (frames: string[], id: string) =>
-    frames.filter((frame) => {
+  // One parse per frame: checking 1,024 intents frame by frame took seconds on a busy runner.
+  const submitCounts = (frames: string[]) => {
+    const counts = new Map<string, number>();
+    for (const frame of frames) {
       const { t, d } = JSON.parse(frame) as { t: string; d: { intentId: string } };
-      return t === 'order.submit' && d.intentId === id;
-    }).length;
+      if (t === 'order.submit') counts.set(d.intentId, (counts.get(d.intentId) ?? 0) + 1);
+    }
+    return counts;
+  };
+  const submits = (frames: string[], id: string) => submitCounts(frames).get(id) ?? 0;
 
   it('a total full of settled caller rows does not block trading after a relaunch', async () => {
     const f = fixture();
@@ -560,7 +565,8 @@ describe('caller-keyed row retention', () => {
         outcome: 'unknown',
       });
       await box.flush(box.connect(connection(f, frames)));
-      expect(unknowns.every((id) => submits(frames, id) === 1)).toBe(true);
+      const counts = submitCounts(frames);
+      expect(unknowns.every((id) => counts.get(id) === 1)).toBe(true);
     } finally {
       box.close();
     }

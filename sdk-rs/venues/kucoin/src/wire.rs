@@ -283,6 +283,9 @@ pub(crate) const FUTURES_RATE_CODES: &[&str] = &["200002", "429000"];
 #[cfg(feature = "spot")]
 pub(crate) const SPOT_RATE_CODES: &[&str] = &["429000"];
 
+pub(crate) const UNCONFIRMED_WRITE: &str =
+    "KuCoin didn’t confirm this change. Check your open orders before trying again.";
+
 /// Legacy ordinary writes must weaken ambiguous evidence before job settlement.
 /// Reads keep the native refusal classification used by startup and recovery.
 pub(crate) fn dispatched_write_failure(
@@ -324,8 +327,7 @@ pub(crate) fn dispatched_write_failure(
         error.outcome = Some(Outcome::Unknown);
     }
     if error.outcome == Some(Outcome::Unknown) {
-        error.message =
-            "KuCoin didn’t confirm this change. Check your open orders before trying again.".into();
+        error.message = UNCONFIRMED_WRITE.into();
     }
     error
 }

@@ -3130,7 +3130,12 @@ export class RustEngineExchange extends BaseExchange {
       // A history the venue cannot give (MEXC income other than funding) is no failure to show.
       const unsupportedHistory =
         PRIVATE_HISTORY_OPS.has(command.op) && error instanceof ExchangeError && error.kind === 'unsupported';
-      if (report && !callerReports && !unsupportedHistory) this.reportCommandError(error, command.op);
+      // A venue's kline rate limit is paced by the caller's history backoff (ECD): a breadcrumb, not an error.
+      const rateLimitedCandles = command.op === 'fetchCandles' && classifiedError(error)?.kind === 'rateLimited';
+      if (rateLimitedCandles) {
+        markErrorReported(error);
+        diagnosticConsole.warn('candle read rate limited', error);
+      } else if (report && !callerReports && !unsupportedHistory) this.reportCommandError(error, command.op);
       throw error;
     }
   };

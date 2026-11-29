@@ -1644,6 +1644,9 @@ fn cancel_all_preserves_rate_limit_kind_code_and_unknown_across_both_legs() {
                     .count(),
                 1
             );
+            assert_eq!(actions.iter().filter(|a| matches!(a,
+                Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown"
+            )).count(), 1, "independent native failures must share one command event");
             assert!(!answer.iter().any(|a| matches!(a, Action::Http(_))));
         }
     }
@@ -2326,4 +2329,122 @@ fn only_the_bracketed_orders_rows_are_named_beside_a_reduce_only_order() {
         roles,
         [Some(LegRole::Entry), Some(LegRole::TakeProfit), None]
     );
+}
+
+#[test]
+fn review_cancel_all_unknown_event_names_the_first_unknown_leg() {
+    let mut e = engine();
+    e.handle(
+        1000.0,
+        Event::Command(Command::CancelSymbolOrders {
+            command: 1,
+            symbol: String::new(),
+        }),
+    );
+    let actions = e.drain_actions().collect::<Vec<_>>();
+    let regular = req(&actions, Method::Delete, "/v3/orders/pending");
+    e.handle(
+        1010.0,
+        Event::HttpFailed {
+            request: regular.id,
+            error: "connection lost",
+        },
+    );
+    let answer = e.drain_actions().collect::<Vec<_>>();
+    let next = tick(&mut e, &answer);
+    let algo = req(&next, Method::Delete, "/v3/algo/orders/pending");
+    e.handle(
+        1120.0,
+        Event::HttpResponse {
+            request: algo.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: r#"{"success":true}"#,
+            },
+        },
+    );
+    let done = e.drain_actions().collect::<Vec<_>>();
+    let events: Vec<_> = done
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::Event(ev)) if ev.code == "order.outcome_unknown" => Some(ev),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert!(
+        events[0]
+            .fields
+            .contains(&("request", regular.id.0.to_string().into())),
+        "{:?}",
+        events[0].fields
+    );
+    assert!(!events[0].fields.iter().any(|(k, _)| *k == "status"));
+}
+
+#[test]
+fn cancel_fanout_unknown_lists_no_cancelled_target_as_placed() {
+    for second_lost in [false, true] {
+        let mut e = engine();
+        e.store_mut().set_orders(vec![
+            order("777", OrderType::Limit),
+            order("778", OrderType::Limit),
+        ]);
+        e.handle(
+            1000.0,
+            Event::Command(Command::CancelOrders {
+                command: 1,
+                ids: vec!["777".into(), "778".into()],
+            }),
+        );
+        let a: Vec<_> = e.drain_actions().collect();
+        let first = req(&a, Method::Delete, "/v1/order");
+        let a = reply(
+            &mut e,
+            &first,
+            1010.0,
+            r#"{"success":true,"status":"CANCEL_SENT"}"#,
+        );
+        let mut a = a;
+        if !a.iter().any(|a| matches!(a, Action::Http(_))) {
+            a = tick(&mut e, &a);
+        }
+        let second = req(&a, Method::Delete, "/v1/order");
+        if second_lost {
+            e.handle(
+                1020.0,
+                Event::HttpFailed {
+                    request: second.id,
+                    error: "lost",
+                },
+            );
+        } else {
+            e.handle(
+                1020.0,
+                Event::HttpResponse {
+                    request: second.id,
+                    response: Response {
+                        status: 503,
+                        headers: "",
+                        body: "busy",
+                    },
+                },
+            );
+        }
+        let done: Vec<_> = e.drain_actions().collect();
+        let events: Vec<_> = done
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::Event(ev)) if ev.code == "order.outcome_unknown" => Some(ev),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.len(), 1, "{done:?}");
+        assert!(
+            events[0].fields.contains(&("placedOrderIds", "".into())),
+            "{:?}",
+            events[0].fields
+        );
+    }
 }

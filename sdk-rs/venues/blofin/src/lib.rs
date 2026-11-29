@@ -515,6 +515,17 @@ impl Blofin {
 }
 
 impl Venue for Blofin {
+    fn display_name(&self) -> Option<&str> {
+        Some("BloFin")
+    }
+    // BloFin orders count contracts; `limits.amount.min` keeps the legacy `minSz * ctVal`.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum::in_contracts(market)
+    }
     fn observe_unproven_http_response(
         &mut self,
         _: f64,

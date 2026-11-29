@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 #[path = "support/account.rs"]
 mod account_support;
 use account_support::{Plain, failures};
+#[path = "support/unknown_outcome.rs"]
+mod unknown_support;
 const NOW: f64 = 1_800_000_000_000.0;
 // Ordinary controls model an explicitly confirmed base-size market.
 // Missing metadata is exercised separately and must never imply this value.
@@ -15,13 +17,19 @@ fn engine() -> Engine<TxFlow> {
     engine_with_margin_mode(Some(json!(false)))
 }
 fn engine_with_margin_mode(mode: Option<Value>) -> Engine<TxFlow> {
+    engine_with(mode, signer::agent().0)
+}
+fn engine_with(
+    mode: Option<Value>,
+    provider: safe_cex_engine::signing::Provider,
+) -> Engine<TxFlow> {
     let mut e = safe_cex_engine::test_support::seeded_engine(TxFlow::new(Options {
         testnet: true,
         application_id: Some("0x0000000000000000000000000000000000000001".into()),
         credentials: signer::identity(),
         ..Default::default()
     }));
-    signer::start(&mut e, NOW);
+    signer::start_with(&mut e, NOW, provider);
     let request = e
         .drain_plain()
         .find_map(|a| {
@@ -733,6 +741,124 @@ fn explicit_rejections_are_rejected_and_lost_responses_are_unknown() {
         )
     );
 }
+
+#[test]
+fn unknown_telemetry_native_decode_transport_and_refusal_are_once_only() {
+    for (status, body, expected) in [
+        (
+            200,
+            "hostile https://venue.test/exchange?signature=payload body={}",
+            Some(Outcome::Unknown),
+        ),
+        (503, "hostile body={}", Some(Outcome::Unknown)),
+        (
+            200,
+            r#"{"status":"err","message":"hostile?signature=payload"}"#,
+            Some(Outcome::Rejected),
+        ),
+    ] {
+        let mut e = engine();
+        place(&mut e, 77, vec![limit("hostile?signature=payload")]);
+        let r = write(&mut e);
+        ack(&mut e, &r, status, body);
+        let actions = e.drain_plain().collect::<Vec<_>>();
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 77, error }) if error.outcome == expected)));
+        if expected == Some(Outcome::Unknown) {
+            unknown_support::assert_unknown_event(&actions, Some(r.id), 77);
+            let observed_status = unknown_support::unknown_events(&actions)[0]
+                .fields
+                .iter()
+                .find(|(key, _)| *key == "status")
+                .map(|(_, value)| value.clone());
+            // Managed delivery seals 503 in the engine, whose hook carries the status.
+            assert_eq!(observed_status, Some(u32::from(status).into()));
+        } else {
+            assert!(unknown_support::unknown_events(&actions).is_empty());
+        }
+        ack(&mut e, &r, status, body);
+        e.handle(
+            NOW,
+            Event::HttpFailed {
+                request: r.id,
+                error: "late hostile?signature=payload",
+            },
+        );
+        assert!(unknown_support::unknown_events(&e.drain_plain().collect::<Vec<_>>()).is_empty());
+    }
+    let mut e = engine();
+    place(&mut e, 78, vec![limit("lost")]);
+    let r = write(&mut e);
+    e.handle(
+        NOW,
+        Event::HttpFailed {
+            request: r.id,
+            error: "hostile https://venue.test/exchange?signature=payload body={}",
+        },
+    );
+    let actions = e.drain_plain().collect::<Vec<_>>();
+    unknown_support::assert_unknown_event(&actions, Some(r.id), 78);
+    assert!(
+        !unknown_support::unknown_events(&actions)[0]
+            .fields
+            .iter()
+            .any(|(key, _)| *key == "status")
+    );
+}
+
+#[test]
+fn unknown_telemetry_waits_for_identity_reconciliation_to_finish() {
+    let mut e = engine();
+    place(&mut e, 79, vec![limit("unresolved")]);
+    let r = write(&mut e);
+    ack(
+        &mut e,
+        &r,
+        200,
+        r#"{"status":"ok","confirm":"executed","code":0,"data":{"type":"PlaceOrder","data":{"statuses":["success"]}}}"#,
+    );
+    let mut actions = e.drain_plain().collect::<Vec<_>>();
+    for attempt in 1..=8 {
+        assert!(unknown_support::unknown_events(&actions).is_empty());
+        let now = NOW + f64::from(attempt) * 300.;
+        let timer = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::SetTimer { timer, at_ms } if *at_ms == now => Some(*timer),
+                _ => None,
+            })
+            .expect("bounded identity reconciliation timer");
+        e.handle(now, Event::TimerFired { timer });
+        actions = e.drain_plain().collect();
+    }
+    unknown_support::assert_unknown_event(&actions, Some(r.id), 79);
+    assert!(
+        unknown_support::unknown_events(&actions)[0]
+            .fields
+            .contains(&("status", 200u32.into()))
+    );
+    assert!(
+        unknown_support::unknown_events(&actions)[0]
+            .fields
+            .contains(&("placedOrderIds", "".into()))
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")))
+    );
+    let mut e = engine();
+    let mut invalid = limit("not-sent");
+    invalid.amount = 0.;
+    place(&mut e, 80, vec![invalid]);
+    let actions = e.drain_plain().collect::<Vec<_>>();
+    assert!(unknown_support::unknown_events(&actions).is_empty());
+    assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 80, error }) if error.outcome == Some(Outcome::NotSent))));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")))
+    );
+}
 #[test]
 fn duplicate_id_is_rejected_while_first_placement_is_inflight() {
     let mut e = engine();
@@ -1153,4 +1279,44 @@ fn uncertain_second_batch_retains_exactly_the_first_batches_native_ids() {
     assert_eq!(errors[0].outcome, Some(Outcome::Unknown));
     let expected = (0..50).map(|i| (10000 + i).to_string()).collect::<Vec<_>>();
     assert_eq!(errors[0].partial.as_ref().unwrap().order_ids, expected);
+}
+
+#[test]
+fn a_refused_write_signature_is_not_sent_and_reports_no_unknown() {
+    let provider = signer::Refusable::new();
+    let mut e = engine_with(Some(json!(false)), provider.clone());
+    provider
+        .refuse
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    place(&mut e, 801, vec![limit("refused-signature")]);
+    let mut out: Vec<Action> = Vec::new();
+    for step in 0..12 {
+        let actions = signer::prepared_actions(&mut e, NOW + f64::from(step));
+        if actions.is_empty() {
+            break;
+        }
+        for action in &actions {
+            if let Action::SetTimer { timer, at_ms } = action {
+                e.handle(*at_ms, Event::TimerFired { timer: *timer });
+            }
+        }
+        out.extend(actions);
+    }
+    let error = out
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed {
+                command: 801,
+                error,
+            }) => Some(error.clone()),
+            _ => None,
+        })
+        .expect("terminal failure");
+    // The refusal precedes release, so nothing was sent and no Unknown exists to report.
+    assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")))
+    );
+    assert!(unknown_support::unknown_events(&out).is_empty());
 }
