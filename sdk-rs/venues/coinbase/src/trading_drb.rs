@@ -103,7 +103,8 @@ pub(crate) struct Trading {
     waiting_timer: Option<TimerId>,
     wake_timer: Option<TimerId>,
     waiting: VecDeque<Job>,
-    rpc: BTreeMap<u64, (drb::RpcId, f64)>,
+    /// In-flight RPC, its start and the HTTP attempt a venue Unknown reports.
+    rpc: BTreeMap<u64, (drb::RpcId, f64, safe_cex_engine::RequestId)>,
     used_labels: HashSet<String>,
     /// Retained until native read-back proves the result; never a resend queue.
     recovery: BTreeMap<String, Recovery>,
@@ -137,6 +138,20 @@ fn command_root(cx: &mut Cx<'_, Pending>, operation: Operation) -> Option<Contex
         ..policy(operation)
     })
     .ok()
+}
+/// Engine-sealed statuses never reach the decoder, so a venue-decided
+/// mutation Unknown reports here once, after its command fails.
+fn drb_native_unknown(
+    cx: &mut Cx<'_, Pending>,
+    job: &Job,
+    attempt: Option<safe_cex_engine::RequestId>,
+    status: u16,
+) {
+    if let (Owner::Command { id, .. }, Some(attempt)) = (job.root.owner(), attempt) {
+        let event =
+            crate::unknown_outcome::event(id, attempt, Some(status), &job.ids, std::iter::empty());
+        cx.event(event.level, event.code, event.message, event.fields);
+    }
 }
 fn invalid(message: impl Into<String>) -> VenueError {
     VenueError::new(message)
@@ -741,8 +756,10 @@ impl Coinbase {
             session.as_ref(),
             pending,
         ) {
-            Ok((rpc, _)) => {
-                self.trading_drb.rpc.insert(context.leg(), (rpc, cx.now));
+            Ok((rpc, attempt)) => {
+                self.trading_drb
+                    .rpc
+                    .insert(context.leg(), (rpc, cx.now, attempt));
                 self.drb_expiry(cx);
             }
             Err(e) => {
@@ -802,8 +819,8 @@ impl Coinbase {
             .trading_drb
             .rpc
             .iter()
-            .filter(|(_, (_, started))| cx.now - started >= f64::from(drb::REQUEST_TIMEOUT_MS))
-            .map(|(leg, (rpc, _))| (*leg, *rpc))
+            .filter(|(_, (_, started, _))| cx.now - started >= f64::from(drb::REQUEST_TIMEOUT_MS))
+            .map(|(leg, (rpc, _, _))| (*leg, *rpc))
             .collect();
         for (leg, rpc) in expired {
             self.trading_drb.rpc.remove(&leg);
@@ -832,7 +849,7 @@ impl Coinbase {
         request: Request,
         error: VenueError,
     ) {
-        if let Some((id, _)) = self.trading_drb.rpc.remove(&request.context.leg()) {
+        if let Some((id, _, _)) = self.trading_drb.rpc.remove(&request.context.leg()) {
             let _ = self
                 .drb
                 .failed(id, error.kind.unwrap_or(ErrorKind::Network));
@@ -860,7 +877,8 @@ impl Coinbase {
         response: Response<'_>,
     ) {
         let rpc = self.trading_drb.rpc.remove(&request.context.leg());
-        let result = rpc.map(|(rpc, _)| {
+        let attempt = rpc.map(|(_, _, attempt)| attempt);
+        let result = rpc.map(|(rpc, _, _)| {
             self.drb
                 .response_at(rpc, response.status, response.body, cx.now)
         });
@@ -911,13 +929,19 @@ impl Coinbase {
                             if let Some(recovery) = self.trading_drb.recovery.get_mut(&call.key()) {
                                 recovery.uncertain = true;
                             }
-                            if call.method.operation() == Operation::Mutation {
+                            let mutation = call.method.operation() == Operation::Mutation;
+                            if mutation {
                                 let _ = cx.http_write_unproven(&request.context, &e.message);
                             }
                             let _ = cx.fail_context(&job.root, e);
+                            if mutation {
+                                drb_native_unknown(cx, &job, attempt, response.status);
+                            }
                         }
                     },
                     failure => {
+                        let mutation = call.method.operation() == Operation::Mutation;
+                        let mut unknown = mutation;
                         let error = match failure {
                             Some(Err(f)) => {
                                 let message = f.code.map_or_else(
@@ -940,6 +964,7 @@ impl Coinbase {
                                         None,
                                     );
                                 }
+                                unknown &= matches!(f.verdict, Verdict::Unknown(_));
                                 if matches!(f.verdict, Verdict::Refused(_)) {
                                     self.trading_drb.recovery.remove(&call.key());
                                 } else if let Some(recovery) =
@@ -971,6 +996,9 @@ impl Coinbase {
                             }
                         };
                         let _ = cx.fail_context(&job.root, error);
+                        if unknown {
+                            drb_native_unknown(cx, &job, attempt, response.status);
+                        }
                     }
                 }
             }
@@ -1211,8 +1239,10 @@ impl Coinbase {
                 .drb
                 .http(cx, &context, method, params, Some(&session), pending)
             {
-                Ok((rpc, _)) => {
-                    self.trading_drb.rpc.insert(context.leg(), (rpc, cx.now));
+                Ok((rpc, attempt)) => {
+                    self.trading_drb
+                        .rpc
+                        .insert(context.leg(), (rpc, cx.now, attempt));
                     self.trading_drb.recovering.insert(key);
                     self.drb_expiry(cx);
                 }
