@@ -3305,3 +3305,98 @@ async fn a_rejoin_on_a_venue_without_fill_lookup_falls_back_to_rows() {
     })
     .await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_part_seen_closed_then_dropped_does_not_overfill_the_requote() {
+    local(async {
+        let port = FakePort::new("bybit");
+        port.without_symbol_cancel();
+        accept_with_fills(&port, Ok("[]"));
+        let weak = Rc::downgrade(&port);
+        let mut inner = std::mem::replace(
+            &mut *port.responder.borrow_mut(),
+            Box::new(|_| Ok("[]".into())),
+        );
+        let placed = Cell::new(false);
+        *port.responder.borrow_mut() = Box::new(move |command| match command {
+            Command::PlaceOrders { orders, .. } if !placed.replace(true) => {
+                let port = weak.upgrade().unwrap();
+                let price = orders[0].price.unwrap();
+                let mut store = port.store.borrow_mut();
+                store
+                    .orders
+                    .push(order("o1", price, 0.5, 0.0, OrderStatus::Open));
+                store
+                    .orders
+                    .push(order("o2", price, 0.5, 0.5, OrderStatus::Closed));
+                Ok(r#"["o1","o2"]"#.into())
+            }
+            other => inner(other),
+        });
+        let (_factory, _cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        {
+            let mut store = port.store.borrow_mut();
+            store.orders.retain(|order| order.id != "o2");
+            store.update_ids.orders += 1;
+        }
+        port.publish(Change {
+            orders: true,
+            ..Change::default()
+        });
+        settle(1_100).await;
+        port.set_ticker(101.0, 101.5);
+        settle(2_000).await;
+        let total: f64 = port.placements()[1..]
+            .iter()
+            .map(|(_, amount)| amount)
+            .sum();
+        assert!(
+            (total - 0.5).abs() < 1e-9,
+            "replacement {:?}",
+            port.placements()
+        );
+    })
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_retried_refusal_of_a_partly_filled_order_stays_possibly_open() {
+    local(async {
+        let port = FakePort::new("bybit");
+        accept_with_fills(&port, Ok(r#"[{"orderId":"o1","qty":0.2}]"#));
+        let (factory, cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        port.update_order("o1", |order| {
+            order.filled = 0.2;
+            order.remaining = 0.8;
+        });
+        settle(10).await;
+        let online = Rc::new(Cell::new(false));
+        let flag = online.clone();
+        let mut inner = std::mem::replace(
+            &mut *port.responder.borrow_mut(),
+            Box::new(|_| Ok("[]".into())),
+        );
+        *port.responder.borrow_mut() = Box::new(move |command| match command {
+            Command::CancelOrders { .. } | Command::CancelOrdersWithSymbols { .. } => {
+                Err(if flag.get() {
+                    VenueError::new("API key has no permission to cancel")
+                        .kind(ErrorKind::AuthPermission)
+                        .outcome(Outcome::Rejected)
+                } else {
+                    transport_down()
+                })
+            }
+            other => inner(other),
+        });
+        let id = stop(&factory, &cx);
+        settle(5_000).await;
+        online.set(true);
+        settle(30_000).await;
+        let progress = factory.book().progress(&id).unwrap();
+        assert!(progress.ended);
+        assert!(progress.order_may_be_open, "0.8 of o1 still rests");
+    })
+    .await;
+}
