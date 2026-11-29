@@ -723,12 +723,10 @@ impl Cryptocom {
                     job.unknown_reporting.attempt_id = Some(request);
                 }
             }
-            Err((pending, error)) => {
-                let Pending::Trade(request) = pending else {
-                    unreachable!("a trade request retains its pending value")
-                };
+            Err((Pending::Trade(request), error)) => {
                 self.trade_reject(cx, request, error.venue_error());
             }
+            Err(_) => {}
         }
     }
     pub(crate) fn trade_reject(
