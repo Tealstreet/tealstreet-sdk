@@ -4,7 +4,7 @@ import { bingxWriteShapeFromError } from './bingx-write-shape.mjs';
 export { bingxWriteShapeOf, bingxWriteShapeFromError } from './bingx-write-shape.mjs';
 import { historyDecodeOf } from './history-decode.mjs';
 export { historyDecodeOf } from './history-decode.mjs';
-import { ManagedHttp, prepareFetch } from './managed-http.mjs';
+import { ENGINE_CANCEL_REASON, ManagedHttp, prepareFetch } from './managed-http.mjs';
 import { transportFailureMessage } from './request-failure.mjs';
 export { ENGINE_CANCEL_REASON, HttpPreparationError } from './managed-http.mjs';
 
@@ -1155,7 +1155,7 @@ export class EngineHost {
       settled = true;
       clearTimer();
       if (code) {
-        try { controller.abort(); } catch { /* Provider listeners cannot strand completion. */ }
+        try { controller.abort(ENGINE_CANCEL_REASON()); } catch { /* Provider listeners cannot strand completion. */ }
       }
       complete(result, code);
       if (!executing) workJoined();

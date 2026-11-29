@@ -1983,8 +1983,9 @@ guards before claim. Direct callers of guarded dispatch perform the same check.
 Cancellation releases only that
 request's prepared/bound resources. Opaque legacy requests share the executor but
 retain their older routing and carry no managed release/outcome guarantee.
-Engine-initiated cancels (managed-HTTP cancel, its signing, this transport's
-`cancel` and tunnel-failing abandonment) abort with `ENGINE_CANCEL_REASON()`, an
+Engine-initiated cancels (managed-HTTP cancel, every signing abort the host ends:
+cancel, timeout, address-setup retirement and disposal, this transport's `cancel`
+and tunnel-failing abandonment) abort with `ENGINE_CANCEL_REASON()`, an
 `AbortError` reading `HTTP request cancelled by the engine`; NX Sentry filtering
 matches that exact text. Every dispatched response is marked handled at handoff,
 so a host failure that skips `receive` cannot leave it to reject unhandled.

@@ -108,3 +108,27 @@ test('a response dispatched before a post-handoff host failure never rejects unh
   assert.deepEqual(leaked, []);
   r.host.dispose();
 });
+
+test('signing aborts the engine owns carry the typed reason, and a timeout still reports timedOut', async () => {
+  for (const ending of ['timedOut', 'retired', 'disposed']) {
+    let signal;
+    const failures = [], timers = new Map();
+    const host = new EngineHost({
+      useExternalSigner() {}, signed: () => '',
+      signFailed(_, code) { failures.push(code); return ''; },
+      addressSetupRetired: () => '',
+    }, {
+      now: () => 0, setTimeout(fn) { timers.set(1, fn); return 1; }, clearTimeout(id) { timers.delete(id); },
+    }, {}, { signer: (_, context) => { signal = context.signal; return new Promise(() => {}); } });
+    host.execute({ op: 'sign', attempt: 7, work: { receipt: {}, context: {}, operations: [{ kind: 'present', key: 'fixture' }] }, timeoutMs: 1000 });
+    await tick();
+    if (ending === 'timedOut') timers.get(1)();
+    if (ending === 'retired') host.retireAddressSetup({ task: 7, token: 'fixture' });
+    if (ending === 'disposed') host.dispose();
+    assert.equal(signal.aborted, true, ending);
+    assert.equal(signal.reason instanceof DOMException, true, ending);
+    assert.equal(signal.reason.message, 'HTTP request cancelled by the engine', ending);
+    if (ending === 'timedOut') assert.deepEqual(failures, ['timedOut']);
+    if (!host.disposed) host.dispose();
+  }
+});
