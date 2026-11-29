@@ -714,7 +714,6 @@ impl Venue for BingxSpot {
     // Spot `minQty` is `minNotional / price` at catalogue time, not a lot minimum:
     // only the step is checked, and the notional minimum stays with BingX.
     fn order_minimum(
-        &self,
         market: &safe_cex_engine::model::Market,
         _kind: safe_cex_engine::model::OrderType,
     ) -> safe_cex_engine::order_minimum::OrderMinimum {

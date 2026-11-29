@@ -76,6 +76,7 @@ struct Port {
     queued: RefCell<Vec<Command>>,
     emits: Emits,
     capabilities: safe_cex_engine::Capabilities,
+    order_minimum: safe_cex_engine::order_minimum::OrderMinimumRule,
     store_inputs: Rc<RefCell<safe_cex_store_frames::Inputs>>,
     placed: RefCell<BTreeSet<String>>,
 }
@@ -130,6 +131,13 @@ impl AccountPort for Port {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         self.capabilities
+    }
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        (self.order_minimum)(market, kind)
     }
 }
 
@@ -248,6 +256,7 @@ impl Algos {
             queued: RefCell::default(),
             emits,
             capabilities: engine.capabilities(),
+            order_minimum: engine.order_minimum_rule(),
             store_inputs,
             placed: RefCell::default(),
         });

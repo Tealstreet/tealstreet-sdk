@@ -4785,10 +4785,12 @@ pub trait Venue {
     /// The smallest order on `market`, in this venue's order-amount units. The
     /// engine refuses a placement or amend whose rounded size is below it.
     fn order_minimum(
-        &self,
         market: &crate::model::Market,
         _kind: crate::model::OrderType,
-    ) -> crate::order_minimum::OrderMinimum {
+    ) -> crate::order_minimum::OrderMinimum
+    where
+        Self: Sized,
+    {
         crate::order_minimum::OrderMinimum::of_market(market)
     }
 
@@ -5949,6 +5951,12 @@ impl<V: Venue> Engine<V> {
         self.venue.capabilities()
     }
 
+    /// The venue's [`Venue::order_minimum`], for hosts whose algos size orders
+    /// before the engine sees them.
+    pub fn order_minimum_rule(&self) -> crate::order_minimum::OrderMinimumRule {
+        V::order_minimum
+    }
+
     /// Whether the venue start boundary has already run.
     pub fn has_started(&self) -> bool {
         self.started
@@ -6737,8 +6745,7 @@ impl<V: Venue> Engine<V> {
                     );
                     return;
                 }
-                let minimum =
-                    |market: &crate::model::Market, kind| self.venue.order_minimum(market, kind);
+                let minimum = V::order_minimum;
                 let below_minimum = match &command {
                     Command::PlaceOrders { command, orders } => {
                         crate::order_minimum::placement_refusal(

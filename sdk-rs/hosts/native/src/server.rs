@@ -422,6 +422,7 @@ pub struct AccountHandle {
     disposal: Arc<OnceLock<DisposalCause>>,
     config: ServerConfig,
     capabilities: safe_cex_engine::Capabilities,
+    order_minimum: safe_cex_engine::order_minimum::OrderMinimumRule,
     events: crate::Events,
     sockets: Arc<std::sync::Mutex<crate::SocketHealth>>,
     store_inputs: Arc<std::sync::Mutex<safe_cex_store_frames::Inputs>>,
@@ -473,6 +474,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
         }
     }
     let capabilities = host.engine.capabilities();
+    let order_minimum = host.engine.order_minimum_rule();
     let events = host.event_sender();
     let sockets = host.socket_health.cell();
     let (commands, inbox) = mpsc::channel(256);
@@ -497,6 +499,7 @@ fn spawn_account_with_inputs<V: Venue + 'static, T: Transport + 'static>(
         disposal,
         config,
         capabilities,
+        order_minimum,
         events,
         sockets,
         store_inputs,
@@ -614,6 +617,11 @@ impl AccountHandle {
     /// The venue's engine capabilities, fixed at construction.
     pub fn capabilities(&self) -> &safe_cex_engine::Capabilities {
         &self.capabilities
+    }
+
+    /// The venue's order minimum rule, fixed at construction.
+    pub fn order_minimum(&self) -> safe_cex_engine::order_minimum::OrderMinimumRule {
+        self.order_minimum
     }
 
     /// Per-channel socket state the host has observed, for `store.socketHealth`.

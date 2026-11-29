@@ -80,8 +80,13 @@ Only actual uncertainty in the aggregate or native journal halts the action.
 One whole-plan admission gate exists (AGT-286, Sam): a new start whose smallest
 slice (the worst draw randomness allows, floored to the step as `whole_steps` sends
 it, as the web preflight checks) is below the
-larger of the amount step and `limits.amount.min` is refused with `TWAP <symbol>
+larger of the amount step and the venue's minimum is refused with `TWAP <symbol>
 rejected: a slice is below the market minimum; use fewer slices or a larger size`.
+The minimum is the engine's own (`AccountPort::order_minimum`), in order units:
+OKX and BloFin keep `limits.amount.min` as `minSz * ctVal` in base while slices
+count contracts, so the raw value refused valid plans on a contract value above 1.
+PARITY-EXCEPTION: legacy TS `TwapInstance` has no start gate, and a caller
+preflight that compares slices with raw `limits.amount.min` disagrees on these markets.
 The text is static and the step and minimum share one `amount_rules` market read
 because every venue's wasm carries this code; the web preflight names the numbers.
 A 1000-slice plan of sub-step slices used to start and refuse, and toast, every

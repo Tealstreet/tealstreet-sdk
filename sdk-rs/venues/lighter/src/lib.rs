@@ -1035,7 +1035,6 @@ impl Venue for Lighter {
     }
     // lighter.exchange.ts:2540-2549 exempts market orders: Lighter accepts them below minimums.
     fn order_minimum(
-        &self,
         market: &safe_cex_engine::model::Market,
         kind: safe_cex_engine::model::OrderType,
     ) -> safe_cex_engine::order_minimum::OrderMinimum {

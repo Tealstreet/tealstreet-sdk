@@ -785,7 +785,6 @@ impl Venue for MexcFutures {
     }
     // MEXC orders count contracts (`vol`); the market's step and minimum are scaled to base.
     fn order_minimum(
-        &self,
         market: &safe_cex_engine::model::Market,
         _kind: safe_cex_engine::model::OrderType,
     ) -> safe_cex_engine::order_minimum::OrderMinimum {

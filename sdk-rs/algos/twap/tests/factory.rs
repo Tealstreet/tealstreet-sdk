@@ -45,6 +45,8 @@ struct Port {
     refuse_missing_by_id: Cell<bool>,
     answer_ms: Cell<u64>,
     held_answer: RefCell<Option<oneshot::Receiver<()>>>,
+    /// The venue's `order_minimum`; the market's own when unset.
+    order_minimum: Cell<Option<safe_cex_engine::order_minimum::OrderMinimumRule>>,
 }
 
 impl AccountPort for Port {
@@ -126,6 +128,16 @@ impl AccountPort for Port {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities::BASE
+    }
+    fn order_minimum(
+        &self,
+        market: &Market,
+        kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        match self.order_minimum.get() {
+            Some(rule) => rule(market, kind),
+            None => safe_cex_engine::order_minimum::OrderMinimum::of_market(market),
+        }
     }
 }
 
@@ -1609,6 +1621,45 @@ async fn refusals_reach_the_user_as_errors() {
                 )]
             );
             assert!(placed_amounts(&port).is_empty());
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_start_gate_reads_the_venues_minimum_in_contracts() {
+    // OKX/BloFin `limits.amount.min` keeps `minSz * ctVal` in base while orders count
+    // contracts: one 1000-BTC contract is the minimum, not 1000 contracts.
+    // PARITY-EXCEPTION: legacy TS TwapInstance.ts has no start gate (algos/twap/README.md).
+    LocalSet::new()
+        .run_until(async {
+            let port = Rc::new(Port::default());
+            port.order_minimum
+                .set(Some(|market, _| {
+                    safe_cex_engine::order_minimum::OrderMinimum::in_contracts(market)
+                }));
+            {
+                let mut store = port.store.borrow_mut();
+                let mut market = market();
+                market.contract_size = Some(1000.0);
+                market.precision.amount = 1.0;
+                market.limits.amount.min = 1000.0;
+                market.limits.amount.max = 100_000.0;
+                store.markets.insert("BTCUSDT".to_owned(), market);
+            }
+            let cx = AlgoCx::new(port.clone(), Scope::new());
+            let factory = TwapFactory::new("a", cx, Rc::new(Chasers::default()));
+            factory
+                .start(serde_json::from_str(&twap_options(json!({ "size": 4 }))).unwrap())
+                .unwrap();
+            settle().await;
+            assert_eq!(placed_amounts(&port), [2.0]);
+
+            let below = serde_json::from_str(&twap_options(json!({ "size": 1 }))).unwrap();
+            assert_eq!(
+                factory.start(below).unwrap_err().message,
+                "TWAP BTCUSDT rejected: a slice is below the market minimum; use fewer slices or a larger size",
+                "half a contract per slice is still below one contract"
+            );
         })
         .await;
 }

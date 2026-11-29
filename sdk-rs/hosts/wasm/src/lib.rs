@@ -165,6 +165,9 @@ trait AnyEngine {
         Err(safe_cex_engine::request_context::Error::Revoked)
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities;
+    fn order_minimum_rule(&self) -> safe_cex_engine::order_minimum::OrderMinimumRule {
+        |market, _| safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+    }
     fn apply_public_feed(
         &mut self,
         now: f64,
@@ -337,6 +340,9 @@ impl<V: Venue> AnyEngine for Engine<V> {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         Engine::capabilities(self)
+    }
+    fn order_minimum_rule(&self) -> safe_cex_engine::order_minimum::OrderMinimumRule {
+        Engine::order_minimum_rule(self)
     }
     fn apply_public_feed(
         &mut self,

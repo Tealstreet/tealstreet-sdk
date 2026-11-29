@@ -866,7 +866,6 @@ impl Venue for Okx {
     }
     // OKX orders count contracts; `limits.amount.min` keeps the legacy `minSz * ctVal`.
     fn order_minimum(
-        &self,
         market: &safe_cex_engine::model::Market,
         _kind: safe_cex_engine::model::OrderType,
     ) -> safe_cex_engine::order_minimum::OrderMinimum {

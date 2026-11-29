@@ -770,7 +770,6 @@ impl Venue for Polymarket {
     }
     // `precision.amount` counts decimal places (2, as in polymarket.exchange.ts:433), not a step.
     fn order_minimum(
-        &self,
         market: &safe_cex_engine::model::Market,
         _kind: safe_cex_engine::model::OrderType,
     ) -> safe_cex_engine::order_minimum::OrderMinimum {

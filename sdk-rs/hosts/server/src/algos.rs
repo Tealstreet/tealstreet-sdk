@@ -838,6 +838,13 @@ impl AccountPort for ActionNukePort {
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         self.port.capabilities()
     }
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        self.port.order_minimum(market, kind)
+    }
     fn emit(&self, op: &str, data: String) {
         self.port.emit(op, data);
     }
@@ -932,6 +939,13 @@ impl AccountPort for Port {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         *self.handle.capabilities()
+    }
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        (self.handle.order_minimum())(market, kind)
     }
 }
 

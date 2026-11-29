@@ -673,6 +673,13 @@ impl<P: AccountPort + 'static> AccountPort for RejectTap<P> {
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         self.port.capabilities()
     }
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        self.port.order_minimum(market, kind)
+    }
     fn emit(&self, op: &str, data: String) {
         self.port.emit(op, data);
     }

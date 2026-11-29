@@ -5,6 +5,9 @@ use crate::error::{ErrorKind, Outcome, VenueError};
 use crate::model::{Market, OrderType, PlaceOrderOpts};
 use crate::store::Store;
 
+/// A venue's [`OrderMinimum`] for a market and order kind (`Venue::order_minimum`).
+pub type OrderMinimumRule = fn(&Market, OrderType) -> OrderMinimum;
+
 /// The smallest order a venue accepts, in its order-amount units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OrderMinimum {

@@ -11,7 +11,7 @@ use safe_cex_chaser::{ChaserBook, ChaserOptions, ClientIdMinter};
 use safe_cex_engine::engine::Command;
 use safe_cex_engine::error::{Outcome, VenueError};
 use safe_cex_engine::model::{
-    CancelOrderRef, OrderSide as EngineSide, OrderStatus, PlaceOrderOpts,
+    CancelOrderRef, OrderSide as EngineSide, OrderStatus, OrderType, PlaceOrderOpts,
 };
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -817,10 +817,10 @@ impl TwapMarketView for CxView<'_> {
 
     fn amount_rules(&self, symbol: &str) -> Option<(f64, f64)> {
         let store = self.cx.port.store();
-        store
-            .markets
-            .get(symbol)
-            .map(|market| (market.precision.amount, market.limits.amount.min))
+        let market = store.markets.get(symbol)?;
+        // The engine's own minimum, in order units: OKX and BloFin count contracts.
+        let minimum = self.cx.port.order_minimum(market, OrderType::Limit);
+        Some((market.precision.amount, minimum.amount))
     }
 
     /// As the chaser's: only the account's markets, never an order the venue would split.
