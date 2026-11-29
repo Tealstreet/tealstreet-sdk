@@ -209,6 +209,8 @@ impl Job {
 const BUILDER_RECHECK_MS: f64 = 60_000.0;
 const AMEND_READ_MS: f64 = 5_000.0;
 const AMEND_RETRY_MS: f64 = 1_000.0;
+/// The amend source status for Hyperliquid's `unknownOid`: the venue has no such order.
+pub(crate) const UNKNOWN_OID: &str = "unknownOid";
 /// Hyperliquid refuses an order worth less than this.
 const MIN_ORDER_VALUE: f64 = 10.0;
 /// Batched order actions weigh `1 + floor(n / 40)`, so 40 orders still cost one request.
@@ -1760,7 +1762,11 @@ impl Hyperliquid {
         if let Some((timer, _)) = self.trading.amend_wait.take() {
             cx.clear_timer(timer);
         }
+        let gone = matches!(read, Ok((UNKNOWN_OID, _, _)));
         let sized = read.and_then(|(status, total, left)| {
+            if status == UNKNOWN_OID {
+                return Err("Hyperliquid does not know this order (it may have filled or been cancelled)".into());
+            }
             if !matches!(status, "open" | "triggered") {
                 return Err(format!("Hyperliquid order is already {status}"));
             }
@@ -1807,7 +1813,10 @@ impl Hyperliquid {
                 self.release_trade_builder(cx);
             }
             Err(error) => {
-                let error = not_sent(format!("Hyperliquid amendment not sent: {error}"));
+                let mut error = not_sent(format!("Hyperliquid amendment not sent: {error}"));
+                if gone {
+                    error = error.kind(ErrorKind::Rejected);
+                }
                 self.finish_trade(cx, Err(error));
             }
         }
