@@ -103,7 +103,6 @@ pub struct Job {
     managed: Option<managed::Run>,
     telemetry_request: Option<RequestId>,
     telemetry_status: Option<u16>,
-    telemetry_native_response: bool,
 }
 #[derive(Default)]
 pub struct Trading {
@@ -1136,7 +1135,6 @@ impl MexcFutures {
                 managed,
                 telemetry_request: None,
                 telemetry_status: None,
-                telemetry_native_response: false,
             });
             self.advance_trade(cx);
         }
@@ -1305,7 +1303,6 @@ impl MexcFutures {
         {
             job.telemetry_request = Some(request);
             job.telemetry_status = None;
-            job.telemetry_native_response = false;
         }
     }
     pub(crate) fn note_trading_response(&mut self, command: CommandId, status: u16) {
@@ -1316,7 +1313,6 @@ impl MexcFutures {
             .filter(|job| job.command == command)
         {
             job.telemetry_status = Some(status);
-            job.telemetry_native_response = true;
         }
     }
     pub fn trade_failed(
@@ -1369,10 +1365,8 @@ impl MexcFutures {
                 error.outcome = None;
             }
             let failed_index = job.failed_index.unwrap_or(job.ids.len());
-            // Managed transport failures emit through the engine hook; only a
-            // native response belongs to this emitter on the managed lane.
+            // Engine-sealed managed failures never reach trade_failed; the hook reports them.
             if error.outcome == Some(Outcome::Unknown)
-                && (job.managed.is_none() || job.telemetry_native_response)
                 && let Some(request) = job.telemetry_request
             {
                 let event = crate::unknown_outcome::native(
