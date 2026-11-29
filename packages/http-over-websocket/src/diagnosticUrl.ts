@@ -89,7 +89,7 @@ const PLAIN_WORD = /^(?:[A-Za-z]{1,15}|[a-z]{1,15}(?:[-_][a-z]{1,15}){1,2})$/;
 const CREDENTIAL_PART =
   /^(?:sign|signature|sig|key|apikey|token|passphrase|password|passwd|pwd|pass|secret|auth|authorization|authentication|session|timestamp|cookie|nonce|jwt|hmac|seed|mnemonic|proof|challenge|credential|credentials|bearer|otp|pin)$/;
 const CREDENTIAL_SUBSTRING =
-  /apikey|listenkey|privatekey|accesskey|passphrase|password|secret|signature|authoriz|authent|credential|mnemonic|token|session|cookie|jwt|hmac|apisign|accesssign|kcapi|okaccess|xbapi|xmbx/;
+  /apikey|listenkey|privatekey|accesskey|passphrase|password|secret|signature|(?<!un)authori[sz]|authent|credential|mnemonic|token|session|cookie|jwt|hmac|apisign|accesssign|kcapi|okaccess|xbapi|xmbx/;
 // A credential word anywhere in the kept text is a label without a separator: its value
 // follows it, so the word fails (Review A @4d97f26f). Parts split on -, _ and camelCase.
 const isCredentialWord = (word: string): boolean =>
@@ -98,18 +98,45 @@ const isCredentialWord = (word: string): boolean =>
     .replace(/([a-z])([A-Z])/g, '$1 $2')
     .split(/[-_\s]/)
     .some((part) => CREDENTIAL_PART.test(part.toLowerCase()));
-const isPlainWord = (word: string): boolean => PLAIN_WORD.test(word) && word.length <= 32 && !isCredentialWord(word);
-export const isSafeDiagnosticPrefix = (text: string): boolean =>
-  text.split(/\s+/).every((token) => {
-    const word = token.replace(/^\(/, '').replace(/[.,:;!?)]+$/, '');
+const isShapedWord = (word: string): boolean => PLAIN_WORD.test(word) && word.length <= 32;
+const isPlainWord = (word: string): boolean => isShapedWord(word) && !isCredentialWord(word);
+// A credential word is prose, not a label, when every word after it up to punctuation
+// (or the end) is one of these, and there is at least one: `API key is invalid`.
+// Checking only the next word would keep `password is hunter2`'s value.
+const CREDENTIAL_PROSE = new Set([
+  'is', 'was', 'are', 'has', 'does', 'not', 'invalid', 'expired', 'rejected', 'missing',
+  'failed', 'required', 'denied', 'revoked', 'disabled', 'mismatch', 'error',
+]);
+const stripWord = (token: string): string => token.replace(/^\(/, '').replace(/[.,:;!?)]+$/, '');
+const endsAtPunctuation = (token: string): boolean => /[.,:;!?)]$/.test(token);
+const isCredentialProse = (tokens: string[], index: number): boolean => {
+  // Only the run of words after it matters: with every one closed-set, no value is left.
+  if (!isShapedWord(stripWord(tokens[index]))) return false;
+  let seen = 0;
+  for (let next = index + 1; next < tokens.length; next++) {
+    const word = stripWord(tokens[next]);
+    // A bare punctuation token such as `(` ends the run.
+    if (word === '') break;
+    if (!CREDENTIAL_PROSE.has(word.toLowerCase())) return false;
+    seen++;
+    if (endsAtPunctuation(tokens[next])) break;
+  }
+  return seen > 0;
+};
+export const isSafeDiagnosticPrefix = (text: string): boolean => {
+  const tokens = text.split(/\s+/).filter((token) => token !== '');
+  return tokens.every((token, index) => {
+    const word = stripWord(token);
     return (
       word === '' ||
       word === '-' ||
       isPlainWord(word) ||
+      isCredentialProse(tokens, index) ||
       /^\d{1,8}$/.test(word) ||
       (/^\[[^\]]+\]$/.test(word) && word !== REDACTED && isPlainWord(word.slice(1, -1)))
     );
   });
+};
 
 /** A letters-only label of at most 15 characters cannot carry a value, so it may stay as context. */
 export const isRetainableDiagnosticLabel = (label: string): boolean =>

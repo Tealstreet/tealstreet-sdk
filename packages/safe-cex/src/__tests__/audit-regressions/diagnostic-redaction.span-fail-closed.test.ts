@@ -144,6 +144,11 @@ describe('generated corpus: the cut never leaks where the old policy removed the
     'args: {S} ',
     '[REDACTED] ',
     '{"a":1} ',
+    // Credential words read as prose only before closed-set words (readability follow-up).
+    'password is {S} ',
+    'API key is invalid {S} ',
+    'token expired, {S} ',
+    'secret, {S} ',
   ];
   const roles = [
     'apiKey=x',
@@ -171,7 +176,7 @@ describe('generated corpus: the cut never leaks where the old policy removed the
   ];
 
   it.each(pairs)('%s', (_name, redact, legacy) => {
-    expect(corpus.length).toBe(14 * 24 * 10);
+    expect(corpus.length).toBe(18 * 24 * 10);
     const leaks = corpus.filter(
       ({ input, needle }) => !String(legacy(input)).includes(needle) && String(redact(input)).includes(needle),
     );
