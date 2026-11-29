@@ -2621,6 +2621,258 @@ mod tests {
         );
     }
 
+    /// a registration remembers only its latest
+    /// `DEVICE_SOCKETS` sockets, so a fifth live socket pops the first from its
+    /// record with no cap eviction. That socket holds on alone past the TTL and
+    /// leaves unseen: an end a minute later is owed to no one for the phone.
+    #[test]
+    fn review_b_a_socket_popped_from_its_devices_record_still_holds_a_later_end() {
+        let start = Instant::now()
+            .checked_sub(Duration::from_secs(50 * 60))
+            .expect("uptime");
+        let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
+        let mut devices = Devices::default();
+        let sockets: Vec<u64> = (1..=DEVICE_SOCKETS as u64 + 1).collect();
+        for socket in &sockets {
+            devices.joined(&device("phone"), *socket, Arc::default(), at(0));
+        }
+        devices.held(&sockets, at(0));
+        for minute in 1..=40 {
+            devices.held(&[1], at(minute));
+        }
+        devices.held(&[], at(41));
+        assert!(
+            devices
+                .registrations()
+                .any(|known| *known == device("phone"))
+                || devices.overflowed(at(42)),
+            "socket 1 held the phone's account to 40 min; an end at 42 min is owed to no one for it"
+        );
+    }
+
+    /// the phone's record, holding three live
+    /// sockets, is evicted. Two leave at 41 min, the last at 42: an end at 43 is held.
+    #[test]
+    fn review_b_an_evicted_record_with_several_sockets_holds_until_its_last_leaves() {
+        let start = Instant::now()
+            .checked_sub(Duration::from_secs(50 * 60))
+            .expect("uptime");
+        let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
+        let mut devices = Devices::default();
+        for socket in 1..=3 {
+            devices.joined(&device("phone"), socket, Arc::default(), at(0));
+        }
+        let mut live: Vec<u64> = vec![1, 2, 3];
+        for socket in 10..10 + KNOWN_DEVICES as u64 {
+            devices.joined(
+                &device(&format!("tab-{socket}")),
+                socket,
+                Arc::default(),
+                at(0),
+            );
+            live.push(socket);
+        }
+        assert!(
+            devices
+                .known
+                .iter()
+                .all(|known| known.device != device("phone"))
+        );
+        for minute in 1..=40 {
+            devices.held(&live, at(minute));
+        }
+        live.retain(|socket| *socket != 1 && *socket != 2);
+        devices.held(&live, at(41));
+        live.retain(|socket| *socket != 3);
+        devices.held(&live, at(42));
+        assert!(devices.overflowed(at(43)), "socket 3 left at 42 min");
+    }
+
+    /// an evicted bare socket that
+    /// re-inits gets its record back; leaving after that is an ordinary departure.
+    #[test]
+    fn review_b_an_evicted_bare_socket_rejoins_then_leaves() {
+        let start = Instant::now()
+            .checked_sub(Duration::from_secs(50 * 60))
+            .expect("uptime");
+        let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
+        let mut devices = Devices::default();
+        let live: Vec<u64> = (1..=KNOWN_DEVICES as u64 + 1).collect();
+        for socket in &live {
+            devices.joined(&Device::Socket(*socket), *socket, Arc::default(), at(0));
+        }
+        for minute in 1..=40 {
+            devices.held(&live, at(minute));
+        }
+        devices.joined(&Device::Socket(1), 1, Arc::default(), at(40));
+        devices.held(&live, at(40));
+        assert!(
+            !devices.unrecorded.contains(&1),
+            "its rejoin records it again"
+        );
+        devices.held(&live[1..], at(41));
+        assert!(devices.bare_departed() > 0, "socket 1 left at 41 min");
+    }
+
+    /// the same for the phone.
+    #[test]
+    fn review_b_an_evicted_phone_rejoins_then_sleeps() {
+        let start = Instant::now()
+            .checked_sub(Duration::from_secs(50 * 60))
+            .expect("uptime");
+        let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
+        let mut devices = Devices::default();
+        devices.joined(&device("phone"), 1, Arc::default(), at(0));
+        let mut live = vec![1];
+        for socket in 2..=KNOWN_DEVICES as u64 + 1 {
+            devices.joined(
+                &device(&format!("tab-{socket}")),
+                socket,
+                Arc::default(),
+                at(0),
+            );
+            live.push(socket);
+        }
+        for minute in 1..=40 {
+            devices.held(&live, at(minute));
+        }
+        devices.joined(&device("phone"), 1, Arc::default(), at(40));
+        devices.held(&live, at(40));
+        devices.held(&live[1..], at(41));
+        assert!(
+            devices
+                .registrations()
+                .any(|known| *known == device("phone"))
+                || devices.overflowed(at(42))
+        );
+    }
+
+    /// 64 + 257 bare sockets hold, so socket
+    /// 1's place in `unrecorded` is popped. The other unrecorded ones leave at 20
+    /// min; socket 1 holds to 40 min and leaves: an end at 42 min is held.
+    #[test]
+    fn review_b_a_socket_popped_past_the_unrecorded_cap_still_holds_a_later_end() {
+        let start = Instant::now()
+            .checked_sub(Duration::from_secs(80 * 60))
+            .expect("uptime");
+        let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
+        let mut devices = Devices::default();
+        let total = KNOWN_DEVICES + UNRECORDED_SOCKETS + 1;
+        let mut live: Vec<u64> = (1..=total as u64).collect();
+        for socket in &live {
+            devices.joined(&Device::Socket(*socket), *socket, Arc::default(), at(0));
+        }
+        assert!(devices.unrecorded_overflow);
+        assert!(!devices.unrecorded.contains(&1), "socket 1 was popped");
+        for minute in 1..=19 {
+            devices.held(&live, at(minute));
+        }
+        let recorded: Vec<u64> = live[total - KNOWN_DEVICES..].to_vec();
+        live = [vec![1], recorded.clone()].concat();
+        devices.held(&live, at(20));
+        assert!(devices.unrecorded.is_empty());
+        for minute in 21..=40 {
+            devices.held(&live, at(minute));
+        }
+        devices.held(&recorded, at(41));
+        assert!(devices.overflowed(at(42)), "socket 1 left at 41 min");
+        assert!(
+            !devices.unrecorded_overflow,
+            "nothing unrecorded holds any more"
+        );
+        assert!(
+            !devices.overflowed(at(72)),
+            "held only to 30 min after it was seen"
+        );
+    }
+
+    /// once the evicted socket has
+    /// left, the hold ends 30 min after it was last seen, not later.
+    #[test]
+    fn review_b_the_hold_ends_thirty_minutes_after_the_evicted_socket_left() {
+        let start = Instant::now()
+            .checked_sub(Duration::from_secs(90 * 60))
+            .expect("uptime");
+        let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
+        let mut devices = Devices::default();
+        let live: Vec<u64> = (1..=KNOWN_DEVICES as u64 + 1).collect();
+        for socket in &live {
+            devices.joined(&Device::Socket(*socket), *socket, Arc::default(), at(0));
+        }
+        for minute in 1..=40 {
+            devices.held(&live, at(minute));
+        }
+        for minute in 41..=80 {
+            devices.held(&live[1..], at(minute));
+        }
+        assert!(devices.unrecorded.is_empty());
+        assert!(!devices.overflowed(at(80)), "last seen at 40 min");
+    }
+
+    #[test]
+    fn review_a_c_a_live_socket_popped_from_its_registration_still_holds_a_later_end() {
+        let now = Instant::now();
+        let mut devices = Devices::default();
+        for socket in 0..=DEVICE_SOCKETS as u64 {
+            devices.joined(&device("phone"), socket, Arc::default(), now);
+        }
+        let mut at = now;
+        for _ in 0..31 {
+            at += Duration::from_secs(60);
+            devices.held(&[0], at);
+        }
+        at += Duration::from_secs(60);
+        devices.held(&[], at);
+        let end = at + Duration::from_secs(1);
+        assert!(
+            devices.overflowed(end)
+                || devices
+                    .registrations()
+                    .any(|known| *known == device("phone")),
+            "socket 0 left a minute before the end; nobody holds it for the phone"
+        );
+    }
+
+    #[test]
+    fn review_a_c_an_evicted_socket_past_the_unrecorded_cap_still_holds_a_later_end() {
+        let now = Instant::now();
+        let mut devices = Devices::default();
+        let mut live = Vec::new();
+        let mut socket = 0;
+        for registration in 0..(KNOWN_DEVICES + UNRECORDED_SOCKETS / DEVICE_SOCKETS + 1) {
+            let joined = now + Duration::from_millis(registration as u64);
+            for _ in 0..DEVICE_SOCKETS {
+                devices.joined(
+                    &device(&format!("reg{registration}")),
+                    socket,
+                    Arc::default(),
+                    joined,
+                );
+                live.push(socket);
+                socket += 1;
+            }
+            devices.held(&live, joined);
+        }
+        assert!(devices.unrecorded.len() == UNRECORDED_SOCKETS && !devices.unrecorded.contains(&0));
+        // Every other evicted socket goes: only the fallback still sees socket 0.
+        live.retain(|socket| {
+            *socket == 0
+                || devices
+                    .known
+                    .iter()
+                    .any(|known| known.sockets.iter().any(|(held, _)| held == socket))
+        });
+        let mut at = now + Duration::from_secs(1);
+        for _ in 0..31 {
+            at += Duration::from_secs(60);
+            devices.held(&live, at);
+        }
+        live.retain(|socket| *socket != 0);
+        at += Duration::from_secs(60);
+        devices.held(&live, at);
+        assert!(devices.overflowed(at + Duration::from_secs(1)));
+    }
+
     /// Each NX reload is a new registration: 64 of them proving an end must not
     /// push out the phone's earlier proof and replay it the end again.
     #[test]
