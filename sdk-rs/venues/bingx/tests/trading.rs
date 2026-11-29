@@ -3865,3 +3865,38 @@ fn review_a_a_reopened_row_after_the_proof_vetoes_the_replacement() {
         );
     }
 }
+
+/// Review B @14af0276: a transport loss after the replacement POST may have
+/// released it, so it must read as Unknown, never as a refused replacement.
+#[test]
+fn review_b_a_lost_replacement_post_is_unknown_and_never_claims_unprotected() {
+    for limit in [false, true] {
+        let mut h = if limit {
+            let mut h = closing_limit();
+            cancel_limit(&mut h);
+            h
+        } else {
+            let mut h = guarded_stop(true);
+            edit_stop(&mut h);
+            cancel_stop(&mut h);
+            h
+        };
+        assert_eq!(h.requests.len(), 1, "limit={limit}: the replacement POST");
+        h.failed();
+        assert!(h.requests.is_empty(), "limit={limit}: never resent");
+        let error = &h.failures[0];
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "limit={limit}: {error:?}"
+        );
+        assert_eq!(
+            error.protection, None,
+            "limit={limit}: a possibly-resting replacement must not be typed Unprotected: {error:?}"
+        );
+        assert!(
+            !error.message.contains("replacement was refused"),
+            "limit={limit}: {error:?}"
+        );
+    }
+}
