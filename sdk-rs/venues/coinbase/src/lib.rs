@@ -228,6 +228,9 @@ impl Coinbase {
 }
 
 impl Venue for Coinbase {
+    fn display_name(&self) -> Option<&str> {
+        Some("Coinbase")
+    }
     fn http_plans() -> bool {
         false
     }

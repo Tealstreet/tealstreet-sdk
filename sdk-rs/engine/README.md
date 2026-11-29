@@ -69,3 +69,55 @@ pacing refusal) may be followed by one immediate Mutation through
 `continue_serial_plan`. Nothing reached the venue, so this is a decision, not a
 retry. Bybit uses it to put a cancelled partial stop back when its replacement is
 vetoed at release. The journal compacts that attempt as a NotSent refusal.
+
+# Minimum order size
+
+Every `PlaceOrders`, `AmendOrder` and `AmendOrderWithSymbol` command crosses
+`order_minimum` at command entry, before order locks, signing or any venue code.
+That covers place, amend, TP/SL, reduce-only and conditional orders, and the
+chaser and TWAP children, which are ordinary engine commands. The size is
+rounded to the market's amount step as venues round it (nearest step). The
+check fails when the result is below the larger of the step and the venue's
+minimum. An amend, or a placement whose every row fails, is then refused as
+`invalidInput`/`NotSent`, naming the minimum:
+"Order size 0.0003 BTC is below Bybit's minimum of 0.001 BTC." A contract
+minimum also gives its currency value ("minimum of 4 contracts (4000 BTC)").
+Orders that pass are sent unchanged.
+
+The rule is to refuse only what the venue would reject, and never valid rows
+with it. A batch that holds a sendable row therefore goes to the venue. The
+venue reports a below-minimum row's own refusal, and the parity pins for those
+rows stand (OKX and BloFin later rows, split tails the venue makes). Bitget
+used to drop a row that rounds below one lot silently. It now reports that row
+in its terminal error (see `venues/bitget/README.md`).
+
+`Venue::order_minimum` states the minimum in the venue's order-amount units. The
+default is the market's step and `limits.amount.min`. Some venues mix units, so
+they override it:
+
+- OKX and BloFin count orders and the step in contracts, but keep the legacy
+  `limits.amount.min` of `minSz * ctVal` in base. The minimum is divided by the
+  contract value.
+- MEXC counts `vol` in contracts, but scales both the step and the minimum to
+  base. Both are divided by the contract size.
+- KuCoin futures count lots, and the unit is named as contracts.
+- Lighter market orders keep only the step check. Legacy TS exempts them
+  (`lighter.exchange.ts:2540-2549`) because Lighter accepts them below its
+  minimums.
+
+Unknown markets, unusable steps and a zero size are left to the venue. A zero
+size means "the whole position" to a protective stop. A `close` order is also
+left to the venue: it closes the whole position (Binance `closePosition`), so
+its amount is not the size it sends.
+
+Orders that can only reduce a position (`reduceOnly`, stop-loss,
+take-profit and trailing stops) are held to one amount step, not to the minimum.
+They are still refused when the size rounds to zero. The engine cannot tell a full
+close of a position smaller than the minimum from a partial reduce, and some
+venues accept the full close. Venues that refuse every sub-minimum lot keep their
+own checks; Bybit derivatives and MEXC do.
+
+The engine Market has no minimum notional, so notional minimums (Hyperliquid's
+$10, Bybit's `minNotionalValue`) are still left to the venue. TWAP's start gate
+(`algos/twap`) still reads raw `limits.amount.min`, so on OKX and BloFin markets
+whose contract value is not 1 it can refuse a valid plan.

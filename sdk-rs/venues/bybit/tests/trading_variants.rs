@@ -4567,7 +4567,7 @@ fn a_position_stop_quantity_rounding_to_zero_is_refused() {
             .unwrap()
             .as_ref()
             .unwrap_err()
-            .contains("below the BTCUSDT size step"),
+            .contains("below Bybit's smallest order step of 0.001 BTC"),
         "{:?}",
         h.result(1)
     );
@@ -8239,4 +8239,104 @@ fn bybit_public_reads_and_signed_writes_keep_the_broker_referer() {
         Harness::header(&create, "X-Referer").as_deref(),
         Some("Tealstreet")
     );
+}
+
+fn minimum_harness() -> Harness {
+    let instruments =
+        support::INSTRUMENTS.replacen("\"minOrderQty\":\"0.001\"", "\"minOrderQty\":\"0.01\"", 1);
+    ready_listing_with_instruments(options(Variant::Linear), EMPTY, Some(instruments))
+}
+
+fn refusal(h: &Harness, command: u32) -> &str {
+    assert_eq!(outcome(h, command), Some(safe_cex_engine::Outcome::NotSent));
+    h.result(command).unwrap().as_ref().unwrap_err()
+}
+
+// A rounded size below max(qtyStep, minOrderQty) is refused by the engine before any
+// request; Bybit would answer "orderQty will be truncated to zero" (TEALSTREET-MOBILE-33).
+#[test]
+fn an_order_below_the_minimum_quantity_is_refused_before_any_request() {
+    for (kind, amount) in [
+        (OrderType::Limit, 0.005),
+        (OrderType::Market, 0.0003),
+        (OrderType::Conditional, 0.009),
+    ] {
+        let mut h = minimum_harness();
+        let mut opts = order("BTCUSDT", amount);
+        opts.kind = kind;
+        if kind == OrderType::Conditional {
+            opts.trigger_price = Some(90.0);
+        }
+        place(&mut h, 1, vec![opts]);
+        assert_eq!(
+            refusal(&h, 1),
+            format!("Order size {amount} BTC is below Bybit's minimum of 0.01 BTC."),
+            "{kind:?}"
+        );
+        assert!(
+            h.paths().iter().all(|path| !path.contains("/v5/")),
+            "{kind:?}: {:?}",
+            h.paths()
+        );
+    }
+    // At the minimum, and rounding up to it, the order is sent unchanged.
+    for amount in [0.01, 0.0095] {
+        let mut h = minimum_harness();
+        place(&mut h, 1, vec![order("BTCUSDT", amount)]);
+        resolve_mode(&mut h, "BTCUSDT");
+        let create = h.take("/v5/order/create");
+        assert!(
+            body(&create).contains("\"qty\":\"0.01\""),
+            "{amount}: {}",
+            body(&create)
+        );
+    }
+}
+
+// The engine holds a reduce-only close only to one qtyStep and leaves the minimum to
+// the venue; Bybit's own lot plan still refuses a derivative lot below minOrderQty.
+#[test]
+fn a_reduce_only_order_below_the_minimum_is_left_to_bybit_unless_it_rounds_to_zero() {
+    let mut close = order("BTCUSDT", 0.005);
+    close.reduce_only = Some(true);
+    let mut h = minimum_harness();
+    place(&mut h, 1, vec![close.clone()]);
+    resolve_mode(&mut h, "BTCUSDT");
+    assert_eq!(
+        h.result(1).unwrap().as_ref().unwrap_err(),
+        "Order split contains a lot below the market minimum"
+    );
+
+    let mut h = minimum_harness();
+    close.amount = 0.0003;
+    place(&mut h, 1, vec![close]);
+    assert_eq!(
+        refusal(&h, 1),
+        "Order size 0.0003 BTC is below Bybit's smallest order step of 0.001 BTC."
+    );
+    assert!(!h.has_request("/v5/order/create"));
+}
+
+#[test]
+fn an_amend_below_the_minimum_quantity_is_refused_before_any_request() {
+    let mut h = ready(Variant::Demo);
+    place(&mut h, 1, vec![order("BTCUSDT", 1.0)]);
+    resolve_mode(&mut h, "BTCUSDT");
+    h.respond(
+        "/v5/order/create-batch",
+        200,
+        r#"{"retCode":0,"result":{"list":[{"orderId":"local"}]},"retExtInfo":{"list":[{"code":0,"msg":"OK"}]}}"#,
+    );
+    h.command(Command::AmendOrder {
+        command: 2,
+        id: "local".into(),
+        price: Some(101.0),
+        amount: Some(0.0004),
+    });
+    assert_eq!(
+        refusal(&h, 2),
+        "Order size 0.0004 BTC is below Bybit's minimum of 0.001 BTC."
+    );
+    assert!(!h.has_request("/v5/order/amend"));
+    assert_eq!(h.engine.store().order("local").unwrap().amount, 1.0);
 }

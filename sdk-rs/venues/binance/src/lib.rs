@@ -1429,6 +1429,9 @@ fn buffered(event: &DepthEvent<'_>) -> BufferedDepth {
 }
 
 impl Venue for BinanceFutures {
+    fn display_name(&self) -> Option<&str> {
+        Some("Binance")
+    }
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
         true

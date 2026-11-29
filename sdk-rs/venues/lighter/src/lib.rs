@@ -1030,6 +1030,25 @@ impl Lighter {
     }
 }
 impl Venue for Lighter {
+    fn display_name(&self) -> Option<&str> {
+        Some("Lighter")
+    }
+    // lighter.exchange.ts:2540-2549 exempts market orders: Lighter accepts them below minimums.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        let minimum = safe_cex_engine::order_minimum::OrderMinimum::of_market(market);
+        if kind == safe_cex_engine::model::OrderType::Market {
+            safe_cex_engine::order_minimum::OrderMinimum {
+                amount: 0.0,
+                ..minimum
+            }
+        } else {
+            minimum
+        }
+    }
     fn http_read_class(&self, pending: &Pending) -> safe_cex_engine::HttpReadClass {
         match pending {
             Pending::Account { .. } => safe_cex_engine::HttpReadClass::Reconciliation,

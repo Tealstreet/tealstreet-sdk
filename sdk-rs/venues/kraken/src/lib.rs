@@ -583,6 +583,9 @@ fn resolution(interval: Interval) -> Option<&'static str> {
     matches!(interval, M1 | M5 | M15 | M30 | H1 | H4 | H12 | D1 | W1).then(|| interval.as_str())
 }
 impl Venue for Kraken {
+    fn display_name(&self) -> Option<&str> {
+        Some("Kraken")
+    }
     fn unproven_http_evidence(
         &self,
         pending: &Pending,

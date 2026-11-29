@@ -708,6 +708,9 @@ impl BingxSpot {
     }
 }
 impl Venue for BingxSpot {
+    fn display_name(&self) -> Option<&str> {
+        Some("BingX")
+    }
     type Pending = Pending;
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(|facts| {

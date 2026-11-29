@@ -741,6 +741,9 @@ impl TxFlow {
     }
 }
 impl Venue for TxFlow {
+    fn display_name(&self) -> Option<&str> {
+        Some("TxFlow")
+    }
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
         true

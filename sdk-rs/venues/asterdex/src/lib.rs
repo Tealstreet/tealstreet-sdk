@@ -959,6 +959,9 @@ fn market_from_wire(row: SymbolInfo<'_>) -> (Market, MarketRule) {
 }
 
 impl Venue for AsterDex {
+    fn display_name(&self) -> Option<&str> {
+        Some("AsterDEX")
+    }
     fn http_release_veto(
         &self,
         store: &safe_cex_engine::Store,

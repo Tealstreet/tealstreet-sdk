@@ -612,6 +612,9 @@ impl Woo {
 }
 
 impl Venue for Woo {
+    fn display_name(&self) -> Option<&str> {
+        Some("WOO")
+    }
     fn http_plans() -> bool {
         false
     }

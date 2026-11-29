@@ -867,6 +867,9 @@ impl Grvt {
     }
 }
 impl Venue for Grvt {
+    fn display_name(&self) -> Option<&str> {
+        Some("GRVT")
+    }
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
         true

@@ -204,6 +204,9 @@ impl ApexOmni {
 }
 
 impl Venue for ApexOmni {
+    fn display_name(&self) -> Option<&str> {
+        Some("ApeX")
+    }
     fn managed_sockets() -> bool {
         true
     }

@@ -1,0 +1,324 @@
+//! An order whose rounded size is below the market's smallest order is refused
+//! before any venue sees it. Venues refuse it anyway (Bybit's "orderQty will be
+//! truncated to zero"), or the size rounds to nothing; neither is worth a request.
+use crate::error::{ErrorKind, Outcome, VenueError};
+use crate::model::{Market, OrderType, PlaceOrderOpts};
+use crate::store::Store;
+
+/// The smallest order a venue accepts, in its order-amount units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OrderMinimum {
+    /// The amount step sizes are rounded to.
+    pub step: f64,
+    /// The smallest rounded size; the step applies when this is smaller.
+    pub amount: f64,
+    /// Order amounts count contracts rather than the market's base currency.
+    pub contracts: bool,
+}
+
+impl OrderMinimum {
+    /// The market's step and `limits.amount.min` as they are. Inverse amounts are contracts.
+    pub fn of_market(market: &Market) -> Self {
+        Self {
+            step: market.precision.amount,
+            amount: market.limits.amount.min,
+            contracts: market.is_inverse == Some(true),
+        }
+    }
+
+    /// For venues whose order amounts, step and `limits.amount.min` all count contracts.
+    pub fn of_contract_market(market: &Market) -> Self {
+        Self {
+            contracts: true,
+            ..Self::of_market(market)
+        }
+    }
+
+    /// For venues whose order amounts and step count contracts while
+    /// `limits.amount.min` keeps the legacy base-currency value (`minSz * ctVal`).
+    pub fn in_contracts(market: &Market) -> Self {
+        Self {
+            amount: per_contract(market, market.limits.amount.min),
+            ..Self::of_contract_market(market)
+        }
+    }
+
+    /// For venues whose order amounts count contracts while the market's step and
+    /// `limits.amount.min` are both scaled to base currency by the contract size.
+    pub fn scaled_to_contracts(market: &Market) -> Self {
+        Self {
+            step: per_contract(market, market.precision.amount),
+            ..Self::in_contracts(market)
+        }
+    }
+}
+
+fn per_contract(market: &Market, value: f64) -> f64 {
+    let contract = market
+        .contract_size
+        .filter(|size| size.is_finite() && *size > 0.0)
+        .unwrap_or(1.0);
+    crate::num::significant15(value / contract)
+}
+
+/// Rounded sizes this close to the minimum (relative) count as meeting it.
+const TOLERANCE: f64 = 1e-9;
+
+/// Why `amount` of `market` must not be sent, if it must not. `closing` orders can
+/// only reduce a position: they are held to one amount step but not to the
+/// minimum, because a position smaller than the minimum can be closed on venues
+/// that allow it, and the engine cannot tell a full close of it from a partial one.
+fn refusal(
+    market: &Market,
+    minimum: OrderMinimum,
+    amount: f64,
+    closing: bool,
+    venue: Option<&str>,
+) -> Option<String> {
+    let step = minimum.step;
+    // A zero size means "the whole position" to protective orders; venues decide.
+    if !(amount.is_finite() && amount > 0.0 && step.is_finite() && step > 0.0) {
+        return None;
+    }
+    let required = if !closing && minimum.amount.is_finite() {
+        step.max(minimum.amount)
+    } else {
+        step
+    };
+    let rounded = crate::num::adjust(amount, step);
+    if rounded >= required * (1.0 - TOLERANCE) {
+        return None;
+    }
+    let size = |value: f64| {
+        let unit = match minimum.contracts {
+            true if value == 1.0 => "contract",
+            true => "contracts",
+            false => market.base.as_str(),
+        };
+        format!(
+            "{} {unit}",
+            crate::num::format(crate::num::significant15(value))
+        )
+    };
+    // A contract minimum also names its currency value, so a base-sized entry is recognisable.
+    let value = market
+        .contract_size
+        .filter(|size| minimum.contracts && size.is_finite() && *size > 0.0 && *size != 1.0)
+        .map_or_else(String::new, |size| {
+            let currency = if market.is_inverse == Some(true) {
+                &market.quote
+            } else {
+                &market.base
+            };
+            let value = crate::num::format(crate::num::significant15(required * size));
+            format!(" ({value} {currency})")
+        });
+    let whose = venue.map_or_else(|| "the market's".to_owned(), |name| format!("{name}'s"));
+    let what = if closing || minimum.amount.is_nan() || minimum.amount < step {
+        "smallest order step"
+    } else {
+        "minimum"
+    };
+    Some(format!(
+        "Order size {} is below {whose} {what} of {}{value}.",
+        size(amount),
+        size(required)
+    ))
+}
+
+/// An order that can only reduce: reduce-only, close, or a protective stop.
+fn closing(order: &PlaceOrderOpts) -> bool {
+    order.reduce_only == Some(true)
+        || order.close == Some(true)
+        || matches!(
+            order.kind,
+            OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
+        )
+}
+
+/// The refusal of a placement command whose every row is below its market's
+/// minimum, naming the first. A batch with any sendable row is left to the venue,
+/// which reports each row's own outcome: refusing it whole would refuse valid rows.
+/// Unknown markets are left to the venue, which reports them in its own words.
+pub fn placement_refusal(
+    store: &Store,
+    orders: &[PlaceOrderOpts],
+    minimum: impl Fn(&Market, OrderType) -> OrderMinimum,
+    venue: Option<&str>,
+) -> Option<String> {
+    let mut refusals = orders.iter().map(|order| {
+        // A close order closes the whole position (Binance `closePosition`); its
+        // amount is not the size sent.
+        if order.close == Some(true) {
+            return None;
+        }
+        let market = store.market(&order.symbol)?;
+        refusal(
+            market,
+            minimum(market, order.kind),
+            order.amount,
+            closing(order),
+            venue,
+        )
+    });
+    let first = refusals.next()??;
+    refusals.all(|refusal| refusal.is_some()).then_some(first)
+}
+
+/// An amend to `amount` of stored order `id` below its market's minimum.
+pub fn amend_refusal(
+    store: &Store,
+    id: &str,
+    amount: Option<f64>,
+    minimum: impl Fn(&Market, OrderType) -> OrderMinimum,
+    venue: Option<&str>,
+) -> Option<String> {
+    let amount = amount?;
+    let order = store.order(id)?;
+    let market = store.market(&order.symbol)?;
+    let closing = order.reduce_only
+        || order.close == Some(true)
+        || matches!(
+            order.kind,
+            OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
+        );
+    refusal(market, minimum(market, order.kind), amount, closing, venue)
+}
+
+/// The refusal as the caller sees it: invalid input, and nothing was sent.
+pub fn refused(reason: String) -> VenueError {
+    VenueError::new(reason)
+        .kind(ErrorKind::InvalidInput)
+        .outcome(Outcome::NotSent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Limits, MinMax, Precision};
+
+    fn market(step: f64, min: f64) -> Market {
+        Market {
+            id: "BTCUSDT".into(),
+            symbol: "BTCUSDT".into(),
+            pretty_symbol: None,
+            base: "BTC".into(),
+            quote: "USDT".into(),
+            active: true,
+            precision: Precision {
+                amount: step,
+                price: 0.1,
+            },
+            limits: Limits {
+                amount: MinMax { min, max: 100.0 },
+                leverage: MinMax {
+                    min: 1.0,
+                    max: 100.0,
+                },
+                price: None,
+            },
+            contract_size: None,
+            is_expiring: None,
+            is_inverse: None,
+            is_spot: None,
+            is_perpetual: None,
+            is_read_only: None,
+            taker_fee: None,
+            maker_fee: None,
+        }
+    }
+
+    fn check(m: &Market, amount: f64, closing: bool) -> Option<String> {
+        refusal(
+            m,
+            OrderMinimum::of_market(m),
+            amount,
+            closing,
+            Some("Bybit"),
+        )
+    }
+
+    #[test]
+    fn below_the_minimum_is_refused_naming_it() {
+        let m = market(0.001, 0.001);
+        assert_eq!(
+            check(&m, 0.0003, false).as_deref(),
+            Some("Order size 0.0003 BTC is below Bybit's minimum of 0.001 BTC.")
+        );
+        let m = market(0.001, 0.01);
+        assert_eq!(
+            check(&m, 0.005, false).as_deref(),
+            Some("Order size 0.005 BTC is below Bybit's minimum of 0.01 BTC.")
+        );
+    }
+
+    #[test]
+    fn at_or_above_the_minimum_passes_including_float_noise() {
+        let m = market(0.001, 0.01);
+        assert_eq!(check(&m, 0.01, false), None);
+        assert_eq!(check(&m, 0.0095, false), None, "rounds up to the minimum");
+        assert_eq!(check(&m, 0.1 + 0.2 - 0.29, false), None);
+        assert_eq!(check(&m, 5.0, false), None);
+    }
+
+    #[test]
+    fn a_closing_order_is_held_to_the_step_not_the_minimum() {
+        let m = market(0.001, 0.01);
+        assert_eq!(check(&m, 0.005, true), None);
+        assert_eq!(
+            check(&m, 0.0003, true).as_deref(),
+            Some("Order size 0.0003 BTC is below Bybit's smallest order step of 0.001 BTC.")
+        );
+    }
+
+    #[test]
+    fn zero_or_unusable_inputs_are_left_to_the_venue() {
+        let m = market(0.001, 0.01);
+        assert_eq!(check(&m, 0.0, true), None, "whole-position stop");
+        assert_eq!(check(&m, f64::NAN, false), None);
+        assert_eq!(check(&market(0.0, 0.01), 0.001, false), None);
+        assert_eq!(check(&market(0.001, f64::NAN), 0.001, false), None);
+    }
+
+    #[test]
+    fn contract_minimums_divide_out_the_contract_value() {
+        let mut m = market(1.0, 1000.0);
+        m.contract_size = Some(1000.0);
+        let minimum = OrderMinimum::in_contracts(&m);
+        assert_eq!(refusal(&m, minimum, 1.0, false, Some("OKX")), None);
+        assert_eq!(
+            refusal(&m, minimum, 0.4, false, Some("OKX")).as_deref(),
+            Some("Order size 0.4 contracts is below OKX's minimum of 1 contract (1000 BTC).")
+        );
+        assert_eq!(
+            refusal(&m, OrderMinimum::of_market(&m), 0.4, false, None).as_deref(),
+            Some("Order size 0.4 BTC is below the market's minimum of 1000 BTC.")
+        );
+    }
+
+    #[test]
+    fn a_base_scaled_step_and_minimum_divide_out_to_whole_contracts() {
+        let mut m = market(0.0001, 0.0005);
+        m.contract_size = Some(0.0001);
+        let minimum = OrderMinimum::scaled_to_contracts(&m);
+        assert_eq!((minimum.step, minimum.amount), (1.0, 5.0));
+        assert_eq!(refusal(&m, minimum, 5.0, false, Some("MEXC")), None);
+        assert_eq!(
+            refusal(&m, minimum, 4.0, false, Some("MEXC")).as_deref(),
+            Some("Order size 4 contracts is below MEXC's minimum of 5 contracts (0.0005 BTC).")
+        );
+        assert_eq!(
+            refusal(&m, minimum, 0.4, true, Some("MEXC")).as_deref(),
+            Some(
+                "Order size 0.4 contracts is below MEXC's smallest order step of 1 contract (0.0001 BTC)."
+            )
+        );
+    }
+
+    #[test]
+    fn the_refusal_is_typed_invalid_input_and_not_sent() {
+        let error = refused("below".into());
+        assert_eq!(error.kind, Some(ErrorKind::InvalidInput));
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+    }
+}

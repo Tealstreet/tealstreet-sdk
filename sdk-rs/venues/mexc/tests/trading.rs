@@ -830,11 +830,52 @@ fn a_size_below_one_contract_is_refused_not_rounded_up() {
             "{amount}"
         );
         assert!(
-            actions.iter().any(|a| format!("{a:?}")
-                .contains("MEXC order size is below the 1 contract minimum (0.0001 BTC)")),
+            actions.iter().any(|a| format!("{a:?}").contains(&format!(
+                "Order size {amount} contracts is below MEXC's minimum of 1 contract (0.0001 BTC)."
+            ))),
             "{actions:?}"
         );
     }
+}
+
+/// MEXC orders count contracts while the market's step and minimum are base-scaled:
+/// with 10 BTC contracts and minVol 2, two contracts pass and one is refused.
+#[test]
+fn the_minimum_is_counted_in_contracts_not_base() {
+    let markets = support::MARKETS
+        .replace("\"contractSize\":0.0001", "\"contractSize\":10")
+        .replace("\"minVol\":1", "\"minVol\":2");
+    let place = |amount: f64| {
+        let (mut e, _, reads, _) = private_started_with_markets(&markets);
+        for r in reads {
+            response(&mut e, &r, r#"{"success":true,"code":0,"data":[]}"#);
+        }
+        e.drain_actions().for_each(drop);
+        let mut opts = order();
+        opts.amount = amount;
+        e.handle(
+            200.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![opts],
+            }),
+        );
+        e
+    };
+    let r = requests(&mut place(2.0)).remove(0);
+    assert!(
+        r.body.as_ref().unwrap().contains("\"vol\":2.0"),
+        "{:?}",
+        r.body
+    );
+    let mut e = place(1.0);
+    let failure = failures(&mut e).remove(0);
+    assert_eq!(
+        failure.message,
+        "Order size 1 contract is below MEXC's minimum of 2 contracts (20 BTC)."
+    );
+    assert_eq!(failure.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
+    assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::NotSent));
 }
 
 /// Whole contracts pass through, and half a contract or more rounds to the nearest one.
@@ -883,7 +924,9 @@ fn a_reduce_only_order_below_one_contract_is_refused() {
     assert!(
         actions
             .iter()
-            .any(|a| format!("{a:?}").contains("below the 1 contract minimum")),
+            .any(|a| format!("{a:?}").contains(
+                "Order size 0.02 contracts is below MEXC's smallest order step of 1 contract (0.0001 BTC)."
+            )),
         "{actions:?}"
     );
 }

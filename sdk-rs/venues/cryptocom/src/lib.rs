@@ -522,6 +522,9 @@ impl Cryptocom {
 }
 
 impl Venue for Cryptocom {
+    fn display_name(&self) -> Option<&str> {
+        Some("Crypto.com")
+    }
     fn http_pacing(&self) -> &[safe_cex_engine::request_context::Pacing] {
         &[public_trades::PACING]
     }

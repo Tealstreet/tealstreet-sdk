@@ -785,6 +785,9 @@ impl Backpack {
 }
 
 impl Venue for Backpack {
+    fn display_name(&self) -> Option<&str> {
+        Some("Backpack")
+    }
     fn managed_sockets() -> bool {
         true
     }

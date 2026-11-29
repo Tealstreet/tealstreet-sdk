@@ -90,6 +90,9 @@ impl Paradex {
 }
 
 impl Venue for Paradex {
+    fn display_name(&self) -> Option<&str> {
+        Some("Paradex")
+    }
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
         true
