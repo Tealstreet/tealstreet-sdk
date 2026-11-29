@@ -904,14 +904,13 @@ describe('the proxy-token probe', () => {
     }
   });
 
-  it('a probe overtaken by a newer one leaves the notice to the newer one', async () => {
+  it('an overtaken probe still commits its answer when no newer probe has answered', async () => {
     const answers: ((token: string) => void)[] = [];
     vi.mocked(bindProxyTokenLookup).mockImplementation(
       () => () => new Promise<string>((resolve) => answers.push(resolve)),
     );
     const { raw, sent } = browser(true);
-    const failures: string[] = [];
-    const route = keyed(raw, failures);
+    const route = keyed(raw, []);
     try {
       await expect(read(route, 1)).rejects.toThrow(TypeError); // direct
       const [older, newer] = await Promise.all([prepareRead(route, 2), prepareRead(route, 3)]);
@@ -919,15 +918,13 @@ describe('the proxy-token probe', () => {
       await new Promise((resolve) => setTimeout(resolve, 10));
       const newerFailed = settle(newer());
       await new Promise((resolve) => setTimeout(resolve, 10));
-      answers[0]!(''); // the older probe: no token
+      answers[0]!('proxy-fixture'); // the older probe answers first, the newer one is still looking
       await olderFailed;
-      expect(bothRoutesNotices(failures)).toHaveLength(0); // head: 1, though the newer probe is still looking
-      answers[1]!('proxy-fixture'); // the newer probe finds the token
-      await newerFailed;
-      expect(bothRoutesNotices(failures)).toHaveLength(0);
       vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => 'proxy-fixture');
-      await settle(read(route, 4));
-      expect(routeOf(sent.at(-1)!.url)).toBe('X');
+      expect(await settle(read(route, 4))).toBe(200);
+      expect(routeOf(sent.at(-1)!.url)).toBe('X'); // 83e641d4: 'P', only the newest probe could commit
+      answers[1]!('proxy-fixture');
+      await newerFailed;
     } finally {
       route.dispose!();
       restoreLookup();
@@ -969,6 +966,51 @@ describe('the proxy-token probe', () => {
       await olderFailed; // the first probe settles last, with no token
       await settle(read(route, 4));
       expect(routeOf(sent.at(-1)!.url)).toBe('X'); // head: 'P'
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+});
+
+describe('delta review @83e641d4', () => {
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  it('R2: a continuous overlapping stream of failing reads still raises the notice', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => () => new Promise<string>((r) => setTimeout(() => r(''), 30)));
+    const { raw } = browser({ publicDown: true, exchangeDown: true });
+    const failures: string[] = [];
+    const route = keyed(raw, failures);
+    try {
+      await expect(read(route, 1)).rejects.toThrow(TypeError); // direct
+      const pending: Promise<unknown>[] = [];
+      for (let i = 0; i < 100; i++) {
+        pending.push(settle(read(route, 10 + i)));
+        await sleep(10);
+      }
+      const during = bothRoutesNotices(failures).length;
+      await Promise.all(pending);
+      expect(during).toBeGreaterThan(0); // 83e641d4: 0 (1a333390: 1)
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+
+  it('R3: a token holder under concurrent reads settles on the exchange proxy', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => () => new Promise<string>((r) => setTimeout(() => r('proxy-fixture'), 30)));
+    const { raw, sent } = browser({ publicDown: true, exchangeDown: false });
+    const route = keyed(raw, []);
+    try {
+      await expect(read(route, 1)).rejects.toThrow(TypeError); // direct
+      const pending: Promise<unknown>[] = [];
+      for (let i = 0; i < 100; i++) {
+        pending.push(settle(read(route, 10 + i)));
+        await sleep(10);
+      }
+      await Promise.all(pending);
+      const tail = sent.slice(-50).map((s) => routeOf(s.url));
+      expect(tail.filter((r) => r === 'X').length).toBeGreaterThan(40); // 83e641d4 and 1a333390: 0, every read 'P'
     } finally {
       route.dispose!();
       restoreLookup();

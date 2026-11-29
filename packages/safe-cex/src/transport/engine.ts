@@ -640,9 +640,10 @@ const httpTransport = (
   // Engine-clock time of the last public-proxy failure; the notice episode ends after a quiet window.
   let publicProxyFailedAt = -Infinity;
   let exchangeProxyToken = false;
-  // Only the newest probe's answer counts: a probe clears the token when it starts, so no read
-  // is routed on an older answer while it runs, and a slower older probe cannot overwrite it.
+  // Probes commit monotonically: a settled answer writes the token unless a newer probe's
+  // answer already has, so an overtaken probe still commits when nothing newer has answered.
   let proxyTokenProbes = 0;
+  let committedProxyTokenProbe = 0;
   let directProxyRouting: ResolvedRouting | undefined;
   const directFailoverEligible = (request: Request, intent?: CredentialIntent): boolean =>
     !adapter && publicPrefix === undefined && intent === 'public' && isGet(request.method);
@@ -1281,7 +1282,6 @@ const httpTransport = (
                     return wrap(observeBybitPublicRateLimit(packet, value, onBybitPublicRateLimit));
                   })
                   .catch((error) => {
-                    let tokenProbe: number | undefined;
                     const report = (): never => {
                       const calledOff = disposed || request.signal?.aborted || packet.signal?.aborted;
                       // No answer through the relay, and nobody called it off: the relay is down.
@@ -1304,10 +1304,7 @@ const httpTransport = (
                             exchangeProxyNext = false;
                           }
                           const answeredSince = !failoverRoute.proxied && publicProxyAnswers !== answersAtFailure;
-                          // A newer probe is still deciding the route; its own failure raises the notice.
-                          const superseded = tokenProbe !== undefined && tokenProbe !== proxyTokenProbes;
-                          if (!exchangeProxyNext && !answeredSince && !superseded)
-                            proxyAuthorization?.failed(directUnreachable(exchange, true));
+                          if (!exchangeProxyNext && !answeredSince) proxyAuthorization?.failed(directUnreachable(exchange, true));
                         } else if (!route.proxied && target === request.url && !directFailed) {
                           directFailed = true;
                           try {
@@ -1342,11 +1339,13 @@ const httpTransport = (
                     // A cancelled read stops waiting for it, and its late answer changes nothing.
                     if (publicProxyDown) {
                       const probe = ++proxyTokenProbes;
-                      tokenProbe = probe;
+                      // Until a probe answers, no read moves on the token this failure is re-checking.
                       exchangeProxyToken = false;
                       waits.push(
                         untilAborted(hasProxyToken(), signal).then((token) => {
-                          if (probe === proxyTokenProbes && !signal.aborted) exchangeProxyToken = token;
+                          if (probe <= committedProxyTokenProbe || signal.aborted) return;
+                          committedProxyTokenProbe = probe;
+                          exchangeProxyToken = token;
                         }),
                       );
                     }
