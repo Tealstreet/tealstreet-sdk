@@ -319,12 +319,13 @@ impl Job {
         })
     }
     /// After a confirmed cancel nothing is put back automatically: the user re-places.
+    /// Only a definite refusal is Unprotected; a lost or unclear placement may be resting.
     pub(super) fn protection_error(&self, mut error: VenueError) -> VenueError {
         let Some(guard) = &self.guard else {
             return error;
         };
         error.presents = true;
-        if error.outcome == Some(Outcome::Unknown) {
+        if !matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected)) {
             error.protection = None;
             error.message = self.unknown_words().unwrap();
         } else {

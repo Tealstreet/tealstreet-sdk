@@ -3900,3 +3900,50 @@ fn review_b_a_lost_replacement_post_is_unknown_and_never_claims_unprotected() {
         );
     }
 }
+
+// Review A R5: BingX refuses a 109400 timestamp before processing, so the placement is
+// a definite refusal: Unprotected, never resent (pins LATER_WRITE_AUTH's 109400 row).
+#[test]
+fn review_a_a_timestamp_refused_placement_is_not_resent() {
+    for limit in [false, true] {
+        let mut h = review_a_harness(limit);
+        if limit {
+            cancel_limit(&mut h)
+        } else {
+            cancel_stop(&mut h)
+        }
+        h.reply(r#"{"code":109400,"msg":"timestamp is invalid","data":{}}"#);
+        assert!(
+            h.requests.is_empty(),
+            "limit={limit}: a placement is never resent"
+        );
+        assert_eq!(
+            h.failures[0].protection,
+            Some(safe_cex_engine::error::Protection::Unprotected)
+        );
+    }
+}
+
+#[test]
+fn a_lost_guarded_cancel_is_unknown_and_says_check_protection() {
+    for limit in [false, true] {
+        let mut h = review_a_harness(limit);
+        assert_eq!(h.requests[0].method, safe_cex_engine::Method::Delete);
+        h.failed();
+        assert!(
+            h.requests.is_empty(),
+            "limit={limit}: nothing placed or resent"
+        );
+        let error = &h.failures[0];
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "limit={limit}: {error:?}"
+        );
+        assert_eq!(error.protection, None, "limit={limit}: {error:?}");
+        assert!(
+            error.message.contains("check protection"),
+            "limit={limit}: {error:?}"
+        );
+    }
+}

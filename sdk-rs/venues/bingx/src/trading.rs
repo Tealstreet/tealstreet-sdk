@@ -861,12 +861,16 @@ impl Trading {
         };
         // A transport loss arrives here too; only a call never sent is certainly not live.
         let note = partial_failure_note(run, &request, error.outcome != Some(Outcome::NotSent));
-        let error = if !matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected))
-            && run.job.guard.is_none()
-        {
+        let unclear = !matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected));
+        let error = if unclear && run.job.guard.is_none() {
             present_unknown(error, None)
         } else if run.job.cancelled {
             run.job.protection_error(error)
+        } else if let Some(words) = run.job.unknown_words().filter(|_| unclear) {
+            // A lost guarded cancel may have landed: the user checks protection first.
+            let mut error = present_unknown(error, None);
+            error.message = words;
+            error
         } else {
             error
         };
