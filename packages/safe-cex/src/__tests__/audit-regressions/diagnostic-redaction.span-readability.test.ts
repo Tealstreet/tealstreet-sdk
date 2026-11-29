@@ -17,6 +17,7 @@ describe('real credential errors keep their prose', () => {
     ['[bitget] 40037: Apikey does not exist (key: x)', '[bitget] 40037: Apikey does not exist (key: [REDACTED]'],
     // A camelCase credential word made only of credential parts and qualifiers reads as prose.
     ['listenKey expired (token: x)', 'listenKey expired (token: [REDACTED]'],
+    ['privateKey is invalid (token: x)', 'privateKey is invalid (token: [REDACTED]'],
     // The auth-operation cut starts at the boundary before `op`, so no space is kept.
     ['[bybitdemo] ws auth failed: op: auth args: ["x"]', '[bybitdemo] ws auth failed:[REDACTED]'],
   ])('%s', (input, expected) => {

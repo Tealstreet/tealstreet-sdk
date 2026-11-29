@@ -102,9 +102,11 @@ as prose when the word itself is made only of credential parts and the qualifier
 `api listen private access account sub ws`, and every word after it, to the end of the
 prefix, is one of `is was are has does not invalid expired rejected missing failed
 required denied revoked disabled mismatch error exist exists`, with at least one
-(`API key is invalid (`). The run does not stop at punctuation: bare punctuation tokens
-such as `(` are skipped and attached punctuation (`is:`, `expired,`) is stripped, so the
-words after it are still judged (`password is: <value>` and `token expired, <value>` go
+(`API key is invalid (`). The run does not stop at punctuation: a token that is only a
+leading `(` and trailing `.,:;!?)` (such as `(` or `,`) is skipped, and that punctuation
+is stripped from words (`is:`, `expired,`). Any other punctuation token (`-`, `[`, `"`)
+fails the exception, and a number is a value, not punctuation. The words after it are
+still judged (`password is: <value>` and `token expired, <value>` go
 whole; Review A and B @f831ee80). Checking only the next word would keep
 `password is <value>`. `for` is not in the set: it begins an object phrase
 (`Signature for this request`) that is never all closed-set words, so it would make no

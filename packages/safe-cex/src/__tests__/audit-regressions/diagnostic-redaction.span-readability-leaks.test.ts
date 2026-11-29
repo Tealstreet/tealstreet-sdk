@@ -47,3 +47,12 @@ it.each([
   for (const redact of [safeCex, telemetry, stripDiagnosticUrlQueries])
     expect(String(redact(input))).not.toContain('hunter');
 });
+
+// Review B @ee58ca06 (M18: skip any token without letters): a number after the prose
+// words is still a value, so the skip must stay limited to bare punctuation.
+it.each(['pin is: 1234 apiKey=x', 'password is ( 12345678 apiKey=x', 'key is invalid 12345678 apiKey=x'])(
+  '%s keeps no value',
+  (input) => {
+    for (const redact of [safeCex, telemetry, stripDiagnosticUrlQueries]) expect(String(redact(input))).not.toMatch(/1234/);
+  },
+);
