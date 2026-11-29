@@ -2303,3 +2303,47 @@ family keeps its cap.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18204574 | 18199552 | 18214912 |
+
+## 2026-11-29 — #3883 journal-only Unknown telemetry raises family and combined caps
+
+#3883 adds the engine's journal-only `order.outcome_unknown` report. Merged with
+master `adf4122f` (#3871, #3872 and #3873), its Rust SDK run 46263288647 (sealed
+source `60bff49fc5e2`, the merge of PR head `9470c8536c08`, same tree) fails the
+byte ceiling for backpack, grvt, hyperliquid (and so hyperliquidspot's replay)
+and kucoinspot, and `combined consumers` (job 141348099223): `combined wasm
+18233887 exceeds 18214912 bytes`. The family caps are `update-wasm-caps.mjs` over
+that run's 27 `wasm-family-*` artifacts, which restores the 10 KiB reserve on
+every measured family in one pass. A combined package over its cap is not
+uploaded, so the combined raise is `planWasmCaps` over that logged size. No cap
+is lowered; unmeasured families keep theirs.
+
+| module | measured B | cap before | rule-17 target | cap after | reserve B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| combined | 18233887 | 18214912 | 18244608 | **18244608** (+29696) | 10721 |
+| apexomni | 2300638 | 2300928 | 2311168 | **2311168** (+10240) | 10530 |
+| asterdex | 2454782 | 2456576 | 2465792 | **2465792** (+9216) | 11010 |
+| backpack | 2275348 | 2275328 | 2286592 | **2286592** (+11264) | 11244 |
+| binance | 2480752 | 2486272 | 2491392 | **2491392** (+5120) | 10640 |
+| bingx | 2366334 | 2374656 | 2376704 | **2376704** (+2048) | 10370 |
+| bitget | 3003570 | 3007488 | 3014656 | **3014656** (+7168) | 11086 |
+| bitrue | 2101548 | 2107392 | 2112512 | **2112512** (+5120) | 10964 |
+| bitunix | 2196758 | 2202624 | 2207744 | **2207744** (+5120) | 10986 |
+| blofin | 2266041 | 2271232 | 2276352 | **2276352** (+5120) | 10311 |
+| bybit | 2798544 | 2802688 | 2808832 | **2808832** (+6144) | 10288 |
+| coinbase | 2539800 | 2540544 | 2550784 | **2550784** (+10240) | 10984 |
+| cryptocom | 2004749 | 2007040 | 2015232 | **2015232** (+8192) | 10483 |
+| grvt | 2239863 | 2239488 | 2250752 | **2250752** (+11264) | 10889 |
+| hyperliquid | 2502302 | 2501632 | 2512896 | **2512896** (+11264) | 10594 |
+| kraken | 2481746 | 2484224 | 2492416 | **2492416** (+8192) | 10670 |
+| kucoin | 2055457 | 2061312 | 2066432 | **2066432** (+5120) | 10975 |
+| kucoinspot | 2776304 | 2774016 | 2787328 | **2787328** (+13312) | 11024 |
+| lighter | 2473726 | 2479104 | 2484224 | **2484224** (+5120) | 10498 |
+| mexc | 2150740 | 2153472 | 2161664 | **2161664** (+8192) | 10924 |
+| okx | 2266079 | 2271232 | 2276352 | **2276352** (+5120) | 10273 |
+| orderly | 1964017 | 1970176 | 1974272 | **1974272** (+4096) | 10255 |
+| paradex | 2509169 | 2510848 | 2520064 | **2520064** (+9216) | 10895 |
+| phemex | 2319654 | 2324480 | 2330624 | **2330624** (+6144) | 10970 |
+| polymarket | 1832650 | 1838080 | 1843200 | **1843200** (+5120) | 10550 |
+| txflow | 2343138 | 2345984 | 2354176 | **2354176** (+8192) | 11038 |
+| weex | 2224942 | 2230272 | 2235392 | **2235392** (+5120) | 10450 |
+| woo | 2986569 | 2992128 | 2997248 | **2997248** (+5120) | 10679 |
