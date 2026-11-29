@@ -32,6 +32,11 @@ pub enum Kind {
     },
     Trade(super::trading::Step),
 }
+impl Kind {
+    fn is_trade(&self) -> bool {
+        matches!(self, Self::Trade(_))
+    }
+}
 #[derive(Clone)]
 pub struct Request {
     pub kind: Kind,
@@ -259,6 +264,7 @@ impl KrakenSpot {
         })();
         match signed {
             Ok((key, body, signature)) => {
+                let trade = request.kind.is_trade();
                 let id = cx.request(
                     Method::Post,
                     format!("https://api.kraken.com{}", request.path),
@@ -272,6 +278,9 @@ impl KrakenSpot {
                     Pending::Private(request),
                 );
                 cx.request_timeout(id, 20_000);
+                if trade {
+                    self.note_trade_request(id);
+                }
             }
             Err(e) => {
                 if !self.options.public_data_only && self.signer.is_none() {
@@ -691,6 +700,9 @@ impl KrakenSpot {
     ) {
         if !self.current_token(cx, &request.kind) {
             return;
+        }
+        if let Kind::Trade(_) = &request.kind {
+            self.note_trade_status(response.status);
         }
         let text = match result(response) {
             Ok(t) => t,
