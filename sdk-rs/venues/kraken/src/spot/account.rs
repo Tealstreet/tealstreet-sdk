@@ -32,6 +32,11 @@ pub enum Kind {
     },
     Trade(super::trading::Step),
 }
+impl Kind {
+    fn is_trade(&self) -> bool {
+        matches!(self, Self::Trade(_))
+    }
+}
 #[derive(Clone)]
 pub struct Request {
     pub kind: Kind,
@@ -259,7 +264,7 @@ impl KrakenSpot {
         })();
         match signed {
             Ok((key, body, signature)) => {
-                let trade = matches!(request.kind, Kind::Trade(_));
+                let trade = request.kind.is_trade();
                 let id = cx.request(
                     Method::Post,
                     format!("https://api.kraken.com{}", request.path),
