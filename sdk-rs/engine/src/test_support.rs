@@ -871,8 +871,9 @@ impl RefusingSigner {
 }
 
 impl crate::signing::Signer for RefusingSigner {
+    // A refusal is always ready; otherwise the inner signer's dispatch mode holds.
     fn immediate(&self) -> bool {
-        true
+        self.inner.immediate()
     }
     fn sign(&self, request: crate::signing::SignRequest) -> crate::signing::SignFuture {
         if self.refusing() {
