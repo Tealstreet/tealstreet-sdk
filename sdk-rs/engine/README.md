@@ -101,6 +101,8 @@ they override it:
 - MEXC counts `vol` in contracts, but scales both the step and the minimum to
   base. Both are divided by the contract size.
 - KuCoin futures count lots, and the unit is named as contracts.
+- Polymarket's `precision.amount` counts decimal places (2), not a step, so
+  its step is `10^-precision.amount`.
 - Lighter market orders keep only the step check. Legacy TS exempts them
   (`lighter.exchange.ts:2540-2549`) because Lighter accepts them below its
   minimums.
@@ -116,6 +118,10 @@ They are still refused when the size rounds to zero. The engine cannot tell a fu
 close of a position smaller than the minimum from a partial reduce, and some
 venues accept the full close. Venues that refuse every sub-minimum lot keep their
 own checks; Bybit derivatives and MEXC do.
+
+Bybit inverse used to round a size under 0.5 USD-contract and raise it to one
+contract (`bybitinverse.exchange.ts:1628-1650`). That order is now refused, and
+the raise is reached only by closing rows and mixed batches.
 
 The engine Market has no minimum notional, so notional minimums (Hyperliquid's
 $10, Bybit's `minNotionalValue`) are still left to the venue. TWAP's start gate

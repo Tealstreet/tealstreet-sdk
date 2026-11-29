@@ -1776,3 +1776,20 @@ fn aggregation_keeps_unknown_warning_and_stops_after_a_refusal() {
         assert_eq!(h.writes(), 0, "no resend or third placement");
     }
 }
+
+#[test]
+fn review_a_size_that_rounds_to_the_minimum_at_two_decimals_is_sent() {
+    // precision.amount is a decimal count (2), not a 2-share step: 4.999 -> 5.00 shares.
+    let mut h = H::new();
+    let mut input = order();
+    input.amount = 4.999;
+    h.command(Command::PlaceOrders {
+        command: 1,
+        orders: vec![input],
+    });
+    assert!(h.done.is_empty(), "refused: {:?}", h.done);
+    assert_eq!(h.writes(), 1);
+    let request = h.take("/order");
+    let body: Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+    assert_eq!(body["order"]["takerAmount"], "5000000");
+}

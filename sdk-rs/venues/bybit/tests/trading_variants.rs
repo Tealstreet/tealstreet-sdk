@@ -8340,3 +8340,37 @@ fn an_amend_below_the_minimum_quantity_is_refused_before_any_request() {
     assert!(!h.has_request("/v5/order/amend"));
     assert_eq!(h.engine.store().order("local").unwrap().amount, 1.0);
 }
+
+// Inverse sizes are USD contracts with qtyStep = minOrderQty = 1. TS
+// (bybitinverse.exchange.ts:1628-1650) rounded and raised a size under 0.5 to one
+// contract; the engine now refuses it, so the raise is reached only by closing rows
+// and mixed batches. A size of 0.5 or more still rounds to one contract and is sent.
+#[test]
+fn an_inverse_size_under_half_a_contract_is_refused_instead_of_raised_to_one() {
+    let mut h = ready(Variant::Inverse);
+    place(&mut h, 1, vec![order("BTCUSD", 0.4)]);
+    assert_eq!(
+        refusal(&h, 1),
+        "Order size 0.4 contracts is below Bybit's minimum of 1 contract."
+    );
+    assert!(!h.has_request("/v5/order/"), "{:?}", h.paths());
+
+    let mut close = order("BTCUSD", 0.4);
+    close.reduce_only = Some(true);
+    place(&mut h, 2, vec![close]);
+    assert_eq!(
+        refusal(&h, 2),
+        "Order size 0.4 contracts is below Bybit's smallest order step of 1 contract."
+    );
+
+    let mut h = ready(Variant::Inverse);
+    place(&mut h, 1, vec![order("BTCUSD", 0.6)]);
+    let mode = h.take("/v5/position/list");
+    h.reply(
+        mode.id,
+        200,
+        r#"{"retCode":0,"result":{"list":[{"symbol":"BTCUSD","positionIdx":0}]}}"#,
+    );
+    let sent = h.take("/v5/order/create");
+    assert!(body(&sent).contains("\"qty\":\"1\""), "{}", body(&sent));
+}

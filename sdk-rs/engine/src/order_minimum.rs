@@ -262,6 +262,24 @@ mod tests {
     }
 
     #[test]
+    fn an_order_is_held_to_the_step_where_the_minimum_is_below_it() {
+        // Bitunix, Kraken futures and Phemex publish a minimum of 0.
+        for min in [0.0, 0.0005] {
+            let m = market(0.001, min);
+            assert_eq!(
+                check(&m, 0.0004, false).as_deref(),
+                Some("Order size 0.0004 BTC is below Bybit's smallest order step of 0.001 BTC."),
+                "{min}"
+            );
+            assert_eq!(
+                check(&m, 0.0006, false),
+                None,
+                "{min}: rounds up to one step"
+            );
+        }
+    }
+
+    #[test]
     fn a_closing_order_is_held_to_the_step_not_the_minimum() {
         let m = market(0.001, 0.01);
         assert_eq!(check(&m, 0.005, true), None);
