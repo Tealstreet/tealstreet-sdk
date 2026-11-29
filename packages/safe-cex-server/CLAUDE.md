@@ -10,6 +10,12 @@ This package is a library, not the deployed exchange-server application.
 - **Ticker cache**: bootstrap seeds accepted for 150 seconds, 300-second TTL;
   these seeds are not live trading quotes
 - **Key file**: `src/candleCache/RedisCandleCacheBackend.ts`
+- **Candle chunk expiry**: every chunk key is written `SET … EX` 30 days and read
+  with `getex` (refreshing it) when the client has one, matching the Rust
+  `RedisStore`. Before this, keys never expired and a `noeviction` Redis would
+  fill and refuse writes. The client interface passes the TTL as trailing
+  ioredis-style args, so **an adapter that wraps `set(key, value)` and drops them
+  silently writes immortal keys** — forward them.
 - **Native sessions**: `ServerSessionFactory` explicitly selects native SCXF
   sessions or delegates to the existing `PublicExchangeFactory` handle. Native
   account targets come from the trusted application resolver; connection failures
