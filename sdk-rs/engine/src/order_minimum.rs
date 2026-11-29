@@ -165,16 +165,28 @@ pub fn placement_refusal(
     refusals.all(|refusal| refusal.is_some()).then_some(first)
 }
 
-/// An amend to `amount` of stored order `id` below its market's minimum.
+/// An amend to `amount` of order `id` below its market's minimum. A symbol-routed
+/// amend of an order the Store has not seen names its market but not its kind, so
+/// it is held only to one step, as a closing order is.
 pub fn amend_refusal(
     store: &Store,
     id: &str,
+    symbol: Option<&str>,
     amount: Option<f64>,
     minimum: impl Fn(&Market, OrderType) -> OrderMinimum,
     venue: Option<&str>,
 ) -> Option<String> {
     let amount = amount?;
-    let order = store.order(id)?;
+    let Some(order) = store.order(id) else {
+        let market = store.market(symbol?)?;
+        return refusal(
+            market,
+            minimum(market, OrderType::Limit),
+            amount,
+            true,
+            venue,
+        );
+    };
     let market = store.market(&order.symbol)?;
     let closing = order.reduce_only
         || order.close == Some(true)
@@ -338,5 +350,138 @@ mod tests {
         let error = refused("below".into());
         assert_eq!(error.kind, Some(ErrorKind::InvalidInput));
         assert_eq!(error.outcome, Some(Outcome::NotSent));
+    }
+
+    fn store() -> Store {
+        let mut store = Store::default();
+        store.set_markets(vec![market(0.001, 0.01)]);
+        store
+    }
+
+    fn rows(json: serde_json::Value) -> Vec<PlaceOrderOpts> {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn placement(rows: &[PlaceOrderOpts]) -> Option<String> {
+        placement_refusal(
+            &store(),
+            rows,
+            |market, _| OrderMinimum::of_market(market),
+            Some("Bybit"),
+        )
+    }
+
+    #[test]
+    fn a_close_order_is_left_to_the_venue_even_below_one_step() {
+        let close = rows(serde_json::json!([
+            {"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0.0003,"price":90,"close":true}
+        ]));
+        assert_eq!(placement(&close), None);
+    }
+
+    #[test]
+    fn a_trailing_stop_is_held_to_the_step_not_the_minimum() {
+        let trailing = |amount: f64| {
+            rows(serde_json::json!([
+                {"symbol":"BTCUSDT","type":"trailing_stop_market","side":"sell","amount":amount,"price":90}
+            ]))
+        };
+        assert_eq!(placement(&trailing(0.005)), None);
+        assert!(placement(&trailing(0.0003)).is_some());
+    }
+
+    #[test]
+    fn a_batch_is_refused_only_when_every_known_row_is_below() {
+        let limit = |symbol: &str, amount: f64| serde_json::json!({"symbol":symbol,"type":"limit","side":"buy","amount":amount,"price":90});
+        let below = limit("BTCUSDT", 0.005);
+        assert_eq!(
+            placement(&rows(serde_json::json!([below, below]))).as_deref(),
+            Some("Order size 0.005 BTC is below Bybit's minimum of 0.01 BTC.")
+        );
+        assert_eq!(
+            placement(&rows(serde_json::json!([below, limit("BTCUSDT", 1.0)]))),
+            None
+        );
+        // A row on a market the Store does not know is the venue's to report.
+        assert_eq!(
+            placement(&rows(serde_json::json!([below, limit("UNKNOWN", 0.005)]))),
+            None
+        );
+    }
+
+    fn stored(kind: OrderType, reduce_only: bool) -> Store {
+        use crate::model::{OrderSide, OrderStatus};
+        let mut store = store();
+        store.upsert_order(crate::model::Order {
+            id: "1".into(),
+            parent_id: None,
+            status: OrderStatus::Open,
+            symbol: "BTCUSDT".into(),
+            kind,
+            side: OrderSide::Sell,
+            price: 90.0,
+            amount: 1.0,
+            filled: 0.0,
+            remaining: 1.0,
+            reduce_only,
+            close: None,
+            client_order_id: None,
+            time_in_force: None,
+            last_update: 0.0,
+            trigger_type: None,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        });
+        store
+    }
+
+    fn amend(store: &Store, id: &str, symbol: Option<&str>, amount: f64) -> Option<String> {
+        amend_refusal(
+            store,
+            id,
+            symbol,
+            Some(amount),
+            |market, _| OrderMinimum::of_market(market),
+            Some("Bybit"),
+        )
+    }
+
+    #[test]
+    fn an_amend_of_a_reduce_only_or_protective_order_is_held_to_the_step() {
+        for (kind, reduce_only) in [
+            (OrderType::Limit, true),
+            (OrderType::StopLoss, false),
+            (OrderType::TakeProfit, false),
+            (OrderType::TrailingStopLoss, false),
+        ] {
+            let store = stored(kind, reduce_only);
+            assert_eq!(amend(&store, "1", None, 0.005), None, "{kind:?}");
+            assert_eq!(
+                amend(&store, "1", None, 0.0003).as_deref(),
+                Some("Order size 0.0003 BTC is below Bybit's smallest order step of 0.001 BTC."),
+                "{kind:?}"
+            );
+        }
+        let plain = stored(OrderType::Limit, false);
+        assert_eq!(
+            amend(&plain, "1", None, 0.005).as_deref(),
+            Some("Order size 0.005 BTC is below Bybit's minimum of 0.01 BTC.")
+        );
+    }
+
+    #[test]
+    fn a_symbol_routed_amend_of_an_unseen_order_is_held_to_the_step_of_its_market() {
+        let store = store();
+        assert_eq!(
+            amend(&store, "unseen", None, 0.0003),
+            None,
+            "no market known"
+        );
+        assert_eq!(amend(&store, "unseen", Some("BTCUSDT"), 0.005), None);
+        assert_eq!(
+            amend(&store, "unseen", Some("BTCUSDT"), 0.0003).as_deref(),
+            Some("Order size 0.0003 BTC is below Bybit's smallest order step of 0.001 BTC.")
+        );
     }
 }

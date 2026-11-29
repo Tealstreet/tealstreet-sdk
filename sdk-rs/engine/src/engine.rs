@@ -6754,15 +6754,25 @@ impl<V: Venue> Engine<V> {
                         id,
                         amount,
                         ..
-                    }
-                    | Command::AmendOrderWithSymbol {
+                    } => crate::order_minimum::amend_refusal(
+                        cx.store,
+                        id,
+                        None,
+                        *amount,
+                        minimum,
+                        self.venue.display_name(),
+                    )
+                    .map(|reason| (*command, reason)),
+                    Command::AmendOrderWithSymbol {
                         command,
                         id,
+                        symbol,
                         amount,
                         ..
                     } => crate::order_minimum::amend_refusal(
                         cx.store,
                         id,
+                        Some(symbol),
                         *amount,
                         minimum,
                         self.venue.display_name(),

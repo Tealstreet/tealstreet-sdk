@@ -103,6 +103,13 @@ they override it:
 - KuCoin futures count lots, and the unit is named as contracts.
 - Polymarket's `precision.amount` counts decimal places (2), not a step, so
   its step is `10^-precision.amount`.
+- A minimum derived from a notional is no quantity minimum, so these venues are
+  held to the step only. BingX spot's `minQty` is `minNotional / price` at
+  catalogue time. A Coinbase INTX perp without `min_quantity` falls back to its
+  dollar `min_notional_value`. Coinbase CFM futures count contracts.
+
+A symbol-routed amend (`AmendOrderWithSymbol`) of an order the Store has not seen
+uses the named market. Its kind is unknown there, so it is held to one step.
 - Lighter market orders keep only the step check. Legacy TS exempts them
   (`lighter.exchange.ts:2540-2549`) because Lighter accepts them below its
   minimums.

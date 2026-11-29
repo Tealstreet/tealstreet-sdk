@@ -231,6 +231,25 @@ impl Venue for Coinbase {
     fn display_name(&self) -> Option<&str> {
         Some("Coinbase")
     }
+    // An INTX perp without `min_quantity` falls back to its dollar `min_notional_value`
+    // (public.rs), which is no quantity: INTX is held to the step. CFM futures count contracts.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        use safe_cex_engine::order_minimum::OrderMinimum;
+        if market.symbol.ends_with("-INTX") {
+            OrderMinimum {
+                amount: 0.0,
+                ..OrderMinimum::of_market(market)
+            }
+        } else if market.is_expiring == Some(true) {
+            OrderMinimum::of_contract_market(market)
+        } else {
+            OrderMinimum::of_market(market)
+        }
+    }
     fn http_plans() -> bool {
         false
     }
