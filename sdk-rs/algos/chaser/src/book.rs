@@ -1894,7 +1894,7 @@ impl ChaserBook {
             let order_filled = chase.filled_by(&id);
             // A refusal ends the order only if it says so; else fills covering it, or its row.
             let ended = venue_says_gone(&error)
-                || chase.fully_filled(&id, None)
+                || chase.fully_filled(&id, self.amount_step(chase))
                 || self.known_closed(chase, &id);
             if order_filled > 0.0 && ended {
                 self.warn(&format!(

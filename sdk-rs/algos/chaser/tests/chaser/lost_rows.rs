@@ -247,6 +247,47 @@ async fn a_replacement_closed_before_its_placement_answer_is_known_finished() {
     .await;
 }
 
+/// Review A @6039a96d: a replacement cancelled part-filled before its placement
+/// answer, its row then dropped, leaves the chase running: the stop must not cancel it.
+#[tokio::test(start_paused = true)]
+async fn review_a_a_replacement_cancelled_before_its_answer_is_not_cancelled_by_the_stop() {
+    local(async {
+        let port = FakePort::new("okx");
+        port.without_symbol_cancel();
+        accept_with_fills(&port, Ok(r#"[{"orderId":"o2","qty":0.4}]"#));
+        venue_refuses_unlisted(&port, true);
+        let (factory, cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        port.place_answer_ms.set(500);
+        port.set_ticker(101.0, 101.5);
+        settle(100).await;
+        assert_eq!(port.placements().len(), 2);
+        port.update_order("o2", |order| {
+            order.status = OrderStatus::Canceled;
+            order.filled = 0.4;
+            order.remaining = 0.0;
+        });
+        settle(450).await;
+        port.remove_orders();
+        settle(10).await;
+        assert_eq!(
+            factory.book().active_chasers().len(),
+            1,
+            "0.6 left: still chasing"
+        );
+        stop(&factory, &cx);
+        settle(2_000).await;
+        assert!(port.errors().is_empty(), "{:?}", port.errors());
+        assert!(
+            !port.cancels().iter().any(|id| id == "o2"),
+            "{:?}",
+            port.cancels()
+        );
+        assert_eq!(completions(&port), 1);
+    })
+    .await;
+}
+
 /// Disposal and a nuke try each cancel once, within the answer bound.
 #[tokio::test(start_paused = true)]
 async fn shutdown_and_nuke_bound_a_cancel_that_never_answers_and_name_the_order() {

@@ -3640,3 +3640,52 @@ async fn a_step_above_the_placement_stays_possibly_open() {
     })
     .await;
 }
+
+// Review A @6039a96d (5): the OKX lot case refused at once, not retried: its row
+// gone, emit_complete must settle 0.3 of 0.33 as filled, as the retried path does.
+#[tokio::test(start_paused = true)]
+async fn review_a_an_okx_fill_of_its_lot_rounded_size_refused_at_once_says_settled() {
+    local(async {
+        let port = FakePort::new("okx");
+        {
+            let mut store = port.store.borrow_mut();
+            let market = store.markets.get_mut("BTCUSDT").unwrap();
+            market.contract_size = Some(0.01);
+            market.precision.amount = 0.1;
+        }
+        accept_with_fills(&port, Ok(r#"[{"orderId":"o1","qty":0.003}]"#));
+        let (factory, cx) = start(
+            &port,
+            r#"{"symbol":"BTCUSDT","size":0.33,"side":"buy","maxAttempts":10,"delay":0,"clientId":"c1"}"#,
+        );
+        settle(1100).await;
+        let mut inner = std::mem::replace(
+            &mut *port.responder.borrow_mut(),
+            Box::new(|_| Ok("[]".into())),
+        );
+        *port.responder.borrow_mut() = Box::new(move |command| match command {
+            Command::CancelOrders { .. } | Command::CancelOrdersWithSymbols { .. } => Err(
+                VenueError::new("API key has no permission to cancel")
+                    .kind(ErrorKind::AuthPermission)
+                    .outcome(Outcome::Rejected),
+            ),
+            other => inner(other),
+        });
+        {
+            let mut store = port.store.borrow_mut();
+            store.orders.retain(|order| order.id != "o1");
+            store.update_ids.orders += 1;
+        }
+        let id = stop(&factory, &cx);
+        settle(30_000).await;
+        let progress = factory.book().progress(&id).unwrap();
+        assert!(progress.ended);
+        assert!(
+            !progress.order_may_be_open,
+            "{:?} {:?}",
+            warnings(&port),
+            port.errors()
+        );
+    })
+    .await;
+}
