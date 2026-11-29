@@ -60,37 +60,46 @@ export function redactDiagnosticData<T>(input: T): T {
     // A role's value boundary is ambiguous, so the sensitive span runs from it to the
     // end. The text before it stays only when plainly value-free; otherwise the whole
     // string goes, as before (TEALSTREET-NEXT-E48).
-    let role: { start: number; label: string } | undefined;
-    const keys = /(?:^|[^A-Za-z0-9_.-])["']?([A-Za-z0-9_.-]+)["']?\s*[:=]\s*/g;
-    let match: RegExpExecArray | null;
-    while ((match = keys.exec(safe))) {
-      // Revisit the label's final separator or space as the next key's boundary.
-      keys.lastIndex--;
-      const tail = safe.slice(match.index + match[0].length);
-      const omitted = /^(?:"\[REDACTED\]"|'\[REDACTED\]'|\[REDACTED\])(?=$|[\s,}\]&;])/.test(tail);
-      if (isExchangeCredentialKey(match[1]) || (isCredentialKey(match[1]) && (beforeRecord || !omitted))) {
-        const offset = match[0].search(/["']?[A-Za-z0-9_.-]+["']?\s*[:=]\s*$/);
-        const label = match[0].slice(offset);
-        role = { start: match.index + offset, label: isRetainableDiagnosticLabel(label) ? label : '' };
-        break;
-      }
-    }
-    // Truncated auth frames use exactly the structured operation-key/value policy.
-    const args = safe.search(/(?:args|params)["']?\s*[:=]/i);
-    if (args >= 0) {
-      // Inspect values without consuming them: a label's value may be the next key.
-      const fields = /(?:^|[^A-Za-z0-9_.-])["']?([A-Za-z0-9_.-]+)["']?\s*[:=]\s*(?=["']?([A-Za-z0-9_.:-]+))/g;
-      while ((match = fields.exec(safe))) {
-        fields.lastIndex--;
-        if (isAuthOperationField(match[1], match[2])) {
-          // Positional values may precede the operation, so the earliest of the two cuts.
-          const start = Math.min(args, match.index);
-          if (!role || start < role.start) role = { start, label: '' };
+    const findRole = (subject: string): { start: number; label: string } | undefined => {
+      let role: { start: number; label: string } | undefined;
+      const keys = /(?:^|[^A-Za-z0-9_.-])["']?([A-Za-z0-9_.-]+)["']?\s*[:=]\s*/g;
+      let match: RegExpExecArray | null;
+      while ((match = keys.exec(subject))) {
+        // Revisit the label's final separator or space as the next key's boundary.
+        keys.lastIndex--;
+        const tail = subject.slice(match.index + match[0].length);
+        const omitted = /^(?:"\[REDACTED\]"|'\[REDACTED\]'|\[REDACTED\])(?=$|[\s,}\]&;])/.test(tail);
+        if (isExchangeCredentialKey(match[1]) || (isCredentialKey(match[1]) && (beforeRecord || !omitted))) {
+          const offset = match[0].search(/["']?[A-Za-z0-9_.-]+["']?\s*[:=]\s*$/);
+          const label = match[0].slice(offset);
+          role = { start: match.index + offset, label: isRetainableDiagnosticLabel(label) ? label : '' };
           break;
         }
       }
+      // Truncated auth frames use exactly the structured operation-key/value policy.
+      const args = subject.search(/(?:args|params)["']?\s*[:=]/i);
+      if (args >= 0) {
+        // Inspect values without consuming them: a label's value may be the next key.
+        const fields = /(?:^|[^A-Za-z0-9_.-])["']?([A-Za-z0-9_.-]+)["']?\s*[:=]\s*(?=["']?([A-Za-z0-9_.:-]+))/g;
+        while ((match = fields.exec(subject))) {
+          fields.lastIndex--;
+          if (isAuthOperationField(match[1], match[2])) {
+            // Positional values may precede the operation, so the earliest of the two cuts.
+            const start = Math.min(args, match.index);
+            if (!role || start < role.start) role = { start, label: '' };
+            break;
+          }
+        }
+      }
+      return role;
+    };
+    const role = findRole(safe);
+    if (!role) {
+      // Before a record, a label the URL pass already erased (or any change it made)
+      // still drops the record: `cut` must not depend on labels that survive that pass.
+      if (beforeRecord && (safe !== value || findRole(value))) return { value: '[REDACTED]', cut: true };
+      return { value: safe, cut: false };
     }
-    if (!role) return { value: safe, cut: false };
     const prefix = safe.slice(0, role.start);
     return { value: isSafeDiagnosticPrefix(prefix) ? `${prefix}${role.label}[REDACTED]` : '[REDACTED]', cut: true };
   };

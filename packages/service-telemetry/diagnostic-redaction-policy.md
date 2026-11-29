@@ -81,9 +81,13 @@ ambiguous prefixed or truncated credential text is discarded from the credential
 role to the end. That cut FAILS CLOSED. The text before the earliest role (a
 label, header tuple or auth operation) is kept only when `isSafeDiagnosticPrefix`
 (http-over-websocket `diagnosticUrl.ts`, shared by all three redactors) finds it
-plainly value-free: ASCII words of at most 15 letters, numbers of at most 8 digits
-and `[tag]` tokens. An assignment, quote, `%` escape, hex/base64 run, JWT, header
-name, marker or non-ASCII lookalike in it redacts the whole string, as before.
+plainly value-free: ASCII words of at most 15 letters, lowercase hyphen- or
+underscore-joined words (`private-uninitialized`), a lone `-`, numbers of at most 8
+digits and `[tag]` tokens (`[lighter-robinhood]`). Mixed letters and digits
+(`1000PEPEUSDT`), uppercase joined symbols (`BTC-PERP`), decimals, paths,
+apostrophes, an assignment, quote, `%` escape, hex/base64 run, JWT, joined header
+name (`X-CH-SIGN`), marker or non-ASCII lookalike redacts the whole string, as before:
+short alphanumeric secrets are exactly what the check cannot tell apart.
 A label is kept only when letters-only and at most 15 characters. A text role used
 to erase the whole string, so a worker error reached Sentry titled only
 `[REDACTED]` (TEALSTREET-NEXT-E48); `Exchange Error: API key: [REDACTED]` is the
@@ -91,7 +95,10 @@ shape the cut exists for. The one value the predicate cannot tell from prose is 
 unlabelled letters-only word of at most 15 letters before a role; it is kept, and
 the safe-cex `span-fail-closed` test pins that boundary. Decoded text is never
 emitted beside a redaction: if a decoding layer and any redaction meet, the whole
-string goes. Parser-provenance and `SyntaxError` text still lose the whole string.
+string goes. Before a JSON record, any change an inner pass made to the prefix, or a
+label found in the raw prefix, is a cut: the record is dropped even when the URL pass
+already erased the label (Review B @6c82310d). Parser-provenance and `SyntaxError`
+text still lose the whole string.
 The safe-cex `span-fail-closed` test compares all three redactors against frozen
 merge-base copies over a generated corpus; keep it when changing the cut. This includes an
 API-key/secret/passphrase assignment whose closing quote was clipped; only an

@@ -75,19 +75,28 @@ export const isDiagnosticSecretKey = (key: string, includeAuthTiming = false): b
 
 /**
  * Text kept before a cut credential role (TEALSTREET-NEXT-E48) must be plainly free of
- * values: ASCII words of at most 15 letters, numbers of at most 8 digits and `[tag]`
- * tokens. Anything else (an assignment, quote, `%` escape, hex or base64 run, JWT,
- * header name, marker or non-ASCII lookalike) fails, and the caller redacts the whole
- * string as before. Fail closed: a kept prefix is the only text the cut can leak.
+ * values: ASCII words of at most 15 letters (lowercase hyphen- or underscore-joined parts
+ * allowed, so `private-uninitialized`), numbers of at most 8 digits, a lone `-`, and `[tag]`
+ * tokens such as `[lighter-robinhood]`. Anything else fails and the caller redacts the
+ * whole string as before: mixed letters and digits (`1000PEPEUSDT`), uppercase joined
+ * symbols (`BTC-PERP`),
+ * decimals, paths, apostrophes, assignments, quotes, `%` escapes, hex/base64 runs,
+ * JWTs, markers, non-ASCII lookalikes, and joined words with a credential part
+ * (`X-CH-SIGN`). Fail closed: a kept prefix is the only text the cut can leak.
  */
+const PLAIN_WORD = /^(?:[A-Za-z]{1,15}|[a-z]{1,15}(?:[-_][a-z]{1,15})+)$/;
+const CREDENTIAL_PART = /^(?:sign|signature|sig|key|apikey|token|passphrase|secret|auth|authorization|session|timestamp|cookie|nonce|pass|pwd|jwt)$/i;
+const isPlainWord = (word: string): boolean =>
+  PLAIN_WORD.test(word) && (!/[-_]/.test(word) || !word.split(/[-_]/).some((part) => CREDENTIAL_PART.test(part)));
 export const isSafeDiagnosticPrefix = (text: string): boolean =>
   text.split(/\s+/).every((token) => {
     const word = token.replace(/^\(/, '').replace(/[.,:;!?)]+$/, '');
     return (
       word === '' ||
-      /^[A-Za-z]{1,15}$/.test(word) ||
+      word === '-' ||
+      isPlainWord(word) ||
       /^\d{1,8}$/.test(word) ||
-      (/^\[[A-Za-z]{1,15}\]$/.test(word) && word !== REDACTED)
+      (/^\[[^\]]+\]$/.test(word) && word !== REDACTED && isPlainWord(word.slice(1, -1)))
     );
   });
 

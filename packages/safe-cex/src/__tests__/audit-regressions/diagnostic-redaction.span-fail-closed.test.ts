@@ -65,6 +65,30 @@ describe('the cut keeps only a value-free prefix', () => {
   });
 
   it.each([
+    ['a lone - separator', 'Exchange Error - session: x', 'Exchange Error - session: [REDACTED]'],
+    ['a hyphenated word', 'socket private-uninitialized, session: x', 'socket private-uninitialized, session: [REDACTED]'],
+    ['an underscored word', 'socket private_uninitialized session: x', 'socket private_uninitialized session: [REDACTED]'],
+    ['a hyphenated venue tag', '[lighter-robinhood] stream stopped, session: x', '[lighter-robinhood] stream stopped, session: [REDACTED]'],
+  ])('keeps %s', (_name, input, expected) => {
+    expect(safeCex(input)).toBe(expected);
+    expect(telemetry(input)).toBe(expected);
+  });
+
+  it.each([
+    ['mixed letters and digits', '1000PEPEUSDT order failed, session: x'],
+    ['a symbol with a digit part', 'BTC-PERP order failed, session: x'],
+    ['a decimal', 'size 0.5 refused, session: x'],
+    ['a URL path', 'request (/v5/position/list) failed, session: x'],
+    ['an apostrophe', "the venue's reply, session: x"],
+    ['a joined header name', 'X-CH-SIGN hunter session: x'],
+    ['a hyphenated tag with a digit', '[lighter-2] stream stopped, session: x'],
+    ['a signed number', 'Binance -2015 refused, session: x'],
+  ])('redacts the whole string for %s', (_name, input) => {
+    expect(safeCex(input)).toBe('[REDACTED]');
+    expect(telemetry(input)).toBe('[REDACTED]');
+  });
+
+  it.each([
     'Exchange Error: orderId=123 apiKey=x',
     'Exchange Error: "Private Account" token: x',
     'Exchange Error: sеcret value token: x',
@@ -109,6 +133,8 @@ describe('generated corpus: the cut never leaks where the old policy removed the
     '"{S}" ',
     'Exchange Error: ',
     'args: {S} ',
+    '[REDACTED] ',
+    '{"a":1} ',
   ];
   const roles = [
     'apiKey=x',
@@ -124,8 +150,10 @@ describe('generated corpus: the cut never leaks where the old policy removed the
     'type: auth args: {S}',
     'Authorization: Bearer {S}',
   ];
+  // Every role is also followed by a JSON record carrying the secret (Review B @6c82310d).
+  const shapes = roles.flatMap((role) => [role, `${role} ["{S}"]`]);
   const corpus = prefixes.flatMap((prefix) =>
-    roles.flatMap((role) => secrets.map((secret, i) => ({ input: (prefix + role).replaceAll('{S}', secret), needle: needles[i] }))),
+    shapes.flatMap((role) => secrets.map((secret, i) => ({ input: (prefix + role).replaceAll('{S}', secret), needle: needles[i] }))),
   );
   const pairs: [string, (s: string) => unknown, (s: string) => unknown][] = [
     ['safe-cex', safeCex, legacySafeCex],
@@ -134,7 +162,7 @@ describe('generated corpus: the cut never leaks where the old policy removed the
   ];
 
   it.each(pairs)('%s', (_name, redact, legacy) => {
-    expect(corpus.length).toBe(12 * 12 * 10);
+    expect(corpus.length).toBe(14 * 24 * 10);
     const leaks = corpus.filter(
       ({ input, needle }) => !String(legacy(input)).includes(needle) && String(redact(input)).includes(needle),
     );
