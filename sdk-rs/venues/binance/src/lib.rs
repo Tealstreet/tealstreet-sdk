@@ -1432,6 +1432,31 @@ impl Venue for BinanceFutures {
     fn display_name(&self) -> Option<&str> {
         Some("Binance")
     }
+    // Futures `limits.amount.min` is max(LOT_SIZE, MARKET_LOT_SIZE) minQty; MARKET_LOT_SIZE
+    // binds market orders only, so other kinds take LOT_SIZE, or the step where it is unknown.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        let minimum = safe_cex_engine::order_minimum::OrderMinimum::of_market(market);
+        if !matches!(
+            self.options.variant,
+            Variant::UsdM | Variant::PortfolioMargin | Variant::CoinM
+        ) || kind == safe_cex_engine::model::OrderType::Market
+        {
+            return minimum;
+        }
+        safe_cex_engine::order_minimum::OrderMinimum {
+            amount: self
+                .trading
+                .lot_minimum
+                .get(&market.symbol)
+                .copied()
+                .unwrap_or(0.0),
+            ..minimum
+        }
+    }
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
         true
@@ -1894,6 +1919,16 @@ impl Venue for BinanceFutures {
                         self.trading
                             .min_notional
                             .insert(market.symbol.clone(), num::parse(notional));
+                    }
+                    if let Some(lot) = m
+                        .filters
+                        .iter()
+                        .find(|f| f.filter_type == "LOT_SIZE")
+                        .and_then(|f| f.min_qty.as_deref())
+                    {
+                        self.trading
+                            .lot_minimum
+                            .insert(market.symbol.clone(), num::parse(lot));
                     }
                     if !market.precision.is_tradable() {
                         *rejected = true;

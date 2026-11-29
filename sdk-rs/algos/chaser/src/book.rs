@@ -180,6 +180,12 @@ fn settled_refusal(error: &VenueError) -> Option<(&'static str, &'static str)> {
     }
 }
 
+fn post_only_reject(order: &Order) -> bool {
+    order.status == OrderStatus::Canceled
+        && order.extra.as_ref().and_then(|extra| extra.reject_reason)
+            == Some(RejectReason::PostOnly)
+}
+
 fn cancel_retryable(error: &VenueError) -> bool {
     matches!(
         error.kind,
@@ -819,6 +825,7 @@ impl ChaserBook {
         );
         let ids = self.try_place_orders(&chase).await;
         self.set_current(&chase, ids);
+        self.observe_ended(&chase);
         if chase.current().is_empty() {
             if !chase.is_stopped() {
                 self.warn(&format!(
@@ -982,13 +989,24 @@ impl ChaserBook {
         }
     }
 
+    /// A part already finished when its placement returns can drop from the store
+    /// before the orders watcher reads it: its fill comes off now.
+    fn observe_ended(&self, chase: &Chase) {
+        let ever = chase.ever();
+        let store = self.store();
+        for order in store.orders.iter().filter(|order| {
+            ever.contains(&order.id)
+                && matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+                && !post_only_reject(order)
+        }) {
+            chase.subtract_filled_size(order);
+        }
+    }
+
     /// Returns true when the chase is over (all filled or stopped).
     fn apply_order_fill_state(&self, chase: &Chase, orders: &[Order]) -> bool {
         for order in orders {
-            let post_only_reject = order.status == OrderStatus::Canceled
-                && order.extra.as_ref().and_then(|extra| extra.reject_reason)
-                    == Some(RejectReason::PostOnly);
-            if !post_only_reject {
+            if !post_only_reject(order) {
                 chase.subtract_filled_size(order);
             }
         }
@@ -1125,7 +1143,7 @@ impl ChaserBook {
         to_cancel.extend(chase.current().into_iter().filter(|id| {
             self.store().order(id).is_none()
                 && !self.known_closed(chase, id)
-                && !chase.fully_filled(id)
+                && !chase.fully_filled(id, None)
         }));
         if !to_cancel.is_empty() {
             self.log(chase, "cancelling orders");
@@ -1256,6 +1274,7 @@ impl ChaserBook {
         }
         let ids = self.try_place_orders(chase).await;
         self.set_current(chase, ids);
+        self.observe_ended(chase);
         if chase.is_stopped() {
             return Ok(());
         }
@@ -1367,6 +1386,20 @@ impl ChaserBook {
             filled.push((id.clone(), total));
         }
         Ok(filled)
+    }
+
+    /// The step, in placement units, that the venue rounds a placement to.
+    /// MEXC's `precision.amount` is `(contract_size * vol_unit).max(contract_size)` in
+    /// base units, so a step of one contract can hide a smaller `vol_unit`: that rounds nothing.
+    fn amount_step(&self, chase: &Chase) -> Option<f64> {
+        let store = self.store();
+        let market = store.markets.get(&chase.options.symbol)?;
+        if store.venue != "mexc" {
+            return Some(market.precision.amount);
+        }
+        let contracts =
+            market.precision.amount / market.contract_size.filter(|size| *size > 0.0)?;
+        (contracts > 1.0 + 1e-9).then_some(contracts)
     }
 
     fn base_per_placement_unit(&self, chase: &Chase) -> f64 {
@@ -1812,9 +1845,12 @@ impl ChaserBook {
             .await
             .ok()
             .and_then(|rows| rows.first().map(|(_, amount)| *amount));
-        // A refusal while the store still shows it open is said as such.
+        if let Some(filled) = filled {
+            chase.set_filled_amount(id, filled);
+        }
+        // A refusal is settled only by the venue, the store or fills covering the order.
         if let Some(error) = refusal
-            && !filled.is_some_and(|filled| filled > 0.0)
+            && !chase.fully_filled(id, self.amount_step(chase))
             && self.cancel_failed(chase, symbol, std::slice::from_ref(&id.to_owned()), error)
         {
             chase.note_order_may_be_open();
@@ -1822,10 +1858,7 @@ impl ChaserBook {
             return None;
         }
         let end = match filled {
-            Some(filled) if filled > 0.0 => {
-                chase.set_filled_amount(id, filled);
-                Settled::Filled(filled)
-            }
+            Some(filled) if filled > 0.0 => Settled::Filled(filled),
             Some(_) => Settled::Cancelled(0.0),
             None => Settled::FillsUnread,
         };
@@ -1873,8 +1906,9 @@ impl ChaserBook {
         for (id, symbol, error) in chase.take_cancel_refused() {
             let order_filled = chase.filled_by(&id);
             // A refusal ends the order only if it says so; else fills covering it, or its row.
-            let ended =
-                venue_says_gone(&error) || chase.fully_filled(&id) || self.known_closed(chase, &id);
+            let ended = venue_says_gone(&error)
+                || chase.fully_filled(&id, self.amount_step(chase))
+                || self.known_closed(chase, &id);
             if order_filled > 0.0 && ended {
                 self.warn(&format!(
                     "Chaser stopped: {symbol} order {id} filled {order_filled} before its cancel got through"

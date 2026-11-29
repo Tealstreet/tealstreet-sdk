@@ -190,9 +190,12 @@ pub fn amend_refusal(
             venue,
         );
     };
+    // A close order closes the whole position; its amount is not the size sent.
+    if order.close == Some(true) {
+        return None;
+    }
     let market = store.market(&order.symbol)?;
     let closing = order.reduce_only
-        || order.close == Some(true)
         || matches!(
             order.kind,
             OrderType::StopLoss | OrderType::TakeProfit | OrderType::TrailingStopLoss
@@ -464,6 +467,15 @@ mod tests {
             amend(&plain, "1", None, 0.005).as_deref(),
             Some("Order size 0.005 BTC is below Bybit's minimum of 0.01 BTC.")
         );
+    }
+
+    #[test]
+    fn an_amend_of_a_stored_close_order_is_left_to_the_venue() {
+        let mut store = stored(OrderType::StopLoss, true);
+        let mut order = store.order("1").unwrap().clone();
+        order.close = Some(true);
+        store.upsert_order(order);
+        assert_eq!(amend(&store, "1", None, 0.0003), None);
     }
 
     #[test]

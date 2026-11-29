@@ -110,6 +110,10 @@ they override it:
 
 A symbol-routed amend (`AmendOrderWithSymbol`) of an order the Store has not seen
 uses the named market. Its kind is unknown there, so it is held to one step.
+- Binance futures (USD-M, PM, COIN-M) merge `LOT_SIZE` and `MARKET_LOT_SIZE`
+  minQty into `limits.amount.min`. `MARKET_LOT_SIZE` binds market orders only,
+  so other kinds are held to the stored `LOT_SIZE` minQty. Where that is
+  unknown, as on a frame-fed engine, they are held to the step.
 - Lighter market orders keep only the step check. Legacy TS exempts them
   (`lighter.exchange.ts:2540-2549`) because Lighter accepts them below its
   minimums.
@@ -117,7 +121,7 @@ uses the named market. Its kind is unknown there, so it is held to one step.
 Unknown markets, unusable steps and a zero size are left to the venue. A zero
 size means "the whole position" to a protective stop. A `close` order is also
 left to the venue: it closes the whole position (Binance `closePosition`), so
-its amount is not the size it sends.
+its amount is not the size it sends. This holds for its placement and its amends.
 
 Orders that can only reduce a position (`reduceOnly`, stop-loss,
 take-profit and trailing stops) are held to one amount step, not to the minimum.

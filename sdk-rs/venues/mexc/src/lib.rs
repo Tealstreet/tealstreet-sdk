@@ -8,6 +8,7 @@ mod identity;
 mod private_read;
 mod sign;
 mod trading;
+mod unknown_outcome;
 mod wire;
 use safe_cex_engine::Level;
 use safe_cex_engine::backoff::Backoff;
@@ -789,6 +790,9 @@ impl Venue for MexcFutures {
         _kind: safe_cex_engine::model::OrderType,
     ) -> safe_cex_engine::order_minimum::OrderMinimum {
         safe_cex_engine::order_minimum::OrderMinimum::scaled_to_contracts(market)
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_outcome::telemetry)
     }
     fn repair_subscription(
         &mut self,

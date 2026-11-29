@@ -9,6 +9,7 @@ pub use sign::dispatch as dispatch_signing;
 mod socket_codec;
 mod split_report;
 mod trading;
+mod unknown_outcome;
 mod wire;
 
 use safe_cex_engine::Level;
@@ -615,6 +616,10 @@ impl Venue for Woo {
     fn display_name(&self) -> Option<&str> {
         Some("WOO")
     }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_outcome::event)
+    }
+
     fn http_plans() -> bool {
         false
     }
