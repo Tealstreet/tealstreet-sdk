@@ -114,6 +114,75 @@ fn ambiguous_http_signature_response_never_resends_a_released_setting_write() {
     }
 }
 
+fn outcome_unknown_events(h: &Harness) -> Vec<&safe_cex_engine::LogEvent> {
+    h.notices
+        .iter()
+        .filter_map(|n| match n {
+            Notice::Event(event) if event.code == "order.outcome_unknown" => Some(event),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A released -1022 at HTTP 400 grants the leverage write one resend; when its signature
+/// is then refused, the engine journal alone seals it Unknown and reports it exactly once.
+#[test]
+fn a_refused_resend_signature_after_a_signature_rejection_reports_unknown_once() {
+    use safe_cex_engine::test_support::RefusingSigner;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for refused in [false, true] {
+        let (venue, inner, identities) = Options {
+            key: Some("replay-key".into()),
+            secret: Some("replay-secret".into()),
+            ..Options::default()
+        }
+        .build();
+        let refuse = Arc::new(AtomicBool::new(false));
+        let mut e = safe_cex_engine::test_support::seeded_engine(venue);
+        e.set_signer(Some(Arc::new(RefusingSigner {
+            inner,
+            refuse: refuse.clone(),
+        })))
+        .unwrap();
+        e.set_identities(identities).unwrap();
+        let mut h = Harness::from_engine(e);
+        h.command(leverage(8));
+        let first = h.take(Method::Post, "/fapi/v2/level_edit");
+        let request = first.id.0;
+        refuse.store(refused, Ordering::SeqCst);
+        h.reply_status(
+            first,
+            400,
+            r#"{"code":-1022,"msg":"Signature for this request is not valid."}"#,
+        );
+        if !refused {
+            // Control: the same answer grants and releases the one resend.
+            assert_eq!(level_edits(&h), 1, "the granted resend is released");
+            assert_eq!(terminals(&h, 8), 0, "the resend is still in flight");
+            assert!(outcome_unknown_events(&h).is_empty());
+            continue;
+        }
+        assert_eq!(level_edits(&h), 0, "the resend was refused unsigned");
+        assert_eq!(terminals(&h, 8), 1, "one terminal");
+        assert_eq!(
+            failure(&h, 8).expect("one terminal").outcome,
+            Some(Outcome::Unknown)
+        );
+        let events = outcome_unknown_events(&h);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let fields = &events[0].fields;
+        assert!(
+            fields.contains(&("request", request.to_string().into())),
+            "{fields:?}"
+        );
+        assert!(fields.contains(&("status", 400u16.into())), "{fields:?}");
+        h.now += 1_000.0;
+        h.elapse();
+        assert_eq!(outcome_unknown_events(&h).len(), 1, "reported exactly once");
+    }
+}
+
 /// Control 7: A parked command whose caller wait expires never writes: at its wake
 /// the expiry is its one NotSent terminal.
 #[test]
