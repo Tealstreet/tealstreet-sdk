@@ -203,3 +203,64 @@ mod tests {
         assert_eq!(store.update_ids.orders, 0);
     }
 }
+
+#[cfg(test)]
+mod review_b {
+    use super::*;
+
+    #[test]
+    fn a_flat_inverse_leg_without_a_ticker_is_not_a_change_on_every_read() {
+        use safe_cex_engine::model::{Limits, MinMax, PositionSide, Precision};
+        let mut engine = safe_cex_engine::Store::default();
+        engine.set_markets(vec![Market {
+            id: "BTCUSD_PERP".into(),
+            symbol: "BTCUSD_PERP".into(),
+            pretty_symbol: None,
+            base: "BTC".into(),
+            quote: "USD".into(),
+            active: true,
+            precision: Precision {
+                amount: 1.,
+                price: 0.1,
+            },
+            limits: Limits {
+                amount: MinMax { min: 1., max: 1e6 },
+                leverage: MinMax { min: 1., max: 125. },
+                price: None,
+            },
+            contract_size: Some(100.),
+            is_expiring: Some(false),
+            is_inverse: Some(true),
+            is_spot: Some(false),
+            is_perpetual: Some(true),
+            is_read_only: None,
+            taker_fee: None,
+            maker_fee: None,
+        }]);
+        // Binance COIN-M positionRisk keeps flat legs; no ticker has arrived yet.
+        engine.set_positions(vec![Position {
+            id: "BTCUSD_PERP-long".into(),
+            symbol: "BTCUSD_PERP".into(),
+            side: PositionSide::Long,
+            entry_price: 0.,
+            notional: 0.,
+            leverage: 20.,
+            margin_type: None,
+            position_mode: None,
+            unrealized_pnl: 0.,
+            realized_pnl: None,
+            contracts: 0.,
+            liquidation_price: 0.,
+            margin_size: Some(0.),
+            last_update: None,
+        }]);
+        let mut store = AlgoStore::default();
+        apply(&mut store, project(&engine), Vec::new(), false);
+        let change = apply(&mut store, project(&engine), Vec::new(), false);
+        assert!(
+            !change.positions,
+            "an unchanged read woke every algo subscriber"
+        );
+        assert_eq!(store.update_ids.positions, 1);
+    }
+}

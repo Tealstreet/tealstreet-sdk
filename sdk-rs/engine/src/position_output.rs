@@ -80,7 +80,8 @@ pub(crate) fn unrealized_pnl(
 ) -> f64 {
     let coin = market.is_some_and(|m| m.is_inverse == Some(true))
         && native_extras(position, market, units)[1].is_some();
-    if !coin {
+    // Zero coin is zero quote: a flat leg needs no price, which it may not have yet.
+    if !coin || position.unrealized_pnl == 0.0 {
         return position.unrealized_pnl;
     }
     if position.notional.is_finite() && position.contracts != 0.0 {
