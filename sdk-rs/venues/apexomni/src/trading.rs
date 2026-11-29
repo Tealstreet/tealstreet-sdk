@@ -1356,7 +1356,7 @@ impl ApexOmni {
             Err((Pending::Trade(delivery), error)) => {
                 self.trading_failed(cx, delivery, error.venue_error());
             }
-            Err(_) => unreachable!(),
+            Err(_) => {}
         }
     }
 
