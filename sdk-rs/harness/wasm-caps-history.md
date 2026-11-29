@@ -2204,8 +2204,8 @@ failed on the same cap), so the combined cap is `nextWasmCap` over the size its
 - a refused stop cancel settles only on terminal evidence, with fills compared
   against the placement rounded to its placement-unit step (MEXC by contract).
 
-That adds about 1.3 KB per family. bitget now measures 1333 B over its ceiling.
-Every other family passes under its current cap. Rule-17 raise per
+bitget now measures 1333 B over its ceiling; every other family passes under
+its current cap. Rule-17 raise per
 `harness/CLAUDE.md`, generated with `update-wasm-caps.mjs` from PR run
 46220459883 (sealed source `f571f5c9dc552649b8e4234c5afd466777136222`, the merge
 of PR head `bb06332da6934a91949e3ff9f0c3caa3f8834350` into master
