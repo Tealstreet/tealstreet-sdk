@@ -450,3 +450,11 @@ fn frame_fed_and_streamed_engine_unknowns_emit_once() {
         }
     }
 }
+
+#[test]
+fn trade_dispatch_has_no_panic_arm() {
+    assert!(
+        !include_str!("../src/trading.rs")
+            .contains("unreachable!(\"a trade request retains its pending value\")")
+    );
+}
