@@ -621,19 +621,29 @@ const httpTransport = (
   // own backoff retries there instead of re-failing direct until startup times out. Signed
   // requests keep the route the user chose; their egress IP may be what the key vouches for.
   let directFailed = false;
+  // The two proxies fail separately: a network failure on the public proxy hands the
+  // next read to the exchange proxy, and any failure there hands it back.
+  let publicProxyFailed = false;
   let directProxyRouting: ResolvedRouting | undefined;
   const directFailoverEligible = (request: Request, intent?: CredentialIntent): boolean =>
     !adapter && publicPrefix === undefined && intent === 'public' && isGet(request.method);
+  const exchangeProxyRoute = (request: Request, intent?: CredentialIntent): RestTransport | undefined => {
+    directProxyRouting ??= resolved(exchange, proxyOptions, provider).restRouting;
+    const route = restRoute(provider, exchange, proxyOptions, directProxyRouting, request, transport.serverHeaders, intent);
+    return route.proxied && proxyFleetForwards(request.url) ? route : undefined;
+  };
   const directProxyRoute = (request: Request, intent?: CredentialIntent): RestTransport | undefined => {
     if (!directFailed || !directFailoverEligible(request, intent)) return undefined;
     // The public proxy needs no proxy token, which a signed-out visitor cannot get (EH5),
     // and keeps public weight off the trading fleet's IPs; other hosts keep the exchange proxy.
     const publicProxy = provider.publicCorsProxy();
-    if (publicProxy && readsViaPublicProxy(exchange, request.url))
-      return { baseURL: `${publicProxy}/${request.url}`, proxied: false };
-    directProxyRouting ??= resolved(exchange, proxyOptions, provider).restRouting;
-    const route = restRoute(provider, exchange, proxyOptions, directProxyRouting, request, transport.serverHeaders, intent);
-    return route.proxied && proxyFleetForwards(request.url) ? route : undefined;
+    if (!publicProxy || !readsViaPublicProxy(exchange, request.url)) return exchangeProxyRoute(request, intent);
+    return (
+      (publicProxyFailed ? exchangeProxyRoute(request, intent) : undefined) ?? {
+        baseURL: `${publicProxy}/${request.url}`,
+        proxied: false,
+      }
+    );
   };
   // Multi-tenant hosts bind proxy tokens to the account's async context. Engine
   // requests start from timers, sockets and shared public feeds, so keep the
@@ -1240,9 +1250,20 @@ const httpTransport = (
                         proxyAuthorization?.failed(
                           relayFailed(exchange, error instanceof Error ? error : new Error(String(error))),
                         );
+                      if (!calledOff && failoverRoute && directFailoverEligible(request, intent)) {
+                        if (failoverRoute.proxied) publicProxyFailed = false;
+                        else if (isFetchNetworkFailure(error)) publicProxyFailed = true;
+                      }
                       if (!calledOff && isFetchNetworkFailure(error) && directFailoverEligible(request, intent)) {
-                        if (failoverRoute) proxyAuthorization?.failed(directUnreachable(exchange, true));
-                        else if (!route.proxied && target === request.url && !directFailed) {
+                        if (failoverRoute) {
+                          let exchangeProxyNext = false;
+                          try {
+                            exchangeProxyNext = !failoverRoute.proxied && Boolean(exchangeProxyRoute(request, intent));
+                          } catch {
+                            exchangeProxyNext = false;
+                          }
+                          if (!exchangeProxyNext) proxyAuthorization?.failed(directUnreachable(exchange, true));
+                        } else if (!route.proxied && target === request.url && !directFailed) {
                           directFailed = true;
                           try {
                             if (!directProxyRoute(request, intent))
