@@ -594,7 +594,8 @@ impl Kucoin {
             Err((Pending::Protective(pending), error)) => {
                 self.protective_failed(cx, pending, error.venue_error());
             }
-            Err(_) => unreachable!(),
+            // As before this hook: any other returned Pending is not this run's.
+            Err(_) => {}
         }
     }
     pub(crate) fn protective_veto(
