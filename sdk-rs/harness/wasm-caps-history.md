@@ -2290,3 +2290,16 @@ size. No family measures over its ceiling in that run; every family keeps its ca
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18188948 | 18198528 | 18199552 |
+
+## 2026-11-29 — #3872 merged after #3871 raises the combined cap
+
+With #3871 merged to master (`c4123577`), #3872's merge `cc095ebeb696` adds both
+PRs' telemetry to one package. Rust SDK run 46250853911 at that head fails
+`replay combined consumers` (job 141308927085): `combined wasm 18204574 exceeds
+18199552 bytes`. A combined package over its cap is not uploaded, so this rule-17
+raise is `planWasmCaps` from `update-wasm-caps.mjs` over that logged size; every
+family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18204574 | 18199552 | 18214912 |
