@@ -680,6 +680,38 @@ fn a_failed_command_keeps_its_kind_for_the_chaser() {
     assert_eq!(settled.message, "HTTP transport request failed");
 }
 
+/// A TWAP names only the slices a batch cancel left open, from the per-element results.
+#[test]
+fn a_failed_batch_keeps_its_per_element_results_for_the_twap() {
+    use safe_cex_engine::write_plan::{
+        AppliedEffect, Element, ElementOutcome, ElementOutcomes, ElementResult,
+    };
+    let element = |index| Element {
+        index,
+        client_order_id: None,
+        role: None,
+    };
+    let elements = ElementOutcomes(vec![
+        ElementOutcome {
+            element: element(0),
+            result: ElementResult::Applied {
+                effect: AppliedEffect::Cancel,
+                target_order_id: Some("order-a".into()),
+                position_key: None,
+            },
+        },
+        ElementOutcome {
+            element: element(1),
+            result: ElementResult::NotSent { error: None },
+        },
+    ]);
+    let mut error = VenueError::new("order-b was refused");
+    error.outcome = Some(safe_cex_engine::Outcome::Rejected);
+    error.elements = Some(Box::new(elements.clone()));
+    let settled = completion_error(&error);
+    assert_eq!(settled.elements.as_deref(), Some(&elements));
+}
+
 /// LOCAL, no STOP: a requote's cancel is lost to the outage, the order fills
 /// at the venue meanwhile, and the store has not caught up at the reconnect.
 #[test]

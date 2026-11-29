@@ -4671,6 +4671,12 @@ pub trait Venue {
     fn guard_order_mutations(&self) -> bool {
         false
     }
+    /// `on_command` answers `CancelOrdersWithSymbols`, planning or refusing it. A
+    /// venue that would drop it unanswered gets it refused before it takes a lock:
+    /// a dropped one held the order lock, blocking cancel-all until restart (#3850).
+    fn answers_cancel_with_symbols(&self) -> bool {
+        self.capabilities().cancel_with_symbols
+    }
     /// `guard_order_mutations` for one command, for a venue that serializes only
     /// the mutations whose own steps (such as a cancel-then-replace) must not overlap.
     fn guards_order_mutation(&self, _store: &Store, _command: &Command) -> bool {
@@ -6602,6 +6608,16 @@ impl<V: Venue> Engine<V> {
                 if self.venue.capabilities().account == AccountLookup::Unsupported =>
             {
                 cx.refuse_before_entry(command, UNSUPPORTED_VENUE_ACTION);
+            }
+            Event::Command(Command::CancelOrdersWithSymbols { command, .. })
+                if !self.venue.answers_cancel_with_symbols() =>
+            {
+                cx.refuse_before_entry(
+                    command,
+                    VenueError::new("symbol-routed cancellation is unsupported by this venue")
+                        .kind(ErrorKind::Unsupported)
+                        .outcome(crate::Outcome::NotSent),
+                );
             }
             Event::Command(Command::AmendOrderWithSymbol { command, .. })
                 if !self.venue.capabilities().amend_with_symbol =>
@@ -9153,6 +9169,9 @@ mod streaming_tests {
     }
 
     impl Venue for StreamVenue {
+        fn answers_cancel_with_symbols(&self) -> bool {
+            true
+        }
         fn guard_pending_placements(&self) -> bool {
             self.scoped
         }

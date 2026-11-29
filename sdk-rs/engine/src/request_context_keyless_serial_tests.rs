@@ -202,6 +202,9 @@ mod keyless_serial {
         }
     }
     impl Venue for Probe {
+        fn answers_cancel_with_symbols(&self) -> bool {
+            true
+        }
         fn http_mutation_barriers() -> bool {
             true
         }

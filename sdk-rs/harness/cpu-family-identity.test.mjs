@@ -7,6 +7,9 @@ import { expectedGateCases } from './ci-gate-suites.mjs';
 import { venueFamily } from '../hosts/wasm/js/venues.mjs';
 import { verifyGateSuite } from './verify-gates.mjs';
 import { PUBLIC_REPLAY_PAIRS, performanceFailures, performanceOrder } from './performance-policy.mjs';
+import { isolateGitEnvironment } from './git-fixture-isolation.mjs';
+
+isolateGitEnvironment();
 
 const A = 'a'.repeat(40), B = 'b'.repeat(40), TREE = 'c'.repeat(40);
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
