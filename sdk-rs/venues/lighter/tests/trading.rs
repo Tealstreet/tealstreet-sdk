@@ -2054,22 +2054,13 @@ fn unknown_exception_empty_hash(mut e: Engine<Lighter>, orders: Vec<PlaceOrderOp
             .iter()
             .any(|(key, value)| *key == "outcome" && value.as_str() == Some("unknown"))
     );
-    let report = event
-        .fields
-        .iter()
-        .find_map(|(key, value)| (*key == "journal").then(|| value.as_str()).flatten())
-        .expect("journal snapshot");
-    let decoded: Value = serde_json::from_str(report).unwrap();
-    // Pin the legacy Value encoding: sorted keys, compact arrays, and string indexes.
-    assert_eq!(
-        report,
-        format!(
-            r#"{{"notSent":{},"placed":{},"unknown":{}}}"#,
-            decoded["notSent"],
-            json!([accepted]),
-            json!(unknown_ids)
-        )
+    assert!(
+        event
+            .fields
+            .contains(&("placedOrderIds", accepted.clone().into())),
+        "{event:?}"
     );
+    assert!(!event.fields.iter().any(|(key, _)| *key == "journal"));
     assert_eq!(
         error.message,
         format!(
@@ -2078,10 +2069,6 @@ fn unknown_exception_empty_hash(mut e: Engine<Lighter>, orders: Vec<PlaceOrderOp
             json!([accepted])
         )
     );
-    let report = decoded;
-    assert_eq!(report["placed"], json!([accepted]));
-    assert_eq!(report["unknown"], json!(unknown_ids));
-    assert!(!report["notSent"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -2224,31 +2211,29 @@ fn unknown_exception_prior_group(observed: usize) {
         .expect("terminal Unknown");
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     assert!(error.message.contains(ENGINE_UNKNOWN_TEXT));
-    let journal = actions
+    let placed = actions
         .iter()
         .find_map(|a| match a {
-            Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => event
-                .fields
-                .iter()
-                .find_map(|(key, value)| (*key == "journal").then(|| value.as_str()).flatten()),
+            Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
+                event.fields.iter().find_map(|(key, value)| {
+                    (*key == "placedOrderIds").then(|| value.as_str()).flatten()
+                })
+            }
             _ => None,
         })
-        .expect("journal");
-    let journal: Value = serde_json::from_str(journal).unwrap();
-    assert_eq!(journal["placed"], json!(group_ids[..observed]), "{error:?}");
-    assert_eq!(journal["unknown"], json!(unknown), "{error:?}");
-    assert_eq!(journal["notSent"].as_array().unwrap().len(), 1);
+        .expect("Unknown telemetry");
+    assert_eq!(placed, group_ids[..observed].join(","), "{error:?}");
     assert!(
         error
             .message
-            .contains(&format!("unknown order indexes: {}", journal["unknown"]))
+            .contains(&format!("unknown order indexes: {}", json!(unknown)))
     );
     if observed == 0 {
         assert!(!error.message.contains("previously placed"), "{error:?}");
     } else {
         assert!(error.message.contains(&format!(
             "previously placed order indexes: {}",
-            journal["placed"]
+            json!(group_ids[..observed])
         )));
     }
 }

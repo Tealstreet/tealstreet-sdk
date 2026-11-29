@@ -323,19 +323,18 @@ fn a_grouped_placement_settles_unknown_at_once_without_a_stream() {
             if error.outcome == Some(Outcome::Unknown) && error.message.contains(ENGINE_UNKNOWN_TEXT) && !error.message.contains("previously placed") && error.venue_message.as_deref().is_some_and(|text| text.contains("cannot confirm its legs"))),
         "{out:?}"
     );
-    let journal = out
+    let placed = out
         .iter()
         .find_map(|a| match a {
-            Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => event
-                .fields
-                .iter()
-                .find_map(|(key, value)| (*key == "journal").then(|| value.as_str()).flatten()),
+            Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
+                event.fields.iter().find_map(|(key, value)| {
+                    (*key == "placedOrderIds").then(|| value.as_str()).flatten()
+                })
+            }
             _ => None,
         })
-        .expect("group Unknown journal");
-    let journal: serde_json::Value = serde_json::from_str(journal).unwrap();
-    assert_eq!(journal["unknown"].as_array().unwrap().len(), 3);
-    assert!(journal["placed"].as_array().unwrap().is_empty());
+        .expect("group Unknown telemetry");
+    assert!(placed.is_empty());
     let later = run(&mut e, &mut timers, NOW + 300_000.0);
     assert!(http(&later).is_empty(), "no re-send or read: {later:?}");
 }
