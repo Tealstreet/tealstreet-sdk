@@ -328,9 +328,6 @@ struct Planned {
 #[derive(Default)]
 struct Job {
     telemetry_source: Option<(safe_cex_engine::RequestId, Option<u16>)>,
-    /// A released write refused with a granted resend, and its reply status.
-    /// The engine journal makes a resend that then fails NotSent Unknown.
-    resent_refusal: Option<(safe_cex_engine::RequestId, u16)>,
     plan: Option<Plan>,
     /// The next serial call's slot, from admission or the last continuation.
     slot: Option<Slot>,
@@ -570,15 +567,6 @@ impl AsterDex {
     ) {
         if let Some(job) = self.trading.jobs.get_mut(&command) {
             job.telemetry_source = Some((request, None));
-        }
-    }
-    /// A released write refused with a granted resend: the request layer
-    /// handles its reply, so the trade codec never records its status.
-    pub(crate) fn record_resent_refusal(&mut self, command: CommandId, status: u16) {
-        if let Some(job) = self.trading.jobs.get_mut(&command)
-            && let Some((request, _)) = job.telemetry_source
-        {
-            job.resent_refusal = Some((request, status));
         }
     }
 
@@ -1072,14 +1060,9 @@ impl AsterDex {
                 let error = job.failure(error);
                 // Transport loss is published by the engine hook. Native
                 // decoded Unknowns reach this terminal path with an HTTP status.
-                let source = match job.telemetry_source {
-                    Some((request, Some(status))) if error.outcome == Some(Outcome::Unknown) => {
-                        Some((request, status))
-                    }
-                    _ if error.outcome == Some(Outcome::NotSent) => job.resent_refusal,
-                    _ => None,
-                };
-                if let Some((request, status)) = source {
+                if error.outcome == Some(Outcome::Unknown)
+                    && let Some((request, Some(status))) = job.telemetry_source
+                {
                     let event = crate::telemetry::unknown(&safe_cex_engine::EngineUnknownOutcome {
                         now: cx.now,
                         command: id,
@@ -1113,10 +1096,6 @@ impl AsterDex {
             && let Some((_, status)) = &mut job.telemetry_source
         {
             *status = response.as_ref().ok().map(|response| response.status);
-            // An answered resend is its own source from here on.
-            if status.is_some() {
-                job.resent_refusal = None;
-            }
         }
         let root = request.root.clone();
         let plan = request.plan.clone();

@@ -555,7 +555,6 @@ impl AsterDex {
                     && let Some((plan, slot)) = trade.plan()
                     && let Ok(next) = cx.plan_resend_context(plan, slot, leg, grant)
                 {
-                    self.record_resent_refusal(trade.command(), reply.status);
                     request.read = Some(next);
                     request.reset();
                     request.signature_retried = true;
