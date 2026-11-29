@@ -542,7 +542,8 @@ end) is settled by no one and holds the entry to its expiry: bare clients may
 receive an end more than once within 30 min, never zero times. An outcome names at
 most 256 owed devices (`OWED_DEVICES`); past that the oldest device already sent it
 is evicted, and the eviction holds the entry to its expiry too, as does any
-`Devices` cap dropping a record or a bare departure within the TTL. The departure
+`Devices` cap dropping a record or a bare departure within the TTL, or within the
+TTL after a socket whose record a cap dropped was last seen holding. The departure
 record costs about 1 KB per account (64 instants), bounded by the TTL. Entries are freed with the algo host; a
 dispose or router fence moves the still-owed ones into the next init's notice.
 Replay is in memory: a box restart or drain loses it, as does a lease that moves the

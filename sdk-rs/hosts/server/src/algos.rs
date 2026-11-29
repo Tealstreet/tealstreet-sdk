@@ -303,6 +303,9 @@ const KNOWN_DEVICES: usize = 64;
 const HEARD_DEVICES: usize = 256;
 /// Devices an outcome is owed to by name; past this, debts wait as a count.
 const OWED_DEVICES: usize = 256;
+/// Sockets remembered as evicted from `Devices` while holding, before any holder
+/// in no record counts.
+const UNRECORDED_SOCKETS: usize = 256;
 /// Sockets remembered per device, and sends kept per owed device: its latest.
 const DEVICE_SOCKETS: usize = 4;
 /// How often the devices holding the account are marked as holding it, so one
@@ -445,6 +448,11 @@ struct Devices {
     /// When a cap last dropped a record or departure: a later end may be owed to a
     /// device the account no longer knows, so it is held to its expiry.
     overflowed_at: Option<Instant>,
+    /// Sockets whose record a cap dropped while they held: they can leave unseen,
+    /// so while any still holds, later ends are held as overflowed.
+    unrecorded: VecDeque<u64>,
+    /// More sockets dropped than `unrecorded` keeps: any holder in no record counts.
+    unrecorded_overflow: bool,
 }
 
 impl Devices {
@@ -475,6 +483,13 @@ impl Devices {
                         self.depart_bare(now);
                     }
                     self.overflowed_at = Some(now);
+                    for (socket, _) in dropped.sockets {
+                        if self.unrecorded.len() == UNRECORDED_SOCKETS {
+                            self.unrecorded.pop_front();
+                            self.unrecorded_overflow = true;
+                        }
+                        self.unrecorded.push_back(socket);
+                    }
                 }
                 self.known.push_back(KnownDevice {
                     device: device.clone(),
@@ -484,6 +499,7 @@ impl Devices {
                 self.known.back_mut().expect("just pushed")
             }
         };
+        self.unrecorded.retain(|unrecorded| *unrecorded != socket);
         known.sockets.retain(|(held, _)| *held != socket);
         if known.sockets.len() == DEVICE_SOCKETS {
             known.sockets.pop_front();
@@ -517,6 +533,19 @@ impl Devices {
         });
         for _ in 0..departed {
             self.depart_bare(now);
+        }
+        // A holder whose record a cap dropped can leave unseen: hold later ends until
+        // 30 min after it was last seen holding.
+        self.unrecorded.retain(|socket| live.contains(socket));
+        let recorded = |socket: &u64| {
+            self.known
+                .iter()
+                .any(|known| known.sockets.iter().any(|(held, _)| held == socket))
+        };
+        let untracked = self.unrecorded_overflow && live.iter().any(|socket| !recorded(socket));
+        self.unrecorded_overflow = untracked;
+        if !self.unrecorded.is_empty() || untracked {
+            self.overflowed_at = Some(now);
         }
         self.bare_left
             .retain(|left| now.saturating_duration_since(*left) < UNHEARD_TTL);
@@ -579,8 +608,9 @@ struct Owed {
 ///   debt could lose it. It holds the entry to its expiry, so a bare client may be
 ///   told it more than once within 30 min, never zero times.
 /// - `evicted`: a named device dropped past `OWED_DEVICES`, or a `Devices` cap
-///   that dropped a record or departure within the TTL. Nobody: it holds the
-///   entry to its expiry, so the device is replayed it whenever it returns.
+///   that dropped a record or departure, or a holder seen with no record, within
+///   the TTL. Nobody: it holds the entry to its expiry, so the device is replayed
+///   it whenever it returns.
 ///
 /// Named devices settle precisely; only the unrecordable is held to expiry.
 struct Unheard {
@@ -2485,6 +2515,16 @@ mod tests {
         devices.held(&live, at);
         let end = at + Duration::from_secs(1);
         assert!(devices.bare_departed() > 0 || devices.overflowed(end));
+    }
+
+    /// A holder whose join has not been read yet is in no record, but no cap
+    /// dropped it: it must not hold every end for 30 min after the account starts.
+    #[test]
+    fn a_holder_not_yet_joined_is_no_overflow() {
+        let now = Instant::now();
+        let mut devices = Devices::default();
+        devices.held(&[5], now);
+        assert!(!devices.overflowed(now));
     }
 
     /// The same for a registration evicted while it holds: once it leaves it is in
