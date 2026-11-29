@@ -140,15 +140,23 @@ fn nx_field_rules_bound_lists_and_exclude_signed_material() {
             })
             .collect(),
     )));
+    // Partial IDs feed placedOrderIds only for an error without element rows.
+    let rowless = |error: &VenueError| VenueError {
+        elements: None,
+        ..error.clone()
+    };
     for request in [0, u64::MAX] {
         let event = event(&error, Some(503), request);
         schema(&event);
-        assert_eq!(
-            field(&event, "placedOrderIds"),
-            (0..16).map(|n| n.to_string()).collect::<Vec<_>>().join(",")
-        );
+        assert_eq!(field(&event, "placedOrderIds"), "");
         assert_eq!(
             field(&event, "unknownIndices"),
+            (0..16).map(|n| n.to_string()).collect::<Vec<_>>().join(",")
+        );
+        let event = crate::event(&rowless(&error), Some(503), request);
+        schema(&event);
+        assert_eq!(
+            field(&event, "placedOrderIds"),
             (0..16).map(|n| n.to_string()).collect::<Vec<_>>().join(",")
         );
     }
@@ -161,10 +169,12 @@ fn nx_field_rules_bound_lists_and_exclude_signed_material() {
         .retain(|row| row.element.index >= 65535);
     let projected = event(&error, None, 1);
     schema(&projected);
-    assert_eq!(field(&projected, "placedOrderIds"), "1".repeat(32));
     assert_eq!(field(&projected, "unknownIndices"), "65535");
+    let projected = event(&rowless(&error), None, 1);
+    schema(&projected);
+    assert_eq!(field(&projected, "placedOrderIds"), "1".repeat(32));
     error.partial.as_mut().unwrap().order_ids = vec!["1".repeat(32); 16];
-    let projected = event(&error, None, 1);
+    let projected = event(&rowless(&error), None, 1);
     schema(&projected);
     assert_eq!(field(&projected, "placedOrderIds").split(',').count(), 15);
     assert!(field(&projected, "placedOrderIds").len() <= safe_cex_engine::log::MAX_LOG_BYTES);

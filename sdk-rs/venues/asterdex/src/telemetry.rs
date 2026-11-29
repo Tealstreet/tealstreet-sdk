@@ -8,23 +8,24 @@ pub(crate) fn unknown(source: &EngineUnknownOutcome<'_>) -> LogEvent {
         ..
     } = source;
     let mut placed = String::new();
-    // Native decoded failures precede engine sealing, which adds aggregate IDs.
+    // Placed rows exclude applied cancel targets, which the engine's aggregate
+    // partial IDs include; only an error without rows reads its partial IDs.
     let ids = source
         .error
-        .partial
+        .elements
         .iter()
-        .flat_map(|partial| &partial.order_ids)
+        .flat_map(|elements| elements.iter())
+        .flat_map(|row| match &row.result {
+            ElementResult::Placed { order_ids } => order_ids.as_slice(),
+            _ => &[],
+        })
         .chain(
             source
                 .error
-                .elements
+                .partial
                 .iter()
-                .filter(|_| source.error.partial.is_none())
-                .flat_map(|elements| elements.iter())
-                .flat_map(|row| match &row.result {
-                    ElementResult::Placed { order_ids } => order_ids.as_slice(),
-                    _ => &[],
-                }),
+                .filter(|_| source.error.elements.is_none())
+                .flat_map(|partial| &partial.order_ids),
         );
     for id in ids
         .filter(|id| (1..=32).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit()))
