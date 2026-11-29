@@ -2923,6 +2923,13 @@ impl BybitLinear {
 }
 
 impl Venue for BybitLinear {
+    fn display_name(&self) -> Option<&str> {
+        Some(if self.variant.is_hyro() {
+            "HyroTrader"
+        } else {
+            "Bybit"
+        })
+    }
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
         true

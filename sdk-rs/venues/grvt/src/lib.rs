@@ -868,6 +868,9 @@ impl Grvt {
     }
 }
 impl Venue for Grvt {
+    fn display_name(&self) -> Option<&str> {
+        Some("GRVT")
+    }
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(unknown_telemetry::engine)
     }

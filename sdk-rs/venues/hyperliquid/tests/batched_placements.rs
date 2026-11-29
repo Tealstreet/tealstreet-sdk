@@ -375,3 +375,27 @@ fn an_unproven_row_is_unknown_and_keeps_its_siblings_acknowledged() {
         }
     }
 }
+
+/// A size that rounds below one szDecimals step (0.00001 BTC) is refused before
+/// signing; Hyperliquid's $10 minimum value is not in the Market and stays with
+/// the venue.
+#[test]
+fn a_size_rounding_below_one_step_is_refused_before_any_write() {
+    let mut order = limit("BTC-PERP", "buy", 50.);
+    order.amount = 0.000004;
+    let trace = drive(vec![order], |_, action| resting_all(action, 1001));
+    assert!(trace.writes.is_empty(), "nothing signed or sent");
+    let error = trace.failed.expect("refused");
+    assert_eq!(
+        error["message"],
+        "Order size 0.000004 BTC is below Hyperliquid's minimum of 0.00001 BTC."
+    );
+    assert_eq!(error["kind"], "invalidInput");
+    assert_eq!(error["outcome"], "notSent");
+
+    let mut order = limit("BTC-PERP", "buy", 50.);
+    order.amount = 0.000006;
+    let trace = drive(vec![order], |_, action| resting_all(action, 1001));
+    assert_eq!(trace.writes.len(), 1, "rounds up to one step and is sent");
+    assert_eq!(trace.writes[0]["orders"][0]["s"], "0.00001");
+}

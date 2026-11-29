@@ -330,6 +330,9 @@ enum CancelProof {
 pub struct TradingState {
     /// MIN_NOTIONAL by symbol. Market limits carry no value minimum.
     pub(crate) min_notional: HashMap<String, f64>,
+    /// Futures LOT_SIZE minQty by symbol: market limits merge it with MARKET_LOT_SIZE,
+    /// which binds market orders only.
+    pub(crate) lot_minimum: HashMap<String, f64>,
     jobs: HashMap<CommandId, Job>,
     /// While an amendment plans its replacement: the original row's hedge side.
     amended_position_side: Option<&'static str>,

@@ -742,6 +742,9 @@ impl TxFlow {
     }
 }
 impl Venue for TxFlow {
+    fn display_name(&self) -> Option<&str> {
+        Some("TxFlow")
+    }
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(unknown_outcome::engine_unknown_telemetry)
     }

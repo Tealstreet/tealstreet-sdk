@@ -766,6 +766,20 @@ fn valid_level(price: f64, size: f64) -> bool {
     (0.0..=1.0).contains(&price) && size >= 0.0
 }
 impl Venue for Polymarket {
+    fn display_name(&self) -> Option<&str> {
+        Some("Polymarket")
+    }
+    // `precision.amount` counts decimal places (2, as in polymarket.exchange.ts:433), not a step.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            step: 10f64.powi(-(market.precision.amount.trunc() as i32)),
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(telemetry::engine_unknown)
     }

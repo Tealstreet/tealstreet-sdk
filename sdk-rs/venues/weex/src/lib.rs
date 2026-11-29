@@ -748,6 +748,9 @@ fn interval(i: Interval, stream: bool) -> bool {
     matches!(i, M1 | M5 | M15 | M30 | H1 | H4 | H12 | D1 | W1) || (stream && matches!(i, H2 | H6))
 }
 impl Venue for WeexFutures {
+    fn display_name(&self) -> Option<&str> {
+        Some("WEEX")
+    }
     fn observe_unproven_http_response(
         &mut self,
         now: f64,

@@ -205,6 +205,9 @@ impl ApexOmni {
 }
 
 impl Venue for ApexOmni {
+    fn display_name(&self) -> Option<&str> {
+        Some("ApeX")
+    }
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(unknown_outcome::telemetry)
     }

@@ -466,6 +466,9 @@ fn apply(book: &mut Book, d: Depth) {
     }
 }
 impl Venue for PhemexPerpetuals {
+    fn display_name(&self) -> Option<&str> {
+        Some("Phemex")
+    }
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(unknown_outcome::engine_event)
     }
