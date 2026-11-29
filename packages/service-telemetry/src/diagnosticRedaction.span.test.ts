@@ -50,3 +50,22 @@ describe('credential roles in free text scrub only their span', () => {
     });
   });
 });
+
+// Review B on SDK #3879: the URL pass scrubbed the label's own value first, so the
+// prefix no longer read as a role and the JSON record after it was copied.
+describe('a credential role in a prefix drops the JSON record after it', () => {
+  it.each([
+    `session: abc["${CANARY}"]`,
+    `op: auth apiKey: x args: ["${CANARY}"]`,
+    `token: [REDACTED]["${CANARY}"]`,
+    `session: [REDACTED]{"0":"${CANARY}"}`,
+  ])('%s', (input) => {
+    const output = redactDiagnosticData(input);
+    expect(output).not.toContain(CANARY);
+    expect(output).toContain('[REDACTED]');
+  });
+
+  it('keeps a record whose prefix carries no role', () => {
+    expect(redactDiagnosticData('request failed {"status":503}')).toBe('request failed {"status":503}');
+  });
+});

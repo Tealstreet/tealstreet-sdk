@@ -46,7 +46,8 @@ type CredentialRole = { start: number; label: string };
 
 // Earliest credential role in free text. Its value boundary is ambiguous, so
 // everything from it to the end is the sensitive span (TEALSTREET-NEXT-E48).
-const findCredentialRole = (value: string): CredentialRole | undefined => {
+// Before a JSON record a label counts even when its own value is a marker.
+const findCredentialRole = (value: string, beforeRecord = false): CredentialRole | undefined => {
   let role: CredentialRole | undefined;
   const consider = (start: number | undefined, label = '') => {
     if (start !== undefined && (!role || start < role.start)) role = { start, label };
@@ -56,7 +57,11 @@ const findCredentialRole = (value: string): CredentialRole | undefined => {
   }
   for (const match of value.matchAll(/(?<![A-Za-z0-9_.-])["']?([A-Za-z0-9_.-]+)["']?\s*[:=]/g)) {
     if (match.index === undefined) continue;
-    if (isCredentialKey(match[1]) && !/^[\s"']*\[REDACTED\]/i.test(value.slice(match.index + match[0].length)))
+    if (
+      isCredentialKey(match[1]) &&
+      // A marker is the label's whole value only when no record is glued to it.
+      (beforeRecord || !/^[\s"']*\[REDACTED\](?![\s"']*[[{])/i.test(value.slice(match.index + match[0].length)))
+    )
       consider(match.index, isRetainableLabel(match[0]) ? `${match[0]} ` : '');
   }
   const args = value.search(/(?:args|params)["']?\s*[:=]/i);
@@ -263,8 +268,8 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
   const sanitizeText = (value: string): string =>
     scrubUrlUserinfo(value).replace(/\beyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)*/g, '[REDACTED]');
   // Keep the text before a credential role; drop the role's value and everything after it.
-  const scrubCredentialTail = (safe: string): string | undefined => {
-    const role = findCredentialRole(safe);
+  const scrubCredentialTail = (safe: string, beforeRecord = false): string | undefined => {
+    const role = findCredentialRole(safe, beforeRecord);
     if (!role) return undefined;
     return `${redactValueShapes(redactEncodedCredentials(safe.slice(0, role.start) + role.label))}[REDACTED]`;
   };
@@ -278,10 +283,13 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
         const parsed: unknown = JSON.parse(candidate.slice(start));
         if (parsed && typeof parsed === 'object') {
           inspectParsers(parsed);
-          const prefix = sanitizeText(candidate.slice(0, start));
+          const rawPrefix = candidate.slice(0, start);
+          const prefix = sanitizeText(rawPrefix);
           if (isParserProjection(value) || isParserProjection(prefix)) return '[REDACTED]';
-          const scrubbedPrefix = scrubCredentialTail(prefix);
+          // A role in the prefix drops the record, even one the URL pass already scrubbed.
+          const scrubbedPrefix = scrubCredentialTail(prefix, true);
           if (scrubbedPrefix !== undefined) return scrubbedPrefix;
+          if (findCredentialRole(rawPrefix, true)) return redactValueShapes(redactEncodedCredentials(prefix));
           return redactValueShapes(redactEncodedCredentials(prefix)) + JSON.stringify(visit(parsed));
         }
       } catch {

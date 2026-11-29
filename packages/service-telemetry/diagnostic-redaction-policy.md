@@ -13,7 +13,10 @@ base64url runs of 32+ characters with at least 3 bits/character entropy. UUIDs,
 short IDs, numbers, symbols and prices remain useful context. Base64 decoding
 is bounded at four levels, 64 tokens and 4096 characters/token; mixed binary
 content never skips credential inspection. Valid prefixed JSON is copied and
-scrubbed; ambiguous credential text is discarded.
+scrubbed; ambiguous credential text is discarded from its credential role to the
+end (the span rule below). A role in the text before a JSON record drops the whole
+record, even when that role's own value is already a `[REDACTED]` marker; a marker
+is a label's complete value only when no record is glued to it.
 
 Absolute and scheme-relative URL userinfo and credential query values are
 scrubbed. Safe query context survives outside Sentry breadcrumb/exception and

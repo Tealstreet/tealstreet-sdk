@@ -100,7 +100,8 @@ const redactAssignments = (message: string): string => {
     const value = message.slice(start).match(/^("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,"'}&]+)/)?.[0];
     if (!value) continue;
     const quote = value[0] === '"' || value[0] === "'" ? value[0] : '';
-    if (!quote && !value.startsWith(REDACTED)) return cutTail();
+    // Only an exact marker is already redacted; `[REDACTED][…` still carries a record.
+    if (!quote && value !== REDACTED) return cutTail();
     output += message.slice(cursor, start) + quote + REDACTED + quote;
     cursor = keys.lastIndex = start + value.length;
   }

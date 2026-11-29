@@ -48,3 +48,13 @@ describe('worker credential roles scrub only their span', () => {
     expect(output).toContain('Exchange Error: apiKey: [REDACTED]');
   });
 });
+
+describe('a labelled marker before a JSON record', () => {
+  it.each([`token: [REDACTED]["${CANARY}"]`, `apiKey=[REDACTED]{"0":"${CANARY}"}`])('drops the record in %s', (input) => {
+    expect(redactDiagnosticData(input)).not.toContain(CANARY);
+  });
+
+  it('keeps a record whose prefix carries no role', () => {
+    expect(redactDiagnosticData('request failed {"status":503}')).toBe('request failed {"status":503}');
+  });
+});

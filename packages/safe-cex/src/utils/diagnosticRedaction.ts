@@ -26,7 +26,10 @@ const isCredentialHeaderTuple = (value: unknown): boolean =>
 /** Detached diagnostic copy. Never mutate the message still needed by trading. */
 export function redactDiagnosticData<T>(input: T): T {
   const seen = new WeakMap<object, unknown>();
-  const text = (value: string): string => {
+  const text = (value: string): string => scrub(value).value;
+  // `cut` reports a credential role, so a caller never infers one from the output text.
+  // Before a JSON record a role drops the record even when its own value is a marker.
+  const scrub = (value: string, beforeRecord = false): { value: string; cut: boolean } => {
     // Parse complete JSON before decoding escapes, including a log prefix.
     // Bound failed suffix probes so malformed diagnostics cannot cause quadratic work.
     for (const candidate of [value, stripDiagnosticUrlQueries(value)]) {
@@ -41,10 +44,10 @@ export function redactDiagnosticData<T>(input: T): T {
         }
         if (parsed && typeof parsed === 'object') {
           const prefix = candidate.slice(0, start.index);
-          const safePrefix = prefix ? text(prefix) : '';
+          const safePrefix = prefix ? scrub(prefix, true) : { value: '', cut: false };
           // A prefix can itself introduce positional auth values in the JSON suffix.
-          if (safePrefix.endsWith('[REDACTED]') && !prefix.endsWith('[REDACTED]')) return safePrefix;
-          return safePrefix + JSON.stringify(visit(parsed));
+          if (safePrefix.cut) return safePrefix;
+          return { value: safePrefix.value + JSON.stringify(visit(parsed)), cut: false };
         }
       }
     }
@@ -59,7 +62,7 @@ export function redactDiagnosticData<T>(input: T): T {
       keys.lastIndex--;
       const tail = safe.slice(match.index + match[0].length);
       const omitted = /^(?:"\[REDACTED\]"|'\[REDACTED\]'|\[REDACTED\])(?=$|[\s,}\]&;])/.test(tail);
-      if (isExchangeCredentialKey(match[1]) || (isCredentialKey(match[1]) && !omitted)) {
+      if (isExchangeCredentialKey(match[1]) || (isCredentialKey(match[1]) && (beforeRecord || !omitted))) {
         const label = match[0].search(/["']?[A-Za-z0-9_.-]+["']?\s*[:=]\s*$/);
         // A letters-only label cannot carry a high-entropy value, so it may stay as context.
         const retained = /^["']?[A-Za-z][A-Za-z._-]{0,31}["']?\s*[:=]\s*$/.test(match[0].slice(label));
@@ -80,7 +83,7 @@ export function redactDiagnosticData<T>(input: T): T {
         }
       }
     }
-    return cut === undefined ? safe : `${safe.slice(0, cut)}[REDACTED]`;
+    return cut === undefined ? { value: safe, cut: false } : { value: `${safe.slice(0, cut)}[REDACTED]`, cut: true };
   };
   const visit = (value: unknown): unknown => {
     if (typeof value === 'function') return '[function omitted]';
