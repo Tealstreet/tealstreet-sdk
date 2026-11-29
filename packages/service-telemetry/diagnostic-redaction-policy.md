@@ -98,11 +98,17 @@ hyphen/underscore/camelCase part, by substring for the long forms, and with - an
 stripped as the key matchers do, so `j-w-t` counts; `pw`, `passcode`, `creds`, `totp`,
 `privkey` and `pkey` are included) is a label
 without a separator, so it fails too (Review A @4d97f26f), with one exception: it reads
-as prose when every word after it, to the end of the prefix (bare punctuation skipped),
-is one
-of `is was are has does not invalid expired rejected missing failed required denied
-revoked disabled mismatch error exist exists`, and there is at least one (`API key is invalid`,
-`token expired,`). Checking only the next word would keep `password is <value>`.
+as prose when the word itself is made only of credential parts and the qualifiers
+`api listen private access account sub ws`, and every word after it, to the end of the
+prefix, is one of `is was are has does not invalid expired rejected missing failed
+required denied revoked disabled mismatch error exist exists`, with at least one
+(`API key is invalid (`). The run does not stop at punctuation: bare punctuation tokens
+such as `(` are skipped and attached punctuation (`is:`, `expired,`) is stripped, so the
+words after it are still judged (`password is: <value>` and `token expired, <value>` go
+whole; Review A and B @f831ee80). Checking only the next word would keep
+`password is <value>`. `for` is not in the set: it begins an object phrase
+(`Signature for this request`) that is never all closed-set words, so it would make no
+real message readable, and the set stays minimal.
 `Unauthorized`/`unauthorised` are not credential words; `authorization` is.
 
 **Accepted residuals (Review A @4d97f26f).** With no credential word in the prefix,

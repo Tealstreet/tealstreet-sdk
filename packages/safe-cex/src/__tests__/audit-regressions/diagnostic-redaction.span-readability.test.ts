@@ -25,9 +25,9 @@ describe('real credential errors keep their prose', () => {
   });
 });
 
-// Two of Review B's nine stay whole: `for` is deliberately outside the closed set (it
-// would admit `token for <value>`), and `Sign` has no word after it before the
-// punctuation. Pinned so widening the set is a deliberate change.
+// Two of Review B's nine stay whole: `for` is outside the closed set (it would make no
+// real message readable, since `for this request` is never all closed-set words), and
+// `Sign` has no closed-set word after it. Pinned so widening the set is a deliberate change.
 it.each([
   'Exchange Error: Signature for this request is not valid. signature: x',
   '[okx] Exchange Error: 50113 Invalid Sign (OK-ACCESS-SIGN: x)',

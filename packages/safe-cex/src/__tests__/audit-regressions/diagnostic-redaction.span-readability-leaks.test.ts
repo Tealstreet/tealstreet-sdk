@@ -24,3 +24,26 @@ it.each([
   for (const redact of [safeCex, telemetry, stripDiagnosticUrlQueries])
     expect(String(redact(input)).toLowerCase()).not.toContain(secret);
 });
+
+// Review B @f831ee80: the same punctuation stop, and the normalisation halves untested.
+it.each([
+  `API key is: ${secret} apiKey=x`,
+  // Twelve hex letters are a plain word, so only the prose rule stands in the way.
+  'signature mismatch: expected deadbeefcafe sign: x',
+])('%s keeps no value', (input) => {
+  for (const redact of [safeCex, telemetry, stripDiagnosticUrlQueries]) {
+    const output = String(redact(input)).toLowerCase();
+    expect(output).not.toContain(secret);
+    expect(output).not.toContain('deadbeefcafe');
+  }
+});
+
+// One per half of the separator normalisation: `p-w` is caught only by the exact credential
+// part on the joined word, `my-sec-ret` only by the substring on it.
+it.each([
+  ['the joined word as a credential part', 'request p-w hunter apiKey=x'],
+  ['the joined word by substring', 'request my-sec-ret hunter apiKey=x'],
+])('%s is a credential word', (_name, input) => {
+  for (const redact of [safeCex, telemetry, stripDiagnosticUrlQueries])
+    expect(String(redact(input))).not.toContain('hunter');
+});
