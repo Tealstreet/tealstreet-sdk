@@ -2212,6 +2212,21 @@ job (141333005576) logged: `combined wasm 18217056 exceeds 18214912 bytes`.
 | hyperliquid | 2502775 | 2501632 | 2513920 |
 | combined | 18217056 | 18214912 | 18228224 |
 
+## 2026-11-29 — #3877 merged with master after #3873 raises the backpack cap
+
+The master merge `e52337bfa69a5074e8bac6cc07d78c485454c27c` (master
+`adf4122f4690c4cb1b015de9da3b12cb620edc3d`, with #3873) adds master's Backpack `unknown_outcome_telemetry`
+hook to #3877's `display_name` hook. Only backpack measured above its ceiling.
+Every other family and the combined package stay under their caps; combined
+measured 18222459 B against 18228224 B, a 5765 B reserve the master cap bot
+restores. Rule-17 raise per `harness/CLAUDE.md`, computed by
+`update-wasm-caps.mjs` from PR run 46263201746 (sealed source
+`559bf8934ac9b15754a9f37fb1f00e4ec09062d2`), keeping only the over-cap family.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| backpack | 2275638 | 2275328 | 2286592 |
+
 ## 2026-11-29 — #3855 merged with #3859 and #3863 raises 24 family caps and the combined cap
 
 The master merge into #3855 (`81ea15d1`) puts the chaser's lost-row cancels and
