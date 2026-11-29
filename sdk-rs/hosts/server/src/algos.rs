@@ -2451,6 +2451,83 @@ mod tests {
         assert_eq!(devices.bare_departed(), 1, "socket 1 left");
     }
 
+    /// A bare socket evicted at the cap while it holds, connected past the TTL,
+    /// then gone: an end after it left must still be held for it.
+    #[test]
+    fn review_a_a_bare_socket_evicted_long_before_it_leaves_is_still_a_departure() {
+        let now = Instant::now();
+        let mut devices = Devices::default();
+        devices.joined(&Device::Socket(0), 0, Arc::default(), now);
+        let mut live = vec![0];
+        for socket in 1..=KNOWN_DEVICES as u64 {
+            devices.joined(
+                &device(&format!("tab{socket}")),
+                socket,
+                Arc::default(),
+                now,
+            );
+            live.push(socket);
+        }
+        devices.held(&live, now);
+        assert!(
+            devices
+                .known
+                .iter()
+                .all(|known| known.device != Device::Socket(0))
+        );
+        let mut at = now;
+        for _ in 0..31 {
+            at += Duration::from_secs(60);
+            devices.held(&live, at);
+        }
+        live.retain(|socket| *socket != 0);
+        at += Duration::from_secs(60);
+        devices.held(&live, at);
+        let end = at + Duration::from_secs(1);
+        assert!(devices.bare_departed() > 0 || devices.overflowed(end));
+    }
+
+    /// The same for a registration evicted while it holds: once it leaves it is in
+    /// no record, so `registrations()` cannot owe it the end.
+    #[test]
+    fn a_registration_evicted_long_before_it_leaves_still_holds_a_later_end() {
+        let now = Instant::now();
+        let mut devices = Devices::default();
+        devices.joined(&device("phone"), 0, Arc::default(), now);
+        let mut live = vec![0];
+        for socket in 1..=KNOWN_DEVICES as u64 {
+            let joined = now + Duration::from_millis(socket);
+            devices.joined(
+                &device(&format!("tab{socket}")),
+                socket,
+                Arc::default(),
+                joined,
+            );
+            live.push(socket);
+        }
+        assert!(
+            devices
+                .known
+                .iter()
+                .all(|known| known.device != device("phone"))
+        );
+        let mut at = now + Duration::from_secs(1);
+        for _ in 0..31 {
+            at += Duration::from_secs(60);
+            devices.held(&live, at);
+        }
+        live.retain(|socket| *socket != 0);
+        at += Duration::from_secs(60);
+        devices.held(&live, at);
+        let end = at + Duration::from_secs(1);
+        assert!(
+            devices.overflowed(end)
+                || devices
+                    .registrations()
+                    .any(|known| *known == device("phone"))
+        );
+    }
+
     /// Each NX reload is a new registration: 64 of them proving an end must not
     /// push out the phone's earlier proof and replay it the end again.
     #[test]
