@@ -2654,15 +2654,10 @@ impl Okx {
                         "placedCount",
                         job.ids.iter().map(|_| 1.0).sum::<f64>().into(),
                     ),
-                    // Put the unconfirmed identity before the body so the
-                    // engine's 512-byte log cap cannot hide a later batch row.
+                    // Only the unconfirmed identity: telemetry never carries the request body.
                     (
                         "unknownRequest",
-                        match &identity {
-                            Some(identity) => format!("{identity}; {}", step.body),
-                            None => step.body.clone(),
-                        }
-                        .into(),
+                        identity.clone().unwrap_or_default().into(),
                     ),
                 ];
                 if let Some(element) = indexed_unknown
