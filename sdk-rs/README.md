@@ -109,7 +109,9 @@ the released write's request and HTTP status, and uses the venue's
 terminal Unknown. If the venue emitted its own `order.outcome_unknown` for that
 command, the engine adds nothing. Attribution uses the event's `command` field
 (a number, or a decimal suffix such as `asterdex.7`), or otherwise the delivery's
-command. Engine-owned sources (transport loss, unproven replies) are unchanged.
+command. Engine-owned sources (transport loss, unproven replies) are recorded
+with or without a hook, so the journal never names a write in their place. They
+are still published only through a venue hook.
 
 ## Bybit ticker reference freshness
 

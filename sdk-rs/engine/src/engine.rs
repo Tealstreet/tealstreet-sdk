@@ -6272,21 +6272,22 @@ impl<V: Venue> Engine<V> {
         let delivery = request
             .and_then(|request| self.io.core.managed_http.get(&request))
             .map(|managed| managed.delivery());
-        let released_unknown = (V::unknown_outcome_telemetry().is_some()
-            && matches!(event, Event::HttpFailed { .. }))
-        .then_some(delivery.as_ref())
-        .flatten()
-        .filter(|delivery| {
-            delivery.context.operation() == crate::request_context::Operation::Mutation
-                && request.is_some_and(|request| {
-                    self.io
-                        .core
-                        .managed_http
-                        .get(&request)
-                        .is_some_and(|managed| managed.released_delivery(delivery))
-                })
-        })
-        .is_some();
+        // Recorded with or without a venue hook: it is the engine-owned
+        // source, and only its publication needs the hook.
+        let released_unknown = matches!(event, Event::HttpFailed { .. })
+            .then_some(delivery.as_ref())
+            .flatten()
+            .filter(|delivery| {
+                delivery.context.operation() == crate::request_context::Operation::Mutation
+                    && request.is_some_and(|request| {
+                        self.io
+                            .core
+                            .managed_http
+                            .get(&request)
+                            .is_some_and(|managed| managed.released_delivery(delivery))
+                    })
+            })
+            .is_some();
         if let Event::HttpFailed { error, .. } = &event
             && let Some(delivery) = delivery.as_ref()
             && delivery.context.operation() == crate::request_context::Operation::Mutation

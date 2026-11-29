@@ -1486,11 +1486,6 @@ impl ContextRegistry {
         // derive failure from the existing journal, never success or new I/O.
         let error = writes.fail(error)?;
         let reports = writes.reports().map(str::to_owned).collect();
-        super::unknown_outcome::UnknownOutcomeSource::retain_journal(
-            &mut owner.engine_unknown,
-            writes,
-            &error,
-        );
         owner.writes = None;
         Ok(Seal::Failure(error, reports))
     }

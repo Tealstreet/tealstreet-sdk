@@ -2913,12 +2913,10 @@ impl<V: Venue> Engine<V> {
                     },
                 );
                 if recorded.is_ok() {
-                    if self.io.core.unknown_outcome_telemetry.is_some() {
-                        self.io
-                            .core
-                            .request_contexts
-                            .remember_engine_unknown(&delivery, Some(response.status));
-                    }
+                    self.io
+                        .core
+                        .request_contexts
+                        .remember_engine_unknown(&delivery, Some(response.status));
                     self.venue.observe_unproven_http_response(
                         now,
                         self.io.core.protocol_clock.at(now),

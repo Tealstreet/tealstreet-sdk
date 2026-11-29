@@ -7,12 +7,17 @@ use safe_cex_engine::classify::{CodeTable, Key, Native, NativeCode, Row, Verdict
 use safe_cex_engine::request_context::{
     Context, Operation, Policy, ReconciliationData, RetryPolicy,
 };
+use safe_cex_engine::signing::{
+    self, Algorithm, Capability, Identities, Identity, KeyRef, PayloadPart, SignError, SignFuture,
+    SignRequest, SignResult, Signer,
+};
 use safe_cex_engine::test_support::{outcome_unknown_events, prepared_actions};
 use safe_cex_engine::{
     Action, Command, Cx, Engine, EngineUnknownOutcome, ErrorKind, Event, Level, LogEvent, Method,
     Notice, Outcome, RequestId, Response, SocketId, TimerId, UNKNOWN_OUTCOME_TEXT,
     UnknownOutcomeTelemetry, Value, Venue, VenueError,
 };
+use safe_cex_engine::{DispatchContext, SignStep};
 
 const SIGNATURE: CodeTable = CodeTable {
     rows: &[Row {
@@ -41,6 +46,9 @@ enum After {
     ReportUnnamed,
     /// `ReportEarly` for the first command only, then `Unsent`.
     ReportFirst,
+    /// As `Unsent`; the venue's own report comes from a signing refusal
+    /// during the next drain's dispatch, after the journal Unknown is pending.
+    ReportInDrain,
     /// The resend is released.
     Released,
     /// No resend: the refusal itself is the NotSent terminal.
@@ -63,6 +71,50 @@ fn hook(facts: &EngineUnknownOutcome<'_>) -> LogEvent {
             ("request", facts.request.0.to_string().into()),
             ("hook", true.into()),
         ],
+    }
+}
+
+/// Refuses every signature, inside the drain that dispatches it.
+struct Refusing;
+impl Signer for Refusing {
+    fn immediate(&self) -> bool {
+        true
+    }
+    fn can_sign(&self, _: &KeyRef, _: Algorithm) -> Capability {
+        Capability::Supported
+    }
+    fn sign(&self, _: SignRequest) -> SignFuture {
+        Box::pin(std::future::ready(Err(SignError::Refused)))
+    }
+    fn sign_ready(&self, _: &SignRequest) -> Option<Result<SignResult, SignError>> {
+        Some(Err(SignError::Refused))
+    }
+}
+
+struct Recipe;
+impl SignStep for Recipe {
+    fn freshness_ms(&self) -> f64 {
+        5_000.
+    }
+    fn prepare(
+        &mut self,
+        _: &mut Action,
+        _: &DispatchContext<'_>,
+    ) -> Result<SignRequest, SignError> {
+        Ok(SignRequest {
+            receipt: Default::default(),
+            context: Default::default(),
+            operations: vec![signing::Operation::Sign {
+                algorithm: Algorithm::HmacSha256,
+                key: KeyRef("account/primary".into()),
+                payload: vec![PayloadPart::Bytes {
+                    bytes: b"{}".to_vec(),
+                }],
+            }],
+        })
+    }
+    fn apply(&mut self, _: &mut Action, _: &SignResult) -> Result<(), SignError> {
+        panic!("every signature is refused")
     }
 }
 
@@ -94,6 +146,14 @@ impl<const HOOK: bool> Venue for Demo<HOOK> {
     fn on_timer(&mut self, _: &mut Cx<'_, Context>, _: TimerId) {}
     fn on_request_failed(&mut self, _: &mut Cx<'_, Context>, _: Context, _: &str) {
         panic!("managed failure uses its typed callback")
+    }
+    fn on_sign_error(&mut self, cx: &mut Cx<'_, Context>, _: Context, _: VenueError) {
+        assert!(
+            self.after == After::ReportInDrain,
+            "only the report request signs"
+        );
+        let fields = vec![("command", "venue.7".into()), ("venue", true.into())];
+        cx.event(Level::Warn, "order.outcome_unknown", "venue", fields);
     }
     fn on_http_failed(&mut self, cx: &mut Cx<'_, Context>, context: Context, error: VenueError) {
         cx.fail_context(&context, error).unwrap();
@@ -140,6 +200,17 @@ impl<const HOOK: bool> Venue for Demo<HOOK> {
                 let fields = report(Value::Num(8.));
                 cx.event(Level::Warn, "order.outcome_unknown", "venue", fields);
                 cx.fail_context(&resend, error).unwrap();
+            }
+            After::ReportInDrain => {
+                cx.fail_context(&resend, error).unwrap();
+                let request = cx.request(
+                    Method::Post,
+                    "https://venue.test/report".into(),
+                    vec![],
+                    Some("{}".into()),
+                    resend,
+                );
+                cx.sign_http(request, Box::new(Recipe));
             }
             After::Unsent | After::ReportUnnamed => cx.fail_context(&resend, error).unwrap(),
             After::ReportFirst | After::Released | After::Abandon => panic!("no refused resend"),
@@ -238,6 +309,20 @@ fn released<const HOOK: bool>(after: After) -> (Engine<Demo<HOOK>>, RequestId) {
         captures: Default::default(),
     });
     engine.store_mut().set_markets(vec![market()]);
+    if after == After::ReportInDrain {
+        engine
+            .set_identities(Identities {
+                primary: Some(Identity::new(
+                    KeyRef("account/primary".into()),
+                    Some(KeyRef("account/primary".into())),
+                )),
+                ..Default::default()
+            })
+            .unwrap();
+        engine
+            .set_signer(Some(std::sync::Arc::new(Refusing)))
+            .unwrap();
+    }
     engine.start(0.);
     engine.drain_actions().for_each(drop);
     engine.handle(
@@ -452,4 +537,17 @@ fn a_reused_command_id_is_reported_again() {
             .fields
             .contains(&("request", again.0.to_string().into()))
     );
+}
+
+/// The flush runs at the end of the drain, after its internal dispatch: a venue
+/// report produced by that dispatch still suppresses the pending journal event.
+#[test]
+fn the_flush_follows_the_drains_own_dispatch() {
+    let (mut engine, first) = released::<false>(After::ReportInDrain);
+    let actions = reply(&mut engine, first, 400, "signature");
+    assert_eq!(terminal(&actions).outcome, Some(Outcome::Unknown));
+    let events = outcome_unknown_events(&actions);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(events[0].fields.contains(&("venue", true.into())));
+    assert!(outcome_unknown_events(&later(&mut engine)).is_empty());
 }
