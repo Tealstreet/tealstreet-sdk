@@ -1,4 +1,3 @@
-#[allow(dead_code)]
 mod support;
 use safe_cex_engine::{Action, Command, Event, Notice, Outcome};
 use support::{NOW, ready, ready_provider};
