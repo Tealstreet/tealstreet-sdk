@@ -1735,6 +1735,50 @@ async fn market_slices_are_gated_on_the_market_order_minimum() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn chaser_slices_are_gated_on_the_limit_order_minimum() {
+    // Chaser slices rest at a price: 0.005-BTC slices pass LOT_SIZE (0.001), not 0.01.
+    LocalSet::new()
+        .run_until(async {
+            let port = port_with_minimums(
+                |market| market.limits.amount.min = 0.01,
+                |market, kind| OrderMinimum {
+                    amount: if kind == OrderType::Market {
+                        0.01
+                    } else {
+                        0.001
+                    },
+                    ..OrderMinimum::of_market(market)
+                },
+            );
+            let cx = AlgoCx::new(port.clone(), Scope::new());
+            let factory = TwapFactory::new("a", cx, Rc::new(Chasers::default()));
+            let chaser_plan = serde_json::from_str(&twap_options(
+                json!({ "size": 0.01, "useChaserOrders": true }),
+            ))
+            .unwrap();
+            factory.start(chaser_plan).unwrap();
+        })
+        .await;
+}
+
+#[test]
+fn a_slice_rests_at_a_price_for_limit_and_chaser_plans() {
+    use safe_cex_algo_twap::{OrderKind, TwapOptions};
+    let kind = |extra: Value| {
+        serde_json::from_str::<TwapOptions>(&twap_options(extra))
+            .unwrap()
+            .slice_kind()
+    };
+    assert_eq!(kind(json!({})), OrderKind::Market);
+    assert_eq!(kind(json!({ "useLimitOrders": true })), OrderKind::Limit);
+    assert_eq!(kind(json!({ "useChaserOrders": true })), OrderKind::Limit);
+    assert_eq!(
+        kind(json!({ "useLimitOrders": true, "useChaserOrders": true })),
+        OrderKind::Limit
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn legacy_parity_bingx_unbounded_max_does_not_gate_the_schedule() {
     // TS c78bed93d packages/safe-cex/src/webworker/twap/TwapInstance.ts:117-139,167,255-280.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: shared-twap | quantity/min/max/grid/notional/price preflight (including BingX unbounded maximum)
