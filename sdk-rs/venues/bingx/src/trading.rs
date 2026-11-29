@@ -982,7 +982,9 @@ impl Trading {
             .get(&request.command)
             .and_then(|r| r.job.guard.as_ref())
             .is_none_or(|g| {
-                cx.store.order(&g.order.id).is_some_and(|o| {
+                // The cancel's final Claim required the row, so a missing one was dropped by
+                // a later snapshot (EM6); as in `check_replacement`, only a present row contradicts.
+                cx.store.order(&g.order.id).is_none_or(|o| {
                     let mut current = o.clone();
                     current.status = g.order.status;
                     current.last_update = g.order.last_update;

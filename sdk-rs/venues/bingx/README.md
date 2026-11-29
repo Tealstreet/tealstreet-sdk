@@ -47,6 +47,9 @@ checks normalized quantity bounds; atomic price replacement leaves its new
 notional and quantity rules to the venue. These known partial-placement cases
 retain the pre-existing behavior rather than adding a new validation gate.
 Protective edits are cancel, confirm, place, with no automatic put-back (#3828).
+The cancel reply alone must prove the id, terminal status and zero fill. A local
+row that changed or filled contradicts it; a row an orders snapshot dropped after
+the cancel was sent does not (TEALSTREET-NEXT-EM6).
 
 Only STOP_MARKET, TAKE_PROFIT_MARKET and TRIGGER_MARKET stops move. The limit
 triggers STOP, TAKE_PROFIT and TRIGGER_LIMIT (placed on BingX itself; they map to
