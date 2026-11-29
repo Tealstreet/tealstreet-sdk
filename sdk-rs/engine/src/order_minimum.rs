@@ -5,9 +5,6 @@ use crate::error::{ErrorKind, Outcome, VenueError};
 use crate::model::{Market, OrderType, PlaceOrderOpts};
 use crate::store::Store;
 
-/// A venue's [`OrderMinimum`] for a market and order kind (`Venue::order_minimum`).
-pub type OrderMinimumRule = fn(&Market, OrderType) -> OrderMinimum;
-
 /// The smallest order a venue accepts, in its order-amount units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OrderMinimum {
@@ -52,6 +49,43 @@ impl OrderMinimum {
         Self {
             step: per_contract(market, market.precision.amount),
             ..Self::in_contracts(market)
+        }
+    }
+}
+
+/// One market's [`OrderMinimum`] for limit and market orders, as the venue states
+/// them (`Venue::order_minimum`). Algos read it before sending, where they cannot
+/// reach the venue; the engine checks every command against the venue itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrderMinimums {
+    pub symbol: String,
+    pub limit: OrderMinimum,
+    pub market: OrderMinimum,
+}
+
+impl OrderMinimums {
+    /// Every market in `store`, as `minimum` states them.
+    pub fn of_store(
+        store: &Store,
+        minimum: &dyn Fn(&Market, OrderType) -> OrderMinimum,
+    ) -> Vec<Self> {
+        store
+            .markets()
+            .iter()
+            .map(|market| Self {
+                symbol: market.symbol.clone(),
+                limit: minimum(market, OrderType::Limit),
+                market: minimum(market, OrderType::Market),
+            })
+            .collect()
+    }
+
+    /// The minimum for an order of `kind`: market orders have their own.
+    pub fn of_kind(&self, kind: OrderType) -> OrderMinimum {
+        if kind == OrderType::Market {
+            self.market
+        } else {
+            self.limit
         }
     }
 }

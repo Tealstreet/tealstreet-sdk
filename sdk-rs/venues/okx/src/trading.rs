@@ -1446,7 +1446,7 @@ impl Okx {
             let mut replacement = native.clone();
             if let Some(amount) = amount {
                 let size = adjusted(amount, m.precision.amount, false)?;
-                if size < trailing_minimum(m) || size > m.limits.amount.max {
+                if size < trailing_minimum(self, m) || size > m.limits.amount.max {
                     return Err(
                         "OKX trailing size is outside market limits; the stop is unchanged".into(),
                     );
@@ -1543,7 +1543,7 @@ impl Okx {
             .sz
             .parse::<f64>()
             .map_err(|_| unchanged())?;
-        let minimum = trailing_minimum(market);
+        let minimum = trailing_minimum(self, market);
         if !amend.replacement.valid()
             || !minimum.is_finite()
             || !market.limits.amount.max.is_finite()
@@ -3188,8 +3188,8 @@ fn trailing_distance(
 
 /// A trailing stop's minimum `sz`, in contracts as `sz` counts them
 /// (`limits.amount.min` keeps the legacy base `minSz * ctVal`).
-fn trailing_minimum(market: &Market) -> f64 {
-    <Okx as safe_cex_engine::Venue>::order_minimum(market, OrderType::TrailingStopLoss).amount
+fn trailing_minimum(okx: &Okx, market: &Market) -> f64 {
+    safe_cex_engine::Venue::order_minimum(okx, market, OrderType::TrailingStopLoss).amount
 }
 
 fn adjusted(value: f64, precision: f64, allow_zero: bool) -> Result<f64, String> {

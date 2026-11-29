@@ -4657,6 +4657,118 @@ pub(crate) mod tests {
         (run_algos(account, link, inbox), placed)
     }
 
+    /// `HeldLoad` whose venue states a finer minimum than its market's
+    /// `limits.amount.min`, from its own state, as Binance's LOT_SIZE map does.
+    struct FinerMinimum {
+        inner: HeldLoad,
+        step: f64,
+    }
+
+    impl safe_cex_engine::Venue for FinerMinimum {
+        type Pending = ();
+        fn start(&mut self, cx: &mut safe_cex_engine::Cx<'_, ()>) {
+            self.inner.start(cx)
+        }
+        fn on_open(&mut self, cx: &mut safe_cex_engine::Cx<'_, ()>, s: safe_cex_engine::SocketId) {
+            self.inner.on_open(cx, s)
+        }
+        fn on_message(
+            &mut self,
+            cx: &mut safe_cex_engine::Cx<'_, ()>,
+            s: safe_cex_engine::SocketId,
+            text: &str,
+        ) {
+            self.inner.on_message(cx, s, text)
+        }
+        fn on_close(
+            &mut self,
+            cx: &mut safe_cex_engine::Cx<'_, ()>,
+            s: safe_cex_engine::SocketId,
+            code: u16,
+        ) {
+            self.inner.on_close(cx, s, code)
+        }
+        fn on_response(
+            &mut self,
+            cx: &mut safe_cex_engine::Cx<'_, ()>,
+            p: (),
+            r: safe_cex_engine::Response<'_>,
+        ) {
+            self.inner.on_response(cx, p, r)
+        }
+        fn on_request_failed(&mut self, cx: &mut safe_cex_engine::Cx<'_, ()>, p: (), e: &str) {
+            self.inner.on_request_failed(cx, p, e)
+        }
+        fn on_command(
+            &mut self,
+            cx: &mut safe_cex_engine::Cx<'_, ()>,
+            c: safe_cex_engine::Command,
+        ) {
+            self.inner.on_command(cx, c)
+        }
+        fn on_timer(&mut self, cx: &mut safe_cex_engine::Cx<'_, ()>, t: safe_cex_engine::TimerId) {
+            self.inner.on_timer(cx, t)
+        }
+        fn book(&self, symbol: &str) -> Option<&safe_cex_engine::book::Book> {
+            self.inner.book(symbol)
+        }
+        fn books(&self) -> Box<dyn Iterator<Item = (&str, &safe_cex_engine::book::Book)> + '_> {
+            self.inner.books()
+        }
+        fn order_minimum(
+            &self,
+            market: &safe_cex_engine::model::Market,
+            _: safe_cex_engine::model::OrderType,
+        ) -> safe_cex_engine::order_minimum::OrderMinimum {
+            safe_cex_engine::order_minimum::OrderMinimum {
+                step: self.step,
+                amount: self.step,
+                ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_hosted_twap_gate_reads_the_venues_own_minimum() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let link = SignerLink::new(7, Arc::new(|_| true));
+                let placed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let venue = FinerMinimum {
+                    inner: HeldLoad {
+                        placed: placed.clone(),
+                        load_after_ms: Some(0.),
+                        ticker: false,
+                    },
+                    step: 0.0001,
+                };
+                let (account, inbox) =
+                    held_account_on(venue, Some(link.clone()), String::new(), Arc::default());
+                let account = run_algos(account, link, inbox);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                // 0.0005 slices: below the market's 0.001 step, above the venue's 0.0001.
+                crate::accounts::testing::algo_op(
+                    &account,
+                    "twap:start",
+                    &json!({
+                        "accountName": account.name, "activeMarket": { "symbol": "BTCUSDT" },
+                        "size": 0.001, "duration": 1, "ordersCount": 2, "side": "buy",
+                        "chaserDelay": 1000, "reduceOnly": false, "randomnessPercentage": 0,
+                        "useLimitOrders": false, "useChaserOrders": false,
+                    })
+                    .to_string(),
+                );
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while placed.load(Ordering::SeqCst) == 0 {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the TWAP started and placed its first slice");
+            })
+            .await;
+    }
+
     /// An unloaded account's actor on its own thread, so a test can keep the engine
     /// busy without blocking the test's own tasks.
     pub(crate) fn idle_handle_on_own_thread() -> safe_cex_native::AccountHandle {

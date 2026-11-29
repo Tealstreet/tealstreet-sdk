@@ -19,6 +19,7 @@ const ALLOWED: &[&str] = &[
     "Capabilities",
     "capabilities",
     "order_minimum::OrderMinimum",
+    "order_minimum::OrderMinimums",
 ];
 
 /// Host-side adapters that read the engine Store for the port.

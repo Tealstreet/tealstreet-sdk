@@ -137,10 +137,14 @@ the raise is reached only by closing rows and mixed batches.
 The engine Market has no minimum notional, so notional minimums (Hyperliquid's
 $10, Bybit's `minNotionalValue`) are still left to the venue.
 
-`Venue::order_minimum` takes no `self`, so `Engine::order_minimum_rule` hands
-hosts the venue's rule as a function. The algo port carries it
-(`AccountPort::order_minimum`), and TWAP's start gate reads its minimum, in order
-units, through it. OKX's trailing-stop size edits use the same rule. A chaser
+Algos size orders before the engine sees them, and `Venue::order_minimum` can
+read venue state (Binance's per-symbol LOT_SIZE). So hosts evaluate it through
+`Engine::order_minimum` when they project the engine store for the algos, and
+`AlgoStore::order_minimums` carries each market's limit and market minimum. The
+native server's `AccountHandle::read_with_minimum` lends the engine's rule for
+that read; the wasm host projects through `AnyEngine::order_minimum`. TWAP's
+start gate and slice floor read the minimum for the plan's slice kind, in order
+units. OKX's trailing-stop size edits use OKX's own rule. A chaser
 whose placement the engine refused before sending stops with the engine's text,
 not "The venue refused the order". PARITY-EXCEPTION: TS `ChaserOrderManager.ts`
 words every `invalidInput` refusal that way.

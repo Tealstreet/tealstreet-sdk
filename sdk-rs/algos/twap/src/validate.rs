@@ -50,7 +50,7 @@ pub fn options(options: &TwapOptions) -> Result<(), String> {
 /// The reason is static because every venue's wasm carries it; hosts add numbers.
 pub fn slice_minimum(options: &TwapOptions, view: &dyn TwapMarketView) -> Result<(), String> {
     let Some((step, minimum)) = view
-        .amount_rules(options.symbol())
+        .amount_rules(options.symbol(), options.slice_kind())
         .map(|(step, min)| (step, step.max(min)))
         .filter(|(_, minimum)| minimum.is_finite() && *minimum > 0.0)
     else {

@@ -84,7 +84,11 @@ struct View {
 }
 
 impl TwapMarketView for View {
-    fn amount_rules(&self, _symbol: &str) -> Option<(f64, f64)> {
+    fn amount_rules(
+        &self,
+        _symbol: &str,
+        _kind: safe_cex_algo_twap::OrderKind,
+    ) -> Option<(f64, f64)> {
         if self.skip_admission.replace(false) {
             return None;
         }

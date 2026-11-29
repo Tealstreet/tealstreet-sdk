@@ -5,8 +5,7 @@ use std::pin::Pin;
 use safe_cex_engine::Capabilities;
 use safe_cex_engine::engine::{Command, CommandId, Fill};
 use safe_cex_engine::error::VenueError;
-use safe_cex_engine::model::{CancelOrderRef, Market, OrderType};
-use safe_cex_engine::order_minimum::OrderMinimum;
+use safe_cex_engine::model::CancelOrderRef;
 use tokio::sync::mpsc;
 
 use crate::AlgoStore;
@@ -41,11 +40,6 @@ pub trait AccountPort {
     fn command(&self, command: Command) -> CommandFuture;
     /// The venue's capability record: which cancel and amend forms it accepts.
     fn capabilities(&self) -> Capabilities;
-    /// The venue's smallest order on `market`, in its order-amount units: the
-    /// minimum the engine refuses placements below (`Venue::order_minimum`).
-    fn order_minimum(&self, market: &Market, _kind: OrderType) -> OrderMinimum {
-        OrderMinimum::of_market(market)
-    }
     /// A wire reply to the client that started the algo, under an existing op
     /// name (`chaser:complete`, `warning`, `error`, `log`, ...) with JSON data.
     fn emit(&self, op: &str, data: String);

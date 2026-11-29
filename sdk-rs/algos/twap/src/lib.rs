@@ -67,12 +67,12 @@ pub trait TwapMarketView {
     fn client_order_id(&self, _request: &TwapOrderRequest) -> Option<String> {
         None
     }
-    /// The market's `(amount step, minimum)`, the minimum in order units as the
-    /// engine refuses below it (`AccountPort::order_minimum`). Slices are floored to
-    /// the step (a slice the venue would round up overfills), and a start is refused
-    /// when a slice is below the larger of the two (AGT-286). One lookup for both:
-    /// a second market read costs every venue's wasm budget.
-    fn amount_rules(&self, _symbol: &str) -> Option<(f64, f64)> {
+    /// The venue's `(amount step, minimum)` for a `kind` order, in order units, as
+    /// the engine refuses below them (`AlgoStore::order_minimums`). Slices are
+    /// floored to the step (a slice the venue would round up overfills), and a start
+    /// is refused when a slice is below the larger of the two (AGT-286). One lookup
+    /// for both: a second market read costs every venue's wasm budget.
+    fn amount_rules(&self, _symbol: &str, _kind: OrderKind) -> Option<(f64, f64)> {
         None
     }
 }

@@ -165,9 +165,12 @@ trait AnyEngine {
         Err(safe_cex_engine::request_context::Error::Revoked)
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities;
-    fn order_minimum_rule(&self) -> safe_cex_engine::order_minimum::OrderMinimumRule {
-        |market, _| safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
-    }
+    /// The venue's `order_minimum` (`Engine::order_minimum`).
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum;
     fn apply_public_feed(
         &mut self,
         now: f64,
@@ -341,8 +344,12 @@ impl<V: Venue> AnyEngine for Engine<V> {
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         Engine::capabilities(self)
     }
-    fn order_minimum_rule(&self) -> safe_cex_engine::order_minimum::OrderMinimumRule {
-        Engine::order_minimum_rule(self)
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        Engine::order_minimum(self, market, kind)
     }
     fn apply_public_feed(
         &mut self,
@@ -1812,7 +1819,7 @@ impl WasmEngine {
             .frame(now, market_only)
             .unwrap_or_else(|| safe_cex_store_frames::empty(now));
         let fills = safe_cex_engine::wire::fills(&frame).unwrap_or_default();
-        self.algos.frame(self.inner.store(), fills);
+        self.algos.frame(&*self.inner, fills);
         let frame = if market_only {
             frame
         } else {
@@ -2965,6 +2972,13 @@ mod tests {
             fn capabilities(&self) -> safe_cex_engine::Capabilities {
                 safe_cex_engine::Capabilities::BASE
             }
+            fn order_minimum(
+                &self,
+                market: &safe_cex_engine::model::Market,
+                _: safe_cex_engine::model::OrderType,
+            ) -> safe_cex_engine::order_minimum::OrderMinimum {
+                safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+            }
             fn apply_public_feed(
                 &mut self,
                 now: f64,
@@ -3188,6 +3202,13 @@ mod tests {
         fn capabilities(&self) -> safe_cex_engine::Capabilities {
             safe_cex_engine::Capabilities::BASE
         }
+        fn order_minimum(
+            &self,
+            market: &safe_cex_engine::model::Market,
+            _: safe_cex_engine::model::OrderType,
+        ) -> safe_cex_engine::order_minimum::OrderMinimum {
+            safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
 
         fn apply_public_feed(
             &mut self,
@@ -3271,6 +3292,13 @@ mod tests {
             fn prepare_dispatch(&mut self, _: f64) {}
             fn capabilities(&self) -> safe_cex_engine::Capabilities {
                 safe_cex_engine::Capabilities::BASE
+            }
+            fn order_minimum(
+                &self,
+                market: &safe_cex_engine::model::Market,
+                _: safe_cex_engine::model::OrderType,
+            ) -> safe_cex_engine::order_minimum::OrderMinimum {
+                safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
             }
             fn apply_public_feed(
                 &mut self,

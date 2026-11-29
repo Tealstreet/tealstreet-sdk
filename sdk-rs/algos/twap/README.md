@@ -82,9 +82,13 @@ slice (the worst draw randomness allows, floored to the step as `whole_steps` se
 it, as the web preflight checks) is below the
 larger of the amount step and the venue's minimum is refused with `TWAP <symbol>
 rejected: a slice is below the market minimum; use fewer slices or a larger size`.
-The minimum is the engine's own (`AccountPort::order_minimum`), in order units:
-OKX and BloFin keep `limits.amount.min` as `minSz * ctVal` in base while slices
-count contracts, so the raw value refused valid plans on a contract value above 1.
+The step and minimum are the venue's own for the slice kind
+(`AlgoStore::order_minimums`), in order units. OKX and BloFin keep
+`limits.amount.min` as `minSz * ctVal` in base, and MEXC scales its step to base,
+while slices count contracts, so the raw values refused valid plans there. Market
+slices take the market minimum (Binance's MARKET_LOT_SIZE), so a plan the engine
+would refuse slice by slice is refused at start. Slices are floored to that step
+too: MEXC slices are whole contracts.
 PARITY-EXCEPTION: legacy TS `TwapInstance` has no start gate, and a caller
 preflight that compares slices with raw `limits.amount.min` disagrees on these markets.
 The text is static and the step and minimum share one `amount_rules` market read

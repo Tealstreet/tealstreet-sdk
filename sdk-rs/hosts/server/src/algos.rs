@@ -838,13 +838,6 @@ impl AccountPort for ActionNukePort {
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         self.port.capabilities()
     }
-    fn order_minimum(
-        &self,
-        market: &safe_cex_engine::model::Market,
-        kind: safe_cex_engine::model::OrderType,
-    ) -> safe_cex_engine::order_minimum::OrderMinimum {
-        self.port.order_minimum(market, kind)
-    }
     fn emit(&self, op: &str, data: String) {
         self.port.emit(op, data);
     }
@@ -939,13 +932,6 @@ impl AccountPort for Port {
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         *self.handle.capabilities()
-    }
-    fn order_minimum(
-        &self,
-        market: &safe_cex_engine::model::Market,
-        kind: safe_cex_engine::model::OrderType,
-    ) -> safe_cex_engine::order_minimum::OrderMinimum {
-        (self.handle.order_minimum())(market, kind)
     }
 }
 
@@ -1632,7 +1618,7 @@ pub(crate) async fn run_with_identity(
                 }
                 // One store read per batch, carrying every coalesced frame's fills.
                 if (batch.frames > 0 || batch.rejoined)
-                    && let Some(snapshot) = handle.read(projection::project).await
+                    && let Some(snapshot) = handle.read_with_minimum(projection::project).await
                 {
                     let live_fills = live_fills(&tap, &batch);
                     let change = port.apply(snapshot, batch.fills, batch.rejoined);
@@ -1689,7 +1675,7 @@ pub(crate) async fn run_with_identity(
                     }
                     // The page acted on frames this store may not have read yet (a chase
                     // started right after load found no market): read the engine first.
-                    if let Some(snapshot) = handle.read(projection::project).await {
+                    if let Some(snapshot) = handle.read_with_minimum(projection::project).await {
                         let change = port.apply(snapshot, Vec::new(), false);
                         port.subscribers.borrow_mut().retain(|tx| tx.send(change.clone()).is_ok());
                     }
@@ -1824,7 +1810,7 @@ pub(crate) async fn run_with_identity(
                     }
                     // The engine may have loaded ahead of this store's frames: read it
                     // now, so the nuke never acts on rows older than what was checked.
-                    let seen = handle.read(projection::project).await.map(|snapshot| {
+                    let seen = handle.read_with_minimum(projection::project).await.map(|snapshot| {
                         let loaded = (snapshot.loaded.markets, snapshot.loaded.positions, snapshot.loaded.orders);
                         let change = port.apply(snapshot, Vec::new(), false);
                         port.subscribers.borrow_mut().retain(|tx| tx.send(change.clone()).is_ok());
@@ -2022,7 +2008,7 @@ pub(crate) async fn run_with_identity(
                         }
                     }
                     if (batch.frames > 0 || batch.rejoined)
-                        && let Some(snapshot) = handle.read(projection::project).await
+                        && let Some(snapshot) = handle.read_with_minimum(projection::project).await
                     {
                         let live_fills = live_fills(&tap, &batch);
                         let change = port.apply(snapshot, batch.fills, batch.rejoined);
