@@ -1907,6 +1907,12 @@ demotes or escalates on that tag (TEALSTREET-NEXT-EGZ; NX #10534); safe-cex neve
 the report. **Never infer a read from a missing write command**: PAGE_MARKETS_MISSING and
 the startup write wait are timeout/notSent refusals with no command and stay untagged.
 
+**A rate-limited candle read is not reported at all** (TEALSTREET-NEXT-ECD): a `fetchCandles`
+failure classified `rateLimited` rejects to its caller, is marked reported and leaves one
+`candle read rate limited` warning breadcrumb. The caller owns the pacing (the venue's local
+kline pause, the web chart's shared `historyRateLimitGate`) and any visible failure.
+Other candle failures, and rate limits on every other op, keep their normal report.
+
 ## Proxy & Tunnel Architecture
 
 Exchanges connect to APIs in three modes, controlled by metadata flags in `exchangeMetadata.ts`. The decision logic lives in `createExchangeFromAccount.ts` and request wiring in `safeCexAxiosCreate.ts`.

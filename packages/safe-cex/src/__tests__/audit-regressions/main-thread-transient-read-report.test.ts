@@ -106,3 +106,51 @@ describe('RustEngineExchange command reports', () => {
     expect(exchangeErrorLogged()).toBe(true);
   });
 });
+
+// Sentry TEALSTREET-NEXT-ECD: a venue's kline rate limit is paced by the chart's shared history
+// backoff, which owns its visibility. The command boundary leaves a warning breadcrumb only.
+describe('RustEngineExchange rate-limited candle reads', () => {
+  const rateLimited = (fields: Record<string, unknown> = {}) => {
+    const message = 'Bybit klines: Too many visits. Exceeded the API Rate Limit.';
+    return new ExchangeError(message, {
+      message,
+      kind: 'rateLimited',
+      outcome: 'notSent',
+      venueCode: '10006',
+      ...fields,
+    });
+  };
+  const rust = (reject: unknown) => {
+    setWasmEngineLoader(() => new Promise(() => {}));
+    const value = new RustEngineExchange('bybit', { key: '', secret: '', publicDataOnly: true }, new FrameStore());
+    exchanges.push(value);
+    Object.assign(value as unknown as Record<string, unknown>, {
+      capabilityRecord: JSON.parse(engineCapabilities('bybit')),
+      host: { command: () => Promise.reject(reject), dispose: () => {}, flush: () => {} },
+    });
+    const errors = vi.fn();
+    value.on('error', errors);
+    return { exchange: value as unknown as { command: (command: { op: string }) => Promise<unknown> }, errors };
+  };
+
+  it('rejects to its caller with no error event or report, leaving a warning', async () => {
+    const error = rateLimited();
+    const { exchange, errors } = rust(error);
+    await expect(exchange.command({ op: 'fetchCandles' })).rejects.toBe(error);
+    expect(errors).not.toHaveBeenCalled();
+    expect(captureException).not.toHaveBeenCalled();
+    expect(exchangeErrorLogged()).toBe(false);
+    expect(vi.mocked(console.warn).mock.calls.flat().join(' ')).toContain('candle read rate limited');
+  });
+
+  it.each([
+    ['another read', 'fetchOrderBook', {}],
+    ['a candle read failing for another kind', 'fetchCandles', { kind: 'rejected', outcome: 'rejected' }],
+  ])('still reports %s', async (_name, op, fields) => {
+    const error = rateLimited(fields);
+    const { exchange, errors } = rust(error);
+    await expect(exchange.command({ op })).rejects.toBe(error);
+    expect(errors).toHaveBeenCalledOnce();
+    expect(captureException).toHaveBeenCalledOnce();
+  });
+});
