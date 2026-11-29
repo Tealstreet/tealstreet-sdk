@@ -463,6 +463,15 @@ impl Devices {
         delivery: Arc<crate::out::Delivery>,
         now: Instant,
     ) {
+        // A same-socket re-init under another registration moves the socket. Earlier
+        // sends keep their own `Delivery`, so proofs of them still settle the old device.
+        for known in self
+            .known
+            .iter_mut()
+            .filter(|known| known.device != *device)
+        {
+            known.sockets.retain(|(held, _)| *held != socket);
+        }
         let known = match self.known.iter().position(|known| known.device == *device) {
             Some(index) => &mut self.known[index],
             None => {
@@ -2400,6 +2409,27 @@ mod tests {
         devices.held(&[39], at(31 + 30));
         let registrations: Vec<_> = devices.registrations().cloned().collect();
         assert_eq!(registrations, [device("tab")], "30 min after it last held");
+    }
+
+    /// A same-socket re-init under a new `instanceId` (#3864) moves the socket:
+    /// the old registration stops holding through it and ages out after the TTL.
+    #[test]
+    fn a_socket_joining_as_another_registration_leaves_the_old_record() {
+        let start = Instant::now()
+            .checked_sub(Duration::from_secs(40 * 60))
+            .expect("uptime");
+        let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
+        let mut devices = Devices::default();
+        devices.joined(&device("tab1"), 7, Arc::default(), at(0));
+        devices.joined(&device("tab2"), 7, Arc::default(), at(1));
+        assert_eq!(devices.of(7).0, device("tab2"));
+        devices.held(&[7], at(1 + 30));
+        let registrations: Vec<_> = devices.registrations().cloned().collect();
+        assert_eq!(
+            registrations,
+            [device("tab2")],
+            "tab1 no longer holds via 7"
+        );
     }
 
     /// A bare socket (no `instanceId`) that left can never be owed anything again,

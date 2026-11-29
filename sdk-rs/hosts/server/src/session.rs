@@ -1688,6 +1688,18 @@ impl Session {
             previous.finish_registration(&out);
             self.resnapshot(&init.account_name, Some(interval.clone()))
                 .await;
+            // An NX reload re-inits on this socket under a new `instanceId` (#3864):
+            // the algo host must attribute this socket's sends and Pongs to it.
+            if previous.instance_id() != out.instance_id()
+                && let Some(algos) = &account.algos
+            {
+                let _ = algos.send(crate::algos::AlgoInput::Joined {
+                    socket: self.socket,
+                    device: out.instance_id().map(Arc::from),
+                    outbox: out.outbox(),
+                    delivery: out.delivery(),
+                });
+            }
             if !account.is_public() {
                 account.confirm_signing_mode(
                     self.socket,

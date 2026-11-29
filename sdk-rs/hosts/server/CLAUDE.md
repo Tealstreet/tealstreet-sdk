@@ -533,7 +533,9 @@ record per device, marked held every 60 s while it holds), until that device
 proves it; one device's proof never cancels another's. Only a Pong echoing a
 keepalive Ping written after the frame proves it (`out::Delivery`); no other
 inbound frame does. `Joined` carries the joining socket's own outbox and queue, so
-a replay reaches the joiner, not whoever signs. Debts not held by a named device are
+a replay reaches the joiner, not whoever signs. A same-socket re-init under
+another `instanceId` (each NX reload) also sends `Joined`, moving the socket to
+the new registration; earlier sends still prove the old one (#3864). Debts not held by a named device are
 kept apart (the invariant is spelled out at `algos::Unheard`). Nobody holding the
 account, with no bare client gone recently, leaves one any joiner may take and
 then settle by its own proof. Bare clients (no `instanceId`) cannot be told apart,
