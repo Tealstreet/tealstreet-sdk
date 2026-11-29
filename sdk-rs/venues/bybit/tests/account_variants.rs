@@ -126,6 +126,12 @@ fn inverse_native_quantity_and_coin_position_units() {
     assert_eq!(position.contracts, 0.02);
     assert_eq!(position.notional, 1000.0);
     assert_eq!(position.unrealized_pnl, 0.002);
+    // AGT-391: published PnL is the same quote value the balance sums; the coin stays native.
+    assert_eq!(h.engine.store().public_unrealized_pnl(0), Some(100.0));
+    assert_eq!(
+        h.engine.store().position_output_extras(0).unwrap()[1],
+        Some(0.002)
+    );
     assert_eq!(h.engine.store().balance().upnl, 100.0);
     assert_eq!(h.engine.store().balance().total, 1000.0);
 }
