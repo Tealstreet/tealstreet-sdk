@@ -111,11 +111,7 @@ fn nx_field_rules_bound_lists_and_exclude_signed_material() {
     let mut error = VenueError::new(UNSAFE)
         .outcome(Outcome::Unknown)
         .venue_code(UNSAFE);
-    error.venue_message = Some(
-        format!("body payload endpoint {UNSAFE}")
-            .into_boxed_str()
-            .into(),
-    );
+    error.venue_message = Some(format!("body payload endpoint {UNSAFE}").into_boxed_str());
     let mut ids = vec![
         UNSAFE.into(),
         "".into(),
