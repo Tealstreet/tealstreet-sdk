@@ -1168,6 +1168,21 @@ fn a_refused_resend_signature_after_a_signature_rejection_is_unknown() {
     assert!(failed.requests.is_empty());
     let error = terminal(&failed).expect("one terminal").unwrap_err();
     assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    // The released write is the Unknown's source; the refused resend never left.
+    let events = unknown_events(&failed);
+    assert_eq!(events.len(), 1, "{:?}", failed.actions);
+    assert!(
+        events[0]
+            .fields
+            .contains(&("request", first.id.0.to_string().into())),
+        "{:?}",
+        events[0].fields
+    );
+    assert!(
+        events[0].fields.contains(&("status", 400u16.into())),
+        "{:?}",
+        events[0].fields
+    );
 }
 
 #[test]
