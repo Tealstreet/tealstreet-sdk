@@ -78,6 +78,8 @@ struct Job {
     auth_error: Option<VenueError>,
     calls: VecDeque<Call>,
     ids: Vec<String>,
+    /// Orders this job placed; a cancel ACK's order is in `ids` but was not placed.
+    placed: Vec<String>,
     collect: bool,
     data: Option<String>,
 }
@@ -148,8 +150,13 @@ fn drb_native_unknown(
     status: u16,
 ) {
     if let (Owner::Command { id, .. }, Some(attempt)) = (job.root.owner(), attempt) {
-        let event =
-            crate::unknown_outcome::event(id, attempt, Some(status), &job.ids, std::iter::empty());
+        let event = crate::unknown_outcome::event(
+            id,
+            attempt,
+            Some(status),
+            &job.placed,
+            std::iter::empty(),
+        );
         cx.event(event.level, event.code, event.message, event.fields);
     }
 }
@@ -429,6 +436,7 @@ impl Coinbase {
                     auth_error: None,
                     calls,
                     ids: vec![],
+                    placed: vec![],
                     collect,
                     data: None,
                 },
@@ -539,6 +547,7 @@ impl Coinbase {
                 auth_error: None,
                 calls: VecDeque::from([call]),
                 ids: vec![],
+                placed: vec![],
                 collect: false,
                 data: None,
             },
@@ -920,6 +929,9 @@ impl Coinbase {
                                 self.drb_poll(cx);
                             }
                             self.trading_drb.recovery.remove(&call.key());
+                            if matches!(call.method, Method::Buy | Method::Sell) {
+                                job.placed.extend(ids.iter().cloned());
+                            }
                             job.ids.extend(ids);
                             job.data = data;
                             let _ = cx.finish_http_context(&request.context);
