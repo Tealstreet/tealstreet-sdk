@@ -1372,6 +1372,10 @@ impl Venue for Hyperliquid {
     fn display_name(&self) -> Option<&str> {
         Some("Hyperliquid")
     }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(trading::engine_unknown_telemetry)
+    }
+
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
         true
