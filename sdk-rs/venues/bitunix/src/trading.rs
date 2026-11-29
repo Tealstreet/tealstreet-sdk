@@ -2541,8 +2541,9 @@ impl BitunixFutures {
         error: &VenueError,
         unknown: bool,
     ) {
-        if (200..300).contains(&status)
-            && unknown
+        // Engine-sealed statuses (408/429/5xx) never reach the venue; every
+        // status that does, 3xx and other 4xx included, is reported here.
+        if unknown
             && let Some(id) = self
                 .trading
                 .live

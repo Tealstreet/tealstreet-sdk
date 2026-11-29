@@ -3,9 +3,10 @@
 Bitunix registers the static engine hook for engine-sealed Unknown completions,
 including HTTP 408/429/5xx and lost replies in ordinary and frame-fed modes.
 The callback reads sealed facts and returns a warning event. It has no request,
-store, classification or retry authority. Native-decoded 2xx Unknowns use the
-same projection through the venue's existing completion path. The engine hook
-does not run for those native results.
+store, classification or retry authority. Native-decoded Unknowns at any other
+status (2xx, 3xx, and 4xx outside 408/429) use the same projection through the
+venue's existing completion path. The engine hook does not run for those native
+results.
 
 Native failure reporting follows the classified write outcome. Code `30042`
 remains Unknown and emits once even though its raw decoder fallback says
