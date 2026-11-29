@@ -1920,21 +1920,23 @@ impl Venue for BinanceFutures {
                             .min_notional
                             .insert(market.symbol.clone(), num::parse(notional));
                     }
-                    if let Some(lot) = m
-                        .filters
-                        .iter()
-                        .find(|f| f.filter_type == "LOT_SIZE")
-                        .and_then(|f| f.min_qty.as_deref())
-                    {
-                        self.trading
-                            .lot_minimum
-                            .insert(market.symbol.clone(), num::parse(lot));
-                    }
                     if !market.precision.is_tradable() {
                         *rejected = true;
                         safe_cex_engine::startup::skipped_row(cx);
                         return;
                     }
+                    // Only an accepted row replaces the minimum; one without it clears it.
+                    match m
+                        .filters
+                        .iter()
+                        .find(|f| f.filter_type == "LOT_SIZE")
+                        .and_then(|f| f.min_qty.as_deref())
+                        .map(num::parse)
+                        .filter(|lot| lot.is_finite())
+                    {
+                        Some(lot) => self.trading.lot_minimum.insert(market.symbol.clone(), lot),
+                        None => self.trading.lot_minimum.remove(&market.symbol),
+                    };
                     markets.push(market);
                 }
             }
