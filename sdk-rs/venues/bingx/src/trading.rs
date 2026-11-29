@@ -1052,24 +1052,24 @@ impl Trading {
             decoded
         };
         // A guarded replacement must prove a NEW order on the edited symbol.
-        let decoded = match (
-            &decoded,
-            self.jobs
-                .get(&request.command)
-                .and_then(|r| r.job.guard.as_ref()),
-        ) {
-            (Ok(ids), Some(guard))
-                if matches!(call, Call::Place)
-                    && (!consistent_symbol
-                        || ids.is_empty()
-                        || ids.iter().any(|id| id == &guard.order.id)) =>
-            {
-                Err(unknown(format!(
-                    "BingX didn’t confirm a new {} order. Check your open orders before trying again.",
-                    guard.order.symbol
-                )))
-            }
-            _ => decoded,
+        let unproven_replacement = self
+            .jobs
+            .get(&request.command)
+            .and_then(|r| r.job.guard.as_ref())
+            .filter(|guard| {
+                matches!(call, Call::Place)
+                    && decoded.as_ref().is_ok_and(|ids| {
+                        !consistent_symbol
+                            || ids.is_empty()
+                            || ids.iter().any(|id| id == &guard.order.id)
+                    })
+            });
+        let decoded = match unproven_replacement {
+            Some(guard) => Err(unknown(format!(
+                "BingX didn’t confirm a new {} order. Check your open orders before trying again.",
+                guard.order.symbol
+            ))),
+            None => decoded,
         };
         let result = if let (true, Ok(ids)) = (
             envelope.as_ref().is_ok_and(|e| e.code == 0),
