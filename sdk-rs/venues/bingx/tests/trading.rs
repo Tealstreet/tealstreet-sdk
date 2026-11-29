@@ -3803,3 +3803,65 @@ fn a_rate_limited_or_server_failure_keeps_unknown_words_even_with_missing_order_
         assert_eq!(h.failures[0].protection, None);
     }
 }
+
+fn review_a_prove_cancel_without_collect(h: &mut Harness) {
+    let id = h.requests.remove(0).id;
+    h.now += 1.;
+    let proof = serde_json::json!({"code":0,"data":{"orderId":order().id,"status":"CANCELED","executedQty":"0"}}).to_string();
+    h.engine.handle(
+        h.now,
+        Event::HttpResponse {
+            request: id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: &proof,
+            },
+        },
+    );
+}
+fn review_a_harness(limit: bool) -> Harness {
+    if limit {
+        closing_limit()
+    } else {
+        let mut h = guarded_stop(true);
+        edit_stop(&mut h);
+        h
+    }
+}
+// R3 (kills M6)
+#[test]
+fn review_a_a_row_that_left_the_store_after_the_proof_still_places_once() {
+    for limit in [false, true] {
+        let mut h = review_a_harness(limit);
+        review_a_prove_cancel_without_collect(&mut h);
+        let id = order().id;
+        h.engine.store_mut().remove_orders(&[id.as_str()]);
+        h.collect();
+        assert_eq!(
+            h.requests.len(),
+            1,
+            "limit={limit}: {:?} {:?}",
+            h.done,
+            h.failures
+        );
+        assert_eq!(h.requests[0].method, safe_cex_engine::Method::Post);
+    }
+}
+// R4 (kills M7)
+#[test]
+fn review_a_a_reopened_row_after_the_proof_vetoes_the_replacement() {
+    for limit in [false, true] {
+        let mut h = review_a_harness(limit);
+        review_a_prove_cancel_without_collect(&mut h);
+        h.engine
+            .store_mut()
+            .update_order(&order().id, |o| o.status = OrderStatus::Open);
+        h.collect();
+        assert!(h.requests.is_empty(), "limit={limit}");
+        assert_eq!(
+            h.failures[0].protection,
+            Some(safe_cex_engine::error::Protection::Unprotected)
+        );
+    }
+}

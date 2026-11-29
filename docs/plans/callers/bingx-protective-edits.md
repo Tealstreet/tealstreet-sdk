@@ -84,9 +84,10 @@ The command captures its original immutable edit before the read. Once the full
 envelope succeeds, it validates the captured guard and hands that same preflight
 to the existing write plan. Changed/filled orders, a vanished protected position,
 a crossed trigger, a retired owner or a failed read leave the original open with
-NotSent. Every later managed Claim still performs the unchanged pure guard,
-including re-signs; expiry at that boundary never schedules
-another read. LOCAL/COSIGNED frame-fed page engines can therefore obtain genuine
+NotSent. Every later managed Claim of the cancel still performs the unchanged
+pure guard, including re-signs; expiry at that boundary never schedules
+another read. The replacement placement's Claim instead re-checks only the
+cancelled original (see above), with no reference, trigger or position check. LOCAL/COSIGNED frame-fed page engines can therefore obtain genuine
 proof without trusting frame arrival or changing the VENUE_STATE format.
 
 Fixture changes preserve the positive wire assertions while supplying explicit
