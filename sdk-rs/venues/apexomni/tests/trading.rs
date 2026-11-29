@@ -3031,3 +3031,9 @@ fn engine_ambiguity_429_signature_code_cannot_resend() {
         out
     );
 }
+
+#[test]
+fn trade_dispatch_has_no_panic_arm() {
+    // venues/apexomni/tests
+    assert!(!include_str!("../src/trading.rs").contains("Err(_) => unreachable!(),"));
+}

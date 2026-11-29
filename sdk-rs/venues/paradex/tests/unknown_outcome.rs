@@ -782,3 +782,13 @@ fn two_accounts_waiting_on_jwt_keep_each_requests_correlation() {
         assert_eq!(events(&second).len(), 1);
     }
 }
+
+#[test]
+fn response_reporting_has_no_panic_arm() {
+    // venues/paradex/tests
+    let src = include_str!("../src/trading.rs");
+    assert!(
+        !src.contains(".expect(\"dispatched proof read\")")
+            && !src.contains(".expect(\"dispatched guarded cancel\")")
+    );
+}

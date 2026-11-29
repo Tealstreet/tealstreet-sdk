@@ -201,3 +201,31 @@ fn projection_stays_inside_engine_string_cap_without_truncation_markers() {
     assert!(ids.len() <= safe_cex_engine::log::MAX_LOG_BYTES);
     assert_eq!(ids.split(',').count(), 15);
 }
+
+#[test]
+fn short_non_decimal_ids_are_omitted() {
+    use safe_cex_engine::{EngineUnknownOutcome, RequestId, Venue, VenueError};
+    let error = VenueError {
+        partial: Some(Box::new(safe_cex_engine::error::Partial {
+            order_ids: vec!["cid-7".into(), "12ab".into(), "123".into()],
+            total: None,
+            failed_index: None,
+        })),
+        ..VenueError::default()
+    };
+    let event = safe_cex_venue_lighter::Lighter::unknown_outcome_telemetry().unwrap()(
+        &EngineUnknownOutcome {
+            now: 0.,
+            command: 1,
+            request: RequestId(1),
+            status: None,
+            error: &error,
+        },
+    );
+    let placed = event
+        .fields
+        .iter()
+        .find(|(k, _)| *k == "placedOrderIds")
+        .unwrap();
+    assert_eq!(placed.1.as_str(), Some("123"));
+}

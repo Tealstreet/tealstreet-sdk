@@ -2462,3 +2462,39 @@ fn a_nonce_retry_after_the_exemption_expires_is_signed_as_the_gate_decided() {
     assert_eq!(wire(retry)["Nonce"], 20);
     assert!(wire(retry).get("L2TxAttributes").is_none());
 }
+
+#[test]
+fn decoded_unknown_uses_closed_fields() {
+    for (status, body) in [
+        (200, "not json"),
+        (200, r#"{"code":23000,"message":"quota"}"#),
+    ] {
+        let (mut e, _) = ready_unattributed();
+        let r = begin(&mut e, vec![limit()]);
+        reply(&mut e, &r, status, body);
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        let events: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::Event(ev)) if ev.code == "order.outcome_unknown" => Some(ev),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.len(), 1);
+        let mut keys: Vec<_> = events[0].fields.iter().map(|(k, _)| *k).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "command",
+                "outcome",
+                "placedOrderIds",
+                "request",
+                "status",
+                "unknownIndices"
+            ],
+            "{body}: {:?}",
+            events[0]
+        );
+    }
+}
