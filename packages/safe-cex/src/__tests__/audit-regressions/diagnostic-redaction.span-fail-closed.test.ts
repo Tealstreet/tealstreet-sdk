@@ -69,6 +69,7 @@ describe('the cut keeps only a value-free prefix', () => {
     ['a hyphenated word', 'socket private-uninitialized, session: x', 'socket private-uninitialized, session: [REDACTED]'],
     ['an underscored word', 'socket private_uninitialized session: x', 'socket private_uninitialized session: [REDACTED]'],
     ['a hyphenated venue tag', '[lighter-robinhood] stream stopped, session: x', '[lighter-robinhood] stream stopped, session: [REDACTED]'],
+    ['a 3-part joined word', 'socket private-read-only, session: x', 'socket private-read-only, session: [REDACTED]'],
   ])('keeps %s', (_name, input, expected) => {
     expect(safeCex(input)).toBe(expected);
     expect(telemetry(input)).toBe(expected);
@@ -83,6 +84,9 @@ describe('the cut keeps only a value-free prefix', () => {
     ['a joined header name', 'X-CH-SIGN hunter session: x'],
     ['a hyphenated tag with a digit', '[lighter-2] stream stopped, session: x'],
     ['a signed number', 'Binance -2015 refused, session: x'],
+    // Review B @5d6bd194: a passphrase-shaped joined word (4 parts) goes whole.
+    ['a 4-part joined word', 'correct-horse-battery-staple apiKey=x'],
+    ['a joined word over 32 characters', 'abcdefghijklmno-abcdefghijklmno-abc apiKey=x'],
   ])('redacts the whole string for %s', (_name, input) => {
     expect(safeCex(input)).toBe('[REDACTED]');
     expect(telemetry(input)).toBe('[REDACTED]');

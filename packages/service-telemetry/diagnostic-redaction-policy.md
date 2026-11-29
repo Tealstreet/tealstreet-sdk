@@ -82,7 +82,8 @@ role to the end. That cut FAILS CLOSED. The text before the earliest role (a
 label, header tuple or auth operation) is kept only when `isSafeDiagnosticPrefix`
 (http-over-websocket `diagnosticUrl.ts`, shared by all three redactors) finds it
 plainly value-free: ASCII words of at most 15 letters, lowercase hyphen- or
-underscore-joined words (`private-uninitialized`), a lone `-`, numbers of at most 8
+underscore-joined words of at most 3 parts and 32 characters (`private-uninitialized`),
+a lone `-`, numbers of at most 8
 digits and `[tag]` tokens (`[lighter-robinhood]`). Mixed letters and digits
 (`1000PEPEUSDT`), uppercase joined symbols (`BTC-PERP`), decimals, paths,
 apostrophes, an assignment, quote, `%` escape, hex/base64 run, JWT, joined header
