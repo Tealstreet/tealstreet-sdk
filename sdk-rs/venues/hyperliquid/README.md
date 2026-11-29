@@ -101,9 +101,9 @@ queued, so a delayed snapshot never replaces a newer mark.
 
 The sizing read (`orderStatus`) separates Hyperliquid's `{"status":"unknownOid"}`,
 the venue saying it does not know the order, from a reply it cannot read, as the
-history lookup does. That answer refuses `rejected` / `notSent` with "the order no
-longer exists on Hyperliquid"; only a reply it cannot parse says "unreadable".
-Neither cancels anything.
+history lookup does. That answer refuses `rejected` / `notSent` with "Hyperliquid
+does not know this order (it may have filled or been cancelled)"; only a reply it
+cannot parse says "unreadable". Neither cancels anything.
 
 The put-back after a refused replacement never consults the mark: the position is
 unprotected until it lands, and the original trigger was already accepted. It is

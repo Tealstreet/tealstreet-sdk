@@ -603,13 +603,13 @@ fn sizing_read_refusal(body: &str) -> safe_cex_engine::VenueError {
 // TEALSTREET-NEXT-EK9: `unknownOid` is Hyperliquid saying it does not know the order,
 // a clear answer that was reported as an unreadable read.
 #[test]
-fn an_unknown_oid_sizing_read_says_the_order_no_longer_exists() {
+fn an_unknown_oid_sizing_read_says_hyperliquid_does_not_know_the_order() {
     let error = sizing_read_refusal(r#"{"status":"unknownOid"}"#);
     assert_eq!(error.outcome, Some(Outcome::NotSent));
     assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
     assert_eq!(
         error.message,
-        "Hyperliquid amendment not sent: the order no longer exists on Hyperliquid"
+        "Hyperliquid amendment not sent: Hyperliquid does not know this order (it may have filled or been cancelled)"
     );
 }
 

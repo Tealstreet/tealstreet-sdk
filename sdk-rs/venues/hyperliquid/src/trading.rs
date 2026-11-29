@@ -1765,7 +1765,7 @@ impl Hyperliquid {
         let gone = matches!(read, Ok((UNKNOWN_OID, _, _)));
         let sized = read.and_then(|(status, total, left)| {
             if status == UNKNOWN_OID {
-                return Err("the order no longer exists on Hyperliquid".into());
+                return Err("Hyperliquid does not know this order (it may have filled or been cancelled)".into());
             }
             if !matches!(status, "open" | "triggered") {
                 return Err(format!("Hyperliquid order is already {status}"));
