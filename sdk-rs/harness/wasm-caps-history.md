@@ -2195,3 +2195,22 @@ failed on the same cap), so the combined cap is `nextWasmCap` over the size its
 | txflow | 2334735 | 2333696 | 2345984 |
 | weex | 2219863 | 2215936 | 2230272 |
 | combined | 18162514 | 18151424 | 18172928 |
+
+## 2026-11-29 — #3867 chaser fill and refusal fixes raise the bitget cap
+
+#3867 fixes two chaser order-path bugs (#3865, #3866):
+- a split part seen finished at its placement answer has its fill applied
+  before its row can drop;
+- a refused stop cancel settles only on terminal evidence, with fills compared
+  against the placement rounded to its placement-unit step (MEXC by contract).
+
+That adds about 1.3 KB per family. bitget now measures 1333 B over its ceiling.
+Every other family passes under its current cap. Rule-17 raise per
+`harness/CLAUDE.md`, generated with `update-wasm-caps.mjs` from PR run
+46220459883 (sealed source `f571f5c9dc552649b8e4234c5afd466777136222`, the merge
+of PR head `bb06332da6934a91949e3ff9f0c3caa3f8834350` into master
+`92f3d8036de01b344c86b09a022c183e597f1723`), filtered to bitget.
+
+| family | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitget | 2996533 | 2995200 | 3007488 |
