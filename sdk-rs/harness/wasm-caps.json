@@ -1,14 +1,14 @@
 {
   "schema": 1,
   "reserveBytes": 10240,
-  "combined": 18172928,
+  "combined": 18214912,
   "families": {
     "apexomni": 2300928,
     "asterdex": 2456576,
     "backpack": 2275328,
     "binance": 2486272,
     "bingx": 2374656,
-    "bitget": 3006464,
+    "bitget": 3007488,
     "bitrue": 2107392,
     "bitunix": 2202624,
     "blofin": 2271232,
@@ -29,6 +29,6 @@
     "polymarket": 1838080,
     "txflow": 2345984,
     "weex": 2230272,
-    "woo": 2979840
+    "woo": 2992128
   }
 }
