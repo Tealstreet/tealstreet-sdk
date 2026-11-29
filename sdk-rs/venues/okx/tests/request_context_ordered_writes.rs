@@ -1423,6 +1423,95 @@ fn unknown_after_a_signature_refusal_keeps_the_engine_http_sealing_text() {
     ));
 }
 
+/// A released 50113 grants one resend; when its signature is then refused, the
+/// engine journal alone seals the placement Unknown and reports it exactly once.
+#[test]
+fn a_refused_resend_signature_after_a_signature_rejection_reports_unknown_once() {
+    use safe_cex_engine::Outcome;
+    use safe_cex_engine::test_support::{RefusingSigner, outcome_unknown_events};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    for status in [200u16, 401] {
+        for refusing in [false, true] {
+            let refuse = Arc::new(AtomicBool::new(false));
+            let mut engine = support::trading_engine_configure(|engine| {
+                let inner = engine.signer().unwrap();
+                engine
+                    .set_signer(Some(Arc::new(RefusingSigner {
+                        inner,
+                        refuse: refuse.clone(),
+                    })))
+                    .unwrap();
+            });
+            place(&mut engine, vec![order(1)]);
+            let first = prepared(&mut engine, 5.);
+            let Action::Http(write) = post(&first) else {
+                unreachable!()
+            };
+            let write = write.id;
+            refuse.store(refusing, Ordering::SeqCst);
+            refuse_write(&mut engine, write, status, 6.);
+            let output = prepared(&mut engine, 6.);
+            let resent = output.iter().any(|action| {
+                matches!(action,
+                    Action::Http(request) if request.method != safe_cex_engine::Method::Get
+                )
+            });
+            if !refusing {
+                assert!(resent, "HTTP {status}: the control's resend is released");
+                assert!(failures(&output).is_empty(), "HTTP {status}");
+                continue;
+            }
+            assert!(!resent, "HTTP {status}: the resend was refused unsigned");
+            let errors = failures(&output);
+            assert_eq!(errors.len(), 1, "HTTP {status}: one terminal");
+            assert_eq!(errors[0].outcome, Some(Outcome::Unknown), "{:?}", errors[0]);
+            let events = outcome_unknown_events(&output);
+            assert_eq!(events.len(), 1, "HTTP {status}: {events:?}");
+            let fields = &events[0].fields;
+            assert!(
+                fields.contains(&("request", write.0.to_string().into())),
+                "{fields:?}"
+            );
+            assert!(fields.contains(&("status", status.into())), "{fields:?}");
+            let (mut now, mut later) = (6., Vec::new());
+            for action in &output {
+                if let Action::SetTimer { timer, at_ms } = action {
+                    now = at_ms.max(now);
+                    engine.handle(now, Event::TimerFired { timer: *timer });
+                    later.extend(prepared(&mut engine, now));
+                }
+            }
+            later.extend(prepared(&mut engine, now + 1_000.));
+            assert!(
+                outcome_unknown_events(&later).is_empty(),
+                "HTTP {status}: reported exactly once"
+            );
+        }
+    }
+}
+
+fn refuse_write(
+    engine: &mut Engine<Okx>,
+    request: safe_cex_engine::RequestId,
+    status: u16,
+    now: f64,
+) {
+    engine.handle(
+        now,
+        Event::HttpResponse {
+            request,
+            response: Response {
+                status,
+                headers: "",
+                body: SIGNATURE_REJECTED,
+            },
+        },
+    );
+}
+
 #[test]
 fn unknown_after_a_cancel_refusal_keeps_the_engine_refusal_sealing_text() {
     // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at okx.exchange.ts:2355-2363.

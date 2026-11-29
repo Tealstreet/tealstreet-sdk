@@ -451,6 +451,100 @@ fn frame_fed_and_streamed_engine_unknowns_emit_once() {
     }
 }
 
+/// Releases one write through a refusing signer, answers it 40101 at HTTP 200 with the
+/// resend's signature `refused` or not, and returns the harness and first request.
+fn signature_rejected(
+    refused: bool,
+    command: Command,
+    path: &str,
+) -> (Harness, safe_cex_engine::HttpRequest) {
+    use safe_cex_engine::test_support::RefusingSigner;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let refuse = Arc::new(AtomicBool::new(false));
+    let engine = support::fixture::engine_wrapping(Harness::options(), |inner| {
+        Arc::new(RefusingSigner {
+            inner,
+            refuse: refuse.clone(),
+        })
+    });
+    let mut h = Harness::with_engine(engine);
+    h.load();
+    h.actions.clear();
+    h.event(Event::Command(command));
+    let first = h.http(path);
+    h.actions.clear();
+    refuse.store(refused, Ordering::SeqCst);
+    h.respond(&first, r#"{"code":40101,"message":"bad signature"}"#);
+    advance(&mut h);
+    (h, first)
+}
+
+/// A released 40101 grants one resend; when its signature is then refused, the engine
+/// journal seals the write Unknown and cryptocom's projection reports it exactly once.
+#[test]
+fn a_refused_resend_signature_after_a_signature_rejection_reports_unknown_once() {
+    let order: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_str(
+        r#"{"symbol":"BTCUSD-PERP","type":"limit","side":"buy","amount":0.001,"price":90}"#,
+    )
+    .unwrap();
+    let writes = [
+        (
+            Command::PlaceOrders {
+                command: 71,
+                orders: vec![order],
+            },
+            71,
+            "private/create-order",
+        ),
+        (
+            Command::CancelSymbolOrders {
+                command: 72,
+                symbol: "BTCUSD-PERP".into(),
+            },
+            72,
+            "private/cancel-all-orders",
+        ),
+    ];
+    for (command, id, path) in writes {
+        let released = |h: &Harness| {
+            h.actions
+                .iter()
+                .filter(|action| matches!(action, Action::Http(r) if r.url.contains(path)))
+                .count()
+        };
+        // Control: without the refusal the same answer grants and releases the resend.
+        let (mut h, first) = signature_rejected(false, command.clone(), path);
+        let resend = h.http(path);
+        assert_ne!(resend.id, first.id, "{path}");
+        assert!(h.failures.is_empty(), "{path}: {:?}", h.failures);
+        assert!(events(&h).is_empty(), "{path}");
+
+        let (mut h, first) = signature_rejected(true, command, path);
+        assert_eq!(released(&h), 0, "{path}: the resend was refused unsigned");
+        assert_eq!(h.failures.len(), 1, "{path}: one terminal");
+        assert_eq!(h.failures[0].outcome, Some(Outcome::Unknown), "{path}");
+        let emitted = events(&h);
+        assert_eq!(emitted.len(), 1, "{path}: {emitted:?}");
+        assert_field_rules(emitted[0]);
+        let fields = &emitted[0].fields;
+        assert!(
+            fields.contains(&("command", format!("cryptocom.{id}").into())),
+            "{fields:?}"
+        );
+        assert!(
+            fields.contains(&("request", first.id.0.to_string().into())),
+            "{fields:?}"
+        );
+        assert!(fields.contains(&("status", 200u32.into())), "{fields:?}");
+        advance(&mut h);
+        h.now += 60_000.;
+        advance(&mut h);
+        assert_eq!(events(&h).len(), 1, "{path}: reported exactly once");
+        assert_eq!(released(&h), 0, "{path}: no later resend");
+    }
+}
+
 #[test]
 fn trade_dispatch_has_no_panic_arm() {
     assert!(

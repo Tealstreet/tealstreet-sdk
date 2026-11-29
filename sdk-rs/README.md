@@ -98,6 +98,21 @@ the typed write handoff and consume its single-use binding through
 `Engine::claim_websocket_write` immediately before the physical send. The shared
 write lifecycle reports transport-neutral timeout and unproven-outcome errors.
 
+## Journal-only Unknown telemetry
+
+Sometimes only the write journal makes a command Unknown: a released, answered
+write is refused with a granted resend, and that resend is never released. In
+that case the engine reports exactly one `order.outcome_unknown` event. It names
+the released write's request and HTTP status, and uses the venue's
+`unknown_outcome_telemetry` projection, or a closed default (`command`,
+`outcome`, `request`, `status`). It is published at `drain_actions` only for a
+terminal Unknown. If the venue emitted its own `order.outcome_unknown` for that
+command, the engine adds nothing. Attribution uses the event's `command` field
+(a number, or a decimal suffix such as `asterdex.7`), or otherwise the delivery's
+command. Engine-owned sources (transport loss, unproven replies) are recorded
+with or without a hook, so the journal never names a write in their place. They
+are still published only through a venue hook.
+
 ## Bybit ticker reference freshness
 
 Bybit derivatives omit unchanged fields from ticker deltas. Only references
