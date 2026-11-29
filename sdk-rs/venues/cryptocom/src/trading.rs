@@ -126,26 +126,6 @@ struct Job {
 struct UnknownReporting {
     attempt_id: Option<safe_cex_engine::RequestId>,
     issued: usize,
-    native: Option<(safe_cex_engine::RequestId, u16)>,
-    indices: Vec<usize>,
-    engine_owned: bool,
-}
-
-impl UnknownReporting {
-    fn native_event(
-        &self,
-        command: CommandId,
-        ids: &[String],
-    ) -> Option<safe_cex_engine::LogEvent> {
-        let (request, status) = self.native.filter(|_| !self.engine_owned)?;
-        Some(crate::unknown_outcome::event(
-            command,
-            request,
-            Some(status),
-            ids,
-            self.indices.iter().copied(),
-        ))
-    }
 }
 #[derive(Default)]
 pub struct Trading {
@@ -736,18 +716,13 @@ impl Cryptocom {
         error: VenueError,
     ) {
         self.account.writes += 1;
-        let event = self.trading.jobs.get(&request.command).and_then(|job| {
-            job.unknown_reporting
-                .native_event(request.command, &job.ids)
-        });
-        let sealed = match &request.physical {
-            Physical::Prerequisite { preflight, .. } => cx.fail_preflight(preflight, error),
-            Physical::Write { plan, .. } => cx.fail_plan(plan, error),
-        };
-        if sealed.is_ok()
-            && let Some(event) = event
-        {
-            cx.event(event.level, event.code, event.message, event.fields);
+        match &request.physical {
+            Physical::Prerequisite { preflight, .. } => {
+                let _ = cx.fail_preflight(preflight, error);
+            }
+            Physical::Write { plan, .. } => {
+                let _ = cx.fail_plan(plan, error);
+            }
         }
     }
     pub(crate) fn trade_failed(
@@ -761,9 +736,6 @@ impl Cryptocom {
             self.trade_reject(cx, request, error);
             return;
         };
-        if let Some(job) = self.trading.jobs.get_mut(&request.command) {
-            job.unknown_reporting.engine_owned = true;
-        }
         let mut error = error;
         error.message = format!(
             "{}. We couldn’t confirm this change. Check your open orders before trying again.",
@@ -796,11 +768,7 @@ impl Cryptocom {
             return;
         };
         let result = serde_json::to_string(&job.ids).unwrap();
-        let event = job.unknown_reporting.native_event(command, &job.ids);
         if cx.done_plan(&plan, result).is_ok() {
-            if let Some(event) = event {
-                cx.event(event.level, event.code, event.message, event.fields);
-            }
             self.remove_trade(command);
             self.wake_next_trade(cx);
         }
@@ -1063,16 +1031,16 @@ impl Cryptocom {
             Err(_) => return,
         }
         if unknown {
-            let event = self.trading.jobs.get_mut(&request.command).and_then(|job| {
-                let reporting = &mut job.unknown_reporting;
-                if let Some(attempt) = reporting.attempt_id {
-                    reporting.native.get_or_insert((attempt, response.status));
-                    if reporting.indices.len() < crate::unknown_outcome::MAX_ENTRIES {
-                        reporting.indices.push(reporting.issued.saturating_sub(1));
-                    }
-                }
-                job.unknown_reporting
-                    .native_event(request.command, &job.ids)
+            // Failing the plan below seals it, so this is the job's only native Unknown.
+            let event = self.trading.jobs.get(&request.command).and_then(|job| {
+                let reporting = &job.unknown_reporting;
+                Some(crate::unknown_outcome::event(
+                    request.command,
+                    reporting.attempt_id?,
+                    Some(response.status),
+                    &job.ids,
+                    std::iter::once(reporting.issued.saturating_sub(1)),
+                ))
             });
             self.report_unknown(cx, &request);
             let mut error = VenueError::new(format!(
