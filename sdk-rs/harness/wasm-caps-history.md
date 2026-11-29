@@ -2211,3 +2211,17 @@ uploads no artifact, so this rule-17 raise is `planWasmCaps` from
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | bitget | 2995737 | 2995200 | 3006464 |
+
+## 2026-11-29 — #3872 Unknown-outcome telemetry raises the combined cap
+
+#3872 wires the engine-sealed Unknown telemetry hook into hyperliquid, lighter,
+paradex, grvt and apexomni. The combined package grows from 18162963 bytes
+(master `16e06177`/`f3a2add1`) to 18187484 bytes at PR head `ad675e53e0a1`, where
+Rust SDK run 46237453302 fails `combined consumers` (job 141266879009):
+`combined wasm 18187484 exceeds 18172928 bytes`. A combined package over its cap
+is not uploaded, so this rule-17 raise is `planWasmCaps` from
+`update-wasm-caps.mjs` over that logged size; every family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18187484 | 18172928 | 18198528 |
