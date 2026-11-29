@@ -4,6 +4,7 @@ mod account;
 mod history;
 mod public_read;
 pub mod sign;
+mod telemetry;
 mod trading;
 mod wire;
 
@@ -779,6 +780,10 @@ impl Venue for Polymarket {
             ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
         }
     }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(telemetry::engine_unknown)
+    }
+
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
         true

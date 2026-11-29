@@ -6851,7 +6851,11 @@ impl<V: Venue> Engine<V> {
                                     cx.io.core.fence_hold.as_deref(),
                                 )
                             }
-                            _ => "Order amendment or cancellation is already in flight".into(),
+                            // Refused before entry, so nothing went out (EKT).
+                            _ => VenueError::new(
+                                "Order amendment or cancellation is already in flight",
+                            )
+                            .outcome(crate::Outcome::NotSent),
                         };
                         let (crate::order_locks::Refusal::Conflict(id)
                         | crate::order_locks::Refusal::Capacity(id)

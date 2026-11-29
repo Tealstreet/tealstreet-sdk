@@ -2176,6 +2176,57 @@ exceeds 18172928 bytes`.
 | woo | 2981323 | 2979840 | 2992128 |
 | combined | 18181838 | 18172928 | 18192384 |
 
+## 2026-11-29 — #3877 merged with master after #3871 raises the combined cap
+
+The master merge `0046db5651a91fbc99556d356c945735c48eabd6` (master
+`c4123577168e943ab6e2549a48368629de0a092c`, with #3871, #3843, #3880 and #3878)
+adds the Binance futures `LOT_SIZE` minimum to #3877 and master's own growth.
+Every family stays under its cap. The combined package measured above its
+ceiling, so its cap is `nextWasmCap` over the size that PR run 46251061864's
+`replay combined consumers` job (141309535909) logged for sealed merge
+`e016e756a138f38ce99894a6fdb2028219fd62e8`: `combined wasm 18193247 exceeds
+18192384 bytes`. The run uploaded no combined package.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18193247 | 18192384 | 18203648 |
+
+## 2026-11-29 — #3877 merged with master after #3872 raises the apexomni, grvt, hyperliquid and combined caps
+
+The master merge `1e42fe6b7f4100185a2280b780dc9157d5e68818` (master
+`9c9f5a15249c836c6c391fb623d760f1247a2ac9`, with #3872) adds master's
+`unknown_outcome_telemetry` hooks to #3877's `display_name`/`order_minimum`
+venue hooks. apexomni, grvt, hyperliquid and the combined package measured above
+their ceilings; every other family stays under its cap with less than the 10 KiB
+reserve, which the master cap bot restores. Rule-17 raise per `harness/CLAUDE.md`,
+computed by `update-wasm-caps.mjs` from PR run 46258528477 (sealed source
+`e2fb0788fd5c1b75b543a3b49db36a8109e60384`), keeping only the over-cap families.
+The run's combined package was not uploaded (its replay job failed on the same
+cap), so the combined cap is `nextWasmCap` over the size its `combined consumers`
+job (141333005576) logged: `combined wasm 18217056 exceeds 18214912 bytes`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| apexomni | 2300996 | 2300928 | 2312192 |
+| grvt | 2240232 | 2239488 | 2250752 |
+| hyperliquid | 2502775 | 2501632 | 2513920 |
+| combined | 18217056 | 18214912 | 18228224 |
+
+## 2026-11-29 — #3877 merged with master after #3873 raises the backpack cap
+
+The master merge `e52337bfa69a5074e8bac6cc07d78c485454c27c` (master
+`adf4122f4690c4cb1b015de9da3b12cb620edc3d`, with #3873) adds master's Backpack `unknown_outcome_telemetry`
+hook to #3877's `display_name` hook. Only backpack measured above its ceiling.
+Every other family and the combined package stay under their caps; combined
+measured 18222459 B against 18228224 B, a 5765 B reserve the master cap bot
+restores. Rule-17 raise per `harness/CLAUDE.md`, computed by
+`update-wasm-caps.mjs` from PR run 46263201746 (sealed source
+`559bf8934ac9b15754a9f37fb1f00e4ec09062d2`), keeping only the over-cap family.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| backpack | 2275638 | 2275328 | 2286592 |
+
 ## 2026-11-29 — #3855 merged with #3859 and #3863 raises 24 family caps and the combined cap
 
 The master merge into #3855 (`81ea15d1`) puts the chaser's lost-row cancels and
@@ -2286,3 +2337,43 @@ target. Every other family keeps its cap.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | woo | 2981005 | 2979840 | 2992128 |
+
+## 2026-11-29 — #3872 Unknown-outcome telemetry raises the combined cap
+
+#3872 wires the engine-sealed Unknown telemetry hook into hyperliquid, lighter,
+paradex, grvt and apexomni. The combined package grows from 18162963 bytes
+(master `16e06177`/`f3a2add1`) to 18187484 bytes at PR head `ad675e53e0a1`, where
+Rust SDK run 46237453302 fails `combined consumers` (job 141266879009):
+`combined wasm 18187484 exceeds 18172928 bytes`. A combined package over its cap
+is not uploaded, so this rule-17 raise is `planWasmCaps` from
+`update-wasm-caps.mjs` over that logged size; every family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18187484 | 18172928 | 18198528 |
+
+## 2026-11-29 — #3872 merged with master re-measures the combined cap
+
+After merging master `f0b265e8`, #3872's Rust SDK run 46243940696 (sealed source
+`730704f273ec`, the merge of PR head `68aebf9fbbf7` into that master) passes
+`combined consumers` and uploads `replay-combined-package`, which measures
+18188948 bytes, leaving 9580 bytes under the 18198528-byte cap set above. This
+rule-17 raise is `planWasmCaps` from `update-wasm-caps.mjs` over that artifact's
+size. No family measures over its ceiling in that run; every family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18188948 | 18198528 | 18199552 |
+
+## 2026-11-29 — #3872 merged after #3871 raises the combined cap
+
+With #3871 merged to master (`c4123577`), #3872's merge `cc095ebeb696` adds both
+PRs' telemetry to one package. Rust SDK run 46250853911 at that head fails
+`replay combined consumers` (job 141308927085): `combined wasm 18204574 exceeds
+18199552 bytes`. A combined package over its cap is not uploaded, so this rule-17
+raise is `planWasmCaps` from `update-wasm-caps.mjs` over that logged size; every
+family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18204574 | 18199552 | 18214912 |

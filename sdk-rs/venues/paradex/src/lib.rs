@@ -7,6 +7,7 @@ mod identity;
 mod public;
 mod sbe;
 pub mod sign;
+mod telemetry;
 mod trading;
 mod venue_state;
 mod wire;
@@ -93,6 +94,10 @@ impl Venue for Paradex {
     fn display_name(&self) -> Option<&str> {
         Some("Paradex")
     }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(telemetry::engine_unknown)
+    }
+
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
         true

@@ -5,19 +5,46 @@ use safe_cex_engine::{Command, Event, Method};
 use safe_cex_venue_binance::Variant;
 use support::{Harness, Options};
 
-fn ready() -> Harness {
+/// One perpetual row; `lot` and `market` are the LOT_SIZE / MARKET_LOT_SIZE minQty,
+/// omitted when `None`.
+fn row(symbol: &str, tick: &str, lot: Option<&str>, market: Option<&str>) -> String {
+    let min = |qty: Option<&str>| qty.map_or_else(String::new, |q| format!(r#","minQty":"{q}""#));
+    format!(
+        r#"{{"symbol":"{symbol}","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","marginAsset":"USDT","contractType":"PERPETUAL","filters":[{{"filterType":"PRICE_FILTER","tickSize":"{tick}"}},{{"filterType":"LOT_SIZE","stepSize":"1"{}, "maxQty":"50"}},{{"filterType":"MARKET_LOT_SIZE","stepSize":"1"{},"maxQty":"50"}}]}}"#,
+        min(lot),
+        min(market)
+    )
+}
+
+/// A malformed row: discovery keeps the valid rows and retries the read.
+const MALFORMED: &str = r#"{"symbol":7}"#;
+
+fn ready_with(rows: &[String]) -> Harness {
     let mut h = Harness::started(Options {
         variant: Variant::UsdM,
         key: Some("fixture-key".into()),
         secret: Some("fixture-seed".into()),
         ..Options::default()
     });
-    h.respond("/fapi/v1/exchangeInfo", 200, r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","marginAsset":"USDT","contractType":"PERPETUAL","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"1","minQty":"1","maxQty":"50"},{"filterType":"MARKET_LOT_SIZE","stepSize":"1","minQty":"3","maxQty":"50"}]}]}"#);
+    let info = format!(r#"{{"symbols":[{}]}}"#, rows.join(","));
+    h.respond("/fapi/v1/exchangeInfo", 200, &info);
     h.respond("/fapi/v1/ticker/24hr", 200, support::DAILY);
     h.respond("/fapi/v1/ticker/bookTicker", 200, support::BOOK_TICKERS);
     h.respond("/fapi/v1/premiumIndex", 200, support::PREMIUM);
     h.requests.clear();
     h
+}
+
+fn ready() -> Harness {
+    ready_with(&[row("BTCUSDT", "0.1", Some("1"), Some("3"))])
+}
+
+/// The discovery retry after a partial catalogue, answered with `rows`.
+fn reread(h: &mut Harness, rows: &[String]) {
+    h.advance(60_000.0);
+    let info = format!(r#"{{"symbols":[{}]}}"#, rows.join(","));
+    h.respond("/fapi/v1/exchangeInfo", 200, &info);
+    h.requests.clear();
 }
 
 fn place(h: &mut Harness, order: &str) {
@@ -77,4 +104,40 @@ fn a_limit_order_rounding_below_one_lot_is_still_refused() {
         error.contains("Order size 0.4 BTC is below Binance's minimum of 1 BTC."),
         "{error}"
     );
+}
+
+fn limit_of_two_is_sent(h: &mut Harness) {
+    place(
+        h,
+        r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":2,"price":100}"#,
+    );
+    let sent = h.take("/fapi/v1/order");
+    assert!(sent.url.contains("quantity=2&"), "{}", sent.url);
+}
+
+#[test]
+fn a_reread_without_a_lot_size_minimum_clears_the_cached_one() {
+    let mut h = ready_with(&[
+        row("BTCUSDT", "0.1", Some("3"), Some("3")),
+        MALFORMED.into(),
+    ]);
+    reread(&mut h, &[row("BTCUSDT", "0.1", None, None)]);
+    limit_of_two_is_sent(&mut h);
+}
+
+#[test]
+fn a_rejected_reread_row_does_not_replace_the_lot_size_minimum() {
+    let mut h = ready_with(&[
+        row("BTCUSDT", "0.1", Some("1"), Some("3")),
+        MALFORMED.into(),
+    ]);
+    // tickSize 0 is not tradable: the row is skipped and the stored market kept.
+    reread(
+        &mut h,
+        &[
+            row("BTCUSDT", "0", Some("10"), Some("10")),
+            row("ETHUSDT", "0.1", Some("1"), Some("1")),
+        ],
+    );
+    limit_of_two_is_sent(&mut h);
 }
