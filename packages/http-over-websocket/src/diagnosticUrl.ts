@@ -73,10 +73,56 @@ export const isDiagnosticSecretKey = (key: string, includeAuthTiming = false): b
   );
 };
 
+/**
+ * Text kept before a cut credential role (TEALSTREET-NEXT-E48) must be plainly free of
+ * values: ASCII words of at most 15 letters (lowercase hyphen- or underscore-joined words of
+ * at most 3 parts and 32 characters, so `private-uninitialized`), numbers of at most 8 digits, a lone `-`, and `[tag]`
+ * tokens such as `[lighter-robinhood]`. Anything else fails and the caller redacts the
+ * whole string as before: mixed letters and digits (`1000PEPEUSDT`), uppercase joined
+ * symbols (`BTC-PERP`),
+ * decimals, paths, apostrophes, assignments, quotes, `%` escapes, hex/base64 runs,
+ * JWTs, markers, non-ASCII lookalikes, and joined words with a credential part
+ * (`X-CH-SIGN`). Fail closed: a kept prefix is the only text the cut can leak.
+ */
+// A joined word is capped at 3 parts and 32 characters: a longer one is passphrase-shaped.
+const PLAIN_WORD = /^(?:[A-Za-z]{1,15}|[a-z]{1,15}(?:[-_][a-z]{1,15}){1,2})$/;
+const CREDENTIAL_PART =
+  /^(?:sign|signature|sig|key|apikey|token|passphrase|password|passwd|pwd|pass|secret|auth|authorization|authentication|session|timestamp|cookie|nonce|jwt|hmac|seed|mnemonic|proof|challenge|credential|credentials|bearer|otp|pin)$/;
+const CREDENTIAL_SUBSTRING =
+  /apikey|listenkey|privatekey|accesskey|passphrase|password|secret|signature|authoriz|authent|credential|mnemonic|token|session|cookie|jwt|hmac|apisign|accesssign|kcapi|okaccess|xbapi|xmbx/;
+// A credential word anywhere in the kept text is a label without a separator: its value
+// follows it, so the word fails (Review A @4d97f26f). Parts split on -, _ and camelCase.
+const isCredentialWord = (word: string): boolean =>
+  CREDENTIAL_SUBSTRING.test(word.toLowerCase()) ||
+  word
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .split(/[-_\s]/)
+    .some((part) => CREDENTIAL_PART.test(part.toLowerCase()));
+const isPlainWord = (word: string): boolean => PLAIN_WORD.test(word) && word.length <= 32 && !isCredentialWord(word);
+export const isSafeDiagnosticPrefix = (text: string): boolean =>
+  text.split(/\s+/).every((token) => {
+    const word = token.replace(/^\(/, '').replace(/[.,:;!?)]+$/, '');
+    return (
+      word === '' ||
+      word === '-' ||
+      isPlainWord(word) ||
+      /^\d{1,8}$/.test(word) ||
+      (/^\[[^\]]+\]$/.test(word) && word !== REDACTED && isPlainWord(word.slice(1, -1)))
+    );
+  });
+
+/** A letters-only label of at most 15 characters cannot carry a value, so it may stay as context. */
+export const isRetainableDiagnosticLabel = (label: string): boolean =>
+  /^["']?[A-Za-z][A-Za-z._-]{0,14}["']?\s*[:=]\s*$/.test(label);
+
 const redactAssignments = (message: string): string => {
-  // Serialized header tuples and compound auth values have ambiguous value boundaries.
+  // Serialized header tuples and compound auth values have ambiguous value boundaries,
+  // so the sensitive span runs to the end; the text before it stays (TEALSTREET-NEXT-E48).
   for (const header of message.matchAll(/\[\s*["']([^"']+)["']\s*,/g)) {
-    if (isDiagnosticSecretKey(header[1], true)) return REDACTED;
+    if (isDiagnosticSecretKey(header[1], true)) {
+      const prefix = message.slice(0, header.index);
+      return redactAssignments(prefix) === prefix && isSafeDiagnosticPrefix(prefix) ? prefix + REDACTED : REDACTED;
+    }
   }
   const keys = /(?:^|[^A-Za-z0-9_.-])["']?([A-Za-z0-9_.-]+)["']?\s*[:=]\s*/g;
   let output = '';
@@ -90,11 +136,17 @@ const redactAssignments = (message: string): string => {
     }
     const start = keys.lastIndex;
     const tail = message.slice(start);
-    if (/^[{\[]/.test(tail) && !tail.startsWith(REDACTED)) return REDACTED;
+    const labelOffset = match[0].search(/["']?[A-Za-z0-9_.-]+["']?\s*[:=]\s*$/);
+    const prefix = output + message.slice(cursor, match.index + labelOffset);
+    const label = isRetainableDiagnosticLabel(match[0].slice(labelOffset)) ? message.slice(match.index + labelOffset, start) : '';
+    // Any doubt about the kept prefix redacts the whole string, as before E48.
+    const cutTail = () => (isSafeDiagnosticPrefix(prefix) ? prefix + label + REDACTED : REDACTED);
+    if (/^[{\[]/.test(tail) && !tail.startsWith(REDACTED)) return cutTail();
     const value = message.slice(start).match(/^("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,"'}&]+)/)?.[0];
     if (!value) continue;
     const quote = value[0] === '"' || value[0] === "'" ? value[0] : '';
-    if (!quote && !value.startsWith(REDACTED)) return REDACTED;
+    // Only an exact marker is already redacted; `[REDACTED][…` still carries a record.
+    if (!quote && value !== REDACTED) return cutTail();
     output += message.slice(cursor, start) + quote + REDACTED + quote;
     cursor = keys.lastIndex = start + value.length;
   }
@@ -122,7 +174,8 @@ const redactDiagnosticParameters = (message: string): string => {
     const safe = redactParameterValues(current);
     const decoded = decodeDiagnosticLayer(safe);
     if (decoded === safe) return safe;
-    if (redactParameterValues(decoded) !== decoded) return REDACTED;
+    // Decoded text is never emitted beside a redaction: `token%3DSECRET` must not become `=SECRET`.
+    if (safe !== current || redactParameterValues(decoded) !== decoded) return REDACTED;
     current = decoded;
   }
   return decodeDiagnosticLayer(current) === current ? redactParameterValues(current) : REDACTED;

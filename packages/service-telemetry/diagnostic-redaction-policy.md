@@ -13,7 +13,10 @@ base64url runs of 32+ characters with at least 3 bits/character entropy. UUIDs,
 short IDs, numbers, symbols and prices remain useful context. Base64 decoding
 is bounded at four levels, 64 tokens and 4096 characters/token; mixed binary
 content never skips credential inspection. Valid prefixed JSON is copied and
-scrubbed; ambiguous credential text is discarded.
+scrubbed; ambiguous credential text is discarded from its credential role to the
+end (the span rule below). A role in the text before a JSON record drops the whole
+record, even when that role's own value is already a `[REDACTED]` marker; a marker
+is a label's complete value only when no record is glued to it.
 
 Absolute and scheme-relative URL userinfo and credential query values are
 scrubbed. Safe query context survives outside Sentry breadcrumb/exception and
@@ -74,7 +77,41 @@ The local exchange policy additionally treats case-insensitive `Authent*`, JWT,
 and session field/header names as credentials (including GRVT's
 `x-ts-grvt-session`). Auth/login operations discard positional `args`/`params`.
 Serialized JSON crosses the same object policy, including nested JSON strings;
-ambiguous prefixed or truncated credential text is discarded. This includes an
+ambiguous prefixed or truncated credential text is discarded from the credential
+role to the end. That cut FAILS CLOSED. The text before the earliest role (a
+label, header tuple or auth operation) is kept only when `isSafeDiagnosticPrefix`
+(http-over-websocket `diagnosticUrl.ts`, shared by all three redactors) finds it
+plainly value-free: ASCII words of at most 15 letters, lowercase hyphen- or
+underscore-joined words of at most 3 parts and 32 characters (`private-uninitialized`),
+a lone `-`, numbers of at most 8
+digits and `[tag]` tokens (`[lighter-robinhood]`). Mixed letters and digits
+(`1000PEPEUSDT`), uppercase joined symbols (`BTC-PERP`), decimals, paths,
+apostrophes, an assignment, quote, `%` escape, hex/base64 run, JWT, joined header
+name (`X-CH-SIGN`), marker or non-ASCII lookalike redacts the whole string, as before:
+short alphanumeric secrets are exactly what the check cannot tell apart.
+A label is kept only when letters-only and at most 15 characters. A text role used
+to erase the whole string, so a worker error reached Sentry titled only
+`[REDACTED]` (TEALSTREET-NEXT-E48); `Exchange Error: API key: [REDACTED]` is the
+shape the cut exists for. A credential word anywhere in the kept prefix (`passphrase`,
+`password`, `secret`, `listenKey`, `token`, `jwt`…, matched case-insensitively, by
+hyphen/underscore/camelCase part and by substring for the long forms) is a label
+without a separator, so it fails too (Review A @4d97f26f).
+
+**Accepted residuals (Review A @4d97f26f).** With no credential word in the prefix,
+these shapes are kept even when they happen to hold a value, because the predicate
+cannot tell them from prose: a lone letters-only word of at most 15 letters; a number
+of at most 8 digits (so a short numeric PIN); a `[tag]` token; a lowercase joined word
+of at most 3 parts and 32 characters (`correct-horse-battery`); and any of these with
+trailing `.,:;!?)` stripped (`Hunter!` counts as a word). No exchange key, secret,
+signature or token format fits them. The safe-cex `span-fail-closed` test pins each
+boundary. Decoded text is never emitted beside a redaction: if a decoding layer and
+any redaction meet, the whole string goes. Before a JSON record, any change an inner
+pass made to the prefix is a cut: the record is dropped even when the URL pass
+already erased the label (Review B @6c82310d); an unchanged prefix's labels are
+found by the ordinary search. Parser-provenance and `SyntaxError`
+text still lose the whole string.
+The safe-cex `span-fail-closed` test compares all three redactors against frozen
+merge-base copies over a generated corpus; keep it when changing the cut. This includes an
 API-key/secret/passphrase assignment whose closing quote was clipped; only an
 already-redacted value may remain after the shared string scrubber. Unlabelled
 base64url JSON/JWT strings and clipped prefixes are discarded conservatively,
