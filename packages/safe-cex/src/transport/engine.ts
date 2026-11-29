@@ -1295,7 +1295,8 @@ const httpTransport = (
                           } catch {
                             exchangeProxyNext = false;
                           }
-                          if (!exchangeProxyNext) proxyAuthorization?.failed(directUnreachable(exchange, true));
+                          const answeredSince = !failoverRoute.proxied && publicProxyAnswers !== answersAtFailure;
+                          if (!exchangeProxyNext && !answeredSince) proxyAuthorization?.failed(directUnreachable(exchange, true));
                         } else if (!route.proxied && target === request.url && !directFailed) {
                           directFailed = true;
                           try {

@@ -453,4 +453,71 @@ describe('direct-fetch fallback when the public proxy is down', () => {
       restoreLookup();
     }
   });
+
+  it('signed out: a failure whose lookup settles after a later public-proxy answer raises no notice', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => '');
+    const state = { publicDown: false };
+    const { raw } = browser(state);
+    const failures: string[] = [];
+    const route = signedOut(raw, failures);
+    const prepare = (request: number) => {
+      const packet = { request, method: 'GET', url: TICKERS, headers: {}, intent: 'public' as const };
+      return Promise.resolve(route.prepareHttp!(packet)).then((prepared) => () => prepared.bind(packet).dispatch());
+    };
+    try {
+      await settle(read(route, 1)); // direct fails
+      const [failing, answering] = await Promise.all([prepare(2), prepare(3)]); // both on P
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => {
+        await gate;
+        return '';
+      });
+      state.publicDown = true;
+      const failed = settle(failing()); // lookup pending
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      state.publicDown = false;
+      expect(await settle(answering())).toBe(200); // the public proxy answered after that failure
+      release();
+      await failed;
+      expect(bothRoutesNotices(failures)).toHaveLength(0); // head: 1, a stale "unreachable" notice
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+
+  it('the same race later in the session, after earlier public-proxy answers, keeps the next read on P', async () => {
+    const state = { publicDown: false };
+    const { raw, sent } = browser(state);
+    const route = keyed(raw, []);
+    const prepare = (request: number) => {
+      const packet = { request, method: 'GET', url: TICKERS, headers: {}, intent: 'public' as const };
+      return Promise.resolve(route.prepareHttp!(packet)).then((prepared) => () => prepared.bind(packet).dispatch());
+    };
+    try {
+      await settle(read(route, 1)); // D
+      expect(await settle(read(route, 2))).toBe(200); // P answers: the session's first answer
+      const [failing, answering] = await Promise.all([prepare(3), prepare(4)]);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => {
+        await gate;
+        return 'proxy-fixture';
+      });
+      state.publicDown = true;
+      const failed = settle(failing());
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      state.publicDown = false;
+      expect(await settle(answering())).toBe(200);
+      release();
+      await failed;
+      restoreLookup();
+      expect(await settle(read(route, 5))).toBe(200);
+      expect(sent.map((s) => routeOf(s.url))).toEqual(['D', 'P', 'P', 'P', 'P']); // M6: [..., 'X']
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
 });
