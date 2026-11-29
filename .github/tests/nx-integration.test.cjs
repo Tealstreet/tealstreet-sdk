@@ -207,6 +207,8 @@ test('private checkout credential is restricted to admission, the NX checkout an
   const selection = workflow.match(/- name: Select the NX baseline[\s\S]*?(?=\n      - )/)?.[0] ?? '';
   assert.match(selection, /NX_KEY: \$\{\{ secrets\.NX_INTEGRATION_DEPLOY_KEY \}\}/);
   assert.ok(selection.includes(`trap 'rm -rf "$ssh_dir"' EXIT`));
+  assert.ok(selection.indexOf('unset NX_KEY') > selection.indexOf('"$NX_KEY" > "$ssh_dir/key"'));
+  assert.ok(selection.indexOf('unset NX_KEY') < selection.indexOf('node gate/'));
   assert.ok(selection.includes('-o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts'));
   assert.doesNotMatch(workflow.slice(workflow.indexOf(selection) + selection.length), /NX_KEY|ssh_dir/);
   assert.doesNotMatch(workflow, /NX_INTEGRATION_READ_TOKEN/);
@@ -338,7 +340,7 @@ function baseFixture(t, { label = (revision) => `SdkMirror-RevId: ${revision}` }
   const f = fixture(t);
   put(f.sdk, 'sdk-rs/harness/wasm-caps.json', caps(100));
   put(f.nx, 'sdk-rs/harness/wasm-caps.json', caps(100));
-  commit(f.sdk);
+  const old = commit(f.sdk);
   const master = commit(f.nx);
   put(f.sdk, 'sdk-rs/harness/wasm-caps.json', caps(120));
   const revision = commit(f.sdk);
@@ -350,7 +352,7 @@ function baseFixture(t, { label = (revision) => `SdkMirror-RevId: ${revision}` }
   git(f.nx, 'update-ref', 'refs/remotes/origin/copybara/sdk-import-ready', ready);
   git(f.nx, 'checkout', '-q', 'master');
   git(f.nx, 'branch', '-qD', 'ready');
-  return { ...f, revision, master, ready, prBase: revision };
+  return { ...f, old, revision, master, ready, prBase: revision };
 }
 const capsOnlyPr = (f) => {
   put(f.sdk, 'sdk-rs/harness/wasm-caps.json', caps(130));
@@ -432,4 +434,21 @@ test('no staged branch, or one already admitted, keeps NX master', async (t) => 
   assert.deepEqual([base.kind, base.nxSha, base.sdkBase], ['master', f.ready, f.prBase]);
   assert.match(base.reason, /no staged SDK import branch/);
   assert.throws(() => selectNxBase({ ...f, prBase: 'master' }), /immutable full SDK base SHA/);
+});
+
+test('a known SDK revision that is not on the PR base falls back to NX master', async (t) => {
+  const { selectNxBase } = await import(baseModulePath);
+  const f = baseFixture(t);
+  const base = selectNxBase({ ...f, prBase: f.old });
+  assert.deepEqual([base.kind, base.nxSha, base.sdkBase], ['master', f.master, f.old]);
+  assert.match(base.reason, /not on the PR base/);
+});
+
+test('Git errors in ref and ancestry checks fail closed instead of falling back', async (t) => {
+  const { selectNxBase } = await import(baseModulePath);
+  const f = baseFixture(t);
+  assert.throws(() => selectNxBase({ ...f, prBase: 'c'.repeat(40) }), /git merge-base failed/);
+  writeFileSync(join(f.nx, '.git/refs/remotes/origin/copybara/sdk-import-ready'), `${'d'.repeat(40)}\n`);
+  assert.throws(() => selectNxBase(f), /git show-ref failed/);
+  assert.equal(git(f.nx, 'rev-parse', 'HEAD'), f.master);
 });

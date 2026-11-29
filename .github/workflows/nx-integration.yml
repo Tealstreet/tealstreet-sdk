@@ -70,6 +70,7 @@ jobs:
           ssh_dir=$(mktemp -d "$RUNNER_TEMP/nx-ssh.XXXXXX")
           trap 'rm -rf "$ssh_dir"' EXIT
           (umask 077 && printf '%s\n' "$NX_KEY" > "$ssh_dir/key")
+          unset NX_KEY
           printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
           GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts" \
             node gate/.github/scripts/nx-base.mjs "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/nx" "$SDK_PR_BASE"

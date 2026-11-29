@@ -7,8 +7,11 @@ export const READY_REF = 'refs/remotes/origin/copybara/sdk-import-ready';
 const run = (root, args) => execFileSync('git', args, {
   cwd: root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
 }).trim();
-const succeeds = (root, args) => {
-  try { run(root, args); return true; } catch { return false; }
+// Only Git's documented "no" status (1) is an answer; any other failure fails closed.
+const answer = (root, args) => {
+  const result = spawnSync('git', args, { cwd: root, encoding: 'utf8' });
+  if (result.status === 0 || result.status === 1) return result.status === 0;
+  throw new Error(`git ${args[0]} failed: ${result.stderr?.trim() || result.error?.message}`);
 };
 const isSha = (value) => /^[a-f0-9]{40}$/.test(value ?? '');
 const identity = ['-c', 'user.name=SDK integration CI', '-c', 'user.email=sdk-integration@example.invalid', '-c', 'commit.gpgsign=false'];
@@ -21,10 +24,9 @@ export function selectNxBase({ sdk, nx, prBase, readyRef = READY_REF }) {
   const master = run(nx, ['rev-parse', 'HEAD']);
   if (!isSha(master)) throw new Error('NX master did not resolve');
   const fallback = (reason) => ({ kind: 'master', nxSha: master, sdkBase: prBase, reason });
-  const ready = succeeds(nx, ['rev-parse', '--verify', '--quiet', `${readyRef}^{commit}`])
-    ? run(nx, ['rev-parse', `${readyRef}^{commit}`]) : '';
-  if (!ready) return fallback('no staged SDK import branch');
-  if (succeeds(nx, ['merge-base', '--is-ancestor', ready, master])) {
+  if (!answer(nx, ['show-ref', '--verify', '--quiet', readyRef])) return fallback('no staged SDK import branch');
+  const ready = run(nx, ['rev-parse', '--verify', `${readyRef}^{commit}`]);
+  if (answer(nx, ['merge-base', '--is-ancestor', ready, master])) {
     return fallback(`staged import ${ready} is already on NX master`);
   }
   const labels = run(nx, ['log', '-1', '--format=%(trailers:key=SdkMirror-RevId,valueonly)', ready])
@@ -33,10 +35,12 @@ export function selectNxBase({ sdk, nx, prBase, readyRef = READY_REF }) {
     return fallback(`staged import ${ready} has ${labels.length ? 'an ambiguous or malformed' : 'no'} SdkMirror-RevId`);
   }
   const [revision] = labels;
-  if (!succeeds(sdk, ['merge-base', '--is-ancestor', revision, prBase])) {
+  // An unknown label is a bad label; with --quiet, rev-parse only fails for a missing commit.
+  if (!answer(sdk, ['rev-parse', '--verify', '--quiet', `${revision}^{commit}`]) ||
+      !answer(sdk, ['merge-base', '--is-ancestor', revision, prBase])) {
     return fallback(`staged import ${ready} carries SDK ${revision}, which is not on the PR base ${prBase}`);
   }
-  if (succeeds(nx, ['merge-base', '--is-ancestor', master, ready])) {
+  if (answer(nx, ['merge-base', '--is-ancestor', master, ready])) {
     run(nx, ['checkout', '--quiet', '--detach', ready]);
     return { kind: 'import-ready', nxSha: ready, sdkBase: revision,
       reason: `staged import ${ready} contains NX master ${master} and carries SDK ${revision}` };
