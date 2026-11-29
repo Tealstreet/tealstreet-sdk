@@ -668,4 +668,150 @@ describe('direct-fetch fallback when the public proxy is down', () => {
       route.dispose!();
     }
   });
+
+  it('a short recovery, read silence, then a new outage is visible', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => '');
+    const state: Outage = { publicDown: true, now: 0 };
+    const { raw } = browser(state);
+    const failures: string[] = [];
+    const route = signedOut(raw, failures);
+    try {
+      await settle(read(route, 1));
+      await settle(read(route, 2)); // outage 1 at t=0: notice
+      state.publicDown = false;
+      for (let r = 3; r <= 4; r++) {
+        state.now! += 1_000; // the chart loads: two answers within 2 s
+        expect(await settle(read(route, r))).toBe(200);
+      }
+      state.now = 600_000; // ten quiet minutes: live data comes over the WebSocket
+      state.publicDown = true;
+      for (let r = 5; r <= 20; r++) {
+        state.now! += 5_000;
+        await settle(read(route, r)); // outage 2: sixteen reads fail over 80 s
+      }
+      expect(bothRoutesNotices(failures)).toHaveLength(2); // head: expected [ Array(1) ] to have a length of 2 but got 1
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+
+  it('signed out: a failure is recorded before its token lookup, so an overlapping answer does not end the episode', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => '');
+    const state: Outage = { publicDown: true, now: 0 };
+    const { raw } = browser(state);
+    const failures: string[] = [];
+    const route = signedOut(raw, failures);
+    const prepare = (request: number) => {
+      const packet = { request, method: 'GET', url: TICKERS, headers: {}, intent: 'public' as const };
+      return Promise.resolve(route.prepareHttp!(packet)).then((prepared) => () => prepared.bind(packet).dispatch());
+    };
+    try {
+      await settle(read(route, 1)); // D
+      await settle(read(route, 2)); // P fails at 0: notice 1
+      state.now = 70_000;
+      const [failing, answering] = await Promise.all([prepare(3), prepare(4)]);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => {
+        await gate;
+        return '';
+      });
+      const failed = settle(failing()); // fails at 70 s; lookup pending
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      state.publicDown = false;
+      expect(await settle(answering())).toBe(200); // answers 0 s after that failure
+      release();
+      await failed;
+      vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => '');
+      state.now = 75_000;
+      state.publicDown = true;
+      await settle(read(route, 5)); // inside the window restarted at 70 s
+      // 70 s after the last failure, the overtaken failure opened a new episode, so read 5 is its one notice.
+      expect(bothRoutesNotices(failures)).toHaveLength(2);
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+
+  it('signed out: a failure exactly 60 s after the last one starts a new episode, 1 ms earlier does not', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => '');
+    const state: Outage = { publicDown: true, now: 0 };
+    const { raw } = browser(state);
+    const failures: string[] = [];
+    const route = signedOut(raw, failures);
+    try {
+      await settle(read(route, 1)); // D
+      await settle(read(route, 2)); // P fails at 0: notice 1
+      state.now = 59_999;
+      await settle(read(route, 3)); // 1 ms inside the window: same episode, window restarts
+      expect(bothRoutesNotices(failures)).toHaveLength(1);
+      state.now = 119_999;
+      await settle(read(route, 4)); // exactly 60 s after the last failure: a new episode
+      expect(bothRoutesNotices(failures)).toHaveLength(2); // `>` in place of `>=`: 1
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+
+  it('signed out: a clock that steps back cannot shorten the quiet window', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => '');
+    const state: Outage = { publicDown: true, now: 100_000 };
+    const { raw } = browser(state);
+    const failures: string[] = [];
+    const route = signedOut(raw, failures);
+    try {
+      await settle(read(route, 1)); // D
+      await settle(read(route, 2)); // P fails at 100 s: notice 1
+      state.now = 50_000; // the host clock steps back
+      await settle(read(route, 3));
+      state.now = 150_000; // 50 s after the latest failure seen
+      await settle(read(route, 4));
+      expect(bothRoutesNotices(failures)).toHaveLength(1); // plain assignment in place of Math.max: 2
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+
+  it('signed out: a failure caught inside the window stays in it while its token lookup crosses the 60 s mark', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => '');
+    const state: Outage = { publicDown: true, now: 0 };
+    const { raw } = browser(state);
+    const failures: string[] = [];
+    const route = signedOut(raw, failures);
+    const prepare = (request: number) => {
+      const packet = { request, method: 'GET', url: TICKERS, headers: {}, intent: 'public' as const };
+      return Promise.resolve(route.prepareHttp!(packet)).then((prepared) => () => prepared.bind(packet).dispatch());
+    };
+    try {
+      await settle(read(route, 1)); // D
+      await settle(read(route, 2)); // P fails at 0: notice 1
+      state.now = 59_500;
+      const [failing, answering] = await Promise.all([prepare(3), prepare(4)]);
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => {
+        await gate;
+        return '';
+      });
+      const failed = settle(failing()); // caught at 59.5 s; lookup pending
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      state.now = 60_500; // the lookup straddles the 60 s mark
+      state.publicDown = false;
+      expect(await settle(answering())).toBe(200); // 1 s after the failure: the episode stays open
+      release();
+      await failed;
+      vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => '');
+      state.now = 61_000;
+      state.publicDown = true;
+      await settle(read(route, 5)); // 1.5 s after the last failure
+      expect(bothRoutesNotices(failures)).toHaveLength(1); // failure time taken after the lookup: 2
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
 });

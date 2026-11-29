@@ -1323,8 +1323,12 @@ const httpTransport = (
                       !failoverRoute.proxied &&
                       isFetchNetworkFailure(error) &&
                       directFailoverEligible(request, intent);
-                    // Any public-proxy failure keeps the notice episode open and restarts its quiet window.
-                    if (publicProxyDown) publicProxyFailedAt = Math.max(publicProxyFailedAt, transport.now());
+                    // Any public-proxy failure keeps the notice episode open and restarts its quiet window;
+                    // one 60 s or more after the previous failure starts a new episode.
+                    if (publicProxyDown) {
+                      if (transport.now() - publicProxyFailedAt >= PUBLIC_PROXY_QUIET_MS) proxyAuthorization?.accepted();
+                      publicProxyFailedAt = Math.max(publicProxyFailedAt, transport.now());
+                    }
                     const waits: Promise<unknown>[] = [];
                     if (failed) waits.push(untilAborted(failed, signal));
                     // The token decides the next read's route and whether this failure is the last one.
