@@ -288,6 +288,61 @@ async fn review_a_a_replacement_cancelled_before_its_answer_is_not_cancelled_by_
     .await;
 }
 
+/// Review B @6039a96d: a split part Canceled with a 0.2 fill at its placement answer,
+/// then dropped, is known finished: the requote cancels only o1 and places 0.8.
+#[tokio::test(start_paused = true)]
+async fn review_b_partly_filled_part_closed_before_its_answer_is_left_alone() {
+    local(async {
+        let port = FakePort::new("okx");
+        port.without_symbol_cancel();
+        accept_with_fills(&port, Ok(r#"[{"orderId":"o2","qty":0.2}]"#));
+        let weak = Rc::downgrade(&port);
+        let mut inner = std::mem::replace(
+            &mut *port.responder.borrow_mut(),
+            Box::new(|_| Ok("[]".into())),
+        );
+        let placed = Cell::new(false);
+        *port.responder.borrow_mut() = Box::new(move |command| match command {
+            Command::PlaceOrders { orders, .. } if !placed.replace(true) => {
+                let port = weak.upgrade().unwrap();
+                let price = orders[0].price.unwrap();
+                let mut store = port.store.borrow_mut();
+                store
+                    .orders
+                    .push(order("o1", price, 0.5, 0.0, OrderStatus::Open));
+                store
+                    .orders
+                    .push(order("o2", price, 0.5, 0.2, OrderStatus::Canceled));
+                Ok(r#"["o1","o2"]"#.into())
+            }
+            other => inner(other),
+        });
+        venue_refuses_unlisted(&port, true);
+        let (factory, _cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        {
+            let mut store = port.store.borrow_mut();
+            store.orders.retain(|order| order.id != "o2");
+            store.update_ids.orders += 1;
+        }
+        port.publish(Change {
+            orders: true,
+            ..Change::default()
+        });
+        settle(10).await;
+        port.set_ticker(101.0, 101.5);
+        settle(2_000).await;
+        assert!(port.errors().is_empty(), "{:?}", port.errors());
+        assert_eq!(port.cancels(), ["o1"], "o2 finished: no cancel");
+        let placed = port.placements();
+        assert!(placed.len() >= 2, "{placed:?}");
+        let total: f64 = placed[1..].iter().map(|(_, amount)| amount).sum();
+        assert!((total - 0.8).abs() < 1e-9, "replacement {placed:?}");
+        assert_eq!(factory.book().active_chasers().len(), 1);
+    })
+    .await;
+}
+
 /// Disposal and a nuke try each cancel once, within the answer bound.
 #[tokio::test(start_paused = true)]
 async fn shutdown_and_nuke_bound_a_cancel_that_never_answers_and_name_the_order() {
