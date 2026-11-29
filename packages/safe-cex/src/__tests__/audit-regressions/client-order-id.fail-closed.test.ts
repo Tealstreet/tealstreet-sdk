@@ -410,7 +410,7 @@ describe('mintClientOrderId', () => {
     ['binance', BinanceExchange, 'x-s3vFFRQp'],
     ['binancepm', BinancePMExchange, 'x-s3vFFRQp'],
     ['binancespot', BinanceSpotExchange, 'x-s3vFFRQp'],
-    ['okx', OKXExchange, 'e847386590ce4dBC'],
+    ['okx', OKXExchange, '4415b2ef965e42BC'],
     ['blofin', BlofinExchange, 'b3cdedc0a20880ba'],
     ['phemex', PhemexExchange, 'Tealstreet_'],
   ] as Array<[string, ExchangeCtor, string]>)('%s keeps its broker prefix', (name, Ctor, prefix) => {
