@@ -1189,3 +1189,38 @@ fn native_unknown_reports_reply_status() {
         events[0].fields
     );
 }
+
+#[test]
+fn review_engine_sealed_cancel_fanout_reports_no_placed_ids() {
+    for second_lost in [false, true] {
+        let mut e = engine();
+        e.store_mut().set_orders(vec![open("777"), open("778")]);
+        let sent = command(
+            &mut e,
+            Command::CancelOrders {
+                command: COMMAND,
+                ids: vec!["777".into(), "778".into()],
+            },
+        );
+        let first = write(&sent, Method::Delete, "/order").clone();
+        let next = answer(
+            &mut e,
+            &first,
+            200,
+            r#"{"orderId":777,"status":"CANCELED"}"#,
+        );
+        let second = write(&next, Method::Delete, "/order").clone();
+        let done = if second_lost {
+            lost(&mut e, &second)
+        } else {
+            answer(&mut e, &second, 503, "busy")
+        };
+        let events = unknown_events(&done);
+        assert_eq!(events.len(), 1);
+        assert!(
+            events[0].fields.contains(&("placedOrderIds", "".into())),
+            "{:?}",
+            events[0].fields
+        );
+    }
+}
