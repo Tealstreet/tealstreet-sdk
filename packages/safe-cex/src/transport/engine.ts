@@ -30,7 +30,12 @@ import {
   tunnelOutage,
 } from '@tealstreet/http-over-websocket/src/tunnelEndpoints';
 import { HttpPreparationError, socketMessages } from '@tealstreet/safe-cex-wasm/host';
-import { captureProxyTokenProvider, refreshProxyToken, withProxyTokenProvider } from '../accessToken';
+import {
+  bindProxyTokenLookup,
+  captureProxyTokenProvider,
+  refreshProxyToken,
+  withProxyTokenProvider,
+} from '../accessToken';
 import { getBybitSiteHeaders, isBybitSiteIdExchange } from '../exchanges/bybit/bybit.site';
 import { SECONDARY_READ_KEYS_ENABLED } from '../secondaryReadKeys';
 import { WsDirectFallback } from '../utils/wsDirectFallback';
@@ -535,6 +540,8 @@ export interface TunnelProxyFallbackNotice {
 }
 
 /** Fetch rejects only with a TypeError for a network failure: CORS, DNS, a blocked region or an extension. */
+const PROXY_TOKEN_PROBE_MS = 1_000;
+
 const isFetchNetworkFailure = (error: unknown): boolean => error instanceof TypeError;
 
 const directUnreachable = (exchange: ExchangeName, proxy: boolean) =>
@@ -622,8 +629,10 @@ const httpTransport = (
   // requests keep the route the user chose; their egress IP may be what the key vouches for.
   let directFailed = false;
   // The two proxies fail separately: a network failure on the public proxy hands the
-  // next read to the exchange proxy, and any failure there hands it back.
+  // next read to the exchange proxy, and any failure there hands it back. Only an account
+  // holding a proxy token is handed over; without one the exchange proxy waits 15 s and fails (EH5).
   let publicProxyFailed = false;
+  let exchangeProxyToken: boolean | undefined;
   let directProxyRouting: ResolvedRouting | undefined;
   const directFailoverEligible = (request: Request, intent?: CredentialIntent): boolean =>
     !adapter && publicPrefix === undefined && intent === 'public' && isGet(request.method);
@@ -639,7 +648,7 @@ const httpTransport = (
     const publicProxy = provider.publicCorsProxy();
     if (!publicProxy || !readsViaPublicProxy(exchange, request.url)) return exchangeProxyRoute(request, intent);
     return (
-      (publicProxyFailed ? exchangeProxyRoute(request, intent) : undefined) ?? {
+      (publicProxyFailed && exchangeProxyToken ? exchangeProxyRoute(request, intent) : undefined) ?? {
         baseURL: `${publicProxy}/${request.url}`,
         proxied: false,
       }
@@ -649,6 +658,17 @@ const httpTransport = (
   // requests start from timers, sockets and shared public feeds, so keep the
   // provider of the context that created this account's transport.
   const proxyTokenProvider = captureProxyTokenProvider();
+  // One lookup, not the 15 s authorization wait: a signed-out visitor has no token to wait for.
+  const hasProxyToken = async (): Promise<boolean> => {
+    const lookup = withProxyTokenProvider(proxyTokenProvider, bindProxyTokenLookup);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const token = await Promise.race([
+      lookup().catch(() => ''),
+      new Promise<string>((resolve) => (timer = setTimeout(() => resolve(''), PROXY_TOKEN_PROBE_MS))),
+    ]);
+    clearTimeout(timer);
+    return Boolean(token);
+  };
   // The edge's 401 is our authorization, not the venue's verdict on the key: the
   // engine would classify it as a refused key, so it fails as a transport error
   // (retried by the venue's read policy) after asking for a fresh token.
@@ -681,6 +701,8 @@ const httpTransport = (
       proxyRoute = undefined;
     }
     const tunnelAdapter = proxyRoute ? undefined : adapter;
+    if (!proxyRoute && directFailed && publicProxyFailed && directFailoverEligible(request, intent))
+      exchangeProxyToken = await hasProxyToken();
     let failoverRoute: RestTransport | undefined;
     try {
       failoverRoute = proxyRoute ? undefined : directProxyRoute(request, intent);
@@ -1258,7 +1280,10 @@ const httpTransport = (
                         if (failoverRoute) {
                           let exchangeProxyNext = false;
                           try {
-                            exchangeProxyNext = !failoverRoute.proxied && Boolean(exchangeProxyRoute(request, intent));
+                            exchangeProxyNext =
+                              !failoverRoute.proxied &&
+                              exchangeProxyToken !== false &&
+                              Boolean(exchangeProxyRoute(request, intent));
                           } catch {
                             exchangeProxyNext = false;
                           }
@@ -1290,6 +1315,8 @@ const httpTransport = (
       };
     } catch (error) {
       cancel();
+      // A token that vanished after the lookup hands the next read back to the public proxy.
+      if (failoverRoute?.proxied) publicProxyFailed = false;
       if ((error as { name?: unknown })?.name === 'ProxyTokenUnavailableError') {
         const reason = (error as Error).message;
         proxyAuthorization?.failed(

@@ -4,6 +4,7 @@ import type { HttpResponse, Transport } from '@tealstreet/safe-cex-wasm/host';
 
 import { describe, expect, it, vi } from 'vitest';
 
+import { bindProxyTokenLookup } from '../accessToken';
 import { createEngineTransport } from './engine';
 import { tealstreetTransport } from './tealstreet/tealstreetTransport';
 
@@ -15,6 +16,7 @@ vi.mock('../accessToken', () => ({
   bindProxyTokenLookup: vi.fn(() => async () => 'proxy-fixture'),
   ProxyTokenUnavailableError: class extends Error {},
   refreshProxyToken: vi.fn(async () => undefined),
+  lastProxyKeyFailure: () => undefined,
 }));
 
 const PROXY = 'https://fsjnpy143pbz-tyo.tealstreet.io/api/exchange_proxy/';
@@ -24,13 +26,17 @@ const ok = (): HttpResponse => ({ status: 200, headers: '', body: new TextEncode
 
 type Sent = { url: string; headers: Record<string, string> };
 
-/** The browser's fetch: venue-direct URLs reject, and so does the public proxy when it is down. */
-const browser = (publicProxyDown: boolean) => {
+type Outage = { publicDown: boolean; exchangeDown?: boolean };
+
+/** The browser's fetch: venue-direct URLs reject, and so does each proxy while it is down. */
+const browser = (outage: boolean | Outage) => {
+  const state: Outage = typeof outage === 'boolean' ? { publicDown: outage } : outage;
   const sent: Sent[] = [];
   const send = async (url: string, headers: Record<string, string> = {}): Promise<HttpResponse> => {
     sent.push({ url, headers });
     if (!url.startsWith('https://fsjnpy143pbz-tyo.tealstreet.io/')) throw new TypeError('Failed to fetch');
-    if (publicProxyDown && url.startsWith(PUBLIC_PROXY)) throw new TypeError('Failed to fetch');
+    if (state.publicDown && url.startsWith(PUBLIC_PROXY)) throw new TypeError('Failed to fetch');
+    if (state.exchangeDown && url.startsWith(PROXY)) throw new TypeError('Failed to fetch');
     return ok();
   };
   const raw: Transport = {
@@ -64,6 +70,26 @@ const read = (route: ReturnType<typeof createEngineTransport>, request: number, 
   const packet = { request, method: 'GET', url, headers: {}, intent: 'public' as const };
   return Promise.resolve(route.prepareHttp!(packet)).then((prepared) => prepared.bind(packet).dispatch());
 };
+
+const settle = (p: Promise<HttpResponse>) =>
+  p.then(
+    (r) => r.status,
+    (e: Error) => `${e.name}: ${e.message}`,
+  );
+
+const within = <T>(ms: number, p: Promise<T>) =>
+  Promise.race([p, new Promise<'stalled'>((resolve) => setTimeout(() => resolve('stalled'), ms))]);
+
+const outcome = (p: Promise<HttpResponse>) =>
+  p.then(
+    (r) => r.status,
+    (e) => String(e),
+  );
+
+/** D: direct, P: public proxy, X: exchange proxy. */
+const routeOf = (url: string) => (url.startsWith(PUBLIC_PROXY) ? 'P' : url.startsWith(PROXY) ? 'X' : 'D');
+
+const bothRoutesNotices = (failures: string[]) => failures.filter((f) => f.includes('directly or through'));
 
 const carriesProxyToken = (headers: Record<string, string>) =>
   Object.values(headers).some((value) => String(value).includes('proxy-fixture'));
@@ -104,6 +130,96 @@ describe('direct-fetch fallback when the public proxy is down', () => {
       expect((await read(route, 3, demo)).status).toBe(200);
       const proxied = sent.find((s) => s.url.startsWith(PROXY));
       expect(proxied && carriesProxyToken(proxied.headers)).toBe(true);
+    } finally {
+      route.dispose!();
+    }
+  });
+
+  // Review B @a634c164.
+  it('a signed-out account goes back to the public proxy once it recovers, without waiting for a token', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => '');
+    const state = { publicDown: true };
+    const { raw, sent } = browser(state); // direct always rejects; public proxy rejects while state.publicDown
+    const route = createEngineTransport(
+      'bybit',
+      { key: '', secret: '', publicDataOnly: true, transport: tealstreetTransport },
+      raw,
+      undefined,
+      () => undefined,
+    );
+    try {
+      await expect(read(route, 1)).rejects.toThrow(TypeError); // direct
+      await expect(read(route, 2)).rejects.toThrow(TypeError); // one public-proxy blip
+      state.publicDown = false;
+      // head: 'stalled' — read 3 waits 15 s for a token on /api/exchange_proxy
+      expect(await within(2_000, settle(read(route, 3)))).toBe(200);
+      expect(sent.at(-1)?.url).toBe(`${PUBLIC_PROXY}${TICKERS}`);
+    } finally {
+      route.dispose!();
+      vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => 'proxy-fixture');
+    }
+  });
+
+  it('signed in, both proxies down: alternates routes, one notice, no venue key or token on the public proxy', async () => {
+    const { raw, sent } = browser({ publicDown: true, exchangeDown: true });
+    const failures: string[] = [];
+    const route = keyed(raw, failures);
+    try {
+      for (let attempt = 1; attempt <= 7; attempt++) await expect(read(route, attempt)).rejects.toThrow(TypeError);
+      expect(sent.map((s) => routeOf(s.url))).toEqual(['D', 'P', 'X', 'P', 'X', 'P', 'X']);
+      expect(bothRoutesNotices(failures)).toHaveLength(1);
+      for (const s of sent.filter((s) => routeOf(s.url) === 'P')) {
+        expect(carriesProxyToken(s.headers)).toBe(false);
+        expect(Object.keys(s.headers).some((name) => name.toLowerCase().startsWith('x-bapi'))).toBe(false);
+      }
+    } finally {
+      route.dispose!();
+    }
+  });
+
+  it('signed in, public proxy down, exchange proxy up: no both-routes notice', async () => {
+    const { raw } = browser(true);
+    const failures: string[] = [];
+    const route = keyed(raw, failures);
+    try {
+      await expect(read(route, 1)).rejects.toThrow(TypeError);
+      for (let attempt = 2; attempt <= 5; attempt++) await settle(read(route, attempt));
+      expect(bothRoutesNotices(failures)).toEqual([]);
+    } finally {
+      route.dispose!();
+    }
+  });
+
+  // Review A @a634c164.
+  it('raises no notice while the exchange proxy is still answering for a down public proxy', async () => {
+    const { raw } = browser({ publicDown: true, exchangeDown: false });
+    const failures: string[] = [];
+    const route = keyed(raw, failures);
+    try {
+      await expect(read(route, 1)).rejects.toThrow(TypeError);
+      await expect(read(route, 2)).rejects.toThrow(TypeError); // public proxy down
+      expect(await outcome(read(route, 3))).toBe(200); // exchange proxy
+      expect(await outcome(read(route, 4))).toBe(200); // stays there while it works
+      expect(failures).toEqual([]);
+    } finally {
+      route.dispose!();
+    }
+  });
+
+  it('returns to the public proxy once the exchange proxy fails too', async () => {
+    const down = { publicDown: true, exchangeDown: true };
+    const { raw, sent } = browser(down);
+    const failures: string[] = [];
+    const route = keyed(raw, failures);
+    try {
+      await expect(read(route, 1)).rejects.toThrow(TypeError);
+      for (let attempt = 2; attempt <= 5; attempt++) await outcome(read(route, attempt));
+      expect(failures.length).toBeGreaterThan(0); // both down: visible
+      down.publicDown = false;
+      const after: unknown[] = [];
+      for (let attempt = 6; attempt <= 8; attempt++) after.push(await outcome(read(route, attempt)));
+      expect(after).toContain(200);
+      expect(sent.filter((s) => s.url.startsWith(PUBLIC_PROXY)).length).toBeGreaterThan(1);
     } finally {
       route.dispose!();
     }
