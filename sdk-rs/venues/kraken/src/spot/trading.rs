@@ -40,6 +40,8 @@ struct Job {
     cancel: bool,
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
+    telemetry_request: Option<safe_cex_engine::RequestId>,
+    telemetry_status: Option<u16>,
 }
 #[derive(Deserialize)]
 struct Placed {
@@ -257,6 +259,8 @@ impl KrakenSpot {
             ids: vec![],
             cancel,
             effective: false,
+            telemetry_request: None,
+            telemetry_status: None,
         });
         self.trade_next(cx)
     }
@@ -360,6 +364,17 @@ impl KrakenSpot {
             Err(e) => self.trade_failed(cx, e),
         }
     }
+    pub(super) fn note_trade_request(&mut self, request: safe_cex_engine::RequestId) {
+        if let Some(job) = self.trading.active.as_mut() {
+            job.telemetry_request = Some(request);
+            job.telemetry_status = None;
+        }
+    }
+    pub(super) fn note_trade_status(&mut self, status: u16) {
+        if let Some(job) = self.trading.active.as_mut() {
+            job.telemetry_status = Some(status);
+        }
+    }
     pub(super) fn trade_refused(&self, cx: &mut Cx<'_, Pending>) {
         if let Some(job) = self.trading.active.as_ref().filter(|job| !job.effective) {
             cx.placement_resolved(job.command);
@@ -373,6 +388,16 @@ impl KrakenSpot {
                 error.outcome = Some(Outcome::Unknown);
             }
             let unknown = error.outcome == Some(Outcome::Unknown);
+            // Spot writes are unmanaged, so every Unknown reports here.
+            if unknown && let Some(request) = job.telemetry_request {
+                let event = crate::unknown_outcome::native(
+                    job.command,
+                    request,
+                    job.telemetry_status,
+                    &job.ids,
+                );
+                cx.event(event.level, event.code, event.message, event.fields);
+            }
             fail_job(cx, &job, error);
             if unknown {
                 // Queued mutations were admitted before this uncertainty.
