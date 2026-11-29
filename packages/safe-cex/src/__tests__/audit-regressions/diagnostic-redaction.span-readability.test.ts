@@ -6,7 +6,7 @@ import { redactDiagnosticData as safeCex } from '@tealstreet/safe-cex/src/utils/
 const secret = ['hunter', 'word'].join('');
 
 // Review B @06ad470d: the credential-word rule redacted the very errors E48 is about.
-// A credential word followed only by closed-set prose up to punctuation stays readable.
+// A credential word followed only by closed-set prose to the end of the prefix stays readable.
 describe('real credential errors keep their prose', () => {
   it.each([
     ['[bybitdemo] retCode 10003: API key is invalid (apiKey: x)', '[bybitdemo] retCode 10003: API key is invalid (apiKey: [REDACTED]'],
@@ -15,6 +15,8 @@ describe('real credential errors keep their prose', () => {
     ['Exchange Error: authentication failed: auth: x', 'Exchange Error: authentication failed: auth: [REDACTED]'],
     ['[bitget] 40037 Apikey does not exist (key: x)', '[bitget] 40037 Apikey does not exist (key: [REDACTED]'],
     ['[bitget] 40037: Apikey does not exist (key: x)', '[bitget] 40037: Apikey does not exist (key: [REDACTED]'],
+    // A camelCase credential word made only of credential parts and qualifiers reads as prose.
+    ['listenKey expired (token: x)', 'listenKey expired (token: [REDACTED]'],
     // The auth-operation cut starts at the boundary before `op`, so no space is kept.
     ['[bybitdemo] ws auth failed: op: auth args: ["x"]', '[bybitdemo] ws auth failed:[REDACTED]'],
   ])('%s', (input, expected) => {
@@ -29,6 +31,8 @@ describe('real credential errors keep their prose', () => {
 it.each([
   'Exchange Error: Signature for this request is not valid. signature: x',
   '[okx] Exchange Error: 50113 Invalid Sign (OK-ACCESS-SIGN: x)',
+  // `for` is the only word outside the set here, so this pins `for` itself (M10).
+  'token for expired apiKey=x',
 ])('outside the closed set, %s is redacted whole', (input) => {
   expect(safeCex(input)).toBe('[REDACTED]');
   expect(telemetry(input)).toBe('[REDACTED]');

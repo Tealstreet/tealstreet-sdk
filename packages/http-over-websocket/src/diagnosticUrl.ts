@@ -110,9 +110,11 @@ const isCredentialWord = (word: string): boolean => {
 };
 const isShapedWord = (word: string): boolean => PLAIN_WORD.test(word) && word.length <= 32;
 const isPlainWord = (word: string): boolean => isShapedWord(word) && !isCredentialWord(word);
-// A credential word is prose, not a label, when every word after it up to punctuation
-// (or the end) is one of these, and there is at least one: `API key is invalid`.
-// Checking only the next word would keep `password is hunter2`'s value.
+// A credential word is prose, not a label, when every word after it to the end of the
+// prefix is one of these (bare punctuation skipped), and there is at least one:
+// `API key is invalid (`. The run does not stop at punctuation: `password is: <value>`
+// would then judge the value alone (Review A @f831ee80). Checking only the next word
+// would keep `password is hunter2`'s value.
 const CREDENTIAL_PROSE = new Set([
   'is', 'was', 'are', 'has', 'does', 'not', 'invalid', 'expired', 'rejected', 'missing',
   'failed', 'required', 'denied', 'revoked', 'disabled', 'mismatch', 'error',
@@ -120,18 +122,24 @@ const CREDENTIAL_PROSE = new Set([
   'exist', 'exists',
 ]);
 const stripWord = (token: string): string => token.replace(/^\(/, '').replace(/[.,:;!?)]+$/, '');
-const endsAtPunctuation = (token: string): boolean => /[.,:;!?)]$/.test(token);
+// Words that only qualify a credential word: `apiKey`, `listenKey`, `private-key`.
+const CREDENTIAL_QUALIFIER = new Set(['api', 'listen', 'private', 'access', 'account', 'sub', 'ws']);
+// Every part of the credential word must be a credential part or a qualifier, so the
+// word cannot carry its own value (`token-<value>`, `tokenValue`; Review A @f831ee80).
+const isBareCredentialWord = (word: string): boolean =>
+  isShapedWord(word) &&
+  word
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .split(/[-_\s]/)
+    .every((part) => CREDENTIAL_PART.test(part.toLowerCase()) || CREDENTIAL_QUALIFIER.has(part.toLowerCase()));
 const isCredentialProse = (tokens: string[], index: number): boolean => {
-  // Only the run of words after it matters: with every one closed-set, no value is left.
-  if (!isShapedWord(stripWord(tokens[index]))) return false;
+  if (!isBareCredentialWord(stripWord(tokens[index]))) return false;
   let seen = 0;
   for (let next = index + 1; next < tokens.length; next++) {
     const word = stripWord(tokens[next]);
-    // A bare punctuation token such as `(` ends the run.
-    if (word === '') break;
+    if (word === '') continue;
     if (!CREDENTIAL_PROSE.has(word.toLowerCase())) return false;
     seen++;
-    if (endsAtPunctuation(tokens[next])) break;
   }
   return seen > 0;
 };

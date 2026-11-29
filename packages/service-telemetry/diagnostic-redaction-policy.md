@@ -98,7 +98,8 @@ hyphen/underscore/camelCase part, by substring for the long forms, and with - an
 stripped as the key matchers do, so `j-w-t` counts; `pw`, `passcode`, `creds`, `totp`,
 `privkey` and `pkey` are included) is a label
 without a separator, so it fails too (Review A @4d97f26f), with one exception: it reads
-as prose when every word after it up to punctuation (or the end of the prefix) is one
+as prose when every word after it, to the end of the prefix (bare punctuation skipped),
+is one
 of `is was are has does not invalid expired rejected missing failed required denied
 revoked disabled mismatch error exist exists`, and there is at least one (`API key is invalid`,
 `token expired,`). Checking only the next word would keep `password is <value>`.
@@ -109,7 +110,11 @@ these shapes are kept even when they happen to hold a value, because the predica
 cannot tell them from prose: a lone letters-only word of at most 15 letters; a number
 of at most 8 digits (so a short numeric PIN); a `[tag]` token; a lowercase joined word
 of at most 3 parts and 32 characters (`correct-horse-battery`); and any of these with
-trailing `.,:;!?)` stripped (`Hunter!` counts as a word). No exchange key, secret,
+trailing `.,:;!?)` stripped (`Hunter!` counts as a word). Also kept: a plain word after
+`Unauthorized`, which is not a credential word (`Unauthorized hunterword apiKey=x`),
+and a value placed before a credential word that reads as prose
+(`hunterword password is invalid apiKey=x`), since that value is judged as a plain
+word (Review A @f831ee80). No exchange key, secret,
 signature or token format fits them. The safe-cex `span-fail-closed` test pins each
 boundary. Decoded text is never emitted beside a redaction: if a decoding layer and
 any redaction meet, the whole string goes. Before a JSON record, any change an inner
