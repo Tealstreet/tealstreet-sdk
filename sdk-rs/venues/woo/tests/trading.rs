@@ -2330,3 +2330,55 @@ fn only_the_bracketed_orders_rows_are_named_beside_a_reduce_only_order() {
         [Some(LegRole::Entry), Some(LegRole::TakeProfit), None]
     );
 }
+
+#[test]
+fn review_cancel_all_unknown_event_names_the_first_unknown_leg() {
+    let mut e = engine();
+    e.handle(
+        1000.0,
+        Event::Command(Command::CancelSymbolOrders {
+            command: 1,
+            symbol: String::new(),
+        }),
+    );
+    let actions = e.drain_actions().collect::<Vec<_>>();
+    let regular = req(&actions, Method::Delete, "/v3/orders/pending");
+    e.handle(
+        1010.0,
+        Event::HttpFailed {
+            request: regular.id,
+            error: "connection lost",
+        },
+    );
+    let answer = e.drain_actions().collect::<Vec<_>>();
+    let next = tick(&mut e, &answer);
+    let algo = req(&next, Method::Delete, "/v3/algo/orders/pending");
+    e.handle(
+        1120.0,
+        Event::HttpResponse {
+            request: algo.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: r#"{"success":true}"#,
+            },
+        },
+    );
+    let done = e.drain_actions().collect::<Vec<_>>();
+    let events: Vec<_> = done
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::Event(ev)) if ev.code == "order.outcome_unknown" => Some(ev),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert!(
+        events[0]
+            .fields
+            .contains(&("request", regular.id.0.to_string().into())),
+        "{:?}",
+        events[0].fields
+    );
+    assert!(!events[0].fields.iter().any(|(k, _)| *k == "status"));
+}

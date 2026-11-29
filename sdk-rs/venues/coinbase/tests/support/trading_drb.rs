@@ -1259,3 +1259,47 @@ fn every_dispatched_drb_write_rejected_by_transport_status_is_unknown_without_re
         }
     }
 }
+
+fn review_unknown_events(a: &[Action]) -> usize {
+    a.iter().filter(|a| matches!(a, Action::Notice(Notice::Event(ev)) if ev.code == "order.outcome_unknown")).count()
+}
+#[test]
+fn review_drb_native_unknown_emits_one_outcome_unknown_event() {
+    let mut e = engine();
+    let r = place(&mut e, opts());
+    let body =
+        json!({"jsonrpc":"2.0","id":packet(&r)["id"],"error":fixtures()["unknown"]}).to_string();
+    e.handle(
+        1001.,
+        Event::HttpResponse {
+            request: r.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: &body,
+            },
+        },
+    );
+    let a = prepared_now(&mut e);
+    assert!(a.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.outcome == Some(Outcome::Unknown))));
+    assert_eq!(
+        review_unknown_events(&a),
+        1,
+        "venue-decoded DRB Unknown: {a:?}"
+    );
+}
+#[test] // control: passes
+fn review_drb_transport_unknown_emits_one_outcome_unknown_event() {
+    let mut e = engine();
+    let r = place(&mut e, opts());
+    e.handle(
+        1001.,
+        Event::HttpFailed {
+            request: r.id,
+            error: "connection reset",
+        },
+    );
+    let a = prepared_now(&mut e);
+    assert!(a.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.outcome == Some(Outcome::Unknown))));
+    assert_eq!(review_unknown_events(&a), 1, "{a:?}");
+}
