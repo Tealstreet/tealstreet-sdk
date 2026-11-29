@@ -224,4 +224,49 @@ describe('direct-fetch fallback when the public proxy is down', () => {
       route.dispose!();
     }
   });
+
+  // Review A @2c8a1139.
+  it('a token lookup that never answers holds a read for at most the 1 s probe', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => () => new Promise<string>(() => undefined));
+    const state = { publicDown: true };
+    const { raw, sent } = browser(state);
+    const route = createEngineTransport(
+      'bybit',
+      { key: '', secret: '', publicDataOnly: true, transport: tealstreetTransport },
+      raw,
+      undefined,
+      () => undefined,
+    );
+    try {
+      await expect(read(route, 1)).rejects.toThrow(TypeError);
+      await expect(read(route, 2)).rejects.toThrow(TypeError);
+      state.publicDown = false;
+      expect(await within(2_000, settle(read(route, 3)))).toBe(200); // M7: 'stalled'
+      expect(sent.at(-1)?.url).toBe(`${PUBLIC_PROXY}${TICKERS}`);
+    } finally {
+      route.dispose!();
+      vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => 'proxy-fixture');
+    }
+  });
+
+  it('a signed-out account whose public proxy stays down is told so', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => '');
+    const { raw, sent } = browser(true);
+    const failures: string[] = [];
+    const route = createEngineTransport(
+      'bybit',
+      { key: '', secret: '', publicDataOnly: true, transport: tealstreetTransport },
+      raw,
+      undefined,
+      (message) => failures.push(message),
+    );
+    try {
+      for (let attempt = 1; attempt <= 4; attempt++) await settle(read(route, attempt));
+      expect(sent.map((s) => routeOf(s.url))).toEqual(['D', 'P', 'P', 'P']);
+      expect(bothRoutesNotices(failures)).toHaveLength(1);
+    } finally {
+      route.dispose!();
+      vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => 'proxy-fixture');
+    }
+  });
 });
