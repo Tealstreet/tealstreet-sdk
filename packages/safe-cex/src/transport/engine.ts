@@ -541,8 +541,8 @@ export interface TunnelProxyFallbackNotice {
 
 /** Fetch rejects only with a TypeError for a network failure: CORS, DNS, a blocked region or an extension. */
 const PROXY_TOKEN_PROBE_MS = 1_000;
-// Consecutive public-proxy answers that end a signed-out notice streak, so a flaky proxy notifies once.
-const PUBLIC_PROXY_RECOVERY_ANSWERS = 3;
+// A signed-out outage episode ends only after the public proxy has gone this long without a failure.
+const PUBLIC_PROXY_QUIET_MS = 60_000;
 
 const isFetchNetworkFailure = (error: unknown): boolean => error instanceof TypeError;
 
@@ -637,8 +637,8 @@ const httpTransport = (
   let publicProxyFailed = false;
   // Counts public-proxy answers, so a failure settled after a later answer does not end it.
   let publicProxyAnswers = 0;
-  // Answers since the last public-proxy failure; only a sustained recovery ends the notice streak.
-  let publicProxyRecovery = 0;
+  // Engine-clock time of the last public-proxy failure; the notice episode ends after a quiet window.
+  let publicProxyFailedAt = -Infinity;
   let exchangeProxyToken = false;
   let directProxyRouting: ResolvedRouting | undefined;
   const directFailoverEligible = (request: Request, intent?: CredentialIntent): boolean =>
@@ -1272,8 +1272,8 @@ const httpTransport = (
                     if (failoverRoute && !failoverRoute.proxied && directFailoverEligible(request, intent)) {
                       publicProxyFailed = false;
                       publicProxyAnswers += 1;
-                      // A signed-out visitor never gets a proxied answer, so this ends their notice streak.
-                      if (++publicProxyRecovery >= PUBLIC_PROXY_RECOVERY_ANSWERS) proxyAuthorization?.accepted();
+                      // A signed-out visitor never gets a proxied answer, so this ends their notice episode.
+                      if (transport.now() - publicProxyFailedAt >= PUBLIC_PROXY_QUIET_MS) proxyAuthorization?.accepted();
                     }
                     return wrap(observeBybitPublicRateLimit(packet, value, onBybitPublicRateLimit));
                   })
@@ -1287,10 +1287,8 @@ const httpTransport = (
                         );
                       if (!calledOff && failoverRoute && directFailoverEligible(request, intent)) {
                         if (failoverRoute.proxied) publicProxyFailed = false;
-                        else if (isFetchNetworkFailure(error) && publicProxyAnswers === answersAtFailure) {
+                        else if (isFetchNetworkFailure(error) && publicProxyAnswers === answersAtFailure)
                           publicProxyFailed = true;
-                          publicProxyRecovery = 0;
-                        }
                       }
                       if (!calledOff && isFetchNetworkFailure(error) && directFailoverEligible(request, intent)) {
                         if (failoverRoute) {
@@ -1325,6 +1323,8 @@ const httpTransport = (
                       !failoverRoute.proxied &&
                       isFetchNetworkFailure(error) &&
                       directFailoverEligible(request, intent);
+                    // Any public-proxy failure keeps the notice episode open and restarts its quiet window.
+                    if (publicProxyDown) publicProxyFailedAt = Math.max(publicProxyFailedAt, transport.now());
                     const waits: Promise<unknown>[] = [];
                     if (failed) waits.push(untilAborted(failed, signal));
                     // The token decides the next read's route and whether this failure is the last one.

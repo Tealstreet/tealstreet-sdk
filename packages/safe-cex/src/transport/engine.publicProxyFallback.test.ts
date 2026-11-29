@@ -26,7 +26,7 @@ const ok = (): HttpResponse => ({ status: 200, headers: '', body: new TextEncode
 
 type Sent = { url: string; headers: Record<string, string> };
 
-type Outage = { publicDown: boolean; exchangeDown?: boolean };
+type Outage = { publicDown: boolean; exchangeDown?: boolean; now?: number };
 
 /** The browser's fetch: venue-direct URLs reject, and so does each proxy while it is down. */
 const browser = (outage: boolean | Outage) => {
@@ -40,7 +40,7 @@ const browser = (outage: boolean | Outage) => {
     return ok();
   };
   const raw: Transport = {
-    now: () => 0,
+    now: () => state.now ?? 0,
     setTimeout,
     clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
     connect: vi.fn(() => ({ send: vi.fn(), close: vi.fn() })),
@@ -436,7 +436,7 @@ describe('direct-fetch fallback when the public proxy is down', () => {
 
   it('signed out: a second public-proxy outage after recovery is visible again', async () => {
     vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => '');
-    const state = { publicDown: true };
+    const state: Outage = { publicDown: true, now: 0 };
     const { raw } = browser(state);
     const failures: string[] = [];
     const route = signedOut(raw, failures);
@@ -444,7 +444,10 @@ describe('direct-fetch fallback when the public proxy is down', () => {
       await settle(read(route, 1));
       await settle(read(route, 2)); // outage 1: notice
       state.publicDown = false;
-      for (let r = 3; r <= 5; r++) expect(await settle(read(route, r))).toBe(200);
+      for (let r = 3; r <= 5; r++) {
+        state.now! += 30_000; // a 90 s recovery
+        expect(await settle(read(route, r))).toBe(200);
+      }
       state.publicDown = true;
       await settle(read(route, 6)); // outage 2
       expect(bothRoutesNotices(failures)).toHaveLength(2); // head: expected [ Array(1) ] to have a length of 2 but got 1
@@ -582,6 +585,85 @@ describe('direct-fetch fallback when the public proxy is down', () => {
       state.publicDown = false;
       expect(await settle(read(route, 4))).toBe(200);
       expect(sent.map((s) => routeOf(s.url))).toEqual(['D', 'P', 'P', 'X']); // capture-at-dispatch: [..., 'P']
+    } finally {
+      route.dispose!();
+    }
+  });
+
+  it('signed out: a public proxy that drops one read in four notifies once, not once per drop', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => '');
+    const state: Outage = { publicDown: false, now: 0 };
+    const { raw } = browser(state);
+    const failures: string[] = [];
+    const route = signedOut(raw, failures);
+    try {
+      await settle(read(route, 1)); // D
+      for (let r = 2; r <= 41; r++) {
+        state.now! += 10_000; // one read every 10 s: a drop every 40 s, inside the quiet window
+        state.publicDown = r % 4 === 0;
+        await settle(read(route, r));
+      }
+      expect(bothRoutesNotices(failures)).toHaveLength(1); // head: got 10, one per drop
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+
+  it('signed out: three concurrent answers do not end the notice streak', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => '');
+    const state: Outage = { publicDown: false, now: 0 };
+    const { raw } = browser(state);
+    const failures: string[] = [];
+    const route = signedOut(raw, failures);
+    try {
+      await settle(read(route, 1)); // D
+      let r = 2;
+      for (let burst = 0; burst < 5; burst++) {
+        state.now! += 20_000; // a drop every 20 s, inside the quiet window
+        state.publicDown = true;
+        await settle(read(route, r++)); // one dropped read
+        state.publicDown = false;
+        await Promise.all([settle(read(route, r++)), settle(read(route, r++)), settle(read(route, r++))]); // one burst
+      }
+      expect(bothRoutesNotices(failures)).toHaveLength(1); // head: got 5
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+
+  it('signed out: an outage after a two-read recovery is visible', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => '');
+    const state: Outage = { publicDown: true, now: 0 };
+    const { raw } = browser(state);
+    const failures: string[] = [];
+    const route = signedOut(raw, failures);
+    try {
+      await settle(read(route, 1));
+      await settle(read(route, 2)); // outage 1: notice
+      state.publicDown = false;
+      for (let r = 3; r <= 4; r++) {
+        state.now! += 40_000; // the two answers span 80 s without a failure
+        expect(await settle(read(route, r))).toBe(200); // two reads answered
+      }
+      state.publicDown = true;
+      for (let r = 5; r <= 20; r++) await settle(read(route, r)); // outage 2: sixteen reads fail
+      expect(bothRoutesNotices(failures)).toHaveLength(2); // head: got 1
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+
+  it('a public-intent POST the browser cannot fetch does not move reads off direct', async () => {
+    const { raw, sent } = browser(false);
+    const route = keyed(raw, []);
+    try {
+      const post = { request: 1, method: 'POST', url: TICKERS, headers: {}, intent: 'public' as const };
+      await settle(Promise.resolve(route.prepareHttp!(post)).then((prepared) => prepared.bind(post).dispatch()));
+      await settle(read(route, 2));
+      expect(sent.map((s) => routeOf(s.url))).toEqual(['D', 'D']); // M8: ['D', 'P']
     } finally {
       route.dispose!();
     }
