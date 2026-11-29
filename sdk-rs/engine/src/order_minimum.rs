@@ -358,8 +358,13 @@ mod tests {
         store
     }
 
-    fn rows(json: serde_json::Value) -> Vec<PlaceOrderOpts> {
-        serde_json::from_value(json).unwrap()
+    /// One placement row, decoded through the public `PlaceOrderOpts` wire shape.
+    fn row(symbol: &str, kind: &str, amount: f64, close: bool) -> PlaceOrderOpts {
+        let side = if kind == "limit" { "buy" } else { "sell" };
+        serde_json::from_str(&format!(
+            r#"{{"symbol":"{symbol}","type":"{kind}","side":"{side}","amount":{amount},"price":90,"close":{close}}}"#
+        ))
+        .unwrap()
     }
 
     fn placement(rows: &[PlaceOrderOpts]) -> Option<String> {
@@ -373,40 +378,28 @@ mod tests {
 
     #[test]
     fn a_close_order_is_left_to_the_venue_even_below_one_step() {
-        let close = rows(serde_json::json!([
-            {"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0.0003,"price":90,"close":true}
-        ]));
-        assert_eq!(placement(&close), None);
+        let close = row("BTCUSDT", "stop_market", 0.0003, true);
+        assert_eq!(placement(&[close]), None);
     }
 
     #[test]
     fn a_trailing_stop_is_held_to_the_step_not_the_minimum() {
-        let trailing = |amount: f64| {
-            rows(serde_json::json!([
-                {"symbol":"BTCUSDT","type":"trailing_stop_market","side":"sell","amount":amount,"price":90}
-            ]))
-        };
+        let trailing = |amount: f64| [row("BTCUSDT", "trailing_stop_market", amount, false)];
         assert_eq!(placement(&trailing(0.005)), None);
         assert!(placement(&trailing(0.0003)).is_some());
     }
 
     #[test]
     fn a_batch_is_refused_only_when_every_known_row_is_below() {
-        let limit = |symbol: &str, amount: f64| serde_json::json!({"symbol":symbol,"type":"limit","side":"buy","amount":amount,"price":90});
+        let limit = |symbol: &str, amount: f64| row(symbol, "limit", amount, false);
         let below = limit("BTCUSDT", 0.005);
         assert_eq!(
-            placement(&rows(serde_json::json!([below, below]))).as_deref(),
+            placement(&[below.clone(), below.clone()]).as_deref(),
             Some("Order size 0.005 BTC is below Bybit's minimum of 0.01 BTC.")
         );
-        assert_eq!(
-            placement(&rows(serde_json::json!([below, limit("BTCUSDT", 1.0)]))),
-            None
-        );
+        assert_eq!(placement(&[below.clone(), limit("BTCUSDT", 1.0)]), None);
         // A row on a market the Store does not know is the venue's to report.
-        assert_eq!(
-            placement(&rows(serde_json::json!([below, limit("UNKNOWN", 0.005)]))),
-            None
-        );
+        assert_eq!(placement(&[below, limit("UNKNOWN", 0.005)]), None);
     }
 
     fn stored(kind: OrderType, reduce_only: bool) -> Store {
