@@ -1220,8 +1220,8 @@ mod tests {
 
     /// NX reloads re-init the same account on the same socket under a new
     /// `instanceId` (#3864). The socket then belongs to the new registration: an
-    /// end its Pong proves is proved for "tab2", and "tab1", which never heard it,
-    /// is still owed it on its next socket.
+    /// end its Pong proves is proved for "tab2", so tab2's next socket is told
+    /// nothing, while the phone that left before it is still owed it.
     #[tokio::test]
     async fn a_same_socket_reinit_moves_the_socket_to_its_new_registration() {
         use tokio_tungstenite::tungstenite::{Message as ClientMessage, client::IntoClientRequest};
@@ -1287,6 +1287,10 @@ mod tests {
                     }
                     frames
                 }
+                // The phone holds the account but sleeps: never read, it never Pongs,
+                // so the end stays kept while tab2's proof is checked.
+                let mut phone = connect().await;
+                init_on(&mut phone, init("phone")).await;
                 let mut shared = connect().await;
                 init_on(&mut shared, init("tab1")).await;
                 init_on(&mut shared, init("tab2")).await;
@@ -1330,9 +1334,13 @@ mod tests {
                 let mut reloaded = connect().await;
                 let replayed = init_on(&mut reloaded, init("tab2")).await;
                 assert_eq!(errors(&replayed), 0, "tab2 proved it: {replayed:?}");
-                let mut retired = connect().await;
-                let replayed = init_on(&mut retired, init("tab1")).await;
-                assert_eq!(errors(&replayed), 1, "tab1 never proved it: {replayed:?}");
+                let mut woken = connect().await;
+                let replayed = init_on(&mut woken, init("phone")).await;
+                assert_eq!(
+                    errors(&replayed),
+                    1,
+                    "the phone never proved it: {replayed:?}"
+                );
             })
             .await;
     }

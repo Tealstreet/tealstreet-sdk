@@ -39,6 +39,9 @@ pub enum AlgoInput {
         socket: u64,
         /// The client registration (init `instanceId`): one device across its sockets.
         device: Option<Arc<str>>,
+        /// Set only by a same-socket re-init: the registration this socket leaves.
+        /// A plain join, such as another label of the account, moves nothing.
+        replaces: Option<Reinit>,
         /// The joining socket's own output, whoever signs.
         outbox: safe_cex_remote_signer::Outbox,
         /// Its numbered queue, whose Pongs prove what reached the client.
@@ -57,6 +60,11 @@ pub enum AlgoInput {
         /// this is sent once they are queued.
         server_stopped: Option<oneshot::Sender<()>>,
     },
+}
+
+/// A same-socket re-init's replaced registration: its `instanceId`, or none if bare.
+pub struct Reinit {
+    pub previous: Option<Arc<str>>,
 }
 
 /// Where algo replies go: the account's current signing socket.
@@ -463,15 +471,6 @@ impl Devices {
         delivery: Arc<crate::out::Delivery>,
         now: Instant,
     ) {
-        // A same-socket re-init under another registration moves the socket. Earlier
-        // sends keep their own `Delivery`, so proofs of them still settle the old device.
-        for known in self
-            .known
-            .iter_mut()
-            .filter(|known| known.device != *device)
-        {
-            known.sockets.retain(|(held, _)| *held != socket);
-        }
         let known = match self.known.iter().position(|known| known.device == *device) {
             Some(index) => &mut self.known[index],
             None => {
@@ -516,6 +515,22 @@ impl Devices {
         // The oldest socket of a device past `DEVICE_SOCKETS` may still hold.
         if let Some(popped) = popped {
             self.unrecord(popped);
+        }
+    }
+
+    /// A same-socket re-init moved `socket` from registration `from` to `to`. A record
+    /// the move empties is that client replaced, not gone: dropped with no departure.
+    /// Debts outlive records, and earlier sends on `socket` keep their own `Delivery`.
+    fn moved(&mut self, from: &Device, to: &Device, socket: u64) {
+        if from == to {
+            return;
+        }
+        if let Some(index) = self.known.iter().position(|known| known.device == *from) {
+            let known = &mut self.known[index];
+            known.sockets.retain(|(held, _)| *held != socket);
+            if known.sockets.is_empty() {
+                self.known.remove(index);
+            }
         }
     }
 
@@ -1163,13 +1178,20 @@ impl Port {
         &self,
         socket: u64,
         device: Option<Arc<str>>,
+        replaces: Option<Reinit>,
         outbox: &safe_cex_remote_signer::Outbox,
         delivery: Arc<crate::out::Delivery>,
     ) -> Vec<String> {
-        let device = device.map_or(Device::Socket(socket), Device::Registration);
-        self.devices
-            .borrow_mut()
-            .joined(&device, socket, delivery.clone(), Instant::now());
+        let as_device =
+            |id: Option<Arc<str>>| id.map_or(Device::Socket(socket), Device::Registration);
+        let device = as_device(device);
+        {
+            let mut devices = self.devices.borrow_mut();
+            if let Some(replaced) = replaces {
+                devices.moved(&as_device(replaced.previous), &device, socket);
+            }
+            devices.joined(&device, socket, delivery.clone(), Instant::now());
+        }
         let live = self.mark_held();
         let mut unheard = self.unheard.borrow_mut();
         self.prune(&mut unheard);
@@ -1933,10 +1955,10 @@ pub(crate) async fn run_with_identity(
                 }
                 // Chases and TWAPs run on through a socket drop, until the
                 // resume window expires (Dispose) or the browser is back.
-                Some(AlgoInput::Joined { socket, device, outbox, delivery }) => {
+                Some(AlgoInput::Joined { socket, device, replaces, outbox, delivery }) => {
                     publish();
                     // What it stopped for while the browser was gone, to the socket that joined.
-                    for frame in port.replay_for_join(socket, device, &outbox, delivery) {
+                    for frame in port.replay_for_join(socket, device, replaces, &outbox, delivery) {
                         crate::state::Log::info(&format!("algo notice replayed {name}: {frame}"));
                     }
                 }
@@ -2411,24 +2433,98 @@ mod tests {
         assert_eq!(registrations, [device("tab")], "30 min after it last held");
     }
 
-    /// A same-socket re-init under a new `instanceId` (#3864) moves the socket:
-    /// the old registration stops holding through it and ages out after the TTL.
+    /// A same-socket re-init under a new `instanceId` (#3864) moves the socket: a
+    /// registration it leaves with no socket was replaced, so it is forgotten at once.
     #[test]
-    fn a_socket_joining_as_another_registration_leaves_the_old_record() {
+    fn a_socket_reinit_as_another_registration_replaces_the_old_record() {
+        let now = Instant::now();
+        let mut devices = Devices::default();
+        devices.joined(&device("tab1"), 7, Arc::default(), now);
+        devices.moved(&device("tab1"), &device("tab2"), 7);
+        devices.joined(&device("tab2"), 7, Arc::default(), now);
+        assert_eq!(devices.of(7).0, device("tab2"));
+        let registrations: Vec<_> = devices.registrations().cloned().collect();
+        assert_eq!(registrations, [device("tab2")]);
+        devices.held(&[7], now);
+        assert_eq!(devices.bare_departed(), 0);
+        assert!(!devices.overflowed(now));
+    }
+
+    /// A registration with another socket still holding keeps its record when one
+    /// of its sockets re-inits as someone else.
+    #[test]
+    fn a_reinit_keeps_the_old_registration_while_its_other_socket_holds() {
+        let now = Instant::now();
+        let mut devices = Devices::default();
+        devices.joined(&device("tab1"), 7, Arc::default(), now);
+        devices.joined(&device("tab1"), 8, Arc::default(), now);
+        devices.moved(&device("tab1"), &device("tab2"), 7);
+        devices.joined(&device("tab2"), 7, Arc::default(), now);
+        devices.held(&[7, 8], now);
+        assert_eq!(devices.of(8).0, device("tab1"));
+        let registrations: Vec<_> = devices.registrations().cloned().collect();
+        assert_eq!(registrations, [device("tab1"), device("tab2")]);
+    }
+
+    /// Review B @ed54d3ec: a COSIGNED resume joins bare, then its re-init names the
+    /// device on the same socket. That bare client did not leave.
+    #[test]
+    fn review_b_a_bare_socket_named_by_its_reinit_is_not_a_departure() {
+        let now = Instant::now();
+        let mut devices = Devices::default();
+        devices.joined(&Device::Socket(7), 7, Arc::default(), now);
+        devices.held(&[7], now);
+        devices.moved(&Device::Socket(7), &device("phone"), 7);
+        devices.joined(&device("phone"), 7, Arc::default(), now);
+        devices.held(&[7], now);
+        assert_eq!(devices.bare_departed(), 0);
+        assert!(!devices.overflowed(now));
+    }
+
+    /// Review B @ed54d3ec: at `KNOWN_DEVICES`, the record a re-init emptied is the
+    /// one evicted, recorded as a cap drop and a bare departure.
+    #[test]
+    fn review_b_a_moved_bare_socket_at_the_cap_is_not_an_overflow() {
+        let now = Instant::now();
+        let mut devices = Devices::default();
+        for tab in 0..KNOWN_DEVICES - 1 {
+            devices.joined(
+                &device(&format!("tab-{tab}")),
+                100 + tab as u64,
+                Arc::default(),
+                now,
+            );
+        }
+        devices.joined(&Device::Socket(7), 7, Arc::default(), now);
+        devices.moved(&Device::Socket(7), &device("phone"), 7);
+        devices.joined(&device("phone"), 7, Arc::default(), now);
+        assert!(
+            !devices.overflowed(now),
+            "nothing the account knew was dropped"
+        );
+        assert_eq!(devices.bare_departed(), 0);
+    }
+
+    /// Review A (#3868): two labels of one identity-keyed account (same Bybit key)
+    /// share one algo host and, in NX, one socket, each joining with its own
+    /// `instanceId`. The second label's join is not a re-init of the first: "label1"
+    /// still holds through socket 7 and must stay remembered while it does.
+    #[test]
+    fn review_a_an_alias_joining_on_the_same_socket_keeps_the_other_alias_held() {
         let start = Instant::now()
-            .checked_sub(Duration::from_secs(40 * 60))
+            .checked_sub(Duration::from_secs(45 * 60))
             .expect("uptime");
         let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
         let mut devices = Devices::default();
-        devices.joined(&device("tab1"), 7, Arc::default(), at(0));
-        devices.joined(&device("tab2"), 7, Arc::default(), at(1));
-        assert_eq!(devices.of(7).0, device("tab2"));
-        devices.held(&[7], at(1 + 30));
+        devices.joined(&device("label1"), 7, Arc::default(), at(0));
+        devices.joined(&device("label2"), 7, Arc::default(), at(0));
+        for minute in 1..=40 {
+            devices.held(&[7], at(minute));
+        }
         let registrations: Vec<_> = devices.registrations().cloned().collect();
-        assert_eq!(
-            registrations,
-            [device("tab2")],
-            "tab1 no longer holds via 7"
+        assert!(
+            registrations.contains(&device("label1")),
+            "label1 held via 7 for 40 min yet is forgotten: {registrations:?}"
         );
     }
 

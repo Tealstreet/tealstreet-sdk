@@ -1696,6 +1696,9 @@ impl Session {
                 let _ = algos.send(crate::algos::AlgoInput::Joined {
                     socket: self.socket,
                     device: out.instance_id().map(Arc::from),
+                    replaces: Some(crate::algos::Reinit {
+                        previous: previous.instance_id().map(Arc::from),
+                    }),
                     outbox: out.outbox(),
                     delivery: out.delivery(),
                 });
@@ -1814,6 +1817,7 @@ impl Session {
                     let _ = algos.send(crate::algos::AlgoInput::Joined {
                         socket: self.socket,
                         device: out.instance_id().map(Arc::from),
+                        replaces: None,
                         outbox: out.outbox(),
                         delivery: out.delivery(),
                     });
@@ -5329,6 +5333,7 @@ mod tests {
                     .send(crate::algos::AlgoInput::Joined {
                         socket: 7,
                         device: None,
+                        replaces: None,
                         outbox: tab.outbox(),
                         delivery: tab.delivery(),
                     })
@@ -5395,6 +5400,7 @@ mod tests {
                     .send(crate::algos::AlgoInput::Joined {
                         socket: 99,
                         device: None,
+                        replaces: None,
                         outbox: Arc::new(move |frame| {
                             record.lock().unwrap().push(frame);
                             true
@@ -5416,6 +5422,7 @@ mod tests {
                         .send(crate::algos::AlgoInput::Joined {
                             socket: session.socket,
                             device: None,
+                            replaces: None,
                             outbox: session.out.outbox(),
                             delivery: session.out.delivery(),
                         })
@@ -5727,6 +5734,7 @@ mod tests {
                     .send(crate::algos::AlgoInput::Joined {
                         socket: 8,
                         device: None,
+                        replaces: None,
                         outbox: outbox.clone(),
                         delivery: Default::default(),
                     })

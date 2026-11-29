@@ -534,8 +534,12 @@ proves it; one device's proof never cancels another's. Only a Pong echoing a
 keepalive Ping written after the frame proves it (`out::Delivery`); no other
 inbound frame does. `Joined` carries the joining socket's own outbox and queue, so
 a replay reaches the joiner, not whoever signs. A same-socket re-init under
-another `instanceId` (each NX reload) also sends `Joined`, moving the socket to
-the new registration; earlier sends still prove the old one (#3864). Debts not held by a named device are
+another `instanceId` (each NX reload, or a bare COSIGNED resume named by its init)
+sends `Joined` with `replaces`, moving the socket out of only that record: another
+label joining the same socket moves nothing. A record left with no socket was
+replaced, not gone, so it is dropped with no bare departure or cap overflow, and
+later ends are not owed to it. Its debts and earlier sends, proved through the
+socket's own `Delivery`, are unchanged (#3864). Debts not held by a named device are
 kept apart (the invariant is spelled out at `algos::Unheard`). Nobody holding the
 account, with no bare client gone recently, leaves one any joiner may take and
 then settle by its own proof. Bare clients (no `instanceId`) cannot be told apart,
