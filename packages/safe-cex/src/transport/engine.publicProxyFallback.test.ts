@@ -520,4 +520,70 @@ describe('direct-fetch fallback when the public proxy is down', () => {
       restoreLookup();
     }
   });
+
+  it('signed out: a public proxy that drops one read in three notifies once, not once per drop', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => '');
+    const state = { publicDown: false };
+    const { raw } = browser(state);
+    const failures: string[] = [];
+    const route = signedOut(raw, failures);
+    try {
+      await settle(read(route, 1)); // D
+      for (let r = 2; r <= 31; r++) {
+        state.publicDown = r % 3 === 0;
+        await settle(read(route, r));
+      }
+      expect(bothRoutesNotices(failures)).toHaveLength(1); // head: 10, one per dropped read
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+
+  it('a read in flight before an answer that fails after it still hands the next read over', async () => {
+    const state = { publicDown: false };
+    const { raw: inner, sent } = browser(state);
+    let hold: Promise<void> | undefined;
+    const raw: Transport = {
+      ...inner,
+      prepareHttp: ((prepare: any) => {
+        const prepared = (inner.prepareHttp as any)(prepare);
+        return {
+          ...prepared,
+          bind: (network: any) => {
+            const bound = prepared.bind(network);
+            return {
+              ...bound,
+              dispatch: () => {
+                const gate = hold;
+                return gate ? gate.then(() => bound.dispatch()) : bound.dispatch();
+              },
+            };
+          },
+        };
+      }) as never,
+    };
+    const route = keyed(raw, []);
+    const prepare = (request: number) => {
+      const packet = { request, method: 'GET', url: TICKERS, headers: {}, intent: 'public' as const };
+      return Promise.resolve(route.prepareHttp!(packet)).then((prepared) => () => prepared.bind(packet).dispatch());
+    };
+    try {
+      await settle(read(route, 1)); // D
+      const [inFlight, answering] = await Promise.all([prepare(2), prepare(3)]);
+      let release!: () => void;
+      hold = new Promise<void>((resolve) => (release = resolve));
+      const failed = settle(inFlight()); // sent, no reply yet
+      hold = undefined;
+      expect(await settle(answering())).toBe(200); // the public proxy answers
+      state.publicDown = true;
+      release(); // then the earlier read's fetch rejects
+      expect(String(await failed)).toMatch(/TypeError/);
+      state.publicDown = false;
+      expect(await settle(read(route, 4))).toBe(200);
+      expect(sent.map((s) => routeOf(s.url))).toEqual(['D', 'P', 'P', 'X']); // capture-at-dispatch: [..., 'P']
+    } finally {
+      route.dispose!();
+    }
+  });
 });

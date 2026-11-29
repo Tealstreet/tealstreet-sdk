@@ -541,6 +541,8 @@ export interface TunnelProxyFallbackNotice {
 
 /** Fetch rejects only with a TypeError for a network failure: CORS, DNS, a blocked region or an extension. */
 const PROXY_TOKEN_PROBE_MS = 1_000;
+// Consecutive public-proxy answers that end a signed-out notice streak, so a flaky proxy notifies once.
+const PUBLIC_PROXY_RECOVERY_ANSWERS = 3;
 
 const isFetchNetworkFailure = (error: unknown): boolean => error instanceof TypeError;
 
@@ -635,6 +637,8 @@ const httpTransport = (
   let publicProxyFailed = false;
   // Counts public-proxy answers, so a failure settled after a later answer does not end it.
   let publicProxyAnswers = 0;
+  // Answers since the last public-proxy failure; only a sustained recovery ends the notice streak.
+  let publicProxyRecovery = 0;
   let exchangeProxyToken = false;
   let directProxyRouting: ResolvedRouting | undefined;
   const directFailoverEligible = (request: Request, intent?: CredentialIntent): boolean =>
@@ -1269,7 +1273,7 @@ const httpTransport = (
                       publicProxyFailed = false;
                       publicProxyAnswers += 1;
                       // A signed-out visitor never gets a proxied answer, so this ends their notice streak.
-                      proxyAuthorization?.accepted();
+                      if (++publicProxyRecovery >= PUBLIC_PROXY_RECOVERY_ANSWERS) proxyAuthorization?.accepted();
                     }
                     return wrap(observeBybitPublicRateLimit(packet, value, onBybitPublicRateLimit));
                   })
@@ -1283,8 +1287,10 @@ const httpTransport = (
                         );
                       if (!calledOff && failoverRoute && directFailoverEligible(request, intent)) {
                         if (failoverRoute.proxied) publicProxyFailed = false;
-                        else if (isFetchNetworkFailure(error) && publicProxyAnswers === answersAtFailure)
+                        else if (isFetchNetworkFailure(error) && publicProxyAnswers === answersAtFailure) {
                           publicProxyFailed = true;
+                          publicProxyRecovery = 0;
+                        }
                       }
                       if (!calledOff && isFetchNetworkFailure(error) && directFailoverEligible(request, intent)) {
                         if (failoverRoute) {
