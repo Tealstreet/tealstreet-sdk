@@ -592,7 +592,7 @@ impl Kraken {
                 )
                 .map_err(|(_, reason)| reason.to_string())?;
             if trading {
-                self.note_trading_request(request);
+                self.note_trading_request(request, true);
             }
             return Ok(());
         }
@@ -600,7 +600,7 @@ impl Kraken {
         let trading = matches!(&pending, Pending::Trade(_));
         let request = cx.request(method, url, headers, body, pending);
         if trading {
-            self.note_trading_request(request);
+            self.note_trading_request(request, false);
         }
         Ok(())
     }

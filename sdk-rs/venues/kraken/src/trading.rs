@@ -27,6 +27,8 @@ struct Job {
     effective: bool,
     telemetry_request: Option<safe_cex_engine::RequestId>,
     telemetry_status: Option<u16>,
+    telemetry_managed: bool,
+    telemetry_native_response: bool,
 }
 #[derive(Clone)]
 enum Step {
@@ -292,6 +294,8 @@ impl Kraken {
                         effective: false,
                         telemetry_request: None,
                         telemetry_status: None,
+                        telemetry_managed: false,
+                        telemetry_native_response: false,
                     });
                     self.trading_pump(cx);
                 }
@@ -735,10 +739,16 @@ impl Kraken {
             return;
         }
     }
-    pub(crate) fn note_trading_request(&mut self, request: safe_cex_engine::RequestId) {
+    pub(crate) fn note_trading_request(
+        &mut self,
+        request: safe_cex_engine::RequestId,
+        managed: bool,
+    ) {
         if let Some(job) = self.trading.active.as_mut() {
             job.telemetry_request = Some(request);
             job.telemetry_status = None;
+            job.telemetry_managed = managed;
+            job.telemetry_native_response = false;
         }
     }
     pub(crate) fn trading_http(
@@ -756,6 +766,7 @@ impl Kraken {
         let ok = (200..300).contains(&response.status);
         if let Some(job) = self.trading.active.as_mut() {
             job.telemetry_status = Some(response.status);
+            job.telemetry_native_response = true;
         }
         let leverage_read = request.step.is_read();
         let intent = match &request.step {
@@ -1147,7 +1158,12 @@ impl Kraken {
                         cx.placement_resolved(job.command);
                     }
                     let unknown = error.outcome == Some(Outcome::Unknown);
-                    if unknown && let Some(request) = job.telemetry_request {
+                    // Managed transport failures emit through the engine hook; only a
+                    // native response belongs to this emitter on the managed lane.
+                    if unknown
+                        && (!job.telemetry_managed || job.telemetry_native_response)
+                        && let Some(request) = job.telemetry_request
+                    {
                         let event = crate::unknown_outcome::native(
                             job.command,
                             request,
