@@ -769,6 +769,73 @@ fn signer_refusal_without_a_prior_release_stays_not_sent_and_silent() {
     }
 }
 
+/// Refuses every request, reads included.
+struct RefuseAll(safe_cex_engine::signing::Provider);
+impl safe_cex_engine::signing::Signer for RefuseAll {
+    fn sign(
+        &self,
+        _: safe_cex_engine::signing::SignRequest,
+    ) -> safe_cex_engine::signing::SignFuture {
+        Box::pin(std::future::ready(Err(
+            safe_cex_engine::signing::SignError::Refused,
+        )))
+    }
+    fn sign_ready(
+        &self,
+        _: &safe_cex_engine::signing::SignRequest,
+    ) -> Option<Result<safe_cex_engine::signing::SignResult, safe_cex_engine::signing::SignError>>
+    {
+        Some(Err(safe_cex_engine::signing::SignError::Refused))
+    }
+    fn can_sign(
+        &self,
+        key: &safe_cex_engine::signing::KeyRef,
+        algorithm: safe_cex_engine::signing::Algorithm,
+    ) -> safe_cex_engine::signing::Capability {
+        self.0.can_sign(key, algorithm)
+    }
+}
+
+/// A read's 400005 resend refused by the signer marks no released write:
+/// the mode switch was never sent, so it stays NotSent and reports nothing.
+#[test]
+fn a_refused_read_resend_after_400005_stays_not_sent_and_silent() {
+    for status in [200u16, 400] {
+        let mut h = Harness::new();
+        h.command(Command::SetPositionMode {
+            command: 1,
+            hedged: true,
+            symbol: None,
+        });
+        let positions = h.take("/api/v1/positions");
+        let provider = h.engine.signer().unwrap();
+        h.engine
+            .set_signer(Some(std::sync::Arc::new(RefuseAll(provider))))
+            .unwrap();
+        h.now += 1.0;
+        h.response(
+            &positions,
+            status,
+            r#"{"code":"400005","msg":"Invalid KC-API-SIGN"}"#,
+        );
+        if !h
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 1, .. })))
+        {
+            h.pace();
+        }
+        assert!(!h.has("switchPositionMode"), "at {status}");
+        assert!(h.done(1).is_err(), "at {status}");
+        assert_eq!(
+            h.failures.last().unwrap().outcome,
+            Some(Outcome::NotSent),
+            "at {status}"
+        );
+        assert!(outcome_unknown_events(&h).is_empty(), "at {status}");
+    }
+}
+
 /// A resend that is released and refused again is a definitive answer: no Unknown.
 #[test]
 fn a_released_resend_refused_again_reports_no_unknown() {
