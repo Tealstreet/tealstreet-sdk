@@ -3997,3 +3997,19 @@ fn a_stop_dropped_by_a_snapshot_before_the_cancel_reply_is_still_replaced() {
         Some(safe_cex_engine::Outcome::Unknown)
     );
 }
+
+#[test]
+fn a_stop_changed_locally_before_the_cancel_reply_is_never_replaced() {
+    let mut h = guarded_stop(true);
+    edit_stop(&mut h);
+    h.engine
+        .store_mut()
+        .update_order(&order().id, |o| o.price = 89.0);
+    h.reply(&recorded_stop_cancel("0.0"));
+    assert!(h.requests.is_empty());
+    assert_eq!(h.failures.len(), 1, "{:?}", h.failures);
+    assert_eq!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::Unknown)
+    );
+}
