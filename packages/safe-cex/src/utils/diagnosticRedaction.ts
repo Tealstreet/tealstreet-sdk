@@ -43,12 +43,15 @@ export function redactDiagnosticData<T>(input: T): T {
           const prefix = candidate.slice(0, start.index);
           const safePrefix = prefix ? text(prefix) : '';
           // A prefix can itself introduce positional auth values in the JSON suffix.
-          if (safePrefix === '[REDACTED]') return safePrefix;
+          if (safePrefix.endsWith('[REDACTED]') && !prefix.endsWith('[REDACTED]')) return safePrefix;
           return safePrefix + JSON.stringify(visit(parsed));
         }
       }
     }
     const safe = stripDiagnosticUrlQueries(value);
+    // A role's value boundary is ambiguous, so the sensitive span runs from it to the
+    // end; the text before it stays, keeping the message's shape (TEALSTREET-NEXT-E48).
+    let cut: number | undefined;
     const keys = /(?:^|[^A-Za-z0-9_.-])["']?([A-Za-z0-9_.-]+)["']?\s*[:=]\s*/g;
     let match: RegExpExecArray | null;
     while ((match = keys.exec(safe))) {
@@ -56,18 +59,28 @@ export function redactDiagnosticData<T>(input: T): T {
       keys.lastIndex--;
       const tail = safe.slice(match.index + match[0].length);
       const omitted = /^(?:"\[REDACTED\]"|'\[REDACTED\]'|\[REDACTED\])(?=$|[\s,}\]&;])/.test(tail);
-      if (isExchangeCredentialKey(match[1]) || (isCredentialKey(match[1]) && !omitted)) return '[REDACTED]';
+      if (isExchangeCredentialKey(match[1]) || (isCredentialKey(match[1]) && !omitted)) {
+        const label = match[0].search(/["']?[A-Za-z0-9_.-]+["']?\s*[:=]\s*$/);
+        // A letters-only label cannot carry a high-entropy value, so it may stay as context.
+        const retained = /^["']?[A-Za-z][A-Za-z._-]{0,31}["']?\s*[:=]\s*$/.test(match[0].slice(label));
+        cut = match.index + (retained ? match[0].length : label);
+        break;
+      }
     }
     // Truncated auth frames use exactly the structured operation-key/value policy.
-    if (/(?:args|params)["']?\s*[:=]/i.test(safe)) {
+    const args = safe.search(/(?:args|params)["']?\s*[:=]/i);
+    if (args >= 0) {
       // Inspect values without consuming them: a label's value may be the next key.
       const fields = /(?:^|[^A-Za-z0-9_.-])["']?([A-Za-z0-9_.-]+)["']?\s*[:=]\s*(?=["']?([A-Za-z0-9_.:-]+))/g;
       while ((match = fields.exec(safe))) {
         fields.lastIndex--;
-        if (isAuthOperationField(match[1], match[2])) return '[REDACTED]';
+        if (isAuthOperationField(match[1], match[2])) {
+          cut = Math.min(cut ?? Infinity, args, match.index);
+          break;
+        }
       }
     }
-    return safe;
+    return cut === undefined ? safe : `${safe.slice(0, cut)}[REDACTED]`;
   };
   const visit = (value: unknown): unknown => {
     if (typeof value === 'function') return '[function omitted]';

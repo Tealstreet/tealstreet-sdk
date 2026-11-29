@@ -74,9 +74,10 @@ export const isDiagnosticSecretKey = (key: string, includeAuthTiming = false): b
 };
 
 const redactAssignments = (message: string): string => {
-  // Serialized header tuples and compound auth values have ambiguous value boundaries.
+  // Serialized header tuples and compound auth values have ambiguous value boundaries,
+  // so the sensitive span runs to the end; the text before it stays (TEALSTREET-NEXT-E48).
   for (const header of message.matchAll(/\[\s*["']([^"']+)["']\s*,/g)) {
-    if (isDiagnosticSecretKey(header[1], true)) return REDACTED;
+    if (isDiagnosticSecretKey(header[1], true)) return redactAssignments(message.slice(0, header.index)) + REDACTED;
   }
   const keys = /(?:^|[^A-Za-z0-9_.-])["']?([A-Za-z0-9_.-]+)["']?\s*[:=]\s*/g;
   let output = '';
@@ -90,11 +91,16 @@ const redactAssignments = (message: string): string => {
     }
     const start = keys.lastIndex;
     const tail = message.slice(start);
-    if (/^[{\[]/.test(tail) && !tail.startsWith(REDACTED)) return REDACTED;
+    // A letters-only label cannot carry a high-entropy value, so it may stay as context.
+    const labelOffset = match[0].search(/["']?[A-Za-z0-9_.-]+["']?\s*[:=]\s*$/);
+    const keepLabel = /^["']?[A-Za-z][A-Za-z._-]{0,31}["']?\s*[:=]\s*$/.test(match[0].slice(labelOffset));
+    const tailStart = keepLabel ? start : match.index + labelOffset;
+    const cutTail = () => output + message.slice(cursor, tailStart) + REDACTED;
+    if (/^[{\[]/.test(tail) && !tail.startsWith(REDACTED)) return cutTail();
     const value = message.slice(start).match(/^("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,"'}&]+)/)?.[0];
     if (!value) continue;
     const quote = value[0] === '"' || value[0] === "'" ? value[0] : '';
-    if (!quote && !value.startsWith(REDACTED)) return REDACTED;
+    if (!quote && !value.startsWith(REDACTED)) return cutTail();
     output += message.slice(cursor, start) + quote + REDACTED + quote;
     cursor = keys.lastIndex = start + value.length;
   }

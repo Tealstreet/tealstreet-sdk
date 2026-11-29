@@ -261,7 +261,10 @@ origin/path; signed queries and outgoing frame bodies/headers are never copied
 into display messages or previews. Original Axios config and signed wire bytes
 remain intact for interceptors and dispatch.
 Diagnostic strings normalize percent/JSON escapes through at most four layers;
-newly exposed secrets or deeper encoding discard the whole string. Nested auth
+newly exposed secrets or deeper encoding discard the whole string.
+An unquoted or structured value after a credential label, or a credential header
+tuple, is ambiguous too, so it is redacted from there to the end; the text before
+it stays, and so does a letters-only label (TEALSTREET-NEXT-E48). Nested auth
 fields, header tuples and secret-bearing object keys are scrubbed before logging.
 HTML normalization covers decimal/hex entities and quot/apos/lt/gt/amp. Base64
 and base64url tokens are checked for auth names, with four nesting levels,

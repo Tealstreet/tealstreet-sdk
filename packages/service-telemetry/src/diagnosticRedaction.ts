@@ -39,25 +39,39 @@ const redactValueShapes = (value: string): string =>
 const isAuthOperation = (value: unknown): boolean =>
   typeof value === 'string' && /(?:^|[._:/-])(?:auth(?:ent\w*)?|login)(?:$|[._:/-])/i.test(value);
 
-// Fallback strings and decoded tokens must use the same exchange policy as objects.
-const containsCredentialRoles = (value: string): boolean => {
-  for (const [, key] of value.matchAll(/\[\s*["']([^"']+)["']\s*,/g)) {
-    if (isCredentialKey(key)) return true;
+// A letters-only label cannot carry a high-entropy value, so it may stay as context.
+const isRetainableLabel = (label: string): boolean => /^["']?[A-Za-z][A-Za-z._-]{0,31}["']?\s*[:=]$/.test(label);
+
+type CredentialRole = { start: number; label: string };
+
+// Earliest credential role in free text. Its value boundary is ambiguous, so
+// everything from it to the end is the sensitive span (TEALSTREET-NEXT-E48).
+const findCredentialRole = (value: string): CredentialRole | undefined => {
+  let role: CredentialRole | undefined;
+  const consider = (start: number | undefined, label = '') => {
+    if (start !== undefined && (!role || start < role.start)) role = { start, label };
+  };
+  for (const match of value.matchAll(/\[\s*["']([^"']+)["']\s*,/g)) {
+    if (isCredentialKey(match[1])) consider(match.index);
   }
   for (const match of value.matchAll(/(?<![A-Za-z0-9_.-])["']?([A-Za-z0-9_.-]+)["']?\s*[:=]/g)) {
     if (match.index === undefined) continue;
     if (isCredentialKey(match[1]) && !/^[\s"']*\[REDACTED\]/i.test(value.slice(match.index + match[0].length)))
-      return true;
+      consider(match.index, isRetainableLabel(match[0]) ? `${match[0]} ` : '');
   }
-  if (/(?:args|params)["']?\s*[:=]/i.test(value)) {
-    for (const [, operation] of value.matchAll(
+  const args = value.search(/(?:args|params)["']?\s*[:=]/i);
+  if (args >= 0) {
+    for (const match of value.matchAll(
       /(?:^|[^A-Za-z0-9_.-])["']?(?:op|method|event|action|type)["']?\s*[:=]\s*["']?([A-Za-z0-9_./:-]+)/gi,
     )) {
-      if (isAuthOperation(operation)) return true;
+      if (isAuthOperation(match[1]) && match.index !== undefined) consider(Math.min(args, match.index));
     }
   }
-  return false;
+  return role;
 };
+
+// Fallback strings and decoded tokens must use the same exchange policy as objects.
+const containsCredentialRoles = (value: string): boolean => findCredentialRole(value) !== undefined;
 
 // Bound work across nested base64/base64url tokens, including tokens inside JSON.
 const redactEncodedCredentials = (value: string, depth = 0, budget = { remaining: 64 }): string =>
@@ -248,6 +262,12 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
   };
   const sanitizeText = (value: string): string =>
     scrubUrlUserinfo(value).replace(/\beyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)*/g, '[REDACTED]');
+  // Keep the text before a credential role; drop the role's value and everything after it.
+  const scrubCredentialTail = (safe: string): string | undefined => {
+    const role = findCredentialRole(safe);
+    if (!role) return undefined;
+    return `${redactValueShapes(redactEncodedCredentials(safe.slice(0, role.start) + role.label))}[REDACTED]`;
+  };
   const text = (value: string): string => {
     if (isParserProjection(value)) return '[REDACTED]';
     // Parse before decoding escapes so nested serialized frames keep their boundaries.
@@ -260,7 +280,8 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
           inspectParsers(parsed);
           const prefix = sanitizeText(candidate.slice(0, start));
           if (isParserProjection(value) || isParserProjection(prefix)) return '[REDACTED]';
-          if (containsCredentialRoles(prefix)) return '[REDACTED]';
+          const scrubbedPrefix = scrubCredentialTail(prefix);
+          if (scrubbedPrefix !== undefined) return scrubbedPrefix;
           return redactValueShapes(redactEncodedCredentials(prefix)) + JSON.stringify(visit(parsed));
         }
       } catch {
@@ -268,8 +289,8 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
       }
     }
     const safe = sanitizeText(value);
-    if (/\bSyntaxError\b/.test(safe) || containsCredentialRoles(safe)) return '[REDACTED]';
-    return redactValueShapes(redactEncodedCredentials(safe));
+    if (/\bSyntaxError\b/.test(safe)) return '[REDACTED]';
+    return scrubCredentialTail(safe) ?? redactValueShapes(redactEncodedCredentials(safe));
   };
   const visit = (value: unknown, path: string[] = [], authTiming = false): unknown => {
     if (typeof value === 'function') return '[function omitted]';

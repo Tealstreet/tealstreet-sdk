@@ -74,7 +74,15 @@ The local exchange policy additionally treats case-insensitive `Authent*`, JWT,
 and session field/header names as credentials (including GRVT's
 `x-ts-grvt-session`). Auth/login operations discard positional `args`/`params`.
 Serialized JSON crosses the same object policy, including nested JSON strings;
-ambiguous prefixed or truncated credential text is discarded. This includes an
+ambiguous prefixed or truncated credential text is discarded from the credential
+role to the end. Text BEFORE the earliest role (a label, header tuple or auth
+operation) is kept after value-shape scrubbing, as is a letters-only label of at
+most 32 characters; a label with digits or symbols goes with its value. A text
+role used to erase the whole string, so a worker error reached Sentry titled only
+`[REDACTED]` (TEALSTREET-NEXT-E48). Text with no role passes the same scrubbers
+it always did, so keeping the prefix exposes nothing a role-free string did not.
+Parser-provenance and `SyntaxError` text, and newly exposed encoded secrets,
+still lose the whole string. This includes an
 API-key/secret/passphrase assignment whose closing quote was clipped; only an
 already-redacted value may remain after the shared string scrubber. Unlabelled
 base64url JSON/JWT strings and clipped prefixes are discarded conservatively,
