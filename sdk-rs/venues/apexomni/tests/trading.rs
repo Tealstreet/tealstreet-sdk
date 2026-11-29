@@ -1,5 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 mod support;
+#[path = "trading/unknown_hook.rs"]
+mod unknown_hook;
 use safe_cex_crypto::signer::{
     LocalExtra, LocalExtras, LocalIdentity, LocalSetup, LocalSigner, Secret,
 };
@@ -3079,4 +3081,10 @@ fn a_refused_resend_signature_after_a_signature_rejection_reports_unknown_once()
     assert!(fields.contains(&("status", 200u16.into())), "{fields:?}");
     e.now += 1_000.0;
     assert!(outcome_unknown_events(&actions(&mut e)).is_empty());
+}
+
+#[test]
+fn trade_dispatch_has_no_panic_arm() {
+    // venues/apexomni/tests
+    assert!(!include_str!("../src/trading.rs").contains("Err(_) => unreachable!(),"));
 }
