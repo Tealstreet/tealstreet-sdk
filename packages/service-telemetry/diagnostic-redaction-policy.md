@@ -94,7 +94,9 @@ to erase the whole string, so a worker error reached Sentry titled only
 `[REDACTED]` (TEALSTREET-NEXT-E48); `Exchange Error: API key: [REDACTED]` is the
 shape the cut exists for. A credential word anywhere in the kept prefix (`passphrase`,
 `password`, `secret`, `listenKey`, `token`, `jwt`…, matched case-insensitively, by
-hyphen/underscore/camelCase part and by substring for the long forms) is a label
+hyphen/underscore/camelCase part, by substring for the long forms, and with - and _
+stripped as the key matchers do, so `j-w-t` counts; `pw`, `passcode`, `creds`, `totp`,
+`privkey` and `pkey` are included) is a label
 without a separator, so it fails too (Review A @4d97f26f), with one exception: it reads
 as prose when every word after it up to punctuation (or the end of the prefix) is one
 of `is was are has does not invalid expired rejected missing failed required denied

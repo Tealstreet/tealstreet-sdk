@@ -87,17 +87,27 @@ export const isDiagnosticSecretKey = (key: string, includeAuthTiming = false): b
 // A joined word is capped at 3 parts and 32 characters: a longer one is passphrase-shaped.
 const PLAIN_WORD = /^(?:[A-Za-z]{1,15}|[a-z]{1,15}(?:[-_][a-z]{1,15}){1,2})$/;
 const CREDENTIAL_PART =
-  /^(?:sign|signature|sig|key|apikey|token|passphrase|password|passwd|pwd|pass|secret|auth|authorization|authentication|session|timestamp|cookie|nonce|jwt|hmac|seed|mnemonic|proof|challenge|credential|credentials|bearer|otp|pin)$/;
+  /^(?:sign|signature|sig|key|apikey|token|passphrase|password|passwd|pwd|pass|secret|auth|authorization|authentication|session|timestamp|cookie|nonce|jwt|hmac|seed|mnemonic|proof|challenge|credential|credentials|bearer|otp|pin|pw|passcode|creds|totp|privkey|pkey)$/;
 const CREDENTIAL_SUBSTRING =
   /apikey|listenkey|privatekey|accesskey|passphrase|password|secret|signature|(?<!un)authori[sz]|authent|credential|mnemonic|token|session|cookie|jwt|hmac|apisign|accesssign|kcapi|okaccess|xbapi|xmbx/;
-// A credential word anywhere in the kept text is a label without a separator: its value
-// follows it, so the word fails (Review A @4d97f26f). Parts split on -, _ and camelCase.
-const isCredentialWord = (word: string): boolean =>
-  CREDENTIAL_SUBSTRING.test(word.toLowerCase()) ||
+const credentialPart = (word: string): boolean =>
   word
     .replace(/([a-z])([A-Z])/g, '$1 $2')
     .split(/[-_\s]/)
     .some((part) => CREDENTIAL_PART.test(part.toLowerCase()));
+// A credential word anywhere in the kept text is a label without a separator: its value
+// follows it, so the word fails (Review A @4d97f26f). Parts split on -, _ and camelCase,
+// and the whole word is also matched with - and _ stripped, the normalisation the key
+// matchers use, so `j-w-t` and `se-cret` count (Review A @06ad470d).
+const isCredentialWord = (word: string): boolean => {
+  const joined = word.toLowerCase().replace(/[-_]/g, '');
+  return (
+    CREDENTIAL_SUBSTRING.test(word.toLowerCase()) ||
+    CREDENTIAL_SUBSTRING.test(joined) ||
+    CREDENTIAL_PART.test(joined) ||
+    credentialPart(word)
+  );
+};
 const isShapedWord = (word: string): boolean => PLAIN_WORD.test(word) && word.length <= 32;
 const isPlainWord = (word: string): boolean => isShapedWord(word) && !isCredentialWord(word);
 // A credential word is prose, not a label, when every word after it up to punctuation
