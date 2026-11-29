@@ -342,7 +342,7 @@ const CANCEL_PROOF_MS: f64 = 5_000.;
 const CANCEL_PROOF_POLLS: u8 = 3;
 const CANCEL_PROOF_WINDOW_MARGIN_MS: u64 = 60_000;
 struct CancelProof {
-    last_report: RequestReport,
+    last_report: Option<RequestReport>,
     pending_report: Option<RequestReport>,
     guard: Box<StopGuard>,
     deadline: f64,
@@ -1172,7 +1172,7 @@ impl Trading {
         account: &mut Account,
         job: u64,
         guard: Box<StopGuard>,
-        report: RequestReport,
+        report: Option<RequestReport>,
     ) {
         let expires = cx.set_timer(CANCEL_PROOF_MS);
         self.cancel_proofs.insert(
@@ -1255,8 +1255,10 @@ impl Trading {
                 .pending_report
                 .as_ref()
                 .filter(|report| report.correlation.get().is_some())
-                .unwrap_or(&proof.last_report);
-            state.report_unknown(cx, report, 0);
+                .or(proof.last_report.as_ref());
+            if let Some(report) = report {
+                state.report_unknown(cx, report, 0);
+            }
         }
         self.clear_cancel_proof(cx, job);
         if let Some(state) = self.jobs.get_mut(&job) {
@@ -1349,11 +1351,9 @@ impl Trading {
         }
         if matches!(request.kind, Kind::CancelProof { .. }) {
             if let Some(proof) = self.cancel_proofs.get_mut(&request.job) {
-                proof.last_report = request
-                    .kind
-                    .report()
-                    .expect("dispatched proof read")
-                    .clone();
+                if let Some(report) = request.kind.report() {
+                    proof.last_report = Some(report.clone());
+                }
                 proof.pending_report = None;
             }
             self.cancel_proof_response(cx, account, request.job, response);
@@ -1368,11 +1368,7 @@ impl Trading {
                 account,
                 request.job,
                 guard.clone(),
-                request
-                    .kind
-                    .report()
-                    .expect("dispatched guarded cancel")
-                    .clone(),
+                request.kind.report().cloned(),
             );
             return;
         }
