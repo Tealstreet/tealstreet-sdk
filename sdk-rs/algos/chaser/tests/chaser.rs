@@ -6,7 +6,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use safe_cex_algos::{AccountPort, AlgoCx, AlgoFactory, AlgoStore, Change, CommandFuture, Scope};
-use safe_cex_chaser::{ChaserFactory, MAX_CHASES_PER_ACCOUNT, UNCONFIRMED_ORDER_STOP_REASON};
+use safe_cex_chaser::{
+    ChaserFactory, MAX_CHASES_PER_ACCOUNT, Progress, UNCONFIRMED_ORDER_STOP_REASON,
+};
 use safe_cex_engine::engine::{Command, CommandId, Fill};
 use safe_cex_engine::error::{ErrorKind, Outcome, VenueError};
 use safe_cex_engine::model::{
@@ -3490,6 +3492,149 @@ async fn a_requote_part_seen_closed_then_dropped_does_not_overfill_the_next_requ
         assert!(placed.len() >= 3, "{placed:?}");
         let total: f64 = placed[2..].iter().map(|(_, amount)| amount).sum();
         assert!((total - 0.5).abs() < 1e-9, "replacement {placed:?}");
+    })
+    .await;
+}
+
+// ---- Review B @327bcd19: placement-unit step ----
+async fn retried_refusal_sized(
+    venue: &'static str,
+    payload: &'static str,
+    fills: &'static str,
+    contract_size: f64,
+    amount_step: f64,
+) -> (Progress, Vec<String>, Vec<String>) {
+    let port = FakePort::new(venue);
+    {
+        let mut store = port.store.borrow_mut();
+        let market = store.markets.get_mut("BTCUSDT").unwrap();
+        market.contract_size = Some(contract_size);
+        market.precision.amount = amount_step;
+    }
+    accept_with_fills(&port, Ok(fills));
+    let (factory, cx) = start(&port, payload);
+    settle(1100).await;
+    let online = Rc::new(Cell::new(false));
+    let flag = online.clone();
+    let mut inner = std::mem::replace(
+        &mut *port.responder.borrow_mut(),
+        Box::new(|_| Ok("[]".into())),
+    );
+    *port.responder.borrow_mut() = Box::new(move |command| match command {
+        Command::CancelOrders { .. } | Command::CancelOrdersWithSymbols { .. } => {
+            Err(if flag.get() {
+                VenueError::new("API key has no permission to cancel")
+                    .kind(ErrorKind::AuthPermission)
+                    .outcome(Outcome::Rejected)
+            } else {
+                transport_down()
+            })
+        }
+        other => inner(other),
+    });
+    let id = stop(&factory, &cx);
+    settle(5_000).await;
+    {
+        let mut store = port.store.borrow_mut();
+        store.orders.retain(|order| order.id != "o1");
+        store.update_ids.orders += 1;
+    }
+    online.set(true);
+    settle(30_000).await;
+    (
+        factory.book().progress(&id).unwrap(),
+        warnings(&port),
+        port.errors(),
+    )
+}
+
+// MEXC places contracts (vol_unit 1) but its precision.amount is in base:
+// contract_size * vol_unit = 100. 100 of 120 contracts filled; 20 still rest.
+#[tokio::test(start_paused = true)]
+async fn review_b_mexc_partial_fill_is_not_read_full_by_a_base_unit_step() {
+    local(async {
+        let (progress, warnings, errors) = retried_refusal_sized(
+            "mexc",
+            r#"{"symbol":"BTCUSDT","size":120,"side":"buy","maxAttempts":10,"delay":0,"clientId":"c1"}"#,
+            r#"[{"orderId":"o1","qty":10000}]"#,
+            100.0,
+            100.0,
+        )
+        .await;
+        assert!(progress.ended);
+        assert!(progress.order_may_be_open, "20 contracts may rest: {warnings:?} {errors:?}");
+    })
+    .await;
+}
+
+// Same market: all 150 contracts filled, but 150 rounds to 200 by the base step.
+#[tokio::test(start_paused = true)]
+async fn review_b_mexc_whole_fill_is_not_reported_open_by_a_base_unit_step() {
+    local(async {
+        let (progress, warnings, errors) = retried_refusal_sized(
+            "mexc",
+            r#"{"symbol":"BTCUSDT","size":150,"side":"buy","maxAttempts":10,"delay":0,"clientId":"c1"}"#,
+            r#"[{"orderId":"o1","qty":15000}]"#,
+            100.0,
+            100.0,
+        )
+        .await;
+        assert!(progress.ended);
+        assert!(!progress.order_may_be_open, "150 contracts filled whole: {warnings:?} {errors:?}");
+    })
+    .await;
+}
+
+// OKX rounds its contracts by lotSz as is: 0.33 rests as 0.3, and 0.003 base is all of it.
+#[tokio::test(start_paused = true)]
+async fn an_okx_fill_of_its_lot_rounded_size_says_settled() {
+    local(async {
+        let (progress, warnings, errors) = retried_refusal_sized(
+            "okx",
+            r#"{"symbol":"BTCUSDT","size":0.33,"side":"buy","maxAttempts":10,"delay":0,"clientId":"c1"}"#,
+            r#"[{"orderId":"o1","qty":0.003}]"#,
+            0.01,
+            0.1,
+        )
+        .await;
+        assert!(progress.ended);
+        assert!(!progress.order_may_be_open, "{warnings:?} {errors:?}");
+    })
+    .await;
+}
+
+// A MEXC vol_unit of 10 contracts: 154 rests as 150, and all 150 filled.
+#[tokio::test(start_paused = true)]
+async fn a_mexc_fill_of_its_vol_unit_rounded_size_says_settled() {
+    local(async {
+        let (progress, warnings, errors) = retried_refusal_sized(
+            "mexc",
+            r#"{"symbol":"BTCUSDT","size":154,"side":"buy","maxAttempts":10,"delay":0,"clientId":"c1"}"#,
+            r#"[{"orderId":"o1","qty":15000}]"#,
+            100.0,
+            1000.0,
+        )
+        .await;
+        assert!(progress.ended);
+        assert!(!progress.order_may_be_open, "{warnings:?} {errors:?}");
+    })
+    .await;
+}
+
+// A step above the placement rounds it to nothing: fills never settle it.
+#[tokio::test(start_paused = true)]
+async fn a_step_above_the_placement_stays_possibly_open() {
+    local(async {
+        let (progress, warnings, errors) = retried_refusal_sized(
+            "bybit",
+            r#"{"symbol":"BTCUSDT","size":0.3,"side":"buy","maxAttempts":10,"delay":0,"clientId":"c1"}"#,
+            r#"[{"orderId":"o1","qty":0.3}]"#,
+            1.0,
+            1.0,
+        )
+        .await;
+        assert!(progress.ended);
+        assert!(progress.order_may_be_open, "{warnings:?} {errors:?}");
     })
     .await;
 }

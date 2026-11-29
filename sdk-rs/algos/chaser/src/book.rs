@@ -1273,12 +1273,18 @@ impl ChaserBook {
         Ok(filled)
     }
 
-    /// The market's size step, which the venue rounds a placement to.
+    /// The step, in placement units, that the venue rounds a placement to.
+    /// MEXC's `precision.amount` is `(contract_size * vol_unit).max(contract_size)` in
+    /// base units, so a step of one contract can hide a smaller `vol_unit`: that rounds nothing.
     fn amount_step(&self, chase: &Chase) -> Option<f64> {
-        self.store()
-            .markets
-            .get(&chase.options.symbol)
-            .map(|market| market.precision.amount)
+        let store = self.store();
+        let market = store.markets.get(&chase.options.symbol)?;
+        if store.venue != "mexc" {
+            return Some(market.precision.amount);
+        }
+        let contracts =
+            market.precision.amount / market.contract_size.filter(|size| *size > 0.0)?;
+        (contracts > 1.0 + 1e-9).then_some(contracts)
     }
 
     fn base_per_placement_unit(&self, chase: &Chase) -> f64 {
