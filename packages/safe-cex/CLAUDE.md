@@ -339,8 +339,12 @@ deletes the row through `compact` with the current sequence, then removes it fro
 memory, so its seq is never reused; a failed delete leaves the stored and in-memory
 row as before. On version-2 storage a row still inside the key window resolves false
 and stays as completed history for compaction to retire later. It refuses (resolves false) queued, sending, acknowledged
-and cancel-pending intents, and caller-supplied keys, whose reservation must
-survive. Retirement is the host's assertion, never evidence: the SDK still
+and cancel-pending intents, and caller-supplied keys on version-1 storage, whose reservation must
+survive there. On version 2 a caller-keyed row past the key window retires like any other, Unknown
+included, and the raised floor refuses its reuse as `intentRetired` / Unknown: unexpired Unknown rows
+hold pending capacity for 24 h, so without this 1,024 reconciled caller-keyed Unknowns block every
+write (AGT-106). A `cancel` arriving while retirement awaits compaction runs after it
+settles: it finds no row once retirement lands and proceeds normally if it fails. Retirement is the host's assertion, never evidence: the SDK still
 never resends, and a later receipt for that ID finds no entry.
 
 ## DELEGATED account actions
@@ -363,7 +367,8 @@ original put rejects an identity retry as `intentNotDurable`. A later state-put
 failure never erases the original identity's durability or authorizes replay.
 The additive
 `callerSuppliedIntentId: true` reservation survives completed-history retirement
-and restore under the same 1,056-record bound. `enqueueAction` shares placement's
+and restore under the same 1,056-record bound on version-1 storage; version 2 retires it past
+the key window behind the floor. `enqueueAction` shares placement's
 not-sent and replay evidence constructors; no direct not-sent assignment is
 permitted outside `markDelegatedNotSent`. Deadline expiry leaves a handed-off
 action unknown; queue cancellation is explicit, never a venue cancel.
@@ -1890,6 +1895,15 @@ tag typed engine errors with `error_kind`, `error_category`, `error_outcome`
 and `venue_code` (`exchangeErrorTags`, closed set only), so filters can key on
 the kind rather than venue text.
 
+**A transient read is still reported, tagged `transient_read_op: <op>`**, and logged
+at warning level. Only the caller can say it was a read: `RustEngineExchange.command`
+passes `{ transientRead: true, sentryTags: { transient_read_op } }` for an op in
+`TRANSIENT_READ_OPS` whose failure `isTransportFailure` accepts (network/timeout, no
+write command, outcome not `unknown`). The host's Sentry sink is the one layer that
+demotes or escalates on that tag (TEALSTREET-NEXT-EGZ; NX #10534); safe-cex never drops
+the report. **Never infer a read from a missing write command**: PAGE_MARKETS_MISSING and
+the startup write wait are timeout/notSent refusals with no command and stay untagged.
+
 ## Proxy & Tunnel Architecture
 
 Exchanges connect to APIs in three modes, controlled by metadata flags in `exchangeMetadata.ts`. The decision logic lives in `createExchangeFromAccount.ts` and request wiring in `safeCexAxiosCreate.ts`.
@@ -2552,6 +2566,14 @@ The source waits 25 s for `fetchCandles`, longer than the engine's 20 s candle r
 budget, so a venue that never answers fails with the engine's timeout naming the request
 stage. An equal 20 s wait always won the race with a bare `CommandTimeoutError`
 (TEALSTREET-NEXT-ED8, formerly E74).
+Two consecutive candle-read timeouts mark a source broken even with markets loaded, and it
+is rebuilt on the shared backoff; an answered read clears the run. Without this, a wedged
+source failed every read at 20 s for hours and outlived account reloads (ECB/ED8).
+OKX's soft shape answers a failed candle read with an attributed `commandError` then `[]`; the
+host tags that array's non-enumerable `commandError` (`kind: 'timeout'` for the engine's fixed
+"Request timed out" text, the one text match: `Notice::CommandError` carries no kind), the
+source counts it as unanswered, and the timeout is logged once as a warning, not re-reported
+at error level (E95). Other soft failures keep their error report.
 
 A detached bridge fails pending reads with `WORKER_STOPPED`. Reads name the
 read interruption; uncertain writes retain their existing code, reconciliation

@@ -551,3 +551,33 @@ fn an_algo_trailing_stops_put_back_restores_its_native_rate_on_the_algo_endpoint
     );
     assert_eq!(param(&put_back.url, "activationPrice"), None);
 }
+
+#[test]
+fn a_lost_algo_row_still_cancels_by_its_algo_id() {
+    let mut h = ready();
+    // A stale snapshot that misses the resting rows drops them.
+    for _ in 0..120 {
+        if h.has_request("/dapi/v1/openOrders") {
+            break;
+        }
+        h.advance(1_000.0);
+    }
+    h.respond("/dapi/v1/openOrders", 200, "[]");
+    h.respond("/dapi/v1/openAlgoOrders", 200, "[]");
+    assert!(h.engine.store().order("5550").is_none());
+    h.event(Event::Command(Command::CancelOrders {
+        command: 1,
+        ids: vec!["5550".into()],
+    }));
+    assert_eq!(requested(&h, Method::Delete, "/dapi/v1/order"), 0);
+    let cancel = h.take("/dapi/v1/algoOrder");
+    assert_eq!(cancel.method, Method::Delete);
+    assert_eq!(param(&cancel.url, "algoId").as_deref(), Some("5550"));
+    h.reply(
+        cancel.id,
+        200,
+        "",
+        r#"{"algoId":5550,"clientAlgoId":"algo","code":"200","msg":"success"}"#,
+    );
+    assert!(matches!(h.result(1), Some(Ok(_))), "{:?}", h.result(1));
+}

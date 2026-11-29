@@ -324,6 +324,9 @@ fn notice_text(data: &str) -> std::borrow::Cow<'_, str> {
 
 /// Bound on settling chaser cancels before the engine is disposed anyway.
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
+// An unanswered TWAP cancel is reported, naming its slices, before disposal.
+const _: () =
+    assert!((safe_cex_algo_twap::CANCEL_BOUND_MS as u128) < SHUTDOWN_DEADLINE.as_millis());
 
 pub const OPS: [&str; 12] = [
     "chaser:start",

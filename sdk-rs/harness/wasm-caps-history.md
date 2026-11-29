@@ -1872,3 +1872,137 @@ head `e59edfd2fc` into master `cba454176e`) and raised binance to 2445312, the
 same value #3829 already set above. Merging master keeps that single raise: both
 changes add 77 B over the base, which leaves the family under 2445312 with about
 11 KB of reserve. No cap changes here.
+
+## 2026-11-28 — #3850 TWAP limit-slice cleanup raises every family cap and the combined cap
+
+A "Limit orders" TWAP left its unfilled slices resting after every end (stop,
+finish, account disposal, nuke, restore). The fix ships in every venue's wasm:
+the `CancelSlices` effect and its factory cancel with outcome reporting, the
+persisted `limitSlices` (serde for the new slice row and the in-flight price),
+the last-interval wait, and the user-facing text that names each resting slice
+by side, size, price and id on a halt, refused restore or owner change. Every
+family was measured above its ceiling. Rule-17 raise per `harness/CLAUDE.md`,
+generated with `update-wasm-caps.mjs` from PR run 46141189328 (sealed source
+`1237d15883933b717951f47b62f27a89a380ef27`, the merge of PR head
+`43a13e75a76223ef98b2156f9298eb6f41f2e823` into master
+`e634a269c97075990e69f7091ccba23d29833c9a`). The run's combined package was not
+uploaded (its replay job was cancelled), so the combined cap is `nextWasmCap`
+over the size its `combined consumers` job logged: `combined wasm 18092676
+exceeds 18087936 bytes`.
+
+| family | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| apexomni | 2265471 | 2251776 | 2276352 |
+| asterdex | 2415478 | 2409472 | 2425856 |
+| backpack | 2239244 | 2236416 | 2249728 |
+| binance | 2450230 | 2445312 | 2460672 |
+| bingx | 2339437 | 2325504 | 2350080 |
+| bitget | 2963684 | 2960384 | 2974720 |
+| bitrue | 2071916 | 2059264 | 2082816 |
+| bitunix | 2166935 | 2153472 | 2178048 |
+| blofin | 2236710 | 2223104 | 2247680 |
+| bybit | 2766070 | 2752512 | 2777088 |
+| coinbase | 2504894 | 2497536 | 2515968 |
+| cryptocom | 1974175 | 1966080 | 1984512 |
+| grvt | 2203587 | 2191360 | 2213888 |
+| hyperliquid | 2466068 | 2459648 | 2477056 |
+| kraken | 2449746 | 2442240 | 2460672 |
+| kucoin | 2028160 | 2016256 | 2038784 |
+| kucoinspot | 2731247 | 2714624 | 2742272 |
+| lighter | 2446404 | 2443264 | 2457600 |
+| mexc | 2117474 | 2109440 | 2127872 |
+| okx | 2236554 | 2233344 | 2247680 |
+| orderly | 1933486 | 1928192 | 1944576 |
+| paradex | 2477593 | 2465792 | 2488320 |
+| phemex | 2287501 | 2284544 | 2297856 |
+| polymarket | 1804934 | 1799168 | 1815552 |
+| txflow | 2312861 | 2300928 | 2323456 |
+| weex | 2194671 | 2181120 | 2205696 |
+| woo | 2936683 | 2920448 | 2947072 |
+| combined | 18092676 | 18087936 | 18103296 |
+
+## 2026-11-28 — #3850 engine by-symbol cancel gate and shutdown cancel windows raise every family cap and the combined cap
+
+Two further #3850 changes ship in every venue's wasm: the engine now refuses an
+unanswered `CancelOrdersWithSymbols` NotSent before it takes an order lock
+(`Venue::answers_cancel_with_symbols`, with per-venue overrides), and each TWAP
+disposal or nuke bounds its slice cancels by its own shutdown window. Six
+families and the combined package measured above their ceilings and every other
+family sat within its 10 KiB reserve, so all are raised. Rule-17 raise per
+`harness/CLAUDE.md`, generated with `update-wasm-caps.mjs` from PR run
+46189004522 (sealed source `dd3cbdc17ae8a1462b53078fc1785d02f82aff11`, the merge
+of PR head `c7ef75e6bd2b45d6af20bdd0847dc95080419a55` into master
+`71d871bf1bdb2533d7066cc68909ee8bd4ee8ac4`). The run's combined package was not
+uploaded (its replay job failed on the same cap), so the combined cap is
+`nextWasmCap` over the size its `combined consumers` job logged: `combined wasm
+18111116 exceeds 18103296 bytes`.
+
+| family | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| apexomni | 2275900 | 2276352 | 2286592 |
+| asterdex | 2426937 | 2425856 | 2438144 |
+| backpack | 2249657 | 2249728 | 2259968 |
+| binance | 2460314 | 2460672 | 2470912 |
+| bingx | 2349803 | 2350080 | 2360320 |
+| bitget | 2973447 | 2974720 | 2983936 |
+| bitrue | 2082320 | 2082816 | 2093056 |
+| bitunix | 2177316 | 2178048 | 2188288 |
+| blofin | 2247030 | 2247680 | 2257920 |
+| bybit | 2776201 | 2777088 | 2787328 |
+| coinbase | 2515192 | 2515968 | 2526208 |
+| cryptocom | 1984603 | 1984512 | 1995776 |
+| grvt | 2213940 | 2213888 | 2225152 |
+| hyperliquid | 2476191 | 2477056 | 2487296 |
+| kraken | 2460187 | 2460672 | 2470912 |
+| kucoin | 2038567 | 2038784 | 2049024 |
+| kucoinspot | 2746890 | 2742272 | 2757632 |
+| lighter | 2456776 | 2457600 | 2467840 |
+| mexc | 2128329 | 2127872 | 2139136 |
+| okx | 2246778 | 2247680 | 2257920 |
+| orderly | 1943939 | 1944576 | 1954816 |
+| paradex | 2487826 | 2488320 | 2498560 |
+| phemex | 2297646 | 2297856 | 2308096 |
+| polymarket | 1815271 | 1815552 | 1825792 |
+| txflow | 2323123 | 2323456 | 2333696 |
+| weex | 2205099 | 2205696 | 2215936 |
+| woo | 2952590 | 2947072 | 2963456 |
+| combined | 18111116 | 18103296 | 18121728 |
+
+## 2026-11-28 — #3857 BingX limit-trigger refusal texts raise the bingx cap
+
+#3857 splits BingX `amend`'s trigger refusal into two user-facing texts (a
+limit trigger cannot be moved; a trigger's size cannot change), for
+TEALSTREET-NEXT-EJ9. The bingx family measures 390 B over its ceiling (PR run
+46181763459, job 141093078723, merge `ba8cfb0` of PR head
+`f075309fb08dc3f0a55c6c0bc26358d04b145e55` into master
+`112dd3d21a2bdaa35c3f3ee09d4704e3a3cff432`: "venue wasm 2325894 exceeds
+2325504 bytes"). Rule-17 raise per `harness/CLAUDE.md`, at measured + 10 KiB
+rounded up to a KiB, generated by `update-wasm-caps.mjs` from that run's sealed
+`wasm-family-bingx` artifact.
+
+| family | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bingx | 2325894 | 2325504 | 2336768 |
+
+## 2026-11-29 — #3859 lost-row cancels raise the bitget cap and the combined cap
+
+#3859 (AGT-394) lets Binance, GRVT and Phemex cancel an order whose row a
+snapshot dropped: the engine store keeps a bounded copy of each dropped open
+row (`Store::lost_order`) and forgets it on any later news of the order, and
+those three venues plan the cancel from it. The shared store code ships in
+every venue's wasm. Only bitget (with its bitgetusdc alias) and the combined
+package measured above their ceilings; every other family stays under its cap
+with less than the 10 KiB reserve, which the master cap bot restores. Rule-17
+raise per `harness/CLAUDE.md`, computed by `update-wasm-caps.mjs` from PR run
+46201849133 (sealed source `86b4bbb1277ec81d9ae630e853e0462cba1358b9`, the
+merge of PR head `503ebbbebf6cbcb17ca6218e0aed29ea5e8c0c60` into master
+`99729b6fd13ad9276dae019baa8d80f4d5468ee7`), keeping only the over-cap
+family. The run's combined package was not uploaded (its replay job failed on
+the same cap), so the combined cap is `nextWasmCap` over the size its
+`combined consumers` job (141156178368) logged: `combined wasm 18140701
+exceeds 18121728 bytes`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitget | 2984084 | 2983936 | 2995200 |
+| combined | 18140701 | 18121728 | 18151424 |
