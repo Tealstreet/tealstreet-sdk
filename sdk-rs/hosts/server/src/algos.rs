@@ -2481,6 +2481,59 @@ mod tests {
         assert_eq!(devices.bare_departed(), 1, "socket 1 left");
     }
 
+    /// 65 bare sockets hold, so socket 1's record is evicted while it holds.
+    /// It keeps holding for 40 min, then leaves: an end a minute later must still
+    /// be held for it, not timed from its eviction 40 min earlier.
+    #[test]
+    fn review_b_a_bare_socket_evicted_while_holding_departs_when_it_leaves() {
+        let start = Instant::now()
+            .checked_sub(Duration::from_secs(45 * 60))
+            .expect("uptime");
+        let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
+        let mut devices = Devices::default();
+        let live: Vec<u64> = (1..=KNOWN_DEVICES as u64 + 1).collect();
+        for socket in &live {
+            devices.joined(&Device::Socket(*socket), *socket, Arc::default(), at(0));
+        }
+        for minute in 1..=40 {
+            devices.held(&live, at(minute));
+        }
+        devices.held(&live[1..], at(41));
+        assert!(
+            devices.bare_departed() > 0 || devices.overflowed(at(42)),
+            "socket 1 left at 41 min; an end at 42 min reaches no one owed to it"
+        );
+    }
+
+    /// 65 registrations hold, so the phone's record is evicted while it holds.
+    /// It keeps holding for 40 min, then sleeps: an end a minute later must still
+    /// be owed to it, or held, not timed from its eviction 40 min earlier.
+    #[test]
+    fn review_b_a_registration_evicted_while_holding_is_owed_when_it_leaves() {
+        let start = Instant::now()
+            .checked_sub(Duration::from_secs(45 * 60))
+            .expect("uptime");
+        let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
+        let mut devices = Devices::default();
+        let live: Vec<u64> = (1..=KNOWN_DEVICES as u64 + 1).collect();
+        devices.joined(&device("phone"), 1, Arc::default(), at(0));
+        for socket in &live[1..] {
+            let name = format!("tab-{socket}");
+            devices.joined(&device(&name), *socket, Arc::default(), at(0));
+        }
+        for minute in 1..=40 {
+            devices.held(&live, at(minute));
+        }
+        devices.held(&live[1..], at(41));
+        assert!(
+            devices
+                .registrations()
+                .any(|known| *known == device("phone"))
+                || devices.overflowed(at(42)),
+            "the phone slept at 41 min; an end at 42 min is owed to no one for it"
+        );
+    }
+
     /// A bare socket evicted at the cap while it holds, connected past the TTL,
     /// then gone: an end after it left must still be held for it.
     #[test]
