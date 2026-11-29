@@ -2152,3 +2152,46 @@ exceeds 18121728 bytes`.
 | --- | ---: | ---: | ---: |
 | bitget | 2984084 | 2983936 | 2995200 |
 | combined | 18140701 | 18121728 | 18151424 |
+
+## 2026-11-29 — #3855 merged with #3859 and #3863 raises 24 family caps and the combined cap
+
+The master merge into #3855 (`81ea15d1`) puts the chaser's lost-row cancels and
+TWAP cleanup into one build with #3859's store-kept lost rows and, in the measured
+PR merge, #3863's typed engine cancel reason. That shared engine growth puts every
+family except bitget, kucoinspot and woo over its cap. Rule-17 raise per
+`harness/CLAUDE.md`, generated with `update-wasm-caps.mjs` from PR run 46212102308
+(sealed source `9009325043e780a321181fc28f927b8c4e6e1573`, the merge of PR head
+`81ea15d1ad51b2ffacb30dfac0e6cbffa0bd6642` into master
+`421d3c391eea8bbbb1d85c9883f388aa208d0e40`), filtered to the families measured
+above their ceiling. The run's combined package was not uploaded (its replay job
+failed on the same cap), so the combined cap is `nextWasmCap` over the size its
+`combined consumers` job (141188196600) logged: `combined wasm 18162514 exceeds
+18151424 bytes`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| apexomni | 2289683 | 2286592 | 2300928 |
+| asterdex | 2445859 | 2438144 | 2456576 |
+| backpack | 2264556 | 2259968 | 2275328 |
+| binance | 2475713 | 2470912 | 2486272 |
+| bingx | 2363499 | 2360320 | 2374656 |
+| bitrue | 2096218 | 2093056 | 2107392 |
+| bitunix | 2191621 | 2188288 | 2202624 |
+| blofin | 2260802 | 2257920 | 2271232 |
+| bybit | 2792132 | 2787328 | 2802688 |
+| coinbase | 2530027 | 2526208 | 2540544 |
+| cryptocom | 1996317 | 1995776 | 2007040 |
+| grvt | 2228376 | 2225152 | 2239488 |
+| hyperliquid | 2490856 | 2487296 | 2501632 |
+| kraken | 2473229 | 2470912 | 2484224 |
+| kucoin | 2050306 | 2049024 | 2061312 |
+| lighter | 2468409 | 2467840 | 2479104 |
+| mexc | 2143033 | 2139136 | 2153472 |
+| okx | 2260117 | 2257920 | 2271232 |
+| orderly | 1959055 | 1954816 | 1970176 |
+| paradex | 2499679 | 2498560 | 2510848 |
+| phemex | 2313671 | 2308096 | 2324480 |
+| polymarket | 1827140 | 1825792 | 1838080 |
+| txflow | 2334735 | 2333696 | 2345984 |
+| weex | 2219863 | 2215936 | 2230272 |
+| combined | 18162514 | 18151424 | 18172928 |
