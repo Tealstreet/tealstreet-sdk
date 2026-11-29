@@ -2212,6 +2212,28 @@ uploads no artifact, so this rule-17 raise is `planWasmCaps` from
 | --- | ---: | ---: | ---: |
 | bitget | 2995737 | 2995200 | 3006464 |
 
+## 2026-11-29 — #3867 chaser fill and refusal fixes raise the bitget cap
+
+#3867 fixes two chaser order-path bugs (#3865, #3866):
+- a split part seen finished at its placement answer has its fill applied
+  before its row can drop;
+- a refused stop cancel settles only on terminal evidence, with fills compared
+  against the placement rounded to its placement-unit step (MEXC by contract).
+
+bitget now measures 1333 B over its ceiling; every other family passes under
+its current cap. Rule-17 raise per
+`harness/CLAUDE.md`, generated with `update-wasm-caps.mjs` from PR run
+46220459883 (sealed source `f571f5c9dc552649b8e4234c5afd466777136222`, the merge
+of PR head `bb06332da6934a91949e3ff9f0c3caa3f8834350` into master
+`92f3d8036de01b344c86b09a022c183e597f1723`), filtered to bitget.
+
+| family | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitget | 2996533 | 2995200 | 3007488 |
+
+Merged after #3854's raise of the same family to 3006464 on master; the
+larger of the two rule-17 targets, 3007488, is kept (caps are never lowered).
+
 ## 2026-11-29 — #3871 Unknown-outcome telemetry raises the combined cap
 
 #3871 wires the engine-sealed Unknown telemetry hook into mexc, phemex, woo,

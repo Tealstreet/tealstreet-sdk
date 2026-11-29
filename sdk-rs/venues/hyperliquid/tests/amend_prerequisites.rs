@@ -568,6 +568,62 @@ fn a_retired_sizing_reply_after_timeout_alone_does_not_change_the_order() {
     );
 }
 
+/// The amend pre-read's answer, and the failure it settles the amend with.
+fn sizing_read_refusal(body: &str) -> safe_cex_engine::VenueError {
+    let (mut e, _, _) = boot(false);
+    let actions = begin_amend(&mut e);
+    let read = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if kind(r) == "orderStatus" => Some(r.clone()),
+            _ => None,
+        })
+        .expect("sizing read");
+    reply(&mut e, &read, 200, body);
+    let actions = prepared_now(&mut e);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
+        "nothing is canceled or placed"
+    );
+    assert_eq!(e.store().order("9").unwrap().status, OrderStatus::Open);
+    actions
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed {
+                command: OWNER,
+                error,
+            }) => Some(error),
+            _ => None,
+        })
+        .expect("the amend settles")
+}
+
+// TEALSTREET-NEXT-EK9: `unknownOid` is Hyperliquid saying it does not know the order,
+// a clear answer that was reported as an unreadable read.
+#[test]
+fn an_unknown_oid_sizing_read_says_hyperliquid_does_not_know_the_order() {
+    let error = sizing_read_refusal(r#"{"status":"unknownOid"}"#);
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert_eq!(
+        error.message,
+        "Hyperliquid amendment not sent: Hyperliquid does not know this order (it may have filled or been cancelled)"
+    );
+}
+
+#[test]
+fn a_malformed_sizing_read_is_still_unreadable() {
+    let error = sizing_read_refusal(r#"{"status":"mystery"}"#);
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(error.kind, None);
+    assert_eq!(
+        error.message,
+        "Hyperliquid amendment not sent: the order read was unreadable"
+    );
+}
+
 fn fresh_mark(e: &mut Engine<Hyperliquid>, socket: SocketId, now: f64) {
     use base64::Engine as _;
     let raw = br#"{"BTC":{"markPx":"100"}}"#;
