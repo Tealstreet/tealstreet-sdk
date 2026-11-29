@@ -344,3 +344,33 @@ fn unknown_hook_projection_matches_nx_9262_bounds_and_never_copies_payloads() {
         Some("65535")
     );
 }
+
+#[test]
+fn exhausted_cancel_poll_reports_one_unknown_event() {
+    let mut h = Harness::new();
+    resting_stop(&mut h);
+    amend_stop(&mut h, "old", 120.0);
+    h.metadata(false, "CROSS");
+    h.reply(
+        "/api/v1/orders/old",
+        r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
+    );
+    h.pace();
+    let mut last = None;
+    while h.has("/orders/old") {
+        let proof = h.take("/orders/old");
+        h.response(&proof, 200, r#"{"code":"200000","data":{"id":"old","isActive":true,"cancelExist":false,"status":"open","size":6,"filledSize":0}}"#);
+        last = Some(proof);
+        if h.actions
+            .iter()
+            .any(|a| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms == h.now + 100.0))
+        {
+            h.advance(100.0);
+        }
+    }
+    h.pace();
+    assert_eq!(failure(&h).outcome, Some(Outcome::Unknown));
+    assert_eq!(events(&h).len(), 1, "{:?}", events(&h));
+    assert_projection(events(&h)[0], last.unwrap().id, Some(200));
+    assert!(writes(&h).is_empty());
+}
