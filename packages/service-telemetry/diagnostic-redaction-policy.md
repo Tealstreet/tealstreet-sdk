@@ -98,7 +98,7 @@ hyphen/underscore/camelCase part and by substring for the long forms) is a label
 without a separator, so it fails too (Review A @4d97f26f), with one exception: it reads
 as prose when every word after it up to punctuation (or the end of the prefix) is one
 of `is was are has does not invalid expired rejected missing failed required denied
-revoked disabled mismatch error`, and there is at least one (`API key is invalid`,
+revoked disabled mismatch error exist exists`, and there is at least one (`API key is invalid`,
 `token expired,`). Checking only the next word would keep `password is <value>`.
 `Unauthorized`/`unauthorised` are not credential words; `authorization` is.
 

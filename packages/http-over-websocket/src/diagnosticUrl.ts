@@ -106,6 +106,8 @@ const isPlainWord = (word: string): boolean => isShapedWord(word) && !isCredenti
 const CREDENTIAL_PROSE = new Set([
   'is', 'was', 'are', 'has', 'does', 'not', 'invalid', 'expired', 'rejected', 'missing',
   'failed', 'required', 'denied', 'revoked', 'disabled', 'mismatch', 'error',
+  // `does not exist` is a common venue phrase, and neither word can be a value.
+  'exist', 'exists',
 ]);
 const stripWord = (token: string): string => token.replace(/^\(/, '').replace(/[.,:;!?)]+$/, '');
 const endsAtPunctuation = (token: string): boolean => /[.,:;!?)]$/.test(token);
