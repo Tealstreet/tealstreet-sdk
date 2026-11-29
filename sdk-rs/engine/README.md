@@ -84,3 +84,72 @@ cargo test -p safe-cex-engine --features test-support
 
 Workspace CI enables the feature through the venue crates' dev-dependencies,
 so CI runs them.
+
+# Minimum order size
+
+Every `PlaceOrders`, `AmendOrder` and `AmendOrderWithSymbol` command crosses
+`order_minimum` at command entry, before order locks, signing or any venue code.
+That covers place, amend, TP/SL, reduce-only and conditional orders, and the
+chaser and TWAP children, which are ordinary engine commands. The size is
+rounded to the market's amount step as venues round it (nearest step). The
+check fails when the result is below the larger of the step and the venue's
+minimum. An amend, or a placement whose every row fails, is then refused as
+`invalidInput`/`NotSent`, naming the minimum:
+"Order size 0.0003 BTC is below Bybit's minimum of 0.001 BTC." A contract
+minimum also gives its currency value ("minimum of 4 contracts (4000 BTC)").
+Orders that pass are sent unchanged.
+
+The rule is to refuse only what the venue would reject, and never valid rows
+with it. A batch that holds a sendable row therefore goes to the venue. The
+venue reports a below-minimum row's own refusal, and the parity pins for those
+rows stand (OKX and BloFin later rows, split tails the venue makes). Bitget
+used to drop a row that rounds below one lot silently. It now reports that row
+in its terminal error (see `venues/bitget/README.md`).
+
+`Venue::order_minimum` states the minimum in the venue's order-amount units. The
+default is the market's step and `limits.amount.min`. Some venues mix units, so
+they override it:
+
+- OKX and BloFin count orders and the step in contracts, but keep the legacy
+  `limits.amount.min` of `minSz * ctVal` in base. The minimum is divided by the
+  contract value.
+- MEXC counts `vol` in contracts, but scales both the step and the minimum to
+  base. Both are divided by the contract size.
+- KuCoin futures count lots, and the unit is named as contracts.
+- Polymarket's `precision.amount` counts decimal places (2), not a step, so
+  its step is `10^-precision.amount`.
+- A minimum derived from a notional is no quantity minimum, so these venues are
+  held to the step only. BingX spot's `minQty` is `minNotional / price` at
+  catalogue time. A Coinbase INTX perp without `min_quantity` falls back to its
+  dollar `min_notional_value`. Coinbase CFM futures count contracts.
+
+A symbol-routed amend (`AmendOrderWithSymbol`) of an order the Store has not seen
+uses the named market. Its kind is unknown there, so it is held to one step.
+- Binance futures (USD-M, PM, COIN-M) merge `LOT_SIZE` and `MARKET_LOT_SIZE`
+  minQty into `limits.amount.min`. `MARKET_LOT_SIZE` binds market orders only,
+  so other kinds are held to the stored `LOT_SIZE` minQty. Where that is
+  unknown, as on a frame-fed engine, they are held to the step.
+- Lighter market orders keep only the step check. Legacy TS exempts them
+  (`lighter.exchange.ts:2540-2549`) because Lighter accepts them below its
+  minimums.
+
+Unknown markets, unusable steps and a zero size are left to the venue. A zero
+size means "the whole position" to a protective stop. A `close` order is also
+left to the venue: it closes the whole position (Binance `closePosition`), so
+its amount is not the size it sends. This holds for its placement and its amends.
+
+Orders that can only reduce a position (`reduceOnly`, stop-loss,
+take-profit and trailing stops) are held to one amount step, not to the minimum.
+They are still refused when the size rounds to zero. The engine cannot tell a full
+close of a position smaller than the minimum from a partial reduce, and some
+venues accept the full close. Venues that refuse every sub-minimum lot keep their
+own checks; Bybit derivatives and MEXC do.
+
+Bybit inverse used to round a size under 0.5 USD-contract and raise it to one
+contract (`bybitinverse.exchange.ts:1628-1650`). That order is now refused, and
+the raise is reached only by closing rows and mixed batches.
+
+The engine Market has no minimum notional, so notional minimums (Hyperliquid's
+$10, Bybit's `minNotionalValue`) are still left to the venue. TWAP's start gate
+(`algos/twap`) still reads raw `limits.amount.min`, so on OKX and BloFin markets
+whose contract value is not 1 it can refuse a valid plan.

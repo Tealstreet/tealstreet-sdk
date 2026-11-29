@@ -3,7 +3,7 @@
   "reserveBytes": 10240,
   "combined": 18244608,
   "families": {
-    "apexomni": 2311168,
+    "apexomni": 2312192,
     "asterdex": 2465792,
     "backpack": 2286592,
     "binance": 2491392,
@@ -16,7 +16,7 @@
     "coinbase": 2550784,
     "cryptocom": 2015232,
     "grvt": 2250752,
-    "hyperliquid": 2512896,
+    "hyperliquid": 2513920,
     "kraken": 2492416,
     "kucoin": 2066432,
     "kucoinspot": 2787328,

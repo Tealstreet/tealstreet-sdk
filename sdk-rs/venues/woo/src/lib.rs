@@ -613,6 +613,9 @@ impl Woo {
 }
 
 impl Venue for Woo {
+    fn display_name(&self) -> Option<&str> {
+        Some("WOO")
+    }
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(unknown_outcome::event)
     }

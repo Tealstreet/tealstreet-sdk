@@ -91,6 +91,9 @@ impl Paradex {
 }
 
 impl Venue for Paradex {
+    fn display_name(&self) -> Option<&str> {
+        Some("Paradex")
+    }
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(telemetry::engine_unknown)
     }

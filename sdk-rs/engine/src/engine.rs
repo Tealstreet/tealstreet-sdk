@@ -4804,6 +4804,21 @@ pub trait Venue {
         false
     }
 
+    /// The venue's name in refusals the engine words for it ("below Bybit's minimum").
+    fn display_name(&self) -> Option<&str> {
+        None
+    }
+
+    /// The smallest order on `market`, in this venue's order-amount units. The
+    /// engine refuses a placement or amend whose rounded size is below it.
+    fn order_minimum(
+        &self,
+        market: &crate::model::Market,
+        _kind: crate::model::OrderType,
+    ) -> crate::order_minimum::OrderMinimum {
+        crate::order_minimum::OrderMinimum::of_market(market)
+    }
+
     /// What this venue answers beyond the common commands; the engine gates
     /// option and symbol-routed commands from it.
     fn capabilities(&self) -> Capabilities {
@@ -6750,6 +6765,53 @@ impl<V: Venue> Engine<V> {
                     );
                     return;
                 }
+                let minimum =
+                    |market: &crate::model::Market, kind| self.venue.order_minimum(market, kind);
+                let below_minimum = match &command {
+                    Command::PlaceOrders { command, orders } => {
+                        crate::order_minimum::placement_refusal(
+                            cx.store,
+                            orders,
+                            minimum,
+                            self.venue.display_name(),
+                        )
+                        .map(|reason| (*command, reason))
+                    }
+                    Command::AmendOrder {
+                        command,
+                        id,
+                        amount,
+                        ..
+                    } => crate::order_minimum::amend_refusal(
+                        cx.store,
+                        id,
+                        None,
+                        *amount,
+                        minimum,
+                        self.venue.display_name(),
+                    )
+                    .map(|reason| (*command, reason)),
+                    Command::AmendOrderWithSymbol {
+                        command,
+                        id,
+                        symbol,
+                        amount,
+                        ..
+                    } => crate::order_minimum::amend_refusal(
+                        cx.store,
+                        id,
+                        Some(symbol),
+                        *amount,
+                        minimum,
+                        self.venue.display_name(),
+                    )
+                    .map(|reason| (*command, reason)),
+                    _ => None,
+                };
+                if let Some((command, reason)) = below_minimum {
+                    cx.refuse_before_entry(command, crate::order_minimum::refused(reason));
+                    return;
+                }
                 #[cfg(feature = "order-locks")]
                 let guarded = self.venue.guard_order_mutations()
                     || self.venue.guards_order_mutation(cx.store, &command);
@@ -6807,7 +6869,11 @@ impl<V: Venue> Engine<V> {
                                     cx.io.core.fence_hold.as_deref(),
                                 )
                             }
-                            _ => "Order amendment or cancellation is already in flight".into(),
+                            // Refused before entry, so nothing went out (EKT).
+                            _ => VenueError::new(
+                                "Order amendment or cancellation is already in flight",
+                            )
+                            .outcome(crate::Outcome::NotSent),
                         };
                         let (crate::order_locks::Refusal::Conflict(id)
                         | crate::order_locks::Refusal::Capacity(id)

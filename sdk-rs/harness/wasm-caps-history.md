@@ -2153,6 +2153,80 @@ exceeds 18121728 bytes`.
 | bitget | 2984084 | 2983936 | 2995200 |
 | combined | 18140701 | 18121728 | 18151424 |
 
+## 2026-11-29 — #3877 minimum order-size refusal raises the woo cap and the combined cap
+
+#3877 refuses, at engine command entry, an amend or a placement whose every
+row is below its market's minimum (`engine/src/order_minimum.rs`). It also
+adds the `Venue::display_name` and `Venue::order_minimum` hooks every venue
+implements. The shared engine code ships in every venue's wasm. Only woo and
+the combined package measured above their ceilings; every other family stays
+under its cap with less than the 10 KiB reserve, which the master cap bot
+restores. Rule-17 raise per `harness/CLAUDE.md`, computed by
+`update-wasm-caps.mjs` from PR run 46243653940 (sealed source
+`5362ee00124baf4b74c900584b5df28c9025266d`, the merge of PR head
+`ed4c886fc9dd2916eca8fdff1d5580841e054485` into master
+`f0b265e81846e6824e88671a944d6ab5e7163277`), keeping only the over-cap
+family. The run's combined package was not uploaded (its replay job failed on
+the same cap), so the combined cap is `nextWasmCap` over the size its
+`combined consumers` job (141286327960) logged: `combined wasm 18181838
+exceeds 18172928 bytes`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| woo | 2981323 | 2979840 | 2992128 |
+| combined | 18181838 | 18172928 | 18192384 |
+
+## 2026-11-29 — #3877 merged with master after #3871 raises the combined cap
+
+The master merge `0046db5651a91fbc99556d356c945735c48eabd6` (master
+`c4123577168e943ab6e2549a48368629de0a092c`, with #3871, #3843, #3880 and #3878)
+adds the Binance futures `LOT_SIZE` minimum to #3877 and master's own growth.
+Every family stays under its cap. The combined package measured above its
+ceiling, so its cap is `nextWasmCap` over the size that PR run 46251061864's
+`replay combined consumers` job (141309535909) logged for sealed merge
+`e016e756a138f38ce99894a6fdb2028219fd62e8`: `combined wasm 18193247 exceeds
+18192384 bytes`. The run uploaded no combined package.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18193247 | 18192384 | 18203648 |
+
+## 2026-11-29 — #3877 merged with master after #3872 raises the apexomni, grvt, hyperliquid and combined caps
+
+The master merge `1e42fe6b7f4100185a2280b780dc9157d5e68818` (master
+`9c9f5a15249c836c6c391fb623d760f1247a2ac9`, with #3872) adds master's
+`unknown_outcome_telemetry` hooks to #3877's `display_name`/`order_minimum`
+venue hooks. apexomni, grvt, hyperliquid and the combined package measured above
+their ceilings; every other family stays under its cap with less than the 10 KiB
+reserve, which the master cap bot restores. Rule-17 raise per `harness/CLAUDE.md`,
+computed by `update-wasm-caps.mjs` from PR run 46258528477 (sealed source
+`e2fb0788fd5c1b75b543a3b49db36a8109e60384`), keeping only the over-cap families.
+The run's combined package was not uploaded (its replay job failed on the same
+cap), so the combined cap is `nextWasmCap` over the size its `combined consumers`
+job (141333005576) logged: `combined wasm 18217056 exceeds 18214912 bytes`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| apexomni | 2300996 | 2300928 | 2312192 |
+| grvt | 2240232 | 2239488 | 2250752 |
+| hyperliquid | 2502775 | 2501632 | 2513920 |
+| combined | 18217056 | 18214912 | 18228224 |
+
+## 2026-11-29 — #3877 merged with master after #3873 raises the backpack cap
+
+The master merge `e52337bfa69a5074e8bac6cc07d78c485454c27c` (master
+`adf4122f4690c4cb1b015de9da3b12cb620edc3d`, with #3873) adds master's Backpack `unknown_outcome_telemetry`
+hook to #3877's `display_name` hook. Only backpack measured above its ceiling.
+Every other family and the combined package stay under their caps; combined
+measured 18222459 B against 18228224 B, a 5765 B reserve the master cap bot
+restores. Rule-17 raise per `harness/CLAUDE.md`, computed by
+`update-wasm-caps.mjs` from PR run 46263201746 (sealed source
+`559bf8934ac9b15754a9f37fb1f00e4ec09062d2`), keeping only the over-cap family.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| backpack | 2275638 | 2275328 | 2286592 |
+
 ## 2026-11-29 — #3855 merged with #3859 and #3863 raises 24 family caps and the combined cap
 
 The master merge into #3855 (`81ea15d1`) puts the chaser's lost-row cancels and

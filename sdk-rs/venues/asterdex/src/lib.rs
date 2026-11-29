@@ -960,6 +960,9 @@ fn market_from_wire(row: SymbolInfo<'_>) -> (Market, MarketRule) {
 }
 
 impl Venue for AsterDex {
+    fn display_name(&self) -> Option<&str> {
+        Some("AsterDEX")
+    }
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(telemetry::unknown)
     }
