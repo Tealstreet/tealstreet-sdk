@@ -166,7 +166,7 @@ impl Emitter {
                 data.tickers = Vec::new();
             }
             if has(8) || has(2) {
-                data.positions = store.positions().to_vec();
+                data.positions = store.public_positions();
             }
             if has(7) {
                 data.orders = store.orders().to_vec();
@@ -1047,6 +1047,22 @@ assert.equal(stop().extra?.isFromTwap, undefined);
             );
             assert_eq!(store.positions()[0].unrealized_pnl, 7.0);
         }
+    }
+
+    #[test]
+    fn displayed_inverse_coin_pnl_is_quote_valued_with_the_coin_as_native() {
+        // AGT-391: venue-reported settle-coin PnL, not recomputed from last, shows its quote value.
+        let mut store = store();
+        store.update_markets(|m| m.is_inverse = Some(true));
+        store.update_positions(|position| position.unrealized_pnl = 0.5);
+        let mut input = Inputs::new("account-1", "bybitinverse", false);
+        input.calculate_upnl_from_last = false;
+        let frame = Emitter::default().frame(empty(1000.0), &store, &input, true);
+        let row = &payload(&frame, Section::DisplayedPositions)[0];
+        // 0.5 BTC valued at the row's sizing price, 220 USD / 2 BTC.
+        assert_eq!(row["unrealizedPnl"], 55.0);
+        assert_eq!(row["extra"]["unrealizedPnlNative"], 0.5);
+        assert_eq!(store.positions()[0].unrealized_pnl, 0.5);
     }
 
     #[test]

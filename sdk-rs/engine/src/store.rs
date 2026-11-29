@@ -2001,8 +2001,42 @@ impl Store {
         }))
     }
 
+    /// The quote-valued PnL POSITIONS publishes (AGT-391). Venue rows keep their
+    /// native PnL internally; an imported row already holds the published value.
+    pub fn public_unrealized_pnl(&self, index: usize) -> Option<f64> {
+        let position = self.positions.get(index)?;
+        if self.position_native_extras.get(index)?.imported[1] {
+            return Some(position.unrealized_pnl);
+        }
+        let market = self
+            .market_by_symbol
+            .get(position.symbol.as_str())
+            .map(|i| &self.markets[*i as usize]);
+        let mark = self.ticker(&position.symbol).map(|t| t.mark);
+        Some(crate::position_output::unrealized_pnl(
+            position,
+            market,
+            self.quantity_units,
+            mark,
+        ))
+    }
+
+    /// Positions as published, for host projections that read rows directly.
+    pub fn public_positions(&self) -> Vec<Position> {
+        (0..self.positions.len())
+            .map(|i| {
+                let mut position = self.positions[i].clone();
+                position.unrealized_pnl = self.public_unrealized_pnl(i).expect("position index");
+                position
+            })
+            .collect()
+    }
+
     fn write_positions<'a>(&'a self, w: &mut FrameWriter<'a>) {
         let positions = &self.positions;
+        let pnl: Vec<_> = (0..positions.len())
+            .map(|i| self.public_unrealized_pnl(i).expect("position index"))
+            .collect();
         let extras: Vec<_> = (0..positions.len())
             .map(|i| self.position_output_extras(i).expect("position index"))
             .collect();
@@ -2015,18 +2049,23 @@ impl Store {
                 | (u32::from(extra[1].is_some()) << 25)
         }));
         w.pad();
-        let columns: [fn(&Position) -> f64; 9] = [
+        let sizing: [fn(&Position) -> f64; 3] = [
             |p| p.entry_price,
             |p| p.notional,
             |p| crate::position_output::display(p.leverage),
-            |p| crate::position_output::display(p.unrealized_pnl),
+        ];
+        let rest: [fn(&Position) -> f64; 5] = [
             |p| p.realized_pnl.filter(|v| v.is_finite()).unwrap_or(f64::NAN),
             |p| p.contracts,
             |p| crate::position_output::liquidation(p.liquidation_price).unwrap_or(f64::NAN),
             |p| p.margin_size.filter(|v| v.is_finite()).unwrap_or(f64::NAN),
             |p| p.last_update.filter(|v| v.is_finite()).unwrap_or(f64::NAN),
         ];
-        for column in columns {
+        for column in sizing {
+            w.f64s(positions.iter().map(column));
+        }
+        w.f64s(pnl.iter().map(|v| crate::position_output::display(*v)));
+        for column in rest {
             w.f64s(positions.iter().map(column));
         }
         w.f64s(extras.iter().map(|extra| extra[0].unwrap_or(f64::NAN)));

@@ -2196,6 +2196,22 @@ failed on the same cap), so the combined cap is `nextWasmCap` over the size its
 | weex | 2219863 | 2215936 | 2230272 |
 | combined | 18162514 | 18151424 | 18172928 |
 
+## 2026-11-29 — #3854 inverse unrealizedPnl units raise the bitget cap
+
+#3854 (AGT-391) publishes inverse `unrealizedPnl` in USD with the coin amount
+native; its shared engine/store growth takes the bitget family from 2994852 bytes
+(master `02c8ff2352af`, Rust SDK run 46218813977, sealed `wasm-family-bitget`) to
+2995737 bytes at its merge `92f3d8036de0` (run 46220317799), 537 bytes over the
+cap. #3828 leaves it unchanged at master `16e06177b467`, where Rust SDK run
+46221119946 fails `wasm family (bitget)` (job 141216117840) and both bitget replay
+budgets: `venue wasm 2995737 exceeds 2995200 bytes`. A master family over its cap
+uploads no artifact, so this rule-17 raise is `planWasmCaps` from
+`update-wasm-caps.mjs` over that logged size; every other family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitget | 2995737 | 2995200 | 3006464 |
+
 ## 2026-11-29 — #3867 chaser fill and refusal fixes raise the bitget cap
 
 #3867 fixes two chaser order-path bugs (#3865, #3866):
@@ -2214,3 +2230,6 @@ of PR head `bb06332da6934a91949e3ff9f0c3caa3f8834350` into master
 | family | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | bitget | 2996533 | 2995200 | 3007488 |
+
+Merged after #3854's raise of the same family to 3006464 on master; the
+larger of the two rule-17 targets, 3007488, is kept (caps are never lowered).
