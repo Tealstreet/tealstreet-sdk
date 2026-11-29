@@ -448,8 +448,8 @@ struct Devices {
     /// When a cap last dropped a record or departure: a later end may be owed to a
     /// device the account no longer knows, so it is held to its expiry.
     overflowed_at: Option<Instant>,
-    /// Sockets whose record a cap dropped while they held: they can leave unseen,
-    /// so while any still holds, later ends are held as overflowed.
+    /// Sockets a cap dropped from their record (`KNOWN_DEVICES` or `DEVICE_SOCKETS`):
+    /// they can leave unseen, so while any still holds, later ends are held.
     unrecorded: VecDeque<u64>,
     /// More sockets dropped than `unrecorded` keeps: any holder in no record counts.
     unrecorded_overflow: bool,
@@ -484,11 +484,7 @@ impl Devices {
                     }
                     self.overflowed_at = Some(now);
                     for (socket, _) in dropped.sockets {
-                        if self.unrecorded.len() == UNRECORDED_SOCKETS {
-                            self.unrecorded.pop_front();
-                            self.unrecorded_overflow = true;
-                        }
-                        self.unrecorded.push_back(socket);
+                        self.unrecord(socket);
                     }
                 }
                 self.known.push_back(KnownDevice {
@@ -499,13 +495,28 @@ impl Devices {
                 self.known.back_mut().expect("just pushed")
             }
         };
-        self.unrecorded.retain(|unrecorded| *unrecorded != socket);
         known.sockets.retain(|(held, _)| *held != socket);
-        if known.sockets.len() == DEVICE_SOCKETS {
-            known.sockets.pop_front();
-        }
+        let popped = if known.sockets.len() == DEVICE_SOCKETS {
+            known.sockets.pop_front().map(|(popped, _)| popped)
+        } else {
+            None
+        };
         known.sockets.push_back((socket, delivery));
         known.held_at = now;
+        self.unrecorded.retain(|unrecorded| *unrecorded != socket);
+        // The oldest socket of a device past `DEVICE_SOCKETS` may still hold.
+        if let Some(popped) = popped {
+            self.unrecord(popped);
+        }
+    }
+
+    /// Remembers a socket whose record a cap dropped, while it may still hold.
+    fn unrecord(&mut self, socket: u64) {
+        if self.unrecorded.len() == UNRECORDED_SOCKETS {
+            self.unrecorded.pop_front();
+            self.unrecorded_overflow = true;
+        }
+        self.unrecorded.push_back(socket);
     }
 
     /// The devices behind `live` hold the account now. A registration is forgotten
@@ -607,10 +618,10 @@ struct Owed {
 ///   Nobody: bare clients cannot be told apart, so any bare join paying another's
 ///   debt could lose it. It holds the entry to its expiry, so a bare client may be
 ///   told it more than once within 30 min, never zero times.
-/// - `evicted`: a named device dropped past `OWED_DEVICES`, or a `Devices` cap
-///   that dropped a record or departure, or a holder seen with no record, within
-///   the TTL. Nobody: it holds the entry to its expiry, so the device is replayed
-///   it whenever it returns.
+/// - `evicted`: a named device dropped past `OWED_DEVICES`; or, within the TTL, a
+///   `Devices` cap dropping a record or departure, or a socket whose record a cap
+///   dropped (`KNOWN_DEVICES` or `DEVICE_SOCKETS`) last seen holding. Nobody: it
+///   holds the entry to its expiry, so the device is replayed it when it returns.
 ///
 /// Named devices settle precisely; only the unrecordable is held to expiry.
 struct Unheard {

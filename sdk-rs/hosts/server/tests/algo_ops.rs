@@ -1709,6 +1709,9 @@ async fn review_b_a_named_tabs_leave_is_not_a_bare_departure() {
 
 /// A bare client's record is pushed out by 64 named tabs while it holds; it
 /// leaves, the end comes, every tab proves it: the bare client must still hear it.
+/// Both the eviction's departure and the hold while an unrecorded socket holds
+/// keep it; `review_b_a_bare_socket_evicted_while_holding_still_departs` pins the
+/// departure alone.
 #[tokio::test]
 async fn review_a_probe_an_evicted_bare_record_still_counts_its_departure() {
     LocalSet::new()
