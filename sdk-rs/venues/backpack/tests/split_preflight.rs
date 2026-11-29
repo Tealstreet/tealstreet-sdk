@@ -604,3 +604,77 @@ fn rounded_replacement_follows_legacy_cancel_then_place() -> Result {
     );
     assert_placement_sequence(&mut engine, &[vec!["1.0"]])
 }
+
+#[test]
+fn guarded_replacement_transport_loss_publishes_once() {
+    let unknown = |out: &[Action]| {
+        out.iter()
+            .filter(|a| {
+                matches!(a,
+        Action::Notice(Notice::Event(e)) if e.code == "order.outcome_unknown")
+            })
+            .count()
+    };
+    let http = |out: &[Action]| {
+        out.iter()
+            .find_map(|a| match a {
+                Action::Http(r) => Some(r.clone()),
+                _ => None,
+            })
+            .expect("http request")
+    };
+    let stop = ORDER
+        .replace("\"orderType\":\"Limit\"", "\"orderType\":\"Market\",\"triggerPrice\":\"130\",\"triggerQuantity\":\"5\",\"reduceOnly\":true")
+        .replace("\"side\":\"Bid\"", "\"side\":\"Ask\"");
+    let (mut engine, _, _) = ready_catalogue(PRICE_CAPPED_MARKETS, &format!("[{stop}]"));
+    engine.store_mut().update_ticker(SYMBOL, |t| {
+        t.last = 140.;
+        t.mark = 140.;
+        t.index = 140.;
+    });
+    engine.handle(
+        2000.,
+        Event::Command(Command::AmendOrder {
+            command: 901,
+            id: "123".into(),
+            price: Some(125.),
+            amount: None,
+        }),
+    );
+    let out = actions(&mut engine);
+    let mut events = unknown(&out);
+    let cancel = http(&out);
+    assert_eq!(cancel.method, Method::Delete);
+    reply(
+        &mut engine,
+        &cancel,
+        200,
+        r#"{"id":"123","status":"Cancelled","executedQuantity":"0"}"#,
+    );
+    let out = actions(&mut engine);
+    events += unknown(&out);
+    let replacement = http(&out);
+    assert_eq!(replacement.method, Method::Post);
+    engine.handle(
+        1000.,
+        Event::HttpFailed {
+            request: replacement.id,
+            error: "connection reset after release",
+        },
+    );
+    let out = actions(&mut engine);
+    events += unknown(&out);
+    let error = out
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed {
+                command: 901,
+                error,
+            }) => Some(error),
+            _ => None,
+        })
+        .expect("terminal");
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert_eq!(events, 1);
+    assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
+}

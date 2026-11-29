@@ -1169,3 +1169,23 @@ fn a_refused_resend_signature_after_a_signature_rejection_is_unknown() {
     let error = terminal(&failed).expect("one terminal").unwrap_err();
     assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
 }
+
+#[test]
+fn native_unknown_reports_reply_status() {
+    let mut e = engine();
+    let sent = command(&mut e, place());
+    let request = write(&sent, Method::Post, "/order").clone();
+    let result = answer(
+        &mut e,
+        &request,
+        400,
+        r#"{"code":-1007,"msg":"execution timeout"}"#,
+    );
+    let events = unknown_events(&result);
+    assert_eq!(events.len(), 1);
+    assert!(
+        events[0].fields.contains(&("status", 400u16.into())),
+        "{:?}",
+        events[0].fields
+    );
+}
