@@ -2196,17 +2196,18 @@ failed on the same cap), so the combined cap is `nextWasmCap` over the size its
 | weex | 2219863 | 2215936 | 2230272 |
 | combined | 18162514 | 18151424 | 18172928 |
 
-## 2026-11-29 — #3843 public-proxy direct fallback raises the bitget cap
+## 2026-11-29 — #3854 inverse unrealizedPnl units raise the bitget cap
 
-#3843 changes only the TypeScript transport; the growth is master's Rust since
-the last bitget raise (#3828, #3853, #3854, #3855) that the PR run measured after
-merging master. Only bitget (with its bitgetusdc alias) measured above its
-ceiling: `venue wasm 2995737 exceeds 2995200 bytes`. Rule-17 raise per
-`harness/CLAUDE.md`, computed by `update-wasm-caps.mjs` from PR run
-46222297690 (sealed source `d778d9cc4db93432c2b415988d17efb3258956f1`, the
-merge of PR head `f23eebd6b918ba92eeb0eea52b59d57bd142b0df` into master),
-keeping only the over-cap family.
+#3854 (AGT-391) publishes inverse `unrealizedPnl` in USD with the coin amount
+native; its shared engine/store growth takes the bitget family from 2994852 bytes
+(master `02c8ff2352af`, Rust SDK run 46218813977, sealed `wasm-family-bitget`) to
+2995737 bytes at its merge `92f3d8036de0` (run 46220317799), 537 bytes over the
+cap. #3828 leaves it unchanged at master `16e06177b467`, where Rust SDK run
+46221119946 fails `wasm family (bitget)` (job 141216117840) and both bitget replay
+budgets: `venue wasm 2995737 exceeds 2995200 bytes`. A master family over its cap
+uploads no artifact, so this rule-17 raise is `planWasmCaps` from
+`update-wasm-caps.mjs` over that logged size; every other family keeps its cap.
 
-| module | measured B | cap before | rule-17 target | cap after | reserve B |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| bitget | 2995737 | 2995200 | 3006464 | **3006464** (+11264) | 10727 |
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitget | 2995737 | 2995200 | 3006464 |
