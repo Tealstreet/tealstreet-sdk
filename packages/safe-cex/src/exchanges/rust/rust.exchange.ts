@@ -68,7 +68,13 @@ import type { FailedPrivateReadKind } from './startupDiagnostics';
 
 import { DEFAULT_COMMAND_TIMEOUT_MS, EngineHost, ExchangeError, nativeTransport } from '@tealstreet/safe-cex-wasm/host';
 import { Frame, LOADED_FLAG, TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
-import { engineEventClassified, isErrorReported, markErrorReported } from '../../commandOutcome';
+import {
+  classifiedError,
+  engineEventClassified,
+  isErrorReported,
+  isTransportFailure,
+  markErrorReported,
+} from '../../commandOutcome';
 import { exchangeMetadata, getExchangeMetadata } from '../../exchangeMetadata';
 import { copyHistoryCompleteness, withHistoryCompleteness } from '../../historyCompleteness';
 import { mapBitunixPositionHistory } from '../../journal/bitunix.position-adapter';
@@ -128,7 +134,7 @@ import { parseLighterApiKeyIndex } from '../lighter/lighter.utils';
 import { BROKER_ID as OKX_BROKER_ID } from '../okx/okx.types';
 import { BROKER_ID as PHEMEX_BROKER_ID } from '../phemex/phemex.types';
 import { txflowClientOrderIdRule } from '../txflow/txflow.client-id';
-import { AlgoControlWatch } from './algoControlWatch';
+import { AlgoControlWatch, tabSeenEnds } from './algoControlWatch';
 import { mapAsterDEXSignerSetup } from './asterdexSignerSetup';
 import { assertBetaAccount, assertBetaVenue, BETA_VENUES, isBetaVenue } from './betaVenues';
 import {
@@ -466,7 +472,27 @@ const rowsFromAccountFrame = (method: string, result: unknown, symbols: unknown)
 const MULTI_COMMAND_WAIT_FACTOR = 5;
 /** Engine ops safe to delay until the engine exists; anything unlisted is treated as a write. */
 const COLD_START_READS = /^(fetch|find|refresh)/;
+/**
+ * Reads whose transport failure is reported with a `transient_read_op` tag, for the host
+ * sink to demote (EGZ). A closed list: any other op, or a refusal with no op, is untagged.
+ */
+const TRANSIENT_READ_OPS: ReadonlySet<string> = new Set([
+  'fetchCandles',
+  'fetchFills',
+  'fetchOrderHistory',
+  'fetchIncome',
+  'fetchClosedPositions',
+  'fetchClosedPnl',
+  'fetchBalanceInfo',
+  'fetchAccountGreeks',
+  'fetchOptionChain',
+  'fetchOptionExpiries',
+  'refreshMarkets',
+]);
 /** How long a write may queue for startup; it must not outlive its caller's wait. */
+// Same text as the native V1_ROUTE_RETIRED refusal: Aster serves no V1 order routes.
+const ASTER_V1_RETIRED =
+  'Aster no longer serves V1 API key order routes: create an Aster V3 API wallet key and update this account';
 const STARTUP_WRITE_WAIT_MS = 30_000;
 /** How long a worker read may wait while the account loads, matching the write refusal. */
 const STARTUP_READ_WAIT_MS = 30_000;
@@ -488,6 +514,11 @@ const PAGE_CANDLE_MARKETS_STUCK_MS = 60_000;
  * fired first and replaced the engine's timeout, naming the request stage, with a bare one (ED8).
  */
 const PAGE_CANDLE_COMMAND_TIMEOUT_MS = 25_000;
+/**
+ * Consecutive candle read timeouts after which a source with markets is wedged, not slow: one is a
+ * slow venue; a run of them kept one shared source failing every read for hours (ECB/ED8).
+ */
+const PAGE_CANDLE_WEDGED_TIMEOUTS = 2;
 /** One page candle source per realm and venue configuration, shared by every mirror (AGT-299). */
 const pageCandleSources = new PageCandleSources<RustEngineExchange>();
 /** Disposes the realm's shared page candle sources at once, including lingering ones. */
@@ -1149,6 +1180,12 @@ export class RustEngineExchange extends BaseExchange {
   }
 
   private algoControlWatch?: AlgoControlWatch;
+  private seenEndsAccount?: string;
+
+  /** Names the account (its hosted `accountName`) whose chase ends this tab remembers across reloads. */
+  rememberSeenEndsFor(account: string) {
+    this.seenEndsAccount = account;
+  }
 
   /** The page clicks algo ops; only their account rows say they landed. */
   private watchAlgoControls() {
@@ -1157,6 +1194,7 @@ export class RustEngineExchange extends BaseExchange {
       subscribe: (listener) => this.store.subscribe(listener),
       resend: (op, data) => this.emitter.emit(op, data),
       tell: (message) => this.emitter.emit('error', message, { forceToast: true }),
+      seen: tabSeenEnds(this.name, () => this.seenEndsAccount),
     });
     this.algoControlWatch = watch;
     for (const op of ALGO_CONTROL_OPS) this.on(op, (data: unknown) => watch.observe(op, data));
@@ -2951,6 +2989,9 @@ export class RustEngineExchange extends BaseExchange {
 
   /** Valid once the account's balance loads; the engine's first error says why not. */
   validateAccount = (): Promise<ValidateAccountResult> => {
+    if (deriveSignerSetupMapping(this.name) === 'asterdex' && !this.isPublicDataOnly && this.asterApiVersion === 'v1') {
+      return Promise.resolve({ error: ASTER_V1_RETIRED, kind: 'authInvalid' });
+    }
     if (this.bridgeConstruction.apiKeyIndexRequired) {
       const index = parseLighterApiKeyIndex(this.options.apiKeyIndex);
       if (index === undefined || index < 0 || index > 255) {
@@ -3016,7 +3057,8 @@ export class RustEngineExchange extends BaseExchange {
     });
   };
 
-  private reportCommandError = (error: unknown): void => {
+  /** `op` is the failed command's, when known: only a listed read is tagged transient. */
+  private reportCommandError = (error: unknown, op?: string): void => {
     // The terminal engine notification already reports all interrupted commands.
     if (this.engineFailure) {
       markErrorReported(error);
@@ -3025,7 +3067,13 @@ export class RustEngineExchange extends BaseExchange {
     if (this.isDisposed || isErrorReported(error)) return;
     markErrorReported(error);
     try {
-      this.emitAndLogError(error instanceof Error ? error : String(error));
+      const transientRead =
+        op !== undefined && TRANSIENT_READ_OPS.has(op) && isTransportFailure(classifiedError(error));
+      this.emitAndLogError(
+        error instanceof Error ? error : String(error),
+        undefined,
+        transientRead ? { transientRead, sentryTags: { transient_read_op: op } } : undefined,
+      );
     } catch {
       /* Diagnostic listeners cannot replace the original write outcome. */
     }
@@ -3082,7 +3130,7 @@ export class RustEngineExchange extends BaseExchange {
       // A history the venue cannot give (MEXC income other than funding) is no failure to show.
       const unsupportedHistory =
         PRIVATE_HISTORY_OPS.has(command.op) && error instanceof ExchangeError && error.kind === 'unsupported';
-      if (report && !callerReports && !unsupportedHistory) this.reportCommandError(error);
+      if (report && !callerReports && !unsupportedHistory) this.reportCommandError(error, command.op);
       throw error;
     }
   };
@@ -3889,16 +3937,18 @@ export class RustEngineExchange extends BaseExchange {
 
   private candleSourceLease?: PageCandleLease<RustEngineExchange>;
   private readonly constructedAt = Date.now();
+  private candleReadTimeouts = 0;
 
   /**
-   * A source that failed to start or died cannot serve a later read; one whose markets are only
-   * slow (a big catalogue, a tunnel round trip, an instruments 429) keeps loading for the next read.
+   * A source that failed to start, died or keeps timing out cannot serve a later read; one whose
+   * markets are only slow (a big catalogue, a tunnel round trip, an instruments 429) keeps loading.
    */
   private get candleSourceBroken(): boolean {
     return Boolean(
       this.isDisposed ||
       this.engineFailure ||
       this.startupFailure ||
+      this.candleReadTimeouts >= PAGE_CANDLE_WEDGED_TIMEOUTS ||
       (!(this.nativeLoaded & LOADED_FLAG.MARKETS) && Date.now() - this.constructedAt >= PAGE_CANDLE_MARKETS_STUCK_MS),
     );
   }
@@ -3924,9 +3974,18 @@ export class RustEngineExchange extends BaseExchange {
     }
     try {
       const candles = await source.fetchOHLCV(opts);
+      // A soft-shape venue (OKX) answers a timed-out read with []: that read was not answered.
+      if ((candles as { commandError?: { kind?: string } }).commandError?.kind === 'timeout') {
+        source.candleReadTimeouts += 1;
+        lease.failed(source, source.candleSourceBroken);
+        return candles;
+      }
+      source.candleReadTimeouts = 0;
       lease.succeeded();
       return candles;
     } catch (error) {
+      const { kind, code } = (error ?? {}) as { kind?: unknown; code?: unknown };
+      if (kind === 'timeout' || code === 'COMMAND_TIMEOUT') source.candleReadTimeouts += 1;
       lease.failed(source, source.candleSourceBroken);
       throw error;
     }

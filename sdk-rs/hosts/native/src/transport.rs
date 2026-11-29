@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite::{
     http::{HeaderName, HeaderValue},
 };
 
+mod egress_bans;
 mod http;
 mod websocket;
 pub use http::{BoundHttp, HttpPrepareError, HttpPrepareFuture, PreparedHttp};
@@ -180,6 +181,7 @@ pub struct NetworkTransport {
     io_guard: Option<IoGuard>,
     venue: Option<Arc<str>>,
     report_user: Option<crate::report::ReportUser>,
+    bans: &'static egress_bans::Table,
 }
 
 pub(crate) type IoGuard = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -200,7 +202,15 @@ impl NetworkTransport {
             io_guard: None,
             venue: None,
             report_user: None,
+            bans: egress_bans::Table::process(),
         }
+    }
+
+    /// A test's own ban table, in place of the process's.
+    #[cfg(test)]
+    pub(crate) fn with_bans(mut self, bans: &'static egress_bans::Table) -> Self {
+        self.bans = bans;
+        self
     }
 
     /// Attributes this transport's failure reports to `venue`.

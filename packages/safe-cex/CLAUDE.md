@@ -1677,9 +1677,12 @@ compute `notionalUSD / (mark || last)` — so that product equals
 `notional * entry / mark` and drifts with the market. It is only the notional
 at `mark == entry`.
 
-On top of that, **bybitinverse and bitgetinverse leave `unrealizedPnl`
-base-denominated** (okx converts; these two do not), so on those
-venues the numerator of any return calculation is in the wrong currency.
+**`unrealizedPnl` is quote-valued (USD) on every venue since AGT-391.**
+bybitinverse, binanceinverse and bitgetinverse hold settle-coin PnL natively;
+the engine's output boundary (`position_output::unrealized_pnl`) publishes it at
+the row's sizing price, `notional / contracts`, and keeps the coin amount in
+`extra.unrealizedPnlNative`. OKX converts in its mapper. The ROE divisor above
+still drifts with the mark, so the numerator is fixed and the ratio is not.
 
 That false rule was used to DELETE a correct refusal from the CLI's `$roe` on
 2026-09-30. The refusal is back. Treat inverse as unsolved in the price/PnL
@@ -1895,6 +1898,15 @@ tag typed engine errors with `error_kind`, `error_category`, `error_outcome`
 and `venue_code` (`exchangeErrorTags`, closed set only), so filters can key on
 the kind rather than venue text.
 
+**A transient read is still reported, tagged `transient_read_op: <op>`**, and logged
+at warning level. Only the caller can say it was a read: `RustEngineExchange.command`
+passes `{ transientRead: true, sentryTags: { transient_read_op } }` for an op in
+`TRANSIENT_READ_OPS` whose failure `isTransportFailure` accepts (network/timeout, no
+write command, outcome not `unknown`). The host's Sentry sink is the one layer that
+demotes or escalates on that tag (TEALSTREET-NEXT-EGZ; NX #10534); safe-cex never drops
+the report. **Never infer a read from a missing write command**: PAGE_MARKETS_MISSING and
+the startup write wait are timeout/notSent refusals with no command and stay untagged.
+
 ## Proxy & Tunnel Architecture
 
 Exchanges connect to APIs in three modes, controlled by metadata flags in `exchangeMetadata.ts`. The decision logic lives in `createExchangeFromAccount.ts` and request wiring in `safeCexAxiosCreate.ts`.
@@ -1974,6 +1986,12 @@ guards before claim. Direct callers of guarded dispatch perform the same check.
 Cancellation releases only that
 request's prepared/bound resources. Opaque legacy requests share the executor but
 retain their older routing and carry no managed release/outcome guarantee.
+Engine-initiated cancels (managed-HTTP cancel, every signing abort the host ends:
+cancel, timeout, address-setup retirement and disposal, this transport's `cancel`
+and tunnel-failing abandonment) abort with `ENGINE_CANCEL_REASON()`, an
+`AbortError` reading `HTTP request cancelled by the engine`; NX Sentry filtering
+matches that exact text. Every dispatched response is marked handled at handoff,
+so a host failure that skips `receive` cannot leave it to reject unhandled.
 
 Engine venue requests use native authorization headers. On Coinbase and its
 spot alias, an ordinary REST proxy owns `Authorization`, so the host moves the
@@ -2557,6 +2575,14 @@ The source waits 25 s for `fetchCandles`, longer than the engine's 20 s candle r
 budget, so a venue that never answers fails with the engine's timeout naming the request
 stage. An equal 20 s wait always won the race with a bare `CommandTimeoutError`
 (TEALSTREET-NEXT-ED8, formerly E74).
+Two consecutive candle-read timeouts mark a source broken even with markets loaded, and it
+is rebuilt on the shared backoff; an answered read clears the run. Without this, a wedged
+source failed every read at 20 s for hours and outlived account reloads (ECB/ED8).
+OKX's soft shape answers a failed candle read with an attributed `commandError` then `[]`; the
+host tags that array's non-enumerable `commandError` (`kind: 'timeout'` for the engine's fixed
+"Request timed out" text, the one text match: `Notice::CommandError` carries no kind), the
+source counts it as unanswered, and the timeout is logged once as a warning, not re-reported
+at error level (E95). Other soft failures keep their error report.
 
 A detached bridge fails pending reads with `WORKER_STOPPED`. Reads name the
 read interruption; uncertain writes retain their existing code, reconciliation

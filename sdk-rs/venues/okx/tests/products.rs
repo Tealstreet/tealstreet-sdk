@@ -228,6 +228,10 @@ fn mixed_private_snapshots_commit_union_and_inverse_risk_in_usd() {
         assert_eq!(p.notional, 500.0);
         assert_eq!(p.unrealized_pnl, 40.0);
     }
+    // AGT-391: OKX already values inverse PnL in USD, so it is published unchanged.
+    for i in 0..2 {
+        assert_eq!(e.store().public_unrealized_pnl(i), Some(40.0));
+    }
     assert_eq!(e.store().orders().len(), 2);
     for o in e.store().orders() {
         assert_eq!(o.amount, 4.0);

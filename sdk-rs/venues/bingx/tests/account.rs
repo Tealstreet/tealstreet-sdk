@@ -704,6 +704,147 @@ fn accepted_cancel_keeps_its_order_state_when_an_older_read_arrives() {
 }
 
 #[test]
+fn a_nineteen_digit_trigger_id_reaches_its_cancel_exactly() {
+    // TEALSTREET-NEXT-EH0: 19-digit trigger ids sit above 2^53; this one has no
+    // exact f64, so any float hop between the venue row and the cancel would show.
+    const TRIGGER_ID: &str = "1995023456789012345";
+    let mut h = Harness::ready_with_orders(&format!(
+        r#"{{"code":0,"data":{{"orders":[{{"orderId":{TRIGGER_ID},"symbol":"BTC-USDT","type":"TRIGGER_MARKET","side":"SELL","status":"NEW","origQty":"0.1","executedQty":"0","price":"0","stopPrice":"55000","positionSide":"BOTH","workingType":"MARK_PRICE","reduceOnly":true}}]}}}}"#
+    ));
+    assert!(h.engine.store().order(TRIGGER_ID).is_some());
+    h.event(Event::Command(Command::CancelOrders {
+        command: 993,
+        ids: vec![TRIGGER_ID.into()],
+    }));
+    let cancel = h.take("/trade/order");
+    assert_eq!(cancel.method, safe_cex_engine::Method::Delete);
+    let (path, query) = cancel.url.split_once('?').expect("signed query");
+    assert!(path.ends_with("/openApi/swap/v2/trade/order"));
+    let names: Vec<_> = query
+        .split('&')
+        .map(|pair| pair.split_once('=').expect("query pair"))
+        .collect();
+    assert_eq!(
+        names.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+        ["orderId", "symbol", "timestamp", "signature"]
+    );
+    assert_eq!(names[0].1, TRIGGER_ID);
+    assert_eq!(names[1].1, "BTC-USDT");
+    assert!(names[2].1.bytes().all(|b| b.is_ascii_digit()));
+    assert_eq!(cancel.body, None);
+    h.reply(
+        cancel.id,
+        200,
+        r#"{"code":109400,"msg":"Invalid parameters, err: The request you constructed does not meet the requirements","data":{}}"#,
+    );
+    assert!(
+        h.requests.iter().all(|r| !r.url.contains("/trade/order?")),
+        "a generic 109400 is not resent"
+    );
+    let (_, error) = h.failures.iter().find(|(id, _)| *id == 993).unwrap();
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(
+        h.engine.store().order(TRIGGER_ID).unwrap().status,
+        OrderStatus::Open
+    );
+}
+
+#[test]
+fn a_placed_trigger_cancels_by_the_exact_numeric_id_its_ack_carried() {
+    const TRIGGER_ID: &str = "1995023456789012345";
+    const FLAT: &str = r#"{"code":0,"data":[]}"#;
+    const NONE: &str = r#"{"code":0,"data":{"orders":[]}}"#;
+    let mut h = Harness::new();
+    h.respond(KEY, 200, r#"{"listenKey":"key-one"}"#);
+    h.respond(MODE, 200, r#"{"code":0,"data":{"dualSidePosition":false}}"#);
+    h.respond(POSITIONS, 200, FLAT);
+    h.respond(BALANCE, 200, BALANCES);
+    h.respond(ORDERS, 200, NONE);
+    h.event(Event::WsOpened {
+        socket: h.private(),
+    });
+    h.respond(POSITIONS, 200, FLAT);
+    h.respond(BALANCE, 200, BALANCES);
+    h.respond(ORDERS, 200, NONE);
+    h.event(Event::Command(Command::PlaceOrders {
+        command: 994,
+        orders: vec![
+            serde_json::from_value(serde_json::json!({
+                "symbol":"BTCUSDT", "type":"stop_market", "side":"sell",
+                "amount":0.1, "price":55000
+            }))
+            .unwrap(),
+        ],
+    }));
+    let place = h.take("/openApi/swap/v2/trade/order");
+    assert!(
+        place
+            .body
+            .as_deref()
+            .is_some_and(|b| b.contains(r#""type":"TRIGGER_MARKET""#)),
+        "{:?}",
+        place.body
+    );
+    h.reply(
+        place.id,
+        200,
+        &format!(
+            r#"{{"code":0,"msg":"","data":{{"order":{{"symbol":"BTC-USDT","orderId":{TRIGGER_ID},"side":"SELL","positionSide":"BOTH","type":"TRIGGER_MARKET","quantity":0.1,"stopPrice":55000,"workingType":"MARK_PRICE","reduceOnly":true,"status":"NEW"}}}}}}"#
+        ),
+    );
+    let placed = h
+        .done
+        .iter()
+        .find(|(id, _)| *id == 994)
+        .and_then(|(_, r)| r.as_ref().ok())
+        .unwrap_or_else(|| panic!("{:?}", h.done));
+    // The caller cancels by the id the place command returns, so pin that parse too.
+    let returned: Vec<String> = serde_json::from_str(placed).unwrap();
+    assert_eq!(returned, [TRIGGER_ID]);
+    assert!(
+        h.engine.store().order(&returned[0]).is_some(),
+        "{:?}",
+        h.engine.store().orders()
+    );
+    h.event(Event::Command(Command::CancelOrders {
+        command: 995,
+        ids: returned,
+    }));
+    let cancel = h.take("/trade/order");
+    assert_eq!(cancel.method, safe_cex_engine::Method::Delete);
+    let query = cancel.url.split_once('?').expect("signed query").1;
+    assert!(
+        query.starts_with(&format!("orderId={TRIGGER_ID}&symbol=BTC-USDT&timestamp=")),
+        "{query}"
+    );
+}
+
+#[test]
+fn a_socket_trigger_cancels_by_the_exact_numeric_id_its_frame_carried() {
+    const TRIGGER_ID: &str = "1995023456789012347";
+    let mut h = Harness::ready();
+    h.message(&format!(
+        r#"{{"e":"ORDER_TRADE_UPDATE","E":1001,"o":{{"i":{TRIGGER_ID},"s":"BTC-USDT","o":"TRIGGER_MARKET","S":"SELL","X":"NEW","q":"0.1","z":"0","p":"0","sp":"55000","ps":"BOTH","wt":"MARK_PRICE","ro":true}}}}"#
+    ));
+    assert!(
+        h.engine.store().order(TRIGGER_ID).is_some(),
+        "{:?}",
+        h.engine.store().orders()
+    );
+    h.event(Event::Command(Command::CancelOrders {
+        command: 996,
+        ids: vec![TRIGGER_ID.into()],
+    }));
+    let cancel = h.take("/trade/order");
+    let query = cancel.url.split_once('?').expect("signed query").1;
+    assert!(
+        query.starts_with(&format!("orderId={TRIGGER_ID}&symbol=BTC-USDT&timestamp=")),
+        "{query}"
+    );
+}
+
+#[test]
 fn an_uncrossed_orders_snapshot_still_publishes() {
     let mut h = Harness::ready();
     h.poll_late(26000.0);
@@ -4153,7 +4294,7 @@ fn protective_references_keep_the_real_field_receipt_through_seed_and_live_updat
         assert_eq!(
             h.requests
                 .iter()
-                .any(|r| r.url.ends_with("/trade/cancelReplace")),
+                .any(|r| r.method == Method::Delete && r.url.contains("/trade/order?")),
             allowed,
             "{working_type}/{live_last:?}: {:?}",
             h.failures
@@ -4212,7 +4353,7 @@ fn a_refused_premium_envelope_cannot_renew_a_protective_reference() {
     assert!(
         !h.requests
             .iter()
-            .any(|r| r.url.contains("/trade/cancelReplace"))
+            .any(|r| r.method == Method::Delete && r.url.contains("/trade/order?"))
     );
     let read = h.take("/quote/premiumIndex");
     h.reply(
@@ -4226,7 +4367,7 @@ fn a_refused_premium_envelope_cannot_renew_a_protective_reference() {
 }
 
 #[test]
-fn native_stop_snapshot_supplies_exact_put_back_parameters_and_frame_provenance() {
+fn native_stop_snapshot_supplies_exact_replacement_parameters_and_frame_provenance() {
     use safe_cex_engine::{Venue, error::Protection};
     let orders = serde_json::json!({"code":0,"data":{"orders":[{
         "orderId":ORDER_ID,"symbol":"BTC-USDT","type":"STOP_MARKET","side":"SELL",
@@ -4319,15 +4460,14 @@ fn native_stop_snapshot_supplies_exact_put_back_parameters_and_frame_provenance(
         price: Some(59100.),
         amount: None,
     }));
-    let edit = h.take("/trade/cancelReplace");
+    // Cancel, confirm, place (#3828): the exact native original rides the replacement.
+    let cancel = h.take("/trade/order?");
+    assert_eq!(cancel.method, Method::Delete);
+    h.reply(cancel.id,200,&serde_json::json!({"code":0,"data":{"orderId":ORDER_ID,"status":"CANCELED","executedQty":"0"}}).to_string());
+    let edit = h.take("/trade/order");
+    assert_eq!(edit.method, Method::Post);
     let body: serde_json::Value = serde_json::from_str(edit.body.as_deref().unwrap()).unwrap();
-    assert_eq!(body["reduceOnly"], true);
-    assert_eq!(body["workingType"], "CONTRACT_PRICE");
     assert_eq!(body["stopPrice"].as_f64(), Some(59100.));
-    h.reply(edit.id,200,&serde_json::json!({"code":0,"data":{"cancelOrderId":ORDER_ID,"cancelResult":"SUCCESS","newOrderResult":"FAILED"}}).to_string());
-    let restore = h.take("/trade/order");
-    let body: serde_json::Value = serde_json::from_str(restore.body.as_deref().unwrap()).unwrap();
-    assert_eq!(body["stopPrice"].as_f64(), Some(59000.));
     assert_eq!(body["quantity"].as_f64(), Some(0.1));
     assert_eq!(body["positionId"].as_u64(), Some(8389765519993909001));
     assert_eq!(body["reduceOnly"], true);
@@ -4335,9 +4475,13 @@ fn native_stop_snapshot_supplies_exact_put_back_parameters_and_frame_provenance(
     assert_eq!(body["stopGuaranteed"], false);
     assert_eq!(body["workingType"], "CONTRACT_PRICE");
     h.reply(
-        restore.id,
+        edit.id,
         200,
-        r#"{"code":0,"data":{"orderId":"555","status":"NEW"}}"#,
+        r#"{"code":110411,"msg":"would immediately trigger"}"#,
+    );
+    assert!(
+        h.requests.iter().all(|r| r.method == Method::Get),
+        "no put-back"
     );
     let error = &h
         .failures
@@ -4345,11 +4489,11 @@ fn native_stop_snapshot_supplies_exact_put_back_parameters_and_frame_provenance(
         .find(|(command, _)| *command == 301)
         .unwrap()
         .1;
-    assert_eq!(error.protection, Some(Protection::Restored), "{error:?}");
+    assert_eq!(error.protection, Some(Protection::Unprotected), "{error:?}");
 }
 
 #[test]
-fn trigger_market_keeps_native_guarantee_flags_without_guessing_a_put_back() {
+fn trigger_market_keeps_native_guarantee_flags_on_its_replacement() {
     let orders = serde_json::json!({"code":0,"data":{"orders":[{
         "orderId":ORDER_ID,"symbol":"BTC-USDT","type":"TRIGGER_MARKET","side":"SELL",
         "status":"NEW","origQty":"0.1","executedQty":"0","stopPrice":"59000",

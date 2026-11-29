@@ -822,10 +822,8 @@ function applyTsCorrectionsToShadow(ts) {
     }
   }
   if (ts.account && values.venue === 'bybitinverse') {
-    const upnl = ts.account.positions.reduce(
-      (sum, p) => sum + (p.contracts > 0 ? (p.unrealizedPnl * p.notional) / p.contracts : 0),
-      0,
-    );
+    // Positions publish their coin PnL at its quote value (AGT-391); the audit carries no `extra`.
+    const upnl = ts.account.positions.reduce((sum, p) => sum + (p.contracts > 0 ? p.unrealizedPnl : 0), 0);
     ts.account.balance.total = Math.round((ts.account.balance.total + ts.account.balance.upnl - upnl) * 1e8) / 1e8;
     ts.account.balance.upnl = upnl;
   }

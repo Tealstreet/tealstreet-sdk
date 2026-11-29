@@ -3,12 +3,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { OrderSide } from '../types';
 import { TwapStatus } from '../webworker/twap/TwapStatus';
-import { AlgoControlWatch } from '../exchanges/rust/algoControlWatch';
+import { AlgoControlWatch, type SeenEnds, tabSeenEnds } from '../exchanges/rust/algoControlWatch';
 
 const chaser = (id: string, isStopped = false) => ({ id, symbol: 'BTCUSDT', side: OrderSide.Buy, isStopped }) as never;
 const twap = (id: string, status: TwapStatus) => ({ id, status }) as never;
 
-const setup = () => {
+/** What one tab's sessionStorage keeps across its reloads. */
+const tabSeen = (): SeenEnds => {
+  const ids = new Set<string>();
+  return { has: (id) => ids.has(id), add: (id) => void ids.add(id) };
+};
+
+const setup = (seen?: SeenEnds) => {
   const rows = { activeChasers: [] as never[], activeTWAPs: [] as never[] };
   const listeners = new Set<() => void>();
   const sent: Array<[string, unknown]> = [];
@@ -24,6 +30,7 @@ const setup = () => {
       watch.observe(op, data);
     },
     tell: (message) => told.push(message),
+    seen,
   });
   const update = (next: Partial<typeof rows>) => {
     Object.assign(rows, next);
@@ -192,11 +199,117 @@ describe('a chase that ended while the page was away', () => {
     ]);
   });
 
+  // A reloaded tab is a new hosted device; the server replays it an end this tab already showed.
+  it('is not told again after a reload, whether the tab heard it live or replayed', () => {
+    const seen = tabSeen();
+    const before = setup(seen);
+    before.watch.chaseCompleted({ id: 'c1', symbol: 'BTCUSDT', size: 1, filled: 1 });
+    before.watch.chaseCompleted({ id: 'c2', symbol: 'ETHUSDT', size: 1, filled: 1, replayed: true });
+    before.watch.dispose();
+    const reloaded = setup(seen);
+    reloaded.watch.chaseCompleted({ id: 'c1', symbol: 'BTCUSDT', size: 1, filled: 1, replayed: true });
+    reloaded.watch.chaseCompleted({ id: 'c2', symbol: 'ETHUSDT', size: 1, filled: 1, replayed: true });
+    expect(before.told).toEqual(['Chase on ETHUSDT filled 1 while you were away.']);
+    expect(reloaded.told).toEqual([]);
+  });
+
   it('adds nothing for a live end, or one whose outcome the chaser already told', () => {
     const { told, watch } = setup();
     watch.chaseCompleted({ id: 'c1', symbol: 'BTCUSDT', size: 1, filled: 1 });
     watch.chaseCompleted({ id: 'c2', symbol: 'BTCUSDT', size: 1, filled: 1, replayed: true, outcomeTold: true });
     expect(told).toEqual([]);
+  });
+});
+
+describe('the chase ends a tab has heard', () => {
+  const storage = () => {
+    const items = new Map<string, string>();
+    return {
+      getItem: (key: string) => items.get(key) ?? null,
+      setItem: (key: string, value: string) => void items.set(key, value),
+      removeItem: (key: string) => void items.delete(key),
+    };
+  };
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('survive a reload of the tab, per venue, until an hour has passed', () => {
+    vi.stubGlobal('sessionStorage', storage());
+    let now = 1_000;
+    const main = () => 'main';
+    tabSeenEnds('bybit', main, () => now).add('c1');
+    const reloaded = tabSeenEnds('bybit', main, () => now);
+    expect(reloaded.has('c1')).toBe(true);
+    expect(tabSeenEnds('okx', main, () => now).has('c1')).toBe(false);
+    now += 60 * 60_000;
+    expect(tabSeenEnds('bybit', main, () => now).has('c1')).toBe(false);
+  });
+
+  // Chase ids are a host's start ms plus its own counter: two accounts' chases can share one.
+  it('are each account\'s own, even on one venue with a colliding chase id', () => {
+    vi.stubGlobal('sessionStorage', storage());
+    tabSeenEnds('bybit', () => 'main').add('1a2b0001');
+    expect(tabSeenEnds('bybit', () => 'second').has('1a2b0001')).toBe(false);
+    expect(tabSeenEnds('bybit', () => 'main').has('1a2b0001')).toBe(true);
+  });
+
+  it('keep only the newest 256', () => {
+    vi.stubGlobal('sessionStorage', storage());
+    const seen = tabSeenEnds('bybit', () => 'main');
+    for (let i = 0; i < 300; i += 1) seen.add(`c${i}`);
+    const reloaded = tabSeenEnds('bybit', () => 'main');
+    expect(reloaded.has('c0')).toBe(false);
+    expect(reloaded.has('c299')).toBe(true);
+  });
+
+  it('fall back to this page alone when storage throws or is missing', () => {
+    vi.stubGlobal('sessionStorage', {
+      getItem: () => {
+        throw new Error('blocked');
+      },
+      setItem: () => {
+        throw new Error('full');
+      },
+    });
+    const seen = tabSeenEnds('bybit', () => 'main');
+    seen.add('c1');
+    expect(seen.has('c1')).toBe(true);
+    vi.stubGlobal('sessionStorage', undefined);
+    const bare = tabSeenEnds('bybit', () => 'main');
+    bare.add('c2');
+    expect(bare.has('c2')).toBe(true);
+  });
+
+  it('stay in this page until the account is named', () => {
+    vi.stubGlobal('sessionStorage', storage());
+    let name: string | undefined;
+    const seen = tabSeenEnds('bybit', () => name);
+    seen.add('c1');
+    expect(seen.has('c1')).toBe(true);
+    name = 'main';
+    expect(tabSeenEnds('bybit', () => name).has('c1')).toBe(false);
+  });
+});
+
+// The page mirror keeps one AlgoControlWatch per account; they share the tab's sessionStorage.
+describe('the chase ends a tab heard, across its accounts', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const storage = () => {
+    const items = new Map<string, string>();
+    return {
+      getItem: (key: string) => items.get(key) ?? null,
+      setItem: (key: string, value: string) => void items.set(key, value),
+      removeItem: (key: string) => void items.delete(key),
+    };
+  };
+
+  // Chase ids are `{now_ms:x}{per-book sequence:x}`: two accounts' first chases in one ms share one.
+  it('never hide one account’s first end behind another account’s on the same venue', () => {
+    vi.stubGlobal('sessionStorage', storage());
+    const main = setup(tabSeenEnds('bybit', () => 'main'));
+    const sub = setup(tabSeenEnds('bybit', () => 'sub'));
+    main.watch.chaseCompleted({ id: '19ad1f2e3c41', symbol: 'BTCUSDT', size: 1, filled: 1, replayed: true });
+    sub.watch.chaseCompleted({ id: '19ad1f2e3c41', symbol: 'ETHUSDT', size: 2, filled: 2, replayed: true });
+    expect(sub.told).toEqual(['Chase on ETHUSDT filled 2 while you were away.']);
   });
 });
 

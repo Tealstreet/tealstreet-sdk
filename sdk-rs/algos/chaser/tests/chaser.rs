@@ -16,6 +16,8 @@ use safe_cex_engine::model::{
 use tokio::sync::mpsc;
 use tokio::task::LocalSet;
 
+#[path = "chaser/lost_rows.rs"]
+mod lost_rows;
 #[path = "chaser/two_owner_deferral.rs"]
 mod two_owner_deferral;
 

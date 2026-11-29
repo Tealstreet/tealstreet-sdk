@@ -5,6 +5,9 @@ import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import test from 'node:test';
+import { isolateGitEnvironment } from './git-fixture-isolation.mjs';
+
+isolateGitEnvironment();
 
 const script = resolve('.github/actions/fetch-rust-history/fetch-history.py');
 const workflow = readFileSync(new URL('../../.github/workflows/rust.yml', import.meta.url), 'utf8');

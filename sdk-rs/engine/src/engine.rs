@@ -4289,7 +4289,8 @@ impl PublicFeedWatch {
         if self.serial != self.seen_serial {
             self.seen_serial = self.serial;
             self.last_attempt = now;
-            if self.deadline.is_none() && !self.noticed {
+            // Attempts made outside `handle` reach here late; one that already opened arms nothing.
+            if self.deadline.is_none() && !self.noticed && !self.attempts.is_empty() {
                 self.deadline = Some(now + Self::WAIT_MS);
             }
         }
@@ -4299,6 +4300,51 @@ impl PublicFeedWatch {
         self.deadline = None;
         self.noticed = !self.attempts.is_empty() || now - self.last_attempt < Self::STILL_TRYING_MS;
         self.noticed
+    }
+}
+
+#[cfg(test)]
+mod public_feed_watch_tests {
+    use super::{PublicFeedWatch, SocketId};
+
+    /// TEALSTREET-NEXT-ECW: `handle_command` and `start` open sockets without `is_due`,
+    /// so the first `is_due` can follow that socket's own open. A later connect must
+    /// still get the full wait rather than the remainder of that stale deadline.
+    #[test]
+    fn a_connect_that_opened_before_the_first_check_arms_no_deadline() {
+        let mut watch = PublicFeedWatch::default();
+        watch.attempted(SocketId(1));
+        watch.opened(SocketId(1));
+        assert!(!watch.is_due(300.));
+        watch.attempted(SocketId(2));
+        assert!(!watch.is_due(19000.));
+        assert!(
+            !watch.is_due(20500.),
+            "socket 2 had been connecting for 1.5 s"
+        );
+        assert!(!watch.is_due(38900.));
+        assert!(
+            watch.is_due(39000.),
+            "socket 2 never opened in the full wait"
+        );
+    }
+
+    #[test]
+    fn a_connect_that_never_opens_is_noticed_once_after_the_wait() {
+        let mut watch = PublicFeedWatch::default();
+        watch.attempted(SocketId(1));
+        assert!(!watch.is_due(0.));
+        assert!(!watch.is_due(19900.));
+        assert!(watch.is_due(20000.));
+        watch.attempted(SocketId(1));
+        assert!(!watch.is_due(45000.), "one notice per outage");
+        watch.opened(SocketId(1));
+        watch.attempted(SocketId(1));
+        assert!(!watch.is_due(50000.));
+        assert!(
+            watch.is_due(70000.),
+            "a fresh outage after recovery is noticed again"
+        );
     }
 }
 
@@ -4670,6 +4716,12 @@ pub trait Venue {
     /// Prevent overlapping precomputed amendments and cancellations.
     fn guard_order_mutations(&self) -> bool {
         false
+    }
+    /// `on_command` answers `CancelOrdersWithSymbols`, planning or refusing it. A
+    /// venue that would drop it unanswered gets it refused before it takes a lock:
+    /// a dropped one held the order lock, blocking cancel-all until restart (#3850).
+    fn answers_cancel_with_symbols(&self) -> bool {
+        self.capabilities().cancel_with_symbols
     }
     /// `guard_order_mutations` for one command, for a venue that serializes only
     /// the mutations whose own steps (such as a cancel-then-replace) must not overlap.
@@ -6602,6 +6654,16 @@ impl<V: Venue> Engine<V> {
                 if self.venue.capabilities().account == AccountLookup::Unsupported =>
             {
                 cx.refuse_before_entry(command, UNSUPPORTED_VENUE_ACTION);
+            }
+            Event::Command(Command::CancelOrdersWithSymbols { command, .. })
+                if !self.venue.answers_cancel_with_symbols() =>
+            {
+                cx.refuse_before_entry(
+                    command,
+                    VenueError::new("symbol-routed cancellation is unsupported by this venue")
+                        .kind(ErrorKind::Unsupported)
+                        .outcome(crate::Outcome::NotSent),
+                );
             }
             Event::Command(Command::AmendOrderWithSymbol { command, .. })
                 if !self.venue.capabilities().amend_with_symbol =>
@@ -9153,6 +9215,9 @@ mod streaming_tests {
     }
 
     impl Venue for StreamVenue {
+        fn answers_cancel_with_symbols(&self) -> bool {
+            true
+        }
         fn guard_pending_placements(&self) -> bool {
             self.scoped
         }
