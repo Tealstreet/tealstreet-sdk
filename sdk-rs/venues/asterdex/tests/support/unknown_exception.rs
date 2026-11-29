@@ -261,11 +261,24 @@ fn check(path: Path, cases: &[Uncertain]) {
                     && value.as_str() == Some(unknown_request.0.to_string().as_str())),
                 "{label}"
             );
-            let expected_ids = error
-                .partial
-                .as_ref()
-                .map(|partial| partial.order_ids.join(","))
-                .unwrap_or_default();
+            // Engine sealing adds the aggregate partial IDs; a native Unknown
+            // projects only placed rows, so a cancel target is not placed.
+            let expected_ids = if matches!(uncertain, Uncertain::Gateway | Uncertain::Transport) {
+                error
+                    .partial
+                    .as_ref()
+                    .map(|partial| partial.order_ids.join(","))
+                    .unwrap_or_default()
+            } else {
+                rows.iter()
+                    .flat_map(|row| match &row.result {
+                        ElementResult::Placed { order_ids } => order_ids.as_slice(),
+                        _ => &[],
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
             assert!(
                 events[0]
                     .fields

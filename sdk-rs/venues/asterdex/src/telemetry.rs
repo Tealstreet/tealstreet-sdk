@@ -23,10 +23,6 @@ pub(crate) fn unknown(source: &EngineUnknownOutcome<'_>) -> LogEvent {
                 .flat_map(|elements| elements.iter())
                 .flat_map(|row| match &row.result {
                     ElementResult::Placed { order_ids } => order_ids.as_slice(),
-                    ElementResult::Applied {
-                        target_order_id: Some(id),
-                        ..
-                    } => std::slice::from_ref(id),
                     _ => &[],
                 }),
         );
