@@ -633,6 +633,8 @@ const httpTransport = (
   // holding a proxy token is handed over; without one the exchange proxy waits 15 s and fails (EH5).
   // The token is looked up once per public-proxy failure; a public-proxy answer ends the streak.
   let publicProxyFailed = false;
+  // Counts public-proxy answers, so a failure settled after a later answer does not end it.
+  let publicProxyAnswers = 0;
   let exchangeProxyToken = false;
   let directProxyRouting: ResolvedRouting | undefined;
   const directFailoverEligible = (request: Request, intent?: CredentialIntent): boolean =>
@@ -1263,8 +1265,12 @@ const httpTransport = (
                     return catalogueRead && !cached ? untilAborted(catalogueRead.complete(value), signal) : value;
                   })
                   .then((value) => {
-                    if (failoverRoute && !failoverRoute.proxied && directFailoverEligible(request, intent))
+                    if (failoverRoute && !failoverRoute.proxied && directFailoverEligible(request, intent)) {
                       publicProxyFailed = false;
+                      publicProxyAnswers += 1;
+                      // A signed-out visitor never gets a proxied answer, so this ends their notice streak.
+                      proxyAuthorization?.accepted();
+                    }
                     return wrap(observeBybitPublicRateLimit(packet, value, onBybitPublicRateLimit));
                   })
                   .catch((error) => {
@@ -1277,7 +1283,8 @@ const httpTransport = (
                         );
                       if (!calledOff && failoverRoute && directFailoverEligible(request, intent)) {
                         if (failoverRoute.proxied) publicProxyFailed = false;
-                        else if (isFetchNetworkFailure(error)) publicProxyFailed = true;
+                        else if (isFetchNetworkFailure(error) && publicProxyAnswers === answersAtFailure)
+                          publicProxyFailed = true;
                       }
                       if (!calledOff && isFetchNetworkFailure(error) && directFailoverEligible(request, intent)) {
                         if (failoverRoute) {
@@ -1302,6 +1309,7 @@ const httpTransport = (
                       cancel();
                       throw error;
                     };
+                    const answersAtFailure = publicProxyAnswers;
                     const failed = catalogueRead?.failed?.();
                     const calledOff = disposed || request.signal?.aborted || packet.signal?.aborted;
                     const publicProxyDown =

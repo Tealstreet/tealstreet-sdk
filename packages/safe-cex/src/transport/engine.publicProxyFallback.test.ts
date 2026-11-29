@@ -378,4 +378,79 @@ describe('direct-fetch fallback when the public proxy is down', () => {
       route.dispose!();
     }
   });
+
+  // Review A @230c8e7a.
+  it('a slow token lookup cannot let an earlier failure outlive a later public-proxy answer', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const state = { publicDown: false };
+    const { raw, sent } = browser(state);
+    const route = keyed(raw, []);
+    const prepare = (request: number) => {
+      const packet = { request, method: 'GET', url: TICKERS, headers: {}, intent: 'public' as const };
+      return Promise.resolve(route.prepareHttp!(packet)).then((prepared) => () => prepared.bind(packet).dispatch());
+    };
+    try {
+      await expect(read(route, 1)).rejects.toThrow(TypeError); // direct
+      const [failing, answering] = await Promise.all([prepare(2), prepare(3)]); // both on the public proxy
+      vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => {
+        await gate;
+        return 'proxy-fixture';
+      });
+      state.publicDown = true;
+      const failed = failing(); // its lookup is still running
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      state.publicDown = false;
+      expect(await settle(answering())).toBe(200); // the public proxy answered after that failure
+      release();
+      await expect(failed).rejects.toThrow(TypeError);
+      restoreLookup();
+      expect(await settle(read(route, 4))).toBe(200);
+      expect(sent.map((s) => routeOf(s.url))).toEqual(['D', 'P', 'P', 'P']); // head: [..., 'X']
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+
+  it('a token held in an earlier streak is looked up again before the next hand-over', async () => {
+    const down = { publicDown: true, exchangeDown: false };
+    const { raw, sent } = browser(down);
+    const route = keyed(raw, []);
+    try {
+      await expect(read(route, 1)).rejects.toThrow(TypeError); // D
+      await expect(read(route, 2)).rejects.toThrow(TypeError); // P down, token held
+      expect(await settle(read(route, 3))).toBe(200); // X
+      down.exchangeDown = true;
+      await expect(read(route, 4)).rejects.toThrow(TypeError); // X down: back to P
+      vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => ''); // signed out since
+      await expect(read(route, 5)).rejects.toThrow(TypeError); // P down again
+      down.publicDown = false;
+      expect(await within(2_000, settle(read(route, 6)))).toBe(200);
+      expect(sent.map((s) => routeOf(s.url))).toEqual(['D', 'P', 'X', 'X', 'P', 'P']);
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+
+  it('signed out: a second public-proxy outage after recovery is visible again', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => '');
+    const state = { publicDown: true };
+    const { raw } = browser(state);
+    const failures: string[] = [];
+    const route = signedOut(raw, failures);
+    try {
+      await settle(read(route, 1));
+      await settle(read(route, 2)); // outage 1: notice
+      state.publicDown = false;
+      for (let r = 3; r <= 5; r++) expect(await settle(read(route, r))).toBe(200);
+      state.publicDown = true;
+      await settle(read(route, 6)); // outage 2
+      expect(bothRoutesNotices(failures)).toHaveLength(2); // head: expected [ Array(1) ] to have a length of 2 but got 1
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
 });
