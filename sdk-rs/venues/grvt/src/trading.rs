@@ -1204,7 +1204,23 @@ impl Grvt {
                     if !seen.insert(id.clone()) {
                         continue;
                     }
-                    let order = cx.store.order(&id).ok_or("Unknown GRVT order to cancel")?;
+                    let stand_in;
+                    let order = match cx.store.order(&id).or_else(|| cx.store.lost_order(&id)) {
+                        Some(order) => order,
+                        // A row the store lost may still rest. GRVT cancels by its own
+                        // order id or our client id alone, with no symbol to get wrong.
+                        None if matches!(native_identity(&id), Ok(Some(_)))
+                            || valid_client(&id) =>
+                        {
+                            stand_in = CancelOrderRef {
+                                id: id.clone(),
+                                symbol: String::new(),
+                            }
+                            .limit_stand_in();
+                            &stand_in
+                        }
+                        None => return Err("Unknown GRVT order to cancel".into()),
+                    };
                     if terminal(order.status) {
                         continue;
                     }

@@ -41,6 +41,9 @@ struct AlgoVenue {
     hold_placements: bool,
 }
 impl Venue for AlgoVenue {
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities::BASE
     }

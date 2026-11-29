@@ -68,7 +68,13 @@ import type { FailedPrivateReadKind } from './startupDiagnostics';
 
 import { DEFAULT_COMMAND_TIMEOUT_MS, EngineHost, ExchangeError, nativeTransport } from '@tealstreet/safe-cex-wasm/host';
 import { Frame, LOADED_FLAG, TICKER_FIELDS } from '@tealstreet/safe-cex-wasm/wire';
-import { engineEventClassified, isErrorReported, markErrorReported } from '../../commandOutcome';
+import {
+  classifiedError,
+  engineEventClassified,
+  isErrorReported,
+  isTransportFailure,
+  markErrorReported,
+} from '../../commandOutcome';
 import { exchangeMetadata, getExchangeMetadata } from '../../exchangeMetadata';
 import { copyHistoryCompleteness, withHistoryCompleteness } from '../../historyCompleteness';
 import { mapBitunixPositionHistory } from '../../journal/bitunix.position-adapter';
@@ -466,10 +472,36 @@ const rowsFromAccountFrame = (method: string, result: unknown, symbols: unknown)
 const MULTI_COMMAND_WAIT_FACTOR = 5;
 /** Engine ops safe to delay until the engine exists; anything unlisted is treated as a write. */
 const COLD_START_READS = /^(fetch|find|refresh)/;
+/**
+ * Reads whose transport failure is reported with a `transient_read_op` tag, for the host
+ * sink to demote (EGZ). A closed list: any other op, or a refusal with no op, is untagged.
+ */
+const TRANSIENT_READ_OPS: ReadonlySet<string> = new Set([
+  'fetchCandles',
+  'fetchFills',
+  'fetchOrderHistory',
+  'fetchIncome',
+  'fetchClosedPositions',
+  'fetchClosedPnl',
+  'fetchBalanceInfo',
+  'fetchAccountGreeks',
+  'fetchOptionChain',
+  'fetchOptionExpiries',
+  'refreshMarkets',
+]);
 /** How long a write may queue for startup; it must not outlive its caller's wait. */
+// Same text as the native V1_ROUTE_RETIRED refusal: Aster serves no V1 order routes.
+const ASTER_V1_RETIRED =
+  'Aster no longer serves V1 API key order routes: create an Aster V3 API wallet key and update this account';
 const STARTUP_WRITE_WAIT_MS = 30_000;
 /** How long a worker read may wait while the account loads, matching the write refusal. */
 const STARTUP_READ_WAIT_MS = 30_000;
+/** Static texts: web Sentry grouping keys on them, one issue per venue (TEALSTREET-NEXT-EGH). */
+export const PAGE_MARKETS_LOADING = 'Not sent: market details are still loading. Try again in a moment.';
+export const PAGE_MARKETS_MISSING =
+  "Market details did not load, so orders can't be sent. Reconnect the account to try again.";
+/** After a write is refused for them, how long page markets may still arrive before that is an error. */
+const PAGE_MARKETS_GIVE_UP_MS = 120_000;
 const WORKER_CAPABILITY_RETRY_MS = 30_000;
 const WORKER_BRIDGE_WAIT_MS = 30_000;
 const WORKER_BRIDGE_POLL_MS = 25;
@@ -477,7 +509,16 @@ const WORKER_BRIDGE_POLL_MS = 25;
 const PAGE_CANDLE_MARKETS_WAIT_MS = 10_000;
 /** A source still without markets this long after construction is stuck, not slow: rebuild it. */
 const PAGE_CANDLE_MARKETS_STUCK_MS = 60_000;
-const PAGE_CANDLE_COMMAND_TIMEOUT_MS = 20_000;
+/**
+ * Outlasts the engine's 20 s candle request budget, which starts at issuance: an equal wait always
+ * fired first and replaced the engine's timeout, naming the request stage, with a bare one (ED8).
+ */
+const PAGE_CANDLE_COMMAND_TIMEOUT_MS = 25_000;
+/**
+ * Consecutive candle read timeouts after which a source with markets is wedged, not slow: one is a
+ * slow venue; a run of them kept one shared source failing every read for hours (ECB/ED8).
+ */
+const PAGE_CANDLE_WEDGED_TIMEOUTS = 2;
 /** One page candle source per realm and venue configuration, shared by every mirror (AGT-299). */
 const pageCandleSources = new PageCandleSources<RustEngineExchange>();
 /** Disposes the realm's shared page candle sources at once, including lingering ones. */
@@ -747,6 +788,8 @@ export class RustEngineExchange extends BaseExchange {
   readonly frameFedReady: Promise<boolean>;
   private frameFed = false;
   private pageMarketsLoaded = false;
+  /** When a write was first refused for missing page markets; cleared once they arrive. */
+  private pageMarketsLateSince?: number;
   private frameFedSettled = false;
   private pageWriteSupported?: boolean;
   private frameFedEngine = false;
@@ -2199,21 +2242,44 @@ export class RustEngineExchange extends BaseExchange {
         if (failure || this.isDisposed) finish(failure ?? new Error('Exchange disposed during page market load'));
         else if (this.pageMarketsLoaded) finish();
       };
-      const message = 'Market details timed out while loading';
-      const timeout = setTimeout(
-        () =>
-          finish(
-            new ExchangeError(message, {
-              message,
-              kind: 'timeout',
-              outcome: 'notSent',
-            }),
-          ),
-        this.startupWriteWaitMs,
-      );
+      const message = PAGE_MARKETS_LOADING;
+      const timeout = setTimeout(() => {
+        this.watchLatePageMarkets();
+        finish(new ExchangeError(message, { message, kind: 'timeout', outcome: 'notSent' }));
+      }, this.startupWriteWaitMs);
       this.startupWaiters.add(wake);
       wake();
     });
+
+  /**
+   * The refused write is never resent; this only tells the user when trading works again.
+   * Markets still missing after the give-up bound are reported once as an error.
+   */
+  private watchLatePageMarkets = () => {
+    if (this.pageMarketsLateSince !== undefined) return;
+    const since = Date.now();
+    this.pageMarketsLateSince = since;
+    const stop = () => {
+      clearTimeout(giveUp);
+      this.startupWaiters.delete(wake);
+      this.pageMarketsLateSince = undefined;
+    };
+    const wake = () => {
+      // An engine failure or disposal already reports itself.
+      if (this.isDisposed || this.engineFailure || this.startupFailure) stop();
+      else if (this.pageMarketsLoaded) {
+        stop();
+        const seconds = Math.round((Date.now() - since) / 1000);
+        this.log(`${this.name} market details loaded ${seconds}s late; orders can be sent again.`, LogSeverity.Info);
+      }
+    };
+    // Fires at most once: the watch stays open until the markets arrive.
+    const giveUp = setTimeout(() => {
+      const message = PAGE_MARKETS_MISSING;
+      this.reportCommandError(new ExchangeError(message, { message, kind: 'timeout', outcome: 'notSent' }));
+    }, PAGE_MARKETS_GIVE_UP_MS);
+    this.startupWaiters.add(wake);
+  };
 
   /** A mirror can be used before its host wires `callMethod`; calls wait for that bridge. */
   private untilWorkerBridge = async (assertCurrent?: () => void): Promise<() => boolean> => {
@@ -2916,6 +2982,9 @@ export class RustEngineExchange extends BaseExchange {
 
   /** Valid once the account's balance loads; the engine's first error says why not. */
   validateAccount = (): Promise<ValidateAccountResult> => {
+    if (deriveSignerSetupMapping(this.name) === 'asterdex' && !this.isPublicDataOnly && this.asterApiVersion === 'v1') {
+      return Promise.resolve({ error: ASTER_V1_RETIRED, kind: 'authInvalid' });
+    }
     if (this.bridgeConstruction.apiKeyIndexRequired) {
       const index = parseLighterApiKeyIndex(this.options.apiKeyIndex);
       if (index === undefined || index < 0 || index > 255) {
@@ -2981,7 +3050,8 @@ export class RustEngineExchange extends BaseExchange {
     });
   };
 
-  private reportCommandError = (error: unknown): void => {
+  /** `op` is the failed command's, when known: only a listed read is tagged transient. */
+  private reportCommandError = (error: unknown, op?: string): void => {
     // The terminal engine notification already reports all interrupted commands.
     if (this.engineFailure) {
       markErrorReported(error);
@@ -2990,7 +3060,13 @@ export class RustEngineExchange extends BaseExchange {
     if (this.isDisposed || isErrorReported(error)) return;
     markErrorReported(error);
     try {
-      this.emitAndLogError(error instanceof Error ? error : String(error));
+      const transientRead =
+        op !== undefined && TRANSIENT_READ_OPS.has(op) && isTransportFailure(classifiedError(error));
+      this.emitAndLogError(
+        error instanceof Error ? error : String(error),
+        undefined,
+        transientRead ? { transientRead, sentryTags: { transient_read_op: op } } : undefined,
+      );
     } catch {
       /* Diagnostic listeners cannot replace the original write outcome. */
     }
@@ -3047,7 +3123,7 @@ export class RustEngineExchange extends BaseExchange {
       // A history the venue cannot give (MEXC income other than funding) is no failure to show.
       const unsupportedHistory =
         PRIVATE_HISTORY_OPS.has(command.op) && error instanceof ExchangeError && error.kind === 'unsupported';
-      if (report && !callerReports && !unsupportedHistory) this.reportCommandError(error);
+      if (report && !callerReports && !unsupportedHistory) this.reportCommandError(error, command.op);
       throw error;
     }
   };
@@ -3854,16 +3930,18 @@ export class RustEngineExchange extends BaseExchange {
 
   private candleSourceLease?: PageCandleLease<RustEngineExchange>;
   private readonly constructedAt = Date.now();
+  private candleReadTimeouts = 0;
 
   /**
-   * A source that failed to start or died cannot serve a later read; one whose markets are only
-   * slow (a big catalogue, a tunnel round trip, an instruments 429) keeps loading for the next read.
+   * A source that failed to start, died or keeps timing out cannot serve a later read; one whose
+   * markets are only slow (a big catalogue, a tunnel round trip, an instruments 429) keeps loading.
    */
   private get candleSourceBroken(): boolean {
     return Boolean(
       this.isDisposed ||
       this.engineFailure ||
       this.startupFailure ||
+      this.candleReadTimeouts >= PAGE_CANDLE_WEDGED_TIMEOUTS ||
       (!(this.nativeLoaded & LOADED_FLAG.MARKETS) && Date.now() - this.constructedAt >= PAGE_CANDLE_MARKETS_STUCK_MS),
     );
   }
@@ -3889,9 +3967,18 @@ export class RustEngineExchange extends BaseExchange {
     }
     try {
       const candles = await source.fetchOHLCV(opts);
+      // A soft-shape venue (OKX) answers a timed-out read with []: that read was not answered.
+      if ((candles as { commandError?: { kind?: string } }).commandError?.kind === 'timeout') {
+        source.candleReadTimeouts += 1;
+        lease.failed(source, source.candleSourceBroken);
+        return candles;
+      }
+      source.candleReadTimeouts = 0;
       lease.succeeded();
       return candles;
     } catch (error) {
+      const { kind, code } = (error ?? {}) as { kind?: unknown; code?: unknown };
+      if (kind === 'timeout' || code === 'COMMAND_TIMEOUT') source.candleReadTimeouts += 1;
       lease.failed(source, source.candleSourceBroken);
       throw error;
     }

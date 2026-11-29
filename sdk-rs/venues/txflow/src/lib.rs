@@ -746,6 +746,10 @@ impl Venue for TxFlow {
         Some(unknown_outcome::engine_unknown_telemetry)
     }
 
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn http_plans() -> bool {
         true
     }

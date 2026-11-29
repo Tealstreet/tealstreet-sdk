@@ -1905,14 +1905,22 @@ impl Trading {
         }
         let market = cx.store.market(&o.symbol).ok_or("Market not found")?;
         if matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit) {
-            if amount.is_some()
-                || !matches!(
-                    meta.native_kind.as_str(),
-                    "STOP_MARKET" | "TAKE_PROFIT_MARKET" | "TRIGGER_MARKET"
-                )
-            {
+            if amount.is_some() {
                 return Err(
-                    "Trigger amendment supports only reconciled STOP/TP price changes".into(),
+                    "BingX changes only the trigger price of a stop-loss or take-profit order"
+                        .into(),
+                );
+            }
+            // STOP, TAKE_PROFIT and TRIGGER_LIMIT carry a limit price beside the
+            // trigger and are only ever placed on BingX itself; a drag cannot say
+            // which price it means, so they stay where they are (TEALSTREET-NEXT-EJ9).
+            if !matches!(
+                meta.native_kind.as_str(),
+                "STOP_MARKET" | "TAKE_PROFIT_MARKET" | "TRIGGER_MARKET"
+            ) {
+                return Err(
+                    "BingX can't move a limit stop-loss or take-profit order. Cancel it and place it again."
+                        .into(),
                 );
             }
             let next = num::adjust(positive(price, "Trigger price")?, market.precision.price);

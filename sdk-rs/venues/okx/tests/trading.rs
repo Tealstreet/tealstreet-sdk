@@ -3303,3 +3303,44 @@ fn a_stop_entry_with_attached_legs_is_refused_before_any_write() {
             .any(|a| matches!(a, Action::Http(r) if r.url.contains("order-algo")))
     );
 }
+
+/// OKX plans no by-symbol cancel. One sent anyway (a lost row from an algo) must be
+/// refused before it takes the order lock, or the user's own cancel-all on that
+/// symbol is refused as "already in flight" until the engine restarts (#3850).
+#[test]
+fn an_unplanned_by_symbol_cancel_is_refused_and_leaves_cancel_all_working() {
+    let mut e = trading_engine();
+    e.handle(
+        1.0,
+        Event::Command(Command::CancelOrdersWithSymbols {
+            command: 5,
+            orders: vec![safe_cex_engine::model::CancelOrderRef {
+                id: "lost".into(),
+                symbol: "BTCUSDT".into(),
+            }],
+        }),
+    );
+    let out = prepared(&mut e, 1.0);
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 5, .. }))),
+        "the by-symbol cancel must be answered, not dropped: {out:?}"
+    );
+    for (command, at) in [(6, 2.0), (7, 130.0)] {
+        e.handle(
+            at,
+            Event::Command(Command::CancelSymbolOrders {
+                command,
+                symbol: "BTCUSDT".into(),
+            }),
+        );
+        let out = prepared(&mut e, at);
+        assert!(
+            !out.iter().any(|a| matches!(
+                a,
+                Action::Notice(Notice::CommandFailed { command: c, .. }) if *c == command
+            )),
+            "cancel-all {command} must not be refused: {out:?}"
+        );
+    }
+}

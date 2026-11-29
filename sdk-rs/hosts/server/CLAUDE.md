@@ -47,12 +47,27 @@ The optional `activeTickerSymbols` init field and `set-active-ticker-symbols` op
 Connection-local ticker selection. A selected table renumbers rows, so every
 selection change must re-send a full `TICKERS`, never deltas against old rows.
 
+Selections also retain every non-flat position and nonterminal order on the
+server, independently of the client's list. A changed live financial reference set
+publishes its catalogue and old/new ticker union before private rows, then drops
+old references afterward. Private sections keep their source bytes and order;
+ordinary financial changes with the same references keep public pacing. Unknown
+financial revisions cannot prove a selection and use existing snapshot recovery.
+
 ## Sentry owner identity
 
 The native Sentry allowlist and captured authentication-subject contract live in
 `DESIGN.md` under native error capture. Diagnostic ownership is separate from
 journal labels and never supplies account or IO authority. Only the trusted
 report capture supplies identity; event extras and SDK scopes are untrusted.
+
+## Transport failure grouping
+
+Native transport reports group in Sentry by kind + route mode (or socket host) +
+closed `cause`, never by venue host, URL or error text; see DESIGN.md under native
+error capture. A new transport error wording falls into `other` until
+`safe_cex_native::transport::{request_cause, open_cause}` names it: add a class
+there, never error text to the fingerprint. Only `proxy_auth` is an error level.
 
 ## Router lease-fence diagnostics
 
@@ -512,6 +527,12 @@ ordersCount}`) is `TwapEffect::Ended`: every slice handed off, or the user's
 page reads a normal finish as a lost TWAP (AGT-58). A halt on an unknown outcome
 (`twap:outcome` tells it) and an account disposal (`terminate_all`) send none:
 a disposal must never read as a normal end.
+With "Limit orders" slices, `completed` arrives one slice interval after the
+last slice's placement settles, once cancels for its unfilled slices have been
+requested. The stated duration is the target: a late placement answer delays
+completion by the same amount, and if every slice fills first it completes then. It does not prove none still rests: those cancels settle
+afterwards, and a failed one is reported on its own (`algos/twap/README.md` →
+"Limit slices end with their TWAP").
 
 ## Classified admission refusals
 

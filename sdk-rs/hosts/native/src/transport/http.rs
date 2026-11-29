@@ -1,5 +1,6 @@
 //! Preparation and final handoff for the existing native HTTP executor.
 use super::NetworkTransport;
+use super::egress_bans::{self, Ban, Egress, Table};
 use crate::how_pool::HowConnection;
 use crate::routing::{HttpRoute, HttpRouteMode, http_packet, insert_header};
 use crate::{Events, HostEvent};
@@ -67,6 +68,7 @@ struct Prepared {
     guard: Option<super::IoGuard>,
     venue: Option<std::sync::Arc<str>>,
     report_user: Option<crate::report::ReportUser>,
+    bans: &'static Table,
 }
 impl fmt::Debug for Prepared {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -91,13 +93,50 @@ struct Bound {
     proxied: bool,
     /// Venue host and the way it went, for a transport failure's log line; never a URL.
     route: String,
+    route_mode: &'static str,
+    /// Where a direct Binance send leaves from, for the bans shared across accounts.
+    egress: Option<Egress>,
+    read: bool,
+    /// False for `/sapi/`, whose limits are per UID: its refusals hold nobody else.
+    arms: bool,
+    bans: &'static Table,
     guard: Option<super::IoGuard>,
     venue: Option<std::sync::Arc<str>>,
     report_user: Option<crate::report::ReportUser>,
 }
 
-/// `api.venue.com direct`, `api.venue.com via proxy.host` or `api.venue.com via HTTP tunnel`.
-fn route_label(origin: &str, packet: &Packet) -> String {
+/// The venue and, when it differs, the proxy a direct Binance send goes to. A
+/// tunnelled send has none: the tunnel applies its own ban policy. Only Binance's
+/// refusal shape is known to be IP-wide.
+fn egress(origin: &str, packet: &Packet, venue: Option<&str>) -> Option<Egress> {
+    let Packet::Direct(_, request) = packet else {
+        return None;
+    };
+    let origin_url = reqwest::Url::parse(origin).ok()?;
+    let binance_host = origin_url
+        .host_str()
+        .is_some_and(|host| host == "binance.com" || host.ends_with(".binance.com"));
+    if !(binance_host || venue.is_some_and(|venue| venue.starts_with("binance"))) {
+        return None;
+    }
+    let authority = |url: &reqwest::Url| {
+        Some(format!(
+            "{}:{}",
+            url.host_str()?,
+            url.port_or_known_default()?
+        ))
+    };
+    let venue = authority(&origin_url)?;
+    let sent = authority(request.url())?;
+    Some(Egress {
+        via: (sent != venue).then_some(sent),
+        venue,
+    })
+}
+
+/// `api.venue.com direct`, `api.venue.com via proxy.host` or `api.venue.com via HTTP tunnel`,
+/// with its mode (`direct`, `proxy` or `tunnel`) for a stable Sentry fingerprint.
+fn route_label(origin: &str, packet: &Packet) -> (String, &'static str) {
     let host = |url: &str| {
         reqwest::Url::parse(url)
             .ok()
@@ -106,10 +145,10 @@ fn route_label(origin: &str, packet: &Packet) -> String {
     };
     let venue = host(origin);
     match packet {
-        Packet::How(..) => format!("{venue} via HTTP tunnel"),
+        Packet::How(..) => (format!("{venue} via HTTP tunnel"), "tunnel"),
         Packet::Direct(_, request) => match request.url().host_str() {
-            Some(sent) if sent != venue => format!("{venue} via {sent}"),
-            _ => format!("{venue} direct"),
+            Some(sent) if sent != venue => (format!("{venue} via {sent}"), "proxy"),
+            _ => (format!("{venue} direct"), "direct"),
         },
     }
 }
@@ -146,6 +185,7 @@ pub(super) fn prepare(
     let guard = transport.io_guard.clone();
     let venue = transport.venue.clone();
     let report_user = transport.report_user.clone();
+    let bans = transport.bans;
     let started = Instant::now();
     let class = class.unwrap_or_else(|| RequestClass::legacy(request.method, &request.url));
     let budget_ms = class.timeout_ms(request.timeout_ms);
@@ -246,6 +286,7 @@ pub(super) fn prepare(
                 guard,
                 venue,
                 report_user,
+                bans,
             }) as Box<dyn PreparedHttp>)
         };
         tokio::time::timeout_at(deadline, operation)
@@ -349,7 +390,10 @@ impl PreparedHttp for Prepared {
                 ),
             )
         };
-        let route = route_label(&self.origin, &packet);
+        let (route, route_mode) = route_label(&self.origin, &packet);
+        let egress = egress(&self.origin, &packet, self.venue.as_deref());
+        let arms =
+            reqwest::Url::parse(&self.origin).is_ok_and(|url| !url.path().starts_with("/sapi/"));
         Ok(Box::new(Bound {
             started: self.started,
             class: self.class,
@@ -359,6 +403,11 @@ impl PreparedHttp for Prepared {
             packet,
             proxied,
             route,
+            route_mode,
+            egress,
+            read: self.method == Method::Get,
+            arms,
+            bans: self.bans,
             guard: self.guard.clone(),
             venue: self.venue.clone(),
             report_user: self.report_user.clone(),
@@ -381,10 +430,26 @@ impl BoundHttp for Bound {
             packet,
             proxied,
             route,
+            route_mode,
+            egress,
+            read,
+            arms,
+            bans,
             guard,
             venue,
             report_user,
         } = *self;
+        // A read into an egress the venue has banned is answered here, never sent;
+        // writes always go, so nothing the venue might still accept is refused. Expired
+        // IO authority still fails as itself, below.
+        if read
+            && super::io_allowed(&guard)
+            && let Some(ban) = egress
+                .as_ref()
+                .and_then(|egress| bans.held(egress, egress_bans::now_ms()))
+        {
+            return tokio::spawn(async move { answer_held(request, &ban, &events) }).abort_handle();
+        }
         let started = Instant::now();
         // These are the last controllable transport API calls. Route/token/HOW
         // preparation and packet validation have all finished before this point.
@@ -395,7 +460,14 @@ impl BoundHttp for Bound {
             }
             match packet {
                 Packet::Direct(http, packet) => {
-                    direct_response(http.execute(*packet), request, response_events, proxied).await
+                    direct_response(
+                        http.execute(*packet),
+                        request,
+                        response_events,
+                        proxied,
+                        egress.filter(|_| arms).map(|egress| (egress, bans)),
+                    )
+                    .await
                 }
                 Packet::How(tunnel, packet) => {
                     tunnel
@@ -420,6 +492,8 @@ impl BoundHttp for Bound {
             };
             super::log_request_failure(
                 &route,
+                route_mode,
+                class.as_str(),
                 &format!(
                     "{error} ({})",
                     class.diagnostic(budget_ms, request_started.elapsed().as_millis())
@@ -432,6 +506,37 @@ impl BoundHttp for Bound {
         })
         .abort_handle()
     }
+}
+
+fn header_lines(response: &reqwest::Response) -> String {
+    response
+        .headers()
+        .iter()
+        .filter_map(|(name, value)| Some(format!("{name}: {}", value.to_str().ok()?)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn emit_buffered(events: &Events, request: RequestId, status: u16, headers: String, body: &[u8]) {
+    let _ = events.send(HostEvent::HttpStart {
+        request,
+        status,
+        headers,
+    });
+    for piece in body.chunks(16 * 1024) {
+        let _ = events.send(HostEvent::HttpChunk(request, piece.to_vec()));
+    }
+    let _ = events.send(HostEvent::HttpEnd(request));
+}
+
+/// The venue's own refusal, so its rate-limit handling runs unchanged, with the
+/// seconds left as Retry-After and a marker that nothing was sent.
+fn answer_held(request: RequestId, ban: &Ban, events: &Events) {
+    let left = ((ban.until_ms - egress_bans::now_ms()) / 1_000.0)
+        .ceil()
+        .max(1.0);
+    let headers = format!("retry-after: {left}\nx-tealstreet-egress-hold: 1");
+    emit_buffered(events, request, ban.status, headers, ban.body.as_bytes());
 }
 
 const PROXY_AUTHORIZATION_MISSING: &str =
@@ -451,20 +556,47 @@ async fn direct_response(
     request: RequestId,
     events: Events,
     proxied: bool,
+    egress: Option<(Egress, &'static Table)>,
 ) -> Result<(), String> {
     let response = response
         .await
         .map_err(|error| error.without_url().to_string())?;
+    let status = response.status().as_u16();
+    if let Some((egress, bans)) = egress.filter(|_| matches!(status, 418 | 429)) {
+        let headers = header_lines(&response);
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let body = response
+            .bytes()
+            .await
+            .map_err(|error| error.without_url().to_string())?;
+        let text = String::from_utf8_lossy(&body);
+        let now = egress_bans::now_ms();
+        if let Some((ip, until_ms)) = egress_bans::parse(status, &text, retry_after.as_deref(), now)
+        {
+            let named = ip.clone();
+            // One line per new or longer ban, not per refusal: a held fleet node
+            // answers every read that lands on it.
+            if bans.record(&egress, ip, Ban::new(status, &text, until_ms), now) {
+                eprintln!(
+                    "venue banned egress: {} via {} ip={} for {}s",
+                    egress.venue,
+                    egress.via.as_deref().unwrap_or("this host"),
+                    named.as_deref().unwrap_or("unnamed"),
+                    ((until_ms - now) / 1_000.0).ceil()
+                );
+            }
+        }
+        emit_buffered(&events, request, status, headers, &body);
+        return Ok(());
+    }
     // The edge's 401 fails as a transport error (retried by the venue's read
     // policy), never as a 401 the venue would classify as a refused key.
-    if proxied && response.status().as_u16() == 401 {
-        let status = response.status().as_u16();
-        let headers = response
-            .headers()
-            .iter()
-            .filter_map(|(name, value)| Some(format!("{name}: {}", value.to_str().ok()?)))
-            .collect::<Vec<_>>()
-            .join("\n");
+    if proxied && status == 401 {
+        let headers = header_lines(&response);
         let body = response
             .bytes()
             .await
@@ -476,26 +608,13 @@ async fn direct_response(
                 text.trim()
             ));
         }
-        let _ = events.send(HostEvent::HttpStart {
-            request,
-            status,
-            headers,
-        });
-        for piece in body.chunks(16 * 1024) {
-            let _ = events.send(HostEvent::HttpChunk(request, piece.to_vec()));
-        }
-        let _ = events.send(HostEvent::HttpEnd(request));
+        emit_buffered(&events, request, status, headers, &body);
         return Ok(());
     }
-    let headers = response
-        .headers()
-        .iter()
-        .filter_map(|(name, value)| Some(format!("{name}: {}", value.to_str().ok()?)))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let headers = header_lines(&response);
     let _ = events.send(HostEvent::HttpStart {
         request,
-        status: response.status().as_u16(),
+        status,
         headers,
     });
     let mut body = response.bytes_stream();
@@ -525,7 +644,7 @@ mod tests {
                 "https://api.bitget.com",
                 &Packet::Direct(client.clone(), Box::new(direct.unwrap()))
             ),
-            "api.bitget.com direct"
+            ("api.bitget.com direct".to_owned(), "direct")
         );
         let proxied = client
             .get("https://proxy-jp.example/https://api.bitget.com/api/v2/mix/market/contracts?token=t")
@@ -536,7 +655,7 @@ mod tests {
                 "https://api.bitget.com",
                 &Packet::Direct(client, Box::new(proxied))
             ),
-            "api.bitget.com via proxy-jp.example"
+            ("api.bitget.com via proxy-jp.example".to_owned(), "proxy")
         );
     }
     use std::sync::Arc;
@@ -1035,5 +1154,292 @@ mod tests {
         let bound = prepared.bind(packet).unwrap();
         assert!(!format!("{bound:?}").contains("sentinel"));
         assert!(!format!("{bound:?}").contains("venue.invalid"));
+    }
+
+    /// Dispatches `packet` and collects its events up to its end or failure.
+    async fn exchange(transport: &NetworkTransport, packet: HttpRequest) -> Vec<HostEvent> {
+        let bound = transport
+            .prepare_http(packet.clone(), RoutingIntent::Primary)
+            .await
+            .unwrap()
+            .bind(packet)
+            .unwrap();
+        let (events, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        bound.dispatch(events);
+        let mut seen = Vec::new();
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_secs(3), replies.recv()).await
+        {
+            let last = matches!(event, HostEvent::HttpEnd(_) | HostEvent::HttpFailed(..));
+            seen.push(event);
+            if last {
+                break;
+            }
+        }
+        seen
+    }
+
+    /// Answers one connection per reply, in order, returning each request head.
+    async fn answer_each(
+        replies: Vec<(&'static str, &'static str, String)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut heads = Vec::new();
+            for (status, headers, body) in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                while !bytes.windows(4).any(|b| b == b"\r\n\r\n") {
+                    let mut next = [0; 1024];
+                    let n = socket.read(&mut next).await.unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&next[..n]);
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                heads.push(String::from_utf8(bytes).unwrap());
+            }
+            heads
+        });
+        (origin, server)
+    }
+
+    fn table() -> &'static Table {
+        Box::leak(Box::default())
+    }
+
+    fn get(url: &str) -> HttpRequest {
+        HttpRequest {
+            method: Method::Get,
+            ..request(url)
+        }
+    }
+
+    fn banned(ip: &str, until: f64) -> String {
+        format!(
+            r#"{{"code":-1003,"msg":"Way too many requests; IP({ip}) banned until {until}. Please use the websocket for live updates to avoid bans."}}"#
+        )
+    }
+
+    fn held_status(events: &[HostEvent]) -> Option<u16> {
+        match events.first() {
+            Some(HostEvent::HttpStart {
+                status, headers, ..
+            }) if headers.contains("x-tealstreet-egress-hold: 1") => Some(*status),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ban_on_this_hosts_ip_holds_every_accounts_reads_but_never_writes() {
+        let bans = table();
+        let account = || {
+            NetworkTransport::new()
+                .with_venue("binance")
+                .with_bans(bans)
+        };
+        let body = banned("203.0.113.9", egress_bans::now_ms() + 5_000.0);
+        let (origin, server) = answer_each(vec![("418 I'm a teapot", "", body.clone())]).await;
+        let url = format!("{origin}/fapi/v1/klines");
+        let first = exchange(&account(), get(&url)).await;
+        assert!(
+            matches!(first[0], HostEvent::HttpStart { status: 418, .. }),
+            "{first:?}"
+        );
+        server.await.unwrap();
+
+        // Another account on this host: the venue is not asked again (its only
+        // connection is spent, so a send would fail), it gets the same refusal.
+        let other = account();
+        let held = exchange(&other, get(&url)).await;
+        let HostEvent::HttpStart {
+            status, headers, ..
+        } = &held[0]
+        else {
+            panic!("{held:?}")
+        };
+        assert_eq!(*status, 418);
+        assert!(headers.contains("x-tealstreet-egress-hold: 1"), "{headers}");
+        let left: f64 = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("retry-after: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1.0..=5.0).contains(&left), "{left}");
+        assert!(matches!(&held[1], HostEvent::HttpChunk(_, bytes) if bytes == body.as_bytes()));
+        assert!(matches!(held[2], HostEvent::HttpEnd(_)));
+
+        // A write is always sent: here it reaches the closed listener and fails.
+        let write = exchange(&other, request(&url)).await;
+        assert!(
+            matches!(write.last(), Some(HostEvent::HttpFailed(..))),
+            "{write:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_venues_418_records_no_ban() {
+        // The shared table is Binance's alone: a 418 or an IP-naming body from any other
+        // venue belongs to that venue's own engine and must not hold anyone's reads.
+        let bans = table();
+        let account = || NetworkTransport::new().with_venue("bybit").with_bans(bans);
+        let body = banned("203.0.113.9", egress_bans::now_ms() + 60_000.0);
+        let (origin, server) = answer_each(vec![
+            ("418 I'm a teapot", "Retry-After: 30\r\n", body),
+            ("200 OK", "", "[]".into()),
+        ])
+        .await;
+        let url = format!("{origin}/v5/market/kline");
+        exchange(&account(), get(&url)).await;
+        let next = exchange(&account(), get(&url)).await;
+        assert_eq!(held_status(&next), None, "{next:?}");
+        assert!(
+            matches!(next[0], HostEvent::HttpStart { status: 200, .. }),
+            "{next:?}"
+        );
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn only_an_ip_wide_429_holds_another_accounts_read() {
+        let orders = r#"{"code":-1015,"msg":"Too many new orders; current limit is 300 orders per TEN_SECONDS."}"#;
+        let weight = r#"{"code":-1003,"msg":"Too many requests; current limit of IP(203.0.113.9) is 2400 requests per minute."}"#;
+        for (body, holds) in [(orders, false), (weight, true)] {
+            let bans = table();
+            let account = || {
+                NetworkTransport::new()
+                    .with_venue("binance")
+                    .with_bans(bans)
+            };
+            let (origin, server) = answer_each(vec![
+                ("429 Too Many Requests", "Retry-After: 30\r\n", body.into()),
+                ("200 OK", "", "[]".into()),
+            ])
+            .await;
+            let url = format!("{origin}/fapi/v1/klines");
+            exchange(&account(), get(&url)).await;
+            let next = exchange(&account(), get(&url)).await;
+            assert_eq!(held_status(&next), holds.then_some(429), "{body}: {next:?}");
+            if holds {
+                server.abort();
+            } else {
+                assert_eq!(server.await.unwrap().len(), 2);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sapi_limit_is_one_uid_and_holds_no_other_read() {
+        let bans = table();
+        let account = || {
+            NetworkTransport::new()
+                .with_venue("binance")
+                .with_bans(bans)
+        };
+        let uid = r#"{"code":-1003,"msg":"Too many requests; current limit of IP(203.0.113.9) UID is 180000 request weight per 1 MINUTE."}"#;
+        let (origin, server) = answer_each(vec![
+            ("429 Too Many Requests", "Retry-After: 30\r\n", uid.into()),
+            ("200 OK", "", "[]".into()),
+        ])
+        .await;
+        exchange(
+            &account(),
+            get(&format!("{origin}/sapi/v1/capital/config/getall")),
+        )
+        .await;
+        let next = exchange(&account(), get(&format!("{origin}/api/v3/klines"))).await;
+        assert_eq!(held_status(&next), None, "{next:?}");
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_held_read_with_expired_io_authority_fails_as_that() {
+        let bans = table();
+        let body = banned("203.0.113.9", egress_bans::now_ms() + 5_000.0);
+        let (origin, server) = answer_each(vec![("418 I'm a teapot", "", body)]).await;
+        let url = format!("{origin}/fapi/v1/klines");
+        exchange(
+            &NetworkTransport::new()
+                .with_venue("binance")
+                .with_bans(bans),
+            get(&url),
+        )
+        .await;
+        server.await.unwrap();
+        let allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let gate = allowed.clone();
+        let account = NetworkTransport::new()
+            .with_venue("binance")
+            .with_bans(bans)
+            .with_io_guard(Arc::new(move || {
+                gate.load(std::sync::atomic::Ordering::Acquire)
+            }));
+        let packet = get(&url);
+        let bound = account
+            .prepare_http(packet.clone(), RoutingIntent::Primary)
+            .await
+            .unwrap()
+            .bind(packet)
+            .unwrap();
+        allowed.store(false, std::sync::atomic::Ordering::Release);
+        let (events, mut replies) = tokio::sync::mpsc::unbounded_channel();
+        bound.dispatch(events);
+        let failure = tokio::time::timeout(Duration::from_secs(2), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(failure, HostEvent::HttpFailed(_, ref text) if text == "account IO authority expired"),
+            "{failure:?}"
+        );
+    }
+
+    /// Hosted Binance goes through the fleet's prefix route: one node's ban is that
+    /// node's own, and only several named nodes refusing hold the pool's reads.
+    #[tokio::test]
+    async fn a_fleet_pool_holds_only_once_several_named_nodes_refuse() {
+        let until = egress_bans::now_ms() + 60_000.0;
+        let (proxy, server) = answer_each(vec![
+            ("418 I'm a teapot", "", banned("10.20.0.3", until)),
+            ("200 OK", "", "[]".into()),
+            ("418 I'm a teapot", "", banned("10.20.0.4", until)),
+            ("418 I'm a teapot", "", banned("10.20.0.5", until)),
+        ])
+        .await;
+        let bans = table();
+        let account = || {
+            NetworkTransport::with_routing(
+                RoutingPlan {
+                    http: HttpRoute {
+                        prefix: format!("{proxy}/api/exchange_proxy"),
+                        ..HttpRoute::default()
+                    },
+                    ..RoutingPlan::default()
+                },
+                Arc::new(|| Box::pin(async { Ok(String::new()) })),
+            )
+            .with_bans(bans)
+        };
+        let url = "https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT";
+        let mut statuses = Vec::new();
+        for _ in 0..4 {
+            let events = exchange(&account(), get(url)).await;
+            assert_eq!(held_status(&events), None, "{events:?}");
+            statuses.push(match events[0] {
+                HostEvent::HttpStart { status, .. } => status,
+                _ => panic!("{events:?}"),
+            });
+        }
+        // One banned node: the next read went out and another node served it.
+        assert_eq!(statuses, [418, 200, 418, 418]);
+        let heads = server.await.unwrap();
+        assert!(heads[0].contains("/api/exchange_proxy/https://fapi.binance.com/fapi/v1/klines"));
+        let held = exchange(&account(), get(url)).await;
+        assert_eq!(held_status(&held), Some(418), "{held:?}");
     }
 }

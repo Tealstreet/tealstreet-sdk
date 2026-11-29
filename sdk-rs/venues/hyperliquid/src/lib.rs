@@ -1373,6 +1373,10 @@ impl Venue for Hyperliquid {
         Some(trading::engine_unknown_telemetry)
     }
 
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn managed_sockets() -> bool {
         true
     }

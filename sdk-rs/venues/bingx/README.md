@@ -26,6 +26,11 @@ REST non-POST requests use `application/json; charset=utf-8`; POST retains
 `application/json`. The same valid media type applies to Spot and API-key-only
 listen-key renewal; header normalization does not change signing or query/body bytes.
 
+Time-range fields (`startTime`/`endTime`, `startTs`/`endTs`) go out through
+`Params::time`, which floors to integer milliseconds. BingX answers 109400 ("The
+request you constructed does not meet the requirements") to a fractional value,
+and calibrated `protocol_now()` and caller-supplied bounds can both carry one.
+
 Writes are sequenced and never retried after transport failures. A refusal
 BingX makes before processing, a bad signature (100001) or a stale timestamp
 (109400 naming it), is re-signed and resent once on the initial write; later
@@ -42,6 +47,11 @@ checks normalized quantity bounds; atomic price replacement leaves its new
 notional and quantity rules to the venue. These known partial-placement cases
 retain the pre-existing behavior rather than adding a new validation gate.
 Protective put-back, restore and replacement behavior is unchanged.
+
+Only STOP_MARKET, TAKE_PROFIT_MARKET and TRIGGER_MARKET stops move. The limit
+triggers STOP, TAKE_PROFIT and TRIGGER_LIMIT (placed on BingX itself; they map to
+stop-loss/take-profit) refuse `notSent` before any request with static,
+user-facing text, as do trigger size changes. NX groups those texts as a warning.
 
 Lot allocation follows `bingx.exchange.ts:1544-1564`: take
 `ceil(amount / maxQty)` equal rounded lots, then append the rounded native

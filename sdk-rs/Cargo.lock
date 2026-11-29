@@ -4454,6 +4454,7 @@ dependencies = [
  "regex",
  "safe-cex-crypto",
  "safe-cex-engine",
+ "safe-cex-venue-lighter",
  "serde",
  "serde_json",
  "zeroize",

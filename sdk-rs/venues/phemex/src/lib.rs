@@ -469,6 +469,10 @@ impl Venue for PhemexPerpetuals {
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(unknown_outcome::engine_event)
     }
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn observe_unproven_http_response(
         &mut self,
         now: f64,

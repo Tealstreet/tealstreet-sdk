@@ -895,6 +895,10 @@ impl Venue for BitgetFutures {
         Some(telemetry::engine_unknown_outcome)
     }
 
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn http_release_veto(
         &self,
         store: &safe_cex_engine::Store,
@@ -1469,7 +1473,7 @@ impl Venue for BitgetFutures {
             } => {
                 let _ = cx.finish_http_context(&context);
                 if generation == self.account.generation {
-                    self.account_sign_failed(cx, request, &error.message);
+                    self.account_sign_failed(cx, request, error);
                     self.wake_trading(cx);
                 }
             }

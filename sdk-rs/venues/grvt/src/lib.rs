@@ -872,6 +872,10 @@ impl Venue for Grvt {
         Some(unknown_telemetry::engine)
     }
 
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn cancel_needs_stored_order(&self) -> bool {
         true
     }
