@@ -640,6 +640,8 @@ const httpTransport = (
   // Engine-clock time of the last public-proxy failure; the notice episode ends after a quiet window.
   let publicProxyFailedAt = -Infinity;
   let exchangeProxyToken = false;
+  // Only the newest probe writes the token, so a slower older probe cannot overwrite it.
+  let proxyTokenProbes = 0;
   let directProxyRouting: ResolvedRouting | undefined;
   const directFailoverEligible = (request: Request, intent?: CredentialIntent): boolean =>
     !adapter && publicPrefix === undefined && intent === 'public' && isGet(request.method);
@@ -1332,12 +1334,15 @@ const httpTransport = (
                     const waits: Promise<unknown>[] = [];
                     if (failed) waits.push(untilAborted(failed, signal));
                     // The token decides the next read's route and whether this failure is the last one.
-                    if (publicProxyDown)
+                    // A cancelled read stops waiting for it, and its late answer changes nothing.
+                    if (publicProxyDown) {
+                      const probe = ++proxyTokenProbes;
                       waits.push(
-                        hasProxyToken().then((token) => {
-                          exchangeProxyToken = token;
+                        untilAborted(hasProxyToken(), signal).then((token) => {
+                          if (probe === proxyTokenProbes && !signal.aborted) exchangeProxyToken = token;
                         }),
                       );
+                    }
                     return waits.length ? Promise.allSettled(waits).then(report) : report();
                   });
               } catch (error) {

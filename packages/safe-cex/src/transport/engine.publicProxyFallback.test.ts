@@ -815,3 +815,80 @@ describe('direct-fetch fallback when the public proxy is down', () => {
     }
   });
 });
+
+// CodeRabbit on #3843: the token probe and cancellation, the token probe and its successors.
+describe('the proxy-token probe', () => {
+  const prepareRead = (route: ReturnType<typeof createEngineTransport>, request: number, signal?: AbortSignal) => {
+    const packet = { request, method: 'GET', url: TICKERS, headers: {}, intent: 'public' as const, signal };
+    return Promise.resolve(route.prepareHttp!(packet)).then((prepared) => () => prepared.bind(packet).dispatch());
+  };
+
+  it('a cancelled read stops waiting for its token probe', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => () => new Promise<string>(() => undefined));
+    const { raw } = browser(true);
+    const route = keyed(raw, []);
+    try {
+      await expect(read(route, 1)).rejects.toThrow(TypeError); // direct
+      const controller = new AbortController();
+      const dispatch = await prepareRead(route, 2, controller.signal);
+      const failed = settle(dispatch()); // public proxy fails; the lookup never answers
+      setTimeout(() => controller.abort(new Error('called off')), 20);
+      expect(await within(300, failed)).not.toBe('stalled'); // head: 'stalled' until the 1 s probe
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+
+  it('a probe that settles after its read was cancelled leaves the route alone', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => '');
+    const { raw, sent } = browser(true);
+    const route = keyed(raw, []);
+    try {
+      await expect(read(route, 1)).rejects.toThrow(TypeError); // direct
+      await expect(read(route, 2)).rejects.toThrow(TypeError); // public proxy, no token: stays on it
+      let answer!: (token: string) => void;
+      vi.mocked(bindProxyTokenLookup).mockImplementation(() => () => new Promise<string>((resolve) => (answer = resolve)));
+      const controller = new AbortController();
+      const dispatch = await prepareRead(route, 3, controller.signal);
+      const failed = settle(dispatch());
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      controller.abort(new Error('called off'));
+      await within(300, failed);
+      answer('proxy-fixture'); // the cancelled read's probe answers late
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => '');
+      const before = sent.length;
+      await within(1_000, settle(read(route, 4)));
+      expect(sent.slice(before).map((s) => routeOf(s.url))).toEqual(['P']); // head: [] (read 4 waits on the exchange proxy)
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+
+  it('an older, slower probe does not overwrite a newer probe\'s token', async () => {
+    let lookups = 0;
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => () => {
+      lookups += 1;
+      return lookups === 1
+        ? new Promise<string>((resolve) => setTimeout(() => resolve(''), 100)) // older: no token, late
+        : Promise.resolve('proxy-fixture'); // newer: the token, at once
+    });
+    const { raw, sent } = browser(true);
+    const route = keyed(raw, []);
+    try {
+      await expect(read(route, 1)).rejects.toThrow(TypeError); // direct
+      const [older, newer] = await Promise.all([prepareRead(route, 2), prepareRead(route, 3)]);
+      const olderFailed = settle(older()); // starts the first probe
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      await settle(newer()); // starts and settles the second probe
+      await olderFailed; // the first probe settles last, with no token
+      await settle(read(route, 4));
+      expect(routeOf(sent.at(-1)!.url)).toBe('X'); // head: 'P'
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+});
