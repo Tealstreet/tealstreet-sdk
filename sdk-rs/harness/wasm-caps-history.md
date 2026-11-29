@@ -2191,6 +2191,27 @@ ceiling, so its cap is `nextWasmCap` over the size that PR run 46251061864's
 | --- | ---: | ---: | ---: |
 | combined | 18193247 | 18192384 | 18203648 |
 
+## 2026-11-29 — #3877 merged with master after #3872 raises the apexomni, grvt, hyperliquid and combined caps
+
+The master merge `1e42fe6b7f4100185a2280b780dc9157d5e68818` (master
+`9c9f5a15249c836c6c391fb623d760f1247a2ac9`, with #3872) adds master's
+`unknown_outcome_telemetry` hooks to #3877's `display_name`/`order_minimum`
+venue hooks. apexomni, grvt, hyperliquid and the combined package measured above
+their ceilings; every other family stays under its cap with less than the 10 KiB
+reserve, which the master cap bot restores. Rule-17 raise per `harness/CLAUDE.md`,
+computed by `update-wasm-caps.mjs` from PR run 46258528477 (sealed source
+`e2fb0788fd5c1b75b543a3b49db36a8109e60384`), keeping only the over-cap families.
+The run's combined package was not uploaded (its replay job failed on the same
+cap), so the combined cap is `nextWasmCap` over the size its `combined consumers`
+job (141333005576) logged: `combined wasm 18217056 exceeds 18214912 bytes`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| apexomni | 2300996 | 2300928 | 2312192 |
+| grvt | 2240232 | 2239488 | 2250752 |
+| hyperliquid | 2502775 | 2501632 | 2513920 |
+| combined | 18217056 | 18214912 | 18228224 |
+
 ## 2026-11-29 — #3855 merged with #3859 and #3863 raises 24 family caps and the combined cap
 
 The master merge into #3855 (`81ea15d1`) puts the chaser's lost-row cancels and
