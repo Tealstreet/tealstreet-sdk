@@ -1000,3 +1000,79 @@ fn historical_fills_preserve_milliseconds_without_changing_dedupe_keys() {
         }
     }
 }
+
+#[test]
+fn review_a_slow_window_walk_keeps_accepted_rows_instead_of_timing_out() {
+    let base = 1_710_000_000_000.0;
+    let mut e = trading_engine();
+    e.set_log_level(safe_cex_engine::Level::Error);
+    let mut request = query(&mut e, open_window_fills(Some("BTCUSDT")));
+    let mut top = 200_000;
+    for page in 0..60 {
+        let now = base + 3_000.0 * (page as f64 + 1.0); // 3 s per OKX page
+        support::reply(&mut e, &request, &envelope(&fill_page(top, 100)), now);
+        top -= 100;
+        let out = actions(&mut e);
+        assert!(
+            !out.iter()
+                .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { .. }))),
+            "page {page}: the window failed and dropped its accepted rows"
+        );
+        if out
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { .. })))
+        {
+            assert!(history_incomplete(&out));
+            return;
+        }
+        let (timer, at) = out
+            .iter()
+            .find_map(|a| match a {
+                Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .expect("continuation");
+        e.handle(at, Event::TimerFired { timer });
+        request = prepared(&mut e, at)
+            .into_iter()
+            .find(|a| matches!(a, Action::Http(_)))
+            .unwrap();
+    }
+}
+
+#[test]
+fn review_a_archive_gets_its_own_page_budget_after_a_long_recent_walk() {
+    let base = 1_710_000_000_000.0;
+    let mut e = trading_engine();
+    e.set_log_level(safe_cex_engine::Level::Error);
+    let mut request = query(&mut e, open_window_fills(Some("BTCUSDT")));
+    let mut top = 200_000;
+    let mut now = base;
+    for _ in 0..40 {
+        now += 1_000.0;
+        support::reply(&mut e, &request, &envelope(&fill_page(top, 100)), now);
+        top -= 100;
+        request = paced_page(&mut e, 100.0, now);
+    }
+    now += 1_000.0;
+    support::reply(&mut e, &request, &envelope(&fill_page(top, 50)), now);
+    top -= 50;
+    request = prepared(&mut e, now)
+        .into_iter()
+        .find(|a| matches!(a, Action::Http(_)))
+        .expect("archive page");
+    assert!(url(&request).contains("/trade/fills-history?"));
+    for page in 0..50 {
+        now += 1_000.0;
+        support::reply(&mut e, &request, &envelope(&fill_page(top, 100)), now);
+        top -= 100;
+        if page < 49 {
+            request = paced_page(&mut e, 250.0, now);
+        }
+    }
+    let out = actions(&mut e);
+    assert!(out.iter().any(|a| matches!(a,
+        Action::Notice(Notice::Event(event))
+            if event.fields.contains(&("reason", safe_cex_engine::Value::Str("pageBudget".into())))
+    )));
+}

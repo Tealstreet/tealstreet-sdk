@@ -1832,7 +1832,7 @@ impl Venue for Okx {
             Pending::Candles { root, .. } => {
                 let _ = cx.fail_context(&root, error);
             }
-            Pending::History(read) => Self::history_sign_failed(cx, *read, error),
+            Pending::History(read) => self.history_sign_failed(cx, *read, error),
             pending => self.on_request_failed(cx, pending, &error.message),
         });
     }

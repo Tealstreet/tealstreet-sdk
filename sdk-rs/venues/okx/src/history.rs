@@ -31,6 +31,7 @@ const PAGE_CAP: usize = 50;
 const PAGE_PACING_MS: f64 = 100.0;
 /// fills-history allows 10 requests per 2 s per user; fills allows 60.
 const FILLS_ARCHIVE_PACING_MS: f64 = 250.0;
+const LEG_TIMEOUT_MS: f64 = 20_000.0;
 
 #[derive(Default)]
 pub struct HistoryState {
@@ -1266,7 +1267,9 @@ impl Okx {
                 };
                 r.endpoint = FILLS_ARCHIVE;
                 r.pages = 0;
-                self.history_request(cx, r);
+                if let Some(r) = self.within_root_wait(cx, r, 0.0) {
+                    self.history_request(cx, r);
+                }
             } else {
                 r.finish(cx);
             }
@@ -1354,16 +1357,50 @@ impl Okx {
             r.finish(cx);
             return;
         }
+        let mut r = if matches!(r.rows, Rows::Fills(_)) {
+            let Some(r) = self.within_root_wait(cx, r, pacing_ms) else {
+                return;
+            };
+            r
+        } else {
+            r
+        };
         r.after = r.oldest.take();
         let timer = cx.set_timer(pacing_ms);
         self.history.delayed.push((timer, r));
+    }
+
+    /// A later fills page must reach its own leg timeout before the root's wait
+    /// ends, so a slow walk stops `requestBudget` with its rows instead of timing out.
+    fn within_root_wait(
+        &self,
+        cx: &mut Cx<'_, Pending>,
+        mut r: Request,
+        delay_ms: f64,
+    ) -> Option<Request> {
+        if cx.now + delay_ms + LEG_TIMEOUT_MS < r.root().deadline() {
+            return Some(r);
+        }
+        if self.options.eea && r.instrument.is_none() {
+            let _ = cx.fail_context(
+                r.root(),
+                "OKX composite history ran out of request time; incomplete source",
+            );
+            return None;
+        }
+        r.completion.incomplete(
+            safe_cex_engine::history::IncompleteReason::RequestBudget,
+            "OKX history ran out of request time; older rows were not fetched",
+        );
+        r.finish(cx);
+        None
     }
 
     /// A failed page never claims absence. With accepted rows a query returns
     /// them plus one incomplete marker; with none it rejects. Lookups and EEA
     /// composite reads stay strict, as their caps and stalls are.
     pub(crate) fn history_failed(
-        &mut self,
+        &self,
         cx: &mut Cx<'_, Pending>,
         mut r: Request,
         error: impl Into<safe_cex_engine::VenueError>,
@@ -1388,12 +1425,19 @@ impl Okx {
         );
         r.finish(cx);
     }
+    /// A page that was never sent fails strictly until rows are accepted; after
+    /// that it ends the read `laterPageFailed`, as a failed later response does.
     pub(crate) fn history_sign_failed(
+        &self,
         cx: &mut Cx<'_, Pending>,
         r: Request,
         error: safe_cex_engine::VenueError,
     ) {
-        let _ = cx.fail_context(r.root(), error);
+        if r.accepted == 0 || r.is_lookup() || (self.options.eea && r.instrument.is_none()) {
+            let _ = cx.fail_context(r.root(), error);
+            return;
+        }
+        self.history_failed(cx, r, error);
     }
     pub(crate) fn retire_history(&mut self, owner: Owner) {
         self.history
@@ -1405,7 +1449,7 @@ impl Okx {
             root.leg(
                 cx,
                 ReadLegPolicy {
-                    timeout_ms: 20_000,
+                    timeout_ms: LEG_TIMEOUT_MS as u32,
                     pacing: None,
                 },
             )
@@ -1416,7 +1460,7 @@ impl Okx {
                 Policy {
                     operation: Operation::Read,
                     credential: None,
-                    timeout_ms: 20_000,
+                    timeout_ms: LEG_TIMEOUT_MS as u32,
                     pacing: None,
                     retry: RetryPolicy::Never,
                 },
@@ -1489,7 +1533,7 @@ impl Okx {
             Ok(id) if streamed && public => cx.stream_response(id, ArrayAt::EnvelopeField("data")),
             Ok(_) => {}
             Err((Pending::History(read), error)) => {
-                Self::history_sign_failed(cx, *read, error.read_venue_error())
+                self.history_sign_failed(cx, *read, error.read_venue_error())
             }
             Err(_) => unreachable!("history submission retains its pending"),
         }

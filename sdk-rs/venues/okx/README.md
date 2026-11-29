@@ -29,8 +29,9 @@ serve the same bills, so the archive continues below the recent endpoint's
 oldest one. Pages are paced 100 ms on `fills` (60 requests per 2 s) and 250 ms
 on `fills-history` (10 per 2 s). Each endpoint gets the orders axis's 50-page
 budget; a spent budget ends the window `pageBudget`, a repeated cursor
-`cursorStalled`, and a failed later page `laterPageFailed`, each keeping the
-accepted rows. A limited read still takes one page per endpoint, without a
+`cursorStalled`, and a failed or unsigned later page `laterPageFailed`. A page
+that could not reach its 20 s leg timeout inside the command wait is not sent;
+the window ends `requestBudget`. Each stop keeps the accepted rows. A limited read still takes one page per endpoint, without a
 cursor. OKX no longer reports `pageFull`.
 
 ## Execution parity
