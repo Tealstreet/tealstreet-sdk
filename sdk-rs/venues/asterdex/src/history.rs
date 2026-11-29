@@ -55,27 +55,27 @@ pub enum Request {
     Fills {
         root: Context,
         rows: Vec<Execution>,
-        invalid: bool,
+        refusal: Option<String>,
         range: Option<Box<FillWalk>>,
     },
     Orders {
         root: Context,
         rows: Vec<HistoricalOrder>,
-        invalid: bool,
+        refusal: Option<String>,
         /// A window with no limit: a full native page cannot prove coverage.
         open_window: bool,
     },
     Income {
         root: Context,
         rows: Vec<Income>,
-        invalid: bool,
+        refusal: Option<String>,
         range: Option<Box<IncomeWalk>>,
     },
     Trades {
         root: Context,
         symbol: String,
         rows: Vec<Trade>,
-        invalid: bool,
+        refusal: Option<String>,
     },
 }
 impl Request {
@@ -90,21 +90,21 @@ impl Request {
 
     pub(crate) fn reset(&mut self) {
         match self {
-            Self::Fills { rows, invalid, .. } => {
+            Self::Fills { rows, refusal, .. } => {
                 rows.clear();
-                *invalid = false
+                *refusal = None
             }
-            Self::Orders { rows, invalid, .. } => {
+            Self::Orders { rows, refusal, .. } => {
                 rows.clear();
-                *invalid = false
+                *refusal = None
             }
-            Self::Income { rows, invalid, .. } => {
+            Self::Income { rows, refusal, .. } => {
                 rows.clear();
-                *invalid = false
+                *refusal = None
             }
-            Self::Trades { rows, invalid, .. } => {
+            Self::Trades { rows, refusal, .. } => {
                 rows.clear();
-                *invalid = false
+                *refusal = None
             }
         }
     }
@@ -285,6 +285,195 @@ fn category(text: &str) -> &'static str {
         _ => "other",
     }
 }
+/// How a refused row's field must appear for its wire struct to decode.
+#[derive(Clone, Copy)]
+enum Wire {
+    Text,
+    Number,
+    Unsigned,
+    UnsignedOrText,
+    Flag,
+}
+/// `Required` fields must be present and typed; `Defaulted` ones may be absent
+/// but never null; `Nullable` ones may be absent or null.
+#[derive(Clone, Copy, PartialEq)]
+enum Presence {
+    Required,
+    Defaulted,
+    Nullable,
+}
+type Field = (&'static str, Wire, Presence);
+const FILL_FIELDS: &[Field] = &[
+    ("id", Wire::Unsigned, Presence::Required),
+    ("symbol", Wire::Text, Presence::Required),
+    ("orderId", Wire::Unsigned, Presence::Required),
+    ("price", Wire::Text, Presence::Required),
+    ("qty", Wire::Text, Presence::Required),
+    ("side", Wire::Text, Presence::Required),
+    ("time", Wire::Number, Presence::Required),
+    ("commission", Wire::Text, Presence::Nullable),
+    ("commissionAsset", Wire::Text, Presence::Nullable),
+    ("positionSide", Wire::Text, Presence::Nullable),
+    ("realizedPnl", Wire::Text, Presence::Nullable),
+    ("maker", Wire::Flag, Presence::Nullable),
+];
+const ORDER_FIELDS: &[Field] = &[
+    ("orderId", Wire::Unsigned, Presence::Required),
+    ("symbol", Wire::Text, Presence::Required),
+    ("status", Wire::Text, Presence::Required),
+    ("price", Wire::Text, Presence::Required),
+    ("origQty", Wire::Text, Presence::Required),
+    ("executedQty", Wire::Text, Presence::Required),
+    ("type", Wire::Text, Presence::Required),
+    ("side", Wire::Text, Presence::Required),
+    ("time", Wire::Number, Presence::Required),
+    ("updateTime", Wire::Number, Presence::Defaulted),
+    ("reduceOnly", Wire::Flag, Presence::Defaulted),
+    ("closePosition", Wire::Flag, Presence::Defaulted),
+    ("avgPrice", Wire::Text, Presence::Nullable),
+    ("origType", Wire::Text, Presence::Nullable),
+    ("positionSide", Wire::Text, Presence::Nullable),
+];
+const INCOME_FIELDS: &[Field] = &[
+    ("incomeType", Wire::Text, Presence::Required),
+    ("income", Wire::Text, Presence::Required),
+    ("asset", Wire::Text, Presence::Required),
+    ("time", Wire::Number, Presence::Required),
+    ("tranId", Wire::UnsignedOrText, Presence::Required),
+    ("symbol", Wire::Text, Presence::Defaulted),
+    ("tradeId", Wire::Text, Presence::Nullable),
+];
+const TRADE_FIELDS: &[Field] = &[
+    ("id", Wire::Unsigned, Presence::Required),
+    ("price", Wire::Text, Presence::Required),
+    ("qty", Wire::Text, Presence::Required),
+    ("time", Wire::Number, Presence::Required),
+    ("isBuyerMaker", Wire::Flag, Presence::Required),
+    ("quoteQty", Wire::Text, Presence::Nullable),
+];
+
+/// A JSON value's kind, decoded without keeping the value.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Null,
+    Flag,
+    Unsigned,
+    Number,
+    Text,
+    Array,
+    Object,
+}
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Null => "null",
+            Self::Flag => "a boolean",
+            Self::Unsigned | Self::Number => "a number",
+            Self::Text => "a string",
+            Self::Array => "an array",
+            Self::Object => "an object",
+        }
+    }
+}
+impl<'de> Deserialize<'de> for Kind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+        struct KindOf;
+        impl<'de> Visitor<'de> for KindOf {
+            type Value = Kind;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Kind, E> {
+                Ok(Kind::Null)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Kind, E> {
+                Ok(Kind::Flag)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Kind, E> {
+                Ok(Kind::Unsigned)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Kind, E> {
+                Ok(Kind::Number)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Kind, E> {
+                Ok(Kind::Number)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Kind, E> {
+                Ok(Kind::Text)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Kind, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Kind::Array)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Kind, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Kind::Object)
+            }
+        }
+        deserializer.deserialize_any(KindOf)
+    }
+}
+
+/// Names the first field a row that did not decode lacks or mistypes. Only
+/// field names and JSON kinds reach the text, never a row value.
+fn decode_cause(item: &str, fields: &[Field]) -> String {
+    let Ok(row) = serde_json::from_str::<HashMap<String, Kind>>(item) else {
+        return "a row is not an object".into();
+    };
+    for &(name, wire, presence) in fields {
+        let Some(&kind) = row.get(name) else {
+            if presence == Presence::Required {
+                return format!("{name} is missing");
+            }
+            continue;
+        };
+        let fits = match (wire, kind) {
+            (_, Kind::Null) => presence == Presence::Nullable,
+            (Wire::Text, kind) => kind == Kind::Text,
+            (Wire::Number, kind) => matches!(kind, Kind::Unsigned | Kind::Number),
+            (Wire::Unsigned, kind) => kind == Kind::Unsigned,
+            (Wire::UnsignedOrText, kind) => matches!(kind, Kind::Unsigned | Kind::Text),
+            (Wire::Flag, kind) => kind == Kind::Flag,
+        };
+        if !fits {
+            return format!("{name} is {}", kind.name());
+        }
+    }
+    "a row did not decode".into()
+}
+
+/// A venue enum code, or a placeholder for text that is not one.
+fn venue_code(text: &str) -> &str {
+    let code = (1..=32).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if code { text } else { "(not a venue code)" }
+}
+
+/// Why a bounded fills page cannot be walked, if any row breaks the request.
+fn range_cause(rows: &[Execution], range: &FillWalk) -> Option<String> {
+    rows.iter().find_map(|row| {
+        let cause = if row.symbol != range.symbol {
+            "a row is for another symbol"
+        } else if row.id.is_empty() {
+            "a row has no id"
+        } else if !row.time_ms.is_finite() || row.time_ms.fract() != 0.0 {
+            "a row time is not whole milliseconds"
+        } else if row.time_ms < range.window.0 || row.time_ms > range.window.1 {
+            "a row is outside the requested window"
+        } else {
+            return None;
+        };
+        Some(cause.to_owned())
+    })
+}
+
+fn malformed(axis: &str, cause: &str) -> String {
+    format!("Malformed Aster {axis} history response: {cause}")
+}
+
 fn normalize(rows: &mut [Execution]) {
     let mut indices: Vec<usize> = (0..rows.len()).collect();
     indices.sort_by(|&a, &b| {
@@ -438,7 +627,7 @@ impl AsterDex {
                     Request::Fills {
                         root,
                         rows: Vec::new(),
-                        invalid: false,
+                        refusal: None,
                         range: None,
                     },
                     true,
@@ -467,7 +656,7 @@ impl AsterDex {
                 Request::Orders {
                     root,
                     rows: Vec::new(),
-                    invalid: false,
+                    refusal: None,
                     open_window: from_ms.is_some() && limit.is_none(),
                 },
                 true,
@@ -511,7 +700,7 @@ impl AsterDex {
                     Request::Income {
                         root,
                         rows: Vec::new(),
-                        invalid: false,
+                        refusal: None,
                         range: None,
                     },
                     true,
@@ -526,7 +715,7 @@ impl AsterDex {
                     root,
                     symbol,
                     rows: Vec::new(),
-                    invalid: false,
+                    refusal: None,
                 },
                 false,
             ),
@@ -550,9 +739,9 @@ impl AsterDex {
         item: &str,
     ) {
         match request {
-            Request::Fills { rows, invalid, .. } => {
+            Request::Fills { rows, refusal, .. } if refusal.is_none() => {
                 let Ok(r) = serde_json::from_str::<UserTrade>(item) else {
-                    *invalid = true;
+                    *refusal = Some(decode_cause(item, FILL_FIELDS));
                     return;
                 };
                 // TS normalizes cumulative PnL across all native rows before
@@ -581,15 +770,15 @@ impl AsterDex {
                     maker: r.maker,
                 });
             }
-            Request::Orders { rows, invalid, .. } => {
+            Request::Orders { rows, refusal, .. } if refusal.is_none() => {
                 let Ok(row) = serde_json::from_str::<OrderRow>(item) else {
-                    *invalid = true;
+                    *refusal = Some(decode_cause(item, ORDER_FIELDS));
                     return;
                 };
                 let r = row.order;
-                let Some(kind) = account::order_type(r.orig_type.as_deref().unwrap_or(&r.kind))
-                else {
-                    *invalid = true;
+                let native = r.orig_type.as_deref().unwrap_or(&r.kind);
+                let Some(kind) = account::order_type(native) else {
+                    *refusal = Some(format!("unknown type {}", venue_code(native)));
                     return;
                 };
                 let status = match &*r.status {
@@ -598,15 +787,17 @@ impl AsterDex {
                     "CANCELED" | "EXPIRED" | "REJECTED" | "EXPIRED_IN_MATCH" => {
                         OrderStatus::Canceled
                     }
-                    _ => {
-                        *invalid = true;
+                    other => {
+                        *refusal = Some(format!("unknown status {}", venue_code(other)));
                         return;
                     }
                 };
-                let (Some(amount), Some(filled)) =
-                    (parse_decimal(&r.orig_qty), parse_decimal(&r.executed_qty))
-                else {
-                    *invalid = true;
+                let Some(amount) = parse_decimal(&r.orig_qty) else {
+                    *refusal = Some("origQty is not a decimal".into());
+                    return;
+                };
+                let Some(filled) = parse_decimal(&r.executed_qty) else {
+                    *refusal = Some("executedQty is not a decimal".into());
                     return;
                 };
                 rows.push(HistoricalOrder {
@@ -625,13 +816,13 @@ impl AsterDex {
                     updated_time: (r.update_time > 0.0).then_some(r.update_time),
                 });
             }
-            Request::Income { rows, invalid, .. } => {
+            Request::Income { rows, refusal, .. } if refusal.is_none() => {
                 let Ok(r) = serde_json::from_str::<IncomeRow>(item) else {
-                    *invalid = true;
+                    *refusal = Some(decode_cause(item, INCOME_FIELDS));
                     return;
                 };
                 let Some(income) = parse_decimal(&r.income) else {
-                    *invalid = true;
+                    *refusal = Some("income is not a decimal".into());
                     return;
                 };
                 rows.push(Income {
@@ -648,16 +839,16 @@ impl AsterDex {
             Request::Trades {
                 symbol,
                 rows,
-                invalid,
+                refusal,
                 ..
-            } => {
+            } if refusal.is_none() => {
                 let Ok(r) = serde_json::from_str::<PublicTrade>(item) else {
-                    *invalid = true;
+                    *refusal = Some(decode_cause(item, TRADE_FIELDS));
                     return;
                 };
                 let (Some(price), Some(qty)) = (parse_decimal(r.price), parse_decimal(r.qty))
                 else {
-                    *invalid = true;
+                    *refusal = Some("price or qty is not a decimal".into());
                     return;
                 };
                 rows.push(Trade {
@@ -670,6 +861,8 @@ impl AsterDex {
                     side: if r.is_buyer_maker { "sell" } else { "buy" },
                 });
             }
+            // The first refused row already fails the whole read.
+            _ => {}
         }
     }
     pub(crate) fn on_history_response(
@@ -685,11 +878,11 @@ impl AsterDex {
             Err(e) => Some(e.into()),
         };
         let mut full_page = false;
-        let (root, invalid, result) = match request {
+        let (root, refusal, result) = match request {
             Request::Fills {
                 root,
                 rows,
-                invalid,
+                refusal,
                 range: Some(mut range),
             } => {
                 if let Some(error) = error {
@@ -699,17 +892,8 @@ impl AsterDex {
                         &root,
                         "Aster fills timestamp saturated; no partial result returned",
                     );
-                } else if invalid
-                    || rows.iter().any(|row| {
-                        row.symbol != range.symbol
-                            || row.id.is_empty()
-                            || !row.time_ms.is_finite()
-                            || row.time_ms.fract() != 0.0
-                            || row.time_ms < range.window.0
-                            || row.time_ms > range.window.1
-                    })
-                {
-                    let _ = cx.fail_context(&root, "Malformed Aster history response");
+                } else if let Some(cause) = refusal.or_else(|| range_cause(&rows, &range)) {
+                    let _ = cx.fail_context(&root, malformed("fills", &cause));
                 } else {
                     let metadata = rows
                         .iter()
@@ -735,33 +919,35 @@ impl AsterDex {
             Request::Fills {
                 root,
                 mut rows,
-                invalid,
+                refusal,
                 range: None,
             } => {
                 normalize(&mut rows);
                 rows.retain(|row| row.price.is_finite() && row.qty.is_finite() && row.qty > 0.0);
-                (root, invalid, serde_json::to_string(&rows))
+                let refusal = refusal.map(|cause| malformed("fills", &cause));
+                (root, refusal, serde_json::to_string(&rows))
             }
             Request::Orders {
                 root,
                 mut rows,
-                invalid,
+                refusal,
                 open_window,
             } => {
                 full_page = open_window && rows.len() >= 1000;
                 rows.sort_by(|a, b| b.created_time.total_cmp(&a.created_time));
-                (root, invalid, serde_json::to_string(&rows))
+                let refusal = refusal.map(|cause| malformed("order", &cause));
+                (root, refusal, serde_json::to_string(&rows))
             }
             Request::Income {
                 root,
                 rows,
-                invalid,
+                refusal,
                 range: Some(mut range),
             } => {
                 if let Some(error) = error {
                     let _ = cx.fail_context(&root, error);
-                } else if invalid {
-                    let _ = cx.fail_context(&root, "Malformed Aster history response");
+                } else if let Some(cause) = refusal {
+                    let _ = cx.fail_context(&root, malformed("income", &cause));
                 } else {
                     let metadata = rows
                         .iter()
@@ -783,20 +969,28 @@ impl AsterDex {
             Request::Income {
                 root,
                 rows,
-                invalid,
+                refusal,
                 range: None,
-            } => (root, invalid, serde_json::to_string(&rows)),
+            } => (
+                root,
+                refusal.map(|cause| malformed("income", &cause)),
+                serde_json::to_string(&rows),
+            ),
             Request::Trades {
                 root,
                 rows,
-                invalid,
+                refusal,
                 ..
-            } => (root, invalid, serde_json::to_string(&rows)),
+            } => (
+                root,
+                refusal.map(|cause| malformed("trade", &cause)),
+                serde_json::to_string(&rows),
+            ),
         };
         let result = if let Some(e) = error {
             Err(e)
-        } else if invalid {
-            Err("Malformed Aster history response".into())
+        } else if let Some(refused) = refusal {
+            Err(refused)
         } else {
             result.map_err(|e| e.to_string())
         };
@@ -845,7 +1039,7 @@ impl AsterDex {
                     Pending::History(Request::Income {
                         root,
                         rows: Vec::new(),
-                        invalid: false,
+                        refusal: None,
                         range: Some(range),
                     }),
                 );
@@ -904,7 +1098,7 @@ impl AsterDex {
                     Pending::History(Request::Fills {
                         root,
                         rows: Vec::new(),
-                        invalid: false,
+                        refusal: None,
                         range: Some(range),
                     }),
                 );

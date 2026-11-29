@@ -53,6 +53,11 @@ authenticates the private socket. A generic WS HMAC login remains refused.
 | V3 controls          | GET/POST `stpMode`; GET `builder`, `agent`                                                                                |
 | Private WS session   | POST/PUT `listenKey`                                                                                                      |
 
+A history row the parser refuses fails the whole read as `Malformed Aster
+<axis> history response: <cause>`. The cause is closed: a field name and its
+JSON kind, an unmapped `type`/`status` venue code, or the bounded-fills rule the
+row broke. Row values never enter it (Sentry TEALSTREET-NEXT-EDM).
+
 Amend uses cancel, order proof and replacement placement. V1 requests sign a
 fixed 20,000 ms receive window. Every authenticated V3 request signs the exact
 query as a network-specific EIP-712 `Message.msg`, with a microsecond nonce and
