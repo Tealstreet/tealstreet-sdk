@@ -36,7 +36,6 @@ struct Job {
     effective: bool,
     telemetry_request: Option<safe_cex_engine::RequestId>,
     telemetry_status: Option<u16>,
-    telemetry_engine_owned: bool,
 }
 struct Step {
     action: Action,
@@ -376,7 +375,6 @@ impl TxFlow {
                     effective: false,
                     telemetry_request: None,
                     telemetry_status: None,
-                    telemetry_engine_owned: false,
                 });
                 self.pump_trades(cx);
             }
@@ -789,7 +787,6 @@ impl TxFlow {
         // A transport or HTTP failure may follow execution.
         let job = self.trading.active.as_mut().unwrap();
         job.telemetry_status = response.as_ref().ok().map(|response| response.status);
-        job.telemetry_engine_owned |= response.is_err();
         if let Err(mut error) = response
             .map_err(|error| unknown(error).kind(ErrorKind::Network))
             .and_then(|r| parse_reply(r, request.response_type))
@@ -1010,9 +1007,9 @@ impl TxFlow {
                     {
                         error.outcome = None;
                     }
-                    // Engine-sealed managed failures report through the engine hook;
-                    // only venue-decoded uncertainty emits the native event here.
-                    if error.outcome == Some(Outcome::Unknown) && !job.telemetry_engine_owned {
+                    // Engine-sealed managed failures fail the plan before a response
+                    // reaches the venue; the engine hook reports those.
+                    if error.outcome == Some(Outcome::Unknown) {
                         let event = crate::unknown_outcome::unknown_event(
                             job.command,
                             job.telemetry_request,
