@@ -86,9 +86,19 @@ export const isDiagnosticSecretKey = (key: string, includeAuthTiming = false): b
  */
 // A joined word is capped at 3 parts and 32 characters: a longer one is passphrase-shaped.
 const PLAIN_WORD = /^(?:[A-Za-z]{1,15}|[a-z]{1,15}(?:[-_][a-z]{1,15}){1,2})$/;
-const CREDENTIAL_PART = /^(?:sign|signature|sig|key|apikey|token|passphrase|secret|auth|authorization|session|timestamp|cookie|nonce|pass|pwd|jwt)$/i;
-const isPlainWord = (word: string): boolean =>
-  PLAIN_WORD.test(word) && word.length <= 32 && (!/[-_]/.test(word) || !word.split(/[-_]/).some((part) => CREDENTIAL_PART.test(part)));
+const CREDENTIAL_PART =
+  /^(?:sign|signature|sig|key|apikey|token|passphrase|password|passwd|pwd|pass|secret|auth|authorization|authentication|session|timestamp|cookie|nonce|jwt|hmac|seed|mnemonic|proof|challenge|credential|credentials|bearer|otp|pin)$/;
+const CREDENTIAL_SUBSTRING =
+  /apikey|listenkey|privatekey|accesskey|passphrase|password|secret|signature|authoriz|authent|credential|mnemonic|token|session|cookie|jwt|hmac|apisign|accesssign|kcapi|okaccess|xbapi|xmbx/;
+// A credential word anywhere in the kept text is a label without a separator: its value
+// follows it, so the word fails (Review A @4d97f26f). Parts split on -, _ and camelCase.
+const isCredentialWord = (word: string): boolean =>
+  CREDENTIAL_SUBSTRING.test(word.toLowerCase()) ||
+  word
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .split(/[-_\s]/)
+    .some((part) => CREDENTIAL_PART.test(part.toLowerCase()));
+const isPlainWord = (word: string): boolean => PLAIN_WORD.test(word) && word.length <= 32 && !isCredentialWord(word);
 export const isSafeDiagnosticPrefix = (text: string): boolean =>
   text.split(/\s+/).every((token) => {
     const word = token.replace(/^\(/, '').replace(/[.,:;!?)]+$/, '');

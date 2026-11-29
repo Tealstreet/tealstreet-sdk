@@ -243,7 +243,7 @@ completion. The timer rechecks monotonic elapsed time; `stop()` clears pending w
   inner `scrub` returns whether it cut; the JSON-prefix branch drops the record on
   that flag, never by reading the output, and a label counts there even when its
   value is already a marker (Review B on SDK #3879). Before a record, a change the
-  URL pass made or a label in the raw prefix also cuts, since that pass can erase
+  URL pass made also cuts, since that pass can erase
   the label itself. Header tuples require two strings and a valid HTTP header name, so
   ordinary error argument arrays retain startup classification and phase metadata.
   Copied Error name/message/stack/cause remain non-enumerable; explicit diagnostic

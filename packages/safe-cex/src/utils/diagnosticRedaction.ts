@@ -95,9 +95,10 @@ export function redactDiagnosticData<T>(input: T): T {
     };
     const role = findRole(safe);
     if (!role) {
-      // Before a record, a label the URL pass already erased (or any change it made)
-      // still drops the record: `cut` must not depend on labels that survive that pass.
-      if (beforeRecord && (safe !== value || findRole(value))) return { value: '[REDACTED]', cut: true };
+      // Before a record, any change the URL pass made (it can erase a label whole) still
+      // drops the record: `cut` must not depend on labels that survive that pass. A raw
+      // label with no change is already found above, so no separate raw search is needed.
+      if (beforeRecord && safe !== value) return { value: '[REDACTED]', cut: true };
       return { value: safe, cut: false };
     }
     const prefix = safe.slice(0, role.start);

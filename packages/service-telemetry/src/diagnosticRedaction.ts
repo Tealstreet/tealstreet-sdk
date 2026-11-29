@@ -290,8 +290,9 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
           // A role in the prefix drops the record, even one the URL pass already scrubbed.
           const scrubbedPrefix = scrubCredentialTail(prefix, true);
           if (scrubbedPrefix !== undefined) return scrubbedPrefix;
-          // Any change the inner pass made is a cut too, so an erased label cannot hide one.
-          if (prefix !== rawPrefix || findCredentialRole(rawPrefix, true)) return '[REDACTED]';
+          // Any change the inner pass made is a cut too, so an erased label cannot hide one;
+          // an unchanged prefix's labels were already found just above.
+          if (prefix !== rawPrefix) return '[REDACTED]';
           return redactValueShapes(redactEncodedCredentials(prefix)) + JSON.stringify(visit(parsed));
         }
       } catch {

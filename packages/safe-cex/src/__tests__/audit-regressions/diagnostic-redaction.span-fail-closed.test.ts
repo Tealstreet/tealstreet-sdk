@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { stripDiagnosticUrlQueries } from '@tealstreet/http-over-websocket/src/diagnosticUrl';
+import { isSafeDiagnosticPrefix, stripDiagnosticUrlQueries } from '@tealstreet/http-over-websocket/src/diagnosticUrl';
 import { redactDiagnosticData as telemetry } from '@tealstreet/service-telemetry/src/diagnosticRedaction';
 import { redactDiagnosticData as safeCex } from '@tealstreet/safe-cex/src/utils/diagnosticRedaction';
 
@@ -50,7 +50,8 @@ describe('the cut keeps only a value-free prefix', () => {
     // ST1: the earliest role wins.
     ['the earliest of two roles', redactors.slice(1, 2), 'hunter', 'Exchange Error: proofx: hunter challengex: y'],
     // HW1: a header tuple's prefix is redacted too.
-    ['a role before a header tuple', redactors, 'hunter', 'token: hunter ["X-BAPI-SIGN","v"]'],
+    // `expires` is an auth-timing role the URL pass redacts but no credential word names.
+    ['a role before a header tuple', redactors, 'hunter', 'expires: hunter ["X-BAPI-SIGN","v"]'],
   ] as const)('%s', (_name, targets, secret, input) => {
     for (const [, redact] of targets) expect(String(redact(input))).not.toContain(secret);
   });
@@ -82,6 +83,10 @@ describe('the cut keeps only a value-free prefix', () => {
     ['a URL path', 'request (/v5/position/list) failed, session: x'],
     ['an apostrophe', "the venue's reply, session: x"],
     ['a joined header name', 'X-CH-SIGN hunter session: x'],
+    // P8: a lowercase joined word with a credential part.
+    ['a lowercase joined header name', 'x-ch-sign hunter session: x'],
+    ['a camelCase credential word', 'listenKey hunter session: x'],
+    ['a credential word in a tag', '[secret] hunter session: x'],
     ['a hyphenated tag with a digit', '[lighter-2] stream stopped, session: x'],
     ['a signed number', 'Binance -2015 refused, session: x'],
     // Review B @5d6bd194: a passphrase-shaped joined word (4 parts) goes whole.
@@ -182,4 +187,26 @@ describe('generated corpus: the cut never leaks where the old policy removed the
 it('keeps an unlabelled plain word before a role (documented residual)', () => {
   expect(safeCex('Exchange Error: hunterword apiKey=x')).toBe('Exchange Error: hunterword apiKey=[REDACTED]');
   expect(safeCex('Exchange Error: hunter2word apiKey=x')).toBe('[REDACTED]');
+});
+
+// S8 / T3: before a record, a change the URL pass made is itself a cut. `Bearer x`
+// carries no label, so nothing but that change drops the record after it.
+it.each([
+  ['safe-cex', safeCex],
+  ['telemetry', telemetry],
+] as const)('%s drops a record after a prefix the URL pass changed', (_name, redact) => {
+  const canary = c('Zq7', 'Wm4', 'Xr9', 'Lp2');
+  expect(String(redact(`Bearer hunterword ["${canary}"]`))).not.toContain(canary);
+});
+
+// Why S6 and SC4 (a later role or auth operation moving the cut) are equivalent mutants:
+// every label safe-cex and the URL pass treat as a role, in any shape the safe prefix
+// otherwise allows, is itself a credential word, so a prefix still holding an earlier
+// label fails whatever the cut order. Pinned per label family.
+it.each([
+  'key', 'Key', 'SIGN', 'sig', 'auth', 'session', 'apiKey', 'api_key', 'listenKey', 'secret', 'password',
+  'passphrase', 'privateKey', 'accessKey', 'token', 'signature', 'Authorization', 'authentication',
+  'cookie', 'jwt', 'myjwt', 'XBAPISIGN', 'OKACCESSSIGN', 'kcapisign', 'hmac', 'nonce', 'timestamp',
+])('a prefix holding the role word %s is never kept', (label) => {
+  expect(isSafeDiagnosticPrefix(`request ${label} hunter `)).toBe(false);
 });

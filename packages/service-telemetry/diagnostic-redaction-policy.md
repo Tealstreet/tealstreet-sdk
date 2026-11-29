@@ -92,13 +92,23 @@ short alphanumeric secrets are exactly what the check cannot tell apart.
 A label is kept only when letters-only and at most 15 characters. A text role used
 to erase the whole string, so a worker error reached Sentry titled only
 `[REDACTED]` (TEALSTREET-NEXT-E48); `Exchange Error: API key: [REDACTED]` is the
-shape the cut exists for. The one value the predicate cannot tell from prose is an
-unlabelled letters-only word of at most 15 letters before a role; it is kept, and
-the safe-cex `span-fail-closed` test pins that boundary. Decoded text is never
-emitted beside a redaction: if a decoding layer and any redaction meet, the whole
-string goes. Before a JSON record, any change an inner pass made to the prefix, or a
-label found in the raw prefix, is a cut: the record is dropped even when the URL pass
-already erased the label (Review B @6c82310d). Parser-provenance and `SyntaxError`
+shape the cut exists for. A credential word anywhere in the kept prefix (`passphrase`,
+`password`, `secret`, `listenKey`, `token`, `jwt`…, matched case-insensitively, by
+hyphen/underscore/camelCase part and by substring for the long forms) is a label
+without a separator, so it fails too (Review A @4d97f26f).
+
+**Accepted residuals (Review A @4d97f26f).** With no credential word in the prefix,
+these shapes are kept even when they happen to hold a value, because the predicate
+cannot tell them from prose: a lone letters-only word of at most 15 letters; a number
+of at most 8 digits (so a short numeric PIN); a `[tag]` token; a lowercase joined word
+of at most 3 parts and 32 characters (`correct-horse-battery`); and any of these with
+trailing `.,:;!?)` stripped (`Hunter!` counts as a word). No exchange key, secret,
+signature or token format fits them. The safe-cex `span-fail-closed` test pins each
+boundary. Decoded text is never emitted beside a redaction: if a decoding layer and
+any redaction meet, the whole string goes. Before a JSON record, any change an inner
+pass made to the prefix is a cut: the record is dropped even when the URL pass
+already erased the label (Review B @6c82310d); an unchanged prefix's labels are
+found by the ordinary search. Parser-provenance and `SyntaxError`
 text still lose the whole string.
 The safe-cex `span-fail-closed` test compares all three redactors against frozen
 merge-base copies over a generated corpus; keep it when changing the cut. This includes an
