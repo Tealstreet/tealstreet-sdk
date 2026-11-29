@@ -287,9 +287,9 @@ fn a_sibling_lost_in_transport_stays_the_source() {
     );
 }
 
-/// PR contract: the journal names a source only when no engine-owned source
-/// exists. Without a hook the sibling's loss is never recorded, so the journal
-/// names the refused root and publishes a closed default instead.
+/// The journal names a source only when no engine-owned source exists. The
+/// sibling's loss is recorded as that source even without a hook, so the
+/// journal does not name the refused root, and the loss stays unpublished.
 #[test]
 fn without_a_hook_a_sibling_loss_stays_unpublished_as_before() {
     let (mut engine, sibling, root) = sent::<false>();
@@ -307,14 +307,33 @@ fn without_a_hook_a_sibling_loss_stays_unpublished_as_before() {
     assert!(events.is_empty(), "{events:?}");
 }
 
-/// An unproven sibling reply is engine-owned uncertainty too. Without a hook
-/// it stays unpublished, and nothing names the root in its place.
+/// An unproven sibling reply is engine-owned uncertainty too. The root was
+/// refused and its resend is held unreleased (never prepared) when that reply
+/// seals the command, so the journal could name the root; without a hook the
+/// engine-owned source must win and stay unpublished.
 #[test]
 fn without_a_hook_an_unproven_sibling_reply_stays_unpublished() {
     let (mut engine, sibling, root) = sent::<false>();
-    let unproven = reply(&mut engine, sibling, 503, 3.);
-    let later = reply(&mut engine, root, 400, 4.);
-    let actions: Vec<_> = unproven.into_iter().chain(later).collect();
+    engine.handle(
+        3.,
+        Event::HttpResponse {
+            request: root,
+            response: Response {
+                status: 400,
+                headers: "",
+                body: "{}",
+            },
+        },
+    );
+    // The resend's preparation is never answered, so it is never released.
+    let held: Vec<_> = engine.drain_actions().collect();
+    assert!(
+        held.iter()
+            .any(|action| matches!(action, Action::ManagedHttp(_))),
+        "the resend awaits preparation: {held:?}"
+    );
+    assert!(!held.iter().any(|action| matches!(action, Action::Http(_))));
+    let actions = reply(&mut engine, sibling, 503, 4.);
     assert_eq!(terminal(&actions), Some(Outcome::Unknown));
     let events = outcome_unknown_events(&actions);
     assert!(events.is_empty(), "{events:?}");
