@@ -2176,6 +2176,21 @@ exceeds 18172928 bytes`.
 | woo | 2981323 | 2979840 | 2992128 |
 | combined | 18181838 | 18172928 | 18192384 |
 
+## 2026-11-29 — #3877 merged with master after #3871 raises the combined cap
+
+The master merge `0046db5651a91fbc99556d356c945735c48eabd6` (master
+`c4123577168e943ab6e2549a48368629de0a092c`, with #3871, #3843, #3880 and #3878)
+adds the Binance futures `LOT_SIZE` minimum to #3877 and master's own growth.
+Every family stays under its cap. The combined package measured above its
+ceiling, so its cap is `nextWasmCap` over the size that PR run 46251061864's
+`replay combined consumers` job (141309535909) logged for sealed merge
+`e016e756a138f38ce99894a6fdb2028219fd62e8`: `combined wasm 18193247 exceeds
+18192384 bytes`. The run uploaded no combined package.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18193247 | 18192384 | 18203648 |
+
 ## 2026-11-29 — #3855 merged with #3859 and #3863 raises 24 family caps and the combined cap
 
 The master merge into #3855 (`81ea15d1`) puts the chaser's lost-row cancels and
