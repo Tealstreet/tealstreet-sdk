@@ -2421,3 +2421,18 @@ is lowered; unmeasured families keep theirs.
 | txflow | 2343138 | 2345984 | 2354176 | **2354176** (+8192) | 11038 |
 | weex | 2224942 | 2230272 | 2235392 | **2235392** (+5120) | 10450 |
 | woo | 2986569 | 2992128 | 2997248 | **2997248** (+5120) | 10679 |
+
+## 2026-11-29 — #3883 merged after #3877 raises the combined cap
+
+With #3877 merged to master (`625f59ca`), #3883's merge `68a563f10271` (sealed
+source `f1c9c912c2eb`, same tree) adds both PRs' code to one package. Rust SDK run
+46272856529 fails `combined consumers` (job 141377791500) and `replay combined
+consumers` (job 141377791360): `combined wasm 18249067 exceeds 18244608 bytes`. A
+combined package over its cap is not uploaded, so this rule-17 raise is
+`planWasmCaps` from `update-wasm-caps.mjs` over that logged size. No family
+measures over its ceiling in that run's 27 `wasm-family-*` artifacts; every
+family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18249067 | 18244608 | 18259968 |
