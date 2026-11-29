@@ -2211,3 +2211,17 @@ uploads no artifact, so this rule-17 raise is `planWasmCaps` from
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | bitget | 2995737 | 2995200 | 3006464 |
+
+## 2026-11-29 — #3871 Unknown-outcome telemetry raises the combined cap
+
+#3871 wires the engine-sealed Unknown telemetry hook into mexc, phemex, woo,
+kraken (including Spot), coinbase and cryptocom. The combined package grows from
+18162963 bytes (master `16e06177`/`f3a2add1`) to 18180719 bytes at PR head
+`63bc73a22000`, where Rust SDK run 46242353202 fails `combined consumers` (job
+141282190027): `combined wasm 18180719 exceeds 18172928 bytes`. A combined
+package over its cap is not uploaded, so this rule-17 raise is `planWasmCaps`
+from `update-wasm-caps.mjs` over that logged size; every family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18180719 | 18172928 | 18191360 |
