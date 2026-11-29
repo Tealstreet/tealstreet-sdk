@@ -1978,6 +1978,10 @@ struct IoCore {
     websocket_write_issuer: u64,
     write_failure_text: Option<fn(&VenueError) -> String>,
     unknown_outcome_telemetry: Option<crate::UnknownOutcomeTelemetry>,
+    /// Journal-only Unknowns, published at drain unless their venue reported.
+    journal_unknowns: Vec<(CommandId, LogEvent)>,
+    /// Commands whose venue emitted `order.outcome_unknown`, pruned at drain.
+    venue_unknown_reports: Vec<CommandId>,
     command_failure_summary: fn(&VenueError) -> Option<String>,
     startup_causes: crate::startup_causes::Causes,
     startup_delivery: crate::startup_causes::Delivery,
@@ -2287,6 +2291,8 @@ impl Default for IoCore {
             websocket_write_issuer: 0,
             write_failure_text: None,
             unknown_outcome_telemetry: None,
+            journal_unknowns: Vec::new(),
+            venue_unknown_reports: Vec::new(),
             command_failure_summary: |_| None,
             #[cfg(feature = "address-nonce")]
             address_setup: Default::default(),
@@ -3962,6 +3968,18 @@ impl crate::engine::CoreCx<'_> {
         if code == log_code::AUTH_REJECTED {
             count_auth_failure(self.io.core, None);
         }
+        if code == unknown_outcome::OUTCOME_UNKNOWN
+            && let Some(command) =
+                unknown_outcome::reported_command(&fields).or_else(|| {
+                    match self.io.core.http_delivery.as_ref()?.context.owner() {
+                        crate::request_context::Owner::Command { id, .. } => Some(id),
+                        _ => None,
+                    }
+                })
+            && !self.io.core.venue_unknown_reports.contains(&command)
+        {
+            self.io.core.venue_unknown_reports.push(command);
+        }
         push_event(
             &mut self.io.core.actions,
             &mut self.io.core.health,
@@ -4187,16 +4205,25 @@ impl crate::engine::CoreCx<'_> {
             engine_unknown,
             self.io.core.unknown_outcome_telemetry,
         ) {
-            (Notice::CommandFailed { error, .. }, Some(source), Some(telemetry))
-                if error.outcome == Some(crate::Outcome::Unknown) =>
+            (Notice::CommandFailed { error, .. }, Some(source), telemetry)
+                if error.outcome == Some(crate::Outcome::Unknown)
+                    && (source.journal || telemetry.is_some()) =>
             {
-                Some(telemetry(&crate::EngineUnknownOutcome {
+                let facts = crate::EngineUnknownOutcome {
                     now: self.now,
                     command,
                     request: source.request,
                     status: source.status,
                     error,
-                }))
+                };
+                let event = telemetry.unwrap_or(unknown_outcome::closed_event)(&facts);
+                if source.journal {
+                    // The venue saw a definite terminal and may report it itself.
+                    self.io.core.journal_unknowns.push((command, event));
+                    None
+                } else {
+                    Some(event)
+                }
             }
             _ => None,
         };
@@ -8140,7 +8167,21 @@ impl<V: Venue> Engine<V> {
             self.arm_socket_continuations(self.io.core.dispatch_now);
             self.io.assert_actions_safe();
         }
+        self.flush_journal_unknowns();
         self.io.core.actions.drain(..)
+    }
+
+    /// Publish each journal-only Unknown its venue did not report, exactly once.
+    fn flush_journal_unknowns(&mut self) {
+        let core = &mut self.io.core;
+        for (command, event) in std::mem::take(&mut core.journal_unknowns) {
+            if !core.venue_unknown_reports.contains(&command) {
+                push_event(&mut core.actions, &mut core.health, core.min_level, event);
+            }
+        }
+        let contexts = &core.request_contexts;
+        core.venue_unknown_reports
+            .retain(|command| contexts.owns_command(*command));
     }
 
     pub fn has_actions(&self) -> bool {

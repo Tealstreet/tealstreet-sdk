@@ -128,6 +128,22 @@ fn lost(engine: &mut Engine<AsterDex>, request: &HttpRequest) -> Output {
     drain(engine, NOW)
 }
 
+/// Every `order.outcome_unknown` event, whoever authored it.
+fn unknown_events(output: &Output) -> Vec<&safe_cex_engine::LogEvent> {
+    output
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.code == "order.outcome_unknown" =>
+            {
+                Some(event)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Every write released through a plan leg; none on the native path.
 fn managed(output: &Output, count: usize) {
     assert_eq!(
@@ -1050,4 +1066,85 @@ fn a_refused_resend_signature_after_a_signature_rejection_is_unknown() {
     assert!(failed.requests.is_empty());
     let error = terminal(&failed).expect("one terminal").unwrap_err();
     assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+}
+
+/// The engine journal alone makes this placement Unknown, so the engine
+/// reports it once, naming the released write and its reply status.
+#[test]
+fn a_refused_resend_signature_after_a_signature_rejection_reports_once() {
+    let (venue, provider, identities) = Options {
+        key: Some("synthetic-key".into()),
+        secret: Some("synthetic-secret".into()),
+        ..Options::default()
+    }
+    .build_installed();
+    let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut e = safe_cex_engine::test_support::seeded_engine(venue);
+    e.set_signer(Some(std::sync::Arc::new(Switchable(
+        provider,
+        refuse.clone(),
+    ))))
+    .unwrap();
+    e.set_identities(identities).unwrap();
+    e.initialize_address_nonce(0.0).unwrap();
+    e.store_mut().set_markets(vec![market()]);
+    let sent = command(&mut e, place());
+    assert!(unknown_events(&sent).is_empty());
+    let first = write(&sent, Method::Post, "/order").clone();
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed = answer(&mut e, &first, 400, SIGNATURE);
+    let error = terminal(&failed).expect("one terminal").unwrap_err();
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    let events = unknown_events(&failed);
+    assert_eq!(events.len(), 1, "{events:?}");
+    let fields = &events[0].fields;
+    assert!(
+        fields.contains(&("request", first.id.0.to_string().into())),
+        "{fields:?}"
+    );
+    assert!(fields.contains(&("status", 400u16.into())), "{fields:?}");
+    assert!(fields.contains(&("command", COMMAND.into())), "{fields:?}");
+    assert!(unknown_events(&drain(&mut e, NOW)).is_empty());
+}
+
+#[test]
+fn refused_cancel_resend_signature_reports_unknown_only_for_a_terminal_unknown() {
+    let (venue, provider, identities) = Options {
+        key: Some("synthetic-key".into()),
+        secret: Some("synthetic-secret".into()),
+        ..Options::default()
+    }
+    .build_installed();
+    let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut e = safe_cex_engine::test_support::seeded_engine(venue);
+    e.set_signer(Some(std::sync::Arc::new(Switchable(
+        provider,
+        refuse.clone(),
+    ))))
+    .unwrap();
+    e.set_identities(identities).unwrap();
+    e.initialize_address_nonce(0.0).unwrap();
+    e.store_mut().set_markets(vec![market()]);
+    e.store_mut().set_orders(vec![open("777"), open("778")]);
+    let sent = command(
+        &mut e,
+        Command::CancelOrders {
+            command: COMMAND,
+            ids: vec!["777".into(), "778".into()],
+        },
+    );
+    let first = write(&sent, Method::Delete, "/order").clone();
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed = answer(&mut e, &first, 400, SIGNATURE);
+    assert!(failed.requests.is_empty());
+    let error = terminal(&failed).expect("one terminal").unwrap_err();
+    let events = unknown_events(&failed);
+    // An `order.outcome_unknown` event belongs only to a terminal Unknown.
+    assert_eq!(
+        events.len(),
+        usize::from(error.outcome == Some(Outcome::Unknown)),
+        "outcome {:?}, events {:?}",
+        error.outcome,
+        events.iter().map(|e| &e.fields).collect::<Vec<_>>()
+    );
 }
