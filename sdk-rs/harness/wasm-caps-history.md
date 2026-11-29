@@ -2263,3 +2263,43 @@ target. Every other family keeps its cap.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | woo | 2981005 | 2979840 | 2992128 |
+
+## 2026-11-29 — #3872 Unknown-outcome telemetry raises the combined cap
+
+#3872 wires the engine-sealed Unknown telemetry hook into hyperliquid, lighter,
+paradex, grvt and apexomni. The combined package grows from 18162963 bytes
+(master `16e06177`/`f3a2add1`) to 18187484 bytes at PR head `ad675e53e0a1`, where
+Rust SDK run 46237453302 fails `combined consumers` (job 141266879009):
+`combined wasm 18187484 exceeds 18172928 bytes`. A combined package over its cap
+is not uploaded, so this rule-17 raise is `planWasmCaps` from
+`update-wasm-caps.mjs` over that logged size; every family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18187484 | 18172928 | 18198528 |
+
+## 2026-11-29 — #3872 merged with master re-measures the combined cap
+
+After merging master `f0b265e8`, #3872's Rust SDK run 46243940696 (sealed source
+`730704f273ec`, the merge of PR head `68aebf9fbbf7` into that master) passes
+`combined consumers` and uploads `replay-combined-package`, which measures
+18188948 bytes, leaving 9580 bytes under the 18198528-byte cap set above. This
+rule-17 raise is `planWasmCaps` from `update-wasm-caps.mjs` over that artifact's
+size. No family measures over its ceiling in that run; every family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18188948 | 18198528 | 18199552 |
+
+## 2026-11-29 — #3872 merged after #3871 raises the combined cap
+
+With #3871 merged to master (`c4123577`), #3872's merge `cc095ebeb696` adds both
+PRs' telemetry to one package. Rust SDK run 46250853911 at that head fails
+`replay combined consumers` (job 141308927085): `combined wasm 18204574 exceeds
+18199552 bytes`. A combined package over its cap is not uploaded, so this rule-17
+raise is `planWasmCaps` from `update-wasm-caps.mjs` over that logged size; every
+family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18204574 | 18199552 | 18214912 |
