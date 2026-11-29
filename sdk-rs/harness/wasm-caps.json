@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "reserveBytes": 10240,
-  "combined": 18172928,
+  "combined": 18192384,
   "families": {
     "apexomni": 2300928,
     "asterdex": 2456576,
@@ -29,6 +29,6 @@
     "polymarket": 1838080,
     "txflow": 2345984,
     "weex": 2230272,
-    "woo": 2979840
+    "woo": 2992128
   }
 }

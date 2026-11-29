@@ -2153,6 +2153,29 @@ exceeds 18121728 bytes`.
 | bitget | 2984084 | 2983936 | 2995200 |
 | combined | 18140701 | 18121728 | 18151424 |
 
+## 2026-11-29 — #3877 minimum order-size refusal raises the woo cap and the combined cap
+
+#3877 refuses, at engine command entry, an amend or a placement whose every
+row is below its market's minimum (`engine/src/order_minimum.rs`). It also
+adds the `Venue::display_name` and `Venue::order_minimum` hooks every venue
+implements. The shared engine code ships in every venue's wasm. Only woo and
+the combined package measured above their ceilings; every other family stays
+under its cap with less than the 10 KiB reserve, which the master cap bot
+restores. Rule-17 raise per `harness/CLAUDE.md`, computed by
+`update-wasm-caps.mjs` from PR run 46243653940 (sealed source
+`5362ee00124baf4b74c900584b5df28c9025266d`, the merge of PR head
+`ed4c886fc9dd2916eca8fdff1d5580841e054485` into master
+`f0b265e81846e6824e88671a944d6ab5e7163277`), keeping only the over-cap
+family. The run's combined package was not uploaded (its replay job failed on
+the same cap), so the combined cap is `nextWasmCap` over the size its
+`combined consumers` job (141286327960) logged: `combined wasm 18181838
+exceeds 18172928 bytes`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| woo | 2981323 | 2979840 | 2992128 |
+| combined | 18181838 | 18172928 | 18192384 |
+
 ## 2026-11-29 — #3855 merged with #3859 and #3863 raises 24 family caps and the combined cap
 
 The master merge into #3855 (`81ea15d1`) puts the chaser's lost-row cancels and
