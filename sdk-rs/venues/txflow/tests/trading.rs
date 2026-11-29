@@ -17,13 +17,19 @@ fn engine() -> Engine<TxFlow> {
     engine_with_margin_mode(Some(json!(false)))
 }
 fn engine_with_margin_mode(mode: Option<Value>) -> Engine<TxFlow> {
+    engine_with(mode, signer::agent().0)
+}
+fn engine_with(
+    mode: Option<Value>,
+    provider: safe_cex_engine::signing::Provider,
+) -> Engine<TxFlow> {
     let mut e = safe_cex_engine::test_support::seeded_engine(TxFlow::new(Options {
         testnet: true,
         application_id: Some("0x0000000000000000000000000000000000000001".into()),
         credentials: signer::identity(),
         ..Default::default()
     }));
-    signer::start(&mut e, NOW);
+    signer::start_with(&mut e, NOW, provider);
     let request = e
         .drain_plain()
         .find_map(|a| {
@@ -1273,4 +1279,44 @@ fn uncertain_second_batch_retains_exactly_the_first_batches_native_ids() {
     assert_eq!(errors[0].outcome, Some(Outcome::Unknown));
     let expected = (0..50).map(|i| (10000 + i).to_string()).collect::<Vec<_>>();
     assert_eq!(errors[0].partial.as_ref().unwrap().order_ids, expected);
+}
+
+#[test]
+fn a_refused_write_signature_is_not_sent_and_reports_no_unknown() {
+    let provider = signer::Refusable::new();
+    let mut e = engine_with(Some(json!(false)), provider.clone());
+    provider
+        .refuse
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    place(&mut e, 801, vec![limit("refused-signature")]);
+    let mut out: Vec<Action> = Vec::new();
+    for step in 0..12 {
+        let actions = signer::prepared_actions(&mut e, NOW + f64::from(step));
+        if actions.is_empty() {
+            break;
+        }
+        for action in &actions {
+            if let Action::SetTimer { timer, at_ms } = action {
+                e.handle(*at_ms, Event::TimerFired { timer: *timer });
+            }
+        }
+        out.extend(actions);
+    }
+    let error = out
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed {
+                command: 801,
+                error,
+            }) => Some(error.clone()),
+            _ => None,
+        })
+        .expect("terminal failure");
+    // The refusal precedes release, so nothing was sent and no Unknown exists to report.
+    assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange")))
+    );
+    assert!(unknown_support::unknown_events(&out).is_empty());
 }
