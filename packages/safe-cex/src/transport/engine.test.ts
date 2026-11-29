@@ -2182,6 +2182,18 @@ describe('managed engine HTTP preparation', () => {
     routed.dispose!();
   });
 
+  it('cancels a prepared request with the typed engine reason', async () => {
+    const probe = managedRaw();
+    const routed = createEngineTransport('bybit', options({ transport: directTransport }), probe.raw);
+    const prepared = await routed.prepareHttp!(packet());
+    const signal = probe.prepareHttp.mock.lastCall![0].signal!;
+    prepared.cancel!();
+    expect(signal.aborted).toBe(true);
+    expect(signal.reason).toBeInstanceOf(DOMException);
+    expect(signal.reason).toMatchObject({ name: 'AbortError', message: 'HTTP request cancelled by the engine' });
+    routed.dispose!();
+  });
+
   it('fails closed when raw or tunnel adapters cannot prepare, without invoking their opaque send', async () => {
     for (const tealstreetTunnel of [false, true]) {
       const raw = makeRaw();

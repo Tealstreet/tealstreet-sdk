@@ -457,6 +457,39 @@ describe('a public read waiting on a tunnel that is failing', () => {
     route.dispose!();
   });
 
+  it('abandons the waiting tunnel preparation with the typed engine reason', async () => {
+    vi.useFakeTimers();
+    const reasons: unknown[] = [];
+    const abort = AbortController.prototype.abort;
+    const spy = vi
+      .spyOn(AbortController.prototype, 'abort')
+      .mockImplementation(function (this: AbortController, reason?: unknown) {
+        reasons.push(reason);
+        return abort.call(this, reason);
+      });
+    try {
+      tunnelSocket.open = false;
+      const { raw } = rawTransport();
+      const route = bybitTunnel(raw);
+      const original = instruments(14);
+      const preparing = Promise.resolve(route.prepareHttp!(original));
+      noteTunnelDialFailed(lane());
+      noteTunnelDialFailed(lane());
+      await vi.advanceTimersByTimeAsync(100);
+      reasons.length = 0;
+      noteTunnelDialFailed(TOKYO_HOW_EGRESS);
+      await vi.advanceTimersByTimeAsync(100);
+      await preparing;
+      const abandon = reasons[0];
+      expect(abandon).toBeInstanceOf(DOMException);
+      expect(abandon).toMatchObject({ name: 'AbortError', message: 'HTTP request cancelled by the engine' });
+      route.dispose!();
+    } finally {
+      spy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it('leaves a signed read waiting on the tunnel', async () => {
     vi.useFakeTimers();
     try {
