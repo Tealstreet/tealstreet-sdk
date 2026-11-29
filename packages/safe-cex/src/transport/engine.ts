@@ -631,8 +631,9 @@ const httpTransport = (
   // The two proxies fail separately: a network failure on the public proxy hands the
   // next read to the exchange proxy, and any failure there hands it back. Only an account
   // holding a proxy token is handed over; without one the exchange proxy waits 15 s and fails (EH5).
+  // The token is looked up once per public-proxy failure; a public-proxy answer ends the streak.
   let publicProxyFailed = false;
-  let exchangeProxyToken: boolean | undefined;
+  let exchangeProxyToken = false;
   let directProxyRouting: ResolvedRouting | undefined;
   const directFailoverEligible = (request: Request, intent?: CredentialIntent): boolean =>
     !adapter && publicPrefix === undefined && intent === 'public' && isGet(request.method);
@@ -701,8 +702,6 @@ const httpTransport = (
       proxyRoute = undefined;
     }
     const tunnelAdapter = proxyRoute ? undefined : adapter;
-    if (!proxyRoute && directFailed && publicProxyFailed && directFailoverEligible(request, intent))
-      exchangeProxyToken = await hasProxyToken();
     let failoverRoute: RestTransport | undefined;
     try {
       failoverRoute = proxyRoute ? undefined : directProxyRoute(request, intent);
@@ -1263,7 +1262,11 @@ const httpTransport = (
                     }
                     return catalogueRead && !cached ? untilAborted(catalogueRead.complete(value), signal) : value;
                   })
-                  .then((value) => wrap(observeBybitPublicRateLimit(packet, value, onBybitPublicRateLimit)))
+                  .then((value) => {
+                    if (failoverRoute && !failoverRoute.proxied && directFailoverEligible(request, intent))
+                      publicProxyFailed = false;
+                    return wrap(observeBybitPublicRateLimit(packet, value, onBybitPublicRateLimit));
+                  })
                   .catch((error) => {
                     const report = (): never => {
                       const calledOff = disposed || request.signal?.aborted || packet.signal?.aborted;
@@ -1281,9 +1284,7 @@ const httpTransport = (
                           let exchangeProxyNext = false;
                           try {
                             exchangeProxyNext =
-                              !failoverRoute.proxied &&
-                              exchangeProxyToken !== false &&
-                              Boolean(exchangeProxyRoute(request, intent));
+                              !failoverRoute.proxied && exchangeProxyToken && Boolean(exchangeProxyRoute(request, intent));
                           } catch {
                             exchangeProxyNext = false;
                           }
@@ -1302,7 +1303,23 @@ const httpTransport = (
                       throw error;
                     };
                     const failed = catalogueRead?.failed?.();
-                    return failed ? untilAborted(failed, signal).then(report, report) : report();
+                    const calledOff = disposed || request.signal?.aborted || packet.signal?.aborted;
+                    const publicProxyDown =
+                      !calledOff &&
+                      failoverRoute !== undefined &&
+                      !failoverRoute.proxied &&
+                      isFetchNetworkFailure(error) &&
+                      directFailoverEligible(request, intent);
+                    const waits: Promise<unknown>[] = [];
+                    if (failed) waits.push(untilAborted(failed, signal));
+                    // The token decides the next read's route and whether this failure is the last one.
+                    if (publicProxyDown)
+                      waits.push(
+                        hasProxyToken().then((token) => {
+                          exchangeProxyToken = token;
+                        }),
+                      );
+                    return waits.length ? Promise.allSettled(waits).then(report) : report();
                   });
               } catch (error) {
                 cancel();
@@ -1315,7 +1332,7 @@ const httpTransport = (
       };
     } catch (error) {
       cancel();
-      // A token that vanished after the lookup hands the next read back to the public proxy.
+      // A token that vanished after the hand-over sends the next read back to the public proxy.
       if (failoverRoute?.proxied) publicProxyFailed = false;
       if ((error as { name?: unknown })?.name === 'ProxyTokenUnavailableError') {
         const reason = (error as Error).message;

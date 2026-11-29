@@ -89,6 +89,17 @@ const outcome = (p: Promise<HttpResponse>) =>
 /** D: direct, P: public proxy, X: exchange proxy. */
 const routeOf = (url: string) => (url.startsWith(PUBLIC_PROXY) ? 'P' : url.startsWith(PROXY) ? 'X' : 'D');
 
+const signedOut = (raw: Transport, failures: string[] = []) =>
+  createEngineTransport(
+    'bybit',
+    { key: '', secret: '', publicDataOnly: true, transport: tealstreetTransport },
+    raw,
+    undefined,
+    (message) => failures.push(message),
+  );
+
+const restoreLookup = () => vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => 'proxy-fixture');
+
 const bothRoutesNotices = (failures: string[]) => failures.filter((f) => f.includes('directly or through'));
 
 const carriesProxyToken = (headers: Record<string, string>) =>
@@ -267,6 +278,104 @@ describe('direct-fetch fallback when the public proxy is down', () => {
     } finally {
       route.dispose!();
       vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => 'proxy-fixture');
+    }
+  });
+
+  // Review B @2c8a1139.
+  it('signed out: after the public proxy recovers, reads stop asking for a proxy token', async () => {
+    let lookups = 0;
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => {
+      lookups += 1;
+      return '';
+    });
+    const state = { publicDown: true };
+    const { raw } = browser(state);
+    const route = signedOut(raw);
+    try {
+      await expect(read(route, 1)).rejects.toThrow(TypeError); // direct
+      await expect(read(route, 2)).rejects.toThrow(TypeError); // one public-proxy blip
+      state.publicDown = false;
+      expect(await settle(read(route, 3))).toBe(200);
+      const afterRecovery = lookups;
+      for (let attempt = 4; attempt <= 8; attempt++) expect(await settle(read(route, attempt))).toBe(200);
+      expect(lookups - afterRecovery).toBe(0); // head: expected 5 to be +0
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+
+  it('signed out: a hung token lookup does not slow every read once the public proxy is back', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => () => new Promise<string>(() => undefined));
+    const state = { publicDown: true };
+    const { raw } = browser(state);
+    const route = signedOut(raw);
+    try {
+      await expect(read(route, 1)).rejects.toThrow(TypeError);
+      await expect(read(route, 2)).rejects.toThrow(TypeError);
+      state.publicDown = false;
+      expect(await within(2_000, settle(read(route, 3)))).toBe(200); // bounded at ~1 s: passes
+      expect(await within(300, settle(read(route, 4)))).toBe(200); // head: expected 'stalled' to be 200
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+
+  it('signed out: the first public-proxy failure is already visible', async () => {
+    vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => '');
+    const { raw } = browser(true);
+    const failures: string[] = [];
+    const route = signedOut(raw, failures);
+    try {
+      await expect(read(route, 1)).rejects.toThrow(TypeError); // direct
+      await expect(read(route, 2)).rejects.toThrow(TypeError); // first public-proxy failure
+      expect(bothRoutesNotices(failures)).toHaveLength(1);
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+
+  it('a token lost after the hand-over sends the next read back to the public proxy', async () => {
+    const state = { publicDown: true };
+    const { raw, sent } = browser(state);
+    const route = keyed(raw, []);
+    try {
+      await expect(read(route, 1)).rejects.toThrow(TypeError); // direct
+      await expect(read(route, 2)).rejects.toThrow(TypeError); // public proxy down; a token is held
+      vi.mocked(bindProxyTokenLookup).mockImplementation(() => async () => {
+        throw new Error('signed out');
+      });
+      await expect(settle(read(route, 3))).resolves.not.toBe(200); // the exchange proxy cannot authorize
+      state.publicDown = false;
+      expect(await settle(read(route, 4))).toBe(200);
+      expect(sent.map((s) => routeOf(s.url))).toEqual(['D', 'P', 'P']);
+    } finally {
+      route.dispose!();
+      restoreLookup();
+    }
+  });
+
+  it('a public-proxy answer after a failure on a concurrent read keeps the next read on the public proxy', async () => {
+    const state = { publicDown: false };
+    const { raw, sent } = browser(state);
+    const route = keyed(raw, []);
+    const prepare = (request: number) => {
+      const packet = { request, method: 'GET', url: TICKERS, headers: {}, intent: 'public' as const };
+      return Promise.resolve(route.prepareHttp!(packet)).then((prepared) => () => prepared.bind(packet).dispatch());
+    };
+    try {
+      await expect(read(route, 1)).rejects.toThrow(TypeError); // direct
+      const [failing, answering] = await Promise.all([prepare(2), prepare(3)]); // both on the public proxy
+      state.publicDown = true;
+      await expect(failing()).rejects.toThrow(TypeError); // hands the next read to the exchange proxy
+      state.publicDown = false;
+      expect(await settle(answering())).toBe(200); // the public proxy answers again
+      expect(await settle(read(route, 4))).toBe(200);
+      expect(sent.map((s) => routeOf(s.url))).toEqual(['D', 'P', 'P', 'P']);
+    } finally {
+      route.dispose!();
     }
   });
 });
