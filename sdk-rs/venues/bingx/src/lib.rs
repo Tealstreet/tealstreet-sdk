@@ -1583,7 +1583,7 @@ impl Venue for Bingx {
             Pending::History(request) => self.history.on_http_failed(cx, request, error),
             Pending::Trade(request) => {
                 self.trading
-                    .on_http_failed(cx, self.credentials.as_ref(), request, error)
+                    .on_sign_failed(cx, self.credentials.as_ref(), request, error)
             }
             pending => self.request_failed(cx, pending, &error.message, Some(&error)),
         }

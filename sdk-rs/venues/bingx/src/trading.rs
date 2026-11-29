@@ -157,8 +157,6 @@ struct Run {
     next: Option<Slot>,
     native_ids: Vec<String>,
     error: Option<VenueError>,
-    native_unknown: Option<u16>,
-    engine_unknown: bool,
 }
 
 const UNKNOWN_LIST_CAP: usize = 16;
@@ -247,26 +245,23 @@ pub fn engine_unknown_telemetry(
 }
 
 impl Run {
+    /// A venue-decoded Unknown seals its command at once, so it reports here; an
+    /// engine-sealed Unknown reports through the engine hook instead.
     fn emit_native_unknown(
-        &mut self,
+        &self,
         cx: &mut Cx<'_, Pending>,
         command: CommandId,
+        status: u16,
         sealed: &VenueError,
     ) {
-        // Engine-owned uncertainty wins, including a later independent sibling.
-        // Keep this on the existing owner generation and emit only after sealing.
-        if let Some(status) = self.native_unknown.take()
-            && !self.engine_unknown
-        {
-            let event = unknown_event(
-                command,
-                None,
-                Some(status),
-                self.native_ids.iter().map(String::as_str),
-                unknown_indices(sealed),
-            );
-            cx.event(event.level, event.code, event.message, event.fields);
-        }
+        let event = unknown_event(
+            command,
+            None,
+            Some(status),
+            self.native_ids.iter().map(String::as_str),
+            unknown_indices(sealed),
+        );
+        cx.event(event.level, event.code, event.message, event.fields);
     }
 }
 /// Earlier writes that a later failure cannot roll back.
@@ -781,8 +776,6 @@ impl Trading {
                     next,
                     native_ids: Vec::new(),
                     error: None,
-                    native_unknown: None,
-                    engine_unknown: false,
                 },
             );
             self.advance(cx, credentials, id);
@@ -805,9 +798,7 @@ impl Trading {
                 .clone()
                 .unwrap_or_else(|| unknown("BingX write failed"));
             let error = run.writes.failure(error);
-            if cx.fail_plan(&plan, error.clone()).is_ok() {
-                run.emit_native_unknown(cx, command, &error);
-            }
+            let _ = cx.fail_plan(&plan, error);
             return;
         }
         if let Some(step) = run.job.steps.pop_front() {
@@ -906,9 +897,7 @@ impl Trading {
             let plan = run.plan.clone();
             if let Some(error) = run.error.clone() {
                 let error = run.writes.failure(error);
-                if cx.fail_plan(&plan, error.clone()).is_ok() {
-                    run.emit_native_unknown(cx, command, &error);
-                }
+                let _ = cx.fail_plan(&plan, error);
                 return;
             }
             let result = serde_json::to_string(&run.native_ids).unwrap_or_default();
@@ -960,21 +949,6 @@ impl Trading {
         }
     }
 
-    pub fn on_http_failed(
-        &mut self,
-        cx: &mut Cx<'_, Pending>,
-        credentials: Option<&Credentials>,
-        request: Request,
-        error: VenueError,
-    ) {
-        if let Some(run) = self.jobs.get_mut(&request.command)
-            && run.plan.owner() == request.plan.owner()
-        {
-            run.engine_unknown = true;
-        }
-        self.on_sign_failed(cx, credentials, request, error);
-    }
-
     pub fn on_sign_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1016,16 +990,12 @@ impl Trading {
                 .is_ok()
         {
             self.advance(cx, credentials, request.command);
+        } else if let Some(note) = note {
+            let error = run.writes.failure(error);
+            let _ = cx.fail_plan_noted(&request.plan, error, &note);
         } else {
             let error = run.writes.failure(error);
-            let sealed = if let Some(note) = note {
-                cx.fail_plan_noted(&request.plan, error.clone(), &note)
-            } else {
-                cx.fail_plan(&request.plan, error.clone())
-            };
-            if sealed.is_ok() {
-                run.emit_native_unknown(cx, request.command, &error);
-            }
+            let _ = cx.fail_plan(&request.plan, error);
         }
     }
 
@@ -1419,9 +1389,6 @@ impl Trading {
         match result {
             Ok(ids) => run.native_ids.extend(ids),
             Err(error) => {
-                if error.outcome == Some(Outcome::Unknown) {
-                    run.native_unknown.get_or_insert(response.status);
-                }
                 let error = if run.job.cancelled {
                     run.job.protection_error(error)
                 } else {
@@ -1441,7 +1408,7 @@ impl Trading {
                 .writes
                 .failure(run.error.clone().unwrap_or_else(|| unknown(UNKNOWN_WORDS)));
             if cx.fail_plan(&request.plan, error.clone()).is_ok() {
-                run.emit_native_unknown(cx, request.command, &error);
+                run.emit_native_unknown(cx, request.command, response.status, &error);
             }
             return;
         }

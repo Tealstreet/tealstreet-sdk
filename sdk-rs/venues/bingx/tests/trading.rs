@@ -178,7 +178,7 @@ impl Venue for TestVenue {
         match pending {
             Pending::Trade(request) => {
                 self.trading
-                    .on_http_failed(cx, Some(&self.credentials), request, error)
+                    .on_sign_failed(cx, Some(&self.credentials), request, error)
             }
             Pending::ProtectiveReference(read) => read.reject(cx, &error.message),
         }

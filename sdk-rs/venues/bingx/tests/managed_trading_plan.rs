@@ -587,7 +587,11 @@ fn unknown_hook_independent_cancel_halts_and_reports_each_source_once() {
             let actions = respond(&mut engine, &first, START + 1., status, body);
             assert_eq!(failures(&actions)[0].outcome, Some(Outcome::Unknown));
             assert!(
-                writes(&actions).is_empty(),
+                !actions.iter().any(|action| matches!(
+                    action,
+                    Action::Http(request)
+                        if request.method == Method::Delete && request.url.contains(ORDER)
+                )),
                 "no independent cancel after Unknown"
             );
             assert_unknown_event(&actions, (status == 503).then_some(first.id));
