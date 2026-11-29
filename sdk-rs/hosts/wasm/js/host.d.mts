@@ -67,6 +67,9 @@ export interface HttpResponse {
   body: Uint8Array | AsyncIterable<Uint8Array>;
 }
 
+/** Why the engine called a request off; hosts filter reporting on its exact message. */
+export const ENGINE_CANCEL_REASON: () => DOMException;
+
 export class HttpPreparationError extends Error {
   readonly code: string;
   readonly cause?: 'info_admission';

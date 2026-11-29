@@ -29,7 +29,7 @@ import {
   tunnelFailing,
   tunnelOutage,
 } from '@tealstreet/http-over-websocket/src/tunnelEndpoints';
-import { HttpPreparationError, socketMessages } from '@tealstreet/safe-cex-wasm/host';
+import { ENGINE_CANCEL_REASON, HttpPreparationError, socketMessages } from '@tealstreet/safe-cex-wasm/host';
 import { captureProxyTokenProvider, refreshProxyToken, withProxyTokenProvider } from '../accessToken';
 import { getBybitSiteHeaders, isBybitSiteIdExchange } from '../exchanges/bybit/bybit.site';
 import { SECONDARY_READ_KEYS_ENABLED } from '../secondaryReadKeys';
@@ -746,7 +746,7 @@ const httpTransport = (
     signal.addEventListener('abort', onAbort, { once: true });
     const cancel = () => {
       settleDeadline();
-      controller.abort();
+      controller.abort(ENGINE_CANCEL_REASON());
       releaseResources();
       cleanup();
     };
@@ -1301,7 +1301,7 @@ const httpTransport = (
     const startedAt = Date.now();
     if (tunnelFailing()) return prepare(request, 'public', { rerouted: { startedAt } });
     const abandon = new AbortController();
-    const stop = onTunnelFailing(() => abandon.abort());
+    const stop = onTunnelFailing(() => abandon.abort(ENGINE_CANCEL_REASON()));
     return prepare(request, 'public', { abandon: abandon.signal }).then(
       (prepared) => {
         stop();

@@ -6,7 +6,7 @@ import { historyDecodeOf } from './history-decode.mjs';
 export { historyDecodeOf } from './history-decode.mjs';
 import { ManagedHttp, prepareFetch } from './managed-http.mjs';
 import { transportFailureMessage } from './request-failure.mjs';
-export { HttpPreparationError } from './managed-http.mjs';
+export { ENGINE_CANCEL_REASON, HttpPreparationError } from './managed-http.mjs';
 
 function signingNonce(value) {
   if (typeof value !== 'string' || value.length < 1 || value.length > 20
