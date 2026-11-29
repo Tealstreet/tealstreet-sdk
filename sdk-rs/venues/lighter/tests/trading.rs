@@ -2498,3 +2498,85 @@ fn decoded_unknown_uses_closed_fields() {
         );
     }
 }
+
+#[test]
+fn review_venue_decoded_unknown_uses_the_closed_nx_projection() {
+    for body in ["not json", r#"{"code":23000,"message":"quota"}"#] {
+        let (mut e, _) = ready_unattributed();
+        let r = begin(&mut e, vec![limit()]);
+        reply(&mut e, &r, 200, body);
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        let events: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.len(), 1, "{body}");
+        let event = events[0];
+        let mut keys: Vec<_> = event.fields.iter().map(|(key, _)| *key).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "command",
+                "outcome",
+                "placedOrderIds",
+                "request",
+                "status",
+                "unknownIndices"
+            ],
+            "{body}: NX #9262 closed field set, got {event:?}"
+        );
+        assert!(event.fields.contains(&("command", "command.7".into())));
+        assert!(
+            event
+                .fields
+                .contains(&("request", r.id.0.to_string().into()))
+        );
+        assert_eq!(event.level, safe_cex_engine::Level::Warn);
+        assert_eq!(event.message, safe_cex_engine::UNKNOWN_OUTCOME_TEXT);
+    }
+}
+
+#[test]
+fn review_decoded_setting_unknown_is_request_correlated_once() {
+    for body in ["not json", r#"{"code":23000,"message":"quota"}"#] {
+        let (mut e, _) = ready_unattributed();
+        e.handle(
+            NOW,
+            Event::Command(Command::SetLeverage {
+                command: 8,
+                symbol: "ETH".into(),
+                leverage: 12.0,
+                side: None,
+            }),
+        );
+        let nonce = http(&mut e, "nextNonce");
+        reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+        let write = http(&mut e, "sendTx");
+        reply(&mut e, &write, 200, body);
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, error }) if error.outcome == Some(Outcome::Unknown))), "{body}: {actions:?}");
+        let events: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.len(), 1, "{body}: {events:?}");
+        assert!(events[0].fields.contains(&("command", "command.8".into())));
+        assert!(
+            events[0]
+                .fields
+                .contains(&("request", write.id.0.to_string().into()))
+        );
+        assert!(events[0].fields.contains(&("status", 200u16.into())));
+    }
+}

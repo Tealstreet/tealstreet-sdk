@@ -325,3 +325,42 @@ fn unknown_hook_projection_matches_nx_9262_bounds_and_never_copies_payloads() {
         Some("65535")
     );
 }
+
+#[test]
+fn review_second_write_unknown_reports_once_with_prior_placement() {
+    for case in ["decoded", "transport", "http"] {
+        let mut e = ready();
+        let first = http(place(
+            &mut e,
+            vec![order(serde_json::json!({})), order(serde_json::json!({}))],
+        ))
+        .remove(0);
+        response(&mut e, &first, NOW + 11., REAL_PLACE);
+        let sent = requests(&mut e);
+        let second = placements(&sent);
+        assert_eq!(second.len(), 1, "{case}: second placement {sent:?}");
+        let second = second[0];
+        match case {
+            "decoded" => response(&mut e, second, NOW + 12., "{}"),
+            "transport" => e.handle(
+                NOW + 12.,
+                Event::HttpFailed {
+                    request: second.id,
+                    error: "lost",
+                },
+            ),
+            _ => response_status(&mut e, second, NOW + 12., 503),
+        }
+        let out = actions(&mut e);
+        assert!(out.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 42, error }) if error.outcome == Some(Outcome::Unknown))), "{case}: {out:?}");
+        let events = events(&out);
+        assert_eq!(events.len(), 1, "{case}: {events:?}");
+        if case == "decoded" {
+            assert_projection(events[0], second.id, Some(200));
+            assert_eq!(
+                field(events[0], "placedOrderIds").unwrap().as_str(),
+                Some("904952998325649712")
+            );
+        }
+    }
+}

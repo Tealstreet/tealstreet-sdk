@@ -229,3 +229,22 @@ fn short_non_decimal_ids_are_omitted() {
         .unwrap();
     assert_eq!(placed.1.as_str(), Some("123"));
 }
+
+#[test]
+fn review_projection_drops_short_non_decimal_ids() {
+    let mut error = VenueError::new(HOSTILE).outcome(Outcome::Unknown);
+    error.partial = Some(Box::new(Partial {
+        order_ids: vec![
+            "1".into(),
+            "0x1f".into(),
+            "abc".into(),
+            "-2".into(),
+            "3".into(),
+        ],
+        total: None,
+        failed_index: None,
+    }));
+    let event = project(1, None, &error);
+    assert_nx_fields(&event, false);
+    assert_eq!(field(&event, "placedOrderIds").as_str(), Some("1,3"));
+}

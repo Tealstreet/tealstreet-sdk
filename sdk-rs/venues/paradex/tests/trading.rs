@@ -4097,3 +4097,47 @@ fn unknown_exception_journal_and_telemetry(h: &Harness) {
         Action::Notice(safe_cex_engine::Notice::Event(event)) if event.code == "order.outcome_unknown"
     )).count(), 1);
 }
+
+#[test]
+fn review_unknown_telemetry_carries_decimal_accepted_ids() {
+    let mut h = private();
+    let orders = ["accepted", "uncertain"].map(|id| {
+        let mut o = opts(OrderType::Market);
+        o.client_order_id = Some(id.into());
+        o
+    });
+    place(&mut h, 91, orders.into());
+    h.reply(
+        "/orders",
+        r#"{"id":"1681462770114201709","client_id":"accepted"}"#,
+    );
+    let second = take_method(&mut h, Method::Post, "/orders");
+    h.respond(second, 200, "{}");
+    let error = failed(&h, 91);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    let events: Vec<_> = h
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::Event(e))
+                if e.code == "order.outcome_unknown" =>
+            {
+                Some(e)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert!(
+        events[0]
+            .fields
+            .contains(&("placedOrderIds", "1681462770114201709".into())),
+        "{:?}",
+        events[0]
+    );
+    assert!(
+        events[0].fields.contains(&("unknownIndices", "1".into())),
+        "{:?}",
+        events[0]
+    );
+}
