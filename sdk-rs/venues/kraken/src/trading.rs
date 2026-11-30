@@ -935,6 +935,11 @@ impl Kraken {
                     "placed" | "partiallyFilled" | "filled"
                 ) || status.order_id.is_empty()
                 {
+                    // A documented refusal, read as the engine's one reduce-only reason.
+                    if status.status == "wouldNotReducePosition" {
+                        return Err(VenueError::reduce_only_refused(status.status.as_str())
+                            .venue_code(status.status.as_str()));
+                    }
                     return Err(status_failure(
                         format!("Kraken placement rejected or incomplete: {}", status.status),
                         &status.status,
