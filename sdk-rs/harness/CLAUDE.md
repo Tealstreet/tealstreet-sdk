@@ -220,9 +220,9 @@ nonpositive runner IDs still refuse, and replay/signing deadlines stay unchanged
 (TEAL-47).** A re-run is attempt 2, and `cpu-ci.mjs` measures only attempt 1, so
 the step says so and names the recovery: push a fresh commit. A runner_id still
 0 after the window fails the same way, with "GitHub runner metadata lagged". Run
-46501060693 had 9 of 35 jobs at runner_id=0 for 6.5 minutes. All 1,451 passing
-seals since 2026-11-20 finished within 59s, so a longer wait would not have
-recovered them. The 30-minute job has no room for one either.
+46501060693 had 9 of 35 jobs at runner_id=0 for 6.5 minutes. A sample of 1,451
+passing seals from runs since 2026-11-20 all finished within 59s, so no seal has
+been seen recovering after a re-list. The 30-minute job has no room for one either.
 The sealed runner_id stays the API's value. `RUNNER_NAME` is the runner reporting
 on itself, and GitHub does not document how it maps to runner_id.
 

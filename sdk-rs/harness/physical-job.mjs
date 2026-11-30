@@ -20,7 +20,7 @@ export async function relistPhysicalJob(load, name, { sleep = ms => new Promise(
 }
 
 // TEAL-47 / run 46501060693: 9 of 35 jobs kept runner_id=0 for the whole window;
-// all 1,451 passing seals since 2026-11-20 finished within 59s. Waiting is no cure
+// 1,451 sampled passing seals since 2026-11-20 all took <=59s. Waiting is no cure
 // and a re-run is attempt 2, so the message names the only recovery: a fresh commit.
 export const RERUN_CANNOT_PASS = 'a re-run cannot pass this step (attempt-1 rule); push a fresh commit';
 
