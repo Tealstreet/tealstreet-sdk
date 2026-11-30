@@ -4325,10 +4325,11 @@ fn cancel_orders_with_symbols_cancels_an_order_the_store_has_lost() {
 
 /// Only an algo naming its own order proves the symbol (TEAL-25). Any other caller
 /// could name the wrong one, and 110001 there would read as cancelled while the order
-/// rests on its real symbol, so a rowless id is refused before sending.
+/// rests on its real symbol, so a rowless id is refused before sending. HyroTrader
+/// shares the plan.
 #[test]
 fn a_rowless_id_another_caller_names_is_refused_unsent() {
-    for variant in [Variant::Linear] {
+    for variant in [Variant::Linear, Variant::Hyrotrader] {
         let mut h = ready(variant);
         h.requests.clear();
         cancel_named(&mut h, 131, "stranger", "BTCUSDT", false);
@@ -4347,7 +4348,7 @@ fn a_rowless_id_another_caller_names_is_refused_unsent() {
 #[test]
 fn a_named_cancel_of_a_listed_row_goes_by_that_row() {
     let row = r#"{"category":"linear","symbol":"BTCUSDT","orderId":"live","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1","cumExecQty":"0","leavesQty":"1"}"#;
-    for variant in [Variant::Linear] {
+    for variant in [Variant::Linear, Variant::Hyrotrader] {
         for own_orders in [true, false] {
             let mut h = ready(variant);
             h.message(
