@@ -694,16 +694,28 @@ async fn fetch_candles(app: &App, request: CandleRequest) -> Reply {
     let fetcher_ran = Rc::new(Cell::new(false));
     let upstream = Rc::new(RefCell::new(None::<String>));
     let fetcher: cache::Fetcher = {
-        let (ran, upstream, symbol) = (
+        let (ran, upstream, symbol, reads) = (
             fetcher_ran.clone(),
             upstream.clone(),
             request.symbol.clone(),
+            app.upstream_reads.clone(),
         );
+        let series = format!("{}|{}", request.exchange, request.symbol);
         Rc::new(move |options| {
             ran.set(true);
-            let (engine, upstream, symbol) = (engine.clone(), upstream.clone(), symbol.clone());
+            let (engine, upstream, symbol, reads, series) = (
+                engine.clone(),
+                upstream.clone(),
+                symbol.clone(),
+                reads.clone(),
+                series.clone(),
+            );
             Box::pin(async move {
-                let result = engine.fetch_candles(&symbol, &options).await;
+                let result = reads
+                    .read(&series, &options, pool::now_ms(), || {
+                        engine.fetch_candles(&symbol, &options)
+                    })
+                    .await;
                 if let Err(message) = &result {
                     *upstream.borrow_mut() = Some(message.clone());
                 }

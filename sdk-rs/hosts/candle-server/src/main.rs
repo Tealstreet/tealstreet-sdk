@@ -12,6 +12,7 @@ mod health;
 mod json;
 mod pool;
 mod routes;
+mod upstream;
 
 use std::{future::Future, pin::Pin, rc::Rc};
 use tokio::sync::{mpsc, oneshot};
@@ -45,6 +46,8 @@ pub struct App {
     pub started: std::time::Instant,
     /// Identical candle requests in flight, each waiting on the first's answer.
     pub candles_in_flight: handlers::InFlight,
+    /// Venue candle reads, shared by the owner's aligned range.
+    pub upstream_reads: Rc<upstream::UpstreamReads>,
 }
 
 type LocalJob = Box<dyn FnOnce(Rc<App>) -> Pin<Box<dyn Future<Output = Reply>>> + Send>;
@@ -115,6 +118,7 @@ async fn serve() -> Result<(), String> {
         redis: health::RedisHealth::from_env(),
         started: std::time::Instant::now(),
         candles_in_flight: handlers::InFlight::default(),
+        upstream_reads: Rc::default(),
     });
     let (jobs, mut inbox) = mpsc::unbounded_channel::<Job>();
     let worker = app.clone();
