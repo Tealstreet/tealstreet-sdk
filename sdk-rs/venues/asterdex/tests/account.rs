@@ -2578,6 +2578,16 @@ fn v3_limit_amend_with_an_unproven_answer_is_unknown_and_never_resent() {
             "{body}: {error:?}"
         );
         assert!(!error.message.contains("not changed"), "{body}: {error:?}");
+        // The journal never records an unproven modify as applied.
+        let rows = error.elements.as_ref().expect("the modify's result");
+        assert!(
+            matches!(
+                rows[0].result,
+                safe_cex_engine::write_plan::ElementResult::Unknown { .. }
+            ),
+            "{body}: {:?}",
+            rows[0].result
+        );
         assert_eq!(
             h.engine.store().order("123").unwrap().price,
             100.0,
