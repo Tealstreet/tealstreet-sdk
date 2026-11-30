@@ -2787,8 +2787,12 @@ fn rejections(h: &mut Harness) -> Vec<String> {
         .collect()
 }
 
-const BLOFIN_CANCELLED: &str = "BloFin cancelled the reduce-only sell BTCUSDT order seconds after \
-     accepting it. Reduce-only orders are cancelled when there is no position to reduce.";
+fn blofin_cancelled(id: &str) -> String {
+    format!(
+        "BloFin cancelled the reduce-only sell BTCUSDT order (ID {id}) seconds after accepting it. \
+         Reduce-only orders are cancelled when there is no position to reduce."
+    )
+}
 
 /// BloFin's cancel names no cause, so none is ever stored.
 fn reason(h: &Harness, id: &str) -> Option<safe_cex_engine::model::RejectReason> {
@@ -2820,12 +2824,54 @@ fn a_reduce_only_order_cancelled_on_arrival_is_announced_once_without_a_cause() 
         OrderStatus::Canceled
     );
     assert_eq!(reason(&h, "601"), None);
-    assert_eq!(rejections(&mut h), [BLOFIN_CANCELLED]);
+    assert_eq!(rejections(&mut h), [blofin_cancelled("601")]);
     h.ws(&reduce_only_event("601", "canceled", 1_000, 1_080));
     assert!(
         rejections(&mut h).is_empty(),
         "a repeated terminal frame must not announce again"
     );
+}
+
+// Two reduce-only sells cancelled together read as two messages, not one repeated (Debbi had two).
+#[test]
+fn two_reduce_only_cancels_on_one_symbol_are_announced_apart() {
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("612", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("613", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("612", "canceled", 1_000, 1_040));
+    h.ws(&reduce_only_event("613", "canceled", 1_000, 1_040));
+    assert_eq!(
+        rejections(&mut h),
+        [blofin_cancelled("612"), blofin_cancelled("613")]
+    );
+}
+
+// The terminal set keeps 500 ids; a cancel replayed after it forgot this one finds the stored
+// order already cancelled and stays quiet.
+#[test]
+fn a_cancel_replayed_after_its_id_left_the_terminal_set_stays_quiet() {
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("614", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("614", "canceled", 1_000, 1_040));
+    assert_eq!(rejections(&mut h), [blofin_cancelled("614")]);
+    for i in 0..501 {
+        let id = format!("9{i:04}");
+        h.ws(&reduce_only_event(&id, "filled", 1_000, 1_000).replace(
+            r#""filledSize":"0","averagePrice":"0""#,
+            r#""filledSize":"200","averagePrice":"60200""#,
+        ));
+    }
+    h.actions.clear();
+    h.ws(&reduce_only_event("614", "canceled", 1_000, 1_040));
+    assert_quiet_cancel(&mut h, "614");
+}
+
+// A cancel for an order this account never saw live announces nothing.
+#[test]
+fn a_reduce_only_cancel_for_an_unseen_order_stays_quiet() {
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("615", "canceled", 1_000, 1_040));
+    assert!(rejections(&mut h).is_empty());
 }
 
 // The notice states only that BloFin cancelled it, so a close cancelled moments after its
@@ -2840,7 +2886,7 @@ fn a_close_cancelled_moments_after_its_position_closed_is_announced_without_a_ca
     h.ws(r#"{"arg":{"channel":"positions"},"data":[]}"#);
     h.ws(&reduce_only_event("602", "canceled", 1_000, 1_040));
     assert_eq!(reason(&h, "602"), None);
-    assert_eq!(rejections(&mut h), [BLOFIN_CANCELLED]);
+    assert_eq!(rejections(&mut h), [blofin_cancelled("602")]);
 }
 
 // A close order outliving its position long after it rested is housekeeping: no notice.

@@ -2144,16 +2144,21 @@ impl Blofin {
                                 // BloFin accepts a reduce-only order with nothing to reduce and then
                                 // cancels it without a word. Say what happened, once, and claim no
                                 // cause: not the user's cancel, provably unfilled, within seconds.
+                                // Only a stored live order qualifies, so a frame replayed after the
+                                // terminal set forgot its id finds it already cancelled and stays quiet.
                                 let notice = first_terminal
                                     && order.reduce_only
                                     && row.state == "canceled"
                                     && row.cancel_source != "user_canceled"
                                     && filled.is_some_and(|qty| qty.0 == 0.0)
                                     && self.filled_native(&order.id) == 0.0
-                                    && cx
-                                        .store
-                                        .order(&order.id)
-                                        .is_none_or(|existing| existing.filled == 0.0)
+                                    && cx.store.order(&order.id).is_some_and(|existing| {
+                                        existing.filled == 0.0
+                                            && !matches!(
+                                                existing.status,
+                                                OrderStatus::Closed | OrderStatus::Canceled
+                                            )
+                                    })
                                     && created.0 > 0.0
                                     && updated.0 >= created.0
                                     && updated.0 - created.0 <= REDUCE_ONLY_NOTICE_WINDOW_MS;
@@ -2169,11 +2174,12 @@ impl Blofin {
                                         OrderSide::Buy => "buy",
                                         OrderSide::Sell => "sell",
                                     };
+                                    // The id keeps two such cancels from reading as one repeated message.
                                     let message = format!(
-                                        "BloFin cancelled the reduce-only {side} {} order seconds after \
-                                         accepting it. Reduce-only orders are cancelled when there is no \
-                                         position to reduce.",
-                                        order.symbol
+                                        "BloFin cancelled the reduce-only {side} {} order (ID {}) seconds \
+                                         after accepting it. Reduce-only orders are cancelled when there is \
+                                         no position to reduce.",
+                                        order.symbol, order.id
                                     );
                                     cx.notice_error(
                                         Level::Error,
