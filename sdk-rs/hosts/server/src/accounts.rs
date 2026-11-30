@@ -1143,6 +1143,7 @@ const BYBIT_SITE_VENUES: [&str; 3] = ["bybit", "bybitinverse", "bybitspot"];
 /// Venues that read the Hyperliquid builder and vault; the browser sends the
 /// builder with every account's init, whatever its venue.
 const HYPERLIQUID_VENUES: [&str; 2] = ["hyperliquid", "hyperliquidspot"];
+const OKX_VENUES: [&str; 4] = ["okx", "okxeu", "okxdemo", "okxeudemo"];
 
 /// A Bybit site on another venue would change nothing the browser engine does,
 /// so the init is refused rather than trusted to route.
@@ -1255,6 +1256,17 @@ pub fn engine_options(init: &InitPayload, public_only: bool) -> Value {
             "hyperliquidBuilder".into(),
             json!({"address": builder.address, "feeTenthsBps": builder.fee_tenths_bps as u32}),
         );
+    }
+    // An affiliate's OKX sub-broker code, as the page's `extra.okxBrokerId`; anything
+    // that is not a valid OKX `tag` stays off the engine, which then sends the main code.
+    if let Some(code) = init
+        .okx_broker_id
+        .as_ref()
+        .filter(|code| valid_okx_broker_code(code))
+        && !public_only
+        && OKX_VENUES.contains(&init.exchange_name.as_str())
+    {
+        options.insert("extra".into(), json!({ "okxBrokerId": code }));
     }
     // Lighter promotes a failing direct socket to read-only, never a routed one.
     if init.exchange_name.starts_with("lighter") && init.tealstreet_ws_route == Some(true) {
@@ -1405,6 +1417,11 @@ pub fn prepare(
         options: remote.options_json.clone(),
         remote: Some(remote),
     })
+}
+
+/// OKX takes `tag` as 1-16 ASCII alphanumerics; the venue crate checks the same again.
+fn valid_okx_broker_code(code: &str) -> bool {
+    (1..=16).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
 fn usable_builder(builder: &crate::envelope::HyperliquidBuilder) -> bool {
@@ -5987,6 +6004,125 @@ pub(crate) mod tests {
         let main = init_frame("");
         let vault = init_frame(r#","vault":"0x3333333333333333333333333333333333333333""#);
         assert_ne!(main.fingerprint(), vault.fingerprint());
+    }
+
+    const OKX_SUB_BROKER: &str = "9ab882ede824SUDE";
+
+    fn okx_init(venue: &str, broker: &str) -> InitPayload {
+        let frame = format!(
+            r#"{{"t":"init","d":{{"accountName":"a","exchangeName":"{venue}","key":"okx-key","passphrase":"okx-pass"{broker}}}}}"#
+        );
+        match serde_json::from_str::<crate::envelope::Inbound>(&frame).unwrap() {
+            crate::envelope::Inbound::Init(init) => *init,
+            _ => panic!("not an init"),
+        }
+    }
+
+    #[test]
+    fn a_valid_okx_sub_broker_code_reaches_the_okx_engine_options() {
+        let code = format!(r#","okxBrokerId":"{OKX_SUB_BROKER}""#);
+        for venue in ["okx", "okxeu", "okxdemo", "okxeudemo"] {
+            let init = okx_init(venue, &code);
+            // DELEGATED construction parses these same options before adding its signer.
+            let native: safe_cex_venues::EngineOptions =
+                serde_json::from_value(engine_options(&init, false)).unwrap();
+            assert_eq!(
+                native
+                    .extra
+                    .as_ref()
+                    .and_then(|extra| extra.okx_broker_id.as_deref()),
+                Some(OKX_SUB_BROKER),
+                "{venue}"
+            );
+            // COSIGNED: the remote-signer rewrite keeps it.
+            let cosigned = prepare(&init, false, Some(SignerLink::new(8, Arc::new(|_| true))))
+                .unwrap()
+                .options;
+            let cosigned: Value = serde_json::from_str(&cosigned).unwrap();
+            assert_eq!(
+                cosigned["extra"],
+                json!({"okxBrokerId": OKX_SUB_BROKER}),
+                "{venue}"
+            );
+        }
+    }
+
+    // OKX protected signer setup is unavailable off Linux, as for the DELEGATED e2e tests.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_valid_okx_sub_broker_code_survives_delegated_construction() {
+        let code = format!(r#","okxBrokerId":"{OKX_SUB_BROKER}""#);
+        for (broker, expected) in [(code.as_str(), Some(OKX_SUB_BROKER)), ("", None)] {
+            let prepared = crate::delegated::prepare_delegated(
+                &okx_init("okx", broker),
+                crate::delegated::DelegatedPair::new(
+                    "okx-key".into(),
+                    "okx-material".into(),
+                    Some("okx-pass".into()),
+                ),
+            )
+            .unwrap_or_else(|_| panic!("synthetic OKX setup"));
+            let native: safe_cex_venues::EngineOptions =
+                serde_json::from_str(&prepared.options).unwrap();
+            assert_eq!(
+                native
+                    .extra
+                    .as_ref()
+                    .and_then(|extra| extra.okx_broker_id.as_deref()),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_absent_or_off_venue_okx_sub_broker_code_is_never_sent() {
+        let absent = okx_init("okx", "");
+        for broker in [
+            "",
+            r#","okxBrokerId":null"#,
+            r#","okxBrokerId":"""#,
+            r#","okxBrokerId":"9ab882ede824SUDE0""#,
+            r#","okxBrokerId":"9ab8-2ede824SUDE""#,
+            r#","okxBrokerId":"9ab882ede824SUDé""#,
+            r#","okxBrokerId":12345"#,
+            r#","okxBrokerId":{"code":"9ab882ede824SUDE"}"#,
+        ] {
+            // A malformed code never refuses the init; the engine keeps the main code.
+            let init = okx_init("okx", broker);
+            assert!(
+                engine_options(&init, false).get("extra").is_none(),
+                "{broker}"
+            );
+            assert_eq!(init.fingerprint(), absent.fingerprint(), "{broker}");
+        }
+        let code = format!(r#","okxBrokerId":"{OKX_SUB_BROKER}""#);
+        // A public account places nothing, and no other venue reads the code.
+        assert!(
+            engine_options(&okx_init("okx", &code), true)
+                .get("extra")
+                .is_none()
+        );
+        for venue in ["bybit", "binance", "bitget"] {
+            let init = okx_init(venue, &code);
+            assert!(
+                engine_options(&init, false).get("extra").is_none(),
+                "{venue}"
+            );
+            assert_eq!(
+                init.fingerprint(),
+                okx_init(venue, "").fingerprint(),
+                "{venue}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_okx_sub_broker_code_is_a_settings_change() {
+        let assigned = okx_init("okx", &format!(r#","okxBrokerId":"{OKX_SUB_BROKER}""#));
+        assert_eq!(
+            differing_fields(&okx_init("okx", "").fingerprint(), &assigned.fingerprint()),
+            ["extra"]
+        );
     }
 
     #[test]
