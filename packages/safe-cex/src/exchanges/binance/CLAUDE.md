@@ -1239,8 +1239,10 @@ USD-M and PM engine lookups query the primary placement account through the
 correct fapi/papi order endpoint, even when ordinary GET reads use secondary
 credentials. `-2013` "Order does not exist" is a non-definitive miss: Binance
 documents no bound on when an accepted order (503 "execution status UNKNOWN")
-becomes visible to this read (TEAL-43). Only a found `REJECTED` row, or an
-`EXPIRED`/`EXPIRED_IN_MATCH` row with nothing filled, is definitive. Unknown markets are non-definitive;
+becomes visible to this read (TEAL-43). A found `REJECTED` row, or an
+`EXPIRED`/`EXPIRED_IN_MATCH` row with nothing filled, is a non-definitive miss too:
+a client ID is unique only among open orders, so the row may be another send's.
+Unknown markets are non-definitive;
 malformed, mismatched, authentication and transport failures are errors.
 `EXPIRED_IN_MATCH` is canceled, like `EXPIRED`, in both TS history/lookup and
 Rust; an STP expiration does not mean the order filled.

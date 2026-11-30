@@ -617,9 +617,10 @@ impl Hyperliquid {
                         return Err("Malformed Hyperliquid order lookup status".into());
                     }
                     let row = row.order.ok_or("Missing lookup order")?;
-                    // A rejection was never placed; an unknown status cannot say either way.
+                    // HL keeps no cloid unique, even among open orders, and answers with the
+                    // latest order: a rejected row can hide an earlier live one (TEAL-43).
                     if row.status == "rejected" || row.status.ends_with("Rejected") {
-                        return Ok("{\"found\":false,\"definitive\":true}".into());
+                        return Ok("{\"found\":false,\"definitive\":false}".into());
                     }
                     let cancelled =
                         row.status.ends_with("anceled") || row.status == "scheduledCancel";

@@ -1252,10 +1252,14 @@ fn general_page_cap_returns_bounded_rows_with_one_owned_gap() {
     assert!(matches!(notices[1], Notice::CommandDone { .. }));
     assert!(h.requests.iter().all(|r| !r.url.ends_with("fill_history")));
 }
+// GRVT requires a client_order_id "unique for all active orders in a subaccount" only
+// (OVERLAPPING_CLIENT_ORDER_ID, https://api-docs.grvt.io/trading_api/) and does not say
+// which row a reused ID returns, so a REJECTED row may be another send's and is never
+// proof the lost one was not placed (TEAL-43).
 #[test]
 fn client_lookup_says_placed_only_for_an_order_the_venue_took() {
     for (status, traded, expected) in [
-        ("REJECTED", "0", Some(r#""definitive":true"#)),
+        ("REJECTED", "0", Some(r#""definitive":false"#)),
         ("CANCELLED", "0", Some(r#""definitive":false"#)),
         ("CANCELLED", "2", None),
     ] {
