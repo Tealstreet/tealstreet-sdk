@@ -344,8 +344,9 @@ line (`connectFailureCode`). Codes live in `oneShotResult.ts`; the docs table in
 ## Startup checkin (web mount gate)
 
 Every CLI process fires a single best-effort `POST /api/cli/checkin`
-right after `interceptConsole()` in `src/index.ts`. The web side reads
-`settings.cli.checkins[<webPlatform>]` to decide whether to mount its
+right after `interceptConsole()` in `src/index.ts`. The server keeps it
+in its own `cli_checkins` table, and the web reads it back with
+`GET /api/cli/checkin` to decide whether to mount its
 `CliListenerWorker` — without that gate, every user's web app was
 hitting `ws://127.0.0.1:53219/ws` on every page load and logging 3+
 connection errors regardless of whether they actually run the CLI.
@@ -353,23 +354,28 @@ connection errors regardless of whether they actually run the CLI.
 Contract:
 
 - `src/checkin.ts:fireCheckin()` — module-level latch (at most one
-  POST per CLI process), no-op when not logged in, no-op on
-  unsupported platforms (BSD etc.), swallows network failures.
+  POST per CLI process). It never throws and never prints: it runs for
+  every subcommand. `checkinOutcome()` resolves to `ok`,
+  `not-logged-in`, `unsupported-platform` or `failed` (non-2xx status or
+  network error, with the reason).
+- **A bad outcome is printed by the REPL listener** (`listener/index.ts`,
+  via `describeCheckinProblem`) as a warning naming the cause and the way
+  out. It used to be swallowed, and the server answered 500 to every
+  check-in for months, so no unpaired browser could ever start account
+  sync and nothing said why (TEAL-54). Do not make it silent again.
 - Sends the stored proxy token as `Authorization: Bearer <token>`;
   the web route verifies it with the `privateProxyKey` public
   counterpart via `apps/web/src/app/api/utils/verifyProxyToken.ts`
   (NOT Auth0 `/userinfo` — the CLI's token is RS256-signed by us,
   not an Auth0 access token).
-- Backend write is a narrow `fn_upsert_cli_checkin` JSONB merge
-  (`supabase/users_app_settings_cli_checkin.sql`) — NOT the
-  destructive full-blob upsert that `POST /api/settings` uses, which
-  would wipe the rest of the user's settings.
 
 If you rename either side: update both `apps/cli/src/checkin.ts` and
-`apps/web/src/app/api/cli/checkin/route.ts` in the same commit and
+`apps/web/src/app/api/cli/checkin/route.ts` and
 update the `/api/cli/checkin` reference in this paragraph. The
 co-located web doc is `apps/web/src/components/cliListener/CLAUDE.md`
-→ "Mount gate — don't remove it".
+→ "Mount gate — don't remove it". The user-facing half is
+`operations/listener.md#web-auto-connect-gate` and the troubleshooting
+entry it links.
 
 ## Remote Signing
 
