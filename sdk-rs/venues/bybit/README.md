@@ -78,6 +78,11 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
 - A native `110001` cancel answer satisfies the cancellation intent without a
   resend. Existing fresh-read, fill-retention and unknown-outcome protections
   remain authoritative; it does not invent a cancellation or fill event.
+- `CancelOrdersWithSymbols` cancels an id the store holds no row for only when
+  the command carries `own_orders`: the chaser or a TWAP naming an order it placed,
+  so the symbol is proven. Any other caller's rowless id is refused NotSent before
+  sending (TEAL-25), since `110001` on a wrong symbol would satisfy the cancel while
+  the order rests on its real one. A listed row's own symbol routes its cancel.
 - Protective-edit proof pages can contain ordinary orders without a trigger
   source. The edited/cancelled stop still requires its exact known `triggerBy`;
   missing/changed target evidence fails the proof. A live or executed old stop
