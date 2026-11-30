@@ -2754,10 +2754,6 @@ fn reduce_only_event(id: &str, state: &str, created: u64, updated: u64) -> Strin
 }
 
 fn flat_harness() -> Harness {
-    flat_harness_with_pending(r#"{"code":"0","data":[]}"#)
-}
-
-fn flat_harness_with_pending(pending: &str) -> Harness {
     let mut h = Harness::new();
     h.open_private();
     h.modes();
@@ -2766,12 +2762,11 @@ fn flat_harness_with_pending(pending: &str) -> Harness {
         "balances",
         r#"{"code":"0","data":[{"currency":"USDT","balance":"11012","available":"11012","frozen":"0"}]}"#,
     );
-    h.reply("orders-pending", pending);
-    // A non-empty page asks for the next one; answer it empty.
-    if h.pending.iter().any(|r| r.url.contains("orders-pending")) {
-        h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
-    }
-    for path in ["orders-tpsl-pending", "orders-algo-pending"] {
+    for path in [
+        "orders-pending",
+        "orders-tpsl-pending",
+        "orders-algo-pending",
+    ] {
         h.reply(path, r#"{"code":"0","data":[]}"#);
     }
     h.actions.clear();
@@ -2792,214 +2787,146 @@ fn rejections(h: &mut Harness) -> Vec<String> {
         .collect()
 }
 
-// Debbi, 2026-11-30: two reduce-only sells appeared and vanished with no message.
-#[test]
-fn a_reduce_only_order_cancelled_on_arrival_keeps_its_reason_and_says_so_once() {
-    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
-    use safe_cex_engine::model::{OrderStatus, RejectReason};
-    let mut h = flat_harness();
-    h.ws(&reduce_only_event("601", "live", 1_000, 1_000));
-    h.ws(&reduce_only_event("601", "canceled", 1_000, 1_040));
-    let order = h.e.store().order("601").unwrap();
-    assert_eq!(order.status, OrderStatus::Canceled);
-    assert_eq!(
-        order.extra.as_ref().and_then(|extra| extra.reject_reason),
-        Some(RejectReason::ReduceOnly)
-    );
-    assert_eq!(
-        rejections(&mut h),
-        [format!(
-            "BloFin cancelled the sell BTCUSDT order: {REDUCE_ONLY_REFUSED}"
-        )]
-    );
-    h.ws(&reduce_only_event("601", "canceled", 1_000, 1_080));
-    assert!(
-        rejections(&mut h).is_empty(),
-        "a repeated terminal frame must not toast again"
-    );
+const BLOFIN_CANCELLED: &str = "BloFin cancelled the reduce-only sell BTCUSDT order seconds after \
+     accepting it. Reduce-only orders are cancelled when there is no position to reduce.";
+
+/// BloFin's cancel names no cause, so none is ever stored.
+fn reason(h: &Harness, id: &str) -> Option<safe_cex_engine::model::RejectReason> {
+    h.e.store()
+        .order(id)
+        .and_then(|order| order.extra.as_ref().and_then(|extra| extra.reject_reason))
 }
 
-// A close order outliving its position is housekeeping, not a refusal of what the trader just sent.
-#[test]
-fn a_reduce_only_order_cancelled_long_after_it_rested_stays_quiet() {
-    use safe_cex_engine::model::{OrderStatus, RejectReason};
-    let mut h = flat_harness();
-    h.ws(&reduce_only_event("602", "live", 1_000, 1_000));
-    h.ws(&reduce_only_event("602", "canceled", 1_000, 3_600_000));
-    let order = h.e.store().order("602").unwrap();
-    assert_eq!(order.status, OrderStatus::Canceled);
-    assert_eq!(
-        order.extra.as_ref().and_then(|extra| extra.reject_reason),
-        None::<RejectReason>
-    );
-    assert!(rejections(&mut h).is_empty());
-}
-
-/// Cancels that are not evidence of a refusal: no reason is kept and nothing is said.
 fn assert_quiet_cancel(h: &mut Harness, id: &str) {
     use safe_cex_engine::model::OrderStatus;
-    let order = h.e.store().order(id).unwrap();
-    assert_eq!(order.status, OrderStatus::Canceled, "{id}");
     assert_eq!(
-        order.extra.as_ref().and_then(|extra| extra.reject_reason),
-        None,
+        h.e.store().order(id).unwrap().status,
+        OrderStatus::Canceled,
         "{id}"
     );
+    assert_eq!(reason(h, id), None, "{id}");
     assert!(rejections(h).is_empty(), "{id}");
 }
 
-// The trader's own cancel within the window is not a refusal.
+// Debbi, 2026-11-30: two reduce-only sells appeared and vanished with no message.
 #[test]
-fn a_reduce_only_order_the_user_cancels_on_arrival_stays_quiet() {
+fn a_reduce_only_order_cancelled_on_arrival_is_announced_once_without_a_cause() {
+    use safe_cex_engine::model::OrderStatus;
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("601", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("601", "canceled", 1_000, 1_040));
+    assert_eq!(
+        h.e.store().order("601").unwrap().status,
+        OrderStatus::Canceled
+    );
+    assert_eq!(reason(&h, "601"), None);
+    assert_eq!(rejections(&mut h), [BLOFIN_CANCELLED]);
+    h.ws(&reduce_only_event("601", "canceled", 1_000, 1_080));
+    assert!(
+        rejections(&mut h).is_empty(),
+        "a repeated terminal frame must not announce again"
+    );
+}
+
+// The notice states only that BloFin cancelled it, so a close cancelled moments after its
+// position closed is announced too: accurate, though not a refusal (accepted, TEAL 2026-11-30).
+#[test]
+fn a_close_cancelled_moments_after_its_position_closed_is_announced_without_a_cause() {
+    let mut h = flat_harness();
+    h.ws(&format!(
+        r#"{{"arg":{{"channel":"positions"}},"data":[{POSITION}]}}"#
+    ));
+    h.ws(&reduce_only_event("602", "live", 1_000, 1_000));
+    h.ws(r#"{"arg":{"channel":"positions"},"data":[]}"#);
+    h.ws(&reduce_only_event("602", "canceled", 1_000, 1_040));
+    assert_eq!(reason(&h, "602"), None);
+    assert_eq!(rejections(&mut h), [BLOFIN_CANCELLED]);
+}
+
+// A close order outliving its position long after it rested is housekeeping: no notice.
+#[test]
+fn a_reduce_only_order_cancelled_long_after_it_rested_stays_quiet() {
     let mut h = flat_harness();
     h.ws(&reduce_only_event("603", "live", 1_000, 1_000));
-    h.ws(&reduce_only_event("603", "canceled", 1_000, 1_040).replace(
-        r#""state":"canceled""#,
-        r#""state":"canceled","cancelSource":"user_canceled""#,
-    ));
+    h.ws(&reduce_only_event("603", "canceled", 1_000, 3_600_000));
     assert_quiet_cancel(&mut h, "603");
 }
 
-// Missing or reversed times cannot place the cancel inside the arrival window.
+// The trader's own cancel is not BloFin cancelling it.
+#[test]
+fn a_reduce_only_order_the_user_cancels_on_arrival_stays_quiet() {
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("604", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("604", "canceled", 1_000, 1_040).replace(
+        r#""state":"canceled""#,
+        r#""state":"canceled","cancelSource":"user_canceled""#,
+    ));
+    assert_quiet_cancel(&mut h, "604");
+}
+
+// Missing or reversed times cannot place the cancel inside the window.
 #[test]
 fn a_reduce_only_cancel_without_ordered_times_stays_quiet() {
     let mut h = flat_harness();
-    h.ws(&reduce_only_event("604", "live", 1_000, 1_000));
-    h.ws(&reduce_only_event("604", "canceled", 1_000, 1_000).replace(r#","updateTime":"1000""#, ""));
-    assert_quiet_cancel(&mut h, "604");
-    h.ws(&reduce_only_event("605", "live", 2_000, 2_000));
-    h.ws(&reduce_only_event("605", "canceled", 2_000, 1_000));
+    h.ws(&reduce_only_event("605", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("605", "canceled", 1_000, 1_000).replace(r#","updateTime":"1000""#, ""));
     assert_quiet_cancel(&mut h, "605");
-    h.ws(&reduce_only_event("606", "live", 0, 0));
-    h.ws(&reduce_only_event("606", "canceled", 0, 0)
-        .replace(r#","createTime":"0","updateTime":"0""#, ""));
+    h.ws(&reduce_only_event("606", "live", 2_000, 2_000));
+    h.ws(&reduce_only_event("606", "canceled", 2_000, 1_000));
     assert_quiet_cancel(&mut h, "606");
-}
-
-// A close order placed while a position was open had something to reduce: when another
-// order flattens the position and BloFin cancels it moments later, that is housekeeping.
-#[test]
-fn a_reduce_only_order_opened_against_a_position_stays_quiet_when_it_closes() {
-    let mut h = flat_harness();
-    h.ws(&format!(
-        r#"{{"arg":{{"channel":"positions"}},"data":[{POSITION}]}}"#
-    ));
-    assert!(!h.e.store().positions().is_empty());
-    h.ws(&reduce_only_event("607", "live", 1_000, 1_000));
-    h.ws(r#"{"arg":{"channel":"positions"},"data":[]}"#);
-    assert!(h.e.store().positions().is_empty());
-    h.ws(&reduce_only_event("607", "canceled", 1_000, 1_040));
-    assert_quiet_cancel(&mut h, "607");
-    // A replayed terminal frame must not reclassify what the first one decided.
-    h.ws(&reduce_only_event("607", "canceled", 1_000, 1_060));
+    h.ws(&reduce_only_event("607", "live", 0, 0));
+    h.ws(&reduce_only_event("607", "canceled", 0, 0)
+        .replace(r#","createTime":"0","updateTime":"0""#, ""));
     assert_quiet_cancel(&mut h, "607");
 }
 
-// An order the REST census saw first was never seen opening, so its cancel is unclassified.
-#[test]
-fn a_reduce_only_order_first_seen_in_the_pending_census_stays_quiet() {
-    let row = reduce_only_event("608", "live", 1_000, 1_000);
-    let data = &row[row.find(r#""data":"#).unwrap() + 7..row.len() - 1];
-    let mut h = flat_harness_with_pending(&format!(r#"{{"code":"0","data":{data}}}"#));
-    assert!(
-        h.e.store().order("608").is_some(),
-        "the census row is stored"
-    );
-    h.ws(&reduce_only_event("608", "live", 1_000, 1_000));
-    h.ws(&reduce_only_event("608", "canceled", 1_000, 1_040));
-    assert_quiet_cancel(&mut h, "608");
-}
-
-// Before positions load there is no evidence the account was flat.
-#[test]
-fn a_reduce_only_order_seen_before_positions_load_stays_quiet() {
-    let mut h = Harness::new();
-    h.open_private();
-    h.modes();
-    assert!(!h.e.store().loaded().positions);
-    h.ws(&reduce_only_event("609", "live", 1_000, 1_000));
-    h.ws(&reduce_only_event("609", "canceled", 1_000, 1_040));
-    assert!(rejections(&mut h).is_empty());
-    assert_eq!(
-        h.e.store()
-            .order("609")
-            .and_then(|order| order.extra.as_ref().and_then(|extra| extra.reject_reason)),
-        None
-    );
-}
-
-// A cancel with no live sighting before it carries no evidence either.
-#[test]
-fn a_reduce_only_cancel_never_seen_live_stays_quiet() {
-    let mut h = flat_harness();
-    h.ws(&reduce_only_event("610", "canceled", 1_000, 1_040));
-    assert!(rejections(&mut h).is_empty());
-}
-
-// The open-while-flat record is bounded: an order pushed out of it is simply unclassified.
-#[test]
-fn the_flat_at_open_record_is_bounded() {
-    let mut h = flat_harness();
-    h.ws(&reduce_only_event("700", "live", 1_000, 1_000));
-    for n in 0..500 {
-        h.ws(&reduce_only_event(
-            &format!("{}", 701 + n),
-            "live",
-            1_000,
-            1_000,
-        ));
-    }
-    h.ws(&reduce_only_event("700", "canceled", 1_000, 1_040));
-    assert!(
-        rejections(&mut h).is_empty(),
-        "the evicted order is not classified"
-    );
-    h.ws(&reduce_only_event("1200", "canceled", 1_000, 1_040));
-    assert_eq!(rejections(&mut h).len(), 1, "a recorded order still is");
-}
-
-// After a reconnect the stored positions are stale until refreshed: nothing is classified.
-#[test]
-fn a_reduce_only_cancel_after_a_reconnect_before_positions_refresh_stays_quiet() {
-    let mut h = flat_harness();
-    h.reconnect_private();
-    h.ws(r#"{"event":"login","code":"0"}"#);
-    h.actions.clear();
-    h.ws(&reduce_only_event("620", "live", 1_000, 1_000));
-    h.ws(&reduce_only_event("620", "canceled", 1_000, 1_040));
-    assert_quiet_cancel(&mut h, "620");
-}
-
-// A position reported on the symbol after the order opened revokes the evidence, whichever
-// stream arrived first.
-#[test]
-fn a_position_pushed_after_a_reduce_only_order_opened_revokes_the_refusal() {
-    let mut h = flat_harness();
-    h.ws(&reduce_only_event("621", "live", 1_000, 1_000));
-    h.ws(&format!(
-        r#"{{"arg":{{"channel":"positions"}},"data":[{POSITION}]}}"#
-    ));
-    h.ws(r#"{"arg":{"channel":"positions"},"data":[]}"#);
-    h.ws(&reduce_only_event("621", "canceled", 1_000, 1_040));
-    assert_quiet_cancel(&mut h, "621");
-}
-
-// Only an explicit zero fill counts: a missing quantity, or fill progress already seen, does not.
+// Only an explicit zero fill, with no fill seen before, counts as unfilled.
 #[test]
 fn a_reduce_only_cancel_without_proof_of_no_fill_stays_quiet() {
     let mut h = flat_harness();
-    h.ws(&reduce_only_event("622", "live", 1_000, 1_000));
-    h.ws(&reduce_only_event("622", "canceled", 1_000, 1_040).replace(r#""filledSize":"0","#, ""));
-    assert_quiet_cancel(&mut h, "622");
-    h.ws(&reduce_only_event("623", "live", 1_000, 1_000));
-    h.ws(&reduce_only_event("623", "partially_filled", 1_000, 1_020)
-        .replace(r#""filledSize":"0""#, r#""filledSize":"50""#));
-    h.ws(&reduce_only_event("623", "canceled", 1_000, 1_040).replace(r#""filledSize":"0","#, ""));
-    assert!(rejections(&mut h).is_empty());
-    assert_eq!(
-        h.e.store()
-            .order("623")
-            .and_then(|order| order.extra.as_ref().and_then(|extra| extra.reject_reason)),
-        None
+    h.ws(&reduce_only_event("608", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("608", "canceled", 1_000, 1_040).replace(r#""filledSize":"0","#, ""));
+    assert_quiet_cancel(&mut h, "608");
+    h.ws(&reduce_only_event("609", "live", 1_000, 1_000));
+    h.ws(
+        &reduce_only_event("609", "partially_filled", 1_000, 1_020).replace(
+            r#""filledSize":"0","averagePrice":"0""#,
+            r#""filledSize":"50","averagePrice":"60200""#,
+        ),
     );
+    h.ws(&reduce_only_event("609", "canceled", 1_000, 1_040).replace(r#""filledSize":"0","#, ""));
+    assert!(rejections(&mut h).is_empty());
+    assert_eq!(reason(&h, "609"), None);
+}
+
+// A fill reported without a price leaves no execution baseline, but the stored order still
+// shows it filled; a stale zero-fill cancel after it must not announce.
+#[test]
+fn a_reduce_only_cancel_after_an_unpriced_fill_stays_quiet() {
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("610", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("610", "partially_filled", 1_000, 1_020)
+        .replace(r#""filledSize":"0""#, r#""filledSize":"50""#));
+    assert!(h.e.store().order("610").unwrap().filled > 0.0);
+    h.ws(&reduce_only_event("610", "canceled", 1_000, 1_040));
+    assert!(rejections(&mut h).is_empty());
+    assert_eq!(reason(&h, "610"), None);
+}
+
+// An ordinary order cancelled quickly says nothing.
+#[test]
+fn a_quick_cancel_of_an_ordinary_order_stays_quiet() {
+    let mut h = flat_harness();
+    let ordinary = |state| {
+        reduce_only_event(
+            "611",
+            state,
+            1_000,
+            if state == "live" { 1_000 } else { 1_040 },
+        )
+        .replace(r#""reduceOnly":"true""#, r#""reduceOnly":"false""#)
+    };
+    h.ws(&ordinary("live"));
+    h.ws(&ordinary("canceled"));
+    assert_quiet_cancel(&mut h, "611");
 }

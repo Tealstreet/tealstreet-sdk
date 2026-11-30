@@ -48,8 +48,8 @@ const ORDERS_SCOPE: &str = "orders";
 /// The least wait before the census owed after one the stream outran, so a
 /// busy symbol cannot drive back-to-back census reads.
 const CENSUS_FOLLOW_UP_MS: f64 = 2_000.0;
-/// A reduce-only cancel this soon after creation is the venue refusing it, not a close outliving its position.
-const REDUCE_ONLY_REFUSAL_WINDOW_MS: f64 = 5_000.0;
+/// BloFin cancels a reduce-only order with nothing to reduce seconds after accepting it.
+const REDUCE_ONLY_NOTICE_WINDOW_MS: f64 = 5_000.0;
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -151,14 +151,6 @@ pub(crate) struct Account {
     fill_order: VecDeque<String>,
     terminal: HashSet<String>,
     terminal_order: VecDeque<String>,
-    /// Reduce-only orders (id to symbol) seen live while positions were current and their
-    /// symbol held none: the only evidence a quick cancel was BloFin refusing it. Bounded,
-    /// cleared on disconnect and revoked by any position on the symbol; an order missing
-    /// from it is simply not classified.
-    flat_at_open: HashMap<String, String>,
-    flat_order: VecDeque<String>,
-    /// Positions were committed since the private socket last authenticated.
-    positions_current: bool,
     tick: Option<TimerId>,
     debounce: Option<TimerId>,
     retry: Option<(TimerId, u32)>,
@@ -256,33 +248,6 @@ impl Account {
         Self::default()
     }
 
-    fn note_flat_at_open(&mut self, id: &str, symbol: &str) {
-        if self
-            .flat_at_open
-            .insert(id.to_owned(), symbol.to_owned())
-            .is_none()
-        {
-            self.flat_order.push_back(id.to_owned());
-            if self.flat_order.len() > 500
-                && let Some(expired) = self.flat_order.pop_front()
-            {
-                self.flat_at_open.remove(&expired);
-            }
-        }
-    }
-    fn forget_flat_at_open(&mut self, id: &str) -> bool {
-        let was = self.flat_at_open.remove(id).is_some();
-        if was {
-            self.flat_order.retain(|other| other != id);
-        }
-        was
-    }
-    /// A dropped private socket leaves positions and orders unobserved: forget it all.
-    pub(crate) fn forget_flat_evidence(&mut self) {
-        self.flat_at_open.clear();
-        self.flat_order.clear();
-        self.positions_current = false;
-    }
     fn remember_terminal(&mut self, id: &str) {
         if self.terminal.insert(id.to_owned()) {
             self.terminal_order.push_back(id.to_owned());
@@ -1038,8 +1003,8 @@ impl Blofin {
             extra: Some(OrderExtra {
                 remaining_native: Some(clean(o.size.0 - o.filled_size.0)),
                 filled_in_placement_units: Some(o.filled_size.0),
-                // A reduce-only refusal is never read off one row: the orders stream
-                // decides it from what it saw when the order opened (`flat_at_open`).
+                // BloFin's cancel names no cause, and positions cannot prove one (its
+                // streams are unordered), so no reject reason is inferred.
                 ..OrderExtra::default()
             }),
         };
@@ -1290,22 +1255,6 @@ impl Blofin {
                 .filter(|p| p.contracts > 0.0)
                 .collect(),
         );
-        // A position on a symbol means its reduce-only orders had something to reduce.
-        let held: HashSet<String> = cx
-            .store
-            .positions()
-            .iter()
-            .filter(|p| p.contracts > 0.0)
-            .map(|p| p.symbol.clone())
-            .collect();
-        let account = &mut self.account;
-        account
-            .flat_at_open
-            .retain(|_, symbol| !held.contains(symbol.as_str()));
-        account
-            .flat_order
-            .retain(|id| account.flat_at_open.contains_key(id));
-        account.positions_current = account.authenticated;
     }
     pub(crate) fn account_item(
         &mut self,
@@ -2192,55 +2141,45 @@ impl Blofin {
                                 let first_terminal = !self.account.terminal.contains(&order.id);
                                 self.account.remember_terminal(&order.id);
                                 self.account.sources.remove(&order.id);
-                                let flat_at_open = self.account.forget_flat_at_open(&order.id);
                                 // BloFin accepts a reduce-only order with nothing to reduce and then
-                                // cancels it without a word. Only the first terminal frame decides, and
-                                // only on evidence: seen open while flat, still flat, not the user's
-                                // cancel, unfilled, and cancelled within the window of ordered times.
-                                let refused = first_terminal
-                                    && flat_at_open
+                                // cancels it without a word. Say what happened, once, and claim no
+                                // cause: not the user's cancel, provably unfilled, within seconds.
+                                let notice = first_terminal
                                     && order.reduce_only
                                     && row.state == "canceled"
                                     && row.cancel_source != "user_canceled"
                                     && filled.is_some_and(|qty| qty.0 == 0.0)
                                     && self.filled_native(&order.id) == 0.0
-                                    && self.account.positions_current
-                                    && !cx
+                                    && cx
                                         .store
-                                        .positions()
-                                        .iter()
-                                        .any(|p| p.symbol == order.symbol && p.contracts > 0.0)
+                                        .order(&order.id)
+                                        .is_none_or(|existing| existing.filled == 0.0)
                                     && created.0 > 0.0
                                     && updated.0 >= created.0
-                                    && updated.0 - created.0 <= REDUCE_ONLY_REFUSAL_WINDOW_MS;
-                                let reject = refused.then_some(RejectReason::ReduceOnly);
+                                    && updated.0 - created.0 <= REDUCE_ONLY_NOTICE_WINDOW_MS;
                                 if !cx
                                     .store
                                     .order(&order.id)
                                     .is_some_and(|existing| existing.status == OrderStatus::Closed)
                                 {
-                                    // Only the status and reason move: the stored fill progress stays.
-                                    cx.store.update_order(&order.id, |stored| {
-                                        stored.status = order.status;
-                                        if let Some(reason) = reject {
-                                            stored
-                                                .extra
-                                                .get_or_insert_with(OrderExtra::default)
-                                                .reject_reason = Some(reason);
-                                        }
-                                    });
-                                    if refused {
-                                        cx.notice_error(
-                                            Level::Error,
-                                            code::ORDER_REJECTED,
-                                            &VenueError::reduce_only_cancelled(
-                                                "BloFin",
-                                                order.side,
-                                                &order.symbol,
-                                                row.state.as_ref(),
-                                            ),
-                                        );
-                                    }
+                                    cx.store.set_order_status(&order.id, order.status);
+                                }
+                                if notice {
+                                    let side = match order.side {
+                                        OrderSide::Buy => "buy",
+                                        OrderSide::Sell => "sell",
+                                    };
+                                    let message = format!(
+                                        "BloFin cancelled the reduce-only {side} {} order seconds after \
+                                         accepting it. Reduce-only orders are cancelled when there is no \
+                                         position to reduce.",
+                                        order.symbol
+                                    );
+                                    cx.notice_error(
+                                        Level::Error,
+                                        code::ORDER_REJECTED,
+                                        &VenueError::new(message).venue_message(row.state.as_ref()),
+                                    );
                                 }
                                 continue;
                             }
@@ -2269,21 +2208,6 @@ impl Blofin {
                                     self.account.execution_progress(&order.id, 0.0, Some(0.0));
                                 }
                                 self.account.observe_live_order(&order.id);
-                            }
-                            if order.reduce_only {
-                                // The first sighting decides; a REST census seeing it first leaves
-                                // it unclassified. Any later sighting of a position revokes it.
-                                let first_seen = !self.account.sources.contains_key(&order.id);
-                                let held = cx
-                                    .store
-                                    .positions()
-                                    .iter()
-                                    .any(|p| p.symbol == order.symbol && p.contracts > 0.0);
-                                if held {
-                                    self.account.forget_flat_at_open(&order.id);
-                                } else if first_seen && self.account.positions_current {
-                                    self.account.note_flat_at_open(&order.id, &order.symbol);
-                                }
                             }
                             self.account
                                 .sources
