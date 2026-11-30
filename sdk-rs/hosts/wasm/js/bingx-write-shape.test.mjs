@@ -14,9 +14,14 @@ test('shape validator drops unknown properties without reading their getters',()
  assert.deepEqual(host.bingxWriteShapeOf?.(source),record());
 });
 test('invalid enum, parameter value, numeric bounds and hostile accessors fail closed',()=>{
- const cases=[{...record(),endpointFamily:'https://private.example'},{...record(),parameterNames:['orderId=secret']},{...record(),idClass:'secret'}, {...record(),idDigits:65},{...record(),replacement:true},{...record(),targetKind:'raw-secret'}, {...record(),method:'GET'}, {...record(),symbolFormat:'BTC-USDT'}, {...record(),idClass:'other',idDigits:19}];
+ const cases=[{...record(),endpointFamily:'https://private.example'},{...record(),parameterNames:['orderId=secret']},{...record(),idClass:'secret'}, {...record(),idDigits:65},{...record(),replacement:true},{...record(),targetKind:'raw-secret'}, {...record(),method:'GET'}, {...record(),symbolFormat:'BTC-USDT'}, {...record(),idClass:'other',idDigits:19}, {...record(),idClass:'numericOverInt64',idDigits:0}];
  for(const value of cases)assert.equal(host.bingxWriteShapeOf?.(value),undefined);
  const throwing=record();Object.defineProperty(throwing,'idClass',{get(){throw Error('unreadable')}});assert.equal(host.bingxWriteShapeOf?.(throwing),undefined);
+});
+
+test('an all-digit id above int64 keeps its own class and digit count (EK1)',()=>{
+ const value={...record(),idClass:'numericOverInt64',idDigits:19};
+ assert.deepEqual(host.bingxWriteShapeOf?.(value),value);
 });
 
 test('nested indexed outcomes preserve the same validated record',()=>{
