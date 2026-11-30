@@ -349,9 +349,9 @@ impl Hyperliquid {
                     Effect::Cancel(_) if job.amend_source.is_none() => {
                         safe_cex_engine::classify::Intent::Cancel
                     }
-                    Effect::Cancel(_) | Effect::Place(_) if job.amend_source.is_some() => {
-                        safe_cex_engine::classify::Intent::Amend
-                    }
+                    Effect::Cancel(_) => safe_cex_engine::classify::Intent::Amend,
+                    // An amend's replacement (or put-back) is a placement: HL's place
+                    // refusals apply to it (TEALSTREET-NEXT-EKA).
                     _ => safe_cex_engine::classify::Intent::Place,
                 },
             )
@@ -744,7 +744,6 @@ impl Hyperliquid {
         let idempotent_cancel = !self.spot;
         let intent = match &request.effect {
             Effect::Place(_) if request.order_reply == OrderReply::FullPosition => Intent::Setting,
-            Effect::Place(_) if job.amend_source.is_some() => Intent::Amend,
             Effect::Place(_) => Intent::Place,
             Effect::Cancel(_) if idempotent_cancel || job.protection.is_some() => Intent::Cancel,
             Effect::Cancel(_) => Intent::Amend,
