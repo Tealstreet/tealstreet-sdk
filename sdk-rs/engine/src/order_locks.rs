@@ -99,7 +99,9 @@ fn scope_of(command: &Command, store: &Store) -> Option<(CommandId, Scope)> {
             scope.ids.clone_from(ids);
             *command
         }
-        Command::CancelOrdersWithSymbols { command, orders } => {
+        Command::CancelOrdersWithSymbols {
+            command, orders, ..
+        } => {
             scope.cancel_only = true;
             scope.ids.extend(orders.iter().map(|o| o.id.clone()));
             scope

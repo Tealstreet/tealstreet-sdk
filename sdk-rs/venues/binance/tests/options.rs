@@ -232,6 +232,50 @@ fn option_cancel_uses_native_id_and_quantity_ack_without_resending() {
     assert!(h.requests.is_empty());
     assert_eq!(h.done.iter().filter(|(id, _)| *id == 80).count(), 1);
 }
+/// An algo's own option order the store holds no row of is cancelled by its named
+/// symbol and Binance's order id (AGT-394); from any other caller it is refused unsent.
+#[test]
+fn an_own_option_order_never_listed_is_cancelled_by_its_named_symbol() {
+    for own_orders in [true, false] {
+        let mut h = started(true);
+        h.respond("/eapi/v1/openOrders", 200, "[]");
+        h.requests.clear();
+        h.event(Event::Command(Command::CancelOrdersWithSymbols {
+            command: 83,
+            orders: vec![safe_cex_engine::model::CancelOrderRef {
+                id: "4611875134427365001".into(),
+                symbol: SYMBOL.into(),
+            }],
+            own_orders,
+        }));
+        if !own_orders {
+            assert!(h.requests.is_empty(), "{:?}", h.requests);
+            assert!(h.result(83).unwrap().is_err());
+            continue;
+        }
+        let request = h.take("/eapi/v1/order?");
+        assert!(
+            request
+                .url
+                .contains("symbol=BTC-261225-85000-C&orderId=4611875134427365001&timestamp="),
+            "{}",
+            request.url
+        );
+        h.reply(
+            request.id,
+            200,
+            "",
+            &ORDERS
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .replace("4611875134427365000", "4611875134427365001")
+                .replace("PARTIALLY_FILLED", "CANCELED"),
+        );
+        assert!(h.result(83).unwrap().is_ok(), "{:?}", h.result(83));
+        assert!(h.engine.store().orders().is_empty());
+        assert!(h.requests.is_empty());
+    }
+}
 #[test]
 fn option_cancel_all_uses_only_the_single_native_family() {
     let mut h = started(true);

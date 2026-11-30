@@ -48,6 +48,8 @@ export interface BingxWriteShapeDetail {
   targetKind: 'limit' | 'takeProfit' | 'stopLoss' | 'trigger' | 'attached' | 'trailing' | 'other' | 'unavailable' | 'multiple';
   symbolFormat: 'hyphenated' | 'compact' | 'other' | 'missing';
   replacement: 'observed' | 'unobserved' | 'notApplicable';
+  /** Why a code-0 reply did not prove the change (venue code 0, outcome unknown). */
+  unconfirmed: 'notApplicable' | 'cancelUnproven' | 'cancelAck' | 'amendAck' | 'replaceAck' | 'placeAck' | 'placementUnproven';
 }
 export function bingxWriteShapeOf(value: unknown): BingxWriteShapeDetail | undefined;
 export function bingxWriteShapeFromError(value: unknown): BingxWriteShapeDetail | undefined;

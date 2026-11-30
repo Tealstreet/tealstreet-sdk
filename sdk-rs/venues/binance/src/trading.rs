@@ -531,7 +531,11 @@ impl BinanceFutures {
                     .collect::<Result<Vec<Order>, String>>();
                 (command, orders.map(|orders| self.plan_cancel(&orders)))
             }
-            Command::CancelOrdersWithSymbols { command, orders } => {
+            Command::CancelOrdersWithSymbols {
+                command,
+                orders,
+                own_orders,
+            } => {
                 let orders = orders
                     .iter()
                     .map(|named| {
@@ -541,7 +545,12 @@ impl BinanceFutures {
                             .or_else(|| cx.store.lost_order(&named.id))
                         {
                             Some(order) => Ok(order.clone()),
-                            None => self.cancel_stand_in(cx, named),
+                            None if own_orders => self.cancel_stand_in(cx, named),
+                            // An unproven symbol's -2011 would read as cancelled (TEAL-23).
+                            None => Err(format!(
+                                "Order {} not found; cancellation requires its row",
+                                named.id
+                            )),
                         }
                     })
                     .collect::<Result<Vec<Order>, String>>();

@@ -802,6 +802,7 @@ mod serial_call_auth {
             Command::CancelOrdersWithSymbols {
                 command: 7,
                 orders: vec![],
+                own_orders: false,
             },
             None,
         )
@@ -874,6 +875,7 @@ mod serial_call_auth {
             Command::CancelOrdersWithSymbols {
                 command: 8,
                 orders: vec![],
+                own_orders: false,
             },
             None,
         )
@@ -1080,6 +1082,7 @@ mod serial_call_auth {
             Command::CancelOrdersWithSymbols {
                 command: 8,
                 orders: vec![],
+                own_orders: false,
             },
             None,
         )

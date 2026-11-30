@@ -191,6 +191,7 @@ fn limit_placement_and_cancel_preserve_native_ids_and_client_ids() {
             command: 42,
             orders: serde_json::from_value(json!([{"id":"9007199254740993","symbol":"BTCUSDT"}]))
                 .unwrap(),
+            own_orders: false,
         }),
     );
     let r = request(&collect(&mut e), "/spot/v1/trade/cancel");
@@ -849,6 +850,7 @@ fn lost_write_transport_is_unknown_network_and_never_resends() {
                             json!([{"id":"9007199254740993","symbol":"BTCUSDT"}]),
                         )
                         .unwrap(),
+                        own_orders: false,
                     }),
                 );
                 collect(&mut e)

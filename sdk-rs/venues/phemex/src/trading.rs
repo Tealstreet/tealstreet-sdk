@@ -1735,13 +1735,19 @@ impl PhemexPerpetuals {
                 )
             }
             Command::CancelOrders { command, ids } => (command, self.cancel_plan(cx, ids)),
-            Command::CancelOrdersWithSymbols { command, orders } => (
+            // Only an algo's own order proves its symbol: elsewhere 10002 on the wrong
+            // one would read as gone, so a rowless id needs its row (TEAL-23).
+            Command::CancelOrdersWithSymbols {
+                command,
+                orders,
+                own_orders,
+            } => (
                 command,
                 self.cancel_plan_named(
                     cx,
                     orders
                         .into_iter()
-                        .map(|order| (order.id, Some(order.symbol)))
+                        .map(|order| (order.id, own_orders.then_some(order.symbol)))
                         .collect(),
                 ),
             ),

@@ -1652,6 +1652,7 @@ fn cancellation_with_symbol_uses_native_id_without_store_lookup() {
             id: "unseen".into(),
             symbol: "unknown".into(),
         }],
+        own_orders: false,
     });
     let request = h.take("/orders");
     assert_eq!(request.method, Method::Delete);

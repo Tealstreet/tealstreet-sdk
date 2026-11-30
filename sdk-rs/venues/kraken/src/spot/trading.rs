@@ -454,7 +454,9 @@ impl KrakenSpot {
                     )
                 }
             }
-            Command::CancelOrdersWithSymbols { command, orders } => {
+            Command::CancelOrdersWithSymbols {
+                command, orders, ..
+            } => {
                 if orders.iter().any(|o| o.id.is_empty()) {
                     crate::public_context::local(
                         cx,
