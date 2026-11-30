@@ -213,3 +213,99 @@ fn successful_ack_without_message_keeps_the_existing_default() {
             .any(|action| matches!(action, Action::Notice(Notice::CommandFailed { .. })))
     );
 }
+
+fn set_leverage() -> Command {
+    Command::SetLeverage {
+        command: 1,
+        symbol: "BTCUSDT".into(),
+        leverage: 20.,
+        side: None,
+    }
+}
+
+// docs-v5 "Error Code" (Account): 59669 "Cancel cross-margin TP/SL, trailing,
+// trigger, and chase orders or stop bots before adjusting your leverage."
+// OKX answers it, and changes nothing (TEALSTREET-NEXT-ECJ).
+const CROSS_ORDERS_BLOCK_LEVERAGE: &str = "Cancel cross-margin TP/SL, trailing, trigger, and chase orders or stop bots before adjusting your leverage.";
+
+#[test]
+fn documented_leverage_refusal_is_rejected_not_unknown() {
+    let response = serde_json::json!({
+        "code": "59669",
+        "msg": CROSS_ORDERS_BLOCK_LEVERAGE,
+        "data": [],
+    });
+    let error = refusal(set_leverage(), &response.to_string());
+    assert_eq!(
+        error.outcome,
+        Some(safe_cex_engine::Outcome::Rejected),
+        "{error:?}"
+    );
+    assert_eq!(error.venue_code.as_deref(), Some("59669"));
+    assert!(
+        error.message.contains(CROSS_ORDERS_BLOCK_LEVERAGE),
+        "{error:?}"
+    );
+    assert!(
+        !error.message.contains("open orders before trying again"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn documented_leverage_refusal_row_is_rejected_not_unknown() {
+    let mut response: serde_json::Value = serde_json::from_str(REFUSAL).unwrap();
+    response["data"][0]["sCode"] = "59669".into();
+    response["data"][0]["sMsg"] = CROSS_ORDERS_BLOCK_LEVERAGE.into();
+    let error = refusal(set_leverage(), &response.to_string());
+    assert_eq!(
+        error.outcome,
+        Some(safe_cex_engine::Outcome::Rejected),
+        "{error:?}"
+    );
+    assert_eq!(error.venue_code.as_deref(), Some("59669"));
+}
+
+#[test]
+fn unconfirmed_leverage_names_leverage_and_rereads_it() {
+    let mut engine = trading_engine();
+    engine.handle(5., Event::Command(set_leverage()));
+    let out = prepared(&mut engine, 5.);
+    let request = out
+        .iter()
+        .find(|action| matches!(action, Action::Http(request) if request.method != safe_cex_engine::Method::Get))
+        .expect("one released write")
+        .clone();
+    reply(
+        &mut engine,
+        &request,
+        r#"{"code":"50013","msg":"Systems are busy. Please try again later.","data":[]}"#,
+        6.,
+    );
+    let out = prepared(&mut engine, 6.);
+    let error = out
+        .iter()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(error.clone()),
+            _ => None,
+        })
+        .expect("one failure");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(
+        error
+            .message
+            .starts_with("We couldn’t confirm this leverage change")
+            && error
+                .message
+                .ends_with("Check your leverage before trying again."),
+        "{error:?}"
+    );
+    assert!(!error.message.contains("open orders"), "{error:?}");
+    assert!(
+        out.iter().any(|action| matches!(action,
+            Action::Http(request) if request.method == safe_cex_engine::Method::Get
+                && request.url.contains("/api/v5/account/leverage-info?instId=")
+        )),
+        "an unconfirmed leverage write re-reads OKX's leverage: {out:?}"
+    );
+}
