@@ -431,12 +431,83 @@ describe('a chase start whose caller reports it (TEAL-49)', () => {
     expect(told).toEqual([]);
   });
 
-  it('is confirmed by a chase that finished between two frames', () => {
+  it('is confirmed by its own chase finishing between two frames: a new id, on its side', () => {
     const { watch } = setup();
     const caller = claim();
     watch.observe('chaser:start', start, caller);
+    // No id, the other side, or a replay of an old end is not its chase.
     watch.chaseCompleted({ symbol: 'BTCUSDT' });
+    watch.chaseCompleted({ id: 'sell', symbol: 'BTCUSDT', side: OrderSide.Sell });
+    watch.chaseCompleted({ id: 'replay', symbol: 'BTCUSDT', side: OrderSide.Buy, replayed: true });
+    expect(caller.onConfirmed).not.toHaveBeenCalled();
+    watch.chaseCompleted({ id: 'own', symbol: 'BTCUSDT', side: OrderSide.Buy });
     expect(caller.onConfirmed).toHaveBeenCalledTimes(1);
+  });
+
+  // Review B, F1: only this start's own chase may confirm it, since the caller says "started".
+  it('not by the next slice chase of a TWAP already running on that symbol and side', () => {
+    const { watch, update } = setup();
+    const caller = claim();
+    watch.observe('chaser:start', start, caller);
+    update({
+      activeChasers: [{ id: 'slice-2', symbol: 'BTCUSDT', side: OrderSide.Buy, isStopped: false, twapId: 't1' } as never],
+    });
+    expect(caller.onConfirmed).not.toHaveBeenCalled();
+  });
+
+  it('not by the completion of a chase that was already running on that symbol', () => {
+    const { rows, watch, update } = setup();
+    rows.activeChasers = [{ id: 'old', symbol: 'BTCUSDT', side: OrderSide.Sell, isStopped: false } as never];
+    const caller = claim();
+    watch.observe('chaser:start', start, caller);
+    watch.chaseCompleted({ id: 'old', symbol: 'BTCUSDT', filled: 1 });
+    update({ activeChasers: [] });
+    expect(caller.onConfirmed).not.toHaveBeenCalled();
+  });
+
+  it('not by the end of a chase already running on its own side', () => {
+    const { rows, watch } = setup();
+    rows.activeChasers = [chaser('old')];
+    const caller = claim();
+    watch.observe('chaser:start', start, caller);
+    watch.chaseCompleted({ id: 'old', symbol: 'BTCUSDT', side: OrderSide.Buy, filled: 1 });
+    expect(caller.onConfirmed).not.toHaveBeenCalled();
+  });
+
+  it('not by an end heard before it was sent, on a later frame', () => {
+    const { watch, update } = setup();
+    watch.chaseCompleted({ id: 'earlier', symbol: 'BTCUSDT', side: OrderSide.Buy });
+    const caller = claim();
+    watch.observe('chaser:start', start, caller);
+    update({});
+    expect(caller.onConfirmed).not.toHaveBeenCalled();
+  });
+
+  it('not, after onUnconfirmed, by a later completion of an unrelated chase on that symbol', () => {
+    const { rows, watch } = setup();
+    rows.activeChasers = [{ id: 'old', symbol: 'BTCUSDT', side: OrderSide.Buy, isStopped: false } as never];
+    const caller = claim();
+    watch.observe('chaser:start', start, caller);
+    vi.advanceTimersByTime(15_000);
+    vi.advanceTimersByTime(600_000);
+    watch.chaseCompleted({ id: 'old', symbol: 'BTCUSDT', filled: 1 });
+    expect(caller.onConfirmed).not.toHaveBeenCalled();
+  });
+
+  it('not by the end of a chase it cannot tell from a TWAP slice', () => {
+    const { watch, update } = setup();
+    const caller = claim();
+    watch.observe('chaser:start', start, caller);
+    // A slice the rows showed, gone before its end arrives.
+    update({
+      activeChasers: [{ id: 'slice-3', symbol: 'BTCUSDT', side: OrderSide.Buy, isStopped: false, twapId: 't1' } as never],
+    });
+    update({ activeChasers: [] });
+    watch.chaseCompleted({ id: 'slice-3', symbol: 'BTCUSDT', side: OrderSide.Buy });
+    // A TWAP running on that side: an unseen end may be its slice.
+    update({ activeTWAPs: [{ id: 't2', symbol: 'BTCUSDT', side: OrderSide.Buy } as never] });
+    watch.chaseCompleted({ id: 'unseen', symbol: 'BTCUSDT', side: OrderSide.Buy });
+    expect(caller.onConfirmed).not.toHaveBeenCalled();
   });
 
   it('tells the caller, not the user, at 15 s, then still hears a late row until released', () => {
@@ -466,6 +537,58 @@ describe('a chase start whose caller reports it (TEAL-49)', () => {
     update({ activeChasers: [chaser('late')] });
     expect(caller.onConfirmed).not.toHaveBeenCalled();
     expect(listeners.size).toBe(1);
+  });
+
+  // Review B, F2: one verdict, then at most one late confirmation; nothing after release or a verdict on dispose.
+  it('confirms once, however many frames show its row, and a later dispose says nothing', () => {
+    const { watch, update } = setup();
+    const caller = claim();
+    watch.observe('chaser:start', start, caller);
+    update({ activeChasers: [chaser('c1')] });
+    update({ activeChasers: [chaser('c1'), chaser('c2')] });
+    watch.dispose();
+    expect(caller.onConfirmed).toHaveBeenCalledTimes(1);
+    expect(caller.onUnconfirmed).not.toHaveBeenCalled();
+  });
+
+  it('says unconfirmed once: a dispose after it, or after a late confirmation, adds nothing', () => {
+    const first = setup();
+    const caller = claim();
+    first.watch.observe('chaser:start', start, caller);
+    vi.advanceTimersByTime(15_000);
+    first.watch.dispose();
+    expect(caller.onUnconfirmed).toHaveBeenCalledTimes(1);
+
+    const second = setup();
+    const late = claim();
+    second.watch.observe('chaser:start', start, late);
+    vi.advanceTimersByTime(15_000);
+    second.update({ activeChasers: [chaser('late')] });
+    second.update({ activeChasers: [chaser('late'), chaser('later')] });
+    second.watch.dispose();
+    expect(late.onUnconfirmed).toHaveBeenCalledTimes(1);
+    expect(late.onConfirmed).toHaveBeenCalledTimes(1);
+  });
+
+  it('says nothing at all once released, before or after its verdict, dispose included', () => {
+    const { watch, update } = setup();
+    const early = claim();
+    watch.observe('chaser:start', start, early);
+    early.release?.();
+    vi.advanceTimersByTime(15_000);
+    update({ activeChasers: [chaser('c1')] });
+    watch.dispose();
+    expect(early.onConfirmed).not.toHaveBeenCalled();
+    expect(early.onUnconfirmed).not.toHaveBeenCalled();
+  });
+
+  it('takes only a whole claim: both callbacks, or the generic notice', () => {
+    const { told, watch } = setup();
+    const half = { onConfirmed: vi.fn() } as { onConfirmed: () => void; claimed?: boolean };
+    watch.observe('chaser:start', start, half);
+    expect(half.claimed).toBeUndefined();
+    vi.advanceTimersByTime(15_000);
+    expect(told).toHaveLength(1);
   });
 
   it('never leaves its caller waiting when the watch is disposed', () => {

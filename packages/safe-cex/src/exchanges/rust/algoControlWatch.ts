@@ -17,6 +17,7 @@ type Rows = { activeChasers: ActiveChaser[]; activeTWAPs: ActiveTWAP[] };
 export type ChaseEnd = {
   id?: string;
   symbol?: string;
+  side?: OrderSide;
   size?: number;
   filled?: number;
   outcomeTold?: boolean;
@@ -31,6 +32,8 @@ const SEEN_ENDS_KEY = 'tealstreet:seenChaseEnds';
 /** Past the hosted server's 30-minute replay window (`UNHEARD_TTL`). */
 const SEEN_ENDS_KEEP_MS = 60 * 60_000;
 const SEEN_ENDS_MAX = 256;
+/** TWAP slice chase ids remembered so their ends never confirm a claimed start; oldest go first. */
+const SLICES_KEPT = 1_024;
 
 /**
  * Chase ends this tab has heard, kept in its sessionStorage: a reloaded tab is a
@@ -115,8 +118,9 @@ const awayOutcome = ({ symbol, size, filled = 0 }: ChaseEnd) => {
 /**
  * A page caller that tells the user how its own chase start went (TEAL-49), passed beside the
  * `chaser:start` data. The watch marks it `claimed`; an engine that leaves it unclaimed confirms
- * nothing. A claimed start's 15 s silence is `onUnconfirmed` instead of the generic notice, and
- * the watch keeps looking: a row after that is `onConfirmed` still, until `release`.
+ * nothing. Its verdict comes once: `onConfirmed`, or at 15 s of silence `onUnconfirmed` instead
+ * of the generic notice. After that the watch keeps looking and may still say `onConfirmed`, once,
+ * until `release`. A disposed watch says `onUnconfirmed` only to a claim still owed its verdict.
  */
 export type ChaseStartClaim = {
   claimed?: boolean;
@@ -191,7 +195,11 @@ export class AlgoControlWatch {
       );
     }
     for (const id of this.stopSent) if (!rows.has(id)) this.stopSent.delete(id);
-    for (const id of rows.keys()) {
+    for (const [id, chase] of rows) {
+      if (chase.twapId && !this.slices.has(id)) {
+        this.slices.add(id);
+        if (this.slices.size > SLICES_KEPT) this.slices.delete(this.slices.values().next().value as string);
+      }
       const timer = this.unended.get(id);
       if (timer !== undefined) clearTimeout(timer);
       this.unended.delete(id);
@@ -233,7 +241,7 @@ export class AlgoControlWatch {
           const started = (next: Rows) =>
             this.completedChaseSymbols.delete(symbol ?? '') ||
             next.activeChasers.some((chaser) => !before.has(chaser.id) && chaser.symbol === symbol && chaser.side === side);
-          if (isChaseStartClaim(claim)) this.watchClaimedStart(claim, started);
+          if (isChaseStartClaim(claim)) this.watchClaimedStart(claim, before, { symbol, side });
           else this.watchOnce(`Chase start for ${symbol}`, started);
         }
         break;
@@ -243,6 +251,10 @@ export class AlgoControlWatch {
   }
 
   private readonly completedChaseSymbols = new Set<string>();
+  /** The completion its checks are running for, for a claimed start's stricter reading. */
+  private completing?: ChaseEnd;
+  /** TWAP slice chases the rows have shown, so their ends are never taken for a start. */
+  private readonly slices = new Set<string>();
 
   /** A chase can finish between two row updates, leaving no row to see. */
   chaseCompleted(event: ChaseEnd) {
@@ -254,8 +266,13 @@ export class AlgoControlWatch {
     }
     if (event.symbol) {
       this.completedChaseSymbols.add(event.symbol);
-      for (const check of [...this.checks]) check();
-      this.completedChaseSymbols.delete(event.symbol);
+      this.completing = event;
+      try {
+        for (const check of [...this.checks]) check();
+      } finally {
+        this.completing = undefined;
+        this.completedChaseSymbols.delete(event.symbol);
+      }
     }
     const heardBefore = event.id !== undefined && this.seen.has(event.id);
     if (event.id !== undefined) this.seen.add(event.id);
@@ -334,20 +351,42 @@ export class AlgoControlWatch {
     ]);
   }
 
-  /** Claimed starts still owed an outcome; a disposed watch owes each `onUnconfirmed`. */
-  private readonly unsettledClaims = new Set<ChaseStartClaim>();
+  /** Claimed starts still owed their verdict, each with how a disposed watch gives it. */
+  private readonly unsettledClaims = new Map<ChaseStartClaim, () => void>();
 
-  private watchClaimedStart(claim: ChaseStartClaim, started: (rows: Rows) => boolean) {
-    claim.claimed = true;
-    this.unsettledClaims.add(claim);
+  /**
+   * Only this start's own chase confirms a claim, since the caller tells the user it started: a new
+   * row on that symbol and side that is not a TWAP's slice, or the live end of such a chase. An end
+   * whose chase the watch cannot tell from a slice (one was seen, or a TWAP runs on that side) does
+   * not count. The generic watch reads any new row or end on the symbol, and stays as it was.
+   */
+  private watchClaimedStart(
+    claim: ChaseStartClaim,
+    before: ReadonlySet<string>,
+    { symbol, side }: { symbol?: string; side?: OrderSide },
+  ) {
+    const ownRow = (rows: Rows) =>
+      rows.activeChasers.some(
+        (chaser) => !before.has(chaser.id) && chaser.symbol === symbol && chaser.side === side && !chaser.twapId,
+      );
+    const ownEnd = (rows: Rows, end: ChaseEnd | undefined) =>
+      end?.id !== undefined &&
+      !end.replayed &&
+      !before.has(end.id) &&
+      end.symbol === symbol &&
+      end.side === side &&
+      !this.slices.has(end.id) &&
+      !rows.activeTWAPs.some((twap) => twap.symbol === symbol && twap.side === side);
+    // Each verdict happens once: confirming stops the watch, and only a claim still in
+    // `unsettledClaims` is owed `onUnconfirmed`, by the deadline or by a dispose.
     const confirmed = (rows: Rows) => {
-      const done = started(rows);
-      if (done) {
-        this.unsettledClaims.delete(claim);
-        claim.onConfirmed();
-      }
-      return done;
+      if (!ownRow(rows) && !ownEnd(rows, this.completing)) return false;
+      this.unsettledClaims.delete(claim);
+      claim.onConfirmed();
+      return true;
     };
+    claim.claimed = true;
+    this.unsettledClaims.set(claim, () => claim.onUnconfirmed());
     let stop = this.watch(confirmed, [
       [
         NOT_CONFIRMED_MS,
@@ -428,9 +467,9 @@ export class AlgoControlWatch {
     this.unended.forEach(clearTimeout);
     this.unended.clear();
     for (const stop of [...this.watches]) stop();
-    for (const claim of [...this.unsettledClaims]) {
+    for (const [claim, unconfirm] of [...this.unsettledClaims]) {
       this.unsettledClaims.delete(claim);
-      claim.onUnconfirmed();
+      unconfirm();
     }
     for (const id of [...this.owed.keys()]) this.settle(id);
     this.stopping.clear();
