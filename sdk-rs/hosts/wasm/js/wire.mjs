@@ -25,6 +25,7 @@ export const SECTION = {
   CAPABILITIES: 19,
   UNDERLYING_TOKENS: 20,
   ACCOUNT_READ: 21,
+  ORDERS_READ: 23,
   TICKER_OBSERVATIONS: 24,
   MESSAGE_HANDLER_STATS: 25,
   SOCKET_HEALTH: 26,
@@ -48,7 +49,8 @@ export const TICKER_FIELDS = [
 
 const LEGACY_TICKER_FIELDS = TICKER_FIELDS.slice(0, 11);
 const REVISED_SECTIONS = new Set([SECTION.MARKETS, SECTION.TICKERS, SECTION.TICKER_DELTAS, SECTION.ORDERS, SECTION.POSITIONS, SECTION.FILLS, SECTION.SETTINGS, SECTION.SOCKET_HEALTH, SECTION.ACTIVE_CHASERS, SECTION.ACTIVE_TWAPS, SECTION.ORDERS_RISK, SECTION.DISPLAYED_POSITIONS, SECTION.DISPLAYED_MARGIN, SECTION.BALANCE_INFO, SECTION.MANAGED_ORDERS]);
-const KNOWN_SECTIONS = new Set(Object.values(SECTION));
+// ORDERS_READ is read leniently, as in the Rust ingest: another revision is absent, not a frame error.
+const KNOWN_SECTIONS = new Set(Object.values(SECTION).filter((kind) => kind !== SECTION.ORDERS_READ));
 
 export const MARKET_COLUMNS = [
   'precisionAmount', 'precisionPrice', 'minAmount', 'maxAmount', 'minLeverage',
@@ -370,6 +372,36 @@ export class Frame {
     const section = this.first(SECTION.ACCOUNT_READ);
     if (section && section.length !== 0) throw new Error('Invalid account read marker');
     return section !== undefined;
+  }
+
+  /**
+   * ORDERS_READ revision 1 (`Store::write_orders_read`): orders read send times, source clock.
+   * Malformed or another revision reads as absent, never a frame error: withheld, never invented.
+   */
+  ordersRead() {
+    const section = this.first(SECTION.ORDERS_READ);
+    if (!section || section.revision !== 1 || section.length < 16) return undefined;
+    const { view } = this;
+    const count = view.getUint32(section.offset, true);
+    if (count > Math.floor(section.length / 12)) return undefined;
+    const refs = section.offset + 16;
+    const covers = refs + align8(count * 4);
+    if (covers + count * 8 !== section.offset + section.length) return undefined;
+    const account = view.getFloat64(section.offset + 8, true);
+    if (!Number.isNaN(account) && !Number.isFinite(account)) return undefined;
+    const symbols = new Map();
+    for (let i = 0; i < count; i++) {
+      let symbol;
+      try {
+        symbol = this.string(view.getUint32(refs + 4 * i, true));
+      } catch {
+        return undefined;
+      }
+      const sent = view.getFloat64(covers + 8 * i, true);
+      if (!symbol || !Number.isFinite(sent)) return undefined;
+      if (!symbols.has(symbol)) symbols.set(symbol, sent);
+    }
+    return { account: Number.isNaN(account) ? undefined : account, symbols };
   }
 
   /** Markets, replacing any earlier table: row i is market index i. */
