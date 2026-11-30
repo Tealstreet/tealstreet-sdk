@@ -114,7 +114,9 @@ BloFin refuses an `ACCESS-TIMESTAMP` more than 60 s behind its clock with 152405
 before processing. Every request is signed at dispatch, so a 152405 means the
 signed request was held before delivery (typically across device sleep) or the
 host clock was off. Reads report it as that refusal, with its venue code, instead of a missing
-list, and keep their existing retries, each freshly signed. Writes classify it as a known
-`Rejected` refusal and are never resent. Startup still treats it as transient.
+list, and keep their existing retries, each freshly signed. A write's 152405 proves
+only that the late copy was refused: a host resend after sleep can follow an earlier
+delivery that executed. Writes therefore stay Unknown, with check-open-orders guidance
+naming 152405, are never resent, and halt a TWAP. Startup still treats it as transient.
 BloFin documents no server-time endpoint; protocol time stays the host's
 synchronized clock (TEALSTREET-NEXT-E6R).

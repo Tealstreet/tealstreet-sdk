@@ -28,6 +28,19 @@ const CALL_MS: u32 = 20_000;
 /// codes in a 200 body; only 403 (firewall) and 429 are documented HTTP statuses.
 const UNKNOWN_WRITE: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
+/// 152405 refuses only the copy that arrived late; a host resend after sleep
+/// can follow an earlier delivery that executed, so the write stays Unknown.
+const STALE_WRITE_DETAIL: &str =
+    "the request reached BloFin more than 60 seconds after it was signed (152405)";
+
+fn unknown_write_text(native: Option<&Native<'_>>) -> String {
+    match native {
+        Some(native) if native.code == NativeCode::Int(152_405) => {
+            safe_cex_engine::error::with_detail(UNKNOWN_WRITE, STALE_WRITE_DETAIL)
+        }
+        _ => UNKNOWN_WRITE.to_owned(),
+    }
+}
 
 pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
     if error.outcome == Some(Outcome::Unknown)
@@ -78,8 +91,7 @@ const CODES: CodeTable = CodeTable {
         // Authentication.
         refused(Key::Int(152401), ErrorKind::AuthInvalid),
         refused(Key::Int(152402), ErrorKind::AuthExpired),
-        // Stale ACCESS-TIMESTAMP, checked before processing; never resent.
-        refused(Key::Int(152405), ErrorKind::Rejected),
+        // 152405 (stale timestamp) stays unlisted: see `STALE_WRITE_DETAIL`.
         refused(Key::Int(152406), ErrorKind::AuthPermission),
         refused(Key::Int(152408), ErrorKind::AuthInvalid),
         refused(Key::Int(152409), ErrorKind::AuthInvalid),
@@ -3756,8 +3768,9 @@ impl Blofin {
         // expressions, so the managed request's provenance remains inspectable.
         // Classify the delivered attempt before choosing its presentation or fallback.
         // Unknown guidance must be in the journal, not only in the later terminal.
+        let unknown_text = unknown_write_text(native.as_ref());
         let classified =
-            match cx.classify_write(context, &CODES, native.as_ref(), UNKNOWN_WRITE.to_owned()) {
+            match cx.classify_write(context, &CODES, native.as_ref(), unknown_text.clone()) {
                 Ok(fact) if !matches!(fact.verdict(), Verdict::Unknown(_)) => {
                     cx.classify_write(context, &CODES, native.as_ref(), error.message.clone())
                 }
@@ -3775,8 +3788,8 @@ impl Blofin {
             }
             // A released write never ends factless.
             Err(_) => {
-                let _ = cx.http_write_unproven(context, UNKNOWN_WRITE.to_owned());
-                unknown(UNKNOWN_WRITE)
+                let _ = cx.http_write_unproven(context, unknown_text.clone());
+                unknown(unknown_text)
             }
         };
     }

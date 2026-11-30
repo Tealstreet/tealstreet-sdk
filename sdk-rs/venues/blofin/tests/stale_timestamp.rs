@@ -3,7 +3,7 @@
 //! device slept and delivered after it woke (TEALSTREET-NEXT-E6R).
 mod support;
 use safe_cex_engine::model::PlaceOrderOpts;
-use safe_cex_engine::{Action, Command, ErrorKind, Event, Notice, Outcome};
+use safe_cex_engine::{Action, Command, Event, Notice, Outcome};
 use support::*;
 
 const STALE: &str = r#"{"code":"152405","msg":"Timestamp in header or signature has expired, need to be within 60s"}"#;
@@ -68,8 +68,10 @@ fn a_stale_signature_on_an_orders_read_says_so_and_the_retry_is_signed_afresh() 
     );
 }
 
+/// 152405 refuses only the copy that arrived late. A host resend after sleep can
+/// follow an earlier delivery that placed the order, so the write stays Unknown.
 #[test]
-fn a_stale_signature_on_a_placement_is_a_known_refusal() {
+fn a_stale_signature_on_a_placement_stays_unknown_and_is_never_resent() {
     for body in [STALE.to_owned(), STALE.replace("}", r#","data":[]}"#)] {
         let mut h = Harness::new();
         h.seed();
@@ -87,19 +89,18 @@ fn a_stale_signature_on_a_placement_is_a_known_refusal() {
         let [error] = h.failures.as_slice() else {
             panic!("{body}: expected one terminal failure");
         };
-        assert_eq!(error.outcome, Some(Outcome::Rejected), "{body}");
-        assert_eq!(error.kind, Some(ErrorKind::Rejected), "{body}");
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{body}");
         assert_eq!(error.venue_code.as_deref(), Some("152405"), "{body}");
-        assert!(
-            !error.legacy_text().contains("confirm"),
-            "{body}: {}",
-            error.legacy_text()
+        assert_eq!(
+            error.legacy_text(),
+            "We couldn’t confirm this change: the request reached BloFin more than 60 seconds after it was signed (152405). Check your open orders before trying again.",
+            "{body}"
         );
-        assert!(
-            h.pending
-                .iter()
-                .all(|r| r.method == safe_cex_engine::Method::Get),
-            "{body}: a refused placement is never resent"
+        let urls: Vec<_> = h.pending.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            ["https://openapi.blofin.com/api/v1/trade/orders-pending?limit=100"],
+            "{body}: only the reconcile snapshot follows; the placement is never resent"
         );
     }
 }
