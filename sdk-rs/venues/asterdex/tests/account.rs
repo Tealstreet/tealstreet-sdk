@@ -25,7 +25,11 @@ struct H {
     logs: Vec<String>,
     errors: Vec<String>,
     closed: Vec<SocketId>,
+    /// Held for the test: V3 nonces come from one process-wide sequence per wallet,
+    /// so parallel tests on the shared fixture wallet would stale each other's nonces.
+    _wallet: Option<std::sync::MutexGuard<'static, ()>>,
 }
+static V3_WALLET: std::sync::Mutex<()> = std::sync::Mutex::new(());
 impl H {
     fn new() -> Self {
         let mut h = Self::pending_mode();
@@ -70,7 +74,7 @@ impl H {
         let mut h = Self::bare(options);
         h.engine.start(h.now);
         h.collect();
-        // The clock and catalogue answer first: rows of an unknown market are dropped.
+        // The catalogue answers first: rows of an unknown market are dropped.
         let answers = [
             ("/time", r#"{"serverTime":1700000000000}"#),
             ("/exchangeInfo", MARKETS),
@@ -92,19 +96,11 @@ impl H {
                 .map_or((answers.len(), "[]"), |at| (at, answers[at].1))
         };
         let mut opened = Vec::new();
-        let mut catalogued = false;
-        for _ in 0..64 {
+        for _ in 0..32 {
             let mut pending = std::mem::take(&mut h.requests);
             pending.sort_by_key(|request| answer(request).0);
-            // Until the catalogue answers, every other read waits for it.
-            let early = pending.iter().any(|request| answer(request).0 <= 1);
             for request in pending {
-                let (at, body) = answer(&request);
-                if !catalogued && early && at > 1 {
-                    h.requests.push(request);
-                    continue;
-                }
-                catalogued |= at == 1;
+                let body = answer(&request).1;
                 h.respond(request, body);
             }
             let fresh: Vec<_> = h
@@ -121,10 +117,18 @@ impl H {
                 break;
             }
         }
-        assert!(h.requests.is_empty(), "startup never settled");
+        assert!(
+            h.requests.is_empty() && h.engine.store().loaded().orders,
+            "startup never settled"
+        );
         h
     }
     fn bare(options: Options) -> Self {
+        let wallet = options.application_id.is_some().then(|| {
+            V3_WALLET
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
         Self {
             engine: support::engine(options),
             now: 1700000000000.0,
@@ -136,6 +140,7 @@ impl H {
             logs: vec![],
             errors: vec![],
             closed: vec![],
+            _wallet: wallet,
         }
     }
     /// The latest private socket: a reconnect opens a new one.
@@ -2538,19 +2543,115 @@ fn v3_limit_amend_without_a_reply_is_unknown_and_never_resent() {
     );
 }
 
+fn no_write_after_the_modify(h: &H) {
+    assert!(
+        !h.requests
+            .iter()
+            .any(|r| r.method != safe_cex_engine::Method::Get),
+        "{:?}",
+        h.requests
+    );
+}
+
+// A 200 that does not name this order and its state proves nothing: Unknown, never resent.
+#[test]
+fn v3_limit_amend_with_an_unproven_answer_is_unknown_and_never_resent() {
+    for body in [
+        "not json",
+        r#"{"symbol":"BTCUSDT"}"#,
+        r#"{"orderId":123,"symbol":"BTCUSDT"}"#,
+        r#"{"orderId":124,"symbol":"BTCUSDT","status":"NEW","price":"105","origQty":"2","executedQty":"0.5"}"#,
+    ] {
+        let mut h = resting_limit_v3();
+        amend_resting(&mut h, Some(105.0), None);
+        let modify = h.take("/order");
+        h.respond(modify, body);
+        let error = h.failures.last().unwrap();
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{body}: {error:?}"
+        );
+        assert_eq!(
+            error.message.matches("Check your open orders").count(),
+            1,
+            "{body}: {error:?}"
+        );
+        assert!(!error.message.contains("not changed"), "{body}: {error:?}");
+        assert_eq!(
+            h.engine.store().order("123").unwrap().price,
+            100.0,
+            "{body}"
+        );
+        no_write_after_the_modify(&h);
+    }
+}
+
 #[test]
 fn v3_limit_amend_that_ends_the_order_says_so() {
-    let mut h = resting_limit_v3();
-    amend_resting(&mut h, Some(105.0), None);
-    let modify = h.take("/order");
-    h.respond(
-        modify,
-        r#"{"orderId":123,"symbol":"BTCUSDT","status":"EXPIRED","price":"105","origQty":"2","executedQty":"0.5","type":"LIMIT","side":"BUY"}"#,
-    );
-    let error = h.failures.last().unwrap();
-    assert!(
-        error.message.contains("BTCUSDT order") && error.message.contains("expired"),
-        "{error:?}"
-    );
-    assert_ne!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    for (status, state) in [
+        ("CANCELED", "was cancelled"),
+        ("EXPIRED", "expired"),
+        ("REJECTED", "was rejected"),
+    ] {
+        let mut h = resting_limit_v3();
+        amend_resting(&mut h, Some(105.0), None);
+        let modify = h.take("/order");
+        h.respond(
+            modify,
+            &format!(
+                r#"{{"orderId":123,"symbol":"BTCUSDT","status":"{status}","price":"105","origQty":"2","executedQty":"0.5","type":"LIMIT","side":"BUY"}}"#
+            ),
+        );
+        let error = h.failures.last().unwrap();
+        assert_eq!(
+            error.message,
+            format!("Your BTCUSDT order {state} instead of moving"),
+            "{status}"
+        );
+        assert_eq!(error.outcome, None, "{status}");
+        assert_eq!(
+            h.engine.store().order("123").map(|o| o.status),
+            Some(OrderStatus::Canceled),
+            "{status}"
+        );
+        // The journal records the order's end, not an unknown write.
+        let rows = error.elements.as_ref().expect("the modify's result");
+        assert_eq!(rows.len(), 1, "{status}");
+        assert!(
+            matches!(
+                &rows[0].result,
+                safe_cex_engine::write_plan::ElementResult::Applied {
+                    effect: safe_cex_engine::write_plan::AppliedEffect::Cancel,
+                    target_order_id: Some(id),
+                    ..
+                } if id == "123"
+            ),
+            "{status}: {:?}",
+            rows[0].result
+        );
+        no_write_after_the_modify(&h);
+    }
+}
+
+// Aster may answer a modify at or under the filled size by ending the order.
+#[test]
+fn v3_limit_amend_to_the_filled_size_is_refused_before_any_modify() {
+    for amount in [0.5, 0.4] {
+        let mut h = resting_limit_v3();
+        amend_resting(&mut h, None, Some(amount));
+        let error = h.failures.last().unwrap();
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::NotSent),
+            "{amount}"
+        );
+        assert!(
+            error
+                .message
+                .starts_with("Your BTCUSDT order was not changed"),
+            "{error:?}"
+        );
+        no_write_after_the_modify(&h);
+    }
 }

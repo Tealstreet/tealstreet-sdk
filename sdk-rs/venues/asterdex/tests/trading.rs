@@ -1529,6 +1529,33 @@ fn an_off_step_amend_is_rounded_or_refused_before_the_cancel() {
     }
 }
 
+/// Below the venue's value minimum a V3 modify is refused locally; the order stays as it is.
+#[test]
+fn a_v3_amend_below_the_value_minimum_is_refused_before_the_modify() {
+    let mut h = Harness::options(v3_options());
+    h.load(CFX_INFO);
+    let mut resting = cfx_order();
+    resting.reduce_only = false;
+    h.engine.store_mut().set_orders(vec![resting]);
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: "5104447791".into(),
+        price: Some(0.01),
+        amount: None,
+    });
+    assert!(
+        !h.requests.iter().any(|r| r.url.contains("/order?")),
+        "{:?}",
+        h.requests
+    );
+    let error = &h.failures.last().expect("a local refusal").1;
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(
+        error.message,
+        "Your CFXUSDT order was not changed: its remaining value 1 is below the 5 minimum"
+    );
+}
+
 #[test]
 fn engine_ambiguity_guarded_429_stays_unknown_in_journal() {
     let mut h = Harness::new();
