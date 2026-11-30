@@ -673,6 +673,7 @@ fn an_order_the_store_has_lost_is_cancelled_by_its_id_and_symbol() {
                 id: "101".into(),
                 symbol,
             }],
+            own_orders: false,
         }),
     );
     let r = take_http(&mut e);

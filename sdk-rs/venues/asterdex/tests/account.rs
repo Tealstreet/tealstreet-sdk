@@ -723,6 +723,7 @@ fn unknown_cancel_fences_snapshots_and_open_events_without_hiding_late_fills() {
                 id: "9001".into(),
                 symbol: "BTCUSDT".into(),
             }],
+            own_orders: false,
         },
     ));
     h.reply("/order", r#"{"orderId":9001,"status":"CANCELED"}"#);

@@ -133,7 +133,8 @@ async fn a_lost_row_goes_by_symbol_only_on_venues_that_plan_it() {
             assert!(
                 commands.iter().any(|command| matches!(
                     command,
-                    Command::CancelOrdersWithSymbols { orders, .. }
+                    // `own_orders`: the chaser's own order proves its symbol (TEAL-23).
+                    Command::CancelOrdersWithSymbols { orders, own_orders: true, .. }
                         if orders.len() == 1 && orders[0].id == "o1" && orders[0].symbol == "BTCUSDT"
                 )),
                 "{venue}: {commands:?}"

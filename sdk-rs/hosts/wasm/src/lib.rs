@@ -3486,7 +3486,7 @@ mod tests {
             r#"{"op":"cancelOrdersWithSymbols","command":19,"orders":[{"id":"22542179","symbol":"BTCUSDT"}]}"#,
         ).unwrap();
         assert!(
-            matches!(wire, Command::CancelOrdersWithSymbols { command: 19, orders }
+            matches!(wire, Command::CancelOrdersWithSymbols { command: 19, orders, .. }
             if orders == vec![CancelOrderRef { id: "22542179".into(), symbol: "BTCUSDT".into() }])
         );
     }
@@ -3526,6 +3526,7 @@ mod tests {
                     Command::CancelOrdersWithSymbols {
                         command: 19,
                         orders,
+                        ..
                     },
                 ) => {
                     assert_eq!(
