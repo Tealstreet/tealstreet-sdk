@@ -242,6 +242,7 @@ pub struct FixtureOptions {
     pub secret: Option<String>,
     pub passphrase: Option<String>,
     pub read_credentials: Option<safe_cex_engine::ReadCredentials>,
+    pub broker_id: Option<String>,
 }
 
 pub fn try_engine(
@@ -286,6 +287,7 @@ pub fn try_engine(
         public_data_only: options.public_data_only,
         credentials: identities.primary,
         read_credentials: identities.secondary,
+        broker_id: options.broker_id.take(),
     }));
     engine
         .set_signer(Some(std::sync::Arc::new(provider)))

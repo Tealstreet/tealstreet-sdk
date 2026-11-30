@@ -70,6 +70,21 @@ pacing refusal) may be followed by one immediate Mutation through
 retry. Bybit uses it to put a cancelled partial stop back when its replacement is
 vetoed at release. The journal compacts that attempt as a NotSent refusal.
 
+# Integration tests behind `test-support`
+
+Integration tests that use `safe_cex_engine::test_support` start with
+`#![cfg(feature = "test-support")]`. They include the Unknown-outcome telemetry
+suites `journal_unknown_telemetry`, `journal_unknown_multileg` and
+`unknown_outcome_telemetry`. A bare `cargo test -p safe-cex-engine` compiles
+them to zero tests, so run them with:
+
+```bash
+cargo test -p safe-cex-engine --features test-support
+```
+
+Workspace CI enables the feature through the venue crates' dev-dependencies,
+so CI runs them.
+
 # Minimum order size
 
 Every `PlaceOrders`, `AmendOrder` and `AmendOrderWithSymbol` command crosses

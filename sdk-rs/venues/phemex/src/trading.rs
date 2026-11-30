@@ -8,8 +8,9 @@ use safe_cex_engine::classify::{CodeTable, Key, Native, NativeCode, Row, Verdict
 use safe_cex_engine::credential_selection::CredentialRole;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
-    MarginType, Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide, OrderStatus, OrderType,
-    PlaceOrderOpts, PositionMode, PositionSide, StopTriggerType, TimeInForce,
+    CancelOrderRef, MarginType, Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide,
+    OrderStatus, OrderType, PlaceOrderOpts, PositionMode, PositionSide, StopTriggerType,
+    TimeInForce,
 };
 use safe_cex_engine::request_context::plan::{SerialCall, SerialPolicy, Slot};
 use safe_cex_engine::request_context::{
@@ -234,6 +235,18 @@ const REFUSALS: CodeTable = CodeTable {
     unlisted: Verdict::Unknown(None),
     status: &[],
 };
+/// Phemex's name for code 11011, its documented reduce-only refusal.
+const REDUCE_ONLY_ABORT: &str = "TE_REDUCE_ONLY_ABORT";
+/// The engine's reduce-only refusal, keeping Phemex's code and words.
+/// Phemex's own words stay in `venue_message`; its code name stands in only when absent.
+fn reduce_only_abort((code, message): (String, String)) -> VenueError {
+    let message = if message.is_empty() {
+        REDUCE_ONLY_ABORT.to_owned()
+    } else {
+        message
+    };
+    VenueError::reduce_only_refused(message).venue_code(code)
+}
 /// How a failed write ended, which decides when its open orders are read.
 pub(crate) enum Outcome {
     /// The venue proved no order was created; no read is owed.
@@ -948,14 +961,25 @@ impl PhemexPerpetuals {
         cx: &Cx<'_, Pending>,
         ids: Vec<String>,
     ) -> Result<VecDeque<Step>, String> {
+        self.cancel_plan_named(cx, ids.into_iter().map(|id| (id, None)).collect())
+    }
+
+    /// Each id with the symbol its caller named, if any: an order the store holds no
+    /// row, acknowledgement or kept copy of is cancelled by that symbol (AGT-394).
+    fn cancel_plan_named(
+        &self,
+        cx: &Cx<'_, Pending>,
+        orders: Vec<(String, Option<String>)>,
+    ) -> Result<VecDeque<Step>, String> {
         let mut groups: Vec<(String, String, Vec<String>)> = Vec::new();
         let mut seen = HashSet::new();
-        for id in ids {
+        for (id, named_symbol) in orders {
             let base = native(&id)?.to_owned();
             if !seen.insert(base.clone()) {
                 continue;
             }
-            let o = cx
+            let stand_in;
+            let (o, rowless) = match cx
                 .store
                 .order(&base)
                 .or_else(|| cx.store.order(&id))
@@ -968,9 +992,26 @@ impl PhemexPerpetuals {
                 // A row a snapshot dropped may still rest: its last row names its symbol.
                 .or_else(|| cx.store.lost_order(&base))
                 .or_else(|| cx.store.lost_order(&id))
-                .ok_or(
-                    "Phemex cancel requires a cached order to resolve symbol and position side",
-                )?;
+            {
+                Some(o) => (o, false),
+                // Only a whole order: a leg's cancel would name its entry order.
+                None => match named_symbol.filter(|_| base == id) {
+                    Some(symbol) => {
+                        stand_in = CancelOrderRef {
+                            id: base.clone(),
+                            symbol,
+                        }
+                        .limit_stand_in();
+                        (&stand_in, true)
+                    }
+                    None => {
+                        return Err(
+                            "Phemex cancel requires a cached order to resolve symbol and position side"
+                                .into(),
+                        );
+                    }
+                },
+            };
             // Already over: a terminal row must not stop the live ones being canceled.
             if !active(o) {
                 continue;
@@ -998,6 +1039,11 @@ impl PhemexPerpetuals {
                     .ok_or("Phemex cancel position mode is unknown")?;
                 if mode == PositionMode::Oneway {
                     "Merged".into()
+                } else if rowless {
+                    // A guessed side could be answered "not found" for an order resting on the other.
+                    return Err(format!(
+                        "Phemex cannot cancel order {base} without its row in hedge mode: its position side is unknown"
+                    ));
                 } else if (o.side == OrderSide::Buy) != o.reduce_only {
                     "Long".into()
                 } else {
@@ -1671,8 +1717,7 @@ impl PhemexPerpetuals {
             _ => None,
         };
         let (id, planned) = match command {
-            Command::CancelOrdersWithSymbols { command, .. }
-            | Command::FetchStpMode { command }
+            Command::FetchStpMode { command }
             | Command::SetStpMode { command, .. }
             | Command::FetchAccount { command }
             | Command::FetchOrderBook { command, .. }
@@ -1702,6 +1747,22 @@ impl PhemexPerpetuals {
                 )
             }
             Command::CancelOrders { command, ids } => (command, self.cancel_plan(cx, ids)),
+            // Only an algo's own order proves its symbol: elsewhere 10002 on the wrong
+            // one would read as gone, so a rowless id needs its row (TEAL-23).
+            Command::CancelOrdersWithSymbols {
+                command,
+                orders,
+                own_orders,
+            } => (
+                command,
+                self.cancel_plan_named(
+                    cx,
+                    orders
+                        .into_iter()
+                        .map(|order| (order.id, own_orders.then_some(order.symbol)))
+                        .collect(),
+                ),
+            ),
             Command::Venue {
                 command,
                 action: safe_cex_engine::VenueAction::CancelAccountOrders,
@@ -2341,6 +2402,7 @@ impl PhemexPerpetuals {
         self.trading.answered = false;
         let mut resolved = false;
         let mut refusal_code = None;
+        let mut reduce_only_code = None;
         let mut known_effects = false;
         let http_failure = (!(200..300).contains(&response.status))
             .then(|| serde_json::from_str::<crate::wire::Envelope<'_>>(response.body).ok())
@@ -2376,37 +2438,45 @@ impl PhemexPerpetuals {
                 // https://github.com/phemex/phemex-api-docs/blob/master/TradingErrorCode.md
                 let call = &request.call;
                 self.trading.answered = true;
+                // Only the documented code counts: the abort's text under another code
+                // (19999 is REQUEST_IS_DUPLICATED) proves nothing and stays unknown.
+                let reduce_only = code == 11011;
+                let listed = matches!(
+                    code,
+                    11001
+                        | 11011
+                        | 11027
+                        | 11034
+                        | 11035
+                        | 11036
+                        | 11038
+                        | 11041
+                        | 11043
+                        | 11044
+                        | 11048
+                        | 11053
+                        | 11055
+                        | 11056
+                        | 11058
+                        | 11081
+                        | 11082
+                        | 11150
+                        | 20004
+                        | 39999
+                );
                 if matches!(call, Call::Place { .. })
                     && env.data.as_ref().is_none_or(|data| data.get() == "null")
-                    && matches!(
-                        code,
-                        11001
-                            | 11011
-                            | 11027
-                            | 11034
-                            | 11035
-                            | 11036
-                            | 11038
-                            | 11041
-                            | 11043
-                            | 11044
-                            | 11048
-                            | 11053
-                            | 11055
-                            | 11056
-                            | 11058
-                            | 11081
-                            | 11082
-                            | 11150
-                            | 20004
-                            | 39999
-                    )
+                    && listed
                 {
                     request
                         .command
                         .inspect(|&command| cx.placement_resolved(command));
                     resolved = true;
                     refusal_code = Some(NativeCode::Int(code));
+                    if reduce_only {
+                        reduce_only_code = Some((code.to_string(), env.msg.to_string()));
+                        return Err(safe_cex_engine::error::REDUCE_ONLY_REFUSED.to_owned());
+                    }
                 }
                 return Err(format!("Phemex {} {}", code, env.msg));
             }
@@ -2607,7 +2677,18 @@ impl PhemexPerpetuals {
                             code: envelope.code.map_or(NativeCode::None, NativeCode::Int),
                             message: &envelope.msg,
                         })
-                        .or_else(|| refusal_code.map(|code| Native { code, message: "" }));
+                        .or_else(|| {
+                            refusal_code.map(|code| Native {
+                                code,
+                                message: reduce_only_code.as_ref().map_or("", |(_, message)| {
+                                    if message.is_empty() {
+                                        REDUCE_ONLY_ABORT
+                                    } else {
+                                        message.as_str()
+                                    }
+                                }),
+                            })
+                        });
                     let fact = match cx.classify_write(
                         context,
                         &REFUSALS,
@@ -2706,8 +2787,13 @@ impl PhemexPerpetuals {
                 // TS placeOrder keeps later payloads after a proven native refusal.
                 match cx.continue_serial_plan(plan, slot, context, serial_call()) {
                     Ok(next) => {
-                        let error = VenueError::new(message.clone())
-                            .outcome(safe_cex_engine::Outcome::Rejected);
+                        let error = reduce_only_code
+                            .clone()
+                            .map(reduce_only_abort)
+                            .unwrap_or_else(|| {
+                                VenueError::new(message.clone())
+                                    .outcome(safe_cex_engine::Outcome::Rejected)
+                            });
                         job.record_placement(
                             &order.client_order_id,
                             ElementResult::NotSent {
@@ -2798,6 +2884,10 @@ impl PhemexPerpetuals {
                 }
                 if let Some(error) = classified_http_error {
                     self.finish_failed_trade(cx, request, error, true);
+                    return;
+                }
+                if let Some(code) = reduce_only_code {
+                    self.finish_failed_trade(cx, request, reduce_only_abort(code), false);
                     return;
                 }
                 let outcome = if resolved {

@@ -710,6 +710,7 @@ mod session_plan_calls {
             Command::CancelOrdersWithSymbols {
                 command,
                 orders: vec![],
+                own_orders: false,
             },
             None,
         )

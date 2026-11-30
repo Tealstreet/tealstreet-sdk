@@ -1443,6 +1443,11 @@ fn exhausted_backfill_is_account_scoped_without_a_query_owner() {
 /// than 5s after connecting, and never for the user's own cancel.
 #[test]
 fn a_rejected_order_reports_its_reason_once_from_the_stream() {
+    // The reduce-only cancel reads as the engine's one reduce-only reason.
+    let reduce_only_cancel = format!(
+        "Lighter cancelled the sell ETH order: {}",
+        safe_cex_engine::error::REDUCE_ONLY_REFUSED
+    );
     let (mut e, s) = ready();
     let row = |id: &str, status: &str, extra: &str, time: f64| {
         format!(
@@ -1477,7 +1482,7 @@ fn a_rejected_order_reports_its_reason_once_from_the_stream() {
             "canceled-reduce-only",
             "",
             NOW + 11_000.0,
-            Some("canceled-reduce-only"),
+            Some(reduce_only_cancel.as_str()),
         ),
         (
             "63",

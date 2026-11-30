@@ -982,7 +982,9 @@ impl Trading {
             .get(&request.command)
             .and_then(|r| r.job.guard.as_ref())
             .is_none_or(|g| {
-                cx.store.order(&g.order.id).is_some_and(|o| {
+                // The cancel's final Claim required the row, so a missing one was dropped by
+                // a later snapshot (EM6); as in `check_replacement`, only a present row contradicts.
+                cx.store.order(&g.order.id).is_none_or(|o| {
                     let mut current = o.clone();
                     current.status = g.order.status;
                     current.last_update = g.order.last_update;
@@ -1068,6 +1070,7 @@ impl Trading {
                             || ids.iter().any(|id| id == &guard.order.id)
                     })
             });
+        let placement_unproven = unproven_replacement.is_some();
         let decoded = match unproven_replacement {
             Some(guard) => Err(unknown(format!(
                 "BingX didn’t confirm a new {} order. Check your open orders before trying again.",
@@ -1189,7 +1192,20 @@ impl Trading {
                     fact.verdict(),
                     Verdict::Refused(_) | Verdict::RefusedResend(_)
                 );
-            let fact = if fact.error().kind == Some(ErrorKind::InvalidInput)
+            let fact = if envelope.as_ref().is_ok_and(|e| e.code == 0) {
+                // A code-0 reply that still failed did not prove its change (EM6, DZG).
+                use safe_cex_engine::error::bingx_write_shape::Unconfirmed;
+                let reason = match call {
+                    _ if missing_cancel_proof => Unconfirmed::CancelUnproven,
+                    _ if placement_unproven => Unconfirmed::PlacementUnproven,
+                    Call::Cancel { .. } => Unconfirmed::CancelAck,
+                    Call::Amend { .. } => Unconfirmed::AmendAck,
+                    Call::Replace { .. } => Unconfirmed::ReplaceAck,
+                    Call::Place => Unconfirmed::PlaceAck,
+                    _ => Unconfirmed::NotApplicable,
+                };
+                fact.with_bingx_write_shape(request.shape.map(|shape| shape.unconfirmed(reason)))
+            } else if fact.error().kind == Some(ErrorKind::InvalidInput)
                 || envelope.as_ref().is_ok_and(|e| e.code == 109400)
             {
                 fact.with_bingx_write_shape(request.shape)

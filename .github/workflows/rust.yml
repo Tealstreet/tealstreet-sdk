@@ -460,6 +460,49 @@ jobs:
         run: node harness/run-all-checks.mjs
 
 
+  # The runtime_backends Redis tests are #[ignore]d without a real server. Not a
+  # required check: a Docker Hub pull outage must not block unrelated merges.
+  candle-cache-redis:
+    needs: selection
+    name: Rust / candle-cache Redis
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      redis:
+        image: redis:7.2
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            sdk-rs/target
+          key: ${{ runner.os }}-cargo-candle-cache-redis-${{ hashFiles('sdk-rs/Cargo.lock', 'sdk-rs/rust-toolchain.toml') }}
+          restore-keys: ${{ runner.os }}-cargo-candle-cache-redis-
+      - name: Install pinned toolchain
+        run: rustup show
+      - uses: ./.github/actions/prefetch-cargo
+      # The restart test spawns its own server; take the binary from the same 7.2 image.
+      - name: Extract redis-server from the service image
+        run: |
+          docker cp '${{ job.services.redis.id }}:/usr/local/bin/redis-server' "$RUNNER_TEMP/redis-server"
+          "$RUNNER_TEMP/redis-server" --version
+      # Every ignored test in runtime_backends needs Redis, so --ignored selects exactly them.
+      - name: Run the Redis-gated runtime backend tests
+        env:
+          P3B_REDIS_URL: redis://localhost:6379
+          P3B_REDIS_SERVER: ${{ runner.temp }}/redis-server
+        run: cargo test --locked --no-fail-fast -p safe-cex-candle-cache --test runtime_backends -- --ignored
+
+
   wasm:
     name: Rust / wasm32
     needs: selection

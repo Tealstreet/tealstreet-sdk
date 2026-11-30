@@ -169,9 +169,11 @@ impl TxFlow {
                     .collect::<Result<Vec<_>, _>>();
                 (command, refs.and_then(|refs| self.cancel_steps(cx, &refs)))
             }
-            Command::CancelOrdersWithSymbols { command, orders } => {
-                (command, self.cancel_steps(cx, &orders))
-            }
+            // Any caller may name a rowless id: an unknown order on the named asset is an
+            // explicit rejection, never a cancel, so a wrong symbol cannot misreport (TEAL-25).
+            Command::CancelOrdersWithSymbols {
+                command, orders, ..
+            } => (command, self.cancel_steps(cx, &orders)),
             Command::CancelSymbolOrders { command, symbol } => {
                 let refs = cx
                     .store

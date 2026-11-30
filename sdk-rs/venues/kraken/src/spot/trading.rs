@@ -454,7 +454,11 @@ impl KrakenSpot {
                     )
                 }
             }
-            Command::CancelOrdersWithSymbols { command, orders } => {
+            // Any caller may name a rowless id: Kraken cancels by txid alone, so the named
+            // pair is never sent and cannot misroute the cancel (TEAL-25).
+            Command::CancelOrdersWithSymbols {
+                command, orders, ..
+            } => {
                 if orders.iter().any(|o| o.id.is_empty()) {
                     crate::public_context::local(
                         cx,

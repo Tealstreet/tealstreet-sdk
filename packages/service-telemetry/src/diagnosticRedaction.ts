@@ -1,5 +1,7 @@
 import {
   isDiagnosticSecretKey,
+  isRetainableDiagnosticLabel,
+  isSafeDiagnosticPrefix,
   redactDiagnosticSecrets,
   stripDiagnosticUrlQueries,
 } from '@tealstreet/http-over-websocket/src/diagnosticUrl';
@@ -39,25 +41,41 @@ const redactValueShapes = (value: string): string =>
 const isAuthOperation = (value: unknown): boolean =>
   typeof value === 'string' && /(?:^|[._:/-])(?:auth(?:ent\w*)?|login)(?:$|[._:/-])/i.test(value);
 
-// Fallback strings and decoded tokens must use the same exchange policy as objects.
-const containsCredentialRoles = (value: string): boolean => {
-  for (const [, key] of value.matchAll(/\[\s*["']([^"']+)["']\s*,/g)) {
-    if (isCredentialKey(key)) return true;
+type CredentialRole = { start: number; label: string };
+
+// Earliest credential role in free text. Its value boundary is ambiguous, so
+// everything from it to the end is the sensitive span (TEALSTREET-NEXT-E48).
+// Before a JSON record a label counts even when its own value is a marker.
+const findCredentialRole = (value: string, beforeRecord = false): CredentialRole | undefined => {
+  let role: CredentialRole | undefined;
+  const consider = (start: number | undefined, label = '') => {
+    if (start !== undefined && (!role || start < role.start)) role = { start, label };
+  };
+  for (const match of value.matchAll(/\[\s*["']([^"']+)["']\s*,/g)) {
+    if (isCredentialKey(match[1])) consider(match.index);
   }
   for (const match of value.matchAll(/(?<![A-Za-z0-9_.-])["']?([A-Za-z0-9_.-]+)["']?\s*[:=]/g)) {
     if (match.index === undefined) continue;
-    if (isCredentialKey(match[1]) && !/^[\s"']*\[REDACTED\]/i.test(value.slice(match.index + match[0].length)))
-      return true;
+    if (
+      isCredentialKey(match[1]) &&
+      // A marker is the label's whole value only when no record is glued to it.
+      (beforeRecord || !/^[\s"']*\[REDACTED\](?![\s"']*[[{])/i.test(value.slice(match.index + match[0].length)))
+    )
+      consider(match.index, isRetainableDiagnosticLabel(match[0]) ? `${match[0]} ` : '');
   }
-  if (/(?:args|params)["']?\s*[:=]/i.test(value)) {
-    for (const [, operation] of value.matchAll(
+  const args = value.search(/(?:args|params)["']?\s*[:=]/i);
+  if (args >= 0) {
+    for (const match of value.matchAll(
       /(?:^|[^A-Za-z0-9_.-])["']?(?:op|method|event|action|type)["']?\s*[:=]\s*["']?([A-Za-z0-9_./:-]+)/gi,
     )) {
-      if (isAuthOperation(operation)) return true;
+      if (isAuthOperation(match[1]) && match.index !== undefined) consider(Math.min(args, match.index));
     }
   }
-  return false;
+  return role;
 };
+
+// Fallback strings and decoded tokens must use the same exchange policy as objects.
+const containsCredentialRoles = (value: string): boolean => findCredentialRole(value) !== undefined;
 
 // Bound work across nested base64/base64url tokens, including tokens inside JSON.
 const redactEncodedCredentials = (value: string, depth = 0, budget = { remaining: 64 }): string =>
@@ -248,6 +266,14 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
   };
   const sanitizeText = (value: string): string =>
     scrubUrlUserinfo(value).replace(/\beyJ[A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]*)*/g, '[REDACTED]');
+  // Keep the text before a credential role; drop the role's value and everything after it.
+  const scrubCredentialTail = (safe: string, beforeRecord = false): string | undefined => {
+    const role = findCredentialRole(safe, beforeRecord);
+    if (!role) return undefined;
+    // The kept prefix must be plainly value-free; any doubt redacts the whole string.
+    const prefix = safe.slice(0, role.start);
+    return isSafeDiagnosticPrefix(prefix) ? `${prefix}${role.label}[REDACTED]` : '[REDACTED]';
+  };
   const text = (value: string): string => {
     if (isParserProjection(value)) return '[REDACTED]';
     // Parse before decoding escapes so nested serialized frames keep their boundaries.
@@ -258,9 +284,15 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
         const parsed: unknown = JSON.parse(candidate.slice(start));
         if (parsed && typeof parsed === 'object') {
           inspectParsers(parsed);
-          const prefix = sanitizeText(candidate.slice(0, start));
+          const rawPrefix = candidate.slice(0, start);
+          const prefix = sanitizeText(rawPrefix);
           if (isParserProjection(value) || isParserProjection(prefix)) return '[REDACTED]';
-          if (containsCredentialRoles(prefix)) return '[REDACTED]';
+          // A role in the prefix drops the record, even one the URL pass already scrubbed.
+          const scrubbedPrefix = scrubCredentialTail(prefix, true);
+          if (scrubbedPrefix !== undefined) return scrubbedPrefix;
+          // Any change the inner pass made is a cut too, so an erased label cannot hide one;
+          // an unchanged prefix's labels were already found just above.
+          if (prefix !== rawPrefix) return '[REDACTED]';
           return redactValueShapes(redactEncodedCredentials(prefix)) + JSON.stringify(visit(parsed));
         }
       } catch {
@@ -268,8 +300,8 @@ export function redactDiagnosticDataWithOutcome<T>(input: T): DiagnosticRedactio
       }
     }
     const safe = sanitizeText(value);
-    if (/\bSyntaxError\b/.test(safe) || containsCredentialRoles(safe)) return '[REDACTED]';
-    return redactValueShapes(redactEncodedCredentials(safe));
+    if (/\bSyntaxError\b/.test(safe)) return '[REDACTED]';
+    return scrubCredentialTail(safe) ?? redactValueShapes(redactEncodedCredentials(safe));
   };
   const visit = (value: unknown, path: string[] = [], authTiming = false): unknown => {
     if (typeof value === 'function') return '[function omitted]';

@@ -341,6 +341,11 @@ export type OrderHistoryOptions = {
   readonly limit?: number;
   /** Restrict to terminal states; omit for everything the venue returns. */
   readonly status?: OrderStatus[];
+  /**
+   * `false` for a background lookup whose caller owns the failure's visibility: the read
+   * still rejects, but its command does not report it. Plain fields, so it crosses the worker bridge.
+   */
+  readonly reportFailure?: false;
 };
 
 export type MessageHandlerStatsType = 'public' | 'private' | 'futures' | 'business';

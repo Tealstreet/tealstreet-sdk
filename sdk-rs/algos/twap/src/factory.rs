@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use safe_cex_algos::{AlgoCx, AlgoFactory};
-use safe_cex_chaser::{ChaserBook, ChaserOptions, ClientIdMinter};
+use safe_cex_chaser::{ChaserBook, ChaserOptions, ClientIdMinter, cancels_lost_rows_by_symbol};
 use safe_cex_engine::engine::Command;
 use safe_cex_engine::error::{Outcome, VenueError};
 use safe_cex_engine::model::{
@@ -643,8 +643,7 @@ impl Inner {
             }
         }
         let capabilities = cx.port.capabilities();
-        let lost_by_symbol =
-            capabilities.cancel_with_symbols || cancels_lost_rows_by_symbol(&cx.port.store().venue);
+        let lost_by_symbol = cancels_lost_rows_by_symbol(&cx.port.store().venue);
         for (sent, is_lost) in [(listed, false), (lost, true)] {
             if sent.is_empty() {
                 continue;
@@ -660,7 +659,11 @@ impl Inner {
                 .collect();
             let command = cx.port.next_command_id();
             let command = if by_symbol {
-                Command::CancelOrdersWithSymbols { command, orders }
+                Command::CancelOrdersWithSymbols {
+                    command,
+                    orders,
+                    own_orders: true,
+                }
             } else {
                 safe_cex_algos::cancel_command(&capabilities, command, orders)
             };
@@ -961,20 +964,6 @@ impl ShutdownWindow {
             self.closing.notified().await;
         }
     }
-}
-
-/// Venues whose engines cancel, by id and symbol through a stand-in row, an order they
-/// hold no row for; the chaser keeps the same list (AGT-392), and this becomes its
-/// `cancels_lost_rows_by_symbol` once #3855 lands. Elsewhere a lost row goes by id,
-/// alone: refused unsent there, so it cannot strand the slices beside it.
-fn cancels_lost_rows_by_symbol(venue: &str) -> bool {
-    venue.starts_with("bybit")
-        || venue == "hyrotrader"
-        || venue.starts_with("hyperliquid")
-        || venue.starts_with("bitget")
-        || venue == "txflow"
-        || venue == "krakenspot"
-        || venue == "polymarket"
 }
 
 /// Filled or cancelled: a slice order nothing is left to do for.

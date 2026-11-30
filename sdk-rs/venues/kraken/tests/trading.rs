@@ -923,6 +923,29 @@ fn zero_bracket_prices_mean_no_leg_on_market_and_limit_entries() {
 }
 
 #[test]
+fn a_reduce_only_send_status_reads_as_the_engine_reason() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    use safe_cex_engine::{ErrorKind, Outcome};
+    let (mut e, _) = ready();
+    place(&mut e, vec![limit()]);
+    let r = http(&mut e, "sendorder");
+    let body =
+        json!({"result":"success","sendStatus":{"order_id":"","status":"wouldNotReducePosition"}});
+    reply(&mut e, &r, 200, &body.to_string());
+    let [error] = failures(&mut e).try_into().unwrap();
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(
+        (error.kind, error.outcome),
+        (Some(ErrorKind::Rejected), Some(Outcome::Rejected))
+    );
+    assert_eq!(error.venue_code.as_deref(), Some("wouldNotReducePosition"));
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("wouldNotReducePosition")
+    );
+}
+
+#[test]
 fn write_failures_preserve_definitive_refusals_and_explain_ambiguity() {
     use safe_cex_engine::{ErrorKind, Outcome};
     let rejected = |kind| (Some(kind), Some(Outcome::Rejected));

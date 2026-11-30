@@ -1119,6 +1119,7 @@ fn caller_symbol_cancels_an_order_before_any_snapshot_has_seen_it() {
             id: "uncached-order".into(),
             symbol: "ETH-USDT".into(),
         }],
+        own_orders: false,
     });
     let r = h.http("/hf/orders/uncached-order");
     assert_eq!(
@@ -1647,6 +1648,7 @@ fn secondary_reads_preserve_primary_mutations_and_unsigned_public_gets() {
                 id: "uncached".into(),
                 symbol: "BTC-USDT".into(),
             }],
+            own_orders: false,
         });
         let cancel = h.http("/hf/orders/uncached");
         assert_eq!(cancel.method, Method::Delete);

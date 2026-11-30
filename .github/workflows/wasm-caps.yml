@@ -10,7 +10,8 @@
 # a user token. A bot push to an open PR queues its pull_request runs as
 # action_required, which hide any other run's checks from branch protection, so
 # after pushing, the job approves those runs (workflow runs, never a PR review).
-# A run whose caps match the bot branch pushes nothing, so the PR head stays put.
+# A run whose tree (current master plus these caps) matches the bot branch pushes
+# nothing, so the PR head stays put; a stale-based bot branch is rebuilt on master.
 #
 # Keep every step GitHub-owned: this repo's Actions policy allows only
 # GitHub-owned actions.
@@ -77,6 +78,7 @@ jobs:
           if git fetch --depth=1 origin "$BOT_BRANCH" 2>/dev/null; then
             git show "FETCH_HEAD:sdk-rs/harness/wasm-caps.json" > "$RUNNER_TEMP/bot-wasm-caps.json"
             echo "BOT_LEASE=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_ENV"
+            echo "BOT_TREE=$(git rev-parse 'FETCH_HEAD^{tree}')" >> "$GITHUB_ENV"
           fi
       - name: Apply rule 17 to the measured modules
         run: |
@@ -91,15 +93,17 @@ jobs:
             echo "Every measured module keeps its rule-17 reserve; \`$BOT_BRANCH\` unchanged." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          if [ -f "$RUNNER_TEMP/bot-wasm-caps.json" ] && cmp -s "$RUNNER_TEMP/bot-wasm-caps.json" sdk-rs/harness/wasm-caps.json; then
-            echo "\`$BOT_BRANCH\` already carries these caps; not pushed." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git switch -c "$BOT_BRANCH"
           git commit -m "chore(wasm): restore rule-17 reserve" \
             -m "Measured by Rust SDK run $RUN_URL at $MEASURED_SHA." -- sdk-rs/harness/wasm-caps.json
+          # Skip only when the bot head is already current master plus these caps. Comparing the
+          # caps file alone left the branch on a stale master base, conflicting forever (#3737).
+          if [ "$(git rev-parse 'HEAD^{tree}')" = "${BOT_TREE:-}" ]; then
+            echo "\`$BOT_BRANCH\` already carries these caps on current master; not pushed." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           # Bot-owned branch, recreated from master each run; the lease refuses if it moved since the fetch.
           git push --force-with-lease="refs/heads/$BOT_BRANCH:${BOT_LEASE:-}" origin "HEAD:refs/heads/$BOT_BRANCH"
           echo "PUSHED=true" >> "$GITHUB_ENV"

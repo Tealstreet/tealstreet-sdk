@@ -1170,6 +1170,88 @@ fn a_refused_resend_signature_after_a_signature_rejection_is_unknown() {
     assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
 }
 
+/// The engine journal alone makes this placement Unknown, so the engine
+/// reports it once, naming the released write and its reply status.
+#[test]
+fn a_refused_resend_signature_after_a_signature_rejection_reports_once() {
+    let (venue, provider, identities) = Options {
+        key: Some("synthetic-key".into()),
+        secret: Some("synthetic-secret".into()),
+        ..Options::default()
+    }
+    .build_installed();
+    let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut e = safe_cex_engine::test_support::seeded_engine(venue);
+    e.set_signer(Some(std::sync::Arc::new(Switchable(
+        provider,
+        refuse.clone(),
+    ))))
+    .unwrap();
+    e.set_identities(identities).unwrap();
+    e.initialize_address_nonce(0.0).unwrap();
+    e.store_mut().set_markets(vec![market()]);
+    let sent = command(&mut e, place());
+    assert!(unknown_events(&sent).is_empty());
+    let first = write(&sent, Method::Post, "/order").clone();
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed = answer(&mut e, &first, 400, SIGNATURE);
+    let error = terminal(&failed).expect("one terminal").unwrap_err();
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    let events = unknown_events(&failed);
+    assert_eq!(events.len(), 1, "{events:?}");
+    let fields = &events[0].fields;
+    assert!(
+        fields.contains(&("request", first.id.0.to_string().into())),
+        "{fields:?}"
+    );
+    assert!(fields.contains(&("status", 400u16.into())), "{fields:?}");
+    let command = format!("asterdex.{COMMAND}");
+    assert!(fields.contains(&("command", command.into())), "{fields:?}");
+    assert!(unknown_events(&drain(&mut e, NOW)).is_empty());
+}
+
+#[test]
+fn refused_cancel_resend_signature_reports_unknown_only_for_a_terminal_unknown() {
+    let (venue, provider, identities) = Options {
+        key: Some("synthetic-key".into()),
+        secret: Some("synthetic-secret".into()),
+        ..Options::default()
+    }
+    .build_installed();
+    let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut e = safe_cex_engine::test_support::seeded_engine(venue);
+    e.set_signer(Some(std::sync::Arc::new(Switchable(
+        provider,
+        refuse.clone(),
+    ))))
+    .unwrap();
+    e.set_identities(identities).unwrap();
+    e.initialize_address_nonce(0.0).unwrap();
+    e.store_mut().set_markets(vec![market()]);
+    e.store_mut().set_orders(vec![open("777"), open("778")]);
+    let sent = command(
+        &mut e,
+        Command::CancelOrders {
+            command: COMMAND,
+            ids: vec!["777".into(), "778".into()],
+        },
+    );
+    let first = write(&sent, Method::Delete, "/order").clone();
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed = answer(&mut e, &first, 400, SIGNATURE);
+    assert!(failed.requests.is_empty());
+    let error = terminal(&failed).expect("one terminal").unwrap_err();
+    let events = unknown_events(&failed);
+    // An `order.outcome_unknown` event belongs only to a terminal Unknown.
+    assert_eq!(
+        events.len(),
+        usize::from(error.outcome == Some(Outcome::Unknown)),
+        "outcome {:?}, events {:?}",
+        error.outcome,
+        events.iter().map(|e| &e.fields).collect::<Vec<_>>()
+    );
+}
+
 #[test]
 fn native_unknown_reports_reply_status() {
     let mut e = engine();
@@ -1220,6 +1302,34 @@ fn review_engine_sealed_cancel_fanout_reports_no_placed_ids() {
         assert!(
             events[0].fields.contains(&("placedOrderIds", "".into())),
             "{:?}",
+            events[0].fields
+        );
+    }
+}
+
+#[test]
+fn signature_resend_engine_sealed_reports_once() {
+    for lose in [true, false] {
+        let mut e = engine();
+        let sent = command(&mut e, place());
+        let first = write(&sent, Method::Post, "/order").clone();
+        let resent = answer(&mut e, &first, 400, SIGNATURE);
+        let second = write(&resent, Method::Post, "/order").clone();
+        let done = if lose {
+            lost(&mut e, &second)
+        } else {
+            answer(&mut e, &second, 503, "busy")
+        };
+        let error = terminal(&done).expect("one terminal").unwrap_err();
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{lose}: {error:?}");
+        let mut events = unknown_events(&resent);
+        events.extend(unknown_events(&done));
+        assert_eq!(events.len(), 1, "{lose}: {events:?}");
+        assert!(
+            events[0]
+                .fields
+                .contains(&("request", second.id.0.to_string().into())),
+            "{lose}: {:?}",
             events[0].fields
         );
     }

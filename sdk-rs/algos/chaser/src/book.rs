@@ -109,13 +109,18 @@ fn cancel_answer_hides_fills(venue: &str) -> bool {
     venue.starts_with("binance") || venue == "asterdex"
 }
 /// Venues whose engines plan a symbol-routed cancel of an order they hold no row for,
-/// naming only that id. Elsewhere it goes by id: Paradex cancels that; Binance, GRVT,
-/// Phemex and OKX refuse it unsent, so the order is reported, never cancelled.
+/// naming only that id (Phemex refuses one in hedge mode, its position side unknown).
+/// Elsewhere it goes by id: Paradex cancels that; OKX refuses it unsent, so the
+/// order is reported, never cancelled.
 pub fn cancels_lost_rows_by_symbol(venue: &str) -> bool {
     venue.starts_with("bybit")
         || venue.starts_with("hyperliquid")
         || venue.starts_with("bitget")
-        || matches!(venue, "hyrotrader" | "txflow" | "krakenspot" | "polymarket")
+        || venue.starts_with("binance")
+        || matches!(
+            venue,
+            "hyrotrader" | "txflow" | "krakenspot" | "polymarket" | "grvt" | "phemex"
+        )
 }
 /// Venues whose order amounts are lots; their fills read in base units.
 fn amounts_in_lots(venue: &str) -> bool {
@@ -174,6 +179,16 @@ fn settled_refusal(error: &VenueError) -> Option<(&'static str, &'static str)> {
             "the venue refused this account's key",
         )),
         ErrorKind::InvalidInput | ErrorKind::InsufficientBalance | ErrorKind::Unsupported => {
+            Some(("The venue refused the order", "the venue refused the order"))
+        }
+        // The engine's one reduce-only refusal is `Rejected` like a post-only cross, but
+        // repricing cannot make it reduce anything, so it settles the chase too. A batch
+        // wrapper prefixes it ("Failed to place batch orders: …"), so match the ending.
+        ErrorKind::Rejected
+            if error
+                .message
+                .ends_with(safe_cex_engine::error::REDUCE_ONLY_REFUSED) =>
+        {
             Some(("The venue refused the order", "the venue refused the order"))
         }
         _ => None,
@@ -760,7 +775,11 @@ impl ChaserBook {
                 .collect();
             let sent = self.command(|command| {
                 if lost && lost_by_symbol {
-                    Command::CancelOrdersWithSymbols { command, orders }
+                    Command::CancelOrdersWithSymbols {
+                        command,
+                        orders,
+                        own_orders: true,
+                    }
                 } else {
                     safe_cex_algos::cancel_command(&capabilities, command, orders)
                 }

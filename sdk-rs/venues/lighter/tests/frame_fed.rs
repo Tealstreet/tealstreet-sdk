@@ -349,7 +349,8 @@ fn a_reduce_only_limit_without_an_ingested_position_is_refused_without_a_read() 
     let out = run(&mut e, &mut timers, NOW);
     assert!(
         matches!(terminal(&out, 6), Some(Notice::CommandFailed { error, .. })
-            if error.outcome == Some(Outcome::NotSent) && error.message.contains("No open position")),
+            if error.outcome == Some(Outcome::NotSent)
+                && error.message == safe_cex_engine::error::REDUCE_ONLY_REFUSED),
         "{out:?}"
     );
     assert!(http(&out).is_empty(), "{out:?}");

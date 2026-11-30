@@ -229,6 +229,8 @@ pub enum Disposal {
     SocketClosed,
     /// Its last socket deliberately moved under an active drain.
     Moving,
+    /// A verified explicit COSIGNED choice replaced the DELEGATED resident and erased its key.
+    ModeReleased,
 }
 
 impl Disposal {
@@ -246,6 +248,7 @@ impl Disposal {
             Self::JoinFailed => "join_failed",
             Self::SocketClosed => "socket_closed",
             Self::Moving => "moving",
+            Self::ModeReleased => "mode_released",
         }
     }
 
@@ -264,6 +267,118 @@ impl Disposal {
 pub struct Live {
     pub outbox: Outbox,
     pub token: Option<(String, u64)>,
+}
+
+/// Accounts an explicit Cosigned choice released, by `(user, registry_name)`: owner, venue
+/// scope and key id, so no client instance id can slip past it. Each bar lapses with the
+/// DELEGATED retention window, as long as the box would have kept the key; a device that
+/// returns later than that can hand its key over again.
+type DelegatedBars = HashMap<(String, String), tokio::time::Instant>;
+
+/// The TWAP ids each release stopped, by the bar's key, each until its own release's
+/// deadline. A client's saved copy of one is never restored: the box answers it with
+/// `twap:complete`. Bounded like `interruption`'s per-user state.
+pub(crate) type ReleasedTwaps = Arc<Mutex<ReleasedTwapRecord>>;
+
+#[derive(Default)]
+pub(crate) struct ReleasedTwapRecord {
+    by_account: HashMap<(String, String), HashMap<String, tokio::time::Instant>>,
+}
+
+impl ReleasedTwapRecord {
+    const MAX_ACCOUNTS: usize = 4096;
+    /// Several releases' worth of `MAX_TWAPS_PER_ACCOUNT`; past it the soonest to lapse go.
+    const MAX_PER_ACCOUNT: usize = 64;
+    /// Engine TWAP ids are UUIDs; a longer client-chosen id is not recorded (it restores).
+    const MAX_ID_LEN: usize = 128;
+
+    pub(crate) fn record(
+        &mut self,
+        key: &(String, String),
+        twaps: impl IntoIterator<Item = String>,
+        until: tokio::time::Instant,
+    ) {
+        let now = tokio::time::Instant::now();
+        self.by_account.retain(|_, ids| {
+            ids.retain(|_, lapses| *lapses > now);
+            !ids.is_empty()
+        });
+        if until <= now {
+            return;
+        }
+        let ids = self.by_account.entry(key.clone()).or_default();
+        for twap in twaps
+            .into_iter()
+            .filter(|twap| twap.len() <= Self::MAX_ID_LEN)
+        {
+            let lapses = ids.entry(twap).or_insert(until);
+            *lapses = (*lapses).max(until);
+        }
+        while ids.len() > Self::MAX_PER_ACCOUNT {
+            let soonest = ids
+                .iter()
+                .min_by_key(|(_, lapses)| **lapses)
+                .map(|(id, _)| id.clone());
+            ids.remove(&soonest.unwrap());
+        }
+        if ids.is_empty() {
+            self.by_account.remove(key);
+        }
+        while self.by_account.len() > Self::MAX_ACCOUNTS {
+            let soonest = self
+                .by_account
+                .iter()
+                .filter(|(account, _)| *account != key)
+                .min_by_key(|(_, ids)| ids.values().max().copied())
+                .map(|(account, _)| account.clone());
+            self.by_account.remove(&soonest.unwrap());
+        }
+    }
+
+    fn contains(&self, key: &(String, String), twap: &str) -> bool {
+        let now = tokio::time::Instant::now();
+        self.by_account
+            .get(key)
+            .and_then(|ids| ids.get(twap))
+            .is_some_and(|lapses| *lapses > now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> (usize, usize) {
+        (
+            self.by_account.len(),
+            self.by_account.values().map(HashMap::len).sum(),
+        )
+    }
+}
+
+/// One account's view of `ReleasedTwaps`.
+pub(crate) struct ReleasedTwapGuard {
+    released: ReleasedTwaps,
+    key: (String, String),
+}
+
+impl ReleasedTwapGuard {
+    #[cfg(test)]
+    pub(crate) fn for_test(released: ReleasedTwaps, key: (String, String)) -> Self {
+        Self { released, key }
+    }
+
+    /// Records TWAPs a release stopped, each until that release's deadline.
+    pub(crate) fn record(
+        &self,
+        twaps: impl IntoIterator<Item = String>,
+        until: tokio::time::Instant,
+    ) {
+        self.released
+            .lock()
+            .unwrap()
+            .record(&self.key, twaps, until);
+    }
+
+    pub(crate) fn contains(&self, twap: &str) -> bool {
+        self.released.lock().unwrap().contains(&self.key, twap)
+    }
 }
 
 type Confirmed = (
@@ -798,6 +913,10 @@ impl InitAuthority {
 
 struct InitAttempt<'a> {
     pending: &'a PendingInits,
+    bars: &'a Mutex<DelegatedBars>,
+    /// A DELEGATED claim: the bar its `ProbePermit` saw on arrival (`None`: no bar).
+    /// It lifts only that bar; one set after it arrived is a newer choice and wins.
+    claim: Option<Option<tokio::time::Instant>>,
     key: (String, String),
     authority: InitAuthority,
     /// Admission only: an account can subsequently be held by other tokens.
@@ -838,12 +957,43 @@ impl InitAttempt<'_> {
         {
             return Err("account stopped".into());
         }
+        if account.delegated().is_some() {
+            self.check_delegated_bar()?;
+            self.lift_delegated_bar();
+        }
         let replaced = accounts.insert(self.key.clone(), account.clone());
         self.forget(&mut pending);
         self.published = true;
         Ok(replaced)
     }
 }
+
+impl InitAttempt<'_> {
+    /// Refuses a DELEGATED account the user released, unless this init's explicit claim
+    /// saw that same bar. Callers hold the `accounts` lock, so a release cannot interleave.
+    fn check_delegated_bar(&self) -> Result<(), String> {
+        let mut bars = self.bars.lock().unwrap();
+        let now = tokio::time::Instant::now();
+        bars.retain(|_, until| *until > now);
+        match bars.get(&self.key) {
+            Some(until) if self.claim != Some(Some(*until)) => Err(DELEGATED_RELEASED.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Removes the bar this claim saw, once its DELEGATED mode is actually established.
+    fn lift_delegated_bar(&self) {
+        let mut bars = self.bars.lock().unwrap();
+        if let Some(seen) = self.claim.flatten()
+            && bars.get(&self.key) == Some(&seen)
+        {
+            bars.remove(&self.key);
+        }
+    }
+}
+
+/// A DELEGATED join of an account an explicit Cosigned choice released.
+pub(crate) const DELEGATED_RELEASED: &str = "Cosigned was chosen for this account in another tab or on another device; choose Delegated again to switch back";
 
 impl Drop for InitAttempt<'_> {
     fn drop(&mut self) {
@@ -864,6 +1014,10 @@ pub struct Registry {
     pending_inits: PendingInits,
     proof_queues: proof_queue::ProofQueues,
     parked: Mutex<HashMap<String, Parked>>,
+    /// Only an init carrying an explicit Delegated choice (`claimDelegated`) lifts one.
+    /// Lock order: `accounts` before this.
+    delegated_bars: Mutex<DelegatedBars>,
+    released_twaps: ReleasedTwaps,
     /// Resumable sessions still open, by resume id: a resume of one whose drop
     /// the server has not seen yet (no close frame) takes it over.
     open: Mutex<HashMap<String, OpenSession>>,
@@ -989,6 +1143,7 @@ const BYBIT_SITE_VENUES: [&str; 3] = ["bybit", "bybitinverse", "bybitspot"];
 /// Venues that read the Hyperliquid builder and vault; the browser sends the
 /// builder with every account's init, whatever its venue.
 const HYPERLIQUID_VENUES: [&str; 2] = ["hyperliquid", "hyperliquidspot"];
+const OKX_VENUES: [&str; 4] = ["okx", "okxeu", "okxdemo", "okxeudemo"];
 
 /// A Bybit site on another venue would change nothing the browser engine does,
 /// so the init is refused rather than trusted to route.
@@ -1101,6 +1256,17 @@ pub fn engine_options(init: &InitPayload, public_only: bool) -> Value {
             "hyperliquidBuilder".into(),
             json!({"address": builder.address, "feeTenthsBps": builder.fee_tenths_bps as u32}),
         );
+    }
+    // An affiliate's OKX sub-broker code, as the page's `extra.okxBrokerId`; anything
+    // that is not a valid OKX `tag` stays off the engine, which then sends the main code.
+    if let Some(code) = init
+        .okx_broker_id
+        .as_ref()
+        .filter(|code| valid_okx_broker_code(code))
+        && !public_only
+        && OKX_VENUES.contains(&init.exchange_name.as_str())
+    {
+        options.insert("extra".into(), json!({ "okxBrokerId": code }));
     }
     // Lighter promotes a failing direct socket to read-only, never a routed one.
     if init.exchange_name.starts_with("lighter") && init.tealstreet_ws_route == Some(true) {
@@ -1253,6 +1419,11 @@ pub fn prepare(
     })
 }
 
+/// OKX takes `tag` as 1-16 ASCII alphanumerics; the venue crate checks the same again.
+fn valid_okx_broker_code(code: &str) -> bool {
+    (1..=16).contains(&code.len()) && code.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
 fn usable_builder(builder: &crate::envelope::HyperliquidBuilder) -> bool {
     let address = builder.address.as_bytes();
     address.len() == 42
@@ -1274,6 +1445,8 @@ impl Registry {
             pending_inits: Arc::default(),
             proof_queues: Default::default(),
             parked: Mutex::default(),
+            delegated_bars: Mutex::default(),
+            released_twaps: ReleasedTwaps::default(),
             open: Mutex::default(),
             threads,
             ids: AtomicU64::new(1),
@@ -1619,6 +1792,8 @@ impl Registry {
         }
         Ok(InitAttempt {
             pending: &self.pending_inits,
+            bars: &self.delegated_bars,
+            claim: None,
             key,
             authority,
             expires_at_ms,
@@ -1786,6 +1961,9 @@ impl Registry {
             attempt.authority.admission_expires_at = token.as_ref().map(|(_, expiry)| *expiry);
         }
         if let Some(proof) = proof {
+            if delegated {
+                attempt.claim = proof.claim;
+            }
             proof
                 .check(user, init)
                 .map_err(|_| "Account verification expired".to_owned())?;
@@ -1818,82 +1996,111 @@ impl Registry {
         {
             return Err("The account registration changed; settings were not applied".into());
         }
-        if let Some(account) = existing {
-            if probed {
-                if account.is_public()
-                    || !same_handover_settings(&account.fingerprint, &fingerprint)
-                {
-                    return Err(settings::VERIFIED_SETTINGS_DIFFER.into());
-                }
-                attempt.authority.check_admission()?;
-                crate::auth::Verifier::check_expiry(expires_at_ms, now_ms())?;
-                if let Some(proof) = attempt._probe.as_ref() {
-                    proof.check_resident_public(&account)?;
-                }
-                if let Some(expected) = &attempt.authority.proved_registration {
-                    let actual = account
-                        .signing
-                        .public_binding(Family::Schnorr)
-                        .map_err(|_| "Signer registration unavailable")?
-                        .ok_or("Signer registration unavailable")?;
-                    if actual.as_bytes() != expected.as_bytes() {
-                        return Err("Signer registration changed during verification".into());
-                    }
-                }
-                if delegated && account.delegated().is_none() {
-                    let resident = match setup {
-                        Some(DelegatedSetup::Pair(pair)) => prepare_delegated(init, pair)?.resident,
-                        _ => {
-                            return Err(crate::envelope::ModeTransitionRefusal::Unavailable
-                                .reason()
-                                .into());
-                        }
-                    };
-                    attempt.authority.check_admission()?;
-                    if account.handle.disposal_cause().is_some() || !account.running.io_allowed() {
-                        return Err("Account is retiring; account not attached".into());
-                    }
-                    let upgraded = match (public, attempt.authority.proved_registration.as_deref())
-                    {
-                        (Some(proof), _) => account
-                            .signing
-                            .upgrade_proven(resident, Some(&proof.public)),
-                        (None, Some(public)) => {
-                            account.signing.upgrade_proven(resident, Some(public))
-                        }
-                        (None, None) => account.signing.upgrade(resident),
-                    }
-                    .map_err(|reason| reason.reason().to_owned())?;
-                    if upgraded {
-                        account.broadcast_signing_mode();
-                    }
-                }
-                if !account.hold_label(holder, Live { outbox, token }, &init.account_name) {
-                    return Err("account stopped".into());
-                }
-                return Ok(account);
-            }
-            if !account.is_public() && account.delegated().is_some() != delegated {
-                return Err("Account signing mode differs; account not attached".into());
-            }
-            if account.fingerprint == fingerprint && account.is_public() == public_only {
-                crate::auth::Verifier::check_expiry(expires_at_ms, now_ms())?;
-                if !account.hold_label(holder, Live { outbox, token }, &init.account_name) {
-                    return Err("account stopped".into());
-                }
-                return Ok(account);
-            }
-            if apply.is_none()
-                && let Some(refusal) =
-                    self.rebuild_refusal_for_mode(user, init, public_only, holder, delegated)
+        'existing: {
+            let Some(account) = existing else {
+                break 'existing;
+            };
             {
-                return Err(refusal);
-            }
-            if apply.is_none() {
-                self.dispose(
-                    &account,
-                    Disposal::rebuild(account.is_public(), public_only),
-                );
+                if probed {
+                    if account.is_public()
+                        || !same_handover_settings(&account.fingerprint, &fingerprint)
+                    {
+                        return Err(settings::VERIFIED_SETTINGS_DIFFER.into());
+                    }
+                    attempt.authority.check_admission()?;
+                    crate::auth::Verifier::check_expiry(expires_at_ms, now_ms())?;
+                    if let Some(proof) = attempt._probe.as_ref() {
+                        proof.check_resident_public(&account)?;
+                    }
+                    if let Some(expected) = &attempt.authority.proved_registration {
+                        let actual = account
+                            .signing
+                            .public_binding(Family::Schnorr)
+                            .map_err(|_| "Signer registration unavailable")?
+                            .ok_or("Signer registration unavailable")?;
+                        if actual.as_bytes() != expected.as_bytes() {
+                            return Err("Signer registration changed during verification".into());
+                        }
+                    }
+                    if !delegated && init.release_delegated == Some(true) {
+                        attempt.authority.check_admission()?;
+                        if self.release_delegated(&account, holder, outbox.clone())? {
+                            break 'existing;
+                        }
+                    }
+                    if delegated && account.delegated().is_none() {
+                        let resident = match setup {
+                            Some(DelegatedSetup::Pair(pair)) => {
+                                prepare_delegated(init, pair)?.resident
+                            }
+                            _ => {
+                                return Err(crate::envelope::ModeTransitionRefusal::Unavailable
+                                    .reason()
+                                    .into());
+                            }
+                        };
+                        attempt.authority.check_admission()?;
+                        if account.handle.disposal_cause().is_some()
+                            || !account.running.io_allowed()
+                        {
+                            return Err("Account is retiring; account not attached".into());
+                        }
+                        // One step under the accounts lock with a release's mode decision, so
+                        // an upgrade cannot land after a release read this account as COSIGNED.
+                        let upgraded = {
+                            let accounts = self.accounts.lock().unwrap();
+                            if !accounts
+                                .get(&(account.user.clone(), account.registry_name().to_owned()))
+                                .is_some_and(|current| Arc::ptr_eq(current, &account))
+                            {
+                                return Err("Account is retiring; account not attached".into());
+                            }
+                            attempt.check_delegated_bar()?;
+                            let upgraded =
+                                match (public, attempt.authority.proved_registration.as_deref()) {
+                                    (Some(proof), _) => account
+                                        .signing
+                                        .upgrade_proven(resident, Some(&proof.public)),
+                                    (None, Some(public)) => {
+                                        account.signing.upgrade_proven(resident, Some(public))
+                                    }
+                                    (None, None) => account.signing.upgrade(resident),
+                                }
+                                .map_err(|reason| reason.reason().to_owned())?;
+                            attempt.lift_delegated_bar();
+                            upgraded
+                        };
+                        if upgraded {
+                            account.broadcast_signing_mode();
+                        }
+                    }
+                    if !account.hold_label(holder, Live { outbox, token }, &init.account_name) {
+                        return Err("account stopped".into());
+                    }
+                    return Ok(account);
+                }
+                if !account.is_public() && account.delegated().is_some() != delegated {
+                    return Err("Account signing mode differs; account not attached".into());
+                }
+                if account.fingerprint == fingerprint && account.is_public() == public_only {
+                    crate::auth::Verifier::check_expiry(expires_at_ms, now_ms())?;
+                    if !account.hold_label(holder, Live { outbox, token }, &init.account_name) {
+                        return Err("account stopped".into());
+                    }
+                    return Ok(account);
+                }
+                if apply.is_none()
+                    && let Some(refusal) =
+                        self.rebuild_refusal_for_mode(user, init, public_only, holder, delegated)
+                {
+                    return Err(refusal);
+                }
+                if apply.is_none() {
+                    self.dispose(
+                        &account,
+                        Disposal::rebuild(account.is_public(), public_only),
+                    );
+                }
             }
         }
         let live = Live {
@@ -2179,6 +2386,7 @@ impl Registry {
             running.attach_lease(lease.clone());
         }
         running.attach_restores(self.interruptions.account(user, registry_name));
+        running.attach_released(self.released_twap_guard(user, registry_name));
         let algo_running = running.clone();
         let algo_identity = identity.clone();
         // A weak signer: the algo host must never extend the key owner's life.
@@ -2714,6 +2922,136 @@ impl Registry {
             "its key or connection settings changed",
             Some(tell_through(account, vec![outbox])),
         );
+    }
+
+    /// The newest explicit mode choice wins (Sam, 2026-11-15): a verified COSIGNED join
+    /// erases the DELEGATED resident's key and stops its algos, telling the joining page.
+    /// Resting venue orders stay; the caller then builds the account as COSIGNED.
+    /// `stop` revokes the key unless a successor already holds the same resident. Every live
+    /// holder hears the algo finals; every other confirmed registration is told it was released.
+    /// `Ok(false)`: the account holds no DELEGATED key, so the join attaches as usual.
+    fn release_delegated(
+        &self,
+        account: &Arc<Account>,
+        holder: u64,
+        outbox: Outbox,
+    ) -> Result<bool, String> {
+        const CHANGED: &str = "The account registration changed; account not attached";
+        let key = (account.user.clone(), account.registry_name().to_owned());
+        {
+            // One step with the currency check: a DELEGATED publish or upgrade that wins the
+            // accounts lock first makes this release stale, and one that loses it sees the bar.
+            let mut accounts = self.accounts.lock().unwrap();
+            if !accounts
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, account))
+            {
+                return Err(CHANGED.into());
+            }
+            if account.delegated().is_none() {
+                return Ok(false);
+            }
+            let until = tokio::time::Instant::now() + retention::DELEGATED_RETENTION;
+            self.delegated_bars
+                .lock()
+                .unwrap()
+                .insert(key.clone(), until);
+            let twaps = account
+                .running
+                .jobs()
+                .0
+                .into_iter()
+                .filter(|job| job.kind == "twap");
+            self.released_twaps
+                .lock()
+                .unwrap()
+                .record(&key, twaps.map(|job| job.id), until);
+            // A TWAP the host starts before it reads `Dispose` is recorded from its final list.
+            account.running.mark_released(until);
+            // In the same step: no join can attach to the released account and miss the notice.
+            accounts.remove(&key);
+        }
+        // Parked, retained and offline registrations hold no outbox; the bar refuses them
+        // with `mode_released` when they return.
+        let others: Vec<(String, Outbox, Option<Arc<str>>)> = account
+            .holders
+            .lock()
+            .unwrap()
+            .confirmed
+            .iter()
+            .filter(|((id, _), (requested, _, _))| {
+                *id != holder && *requested == crate::envelope::AccountSigningMode::Delegated
+            })
+            .map(|((_, label), (_, out, instance))| (label.clone(), out.clone(), instance.clone()))
+            .collect();
+        let mut told = account.live_outboxes();
+        let same = |a: &Outbox, b: &Outbox| std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b));
+        if !told.iter().any(|live| same(live, &outbox)) {
+            told.push(outbox);
+        }
+        self.dispose_for(
+            account,
+            Disposal::ModeReleased,
+            "Cosigned was selected",
+            Some(tell_through(account, told)),
+        );
+        // Tagged: an attached registration awaits no reply, so the client admits only its own.
+        for (label, out, instance) in &others {
+            let notice = crate::envelope::delegated_released(label);
+            out(match instance {
+                Some(instance) => crate::envelope::with_instance_id(notice, instance),
+                None => notice,
+            });
+        }
+        // A successor published meanwhile keeps its resident; this join must not replace it.
+        if self.accounts.lock().unwrap().contains_key(&key) {
+            return Err(CHANGED.into());
+        }
+        Ok(true)
+    }
+
+    fn released_twap_guard(&self, user: &str, registry_name: &str) -> ReleasedTwapGuard {
+        ReleasedTwapGuard {
+            released: self.released_twaps.clone(),
+            key: (user.to_owned(), registry_name.to_owned()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bar_for_test(&self, user: &str, init: &InitPayload) {
+        let name = identity::registry_name(user, init).unwrap();
+        let until = tokio::time::Instant::now() + retention::DELEGATED_RETENTION;
+        self.delegated_bars
+            .lock()
+            .unwrap()
+            .insert((user.to_owned(), name), until);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release_twaps_for_test(&self, user: &str, init: &InitPayload, twaps: &[&str]) {
+        let name = identity::registry_name(user, init).unwrap();
+        let until = tokio::time::Instant::now() + retention::DELEGATED_RETENTION;
+        let twaps = twaps.iter().map(|twap| (*twap).to_owned());
+        self.released_twaps
+            .lock()
+            .unwrap()
+            .record(&(user.to_owned(), name), twaps, until);
+    }
+
+    /// The live bar on this account, if an explicit Cosigned choice released it.
+    fn delegated_bar(&self, key: &(String, String)) -> Option<tokio::time::Instant> {
+        let mut bars = self.delegated_bars.lock().unwrap();
+        let now = tokio::time::Instant::now();
+        bars.retain(|_, until| *until > now);
+        bars.get(key).copied()
+    }
+
+    /// A DELEGATED init of a released account that does not carry an explicit Delegated
+    /// choice. Every client instance of that owner and key is barred alike.
+    pub(crate) fn delegated_barred(&self, user: &str, init: &InitPayload) -> bool {
+        init.claim_delegated != Some(true)
+            && identity::registry_name(user, init)
+                .is_ok_and(|name| self.delegated_bar(&(user.to_owned(), name)).is_some())
     }
 
     /// Reset only the live admitted holder's current account; retire older joins.
@@ -3971,6 +4309,9 @@ pub mod testing {
                 .interruptions
                 .account(&account.user, account.registry_name()),
         );
+        account
+            .running
+            .attach_released(registry.released_twap_guard(&account.user, account.registry_name()));
         if let Some(user) = registry.router_leases.get(&account.user) {
             account.running.attach_lease(user.permit());
         }
@@ -5775,6 +6116,125 @@ pub(crate) mod tests {
         let main = init_frame("");
         let vault = init_frame(r#","vault":"0x3333333333333333333333333333333333333333""#);
         assert_ne!(main.fingerprint(), vault.fingerprint());
+    }
+
+    const OKX_SUB_BROKER: &str = "9ab882ede824SUDE";
+
+    fn okx_init(venue: &str, broker: &str) -> InitPayload {
+        let frame = format!(
+            r#"{{"t":"init","d":{{"accountName":"a","exchangeName":"{venue}","key":"okx-key","passphrase":"okx-pass"{broker}}}}}"#
+        );
+        match serde_json::from_str::<crate::envelope::Inbound>(&frame).unwrap() {
+            crate::envelope::Inbound::Init(init) => *init,
+            _ => panic!("not an init"),
+        }
+    }
+
+    #[test]
+    fn a_valid_okx_sub_broker_code_reaches_the_okx_engine_options() {
+        let code = format!(r#","okxBrokerId":"{OKX_SUB_BROKER}""#);
+        for venue in ["okx", "okxeu", "okxdemo", "okxeudemo"] {
+            let init = okx_init(venue, &code);
+            // DELEGATED construction parses these same options before adding its signer.
+            let native: safe_cex_venues::EngineOptions =
+                serde_json::from_value(engine_options(&init, false)).unwrap();
+            assert_eq!(
+                native
+                    .extra
+                    .as_ref()
+                    .and_then(|extra| extra.okx_broker_id.as_deref()),
+                Some(OKX_SUB_BROKER),
+                "{venue}"
+            );
+            // COSIGNED: the remote-signer rewrite keeps it.
+            let cosigned = prepare(&init, false, Some(SignerLink::new(8, Arc::new(|_| true))))
+                .unwrap()
+                .options;
+            let cosigned: Value = serde_json::from_str(&cosigned).unwrap();
+            assert_eq!(
+                cosigned["extra"],
+                json!({"okxBrokerId": OKX_SUB_BROKER}),
+                "{venue}"
+            );
+        }
+    }
+
+    // OKX protected signer setup is unavailable off Linux, as for the DELEGATED e2e tests.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_valid_okx_sub_broker_code_survives_delegated_construction() {
+        let code = format!(r#","okxBrokerId":"{OKX_SUB_BROKER}""#);
+        for (broker, expected) in [(code.as_str(), Some(OKX_SUB_BROKER)), ("", None)] {
+            let prepared = crate::delegated::prepare_delegated(
+                &okx_init("okx", broker),
+                crate::delegated::DelegatedPair::new(
+                    "okx-key".into(),
+                    "okx-material".into(),
+                    Some("okx-pass".into()),
+                ),
+            )
+            .unwrap_or_else(|_| panic!("synthetic OKX setup"));
+            let native: safe_cex_venues::EngineOptions =
+                serde_json::from_str(&prepared.options).unwrap();
+            assert_eq!(
+                native
+                    .extra
+                    .as_ref()
+                    .and_then(|extra| extra.okx_broker_id.as_deref()),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn an_invalid_absent_or_off_venue_okx_sub_broker_code_is_never_sent() {
+        let absent = okx_init("okx", "");
+        for broker in [
+            "",
+            r#","okxBrokerId":null"#,
+            r#","okxBrokerId":"""#,
+            r#","okxBrokerId":"9ab882ede824SUDE0""#,
+            r#","okxBrokerId":"9ab8-2ede824SUDE""#,
+            r#","okxBrokerId":"9ab882ede824SUDé""#,
+            r#","okxBrokerId":12345"#,
+            r#","okxBrokerId":{"code":"9ab882ede824SUDE"}"#,
+        ] {
+            // A malformed code never refuses the init; the engine keeps the main code.
+            let init = okx_init("okx", broker);
+            assert!(
+                engine_options(&init, false).get("extra").is_none(),
+                "{broker}"
+            );
+            assert_eq!(init.fingerprint(), absent.fingerprint(), "{broker}");
+        }
+        let code = format!(r#","okxBrokerId":"{OKX_SUB_BROKER}""#);
+        // A public account places nothing, and no other venue reads the code.
+        assert!(
+            engine_options(&okx_init("okx", &code), true)
+                .get("extra")
+                .is_none()
+        );
+        for venue in ["bybit", "binance", "bitget"] {
+            let init = okx_init(venue, &code);
+            assert!(
+                engine_options(&init, false).get("extra").is_none(),
+                "{venue}"
+            );
+            assert_eq!(
+                init.fingerprint(),
+                okx_init(venue, "").fingerprint(),
+                "{venue}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_changed_okx_sub_broker_code_is_a_settings_change() {
+        let assigned = okx_init("okx", &format!(r#","okxBrokerId":"{OKX_SUB_BROKER}""#));
+        assert_eq!(
+            differing_fields(&okx_init("okx", "").fingerprint(), &assigned.fingerprint()),
+            ["extra"]
+        );
     }
 
     #[test]

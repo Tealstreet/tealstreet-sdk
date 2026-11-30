@@ -297,8 +297,9 @@ fn review_sizing_receipt_deadline(delay: f64, may_cancel: bool) {
 
 #[test]
 fn review_3098_unknown_fee_does_not_wait_for_any_amend_kind_or_partial_fill() {
+    // A limit moved to where it may execute (below the 100 mid) keeps cancel-then-replace.
     for (kind, old_price, new_price, native) in [
-        (OrderType::Limit, 110., 115., "Limit"),
+        (OrderType::Limit, 110., 95., "Limit"),
         (OrderType::StopLoss, 80., 75., "Stop Market"),
         (OrderType::TakeProfit, 120., 125., "Take Profit Market"),
     ] {

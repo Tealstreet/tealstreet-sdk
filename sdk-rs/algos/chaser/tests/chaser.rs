@@ -893,6 +893,51 @@ async fn a_reduce_only_refused_for_position_ends_the_chase_on_its_first_placemen
     .await;
 }
 
+// The engine's reduce-only refusal reads `Rejected`, yet ends the chase like the venue
+// text above did (Binance -2022 and Bybit 110017 were InvalidInput before #3917).
+#[tokio::test(start_paused = true)]
+async fn the_engine_reduce_only_refusal_ends_the_chase_on_its_first_placement() {
+    local(async {
+        let port = FakePort::new("binance");
+        let tries = refuse_placements(
+            &port,
+            VenueError::reduce_only_refused("ReduceOnly Order is rejected.").venue_code("-2022"),
+        );
+        let (factory, _cx) = start(&port, BUY_ONE);
+        settle(30_000).await;
+        assert_eq!(tries.get(), 1);
+        assert_eq!(port.completes().len(), 1);
+        assert!(
+            factory
+                .book()
+                .active_chasers()
+                .iter()
+                .all(|chaser| chaser.is_stopped)
+        );
+    })
+    .await;
+}
+
+// Bybit's batch path wraps the same reason; the chase still settles on its first placement.
+#[tokio::test(start_paused = true)]
+async fn a_wrapped_engine_reduce_only_refusal_ends_the_chase_on_its_first_placement() {
+    local(async {
+        let port = FakePort::new("bybit");
+        let mut error =
+            VenueError::reduce_only_refused("Reduce-only rule not satisfied").venue_code("110017");
+        error.message = format!(
+            "Failed to place batch orders: {}",
+            safe_cex_engine::error::REDUCE_ONLY_REFUSED
+        );
+        let tries = refuse_placements(&port, error);
+        let _chase = start(&port, BUY_ONE);
+        settle(30_000).await;
+        assert_eq!(tries.get(), 1);
+        assert_eq!(port.completes().len(), 1);
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unaffordable_or_unsupported_order_is_placed_once() {
     for kind in [ErrorKind::InsufficientBalance, ErrorKind::Unsupported] {

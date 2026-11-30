@@ -217,6 +217,10 @@ fn private_startup_signs_reads_and_loads_the_account() {
         (10.0, 86000.5, Some(95.0))
     );
     assert_eq!(position.margin_type, Some(MarginType::Cross));
+    // AGT-391 control: linear PnL is already quote-valued, so it is published unchanged with no native coin PnL.
+    assert_eq!(position.unrealized_pnl, 10.0);
+    assert_eq!(store.public_unrealized_pnl(0), Some(10.0));
+    assert_eq!(store.position_output_extras(0).unwrap()[1], None);
     assert_eq!(store.setting("ETHUSDT").unwrap().leverage, 20.0);
     assert_eq!(store.setting("BTCUSDT").unwrap().leverage, 10.0);
 
@@ -3762,11 +3766,58 @@ fn a_refused_batch_row_carries_the_venue_reason_in_its_error() {
     );
     assert_eq!(
         h.result(93),
-        Some(&Err(
-            "Failed to place batch orders: current position is zero, cannot fix reduce-only order qty"
-                .to_owned()
-        ))
+        Some(&Err(format!(
+            "Failed to place batch orders: {}",
+            safe_cex_engine::error::REDUCE_ONLY_REFUSED
+        )))
     );
+}
+
+// 110017 reads as the engine's one reduce-only refusal; the row's own error is what the
+// app prints for that order, and Bybit's code and words stay on it.
+#[test]
+fn a_refused_reduce_only_row_says_there_is_no_position_to_reduce() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    use safe_cex_engine::write_plan::ElementResult;
+    use safe_cex_engine::{ErrorKind, Notice, Outcome};
+    const BYBIT_TEXT: &str = "current position is zero, cannot fix reduce-only order qty";
+    let mut h = ready();
+    place(
+        &mut h,
+        93,
+        vec![limit("BTCUSDT", OrderSide::Sell, 0.01, 90000.0)],
+    );
+    let batch = h.take("/v5/order/create-batch");
+    h.reply(
+        batch.id,
+        200,
+        &format!(
+            r#"{{"retCode":0,"retMsg":"OK","result":{{"list":[{{"orderId":""}}]}},"retExtInfo":{{"list":[{{"code":110017,"msg":"{BYBIT_TEXT}"}}]}}}}"#
+        ),
+    );
+    let error = h
+        .notices
+        .iter()
+        .find_map(|notice| match notice {
+            Notice::CommandFailed { command: 93, error } => Some(error),
+            _ => None,
+        })
+        .expect("a refused placement");
+    assert_eq!(
+        error.message,
+        format!("Failed to place batch orders: {REDUCE_ONLY_REFUSED}")
+    );
+    let elements = error.elements.as_ref().expect("the order's row");
+    let ElementResult::NotSent { error: Some(row) } = &elements[0].result else {
+        panic!("{:?}", elements[0].result)
+    };
+    for error in [error, &**row] {
+        assert_eq!(error.kind, Some(ErrorKind::Rejected));
+        assert_eq!(error.outcome, Some(Outcome::Rejected));
+        assert_eq!(error.venue_code.as_deref(), Some("110017"));
+        assert_eq!(error.venue_message.as_deref(), Some(BYBIT_TEXT));
+    }
+    assert_eq!(row.message, REDUCE_ONLY_REFUSED);
 }
 
 fn fetch_leverage(h: &mut Harness, command: u32, symbol: &str) -> safe_cex_engine::HttpRequest {
