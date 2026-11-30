@@ -266,7 +266,7 @@ pub fn hosted_digest(
             endpoint,
             "order" | "leverage" | "marginType" | "positionSide/dual" | "stpMode" | "listenKey"
         ),
-        Method::Put => endpoint == "listenKey",
+        Method::Put => matches!(endpoint, "order" | "listenKey"),
         Method::Delete => matches!(endpoint, "order" | "allOpenOrders" | "listenKey"),
         _ => false,
     };

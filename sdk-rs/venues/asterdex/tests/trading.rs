@@ -1306,6 +1306,11 @@ fn a_refused_limit_replacement_says_the_order_is_gone() {
         message.contains("order was cancelled and its replacement was declined"),
         "{message}"
     );
+    // Sentry TEALSTREET-NEXT-ENF: the gone text was prefixed twice.
+    assert_eq!(
+        h.failures[0].1.message,
+        "Your BTCUSDT order was cancelled and its replacement was declined: ReduceOnly Order is rejected."
+    );
 }
 
 #[test]
@@ -1476,8 +1481,8 @@ fn the_amount_step_is_the_lot_step_not_quantity_precision() {
     assert_eq!(market.limits.amount.min, 1.0);
 }
 
-/// An amend whose size is off the lot step is rounded onto it before the cancel;
-/// one that rounds to nothing is refused before any cancel is sent.
+/// An amend whose size is off the lot step is rounded onto it before the cancel
+/// (or V3 modify); one that rounds to nothing is refused before anything is sent.
 #[test]
 fn an_off_step_amend_is_rounded_or_refused_before_the_cancel() {
     for v3 in [false, true] {
@@ -1506,6 +1511,13 @@ fn an_off_step_amend_is_rounded_or_refused_before_the_cancel() {
             price: None,
             amount: Some(150.4),
         });
+        if v3 {
+            // A V3 limit amend is one native modify; it never cancels.
+            let modify = h.take(Method::Put);
+            assert!(modify.url.contains("&quantity=150&"), "{}", modify.url);
+            assert!(!h.requests.iter().any(|r| r.method == Method::Delete));
+            continue;
+        }
         let cancel = h.take(Method::Delete);
         h.reply(cancel, r#"{"orderId":5104447791,"status":"CANCELED"}"#);
         let place = h.take(Method::Post);

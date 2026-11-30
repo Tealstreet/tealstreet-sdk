@@ -125,6 +125,7 @@ for (const testnet of [false, true]) {
     ['GET', 'openOrders'],
     ['GET', 'order'],
     ['DELETE', 'order'],
+    ['PUT', 'order'],
     ['DELETE', 'allOpenOrders'],
     ['POST', 'listenKey'],
     ['PUT', 'listenKey'],

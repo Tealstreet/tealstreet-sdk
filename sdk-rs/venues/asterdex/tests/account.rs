@@ -46,18 +46,7 @@ impl H {
         )
     }
     fn options_with_orders(options: Options, open_orders: &str) -> Self {
-        let mut h = Self {
-            engine: support::engine(options),
-            now: 1700000000000.0,
-            requests: vec![],
-            sockets: vec![],
-            timers: vec![],
-            done: vec![],
-            failures: vec![],
-            logs: vec![],
-            errors: vec![],
-            closed: vec![],
-        };
+        let mut h = Self::bare(options);
         h.engine.start(h.now);
         h.collect();
         h.reply("/time", r#"{"serverTime":1700000000000}"#);
@@ -74,6 +63,80 @@ impl H {
         h.reply("/openOrders", open_orders);
         h.reply("/positionRisk", POSITION);
         h
+    }
+    /// Startup answered by path in whatever order it asks: V3 startup's request
+    /// order is not fixed, so a scripted sequence can find a read not yet issued.
+    fn settled(options: Options, open_orders: &str) -> Self {
+        let mut h = Self::bare(options);
+        h.engine.start(h.now);
+        h.collect();
+        // The clock and catalogue answer first: rows of an unknown market are dropped.
+        let answers = [
+            ("/time", r#"{"serverTime":1700000000000}"#),
+            ("/exchangeInfo", MARKETS),
+            (
+                "/ticker/24hr",
+                r#"[{"symbol":"BTCUSDT","lastPrice":"100","priceChangePercent":"0","volume":"1","quoteVolume":"100"}]"#,
+            ),
+            ("/account", BALANCE),
+            ("/positionRisk", POSITION),
+            ("/openOrders", open_orders),
+            ("/listenKey", r#"{"listenKey":"private-contract"}"#),
+            ("/positionSide/dual", r#"{"dualSidePosition":false}"#),
+        ];
+        let answer = |request: &HttpRequest| {
+            let path = request.url.split('?').next().unwrap();
+            answers
+                .iter()
+                .position(|(suffix, _)| path.ends_with(suffix))
+                .map_or((answers.len(), "[]"), |at| (at, answers[at].1))
+        };
+        let mut opened = Vec::new();
+        let mut catalogued = false;
+        for _ in 0..64 {
+            let mut pending = std::mem::take(&mut h.requests);
+            pending.sort_by_key(|request| answer(request).0);
+            // Until the catalogue answers, every other read waits for it.
+            let early = pending.iter().any(|request| answer(request).0 <= 1);
+            for request in pending {
+                let (at, body) = answer(&request);
+                if !catalogued && early && at > 1 {
+                    h.requests.push(request);
+                    continue;
+                }
+                catalogued |= at == 1;
+                h.respond(request, body);
+            }
+            let fresh: Vec<_> = h
+                .sockets
+                .iter()
+                .filter(|(id, url)| url.contains("/ws/") && !opened.contains(id))
+                .map(|(id, _)| *id)
+                .collect();
+            for socket in fresh {
+                opened.push(socket);
+                h.event(Event::WsOpened { socket });
+            }
+            if h.requests.is_empty() {
+                break;
+            }
+        }
+        assert!(h.requests.is_empty(), "startup never settled");
+        h
+    }
+    fn bare(options: Options) -> Self {
+        Self {
+            engine: support::engine(options),
+            now: 1700000000000.0,
+            requests: vec![],
+            sockets: vec![],
+            timers: vec![],
+            done: vec![],
+            failures: vec![],
+            logs: vec![],
+            errors: vec![],
+            closed: vec![],
+        }
     }
     /// The latest private socket: a reconnect opens a new one.
     fn socket(&self) -> SocketId {
@@ -2046,11 +2109,10 @@ fn protective_amend_uses_native_contract_reference_and_preserves_close_all_on_re
 #[test]
 fn protective_amend_v3_valid_path_and_restore_keep_native_signing() {
     for refused in [false, true] {
-        let mut h = H::options_with_orders(
+        let mut h = H::settled(
             Options::v3_wallet(),
             r#"[{"orderId":991,"symbol":"BTCUSDT","type":"TAKE_PROFIT_MARKET","side":"SELL","price":"0","stopPrice":"110","origQty":"2","executedQty":"0","reduceOnly":true,"closePosition":false,"workingType":"MARK_PRICE","priceProtect":false,"clientOrderId":"original-tp","status":"NEW"}]"#,
         );
-        h.reply("/positionSide/dual", r#"{"dualSidePosition":false}"#);
         h.engine
             .store_mut()
             .update_ticker("BTCUSDT", |t| t.mark = 100.0);
@@ -2354,4 +2416,141 @@ fn an_unlisted_code_on_the_put_back_is_unknown_and_never_resent() {
     );
     assert_eq!(h.failures.last().unwrap().protection, None);
     assert!(!h.requests.iter().any(|r| r.url.contains("/order?")));
+}
+
+// Aster V3 `PUT /fapi/v3/order` modifies a resting LIMIT order in place; a refused
+// modification "will be rejected and the original order will remain" (Sentry
+// TEALSTREET-NEXT-ENF: a cancel-replace lost the order to the PERCENT_PRICE band).
+const RESTING_LIMIT: &str = r#"[{"orderId":123,"symbol":"BTCUSDT","type":"LIMIT","side":"BUY","price":"100","origQty":"2","executedQty":"0.5","reduceOnly":false,"timeInForce":"GTC","clientOrderId":"resting","status":"PARTIALLY_FILLED"}]"#;
+
+fn resting_limit_v3() -> H {
+    let h = H::settled(Options::v3_wallet(), RESTING_LIMIT);
+    assert!(h.engine.store().order("123").is_some());
+    h
+}
+
+fn amend_resting(h: &mut H, price: Option<f64>, amount: Option<f64>) {
+    h.event(Event::Command(safe_cex_engine::Command::AmendOrder {
+        command: 60,
+        id: "123".into(),
+        price,
+        amount,
+    }));
+}
+
+fn query_value<'a>(url: &'a str, key: &str) -> Option<&'a str> {
+    url.split_once('?')?
+        .1
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(key)?.strip_prefix('='))
+}
+
+#[test]
+fn v3_limit_amend_modifies_in_place_and_never_cancels() {
+    let mut h = resting_limit_v3();
+    amend_resting(&mut h, Some(105.0), None);
+    let writes: Vec<_> = h
+        .requests
+        .iter()
+        .filter(|r| r.method != safe_cex_engine::Method::Get)
+        .collect();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    let modify = writes[0];
+    assert_eq!(modify.method, safe_cex_engine::Method::Put);
+    assert!(modify.url.contains("/fapi/v3/order?"), "{}", modify.url);
+    for (key, value) in [
+        ("symbol", "BTCUSDT"),
+        ("orderId", "123"),
+        ("side", "BUY"),
+        // Aster's quantity is the order's whole size, fills included.
+        ("quantity", "2"),
+        ("price", "105"),
+    ] {
+        assert_eq!(query_value(&modify.url, key), Some(value), "{}", modify.url);
+    }
+    let modify = h.take("/order");
+    h.respond(
+        modify,
+        r#"{"orderId":123,"symbol":"BTCUSDT","status":"PARTIALLY_FILLED","price":"105","origQty":"2","executedQty":"0.5","type":"LIMIT","side":"BUY","updateTime":1700000000001}"#,
+    );
+    assert_eq!(
+        h.done.last().map(|(c, r)| (*c, r.clone())),
+        Some((60, Ok("[\"123\"]".to_owned())))
+    );
+    let order = h.engine.store().order("123").unwrap();
+    assert_eq!(order.status, OrderStatus::Open);
+    assert_eq!(order.price, 105.0);
+}
+
+#[test]
+fn v3_limit_amend_sends_the_requested_total_size() {
+    let mut h = resting_limit_v3();
+    amend_resting(&mut h, None, Some(3.0));
+    let modify = h.take("/order");
+    assert_eq!(modify.method, safe_cex_engine::Method::Put);
+    assert_eq!(query_value(&modify.url, "quantity"), Some("3"));
+    assert_eq!(query_value(&modify.url, "price"), Some("100"));
+}
+
+#[test]
+fn v3_limit_amend_refused_by_the_price_band_leaves_the_order_resting() {
+    let mut h = resting_limit_v3();
+    amend_resting(&mut h, Some(130.0), None);
+    let modify = h.take("/order");
+    h.respond(
+        modify,
+        r#"{"code":-4016,"msg":"Limit price can't be higher than 110.000000."}"#,
+    );
+    let error = h.failures.last().unwrap();
+    assert_eq!(
+        error.message,
+        "Your BTCUSDT order was not changed: Limit price can't be higher than 110.000000."
+    );
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(error.protection, None);
+    assert!(!error.message.contains("cancelled"), "{error:?}");
+    let order = h.engine.store().order("123").unwrap();
+    assert_eq!((order.status, order.price), (OrderStatus::Open, 100.0));
+    assert!(
+        !h.requests
+            .iter()
+            .any(|r| r.method != safe_cex_engine::Method::Get),
+        "{:?}",
+        h.requests
+    );
+}
+
+#[test]
+fn v3_limit_amend_without_a_reply_is_unknown_and_never_resent() {
+    let mut h = resting_limit_v3();
+    amend_resting(&mut h, Some(105.0), None);
+    let modify = h.take("/order");
+    h.respond_status(modify, 502, "Bad Gateway");
+    let error = h.failures.last().unwrap();
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_eq!(error.message.matches("Check your open orders").count(), 1);
+    assert!(
+        !h.requests
+            .iter()
+            .any(|r| r.method != safe_cex_engine::Method::Get),
+        "{:?}",
+        h.requests
+    );
+}
+
+#[test]
+fn v3_limit_amend_that_ends_the_order_says_so() {
+    let mut h = resting_limit_v3();
+    amend_resting(&mut h, Some(105.0), None);
+    let modify = h.take("/order");
+    h.respond(
+        modify,
+        r#"{"orderId":123,"symbol":"BTCUSDT","status":"EXPIRED","price":"105","origQty":"2","executedQty":"0.5","type":"LIMIT","side":"BUY"}"#,
+    );
+    let error = h.failures.last().unwrap();
+    assert!(
+        error.message.contains("BTCUSDT order") && error.message.contains("expired"),
+        "{error:?}"
+    );
+    assert_ne!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
 }
