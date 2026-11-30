@@ -195,6 +195,16 @@ export const DEFAULT_ERROR_PATTERNS: ErrorPattern[] = [
       /clock.*(?:sync|skew|drift|ahead|behind)/i,
     ],
   },
+  // The engine's reduce-only refusal (`REDUCE_ONLY_REFUSED`) and BloFin's notice for a reduce-only
+  // order it cancelled moments after accepting it: the trader's own setting, so a yellow nudge.
+  {
+    category: 'order_warning',
+    severity: 'warning',
+    patterns: [
+      'the reduce-only order would not reduce a position',
+      'reduce-only orders are cancelled when there is no position to reduce',
+    ],
+  },
 ];
 
 /**
