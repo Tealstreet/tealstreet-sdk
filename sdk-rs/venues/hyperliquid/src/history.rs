@@ -1,6 +1,8 @@
 //! Rare reads return JSON; no history rows enter the live store.
 use crate::{Hyperliquid, Pending, account::side, wire::*};
-use safe_cex_engine::history::{Completion, HistoryRows, ReadCompletion, ReadCursorHistory};
+use safe_cex_engine::history::{
+    Completion, HistoryRows, IncompleteReason, ReadCompletion, ReadCursorHistory,
+};
 use safe_cex_engine::model::{OrderSide, OrderStatus, OrderType};
 use safe_cex_engine::paging::{CursorPage, CursorStep, CursorWalk, Stall};
 use safe_cex_engine::request_context::{
@@ -38,6 +40,9 @@ pub struct Request {
     newest: f64,
     added: usize,
     raw_count: u32,
+    /// Oldest status time among this page's order rows; `historicalOrders`
+    /// returns only the most recent 2000, so this is how far back the page reaches.
+    oldest_status: f64,
     seen: HashSet<String>,
     valid: bool,
 }
@@ -223,7 +228,7 @@ impl Hyperliquid {
                 }
                 Query::Fills { .. } | Query::OrderHistory { .. } | Query::Income { .. } => {
                     completion.incomplete(
-                        safe_cex_engine::history::IncompleteReason::NoNativeRead,
+                        IncompleteReason::NoNativeRead,
                         "history is INCOMPLETE: Hyperliquid spot adapter has no native history read",
                     );
                     HistoryRows::<()>::new(completion, |rows| {
@@ -307,6 +312,7 @@ impl Hyperliquid {
             newest: from,
             added: 0,
             raw_count: 0,
+            oldest_status: f64::INFINITY,
             seen: HashSet::new(),
             valid: true,
         };
@@ -507,6 +513,7 @@ impl Hyperliquid {
                     read.valid = false;
                     return;
                 };
+                read.oldest_status = read.oldest_status.min(row.status_timestamp);
                 let wire = &row.order;
                 if !["A", "B"].contains(&wire.side.as_ref()) || wire.timestamp <= 0.0 {
                     return;
@@ -667,10 +674,21 @@ impl Hyperliquid {
             2000
         };
         let inclusive_gap = ranged && read.added == 0 && read.raw_count >= cap;
+        // A full order page is short only when its oldest update is still after the
+        // window start; reaching back past it covers the window (TEALSTREET-NEXT-EKE).
         let gap = if inclusive_gap {
-            Some("Hyperliquid history stalled on a full inclusive page; requested range may be incomplete".to_owned())
-        } else if read.kind == Kind::Orders && read.raw_count >= 2000 {
-            Some("Hyperliquid order history reached its rolling retention limit".to_owned())
+            Some((
+                IncompleteReason::CoverageGap,
+                "Hyperliquid history stalled on a full inclusive page; requested range may be incomplete".to_owned(),
+            ))
+        } else if read.kind == Kind::Orders
+            && read.raw_count >= 2000
+            && read.oldest_status > read.from
+        {
+            Some((
+                IncompleteReason::RetentionLimit,
+                "Hyperliquid order history reached its rolling retention limit".to_owned(),
+            ))
         } else {
             None
         };
@@ -682,7 +700,7 @@ impl Hyperliquid {
         let Ok(mut page) = read.history.admit(cx, leg) else {
             return;
         };
-        let step = page.advance_with_coverage(
+        let step = page.advance_with_incomplete(
             CursorPage {
                 next,
                 rows: read.raw_count as usize,
@@ -695,6 +713,7 @@ impl Hyperliquid {
             read.cursor = read.newest;
             read.added = 0;
             read.raw_count = 0;
+            read.oldest_status = f64::INFINITY;
             read.leg = None;
             self.history_page(cx, read);
             return;
@@ -714,6 +733,7 @@ impl Hyperliquid {
             read.added = 0;
             read.seen.clear();
             read.raw_count = 0;
+            read.oldest_status = f64::INFINITY;
             read.leg = None;
             self.history_page(cx, read);
             return;
