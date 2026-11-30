@@ -10,7 +10,10 @@ type RedisScanResult = [string, string[]] | { cursor: string; keys: string[] };
 
 export interface RedisLikeCandleCacheClient {
   get(key: string): Promise<string | null>;
-  /** ioredis-style `GETEX key EX seconds`; without it reads do not refresh the expiry. */
+  /**
+   * ioredis-style `GETEX key EX seconds`. Optional: without it reads fall back to `get`, so a key
+   * keeps the expiry from its last write rather than having it refreshed on every read.
+   */
   getex?(key: string, mode: 'EX', seconds: number): Promise<string | null>;
   /** Called as `SET key value EX seconds`; an adapter that drops the trailing args loses the expiry. */
   set(key: string, value: string, mode: 'EX', seconds: number): Promise<unknown>;
@@ -19,8 +22,18 @@ export interface RedisLikeCandleCacheClient {
   scan?(cursor: string, ...args: string[]): Promise<RedisScanResult>;
 }
 
-export class RedisCandleCacheBackend extends KeyValueCandleCacheBackend {
-  constructor(client: RedisLikeCandleCacheClient, namespace?: string) {
+/**
+ * A function with fewer parameters always satisfies a longer signature, so the interface alone
+ * accepts a TTL-dropping `set(key, value)`. Annotating an adapter as `RedisLikeCandleCacheClient`
+ * erases its arity and bypasses this check; declare it with `satisfies` instead.
+ */
+type TtlForwardingClient<C extends RedisLikeCandleCacheClient> =
+  Parameters<C['set']>['length'] extends 0 | 1 | 2 | 3 ? never : C;
+
+export class RedisCandleCacheBackend<
+  C extends RedisLikeCandleCacheClient = RedisLikeCandleCacheClient,
+> extends KeyValueCandleCacheBackend {
+  constructor(client: C & TtlForwardingClient<C>, namespace?: string) {
     super(
       {
         get: (key) =>
