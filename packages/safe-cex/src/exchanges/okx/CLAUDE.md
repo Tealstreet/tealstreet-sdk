@@ -582,7 +582,7 @@ candle's own close time, so those off-grid bars are not stored while forming.
 
 - **Regular orders**: `clOrdId` = `{BROKER_ID}{uuid}` truncated to 32 chars, plus `tag: BROKER_ID`
 - **Algo orders**: `algoClOrdId` = `{BROKER_ID}{uuid}` truncated to 32 chars, plus `tag: BROKER_ID`
-- **Broker ID**: `e847386590ce4dBC` in `okx.types.ts`
+- **Broker ID**: `4415b2ef965e42BC` in `okx.types.ts`
 
 ### Algo Order ID Suffixes
 

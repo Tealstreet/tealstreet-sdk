@@ -142,6 +142,9 @@
       "note": "#2831 makes a Rust symbol cancel also sweep the venue (Kraken cancelallorders, Bitunix cancel_all_orders); TS does not. Both private tapes now answer that sweep with an impl:rust record, so each transport audits only its own writes. Kraken rehashed 2bf4d2df.. -> 8142c148..; Bitunix e8d90eda.. -> fc56199e... The declared paths are unchanged: every failure line is identical locally on the new hashes."    },
     "apexomniZeroBoundSignature20261121": {
       "note": "AGT-75 removes ApeX's signed-read legacy resend. Live read-only checks showed ApeX accepts the primary signature over a zero time bound and refuses the legacy one, so the private tape now accepts the zero-bound fills read first instead of refusing it and accepting a resend. ApeX rehashed d851f4fb.. -> 8899fbc5..; the declared paths are unchanged."
+    },
+    "okxBrokerCode20261130": {
+      "note": "SDK #3892 moves OKX attribution to broker code 4415b2ef965e42BC, and the OKX private-tape generator now mints that prefix. The four tapes differ from their predecessors only in that string (byte-identical after substituting it). Rehashed okx ee671476.. -> 28514e23.., okxeu c1012ef3.. -> ecf0b37b.., okxdemo 24f0e9b6.. -> cc6fd9a3.., okxeudemo 551bd79f.. -> c51a1bd4..; the declared paths are unchanged."
     }
   },
   "failures": [
@@ -39045,7 +39048,7 @@
     },
     {
       "venue": "okx",
-      "tapeSha256": "ee67147610af9e7027fe4f9bbe8bff84ee90c046654a20f983e30edfd55d145a",
+      "tapeSha256": "28514e233bdde7872635cc7c5698ef735f431f7221299ddcb740529091b96546",
       "tape": "sdk-rs/harness/tapes/okx-private.jsonl",
       "diagnostics": [
         {
@@ -39301,7 +39304,7 @@
     },
     {
       "venue": "okxdemo",
-      "tapeSha256": "24f0e9b69933d6959dabf689d5008584c7f20aa7c8b757ac08b5e78c5ae285fd",
+      "tapeSha256": "cc6fd9a3e72965b85c3407fe93f2dcc4e7ddccfb549e428527dd2d54d7bb66af",
       "tape": "sdk-rs/harness/tapes/okxdemo-private.jsonl",
       "diagnostics": [
         {
@@ -39557,7 +39560,7 @@
     },
     {
       "venue": "okxeu",
-      "tapeSha256": "c1012ef3433fb78a2faa1604bfdc28d1fc0121f5bd3ab9b2ac4f2e017d0ceb0a",
+      "tapeSha256": "ecf0b37bd60af96bab998ff62bd5c2cf28a036ea7a09dbc86d9971c1aab99b62",
       "tape": "sdk-rs/harness/tapes/okxeu-private.jsonl",
       "diagnostics": [
         {
@@ -39971,7 +39974,7 @@
     },
     {
       "venue": "okxeudemo",
-      "tapeSha256": "551bd79f10955800128c2cd3f5bcd7345cb791a88f00ffa40117b15d94cfdcd8",
+      "tapeSha256": "c51a1bd400388be425a13b642dd5515b6d99f0edce551e31bbc635ae45896874",
       "tape": "sdk-rs/harness/tapes/okxeudemo-private.jsonl",
       "diagnostics": [
         {
