@@ -404,6 +404,14 @@ const withWarning = (error: unknown, warning: string | undefined): unknown => {
 };
 /** A stop's own result, plus the placements the stopping engine attempted. */
 type AlgoStopWithPlacements = NukeResult & { placedSymbols?: string[] };
+/**
+ * How far, each side of a Bybit journal window, the order axis is searched for a closing
+ * order the window's own read did not return (TEALSTREET-NEXT-EK8). A resting TP/SL or
+ * limit close is created long before the close it causes, and later fills move it past the
+ * window; V5 documents neither which time its range filters on, so the search reaches both
+ * ways, widening only while an order is still unjoined. 7 days is V5's widest single range.
+ */
+const BYBIT_LEG_SEARCH_SPANS_MS = [60 * 60_000, 24 * 60 * 60_000, 7 * 24 * 60 * 60_000] as const;
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 const NATIVE_ACCOUNT_READS = ['fetchOrders', 'fetchPositions', 'fetchBalance', 'fetchPositionMode'] as const;
 /**
@@ -4186,12 +4194,56 @@ export class RustEngineExchange extends BaseExchange {
     } catch {
       throw new Error('bybit: could not read the order axis to resolve hedge legs');
     }
+    await this.searchBybitClosingOrders(rows, legs, from, to);
     const records = aggregateBybitClosedPnl(rows, {
       account: opts.account,
       resolveSettleCurrency: (symbol: string) => this.store.marketsBySymbol[symbol]?.quote || 'USDT',
       resolveLeg: (orderId: string) => legs.get(orderId),
     });
     return copyHistoryCompleteness(orders, copyHistoryCompleteness(rows, records));
+  };
+
+  /**
+   * Join closing orders the window's order read missed, by symbol, over widening spans
+   * before and after it. Only the window read's completeness is reported: these reads look
+   * up named orders, and one still missing leaves the fold `unresolvedHedgeLeg` as before.
+   */
+  private searchBybitClosingOrders = async (
+    rows: Array<Record<string, unknown>>,
+    legs: Map<string, PositionSide | 'both'>,
+    from: number,
+    to: number,
+  ) => {
+    const unjoinedSymbols = () =>
+      new Set(
+        rows
+          .filter((row) => row.orderId && !legs.has(String(row.orderId)))
+          .map((row) => String(row.symbol ?? ''))
+          .filter(Boolean),
+      );
+    let symbols = unjoinedSymbols();
+    let inner = 0;
+    for (const outer of BYBIT_LEG_SEARCH_SPANS_MS) {
+      if (symbols.size === 0) return;
+      const now = this.utcNow();
+      const spans = [
+        [from - outer, from - inner],
+        [to + inner, Math.min(to + outer, now)],
+      ].filter(([start, end]) => start < end);
+      for (const symbol of symbols) {
+        for (const [start, end] of spans) {
+          try {
+            for (const order of await this.fetchHistoricalOrders({ symbol, from: start, to: end })) {
+              if (order?.id && order.positionSide) legs.set(String(order.id), order.positionSide);
+            }
+          } catch {
+            // A failed search leaves the order unjoined, so the window stays incomplete and is retried.
+          }
+        }
+      }
+      symbols = unjoinedSymbols();
+      inner = outer;
+    }
   };
 
   private okxJournal = async (opts: { account: string; from?: number; to?: number }) => {

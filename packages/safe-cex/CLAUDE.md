@@ -1219,6 +1219,12 @@ missing order ID or missing order leg is not evidence of one-way mode. Native
 close rows are left untouched and can be re-read through the existing raw history
 path; only a complete join can publish the aggregate's stable key/count. This does
 not add persistent raw-event storage (the separate retention/rebuild decision).
+The window's own order read misses a closing order created before it (a resting TP/SL
+or limit close) or dated after it, and V5 does not say which time its range filters on.
+So an unjoined close is searched for by symbol over widening spans each side of the
+window (1h, 1d, 7d), never past now (TEALSTREET-NEXT-EK8: every 5-minute positions window
+holding such a close stayed `unresolvedHedgeLeg` and stored nothing). A failed search,
+or an order older than seven days, still leaves the window `unresolvedHedgeLeg`.
 
 Optional `completeness.failure: { operation, kind, venueCode? }` retains a Bybit
 later-page failure through the same owning-result mapping and serialization.
