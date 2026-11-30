@@ -1,6 +1,7 @@
 const ENDPOINTS = new Set(['order', 'amend', 'cancelReplace', 'cancelAll']);
 const KINDS = new Set(['limit', 'takeProfit', 'stopLoss', 'trigger', 'attached', 'trailing', 'other', 'unavailable', 'multiple']);
-const IDS = new Set(['numeric', 'other', 'missing']);
+const IDS = new Set(['numeric', 'other', 'missing', 'numericOverInt64']);
+const DIGIT_IDS = new Set(['numeric', 'numericOverInt64']);
 const SYMBOLS = new Set(['hyphenated', 'compact', 'other', 'missing']);
 const REPLACEMENTS = new Set(['observed', 'unobserved', 'notApplicable']);
 const UNCONFIRMED = new Set(['notApplicable', 'cancelUnproven', 'cancelAck', 'amendAck', 'replaceAck', 'placeAck', 'placementUnproven']);
@@ -20,7 +21,7 @@ export function bingxWriteShapeOf(value) {
       || !KINDS.has(targetKind) || !IDS.has(idClass) || !SYMBOLS.has(symbolFormat)
       || !REPLACEMENTS.has(replacement) || !UNCONFIRMED.has(unconfirmed) || typeof hasOtherParameters !== 'boolean'
       || !Number.isSafeInteger(idDigits) || idDigits < 0 || idDigits > 64
-      || (idClass === 'numeric' ? idDigits === 0 : idDigits !== 0)
+      || (DIGIT_IDS.has(idClass) ? idDigits === 0 : idDigits !== 0)
       || !Array.isArray(parameterNames)) return undefined;
     const length = parameterNames.length;
     if (length > PARAMETERS.size) return undefined;

@@ -42,6 +42,13 @@ describe('closed BingX invalid-input shape', () => {
     expect(otherCode.bingxWriteShape).toBeUndefined();
     expect(serializeCommandError({ message: 'fixture', kind: 'internal', outcome: 'unknown', venueCode: '109421', bingxWriteShape: shape }).bingxWriteShape).toBeUndefined();
   });
+  it('tags an all-digit id above int64 with its own class (EK1)', () => {
+    const shape: BingxWriteShapeDetail = { ...record(), idClass: 'numericOverInt64' };
+    const error = new ExchangeError('fixture refusal', { message: 'fixture refusal', kind: 'invalidInput', venueCode: '109400', bingxWriteShape: shape });
+    expect(exchangeErrorTags(classifiedError(deserializeCommandError(structuredClone(serializeCommandError(error)))))).toMatchObject({
+      bingx_id_class: 'numericOverInt64', bingx_id_digits: '19',
+    });
+  });
   it('does not invent a record for success, unrelated failures or malformed values', () => {
     expect(serializeCommandError(new Error('fixture success')).bingxWriteShape).toBeUndefined();
     expect(serializeCommandError({message: 'auth', kind: 'authInvalid', bingxWriteShape: record()}).bingxWriteShape).toBeUndefined();
