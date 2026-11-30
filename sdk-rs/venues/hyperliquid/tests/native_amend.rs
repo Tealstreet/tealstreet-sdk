@@ -833,3 +833,20 @@ fn live_cloid_capture_keeps_the_cloid_on_the_new_oid() {
         Some(CLOID)
     );
 }
+
+#[test]
+fn an_unlisted_top_level_refusal_of_the_modify_stays_unknown() {
+    // Undocumented HL text proves nothing, as for every Hyperliquid write.
+    let (mut e, request) = boot_and_modify();
+    reply(
+        &mut e,
+        &request,
+        200,
+        r#"{"status":"err","response":"Something new"}"#,
+    );
+    let actions = prepared_now(&mut e);
+    let error = failed(&actions).expect("reported");
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    assert!(!error.message.contains("not changed"), "{error:?}");
+    assert_eq!(exchange_writes(&actions), 0);
+}
