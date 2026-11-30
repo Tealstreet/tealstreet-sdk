@@ -197,11 +197,13 @@ export const DEFAULT_ERROR_PATTERNS: ErrorPattern[] = [
   },
   // The engine's reduce-only refusal (`REDUCE_ONLY_REFUSED`) and BloFin's notice for a reduce-only
   // order it cancelled moments after accepting it: the trader's own setting, so a yellow nudge.
+  // A cancelled order whose replacement was refused (`stop_gone_text`, `order_gone_text`) can end in
+  // the same refusal, but there a stop is gone, so any message naming a replacement stays an error.
   {
     category: 'order_warning',
     severity: 'warning',
     patterns: [
-      'the reduce-only order would not reduce a position',
+      /^(?![\s\S]*\breplacement\b)[\s\S]*the reduce-only order would not reduce a position/i,
       'reduce-only orders are cancelled when there is no position to reduce',
     ],
   },
