@@ -194,6 +194,16 @@ impl Job {
                 _ => false,
             })
     }
+    /// Whether a placement still to be sent carries this client ID.
+    fn places(&self, id: &str) -> bool {
+        self.steps.iter().any(|step| match step {
+            Step::Place(order) => order.client_order_id.as_deref() == Some(id),
+            Step::Places(orders) => orders
+                .iter()
+                .any(|order| order.client_order_id.as_deref() == Some(id)),
+            _ => false,
+        })
+    }
     fn touches(&self, symbol: &str) -> bool {
         self.steps.iter().any(|step| match step {
             Step::ScheduleCancel { .. } | Step::Restore => true,
@@ -474,23 +484,21 @@ impl Hyperliquid {
         let (command, steps) = match command {
             Command::PlaceOrders { command, orders } => {
                 // HL accepts a cloid already on a live order, and a cloid lookup then
-                // cannot tell them apart; only a modify carries one forward (TEAL-29).
+                // cannot tell them apart; only a modify carries one forward (TEAL-29, TEAL-48).
                 if let Some(id) = orders
                     .iter()
                     .filter_map(|o| o.client_order_id.as_deref())
                     .find(|id| {
-                        cx.store
-                            .orders()
-                            .iter()
-                            .any(|o| o.client_order_id.as_deref() == Some(*id))
+                        client_id_stored(cx, id)
+                            || self
+                                .trading
+                                .active
+                                .iter()
+                                .chain(&self.trading.queue)
+                                .any(|job| job.places(id))
                     })
                 {
-                    cx.refuse_command(
-                        Operation::Mutation,
-                        not_sent(format!(
-                            "Hyperliquid client order ID {id} is already on an open order"
-                        )),
-                    );
+                    cx.refuse_command(Operation::Mutation, not_sent(client_id_taken(id)));
                     return;
                 }
                 if let Err(error) = self.preflight(cx, &orders) {
@@ -1216,6 +1224,14 @@ impl Hyperliquid {
             }
 
             Step::Place(opts) => {
+                // An order sent or seen while this one waited may hold its cloid by now.
+                if let Some(id) = opts
+                    .client_order_id
+                    .as_deref()
+                    .filter(|id| client_id_stored(cx, id))
+                {
+                    return Err(client_id_taken(id));
+                }
                 if self
                     .trading
                     .active
@@ -1236,6 +1252,13 @@ impl Hyperliquid {
                 ))
             }
             Step::Places(orders) => {
+                if let Some(id) = orders
+                    .iter()
+                    .filter_map(|o| o.client_order_id.as_deref())
+                    .find(|id| client_id_stored(cx, id))
+                {
+                    return Err(client_id_taken(id));
+                }
                 let mut wires = Vec::with_capacity(orders.len());
                 let mut records = Vec::with_capacity(orders.len());
                 for opts in &orders {
@@ -2214,6 +2237,17 @@ fn modifiable(cx: &Cx<'_, Pending>, old: &Order, opts: &PlaceOrderOpts) -> bool 
         OrderSide::Buy => price < mid,
         OrderSide::Sell => price > mid,
     })
+}
+
+fn client_id_stored(cx: &Cx<'_, Pending>, id: &str) -> bool {
+    cx.store
+        .orders()
+        .iter()
+        .any(|o| o.client_order_id.as_deref() == Some(id))
+}
+
+fn client_id_taken(id: &str) -> String {
+    format!("Hyperliquid client order ID {id} is already on an open order")
 }
 
 fn limit_amend(old: &Order, opts: &PlaceOrderOpts) -> bool {

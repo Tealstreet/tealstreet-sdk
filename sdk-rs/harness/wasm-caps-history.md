@@ -2500,8 +2500,9 @@ fails `wasm family (hyperliquid)` (job 142117474039) and both Hyperliquid replay
 measurements: `venue wasm 2519353 exceeds 2516992 bytes`. `combined consumers`
 (job 142117473766) fails with `combined wasm 18275160 exceeds 18271232 bytes`.
 The hyperliquid family itself grew, so its cap rises; every other family keeps
-its cap. A package over its cap is not uploaded, so this rule-17 raise applies
-the `nextWasmCap` rule to the logged sizes. The follow-up `992837bc` adds one
+its cap. On a PR, an over-cap `wasm-family-*` artifact is still uploaded after a
+byte-ceiling failure, while an over-cap combined package is not; this rule-17
+raise applies the `nextWasmCap` rule to the logged sizes of both. The follow-up `992837bc` adds one
 post-only refusal and is covered by the reserve.
 
 | module | measured B | cap before | cap after |

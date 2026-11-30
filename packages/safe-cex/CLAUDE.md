@@ -1423,8 +1423,9 @@ SDK.
   Coinbase). Hyperliquid's passive limit modify moves the order to a new oid
   that keeps the cloid (live capture, TEAL-29). HL's `orderStatus` by that cloid
   then answers with the cancelled original, so the SDK answers lookups from the
-  held order. Hyperliquid also refuses a caller ID already on an open order,
-  because HL itself would accept the duplicate. A cancel+replace path gives the replacement a GENERATED ID: reuse
+  held order. Hyperliquid also refuses a caller ID already on an open order or a
+  queued placement, at admission and again when the write is prepared, because HL
+  itself would accept the duplicate (TEAL-48). A cancel+replace path gives the replacement a GENERATED ID: reuse
   collides with venue uniqueness rules (Bybit/OKX/Bitget reject it, Binance Spot
   refuses it until the old order fills, Coinbase dedupes and returns the
   cancelled order without creating one), and `Order` carries no record of

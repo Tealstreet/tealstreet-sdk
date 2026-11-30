@@ -101,10 +101,15 @@ so a later frame for the unchanged order never adopts the refused price or ALO.
 **Client IDs.** `orderStatus` by cloid answered with the *cancelled* original after an
 accepted modify, while the new oid held the cloid. So nothing after a modify is read
 by cloid. Every check is keyed by oid, and a client-ID lookup is answered from the
-held successor. HL also accepts a cloid already on a live order. A placement whose
-caller client ID is already on an open order is therefore refused `notSent` before
-any write. Only a modify carries a cloid forward; a cancel-then-replace replacement
-always mints a fresh one.
+held successor. HL also accepts a cloid already on a live order, which would leave
+two live orders sharing it. A placement whose caller client ID is on a stored order,
+or on a placement still queued, is therefore refused `notSent` when admitted; the
+stored-order check runs again when its write is prepared, because an earlier
+placement or another session may have taken the cloid while it waited (TEAL-48). A
+placement whose outcome is Unknown fences new placements until a fresh order read,
+which then stores the order if it is live. A rejected placement frees its cloid.
+Only a modify carries a cloid forward; a cancel-then-replace replacement always
+mints a fresh one.
 
 Modify is used only where the new price cannot take liquidity. HL rests the new
 order as ALO, and an ALO that would cross fails after the cancel, losing the
