@@ -2055,3 +2055,58 @@ fn review_recheck_changed_price_hl_observation_working_control() {
         "fresh last100 must refuse immediately firing sell SL110, {actions:?}"
     );
 }
+
+fn cancel_named(e: &mut Engine<Hyperliquid>, id: &str, own_orders: bool) -> Vec<Action> {
+    e.drain_plain().for_each(drop);
+    e.handle(
+        2000.0,
+        Event::Command(Command::CancelOrdersWithSymbols {
+            command: 1,
+            orders: vec![safe_cex_engine::model::CancelOrderRef {
+                id: id.into(),
+                symbol: "BTC-PERP".into(),
+            }],
+            own_orders,
+        }),
+    );
+    fire_timers(e)
+}
+
+/// Perps read "Order was never placed, already canceled, or filled" as already gone.
+/// Only an algo naming its own order proves the asset (TEAL-25): any other caller's
+/// wrong symbol would read as cancelled, so a rowless id is refused before sending.
+#[test]
+fn a_rowless_perp_id_another_caller_names_is_refused_unsent() {
+    let (mut e, _) = ready("disabled");
+    let actions = cancel_named(&mut e, "77", false);
+    assert!(
+        !actions.iter().any(|a| matches!(a, Action::Http(_))),
+        "{actions:?}"
+    );
+    let error = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 1, error }) => Some(error),
+            _ => None,
+        })
+        .expect("a refusal");
+    assert!(
+        error.message.contains("Order 77 not found"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+}
+
+/// An algo's own lost perp order is still cancelled by its id and named asset.
+#[test]
+fn a_rowless_perp_id_an_algo_names_is_cancelled_on_its_asset() {
+    let (mut e, _) = ready("disabled");
+    let actions = cancel_named(&mut e, "77", true);
+    let cancel = action_write(&actions);
+    assert_eq!(body(cancel)["action"]["type"], "cancel");
+    assert_eq!(
+        body(cancel)["action"]["cancels"][0],
+        serde_json::json!({"a":0,"o":77})
+    );
+}
