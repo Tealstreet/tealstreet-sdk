@@ -4219,35 +4219,57 @@ fn listed_refusals_leave_no_uncertain_lock() {
     }
 }
 
-// TE_REDUCE_ONLY_ABORT names the refusal whatever code carries it.
+// 11011 TE_REDUCE_ONLY_ABORT reads as the engine's one reduce-only refusal.
 #[test]
 fn a_reduce_only_abort_reads_as_the_engine_reason() {
     use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
-    // An unlisted code is no refusal evidence; the abort's name stands as the code.
-    for (code, venue_code) in [(11011, "11011"), (19999, "TE_REDUCE_ONLY_ABORT")] {
-        let mut e = engine();
-        let a = command(
-            &mut e,
-            Command::PlaceOrders {
-                command: 1,
-                orders: vec![opts("first")],
-            },
-        );
-        let body = format!(r#"{{"code":{code},"msg":"TE_REDUCE_ONLY_ABORT","data":null}}"#);
-        let a = raw(&mut e, &writes(&a)[0], &body);
-        let error = failure(&a);
-        assert_eq!(error.message, REDUCE_ONLY_REFUSED, "{code}");
-        assert_eq!(
-            (error.kind, error.outcome),
-            (
-                Some(safe_cex_engine::ErrorKind::Rejected),
-                Some(safe_cex_engine::Outcome::Rejected)
-            ),
-            "{code}"
-        );
-        assert_eq!(error.venue_code.as_deref(), Some(venue_code));
-        assert_eq!(error.venue_message.as_deref(), Some("TE_REDUCE_ONLY_ABORT"));
-    }
+    let mut e = engine();
+    let a = command(
+        &mut e,
+        Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts("first")],
+        },
+    );
+    let a = raw(
+        &mut e,
+        &writes(&a)[0],
+        r#"{"code":11011,"msg":"TE_REDUCE_ONLY_ABORT","data":null}"#,
+    );
+    let error = failure(&a);
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(
+        (error.kind, error.outcome),
+        (
+            Some(safe_cex_engine::ErrorKind::Rejected),
+            Some(safe_cex_engine::Outcome::Rejected)
+        )
+    );
+    assert_eq!(error.venue_code.as_deref(), Some("11011"));
+    assert_eq!(error.venue_message.as_deref(), Some("TE_REDUCE_ONLY_ABORT"));
+}
+
+// The abort's text under an unlisted code (19999 is REQUEST_IS_DUPLICATED) proves no
+// refusal: the placement stays unknown, never a definitive reduce-only rejection.
+#[test]
+fn a_reduce_only_text_under_an_unlisted_code_stays_unknown() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    let mut e = engine();
+    let a = command(
+        &mut e,
+        Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts("first")],
+        },
+    );
+    let a = raw(
+        &mut e,
+        &writes(&a)[0],
+        r#"{"code":19999,"msg":"TE_REDUCE_ONLY_ABORT","data":null}"#,
+    );
+    let error = failure(&a);
+    assert_ne!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown), "{error:?}");
 }
 
 #[test]

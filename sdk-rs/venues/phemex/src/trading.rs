@@ -230,18 +230,12 @@ const REFUSALS: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
-        // The reduce-only abort under a code this table does not list.
-        Row {
-            key: Key::Text(REDUCE_ONLY_ABORT),
-            verdict: Verdict::Refused(ErrorKind::Rejected),
-            only: None,
-        },
     ],
     success: &[Key::Int(0)],
     unlisted: Verdict::Unknown(None),
     status: &[],
 };
-/// Phemex's reduce-only refusal: its text is definitive whatever code carries it.
+/// Phemex's name for code 11011, its documented reduce-only refusal.
 const REDUCE_ONLY_ABORT: &str = "TE_REDUCE_ONLY_ABORT";
 /// The engine's reduce-only refusal, keeping Phemex's code and words.
 fn reduce_only_abort(code: String) -> VenueError {
@@ -2438,7 +2432,9 @@ impl PhemexPerpetuals {
                 // https://github.com/phemex/phemex-api-docs/blob/master/TradingErrorCode.md
                 let call = &request.call;
                 self.trading.answered = true;
-                let reduce_only = env.msg == REDUCE_ONLY_ABORT;
+                // Only the documented code counts: the abort's text under another code
+                // (19999 is REQUEST_IS_DUPLICATED) proves nothing and stays unknown.
+                let reduce_only = code == 11011;
                 let listed = matches!(
                     code,
                     11001
@@ -2464,24 +2460,15 @@ impl PhemexPerpetuals {
                 );
                 if matches!(call, Call::Place { .. })
                     && env.data.as_ref().is_none_or(|data| data.get() == "null")
-                    && (listed || reduce_only)
+                    && listed
                 {
                     request
                         .command
                         .inspect(|&command| cx.placement_resolved(command));
                     resolved = true;
-                    // An unlisted code proves nothing; the abort's own name is the refusal code.
-                    refusal_code = Some(if listed {
-                        NativeCode::Int(code)
-                    } else {
-                        NativeCode::Text(REDUCE_ONLY_ABORT)
-                    });
+                    refusal_code = Some(NativeCode::Int(code));
                     if reduce_only {
-                        reduce_only_code = Some(if listed {
-                            code.to_string()
-                        } else {
-                            REDUCE_ONLY_ABORT.to_owned()
-                        });
+                        reduce_only_code = Some(code.to_string());
                         return Err(safe_cex_engine::error::REDUCE_ONLY_REFUSED.to_owned());
                     }
                 }
