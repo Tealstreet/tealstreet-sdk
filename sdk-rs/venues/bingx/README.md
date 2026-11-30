@@ -53,7 +53,7 @@ it fails); no mode keeps the original when the new order is refused
 So, unlike legacy TS, the replacement's quantity bounds and `tradeMinUSDT` value
 are checked first and a breach is refused `notSent` (TEAL-32). BingX publishes
 limit-price ratios in `tradingRules` but not the price they apply to, so no band
-is guessed. A reply with a successful `cancelResult` and no accepted replacement
+is guessed (TEAL-51). A reply with a successful `cancelResult` and no accepted replacement
 says the order was cancelled; any other non-gateway refusal says it may have
 been. Gateway codes (100xxx), stale timestamps and missing-order replies precede
 the cancel and say neither. Outcomes, fences and the no-resend rule are unchanged.

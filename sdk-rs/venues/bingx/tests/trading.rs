@@ -1004,8 +1004,9 @@ fn legacy_parity_quantity_amend_has_quantity_bounds_without_notional_gate() {
 
 #[test]
 // TS: packages/safe-cex/src/__tests__/reference/bingx/bingx.exchange.ts:1331-1343;1360-1440
-// Departs from legacy (TEAL-32): STOP_ON_FAILURE may cancel before BingX refuses the
-// replacement, so quantity and notional rules are checked before anything is sent.
+// Replaces `legacy_parity_atomic_replace_does_not_add_new_quantity_or_notional_checks`
+// (TEAL-32): STOP_ON_FAILURE may cancel before BingX refuses the replacement, so quantity
+// and tradeMinUSDT are now refused notSent first. A price band waits on TEAL-51.
 fn atomic_replace_checks_quantity_and_notional_before_sending() {
     for (maximum, price, sent) in [(10., 96., true), (0.5, 96., false), (10., 1.04, false)] {
         let mut h = Harness::new(Some((order(), "LIMIT")));
