@@ -55,8 +55,8 @@ export const buildAsterTape = ({ v3 = false, native = false, secondary = false }
       ...extras,
     });
   };
-  const ws = (t, url, data) => records.push({ t, type: 'ws', url, text: JSON.stringify(data) });
-  const command = (t, op, args = {}) => records.push({ t, type: 'command', op, ...args });
+  const ws = (t, url, data, extras = {}) => records.push({ t, type: 'ws', url, text: JSON.stringify(data), ...extras });
+  const command = (t, op, args = {}, extras = {}) => records.push({ t, type: 'command', op, ...args, ...extras });
   const order = (id, overrides = {}) => ({
     symbol: 'BTCUSDT',
     orderId: id,
@@ -222,28 +222,55 @@ export const buildAsterTape = ({ v3 = false, native = false, secondary = false }
   );
   ws(1000, PRIVATE, event(1002, { q: '0.003', p: '91' }));
   command(1400, 'amendOrder', { id: '1002', price: 92 });
+  // Rust amends a V3 limit in place with PUT /fapi/v3/order (Sentry TEALSTREET-NEXT-ENF);
+  // the legacy TS reference cancels and replaces. Each sees its own writes and frames.
+  const ts = v3 ? { impl: 'ts' } : {};
   http(
     'DELETE',
     'order',
     'symbol=BTCUSDT&orderId=1002',
     order(1002, { origQty: '0.003', price: '91', status: 'CANCELED' }),
+    ts,
   );
   http(
     'POST',
     'order',
     `symbol=BTCUSDT&side=BUY&type=LIMIT${v3 ? `&builder=${ASTER_BUILDER}&feeRate=0.00005` : ''}&quantity=0.003&timeInForce=GTC&price=92`,
     order(1003, { origQty: '0.003', price: '92' }),
+    ts,
   );
-  ws(1800, PRIVATE, event(1002, { q: '0.003', p: '91', X: 'CANCELED', x: 'CANCELED' }));
-  ws(2200, PRIVATE, event(1003, { q: '0.003', p: '92' }));
-  command(2600, 'cancelOrders', { ids: ['1003'] });
+  const rust = { impl: 'rust' };
+  if (v3)
+    http(
+      'PUT',
+      'order',
+      'symbol=BTCUSDT&orderId=1002&side=BUY&quantity=0.003&price=92',
+      order(1002, { origQty: '0.003', price: '92' }),
+      rust,
+    );
+  ws(1800, PRIVATE, event(1002, { q: '0.003', p: '91', X: 'CANCELED', x: 'CANCELED' }), ts);
+  if (v3) ws(1800, PRIVATE, event(1002, { q: '0.003', p: '92', x: 'AMENDMENT' }), rust);
+  ws(2200, PRIVATE, event(1003, { q: '0.003', p: '92' }), ts);
+  if (v3) ws(2200, PRIVATE, event(1002, { q: '0.003', p: '92', x: 'AMENDMENT' }), rust);
+  command(2600, 'cancelOrders', { ids: ['1003'] }, ts);
+  if (v3) command(2600, 'cancelOrders', { ids: ['1002'] }, rust);
   http(
     'DELETE',
     'order',
     'symbol=BTCUSDT&orderId=1003',
     order(1003, { origQty: '0.003', price: '92', status: 'CANCELED' }),
+    ts,
   );
-  ws(3000, PRIVATE, event(1003, { q: '0.003', p: '92', X: 'CANCELED', x: 'CANCELED' }));
+  if (v3)
+    http(
+      'DELETE',
+      'order',
+      'symbol=BTCUSDT&orderId=1002',
+      order(1002, { origQty: '0.003', price: '92', status: 'CANCELED' }),
+      rust,
+    );
+  ws(3000, PRIVATE, event(1003, { q: '0.003', p: '92', X: 'CANCELED', x: 'CANCELED' }), ts);
+  if (v3) ws(3000, PRIVATE, event(1002, { q: '0.003', p: '92', X: 'CANCELED', x: 'CANCELED' }), rust);
   const fills = [
     {
       symbol: 'BTCUSDT',
