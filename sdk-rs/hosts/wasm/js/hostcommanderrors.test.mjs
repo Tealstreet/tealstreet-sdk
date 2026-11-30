@@ -246,6 +246,19 @@ test('a soft-shape read timeout settles [] tagged as a timeout and logs only its
   assert.deepEqual(r.logs, [{ level: 'warning', message: 'Request timed out' }]);
 });
 
+// TEALSTREET-NEXT-ECC/EK6: binance and bitget candle reads answer [] after a request that never
+// reached the venue (a tunnel drop, an offline device); that is the same transient as a timeout.
+test('a soft-shape read transport failure settles [] tagged as a network failure and logs only its warning', async () => {
+  for (const cause of ['disconnect', 'direct-fetch', 'unknown']) {
+    const message = `HTTP transport request failed (cause: ${cause})`;
+    const r = rig(({ command }) => [diagnostic(command, message), done(command, { result: '[]' })]);
+    const result = await r.host.command({ op: 'fetchCandles' });
+    assert.deepEqual(result, []);
+    assert.deepEqual(result.commandError, { message, kind: 'network' });
+    assert.deepEqual(r.logs, [{ level: 'warning', message }]);
+  }
+});
+
 test('a soft-shape read that failed for another reason keeps its error report, untagged as a timeout', async () => {
   const r = rig(({ command }) => [diagnostic(command, 'HTTP 502'), done(command, { result: '[]' })]);
   const result = await r.host.command({ op: 'fetchCandles' });
