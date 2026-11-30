@@ -2957,3 +2957,49 @@ fn the_flat_at_open_record_is_bounded() {
     h.ws(&reduce_only_event("1200", "canceled", 1_000, 1_040));
     assert_eq!(rejections(&mut h).len(), 1, "a recorded order still is");
 }
+
+// After a reconnect the stored positions are stale until refreshed: nothing is classified.
+#[test]
+fn a_reduce_only_cancel_after_a_reconnect_before_positions_refresh_stays_quiet() {
+    let mut h = flat_harness();
+    h.reconnect_private();
+    h.ws(r#"{"event":"login","code":"0"}"#);
+    h.actions.clear();
+    h.ws(&reduce_only_event("620", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("620", "canceled", 1_000, 1_040));
+    assert_quiet_cancel(&mut h, "620");
+}
+
+// A position reported on the symbol after the order opened revokes the evidence, whichever
+// stream arrived first.
+#[test]
+fn a_position_pushed_after_a_reduce_only_order_opened_revokes_the_refusal() {
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("621", "live", 1_000, 1_000));
+    h.ws(&format!(
+        r#"{{"arg":{{"channel":"positions"}},"data":[{POSITION}]}}"#
+    ));
+    h.ws(r#"{"arg":{"channel":"positions"},"data":[]}"#);
+    h.ws(&reduce_only_event("621", "canceled", 1_000, 1_040));
+    assert_quiet_cancel(&mut h, "621");
+}
+
+// Only an explicit zero fill counts: a missing quantity, or fill progress already seen, does not.
+#[test]
+fn a_reduce_only_cancel_without_proof_of_no_fill_stays_quiet() {
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("622", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("622", "canceled", 1_000, 1_040).replace(r#""filledSize":"0","#, ""));
+    assert_quiet_cancel(&mut h, "622");
+    h.ws(&reduce_only_event("623", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("623", "partially_filled", 1_000, 1_020)
+        .replace(r#""filledSize":"0""#, r#""filledSize":"50""#));
+    h.ws(&reduce_only_event("623", "canceled", 1_000, 1_040).replace(r#""filledSize":"0","#, ""));
+    assert!(rejections(&mut h).is_empty());
+    assert_eq!(
+        h.e.store()
+            .order("623")
+            .and_then(|order| order.extra.as_ref().and_then(|extra| extra.reject_reason)),
+        None
+    );
+}

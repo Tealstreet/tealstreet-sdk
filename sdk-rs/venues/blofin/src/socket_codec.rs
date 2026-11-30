@@ -377,6 +377,7 @@ impl Blofin {
             LifecycleEvent::Retired { .. } if private => {
                 self.account.connection.socket = None;
                 self.account.authenticated = false;
+                self.account.forget_flat_evidence();
             }
             LifecycleEvent::Retired { .. } => {
                 self.public.socket = None;

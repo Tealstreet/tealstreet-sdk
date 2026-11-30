@@ -151,11 +151,14 @@ pub(crate) struct Account {
     fill_order: VecDeque<String>,
     terminal: HashSet<String>,
     terminal_order: VecDeque<String>,
-    /// Reduce-only orders seen live while positions were loaded and their symbol held
-    /// none: the only evidence a quick cancel was BloFin refusing it. Bounded; an evicted
-    /// or never-seen order is simply not classified.
-    flat_at_open: HashSet<String>,
+    /// Reduce-only orders (id to symbol) seen live while positions were current and their
+    /// symbol held none: the only evidence a quick cancel was BloFin refusing it. Bounded,
+    /// cleared on disconnect and revoked by any position on the symbol; an order missing
+    /// from it is simply not classified.
+    flat_at_open: HashMap<String, String>,
     flat_order: VecDeque<String>,
+    /// Positions were committed since the private socket last authenticated.
+    positions_current: bool,
     tick: Option<TimerId>,
     debounce: Option<TimerId>,
     retry: Option<(TimerId, u32)>,
@@ -253,8 +256,12 @@ impl Account {
         Self::default()
     }
 
-    fn note_flat_at_open(&mut self, id: &str) {
-        if self.flat_at_open.insert(id.to_owned()) {
+    fn note_flat_at_open(&mut self, id: &str, symbol: &str) {
+        if self
+            .flat_at_open
+            .insert(id.to_owned(), symbol.to_owned())
+            .is_none()
+        {
             self.flat_order.push_back(id.to_owned());
             if self.flat_order.len() > 500
                 && let Some(expired) = self.flat_order.pop_front()
@@ -264,11 +271,17 @@ impl Account {
         }
     }
     fn forget_flat_at_open(&mut self, id: &str) -> bool {
-        let was = self.flat_at_open.remove(id);
+        let was = self.flat_at_open.remove(id).is_some();
         if was {
             self.flat_order.retain(|other| other != id);
         }
         was
+    }
+    /// A dropped private socket leaves positions and orders unobserved: forget it all.
+    pub(crate) fn forget_flat_evidence(&mut self) {
+        self.flat_at_open.clear();
+        self.flat_order.clear();
+        self.positions_current = false;
     }
     fn remember_terminal(&mut self, id: &str) {
         if self.terminal.insert(id.to_owned()) {
@@ -1277,6 +1290,22 @@ impl Blofin {
                 .filter(|p| p.contracts > 0.0)
                 .collect(),
         );
+        // A position on a symbol means its reduce-only orders had something to reduce.
+        let held: HashSet<String> = cx
+            .store
+            .positions()
+            .iter()
+            .filter(|p| p.contracts > 0.0)
+            .map(|p| p.symbol.clone())
+            .collect();
+        let account = &mut self.account;
+        account
+            .flat_at_open
+            .retain(|_, symbol| !held.contains(symbol.as_str()));
+        account
+            .flat_order
+            .retain(|id| account.flat_at_open.contains_key(id));
+        account.positions_current = account.authenticated;
     }
     pub(crate) fn account_item(
         &mut self,
@@ -2173,8 +2202,9 @@ impl Blofin {
                                     && order.reduce_only
                                     && row.state == "canceled"
                                     && row.cancel_source != "user_canceled"
-                                    && row.filled_size.0 == 0.0
-                                    && cx.store.loaded().positions
+                                    && filled.is_some_and(|qty| qty.0 == 0.0)
+                                    && self.filled_native(&order.id) == 0.0
+                                    && self.account.positions_current
                                     && !cx
                                         .store
                                         .positions()
@@ -2251,8 +2281,8 @@ impl Blofin {
                                     .any(|p| p.symbol == order.symbol && p.contracts > 0.0);
                                 if held {
                                     self.account.forget_flat_at_open(&order.id);
-                                } else if first_seen && cx.store.loaded().positions {
-                                    self.account.note_flat_at_open(&order.id);
+                                } else if first_seen && self.account.positions_current {
+                                    self.account.note_flat_at_open(&order.id, &order.symbol);
                                 }
                             }
                             self.account
