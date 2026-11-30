@@ -642,6 +642,14 @@ impl Hyperliquid {
                 // Modify without always_place excludes triggers; always_place can place after failed cancel.
                 // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#modify-an-order
                 let native = modifiable(cx, &old, &opts);
+                // A crossing ALO modify loses the order; turning it GTC could fill a post-only one.
+                if !native && limit_amend(&old, &opts) && post_only(&opts) {
+                    cx.refuse_command(
+                        Operation::Mutation,
+                        not_sent(modify::unchanged(&old.symbol, modify::POST_ONLY_CROSSES)),
+                    );
+                    return;
+                }
                 // A modified order keeps its client ID; a replacement never reuses one.
                 let kept = old
                     .client_order_id
@@ -1251,7 +1259,11 @@ impl Hyperliquid {
             Step::Modify { source, opts } => {
                 // The book can move during the queue wait and sizing read.
                 if !modifiable(cx, &source, &opts) {
-                    return Err(modify::unchanged(&source.symbol, modify::NOW_EXECUTABLE));
+                    let detail = match post_only(&opts) {
+                        true => modify::POST_ONLY_CROSSES,
+                        false => modify::NOW_EXECUTABLE,
+                    };
+                    return Err(modify::unchanged(&source.symbol, detail));
                 }
                 let (mut wires, grouping) = self.wires(cx, &opts)?;
                 if grouping != "na" || wires.len() != 1 {
@@ -2180,15 +2192,12 @@ fn only_terminal_cancel(error: &str) -> bool {
 }
 
 /// HL's modify cancels the order, then places the new one as a resting ALO, so a refused
-/// placement still loses it (live, TEAL-29). It is used only where the new price cannot
-/// take liquidity: a post-only order, or a limit on the passive side of the mid (mark when
-/// there is no mid). A price that may execute, or has no reference, keeps cancel-then-replace.
+/// placement still loses it (live, TEAL-29). It is used only for a limit on the passive side
+/// of the mid (mark when there is no mid). Otherwise a GTC keeps cancel-then-replace and a
+/// post-only amend is refused.
 fn modifiable(cx: &Cx<'_, Pending>, old: &Order, opts: &PlaceOrderOpts) -> bool {
-    if old.kind != OrderType::Limit || opts.kind != OrderType::Limit {
+    if !limit_amend(old, opts) {
         return false;
-    }
-    if opts.time_in_force == Some(TimeInForce::PostOnly) {
-        return true;
     }
     let Some(price) = opts.price.filter(|p| p.is_finite() && *p > 0.0) else {
         return false;
@@ -2202,6 +2211,15 @@ fn modifiable(cx: &Cx<'_, Pending>, old: &Order, opts: &PlaceOrderOpts) -> bool 
         OrderSide::Buy => price < mid,
         OrderSide::Sell => price > mid,
     })
+}
+
+fn limit_amend(old: &Order, opts: &PlaceOrderOpts) -> bool {
+    old.kind == OrderType::Limit && opts.kind == OrderType::Limit
+}
+
+/// Post-only by the caller's intent, or an ALO row whose intent was lost with a reload.
+fn post_only(opts: &PlaceOrderOpts) -> bool {
+    opts.time_in_force == Some(TimeInForce::PostOnly)
 }
 
 /// The price a take profit amended through is judged against, when mark, last and

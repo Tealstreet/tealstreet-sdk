@@ -106,17 +106,26 @@ always mints a fresh one.
 
 Modify is used only where the new price cannot take liquidity. HL rests the new
 order as ALO, and an ALO that would cross fails after the cancel, losing the
-order. So the modify path takes a post-only order, or a GTC limit on the passive
-side of the mid (the mark when there is no mid). The caller's time in force decides
-this, not the ALO HL rests a modified order with: a GTC modified once is still GTC
-to the next amend. The check runs again when the modify is prepared, after the
-queue wait and sizing read; a price that has become executable is refused `notSent`
-("the market reached its new price before it was sent"), and a retry plans
-cancel-then-replace. These keep cancel-then-replace:
+order. So the modify path takes only a limit on the passive side of the mid (the
+mark when there is no mid). The caller's time in force decides what happens
+otherwise, not the ALO HL rests a modified order with: a GTC modified once is
+still GTC to the next amend. These keep cancel-then-replace:
 
 - a GTC limit priced at or through the mid, so that it may fill as asked;
-- an amend with no reference price;
+- a GTC amend with no reference price;
 - stop and take-profit edits, which HL's modify rejects without `always_place`.
+
+A post-only amend at or through the mid, or with no reference price, is refused
+`notSent` ("a post-only order can't move through the market; cancel it and place a
+new order"). Sending it would lose the order, and switching it to GTC could fill
+it. The caller's GTC intent is held only in memory, so after a reload a modified
+GTC rests as ALO with no known intent and is treated as post-only: never sent as a
+crossing modify, never switched to GTC.
+
+The check runs again when the modify is prepared, after the queue wait and sizing
+read. A GTC price that has become executable is refused `notSent` ("the market
+reached its new price before it was sent"), and a retry plans cancel-then-replace;
+a post-only one gets the post-only refusal.
 
 Compared with cancel-then-replace, this removes the second request and with it
 the gap between cancel and place. A tick-size refusal now leaves the order intact,

@@ -163,7 +163,8 @@ fn a_plain_limit_amend_is_one_batch_modify_and_adopts_the_new_oid() {
 #[test]
 fn a_modify_whose_new_order_hl_refused_after_its_cancel_reports_the_lost_order() {
     let (mut e, request) = boot_and_modify();
-    let refusal = "Error placing new order during modify: Order must have minimum value of $10.";
+    let refusal =
+        "Error placing new order during modify: Order must have minimum value of $10. asset=0";
     reply(
         &mut e,
         &request,
@@ -180,6 +181,7 @@ fn a_modify_whose_new_order_hl_refused_after_its_cancel_reports_the_lost_order()
         "{error:?}"
     );
     assert!(error.message.contains("minimum value of $10"), "{error:?}");
+    assert!(!error.message.contains("asset="), "{error:?}");
     assert!(
         !error.message.contains("Error placing new order"),
         "{error:?}"
@@ -435,18 +437,66 @@ fn a_partly_filled_limit_modifies_what_is_left() {
 }
 
 #[test]
-fn a_post_only_limit_keeps_alo_and_is_modified_even_across_the_mid() {
+fn a_post_only_limit_keeps_alo_and_is_modified_on_the_passive_side() {
     let (mut e, socket) = ready("disabled");
     resting(&mut e, socket, limit("B", "90", "1", "1", "Alo"));
     assert_eq!(
         e.store().order("9").unwrap().time_in_force,
         Some(TimeInForce::PostOnly)
     );
-    amend(&mut e, 105.0, None);
+    amend(&mut e, 85.0, None);
     let request = write(&mut e);
     let action = &body(&request)["action"];
     assert_eq!(action["type"], "batchModify", "{action}");
     assert_eq!(action["modifies"][0]["order"]["t"]["limit"]["tif"], "Alo");
+}
+
+#[test]
+fn an_alo_order_of_unknown_intent_is_never_moved_through_the_mid() {
+    // After a reload an ALO row may be post-only or a GTC that HL rested as ALO. A crossing
+    // ALO modify loses it, and switching it to GTC could fill a genuine post-only order.
+    for (side, from, to) in [("B", "90", 105.0), ("A", "110", 95.0)] {
+        let (mut e, socket) = ready("disabled");
+        resting(&mut e, socket, limit(side, from, "1", "1", "Alo"));
+        amend(&mut e, to, None);
+        let mut actions = prepared_now(&mut e);
+        actions.extend(fire_timers(&mut e));
+        assert_eq!(exchange_writes(&actions), 0, "{side}: {actions:?}");
+        let error = failed(&actions).unwrap_or_else(|| panic!("{side}: {actions:?}"));
+        assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+        assert!(
+            error
+                .message
+                .starts_with("Your BTC-PERP order was not changed")
+                && error.message.contains("post-only"),
+            "{error:?}"
+        );
+        let order = e.store().order("9").unwrap();
+        assert_eq!(order.price.to_string(), from, "{side}");
+        assert_eq!(order.status, OrderStatus::Open);
+    }
+}
+
+#[test]
+fn a_post_only_modify_whose_price_crossed_while_it_waited_is_not_sent() {
+    let (mut e, socket) = ready("disabled");
+    resting(&mut e, socket, limit("B", "90", "1", "1", "Alo"));
+    amend(&mut e, 85.0, None);
+    let issued = prepared_now(&mut e);
+    let read = order_status_read(&issued).expect("sizing precedes the modify");
+    message(
+        &mut e,
+        socket,
+        2002.0,
+        r#"{"channel":"allMids","data":{"mids":{"BTC":"80"}}}"#,
+    );
+    answer_order_status(&mut e, &read);
+    let actions = fire_timers(&mut e);
+    assert_eq!(exchange_writes(&actions), 0, "{actions:?}");
+    let error = failed(&actions).expect("refused");
+    assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+    assert!(error.message.contains("post-only"), "{error:?}");
+    assert_eq!(e.store().order("9").unwrap().price, 90.0);
 }
 
 #[test]

@@ -11,6 +11,10 @@ const PLACEMENT_FAILED: &str = "Error placing new order during modify: ";
 /// The market reached the new price while the amend waited; a retry plans cancel-replace.
 pub(super) const NOW_EXECUTABLE: &str = "the market reached its new price before it was sent";
 
+/// Its new price may cross, so HL's ALO modify would cancel it and then fail.
+pub(super) const POST_ONLY_CROSSES: &str =
+    "a post-only order can't move through the market; cancel it and place a new order";
+
 pub(super) fn unchanged(symbol: &str, detail: &str) -> String {
     safe_cex_engine::error::with_detail(&format!("Your {symbol} order was not changed"), detail)
 }
@@ -139,7 +143,7 @@ impl Hyperliquid {
             message: table_message(detail),
         };
         let recorded = cx
-            .classify_write(&request.context, &MODIFY, Some(&native), detail)
+            .classify_write(&request.context, &MODIFY, Some(&native), native.message)
             .and_then(|fact| {
                 cx.http_write_fact(
                     &request.context,
@@ -169,7 +173,7 @@ impl Hyperliquid {
         // HL said it cancelled the original; a lagging read must not bring it back.
         self.retire_modify_source(cx, source);
         self.restore_cancel(cx, &request.effect);
-        let error = VenueError::new(detail)
+        let error = VenueError::new(native.message)
             .kind(ErrorKind::Rejected)
             .outcome(Outcome::Rejected)
             .venue_message(native.message);

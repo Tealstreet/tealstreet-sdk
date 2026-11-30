@@ -68,7 +68,8 @@ cancel and place using closed labels derived from the final bound packet; ordina
 
 A passive plain limit amends with one native `batchModify` (TEAL-33). HL cancels
 the original and rests the new order under a new oid as ALO, carrying the same
-cloid. A price that may execute, or one with no reference, keeps cancel/place.
+cloid. A GTC price that may execute, or one with no reference, keeps cancel/place;
+a post-only one (including an ALO row of unknown intent after a reload) is refused.
 Refusal classification and the live captures are in `sdk-rs/venues/hyperliquid/README.md`
 under "Native limit amends".
 
