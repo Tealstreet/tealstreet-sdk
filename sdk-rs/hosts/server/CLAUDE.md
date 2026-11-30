@@ -199,7 +199,9 @@ the account's mode under the holders lock and is refused with `mode_released`. T
 tabs stay attached and hear `actualMode: cosigned`. A signature in flight (an algo mid-sign)
 refuses the switch with transient `mode_transition_busy`: that work finishes under the
 resident alone and the bar is not set. `park` and `resume` skip a holder the switch
-detached, so a DELEGATED device can never take signing on the COSIGNED account. From
+detached (`Holders::detached_sockets`), so a DELEGATED device can never take signing on
+the COSIGNED account; a detached socket that holds again (a COSIGNED rejoin with its own
+proof) is an ordinary holder and parks normally, and its one close consumes the entry. From
 then on the ordinary COSIGNED lifecycle applies (60 s resume window, 15 s signature
 timeout). An account built DELEGATED (no link) is still released and rebuilt as above
 until slice 2. A proved DELEGATED join upgrades

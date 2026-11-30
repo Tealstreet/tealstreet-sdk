@@ -402,8 +402,8 @@ struct Holders {
     /// Labels held under a DELEGATED request, confirmed or not yet (AGT-383).
     delegated_holds: std::collections::HashSet<(u64, String)>,
     /// Sockets an in-place return to COSIGNED detached (AGT-383). Their sessions still list
-    /// the account until their next ping, so a close must not park them on it. Socket ids
-    /// are never reused, and only DELEGATED holders of this account are ever added.
+    /// the account until their next ping, so a close must not park them on it. A new hold
+    /// or that socket's one close removes its entry; socket ids are never reused.
     detached_sockets: std::collections::HashSet<u64>,
     /// The socket the signer and proxy token follow.
     signing: Option<u64>,
@@ -789,6 +789,8 @@ impl Account {
         requested: Option<crate::envelope::AccountSigningMode>,
     ) {
         holders.confirmed.remove(&(id, label.into()));
+        // A detached socket that holds again (a COSIGNED rejoin) is an ordinary holder.
+        holders.detached_sockets.remove(&id);
         match requested {
             Some(crate::envelope::AccountSigningMode::Delegated) => {
                 holders.delegated_holds.insert((id, label.to_owned()));
@@ -3594,8 +3596,11 @@ impl Registry {
             let park_holder = self.next_id();
             {
                 let mut holders = account.holders.lock().unwrap();
-                // A socket an in-place return to COSIGNED detached (AGT-383) parks nothing.
-                if holders.detached_sockets.contains(&holder) {
+                // A socket an in-place return to COSIGNED detached (AGT-383) parks nothing,
+                // unless it has held again since. Either way its one close consumes the entry.
+                if holders.detached_sockets.remove(&holder)
+                    && !holders.by_id.get(&holder).is_some_and(Option::is_some)
+                {
                     continue;
                 }
                 if account.delegated().is_some() {

@@ -752,3 +752,39 @@ async fn the_switch_revokes_the_key_even_while_another_owner_holds_it() {
         })
         .await;
 }
+
+// Review A on #3906 (056b86ab): a detached DELEGATED socket that rejoins as COSIGNED with
+// its own proof is an ordinary holder again; its close must park it like any other.
+#[tokio::test]
+async fn a_detached_socket_that_rejoins_cosigned_parks_normally_when_it_closes() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let (joined, _) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            assert!(!registry.holds(&joined, 7));
+            let (rejoined, _) = cosigned_join(&registry, &init(false), 7).await;
+            let rejoined = rejoined.unwrap();
+            assert!(Arc::ptr_eq(&rejoined, &joined));
+            assert_eq!(tests::signing_holder(&joined), Some(7), "newest init signs");
+
+            registry.park("tab-resume".into(), "A", vec![(joined.clone(), 7)]);
+            assert!(
+                !joined.live_holders_besides(9).contains(&7),
+                "the closed socket is no longer a live holder"
+            );
+            assert!(
+                joined.has_parked_holders(),
+                "it parks like any COSIGNED holder"
+            );
+            assert_eq!(
+                tests::signing_holder(&joined),
+                Some(9),
+                "signing hands over to the live browser"
+            );
+            assert_eq!(f.link.socket(), 9);
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
