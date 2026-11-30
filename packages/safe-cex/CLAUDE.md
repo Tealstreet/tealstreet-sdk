@@ -1325,6 +1325,13 @@ moves command deadlines nor retries writes, rebuilds the engine or reloads the
 chart. Its self-rescheduling timeout keeps one handle and stops on disposal.
 Regression: `rust.socket-health.test.ts`.
 
+The engine's one-per-outage `ws.public_unavailable` notice (`PublicFeedWatch`, 20 s on the
+engine clock) re-arms instead of firing when the engine saw no event for longer than that
+wait: a failing feed always delivers a connect timeout or backoff timer inside it, so a
+longer silence means the host was suspended and the feed had no time to reconnect
+(TEALSTREET-NEXT-ECK/EDX noticed it in the same second as the wake). A feed still failing a
+full wait after resuming is noticed, at error level, as before.
+
 `store.latency` is nullable: null means no measurement, including on reset.
 STATUS keeps its fixed layout and uses `LATENCY_MEASURED` to distinguish an
 actual zero sample; positive legacy samples remain readable. Frame-fed engines
@@ -2603,9 +2610,12 @@ is rebuilt on the shared backoff; an answered read clears the run. Without this,
 source failed every read at 20 s for hours and outlived account reloads (ECB/ED8).
 OKX's soft shape answers a failed candle read with an attributed `commandError` then `[]`; the
 host tags that array's non-enumerable `commandError` (`kind: 'timeout'` for the engine's fixed
-"Request timed out" text, the one text match: `Notice::CommandError` carries no kind), the
-source counts it as unanswered, and the timeout is logged once as a warning, not re-reported
-at error level (E95). Other soft failures keep their error report.
+"Request timed out" text, `kind: 'network'` for the host's closed `HTTP transport request failed
+(cause: …)` text; the only text matches, since `Notice::CommandError` carries no kind), the
+source counts a timeout as unanswered, and either is logged once as a warning, not re-reported
+at error level (E95; ECC/EK6 for Binance and Bitget candle reads during a tunnel drop or an
+offline device). Other soft failures keep their error report. Chromium's
+`Failed to fetch (<host>)` classifies as `direct-fetch`, like the bare text.
 
 A detached bridge fails pending reads with `WORKER_STOPPED`. Reads name the
 read interruption; uncertain writes retain their existing code, reconciliation
@@ -2615,7 +2625,9 @@ using its existing 30-second attachment bound. No write is replayed. Tests in
 page routing, replacement replies, the bound and zero write replay.
 
 Relay-failure notices strip URL queries from upstream error messages before
-reporting reconnect state. Request configs and signed dispatch bytes are retained
+reporting reconnect state. A tunnel expiry carrying `frozenMs` (the page was frozen past
+its deadline, TEALSTREET-NEXT-E48) raises no notice and logs one warning instead: the relay
+never had a chance to answer. The request still fails, and the next on-time expiry reports. Request configs and signed dispatch bytes are retained
 unchanged; the web Sentry hooks provide independent diagnostic redaction.
 
 Unsigned Bybit mainnet market responses with HTTP 429 or native `retCode`
