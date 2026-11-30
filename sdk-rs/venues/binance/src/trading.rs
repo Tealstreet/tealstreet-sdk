@@ -330,6 +330,9 @@ enum CancelProof {
 pub struct TradingState {
     /// MIN_NOTIONAL by symbol. Market limits carry no value minimum.
     pub(crate) min_notional: HashMap<String, f64>,
+    /// Futures LOT_SIZE minQty by symbol: market limits merge it with MARKET_LOT_SIZE,
+    /// which binds market orders only.
+    pub(crate) lot_minimum: HashMap<String, f64>,
     jobs: HashMap<CommandId, Job>,
     /// While an amendment plans its replacement: the original row's hedge side.
     amended_position_side: Option<&'static str>,
@@ -517,9 +520,14 @@ impl BinanceFutures {
                 let orders = ids
                     .iter()
                     .map(|id| {
-                        cx.store.order(id).cloned().ok_or_else(|| {
-                            format!("Order {id} not found; cancellation requires its symbol")
-                        })
+                        // A row a snapshot dropped may still rest: its last row names its symbol.
+                        cx.store
+                            .order(id)
+                            .or_else(|| cx.store.lost_order(id))
+                            .cloned()
+                            .ok_or_else(|| {
+                                format!("Order {id} not found; cancellation requires its symbol")
+                            })
                     })
                     .collect::<Result<Vec<Order>, String>>();
                 (command, orders.map(|orders| self.plan_cancel(&orders)))
@@ -3308,12 +3316,13 @@ fn canceled_status(status: &str) -> bool {
 
 fn mark_canceled_preserving_closed(cx: &mut Cx<'_, Pending>, ids: &[String]) {
     for id in ids {
-        if cx
-            .store
-            .order(id)
-            .is_some_and(|order| order.status != OrderStatus::Closed)
-        {
-            cx.store.set_order_status(id, OrderStatus::Canceled);
+        match cx.store.order(id) {
+            Some(order) if order.status != OrderStatus::Closed => {
+                cx.store.set_order_status(id, OrderStatus::Canceled);
+            }
+            Some(_) => {}
+            // A lost row has no row to end: the venue's answer ends its kept copy.
+            None => cx.store.forget_lost_orders(&[id.as_str()]),
         }
     }
 }

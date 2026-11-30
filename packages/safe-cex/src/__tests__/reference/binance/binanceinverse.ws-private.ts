@@ -25,6 +25,7 @@ import { v } from '../../../utils/get-key';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { inverseUnrealizedPnlInQuote } from '../inverseUnrealizedPnl';
 
 const LISTEN_KEY_REFRESH_MS = 30 * 60 * 1000;
 const LISTEN_KEY_RETRY_MIN_MS = 5_000;
@@ -292,7 +293,14 @@ export class BinanceInversePrivateWebsocket extends BaseWebSocket<BinanceInverse
               entryPrice,
               contracts: baseContracts,
               notional: nativeContracts * contractSize,
-              unrealizedPnl: upnl,
+              // COIN-M PnL is in the margin coin; the published value is its quote value (AGT-391).
+              unrealizedPnl: inverseUnrealizedPnlInQuote(
+                upnl,
+                nativeContracts * contractSize,
+                baseContracts,
+                ticker?.mark,
+              ),
+              extra: { ...position?.extra, unrealizedPnlNative: upnl },
               leverage: position?.leverage ?? 0,
               liquidationPrice: nativeLiquidationPrice(position?.liquidationPrice ?? 0),
               marginType: position?.marginType ?? MarginType.Cross,

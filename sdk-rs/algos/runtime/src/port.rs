@@ -46,8 +46,8 @@ pub trait AccountPort {
 }
 
 /// A cancel of `orders` in the form the venue accepts: symbol-routed where its
-/// engine declares `cancel_with_symbols`, else by id (Bybit refuses the
-/// symbol-routed form outright, so the order would stay live).
+/// engine declares `cancel_with_symbols`, else by id. Several engines without
+/// that capability drop the symbol-routed form unanswered (OKX).
 pub fn cancel_command(
     capabilities: &Capabilities,
     command: CommandId,
@@ -61,6 +61,12 @@ pub fn cancel_command(
             ids: orders.into_iter().map(|order| order.id).collect(),
         }
     }
+}
+
+/// The venue's order rows and placements share one unit (base quantities), so a
+/// row's `amount` is a placement size.
+pub fn base_quantity_units(capabilities: &Capabilities) -> bool {
+    capabilities.quantity_units == safe_cex_engine::capabilities::QuantityUnits::Base
 }
 
 /// An amend in the form the venue accepts: with its symbol where the engine

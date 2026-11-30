@@ -1429,6 +1429,38 @@ fn buffered(event: &DepthEvent<'_>) -> BufferedDepth {
 }
 
 impl Venue for BinanceFutures {
+    fn display_name(&self) -> Option<&str> {
+        Some("Binance")
+    }
+    // Futures `limits.amount.min` is max(LOT_SIZE, MARKET_LOT_SIZE) minQty; MARKET_LOT_SIZE
+    // binds market orders only, so other kinds take LOT_SIZE, or the step where it is unknown.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        let minimum = safe_cex_engine::order_minimum::OrderMinimum::of_market(market);
+        if !matches!(
+            self.options.variant,
+            Variant::UsdM | Variant::PortfolioMargin | Variant::CoinM
+        ) || kind == safe_cex_engine::model::OrderType::Market
+        {
+            return minimum;
+        }
+        safe_cex_engine::order_minimum::OrderMinimum {
+            amount: self
+                .trading
+                .lot_minimum
+                .get(&market.symbol)
+                .copied()
+                .unwrap_or(0.0),
+            ..minimum
+        }
+    }
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn write_failure_text() -> Option<fn(&VenueError) -> String> {
         Some(trading::terminal_failure_text)
     }
@@ -1893,6 +1925,18 @@ impl Venue for BinanceFutures {
                         safe_cex_engine::startup::skipped_row(cx);
                         return;
                     }
+                    // Only an accepted row replaces the minimum; one without it clears it.
+                    match m
+                        .filters
+                        .iter()
+                        .find(|f| f.filter_type == "LOT_SIZE")
+                        .and_then(|f| f.min_qty.as_deref())
+                        .map(num::parse)
+                        .filter(|lot| lot.is_finite())
+                    {
+                        Some(lot) => self.trading.lot_minimum.insert(market.symbol.clone(), lot),
+                        None => self.trading.lot_minimum.remove(&market.symbol),
+                    };
                     markets.push(market);
                 }
             }

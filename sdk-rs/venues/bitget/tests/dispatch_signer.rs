@@ -479,3 +479,35 @@ fn private_login_work_is_the_declared_three_part_seconds_suffix() {
         )
     );
 }
+/// The venue's own `order.outcome_unknown` suppresses the engine's journal report.
+#[test]
+fn signature_retry_provider_refusal_reports_unknown_exactly_once() {
+    let (mut h, refuse) = refusing_classic();
+    place(&mut h, 47);
+    h.collect();
+    let write = h.take("/batch-place-order");
+    refuse.store(true, Ordering::SeqCst);
+    h.engine.handle(
+        h.now,
+        Event::HttpResponse {
+            request: write.id,
+            response: safe_cex_engine::Response {
+                status: 200,
+                headers: "",
+                body: r#"{"code":"40009","msg":"signature error","data":null}"#,
+            },
+        },
+    );
+    let out = safe_cex_engine::test_support::prepared_actions(&mut h.engine, h.now);
+    assert_eq!(failed(&out, 47)[0].outcome, Some(Outcome::Unknown));
+    let events = safe_cex_engine::test_support::outcome_unknown_events(&out);
+    assert_eq!(events.len(), 1, "{events:?}");
+    // Bitget reports its own Unknown; the engine does not add a second.
+    assert!(
+        events[0].fields.contains(&("command", 47u32.into())),
+        "{:?}",
+        events[0].fields
+    );
+    let later = safe_cex_engine::test_support::prepared_actions(&mut h.engine, h.now);
+    assert!(safe_cex_engine::test_support::outcome_unknown_events(&later).is_empty());
+}

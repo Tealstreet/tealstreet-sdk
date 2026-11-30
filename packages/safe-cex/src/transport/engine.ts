@@ -29,8 +29,13 @@ import {
   tunnelFailing,
   tunnelOutage,
 } from '@tealstreet/http-over-websocket/src/tunnelEndpoints';
-import { HttpPreparationError, socketMessages } from '@tealstreet/safe-cex-wasm/host';
-import { captureProxyTokenProvider, refreshProxyToken, withProxyTokenProvider } from '../accessToken';
+import { ENGINE_CANCEL_REASON, HttpPreparationError, socketMessages } from '@tealstreet/safe-cex-wasm/host';
+import {
+  bindProxyTokenLookup,
+  captureProxyTokenProvider,
+  refreshProxyToken,
+  withProxyTokenProvider,
+} from '../accessToken';
 import { getBybitSiteHeaders, isBybitSiteIdExchange } from '../exchanges/bybit/bybit.site';
 import { SECONDARY_READ_KEYS_ENABLED } from '../secondaryReadKeys';
 import { WsDirectFallback } from '../utils/wsDirectFallback';
@@ -535,6 +540,10 @@ export interface TunnelProxyFallbackNotice {
 }
 
 /** Fetch rejects only with a TypeError for a network failure: CORS, DNS, a blocked region or an extension. */
+const PROXY_TOKEN_PROBE_MS = 1_000;
+// A signed-out outage episode ends only after the public proxy has gone this long without a failure.
+const PUBLIC_PROXY_QUIET_MS = 60_000;
+
 const isFetchNetworkFailure = (error: unknown): boolean => error instanceof TypeError;
 
 const directUnreachable = (exchange: ExchangeName, proxy: boolean) =>
@@ -621,19 +630,56 @@ const httpTransport = (
   // own backoff retries there instead of re-failing direct until startup times out. Signed
   // requests keep the route the user chose; their egress IP may be what the key vouches for.
   let directFailed = false;
+  // The two proxies fail separately: a network failure on the public proxy hands the
+  // next read to the exchange proxy, and any failure there hands it back. Only an account
+  // holding a proxy token is handed over; without one the exchange proxy waits 15 s and fails (EH5).
+  // The token is looked up once per public-proxy failure; a public-proxy answer ends the streak.
+  let publicProxyFailed = false;
+  // Counts public-proxy answers, so a failure settled after a later answer does not end it.
+  let publicProxyAnswers = 0;
+  // Engine-clock time of the last public-proxy failure; the notice episode ends after a quiet window.
+  let publicProxyFailedAt = -Infinity;
+  let exchangeProxyToken = false;
+  // Probes commit monotonically: a settled answer writes the token unless a newer probe's
+  // answer already has, so an overtaken probe still commits when nothing newer has answered.
+  let proxyTokenProbes = 0;
+  let committedProxyTokenProbe = 0;
   let directProxyRouting: ResolvedRouting | undefined;
   const directFailoverEligible = (request: Request, intent?: CredentialIntent): boolean =>
     !adapter && publicPrefix === undefined && intent === 'public' && isGet(request.method);
-  const directProxyRoute = (request: Request, intent?: CredentialIntent): RestTransport | undefined => {
-    if (!directFailed || !directFailoverEligible(request, intent)) return undefined;
+  const exchangeProxyRoute = (request: Request, intent?: CredentialIntent): RestTransport | undefined => {
     directProxyRouting ??= resolved(exchange, proxyOptions, provider).restRouting;
     const route = restRoute(provider, exchange, proxyOptions, directProxyRouting, request, transport.serverHeaders, intent);
     return route.proxied && proxyFleetForwards(request.url) ? route : undefined;
+  };
+  const directProxyRoute = (request: Request, intent?: CredentialIntent): RestTransport | undefined => {
+    if (!directFailed || !directFailoverEligible(request, intent)) return undefined;
+    // The public proxy needs no proxy token, which a signed-out visitor cannot get (EH5),
+    // and keeps public weight off the trading fleet's IPs; other hosts keep the exchange proxy.
+    const publicProxy = provider.publicCorsProxy();
+    if (!publicProxy || !readsViaPublicProxy(exchange, request.url)) return exchangeProxyRoute(request, intent);
+    return (
+      (publicProxyFailed && exchangeProxyToken ? exchangeProxyRoute(request, intent) : undefined) ?? {
+        baseURL: `${publicProxy}/${request.url}`,
+        proxied: false,
+      }
+    );
   };
   // Multi-tenant hosts bind proxy tokens to the account's async context. Engine
   // requests start from timers, sockets and shared public feeds, so keep the
   // provider of the context that created this account's transport.
   const proxyTokenProvider = captureProxyTokenProvider();
+  // One lookup, not the 15 s authorization wait: a signed-out visitor has no token to wait for.
+  const hasProxyToken = async (): Promise<boolean> => {
+    const lookup = withProxyTokenProvider(proxyTokenProvider, bindProxyTokenLookup);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const token = await Promise.race([
+      lookup().catch(() => ''),
+      new Promise<string>((resolve) => (timer = setTimeout(() => resolve(''), PROXY_TOKEN_PROBE_MS))),
+    ]);
+    clearTimeout(timer);
+    return Boolean(token);
+  };
   // The edge's 401 is our authorization, not the venue's verdict on the key: the
   // engine would classify it as a refused key, so it fails as a transport error
   // (retried by the venue's read policy) after asking for a fresh token.
@@ -746,7 +792,7 @@ const httpTransport = (
     signal.addEventListener('abort', onAbort, { once: true });
     const cancel = () => {
       settleDeadline();
-      controller.abort();
+      controller.abort(ENGINE_CANCEL_REASON());
       releaseResources();
       cleanup();
     };
@@ -1226,7 +1272,15 @@ const httpTransport = (
                     }
                     return catalogueRead && !cached ? untilAborted(catalogueRead.complete(value), signal) : value;
                   })
-                  .then((value) => wrap(observeBybitPublicRateLimit(packet, value, onBybitPublicRateLimit)))
+                  .then((value) => {
+                    if (failoverRoute && !failoverRoute.proxied && directFailoverEligible(request, intent)) {
+                      publicProxyFailed = false;
+                      publicProxyAnswers += 1;
+                      // A signed-out visitor never gets a proxied answer, so this ends their notice episode.
+                      if (transport.now() - publicProxyFailedAt >= PUBLIC_PROXY_QUIET_MS) proxyAuthorization?.accepted();
+                    }
+                    return wrap(observeBybitPublicRateLimit(packet, value, onBybitPublicRateLimit));
+                  })
                   .catch((error) => {
                     const report = (): never => {
                       const calledOff = disposed || request.signal?.aborted || packet.signal?.aborted;
@@ -1235,9 +1289,23 @@ const httpTransport = (
                         proxyAuthorization?.failed(
                           relayFailed(exchange, error instanceof Error ? error : new Error(String(error))),
                         );
+                      if (!calledOff && failoverRoute && directFailoverEligible(request, intent)) {
+                        if (failoverRoute.proxied) publicProxyFailed = false;
+                        else if (isFetchNetworkFailure(error) && publicProxyAnswers === answersAtFailure)
+                          publicProxyFailed = true;
+                      }
                       if (!calledOff && isFetchNetworkFailure(error) && directFailoverEligible(request, intent)) {
-                        if (failoverRoute) proxyAuthorization?.failed(directUnreachable(exchange, true));
-                        else if (!route.proxied && target === request.url && !directFailed) {
+                        if (failoverRoute) {
+                          let exchangeProxyNext = false;
+                          try {
+                            exchangeProxyNext =
+                              !failoverRoute.proxied && exchangeProxyToken && Boolean(exchangeProxyRoute(request, intent));
+                          } catch {
+                            exchangeProxyNext = false;
+                          }
+                          const answeredSince = !failoverRoute.proxied && publicProxyAnswers !== answersAtFailure;
+                          if (!exchangeProxyNext && !answeredSince) proxyAuthorization?.failed(directUnreachable(exchange, true));
+                        } else if (!route.proxied && target === request.url && !directFailed) {
                           directFailed = true;
                           try {
                             if (!directProxyRoute(request, intent))
@@ -1250,8 +1318,38 @@ const httpTransport = (
                       cancel();
                       throw error;
                     };
+                    const answersAtFailure = publicProxyAnswers;
                     const failed = catalogueRead?.failed?.();
-                    return failed ? untilAborted(failed, signal).then(report, report) : report();
+                    const calledOff = disposed || request.signal?.aborted || packet.signal?.aborted;
+                    const publicProxyDown =
+                      !calledOff &&
+                      failoverRoute !== undefined &&
+                      !failoverRoute.proxied &&
+                      isFetchNetworkFailure(error) &&
+                      directFailoverEligible(request, intent);
+                    // Any public-proxy failure keeps the notice episode open and restarts its quiet window;
+                    // one 60 s or more after the previous failure starts a new episode.
+                    if (publicProxyDown) {
+                      if (transport.now() - publicProxyFailedAt >= PUBLIC_PROXY_QUIET_MS) proxyAuthorization?.accepted();
+                      publicProxyFailedAt = Math.max(publicProxyFailedAt, transport.now());
+                    }
+                    const waits: Promise<unknown>[] = [];
+                    if (failed) waits.push(untilAborted(failed, signal));
+                    // The token decides the next read's route and whether this failure is the last one.
+                    // A cancelled read stops waiting for it, and its late answer changes nothing.
+                    if (publicProxyDown) {
+                      const probe = ++proxyTokenProbes;
+                      // Until a probe answers, no read moves on the token this failure is re-checking.
+                      exchangeProxyToken = false;
+                      waits.push(
+                        untilAborted(hasProxyToken(), signal).then((token) => {
+                          if (probe <= committedProxyTokenProbe || signal.aborted) return;
+                          committedProxyTokenProbe = probe;
+                          exchangeProxyToken = token;
+                        }),
+                      );
+                    }
+                    return waits.length ? Promise.allSettled(waits).then(report) : report();
                   });
               } catch (error) {
                 cancel();
@@ -1264,6 +1362,10 @@ const httpTransport = (
       };
     } catch (error) {
       cancel();
+      // A token that vanished after the hand-over sends the next read back to the public proxy;
+      // a read called off before it was sent says nothing about the route.
+      if (failoverRoute?.proxied && !disposed && !request.signal?.aborted && !reroute.abandon?.aborted)
+        publicProxyFailed = false;
       if ((error as { name?: unknown })?.name === 'ProxyTokenUnavailableError') {
         const reason = (error as Error).message;
         proxyAuthorization?.failed(
@@ -1301,7 +1403,7 @@ const httpTransport = (
     const startedAt = Date.now();
     if (tunnelFailing()) return prepare(request, 'public', { rerouted: { startedAt } });
     const abandon = new AbortController();
-    const stop = onTunnelFailing(() => abandon.abort());
+    const stop = onTunnelFailing(() => abandon.abort(ENGINE_CANCEL_REASON()));
     return prepare(request, 'public', { abandon: abandon.signal }).then(
       (prepared) => {
         stop();

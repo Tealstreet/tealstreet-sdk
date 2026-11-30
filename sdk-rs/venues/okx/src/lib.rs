@@ -861,6 +861,17 @@ impl Okx {
 }
 
 impl Venue for Okx {
+    fn display_name(&self) -> Option<&str> {
+        Some("OKX")
+    }
+    // OKX orders count contracts; `limits.amount.min` keeps the legacy `minSz * ctVal`.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum::in_contracts(market)
+    }
     fn http_release_veto(
         &self,
         store: &safe_cex_engine::Store,
@@ -1832,7 +1843,7 @@ impl Venue for Okx {
             Pending::Candles { root, .. } => {
                 let _ = cx.fail_context(&root, error);
             }
-            Pending::History(read) => Self::history_sign_failed(cx, *read, error),
+            Pending::History(read) => self.history_sign_failed(cx, *read, error),
             pending => self.on_request_failed(cx, pending, &error.message),
         });
     }

@@ -1,5 +1,5 @@
 import { failureErrorName, requestFailureFields, transportFailureMessage } from './request-failure.mjs';
-import { bindGroup } from './managed-http-group.mjs';
+import { bindGroup, observeResponse } from './managed-http-group.mjs';
 
 /** Closed transport preparation errors; arbitrary provider text never crosses the wire. */
 export class HttpPreparationError extends Error {
@@ -11,6 +11,9 @@ export class HttpPreparationError extends Error {
     this.code = `HTTP_PREPARATION_${reason.replace(/[A-Z]/g, (letter) => `_${letter}`).toUpperCase()}`;
   }
 }
+/** Why the engine called a request off; hosts filter reporting on this exact text. */
+export const ENGINE_CANCEL_REASON = () => new DOMException('HTTP request cancelled by the engine', 'AbortError');
+
 function preparationReason(error, fallback) {
   switch (error?.code) {
     case 'HTTP_PREPARATION_UNSUPPORTED': return 'unsupported';
@@ -96,7 +99,7 @@ export class ManagedHttp {
     if (!resource) return;
     this.resources.delete(token);
     this.host.stageCauses.delete(`prepare:${token}`);
-    resource.controller.abort();
+    resource.controller.abort(ENGINE_CANCEL_REASON());
     if (resource.wake !== undefined) this.host.transport.clearTimeout(resource.wake);
     try { resource.bound?.cancel?.(); } catch { /* Keep releasing the preparation. */ }
     try { resource.prepared?.cancel?.(); } catch { /* No resource cleanup can suppress engine settlement. */ }
@@ -174,7 +177,7 @@ export class ManagedHttp {
         if (pending) {
           this.host.primitiveSignings.delete(action.signing);
           this.host.transport.clearTimeout(pending.timer);
-          pending.controller.abort();
+          pending.controller.abort(ENGINE_CANCEL_REASON());
         }
       }
       this.cancel(token); return;
@@ -276,7 +279,7 @@ export class ManagedHttp {
       this.notePreparation(token, resource, 'sent');
       resource.phase = 'released';
       this.assertCurrent(resource);
-      response = resource.bound.dispatch(); // Synchronous transport API handoff.
+      response = observeResponse(resource.bound.dispatch()); // Synchronous transport API handoff.
       host.stage(host.stageCauses.get(`http:${request}`), 'sent');
     } catch (error) {
       if (resource.phase === 'released' && this.live(token, resource)) {

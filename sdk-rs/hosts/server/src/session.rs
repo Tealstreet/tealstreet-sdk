@@ -1810,7 +1810,12 @@ impl Session {
         match self.client(&account, out.clone(), interval).await {
             Ok(client) => {
                 if let Some(algos) = &account.algos {
-                    let _ = algos.send(crate::algos::AlgoInput::Joined);
+                    let _ = algos.send(crate::algos::AlgoInput::Joined {
+                        socket: self.socket,
+                        device: out.instance_id().map(Arc::from),
+                        outbox: out.outbox(),
+                        delivery: out.delivery(),
+                    });
                 }
                 self.joined.insert(
                     name.clone(),
@@ -5313,10 +5318,26 @@ mod tests {
                 );
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
-                // Delivered and answered by a later frame: nothing to replay.
+                // Socket 7 as `http.rs` serves it: a numbered queue, proved by its Pongs.
+                let (tab, mut tab_sent, _) = Out::channel(64);
+                crate::accounts::tests::hold_live(&account, 7, tab.outbox());
+                account
+                    .algos
+                    .as_ref()
+                    .unwrap()
+                    .send(crate::algos::AlgoInput::Joined {
+                        socket: 7,
+                        device: None,
+                        outbox: tab.outbox(),
+                        delivery: tab.delivery(),
+                    })
+                    .unwrap();
+                let pong = |delivery: &crate::out::Delivery| delivery.ponged(&delivery.ping());
+                // Delivered and answered by a Pong to a later Ping: nothing to replay.
                 refuse(&account);
                 settle().await;
-                link.heard(7);
+                while tab_sent.try_recv().is_ok() {}
+                pong(&tab.delivery());
                 // Into a dead socket that still looks live, then parked: both unheard.
                 refuse(&account);
                 settle().await;
@@ -5360,14 +5381,43 @@ mod tests {
                     "shown even with the reconnect still settling: {errors:?}"
                 );
 
-                // Once a frame shows this socket got them, a re-join has nothing to say.
-                session.heard();
+                // Once a Pong shows this socket got them, a same-socket re-join has nothing
+                // to say. Socket 7 left with no instanceId, so another bare socket still
+                // gets a duplicate: bare clients cannot be told apart.
+                pong(&session.out.delivery());
+                let other = Arc::new(Mutex::new(Vec::<String>::new()));
+                let record = other.clone();
+                account
+                    .algos
+                    .as_ref()
+                    .unwrap()
+                    .send(crate::algos::AlgoInput::Joined {
+                        socket: 99,
+                        device: None,
+                        outbox: Arc::new(move |frame| {
+                            record.lock().unwrap().push(frame);
+                            true
+                        }),
+                        delivery: Default::default(),
+                    })
+                    .unwrap();
+                settle().await;
+                assert_eq!(
+                    other.lock().unwrap().len(),
+                    2,
+                    "the two kept errors, again: {other:?}"
+                );
                 let joined = || {
                     account
                         .algos
                         .as_ref()
                         .unwrap()
-                        .send(crate::algos::AlgoInput::Joined)
+                        .send(crate::algos::AlgoInput::Joined {
+                            socket: session.socket,
+                            device: None,
+                            outbox: session.out.outbox(),
+                            delivery: session.out.delivery(),
+                        })
                         .unwrap();
                 };
                 joined();
@@ -5378,8 +5428,8 @@ mod tests {
                 // An error answered on this socket stays answered on a same-socket re-join.
                 refuse(&account);
                 settle().await;
-                session.heard();
                 while sent.try_recv().is_ok() {}
+                pong(&session.out.delivery());
                 joined();
                 settle().await;
                 while let Ok(frame) = sent.try_recv() {
@@ -5672,7 +5722,14 @@ mod tests {
                         .count()
                 };
                 assert_eq!(errors(), 1, "the new error went straight to the new socket");
-                algos.send(crate::algos::AlgoInput::Joined).unwrap();
+                algos
+                    .send(crate::algos::AlgoInput::Joined {
+                        socket: 8,
+                        device: None,
+                        outbox: outbox.clone(),
+                        delivery: Default::default(),
+                    })
+                    .unwrap();
                 settle().await;
                 assert_eq!(
                     errors(),

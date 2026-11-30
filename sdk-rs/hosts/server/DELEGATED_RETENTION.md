@@ -38,6 +38,8 @@ handover is admitted. Replies use that init's current `instanceId`; clients
 without one retain the existing envelope format. Restored TWAPs use the existing
 interruption pause and explicit-resume guard. No key, algo state, or deadline is
 persisted by this module, and chases are never automatically restored.
+Unheard algo outcomes are in memory too: a restart, drain or lease move loses
+the replay a suspended device would have got, and it reads its chase as lost.
 
 An explicit Cosigned choice (`releaseDelegated`) erases the key and bars the account
 from DELEGATED for this same 48-hour window. **That bar is memory-only and does not

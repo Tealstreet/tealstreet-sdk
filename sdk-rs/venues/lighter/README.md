@@ -12,9 +12,10 @@ minimum checks before submission.
 An Unknown placement halts remaining writes for that action. Its failure includes
 "We couldn’t confirm this change. Check your open orders before trying again.", accepted order indexes and the
 indexes whose placement is uncertain. The engine's mutation journal retains the
-accepted prefix. For venue-reported uncertainty, `order.outcome_unknown` telemetry
-snapshots placed, unknown and unsent indexes from that journal and the dispatcher
-queue; engine-owned HTTP failures retain engine journal/telemetry. This is the approved
+accepted prefix. Venue-reported uncertainty publishes one closed NX #9262
+`order.outcome_unknown` event correlated to the latest submission, with placed
+order indexes from that journal; engine-owned HTTP failures emit through the
+engine hook. This is the approved
 stop-after-UNKNOWN parity exception; uncertain placements are never replayed.
 Acknowledged group legs remain uncertain until individually observed, including
 when a later write fails.

@@ -2324,3 +2324,242 @@ fn a_put_back_of_unknown_outcome_claims_no_protection() {
     assert!(error.message.contains("confirm"), "{}", error.message);
     assert!(!h.has_request("/fapi/v1/algoOrder"), "never loops");
 }
+
+/// A stale snapshot that misses both resting rows drops them.
+fn lose_usd_m_rows(h: &mut Harness) {
+    for _ in 0..120 {
+        if h.has_request("/fapi/v1/openOrders") {
+            break;
+        }
+        h.advance(1_000.0);
+    }
+    h.respond("/fapi/v1/openOrders", 200, "[]");
+    h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
+    assert!(h.engine.store().lost_order("8389765519993909000").is_some());
+    assert!(h.engine.store().lost_order("2146760").is_some());
+}
+
+#[test]
+fn review_a_a_lost_order_filled_on_the_stream_is_forgotten_and_refused_unsent() {
+    let mut h = ready();
+    lose_usd_m_rows(&mut h);
+    h.message("/private/ws", r#"{"e":"ORDER_TRADE_UPDATE","E":1568879465651,"T":1568879465650,"o":{"s":"BTCUSDT","c":"abc","S":"BUY","o":"LIMIT","f":"GTC","q":"0.004","p":"90000","ap":"90000","sp":"0","x":"TRADE","X":"FILLED","i":8389765519993909000,"l":"0.003","z":"0.004","L":"90000","T":1568879465650,"t":1,"b":"0","a":"0","m":false,"R":false,"wt":"CONTRACT_PRICE","ot":"LIMIT","ps":"BOTH","cp":false,"rp":"0"}}"#);
+    assert!(
+        h.engine.store().lost_order("8389765519993909000").is_none(),
+        "{:?}",
+        h.engine.store().lost_order("8389765519993909000")
+    );
+    h.event(Event::Command(Command::CancelOrders {
+        command: 73,
+        ids: vec!["8389765519993909000".into()],
+    }));
+    assert!(!h.has_request("/fapi/v1/order?"), "{:?}", h.paths());
+    assert!(h.result(73).unwrap().is_err(), "{:?}", h.result(73));
+}
+
+#[test]
+fn review_a_a_lost_algo_order_triggered_on_the_stream_is_forgotten() {
+    let mut h = ready();
+    lose_usd_m_rows(&mut h);
+    h.message("/private/ws", r#"{"e":"ALGO_UPDATE","o":{"aid":2146760,"caid":"x","at":"CONDITIONAL","o":"STOP_MARKET","s":"BTCUSDT","S":"SELL","ps":"BOTH","f":"GTC","q":"0","X":"TRIGGERED","tp":"85000","p":"0","wt":"MARK_PRICE","R":false,"cp":true}}"#);
+    assert!(
+        h.engine.store().lost_order("2146760").is_none(),
+        "{:?}",
+        h.engine.store().lost_order("2146760")
+    );
+}
+
+#[test]
+fn usd_m_lost_limit_and_stop_rows_still_cancel_by_their_own_ids() {
+    let mut h = ready();
+    lose_usd_m_rows(&mut h);
+    h.event(Event::Command(Command::CancelOrders {
+        command: 71,
+        ids: vec!["8389765519993909000".into()],
+    }));
+    let cancel = h.take("/fapi/v1/order?");
+    assert_eq!(cancel.method, Method::Delete);
+    assert!(cancel.url.contains("symbol=BTCUSDT"), "{}", cancel.url);
+    assert!(
+        cancel.url.contains("orderId=8389765519993909000"),
+        "{}",
+        cancel.url
+    );
+    h.event(Event::Command(Command::CancelOrders {
+        command: 72,
+        ids: vec!["2146760".into()],
+    }));
+    let cancel = h.take("/fapi/v1/algoOrder");
+    assert_eq!(cancel.method, Method::Delete);
+    assert!(cancel.url.contains("algoId=2146760"), "{}", cancel.url);
+}
+
+#[test]
+fn review_b_a_lost_row_the_stream_reports_filled_is_not_cancelled_as_success() {
+    let mut h = ready();
+    for _ in 0..120 {
+        if h.has_request("/fapi/v1/openOrders") {
+            break;
+        }
+        h.advance(1_000.0);
+    }
+    h.respond("/fapi/v1/openOrders", 200, "[]");
+    h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
+    assert!(h.engine.store().order("8389765519993909000").is_none());
+    // The stream reports the dropped order filled while the store lists no row of it.
+    h.message("/private/ws", r#"{"e":"ORDER_TRADE_UPDATE","E":1579276756100,"T":1579276756100,"o":{"s":"BTCUSDT","c":"abc","S":"BUY","o":"LIMIT","f":"GTC","q":"0.004","p":"90000","ap":"90000","sp":"0","x":"TRADE","X":"FILLED","i":8389765519993909000,"l":"0.003","z":"0.004","L":"90000","T":1579276756100,"t":7,"b":"0","a":"0","m":true,"R":false,"wt":"CONTRACT_PRICE","ot":"LIMIT","ps":"BOTH","cp":false,"rp":"0"}}"#);
+    h.event(Event::Command(Command::CancelOrders {
+        command: 73,
+        ids: vec!["8389765519993909000".into()],
+    }));
+    if h.has_request("/fapi/v1/order?") {
+        let cancel = h.take("/fapi/v1/order?");
+        h.reply(
+            cancel.id,
+            400,
+            "",
+            r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+        );
+        panic!(
+            "a filled order's cancel reached the wire; -2011 reported {:?}",
+            h.result(73)
+        );
+    }
+}
+
+#[test]
+fn review_b_a_lost_algo_the_stream_reports_triggered_is_not_cancelled() {
+    let mut h = ready();
+    for _ in 0..120 {
+        if h.has_request("/fapi/v1/openOrders") {
+            break;
+        }
+        h.advance(1_000.0);
+    }
+    h.respond("/fapi/v1/openOrders", 200, "[]");
+    h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
+    assert!(h.engine.store().order("2146760").is_none());
+    h.message("/private/ws", r#"{"e":"ALGO_UPDATE","T":1750515742297,"E":1750515742303,"o":{"caid":"x","aid":2146760,"at":"CONDITIONAL","o":"STOP_MARKET","s":"BTCUSDT","S":"SELL","ps":"BOTH","f":"GTC","q":"0","X":"TRIGGERED","ai":"99","ap":"0","aq":"0","act":"0","tp":"85000","p":"0","V":"EXPIRE_MAKER","wt":"MARK_PRICE","pm":"NONE","cp":true,"pP":false,"R":false,"tt":0,"it":0,"rm":""}}"#);
+    h.event(Event::Command(Command::CancelOrders {
+        command: 74,
+        ids: vec!["2146760".into()],
+    }));
+    assert!(
+        !h.has_request("/fapi/v1/algoOrder"),
+        "a triggered algo's stale copy reached the wire"
+    );
+}
+
+#[test]
+fn review_a_a_lost_order_partly_filled_on_the_stream_stays_cancellable() {
+    let mut h = ready();
+    lose_usd_m_rows(&mut h);
+    h.message("/private/ws", r#"{"e":"ORDER_TRADE_UPDATE","E":1568879465651,"T":1568879465650,"o":{"s":"BTCUSDT","c":"abc","S":"BUY","o":"LIMIT","f":"GTC","q":"0.004","p":"90000","ap":"90000","sp":"0","x":"TRADE","X":"PARTIALLY_FILLED","i":8389765519993909000,"l":"0.001","z":"0.002","L":"90000","T":1568879465650,"t":2,"b":"0","a":"0","m":false,"R":false,"wt":"CONTRACT_PRICE","ot":"LIMIT","ps":"BOTH","cp":false,"rp":"0"}}"#);
+    let kept = h.engine.store().lost_order("8389765519993909000").cloned();
+    let kept = kept.expect("the open remainder stays cancellable");
+    assert_eq!(kept.filled, 0.002, "{kept:?}");
+    h.event(Event::Command(Command::CancelOrders {
+        command: 75,
+        ids: vec!["8389765519993909000".into()],
+    }));
+    let cancel = h.take("/fapi/v1/order?");
+    assert!(
+        cancel.url.contains("orderId=8389765519993909000"),
+        "{}",
+        cancel.url
+    );
+}
+
+#[test]
+fn review_b_d_a_partly_filled_lost_rows_cancel_answered_unknown_order_forgets_its_copy() {
+    let mut h = ready();
+    lose_usd_m_rows(&mut h);
+    h.message("/private/ws", r#"{"e":"ORDER_TRADE_UPDATE","E":1568879465651,"T":1568879465650,"o":{"s":"BTCUSDT","c":"abc","S":"BUY","o":"LIMIT","f":"GTC","q":"0.004","p":"90000","ap":"90000","sp":"0","x":"TRADE","X":"PARTIALLY_FILLED","i":8389765519993909000,"l":"0.001","z":"0.002","L":"90000","T":1568879465650,"t":2,"b":"0","a":"0","m":false,"R":false,"wt":"CONTRACT_PRICE","ot":"LIMIT","ps":"BOTH","cp":false,"rp":"0"}}"#);
+    // The final fill's frame is missed; the cancel finds the order gone.
+    h.event(Event::Command(Command::CancelOrders {
+        command: 76,
+        ids: vec!["8389765519993909000".into()],
+    }));
+    let cancel = h.take("/fapi/v1/order?");
+    h.reply(
+        cancel.id,
+        400,
+        "",
+        r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+    );
+    assert!(
+        h.result(76).is_some_and(|result| result.is_ok()),
+        "-2011 is reported as a cancel success"
+    );
+    let kept = h.engine.store().lost_order("8389765519993909000").cloned();
+    assert!(
+        kept.is_none(),
+        "-2011 answered, yet the copy stays cancellable: {kept:?}"
+    );
+}
+
+/// A released -1022 grants one resend; when its signature is then refused, the
+/// engine journal alone seals the placement Unknown and reports it exactly once.
+#[test]
+fn a_refused_resend_signature_after_a_signature_rejection_reports_unknown_once() {
+    let (venue, inner) = credentials().build();
+    let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut engine = safe_cex_engine::test_support::seeded_engine(venue);
+    engine
+        .set_signer(Some(std::sync::Arc::new(
+            safe_cex_engine::test_support::RefusingSigner {
+                inner,
+                refuse: refuse.clone(),
+            },
+        )))
+        .unwrap();
+    engine
+        .set_public_feed_policy(safe_cex_engine::PublicFeedPolicy::Direct)
+        .unwrap();
+    let mut h = Harness::from_engine(engine);
+    h.respond("/fapi/v1/exchangeInfo", 200, support::EXCHANGE_INFO);
+    h.respond("/fapi/v1/leverageBracket", 200, r#"[{"symbol":"BTCUSDT","brackets":[{"bracket":1,"initialLeverage":125,"notionalCap":50000}]}]"#);
+    let mut h = ready_from(h);
+    place(&mut h, 92, vec![limit(OrderSide::Buy, 1., 100.)]);
+    let write = h.take("/fapi/v1/order");
+    let before = h.events.len();
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.reply(
+        write.id,
+        400,
+        "",
+        r#"{"code":-1022,"msg":"Signature for this request is not valid."}"#,
+    );
+    assert!(
+        !h.has_request("/fapi/v1/order"),
+        "the resend was refused unsigned"
+    );
+    let error = &h
+        .failures
+        .iter()
+        .find(|(command, _)| *command == 92)
+        .expect("one terminal")
+        .1;
+    assert_eq!(
+        error.outcome,
+        Some(safe_cex_engine::Outcome::Unknown),
+        "{error:?}"
+    );
+    let events: Vec<_> = h.events[before..]
+        .iter()
+        .filter(|event| event.code == "order.outcome_unknown")
+        .collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let fields = &events[0].fields;
+    assert!(
+        fields.contains(&("request", write.id.0.to_string().into())),
+        "{fields:?}"
+    );
+    assert!(fields.contains(&("status", 400u16.into())), "{fields:?}");
+    h.advance(1_000.);
+    let later = h.events[before..]
+        .iter()
+        .filter(|event| event.code == "order.outcome_unknown")
+        .count();
+    assert_eq!(later, 1, "reported exactly once");
+}

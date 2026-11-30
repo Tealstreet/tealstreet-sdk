@@ -36,6 +36,8 @@ fn is_algo_command(id: CommandId) -> bool {
 
 /// Bound on settling chaser cancels before the scope is disposed anyway.
 const SHUTDOWN_DEADLINE_MS: u64 = 10_000;
+// An unanswered TWAP cancel is reported, naming its slices, before disposal.
+const _: () = assert!(safe_cex_algo_twap::CANCEL_BOUND_MS < SHUTDOWN_DEADLINE_MS);
 
 /// Run-then-submit rounds per host call: each round's completions may queue
 /// more commands; past this the rest wait for the next call.
@@ -174,11 +176,14 @@ impl Port {
 
 /// What the server's settle rebuilds from a done notice: the message (or the
 /// partial-batch JSON) and the outcome.
-/// The kind travels too: the chaser retries a cancel only on a transport kind.
+/// The kind travels too: the chaser retries a cancel only on a transport kind. So do
+/// the per-element results, from which a TWAP names only the slices left uncancelled.
 fn completion_error(error: &VenueError) -> VenueError {
     let mut settled = VenueError::new(error.legacy_text());
     settled.kind = error.kind;
     settled.outcome = error.outcome;
+    settled.partial = error.partial.clone();
+    settled.elements = error.elements.clone();
     settled
 }
 
@@ -493,15 +498,21 @@ impl Algos {
             );
         }
         self.twap.terminate_all();
-        let (book, scope, port, finished) = (
+        let (book, twap, scope, port, finished) = (
             self.book.clone(),
+            self.twap.clone(),
             self.scope.clone(),
             self.port.clone(),
             self.finished.clone(),
         );
         // Outside the scope: this task is what disposes it.
         drop(executor::spawn(async move {
-            if executor::timeout(SHUTDOWN_DEADLINE_MS, book.shutdown(&reason))
+            // The TWAPs' last slice placements and their limit-slice cancels too.
+            let settling = async {
+                book.shutdown(&reason).await;
+                twap.placements_settled().await;
+            };
+            if executor::timeout(SHUTDOWN_DEADLINE_MS, settling)
                 .await
                 .is_err()
             {

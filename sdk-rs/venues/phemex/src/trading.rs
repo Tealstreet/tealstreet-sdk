@@ -965,6 +965,9 @@ impl PhemexPerpetuals {
                         .get(&base)
                         .filter(|_| self.live_acknowledged(cx, &base))
                 })
+                // A row a snapshot dropped may still rest: its last row names its symbol.
+                .or_else(|| cx.store.lost_order(&base))
+                .or_else(|| cx.store.lost_order(&id))
                 .ok_or(
                     "Phemex cancel requires a cached order to resolve symbol and position side",
                 )?;
@@ -2776,6 +2779,23 @@ impl PhemexPerpetuals {
                 }
             }
             Err(error) => {
+                if !resolved
+                    && let (Some(command), Some(request_id)) =
+                        (request.command, request.released_request)
+                    && let Some(job) = self.trading.jobs.get(&command)
+                {
+                    let reporting = classified_http_error
+                        .clone()
+                        .unwrap_or_else(|| VenueError::new(error.clone()))
+                        .partial_ids(&job.ids);
+                    let event = crate::unknown_outcome::project(
+                        command,
+                        request_id,
+                        Some(response.status),
+                        &reporting,
+                    );
+                    cx.event(event.level, event.code, event.message, event.fields);
+                }
                 if let Some(error) = classified_http_error {
                     self.finish_failed_trade(cx, request, error, true);
                     return;
@@ -2884,8 +2904,16 @@ impl PhemexPerpetuals {
         for id in accepted {
             self.trading.acknowledged.remove(id);
         }
-        for id in finalized.keys() {
+        for (id, status) in finalized {
             self.account.terminal(id, cx.now);
+            // A lost row has no row to finish: its kept copy, and its legs', end instead.
+            if matches!(status, OrderStatus::Closed | OrderStatus::Canceled)
+                && cx.store.order(id).is_none()
+            {
+                let legs = [format!("{id}__stop_loss"), format!("{id}__take_profit")];
+                cx.store
+                    .forget_lost_orders(&[id.as_str(), legs[0].as_str(), legs[1].as_str()]);
+            }
         }
         for o in before {
             if native(&o.id).is_ok_and(|id| gone.contains(id)) {
@@ -3009,15 +3037,7 @@ impl PhemexPerpetuals {
                     "We couldn’t confirm this change. Check your open orders before trying again."
                         .into();
                 error.presents = true;
-                cx.event(
-                    Level::Warn,
-                    "order.outcome_unknown",
-                    &error.message,
-                    vec![
-                        ("command", (command as f64).into()),
-                        ("outcome", "unknown".into()),
-                    ],
-                );
+                // The response decoder reports this once with the closed projection.
             }
             if error.outcome == Some(safe_cex_engine::Outcome::Rejected) {
                 error.presents = true;

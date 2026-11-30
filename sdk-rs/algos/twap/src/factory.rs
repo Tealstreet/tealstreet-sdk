@@ -3,19 +3,22 @@
 //! become engine commands, chaser calls and wire replies.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use safe_cex_algos::{AlgoCx, AlgoFactory};
-use safe_cex_chaser::{ChaserBook, ChaserOptions, ClientIdMinter};
+use safe_cex_chaser::{ChaserBook, ChaserOptions, ClientIdMinter, cancels_lost_rows_by_symbol};
 use safe_cex_engine::engine::Command;
 use safe_cex_engine::error::{Outcome, VenueError};
-use safe_cex_engine::model::{OrderSide as EngineSide, PlaceOrderOpts};
+use safe_cex_engine::model::{
+    CancelOrderRef, OrderSide as EngineSide, OrderStatus, PlaceOrderOpts,
+};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::{
-    ChaserProgress, ChaserRequest, OrderKind, OrderSide, SliceFailure, TickerQuote, TwapBook,
-    TwapEffect, TwapEnv, TwapMarketView, TwapOptions, TwapOrderRequest, TwapOwner,
+    ChaserProgress, ChaserRequest, LimitSlice, OrderKind, OrderSide, SliceFailure, TickerQuote,
+    TwapBook, TwapEffect, TwapEnv, TwapMarketView, TwapOptions, TwapOrderRequest, TwapOwner,
 };
 
 /// The account's chaser runtime, as TWAP slices use it.
@@ -62,9 +65,14 @@ struct Inner {
     rescheduled: Notify,
     driver_started: Cell<bool>,
     client_ids: ClientIdMinter,
-    /// Slice placements awaiting their answer: each may yet land.
+    /// Slice placements awaiting their answer, each of which may yet land, and
+    /// slice cancels awaiting theirs: disposal waits for both.
     placing: Cell<usize>,
     placed: Notify,
+    /// The TWAPs a disposal or nuke ended, each with that shutdown's own window: their
+    /// slice cancels, even for a slice that lands later, expire when it closes,
+    /// [`crate::CANCEL_BOUND_MS`] in. A TWAP started afterwards is in no window.
+    shutdown: RefCell<HashMap<String, Rc<ShutdownWindow>>>,
     owner_provider: RefCell<Option<OwnerProvider>>,
 }
 
@@ -124,6 +132,7 @@ impl TwapFactory {
                 client_ids: ClientIdMinter::default(),
                 placing: Cell::new(0),
                 placed: Notify::new(),
+                shutdown: RefCell::new(HashMap::new()),
                 owner_provider: RefCell::new(None),
             }),
         }
@@ -171,6 +180,23 @@ impl TwapFactory {
     /// spawned. Chase slices are the chaser book's: await `ChaserBook::shutdown`
     /// before disposing the account scope.
     pub fn terminate_all(&self) {
+        let window = Rc::new(ShutdownWindow::default());
+        let closes = safe_cex_algos::executor::sleep_from_now(crate::CANCEL_BOUND_MS);
+        self.inner.cx.spawn({
+            let window = window.clone();
+            async move {
+                closes.await;
+                window.closed.set(true);
+                window.closing.notify_waiters();
+            }
+        });
+        let ids = self.inner.book.borrow().entry_ids();
+        let mut shutdown = self.inner.shutdown.borrow_mut();
+        shutdown.retain(|id, _| ids.contains(id));
+        for id in ids {
+            shutdown.insert(id, window.clone());
+        }
+        drop(shutdown);
         let effects = self.inner.book.borrow_mut().terminate_all();
         Inner::run(&self.inner, &self.inner.cx, effects);
         self.inner.rescheduled.notify_one();
@@ -332,11 +358,20 @@ impl Inner {
             return false;
         };
         let had_rows = inner.book.borrow().ids().next().is_some();
+        let resting = inner.book.borrow().resting_slices();
         if !inner.book.borrow_mut().rebind_owner(Some(owner)) {
             return false;
         }
         if had_rows {
-            report(cx, "TWAPs stopped because the account connection changed");
+            // Another owner's writes are not ours to make: name its slices instead.
+            let mut message = "TWAPs stopped because the account connection changed".to_owned();
+            for (symbol, side, slices) in &resting {
+                message.push_str(&format!(
+                    ". TWAP {symbol}'s limit orders are still open: {}",
+                    crate::describe_slices(*side, slices)
+                ));
+            }
+            report(cx, &message);
         }
         cx.port.emit("twap:stateUpdate", "{}".into());
         inner.rescheduled.notify_one();
@@ -360,9 +395,23 @@ impl Inner {
 
     fn ensure_driver(inner: &Rc<Self>, cx: &AlgoCx) {
         if inner.driver_started.replace(true) {
+            // A restore after the driver started may hold slices that already ended.
+            Self::observe_slices(inner, cx);
             inner.rescheduled.notify_one();
             return;
         }
+        // Subscribed now, before any slice can fill, so no order frame is missed; a
+        // restored TWAP's slices may already show ended.
+        let mut changes = cx.port.subscribe();
+        Self::observe_slices(inner, cx);
+        let (watcher, watch_cx) = (inner.clone(), cx.clone());
+        cx.spawn(async move {
+            while let Some(change) = changes.recv().await {
+                if change.orders || !change.fills.is_empty() {
+                    Self::observe_slices(&watcher, &watch_cx);
+                }
+            }
+        });
         let (inner, cx) = (inner.clone(), cx.clone());
         cx.clone().spawn(async move {
             loop {
@@ -383,6 +432,30 @@ impl Inner {
                 }
             }
         });
+    }
+
+    /// A frame applied: forget every slice order the store now shows filled or cancelled.
+    /// Status, not summed fills: fill amounts are not in slice units on every venue, and
+    /// a wrong sum would leave a live slice unmanaged. A snapshot may later drop the row.
+    fn observe_slices(inner: &Rc<Self>, cx: &AlgoCx) {
+        let ended: Vec<String> = {
+            let store = cx.port.store();
+            inner
+                .book
+                .borrow()
+                .limit_order_ids()
+                .into_iter()
+                .filter(|id| store.order(id).is_some_and(ended))
+                .collect()
+        };
+        if ended.is_empty() {
+            return;
+        }
+        let effects = inner
+            .book
+            .borrow_mut()
+            .forget_ended_orders(|id| ended.iter().any(|ended| ended == id));
+        Self::run(inner, cx, effects);
     }
 
     /// The timer for `due_at` fired, so the book sees at least that time.
@@ -406,8 +479,29 @@ impl Inner {
 
     fn run(inner: &Rc<Self>, cx: &AlgoCx, effects: Vec<TwapEffect>) -> bool {
         let mut dispatched = false;
-        for effect in effects {
-            if Self::refresh_owner(inner, cx) {
+        // Compared, not only refreshed: a nested run may have seen and reported the change.
+        let owner = inner.owner_snapshot();
+        let mut effects = effects.into_iter();
+        while let Some(effect) = effects.next() {
+            if Self::refresh_owner(inner, cx) | (inner.owner_snapshot() != owner) {
+                // Not ours to cancel under the new owner: name the slices instead.
+                for effect in std::iter::once(effect).chain(effects) {
+                    if let TwapEffect::CancelSlices {
+                        symbol,
+                        side,
+                        slices,
+                        ..
+                    } = effect
+                    {
+                        report(
+                            cx,
+                            &format!(
+                                "TWAP {symbol}’s limit orders are still open: {}.",
+                                crate::describe_slices(side, &slices)
+                            ),
+                        );
+                    }
+                }
                 return dispatched;
             }
             match effect {
@@ -443,6 +537,12 @@ impl Inner {
                         Self::place(inner, cx, twap_id, settle_token, element_index, &request);
                 }
                 TwapEffect::RemoveChaser { chaser_id, .. } => inner.chasers.remove(cx, &chaser_id),
+                TwapEffect::CancelSlices {
+                    twap_id,
+                    symbol,
+                    side,
+                    slices,
+                } => Self::cancel_slices(inner, cx, &twap_id, &symbol, side, slices),
                 TwapEffect::Log { message } => report(cx, &message),
                 TwapEffect::StateUpdate { data } => {
                     cx.port.emit("twap:stateUpdate", data.to_string())
@@ -492,13 +592,14 @@ impl Inner {
         let owner = inner.owner_snapshot();
         let future = cx.port.command(command);
         inner.placing.set(inner.placing.get() + 1);
-        let (inner, task_cx) = (inner.clone(), cx.clone());
+        let (inner, task_cx, request) = (inner.clone(), cx.clone(), request.clone());
         cx.spawn(async move {
             let outcome = placement_outcome(future.await);
             inner.placing.set(inner.placing.get() - 1);
             inner.placed.notify_waiters();
             if owner != inner.owner_snapshot() {
                 Self::refresh_owner(&inner, &task_cx);
+                report_orphaned_limit(&task_cx, &request, &outcome);
                 return;
             }
             match (settle_token, outcome) {
@@ -509,6 +610,121 @@ impl Inner {
             }
         });
         true
+    }
+
+    /// Cancel every slice not known to have ended. Rows the store lists go in one cancel in
+    /// the venue's form; a lost row goes alone, by symbol, because a by-id cancel naming it
+    /// is refused whole (Binance, Bybit, Hyperliquid, OKX) and would strand the rest. No
+    /// refusal proves an order gone (a venue's not-found code is `Satisfied(Cancel)` and
+    /// succeeds), so every order left uncancelled is told, per element. Bounded; never resent.
+    fn cancel_slices(
+        inner: &Rc<Self>,
+        cx: &AlgoCx,
+        twap_id: &str,
+        symbol: &str,
+        side: OrderSide,
+        slices: Vec<LimitSlice>,
+    ) {
+        let (mut listed, mut lost) = (Vec::new(), Vec::new());
+        {
+            let store = cx.port.store();
+            for slice in &slices {
+                for id in &slice.order_ids {
+                    let row = LimitSlice {
+                        order_ids: vec![id.clone()],
+                        ..slice.clone()
+                    };
+                    match store.order(id) {
+                        Some(order) if ended(order) => {}
+                        Some(_) => listed.push(row),
+                        None => lost.push(row),
+                    }
+                }
+            }
+        }
+        let capabilities = cx.port.capabilities();
+        let lost_by_symbol = cancels_lost_rows_by_symbol(&cx.port.store().venue);
+        for (sent, is_lost) in [(listed, false), (lost, true)] {
+            if sent.is_empty() {
+                continue;
+            }
+            let by_symbol = is_lost && lost_by_symbol;
+            let orders = sent
+                .iter()
+                .flat_map(|slice| &slice.order_ids)
+                .map(|id| CancelOrderRef {
+                    id: id.clone(),
+                    symbol: symbol.to_owned(),
+                })
+                .collect();
+            let command = cx.port.next_command_id();
+            let command = if by_symbol {
+                Command::CancelOrdersWithSymbols { command, orders }
+            } else {
+                safe_cex_algos::cancel_command(&capabilities, command, orders)
+            };
+            let shutdown = inner.shutdown.borrow().get(twap_id).cloned();
+            let answer = before_closing(shutdown, cx.port.command(command));
+            Self::send_cancel(inner, cx, symbol, side, sent, answer, is_lost);
+        }
+    }
+
+    /// A lost row's refusal is unconfirmed, never a definite failure: only the venue saw it.
+    fn send_cancel(
+        inner: &Rc<Self>,
+        cx: &AlgoCx,
+        symbol: &str,
+        side: OrderSide,
+        sent: Vec<LimitSlice>,
+        answer: impl Future<Output = Option<Result<String, VenueError>>> + 'static,
+        lost: bool,
+    ) {
+        inner.placing.set(inner.placing.get() + 1);
+        let (inner, task_cx, symbol) = (inner.clone(), cx.clone(), symbol.to_owned());
+        cx.spawn(async move {
+            let result = safe_cex_algos::executor::timeout(crate::CANCEL_BOUND_MS, answer)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| {
+                        Err(VenueError::new("The cancel got no answer").outcome(Outcome::Unknown))
+                    });
+            inner.placing.set(inner.placing.get() - 1);
+            inner.placed.notify_waiters();
+            let Err(error) = result else {
+                return;
+            };
+            let (mut refused, mut unknown) = uncancelled(&error, sent);
+            // Seen ending while its cancel was out: nothing is left to tell.
+            {
+                let store = task_cx.port.store();
+                let open = |slice: &LimitSlice| !store.order(&slice.order_ids[0]).is_some_and(ended);
+                refused.retain(open);
+                unknown.retain(open);
+            }
+            if lost {
+                unknown.append(&mut refused);
+            }
+            if !refused.is_empty() {
+                report(
+                    &task_cx,
+                    &format!(
+                        "TWAP {symbol} couldn’t cancel its limit orders: {}. {}",
+                        crate::describe_slices(side, &refused),
+                        error.message
+                    ),
+                );
+            }
+            if !unknown.is_empty() {
+                report(
+                    &task_cx,
+                    &format!(
+                        "We couldn’t confirm TWAP {symbol}’s limit orders were cancelled: {}. Check your open orders before trying again.",
+                        crate::describe_slices(side, &unknown)
+                    ),
+                );
+            }
+        });
     }
 
     fn settled(
@@ -527,6 +743,8 @@ impl Inner {
                 .placement_settled(twap_id, token, outcome, &mut *env)
         };
         Self::run(inner, cx, effects);
+        // Its fill frame may have come before this answer, while the id was unknown.
+        Self::observe_slices(inner, cx);
         inner.rescheduled.notify_one();
     }
 }
@@ -698,6 +916,120 @@ impl TwapChasers for Rc<ChaserBook> {
     fn remove(&self, _cx: &AlgoCx, chaser_id: &str) {
         ChaserBook::remove(self, chaser_id);
     }
+}
+
+/// `answer`, or `None` once its TWAP's shutdown window closes first.
+async fn before_closing<T>(
+    shutdown: Option<Rc<ShutdownWindow>>,
+    answer: impl Future<Output = T>,
+) -> Option<T> {
+    let closed = async {
+        match shutdown {
+            Some(window) => window.closed().await,
+            None => std::future::pending().await,
+        }
+    };
+    let (mut answer, mut closed) = (std::pin::pin!(answer), std::pin::pin!(closed));
+    std::future::poll_fn(|poll_cx| {
+        if let std::task::Poll::Ready(result) = answer.as_mut().poll(poll_cx) {
+            return std::task::Poll::Ready(Some(result));
+        }
+        closed.as_mut().poll(poll_cx).map(|()| None)
+    })
+    .await
+}
+
+/// Disposal's or a nuke's window for slice cancels to answer before the host disposes.
+#[derive(Default)]
+struct ShutdownWindow {
+    closed: Cell<bool>,
+    closing: Notify,
+}
+
+impl ShutdownWindow {
+    async fn closed(&self) {
+        while !self.closed.get() {
+            self.closing.notified().await;
+        }
+    }
+}
+
+/// Filled or cancelled: a slice order nothing is left to do for.
+fn ended(order: &safe_cex_engine::model::Order) -> bool {
+    matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+}
+
+/// The orders, one per slice row in the order sent, that a failed cancel did not
+/// cancel: refused, or not known either way. An element row decides its own order;
+/// without one the aggregate does.
+fn uncancelled(error: &VenueError, sent: Vec<LimitSlice>) -> (Vec<LimitSlice>, Vec<LimitSlice>) {
+    use safe_cex_engine::write_plan::ElementResult;
+    let rows = error.elements.as_deref();
+    let (mut refused, mut unknown) = (Vec::new(), Vec::new());
+    for (index, slice) in sent.into_iter().enumerate() {
+        let row = rows.and_then(|rows| rows.iter().find(|row| row.element.index == index));
+        match row.map(|row| &row.result) {
+            Some(ElementResult::Placed { .. } | ElementResult::Applied { .. }) => {}
+            Some(ElementResult::NotSent { error: Some(error) })
+                if crate::has_unknown_outcome(error) =>
+            {
+                unknown.push(slice)
+            }
+            Some(ElementResult::NotSent { .. }) => refused.push(slice),
+            Some(ElementResult::Unknown { .. }) => unknown.push(slice),
+            None if crate::known_refusal(error) => refused.push(slice),
+            None => unknown.push(slice),
+        }
+    }
+    (refused, unknown)
+}
+
+/// A limit slice that answered after the account connection changed belongs to no
+/// TWAP and may not be cancelled under the new owner: name it, or say it is unknown.
+fn report_orphaned_limit(
+    cx: &AlgoCx,
+    request: &TwapOrderRequest,
+    outcome: &Result<Vec<String>, SliceFailure>,
+) {
+    let (OrderKind::Limit, Some(price)) = (request.kind, request.price) else {
+        return;
+    };
+    let ids = match outcome {
+        Ok(ids) => ids.clone(),
+        Err(failure) => crate::retained_order_ids(failure),
+    };
+    let symbol = &request.symbol;
+    let unresolved = outcome
+        .as_ref()
+        .is_err_and(|failure| !crate::known_refusal(failure));
+    let message = if !ids.is_empty() {
+        let slice = LimitSlice {
+            order_ids: ids,
+            price,
+            size: request.amount,
+        };
+        let rest = if unresolved {
+            " The rest of it couldn’t be confirmed. Check your open orders before trying again."
+        } else {
+            ""
+        };
+        format!(
+            "TWAP {symbol}’s limit order placed as the account connection changed is still open: {}.{rest}",
+            crate::describe_slices(request.side, &[slice])
+        )
+    } else if unresolved {
+        format!(
+            "We couldn’t confirm whether TWAP {symbol}’s {} {} limit order at {price} was placed as the account connection changed. Check your open orders before trying again.",
+            match request.side {
+                OrderSide::Buy => "buy",
+                OrderSide::Sell => "sell",
+            },
+            request.amount
+        )
+    } else {
+        return;
+    };
+    report(cx, &message);
 }
 
 /// A TWAP error the user must see: the `error` op is what the web toasts.

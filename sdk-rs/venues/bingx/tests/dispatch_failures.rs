@@ -34,6 +34,7 @@ struct Harness {
     timers: Vec<(safe_cex_engine::TimerId, f64)>,
     now: f64,
     progress: Vec<safe_cex_engine::model::OrderIdentityReceipt>,
+    unknown_events: Vec<safe_cex_engine::LogEvent>,
 }
 impl Harness {
     fn new() -> Self {
@@ -67,6 +68,7 @@ impl Harness {
             timers: vec![],
             now: 1_000.,
             progress: vec![],
+            unknown_events: vec![],
         }
     }
     fn event(&mut self, event: Event<'_>) {
@@ -135,6 +137,9 @@ impl Harness {
                 }
                 Action::Notice(Notice::AccountAuth { .. }) => {
                     panic!("provider refusal is not venue auth evidence")
+                }
+                Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
+                    self.unknown_events.push(event)
                 }
                 _ => (),
             }
@@ -318,6 +323,26 @@ fn assert_unsent_write_refusal(error: &VenueError) {
         safe_cex_engine::write_plan::ElementResult::NotSent { error: Some(error) }
         if error.as_ref() == &expected));
     assert_eq!(actual, expected);
+}
+/// Only the journal makes this placement Unknown; the engine reports it once,
+/// naming the released write and its reply status.
+#[test]
+fn signature_retry_provider_refusal_reports_the_released_write_once() {
+    let mut h = Harness::new();
+    h.place(1);
+    h.release();
+    let released = h.http[0].id;
+    h.reply(r#"{"code":100001,"msg":"Signature verification failed"}"#);
+    assert!(h.unknown_events.is_empty());
+    h.refuse(SignError::Refused);
+    assert_eq!(h.error().outcome, Some(Outcome::Unknown));
+    assert_eq!(h.unknown_events.len(), 1, "{:?}", h.unknown_events);
+    let fields = &h.unknown_events[0].fields;
+    assert!(
+        fields.contains(&("request", released.0.to_string().into())),
+        "{fields:?}"
+    );
+    assert!(fields.contains(&("status", 200u16.into())), "{fields:?}");
 }
 #[test]
 fn signature_retry_provider_refusal_keeps_prior_sent_unknown() {

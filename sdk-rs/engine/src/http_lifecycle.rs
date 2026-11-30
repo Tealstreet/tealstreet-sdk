@@ -2893,6 +2893,10 @@ impl<V: Venue> Engine<V> {
                 .expect("active capture has a managed request")
                 .delivery();
             self.io.core.request_contexts.enter_delivery(&delivery);
+            self.io
+                .core
+                .request_contexts
+                .note_response_status(&delivery, response.status);
             #[cfg(feature = "http-plans")]
             {
                 self.io.core.http_history_failure = None;
@@ -2909,12 +2913,10 @@ impl<V: Venue> Engine<V> {
                     },
                 );
                 if recorded.is_ok() {
-                    if self.io.core.unknown_outcome_telemetry.is_some() {
-                        self.io
-                            .core
-                            .request_contexts
-                            .remember_engine_unknown(&delivery, Some(response.status));
-                    }
+                    self.io
+                        .core
+                        .request_contexts
+                        .remember_engine_unknown(&delivery, Some(response.status));
                     self.venue.observe_unproven_http_response(
                         now,
                         self.io.core.protocol_clock.at(now),

@@ -560,12 +560,62 @@ non-signing tab that missed an algo's end reported it as lost. Both ends are
 kept as unheard, replayed with `replayed: true`, and survive a dispose like
 chase ends. Correlated `callMethod:done` replies stay on the signing socket.
 
+Unheard outcomes last 30 minutes from when they happened (`UNHEARD_TTL`; a replay
+never extends it): iOS suspends the mobile app for minutes, and a woken app that
+misses its chase's end reads it as lost. Each account keeps at most 32, oldest
+dropped; at 4096 across the box an account replaces its own oldest instead of
+growing (at most one over per account), and any insert first gives back the places
+of expired outcomes on the box. Delivery is per device: the init `instanceId`
+across its sockets, else the bare socket. An outcome stays owed to every device it
+was sent to, plus each registration that held the account within the TTL (one
+record per device, marked held every 60 s while it holds), until that device
+proves it; one device's proof never cancels another's. Only a Pong echoing a
+keepalive Ping written after the frame proves it (`out::Delivery`); no other
+inbound frame does. `Joined` carries the joining socket's own outbox and queue, so
+a replay reaches the joiner, not whoever signs. Debts not held by a named device are
+kept apart (the invariant is spelled out at `algos::Unheard`). Nobody holding the
+account, with no bare client gone recently, leaves one any joiner may take and
+then settle by its own proof. Bare clients (no `instanceId`) cannot be told apart,
+so a bare debt (one told and gone, or one that left within the 30 min before the
+end) is settled by no one and holds the entry to its expiry: bare clients may
+receive an end more than once within 30 min, never zero times. An outcome names at
+most 256 owed devices (`OWED_DEVICES`); past that the oldest device already sent it
+is evicted, and the eviction holds the entry to its expiry too, as does any
+`Devices` cap dropping a record or a bare departure within the TTL, or within the
+TTL after a socket whose record a cap dropped was last seen holding. The departure
+record costs about 1 KB per account (64 instants), bounded by the TTL. Entries are freed with the algo host; a
+dispose or router fence moves the still-owed ones into the next init's notice.
+Replay is in memory: a box restart or drain loses it, as does a lease that moves the
+account to another box. NX never re-places orders on a repeated end (attached TP/SL
+is keyed by the chase's `clientId`), but a repeat can repeat a toast. NX mints
+a new `instanceId` per worker, so a reloaded tab is a new device and is replayed
+an end it already proved while another device still owes it; the safe-cex
+`AlgoControlWatch` remembers each chase end a tab heard in its sessionStorage,
+keyed by venue and account (`tabSeenEnds`; chase ids repeat across accounts), and
+never re-toasts it. An account remembers at most 64 devices (`KNOWN_DEVICES`): a
+bare socket only while it holds the account, a registration 30 min past when it
+last held it; bare sockets are evicted before any registration, then the
+oldest-held. Each outcome remembers up to 256 devices that proved it
+(`HEARD_DEVICES`); past that the oldest proof is dropped and that device can be
+told again, a duplicate, never a loss. A device's debt outlives its record,
+so 64 reloads while a phone sleeps evict the phone's record but the reloads that
+never proved an end keep it owed; an end after that eviction is not owed to the
+phone. Expected duplicate: while an end is still owed to anyone, every device that
+has not proved it is replayed it on joining, so a fresh tab or browser within the
+30 min shows "while you were away" for an end the user already saw elsewhere.
+
 `twap:complete` (`{id, end: "completed" | "stopped", ordersExecuted,
 ordersCount}`) is `TwapEffect::Ended`: every slice handed off, or the user's
 `twap:stop`. No completed TWAP is ever listed in `activeTWAPs`, so without it a
 page reads a normal finish as a lost TWAP (AGT-58). A halt on an unknown outcome
 (`twap:outcome` tells it) and an account disposal (`terminate_all`) send none:
 a disposal must never read as a normal end.
+With "Limit orders" slices, `completed` arrives one slice interval after the
+last slice's placement settles, once cancels for its unfilled slices have been
+requested. The stated duration is the target: a late placement answer delays
+completion by the same amount, and if every slice fills first it completes then. It does not prove none still rests: those cancels settle
+afterwards, and a failed one is reported on its own (`algos/twap/README.md` →
+"Limit slices end with their TWAP").
 
 ## Classified admission refusals
 
