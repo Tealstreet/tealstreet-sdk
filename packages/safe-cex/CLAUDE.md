@@ -1927,6 +1927,12 @@ demotes or escalates on that tag (TEALSTREET-NEXT-EGZ; NX #10534); safe-cex neve
 the report. **Never infer a read from a missing write command**: PAGE_MARKETS_MISSING and
 the startup write wait are timeout/notSent refusals with no command and stay untagged.
 
+**An edit or cancel of an order the venue says is already filled or cancelled carries
+`cause_code: ORDER_GONE`** (engine `ErrorCause::OrderGone`, set through
+`Fact::order_gone`, TEALSTREET-NEXT-ENQ). Only a proven refusal carries it: the write
+changed nothing, so the host sink may report it as a warning. The toast and the
+rejection are unchanged, and an Unknown outcome never carries it.
+
 **A rate-limited candle read is not reported at all** (TEALSTREET-NEXT-ECD): a `fetchCandles`
 failure classified `rateLimited` rejects to its caller, is marked reported and leaves one
 `candle read rate limited` warning breadcrumb. The caller owns the pacing (the venue's local

@@ -394,6 +394,15 @@ impl Fact {
         self
     }
 
+    /// Passive: the venue named the target order already filled or cancelled. Marks
+    /// only a proven refusal; an unproven reply keeps reporting as uncertain.
+    pub fn order_gone(mut self) -> Self {
+        if self.verdict.is_refusal() {
+            self.error.cause_code = Some(crate::error::ErrorCause::OrderGone);
+        }
+        self
+    }
+
     pub(crate) fn for_attempt(mut self, attempt: crate::RequestId) -> Self {
         self.attempt = Some(attempt);
         self
@@ -403,6 +412,9 @@ impl Fact {
     pub fn unproven(mut self) -> Self {
         self.verdict = Verdict::Unknown(self.verdict.kind());
         self.error.outcome = Some(Outcome::Unknown);
+        if self.error.cause_code == Some(crate::error::ErrorCause::OrderGone) {
+            self.error.cause_code = None;
+        }
         self
     }
 }

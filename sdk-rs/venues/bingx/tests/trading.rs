@@ -3766,6 +3766,12 @@ fn missing_order_edits_never_place_without_cancel_proof() {
             );
             assert_ne!(error.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
             assert_eq!(error.protection, None);
+            // Only a proven refusal is an expected one (TEALSTREET-NEXT-ENQ).
+            assert_eq!(
+                error.cause_code == Some(safe_cex_engine::error::ErrorCause::OrderGone),
+                error.outcome == Some(safe_cex_engine::Outcome::Rejected),
+                "shape {shape}: {error:?}"
+            );
             assert_eq!(h.engine.store().order(&original.id), Some(&original));
         }
     }
@@ -3780,6 +3786,7 @@ fn missing_order_text_on_placement_keeps_the_generic_parameter_classification() 
         h.failures[0].kind,
         Some(safe_cex_engine::ErrorKind::InvalidInput)
     );
+    assert_eq!(h.failures[0].cause_code, None);
     assert_eq!(
         h.failures[0].outcome,
         Some(safe_cex_engine::Outcome::Rejected)

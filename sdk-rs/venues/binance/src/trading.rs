@@ -35,6 +35,7 @@ const BROKER_PREFIX: &str = "x-s3vFFRQp";
 /// Errors callers handle themselves; they are not shown to the user.
 const SILENT_CODES: [i64; 4] = [-2011, -2013, -4059, -5022];
 const UNKNOWN_ORDER: i64 = -2011;
+const NO_SUCH_ORDER: i64 = -2013;
 const UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
 
@@ -1495,9 +1496,13 @@ impl BinanceFutures {
                         ..VenueError::new(told.clone())
                     });
                 }
-                let Ok(fact) = cx.classify_write(&context, &BINANCE, native.as_ref(), &told) else {
+                let Ok(mut fact) = cx.classify_write(&context, &BINANCE, native.as_ref(), &told)
+                else {
                     return;
                 };
+                if matches!(code, UNKNOWN_ORDER | NO_SUCH_ORDER) && gone.is_none() {
+                    fact = fact.order_gone();
+                }
                 native_fact = Some(if unproven { fact.unproven() } else { fact });
             }
             if let Some(job) = self.trading.jobs.get_mut(&command)

@@ -3586,7 +3586,16 @@ impl BitgetFutures {
                         Some(code) => error.venue_code(code.to_string()),
                         None => error,
                     };
-                    error.outcome(Outcome::Rejected)
+                    let error = error.outcome(Outcome::Rejected);
+                    // An edit's cancel refused with 25204: the order already filled or was cancelled.
+                    if is_replacing
+                        && matches!(request.call.effect, Effect::Cancel { .. })
+                        && reply.code.0 == Some(25204.0)
+                    {
+                        error.cause_code(safe_cex_engine::error::ErrorCause::OrderGone)
+                    } else {
+                        error
+                    }
                 }
                 // Explicit per-order refusals in a 2xx answer, without a documented code table.
                 Ok(reply) if status == 200 && reply.code.0 == Some(0.0) => VenueError::new(message),

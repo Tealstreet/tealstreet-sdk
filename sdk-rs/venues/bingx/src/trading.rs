@@ -1117,11 +1117,11 @@ impl Trading {
                         Verdict::Refused(_) | Verdict::RefusedResend(_)
                     )
             });
-            if let Some(note) = self
+            let partial_note = self
                 .jobs
                 .get(&request.command)
-                .and_then(|run| partial_failure_note(run, &request, !venue_refused))
-            {
+                .and_then(|run| partial_failure_note(run, &request, !venue_refused));
+            if let Some(note) = &partial_note {
                 message = format!("{note}: {message}");
             }
             if canceled
@@ -1181,6 +1181,11 @@ impl Trading {
                     && (!absent || decoded.is_err()))
             {
                 fact.unproven().with_order_ids(&evidence)
+            } else if missing_order
+                && partial_note.is_none()
+                && !matches!(call, Call::Replace { .. })
+            {
+                fact.order_gone()
             } else {
                 fact
             };

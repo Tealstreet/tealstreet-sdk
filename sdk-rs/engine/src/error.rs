@@ -91,10 +91,13 @@ pub struct BuilderAuthorization {
     pub authorized_raw: Option<u32>,
 }
 
-/// Closed history failure classifications; no raw venue text enters this field.
+/// Closed failure classifications; no raw venue text enters this field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCause {
+    /// The venue says the target order was already filled or cancelled, and this
+    /// write changed nothing: an expected refusal, never set on an Unknown outcome.
+    OrderGone,
     HistoryRateLimited,
     HistoryAuthInvalid,
     HistoryAuthPermission,

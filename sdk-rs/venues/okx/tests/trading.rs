@@ -853,6 +853,44 @@ fn terminal_ws_status_survives_a_late_amend_error() {
 }
 
 #[test]
+fn an_amend_of_an_order_already_gone_is_an_expected_refusal() {
+    use safe_cex_engine::model::*;
+    let mut e = trading_engine();
+    e.store_mut().upsert_order(stored("91", OrderType::Limit));
+    e.handle(
+        5.0,
+        Event::Command(Command::AmendOrder {
+            command: 2,
+            id: "91".into(),
+            price: Some(37000.0),
+            amount: None,
+        }),
+    );
+    let out = prepared(&mut e, 5.0);
+    // docs-v5 "Error Code": 51503 "Your order has already been filled or canceled."
+    reply(
+        &mut e,
+        http(&out),
+        r#"{"code":"1","msg":"","data":[{"ordId":"91","sCode":"51503","sMsg":"Your order has already been filled or canceled."}]}"#,
+        6.0,
+    );
+    let out = prepared(&mut e, 6.0);
+    let error = out
+        .iter()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandFailed { command: 2, error }) => Some(error),
+            _ => None,
+        })
+        .expect("a failed amend");
+    // TEALSTREET-NEXT-ENQ: refused, nothing changed, reported with its closed cause.
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::error::ErrorCause::OrderGone)
+    );
+}
+
+#[test]
 fn conditional_amend_keeps_limit_execution_price_and_trigger_source() {
     use safe_cex_engine::model::*;
     let mut e = trading_engine();

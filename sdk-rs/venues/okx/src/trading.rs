@@ -5,6 +5,7 @@ use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Released, Row, SatisfiedIntent, Verdict,
     WriteFact,
 };
+use safe_cex_engine::error::ErrorCause;
 use safe_cex_engine::log::Level;
 use safe_cex_engine::model::*;
 use safe_cex_engine::request_context::plan::{SerialCall, SerialPolicy, Slot};
@@ -2240,6 +2241,11 @@ impl Okx {
                     || (matches!(a.s_code, "" | "0")
                         && (!a.ord_id.is_empty() || !a.algo_id.is_empty()))
             });
+        // 51503 ("already filled or canceled") refusing an amend that changed nothing yet.
+        let order_gone = definitive
+            && !job.effective
+            && step.path == "/api/v5/trade/amend-order"
+            && first_code == Some("51503");
         let errors: Vec<_> = failed
             .map(|a| format!("{} (code {})", a.s_msg, a.s_code))
             .collect();
@@ -2373,6 +2379,9 @@ impl Okx {
                     response.status,
                 ))
             };
+            if order_gone {
+                error.cause_code = Some(ErrorCause::OrderGone);
+            }
             if step.cancels() {
                 error.elements = Some(Box::new(cancel_outcomes(&response, &acks, &requested)));
             }
@@ -2384,11 +2393,14 @@ impl Okx {
         }
         if !errors.is_empty() {
             if !continue_cancel_errors {
-                let error = refused(rejection(
+                let mut error = refused(rejection(
                     errors.join_with("; "),
                     first_code,
                     response.status,
                 ));
+                if order_gone {
+                    error.cause_code = Some(ErrorCause::OrderGone);
+                }
                 return self.end(cx, request.command, Some(&request), error, false);
             }
             for error in errors {
@@ -2500,8 +2512,19 @@ impl Okx {
                 return;
             }
         }
-        let error = rejection(message, code, status);
+        let mut error = rejection(message, code, status);
         if matches!(verdict, Ok(Verdict::Refused(_) | Verdict::RefusedResend(_))) {
+            // 51503 ("already filled or canceled") refusing an amend that changed nothing.
+            if code == Some("51503")
+                && request.path == "/api/v5/trade/amend-order"
+                && self
+                    .trading
+                    .jobs
+                    .get(&request.command)
+                    .is_some_and(|job| !job.effective)
+            {
+                error.cause_code = Some(ErrorCause::OrderGone);
+            }
             self.end(cx, request.command, Some(&request), error, false);
         } else {
             let error = error.outcome(Outcome::Unknown);
