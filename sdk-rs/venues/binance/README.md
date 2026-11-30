@@ -139,9 +139,20 @@ Other venues retain their existing fill-read windows.
 
 `CancelOrdersWithSymbols` plans from the store's row or kept lost copy
 (`Store::lost_order`). For an id with neither (AGT-394), it plans a limit stand-in
-on the named symbol. That stand-in cancels on the order endpoint by our client id
-on Spot and PM, or by Binance's numeric order id on USD-M, COIN-M and Options.
-An unknown market, or an id in the wrong form, is refused NotSent.
+on the named symbol, but only for a command carrying `own_orders`: the chaser or a
+TWAP naming an order it placed, so the symbol is proven. Any other caller's rowless
+id is refused NotSent (TEAL-23): -2011 on a wrong symbol would read as cancelled
+while the order rests on its real one. The wire never sets `own_orders`.
+
+The stand-in cancels on the order endpoint by our client id on Spot and PM, or by
+Binance's numeric order id (a positive integer) on USD-M, COIN-M and Options. An
+unknown market, or an id in the wrong form, is refused NotSent. `placement_acks`
+holds only `CancelOrders` and `AmendOrder`, so a stand-in for an acknowledged
+placement whose row has not arrived goes at once, planned as the row would plan it.
+
 A validated cancel ack proves the stand-in cancelled. A -2011 answer means no such
-order is open, filled or cancelled. It is answered as it is for a listed row, and
-no row is marked or invented. The chaser then reads the venue's fills.
+order is open, filled or cancelled. It is answered as it is for a listed row, and no
+store row is invented. On USD-M and COIN-M the stand-in carries the numeric id, so
+-2011 records the same native evidence as for a listed row (`note_unknown_cancels`:
+the id counts as gone until later snapshots keep listing it); Spot and PM record
+none. The chaser then reads the venue's fills.
