@@ -115,6 +115,13 @@ action needs a visible outcome. When every row is below its minimum, the engine
 refuses the command before it reaches Bitget (`engine/src/order_minimum.rs`).
 These rules add no whole-plan sizing gate or tail rebalancing.
 
+`CancelOrdersWithSymbols` cancels an id the store holds no row for only when the
+command carries `own_orders`: the chaser or a TWAP naming an order it placed, so
+the symbol is proven. Any other caller's rowless id is refused NotSent before
+sending (TEAL-25): a Classic batch cancel answering 24056 (not existed) on a wrong
+symbol would count as done while the order rests on its real one. A listed row's
+own symbol routes its cancel.
+
 Classic entry presets expose no documented trigger selector; their default is
 UNPROVEN without a DEMO capture. Explicit selections refuse before send, and
 preset children retain only their returned `fill_price` / `mark_price` reference.
