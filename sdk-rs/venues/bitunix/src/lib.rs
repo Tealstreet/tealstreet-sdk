@@ -486,6 +486,9 @@ fn candle(k: &Kline, rest: bool) -> Candle {
     }
 }
 impl Venue for BitunixFutures {
+    fn display_name(&self) -> Option<&str> {
+        Some("Bitunix")
+    }
     fn command_failure_summary(error: &VenueError) -> Option<String> {
         (error.outcome == Some(safe_cex_engine::Outcome::Unknown)).then(|| {
             "Bitunix couldn’t confirm this change. Check your open orders before trying again."

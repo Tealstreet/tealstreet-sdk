@@ -638,10 +638,12 @@ therefore fails explicitly. Returned `tranId` is a stable composite of currency,
 creation time, type, amount, running balance and duplicate occurrence. The
 default range is the last 30 days; explicit inclusive bounds use milliseconds.
 
-Rust definitive lookup uses
+Rust client-ID lookup uses
 `/api-data/g-futures/orders/by-order-id?symbol=...&clOrdID=...`, which includes
-closed orders. Only a successful exact-ID empty result is definitive; failures
-propagate and mismatched/malformed rows fail. Unknown markets return a
+closed orders. Only a found rejected or unfilled expired row is definitive; an
+empty result is a non-definitive miss, because nothing bounds when an accepted
+order reaches this data service (TEAL-43). Failures propagate and
+mismatched/malformed rows fail. Unknown markets return a
 non-definitive miss without I/O. The primary key and primary egress always
 perform this lookup even when ordinary GETs use secondary read credentials.
 `Triggered` still maps to Closed without becoming a terminal store tombstone.

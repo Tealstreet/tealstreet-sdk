@@ -24,8 +24,8 @@ use safe_cex_engine::socket::{Config, Supervisor, Tick};
 use safe_cex_engine::text::JoinWith;
 pub(crate) use safe_cex_engine::url::encode;
 use safe_cex_engine::{
-    Command, CommandId, Cx, Method, PublicFeedPolicy, Response, SocketChannel, SocketId, Store,
-    SubscriptionTopic, TimerId, Venue,
+    Command, CommandId, Cx, Method, PublicFeedPolicy, RequestId, Response, SocketChannel, SocketId,
+    Store, SubscriptionTopic, TimerId, Venue,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -348,7 +348,7 @@ impl Kucoin {
         pending: Pending,
         role: CredentialRole,
         stream: Option<ArrayAt>,
-    ) {
+    ) -> Option<RequestId> {
         let selected = self
             .slots()
             .select(role)
@@ -359,7 +359,7 @@ impl Kucoin {
                 Ok(root) => root,
                 Err(error) => {
                     self.on_sign_error(cx, pending, error.venue_error());
-                    return;
+                    return None;
                 }
             };
             if let Some(root) = root {
@@ -382,7 +382,7 @@ impl Kucoin {
                         self.on_sign_error(cx, pending, error);
                     }
                 }
-                return;
+                return None;
             }
         }
         let headers = sign::public_headers();
@@ -418,6 +418,7 @@ impl Kucoin {
         if let Some(at) = stream {
             cx.stream_response(request, at);
         }
+        Some(request)
     }
     fn legacy_role(method: Method) -> CredentialRole {
         if method == Method::Get {
@@ -433,7 +434,7 @@ impl Kucoin {
         path: &str,
         body: Option<String>,
         pending: Pending,
-    ) {
+    ) -> Option<RequestId> {
         self.issue(
             cx,
             method,
@@ -442,7 +443,7 @@ impl Kucoin {
             pending,
             Self::legacy_role(method),
             None,
-        );
+        )
     }
     pub(crate) fn signed_streamed(
         &mut self,
@@ -992,6 +993,17 @@ impl Venue for Kucoin {
         Some(unknown_outcome::telemetry)
     }
 
+    fn display_name(&self) -> Option<&str> {
+        Some("KuCoin")
+    }
+    // KuCoin futures orders and `minOrderQty` count lots.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum::of_contract_market(market)
+    }
     fn guard_order_mutations(&self) -> bool {
         true
     }

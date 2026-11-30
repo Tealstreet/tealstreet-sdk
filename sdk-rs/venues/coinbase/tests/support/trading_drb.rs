@@ -1259,3 +1259,192 @@ fn every_dispatched_drb_write_rejected_by_transport_status_is_unknown_without_re
         }
     }
 }
+
+fn review_unknown_events(a: &[Action]) -> usize {
+    a.iter().filter(|a| matches!(a, Action::Notice(Notice::Event(ev)) if ev.code == "order.outcome_unknown")).count()
+}
+#[test]
+fn review_drb_native_unknown_emits_one_outcome_unknown_event() {
+    let mut e = engine();
+    let r = place(&mut e, opts());
+    let body =
+        json!({"jsonrpc":"2.0","id":packet(&r)["id"],"error":fixtures()["unknown"]}).to_string();
+    e.handle(
+        1001.,
+        Event::HttpResponse {
+            request: r.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: &body,
+            },
+        },
+    );
+    let a = prepared_now(&mut e);
+    assert!(a.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.outcome == Some(Outcome::Unknown))));
+    assert_eq!(
+        review_unknown_events(&a),
+        1,
+        "venue-decoded DRB Unknown: {a:?}"
+    );
+}
+#[test] // control: passes
+fn review_drb_transport_unknown_emits_one_outcome_unknown_event() {
+    let mut e = engine();
+    let r = place(&mut e, opts());
+    e.handle(
+        1001.,
+        Event::HttpFailed {
+            request: r.id,
+            error: "connection reset",
+        },
+    );
+    let a = prepared_now(&mut e);
+    assert!(a.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.outcome == Some(Outcome::Unknown))));
+    assert_eq!(review_unknown_events(&a), 1, "{a:?}");
+}
+
+fn drb_unknown_fields(a: &[Action]) -> Vec<Vec<(&'static str, safe_cex_engine::Value)>> {
+    a.iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::Event(ev)) if ev.code == "order.outcome_unknown" => {
+                Some(ev.fields.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+fn drb_answer(status: u16, body: &str) -> (HttpRequest, Vec<Action>) {
+    let mut e = engine();
+    let r = place(&mut e, opts());
+    e.handle(
+        1001.,
+        Event::HttpResponse {
+            request: r.id,
+            response: Response {
+                status,
+                headers: "",
+                body,
+            },
+        },
+    );
+    let a = prepared_now(&mut e);
+    (r, a)
+}
+#[test]
+fn drb_venue_unknown_names_its_request_and_status() {
+    let mut e = engine();
+    let r = place(&mut e, opts());
+    let body =
+        json!({"jsonrpc":"2.0","id":packet(&r)["id"],"error":fixtures()["unknown"]}).to_string();
+    let (r, a) = {
+        e.handle(
+            1001.,
+            Event::HttpResponse {
+                request: r.id,
+                response: Response {
+                    status: 200,
+                    headers: "",
+                    body: &body,
+                },
+            },
+        );
+        (r, prepared_now(&mut e))
+    };
+    let events = drb_unknown_fields(&a);
+    assert_eq!(events.len(), 1, "{a:?}");
+    assert!(
+        events[0].contains(&("request", r.id.0.to_string().into())),
+        "{events:?}"
+    );
+    assert!(events[0].contains(&("status", 200u32.into())), "{events:?}");
+}
+#[test]
+fn drb_unproven_ack_reports_one_unknown() {
+    let mut e = engine();
+    let r = place(&mut e, opts());
+    let a = reply(&mut e, &r, json!({}));
+    assert!(a.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.outcome == Some(Outcome::Unknown))), "{a:?}");
+    assert_eq!(drb_unknown_fields(&a).len(), 1, "{a:?}");
+}
+#[test]
+fn drb_refusal_and_engine_sealed_statuses_report_at_most_once() {
+    let refusal = |r: &HttpRequest| {
+        json!({"jsonrpc":"2.0","id":packet(r)["id"],"error":fixtures()["insufficient_margin"]})
+            .to_string()
+    };
+    let mut e = engine();
+    let r = place(&mut e, opts());
+    let body = refusal(&r);
+    e.handle(
+        1001.,
+        Event::HttpResponse {
+            request: r.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: &body,
+            },
+        },
+    );
+    assert!(drb_unknown_fields(&prepared_now(&mut e)).is_empty());
+    for status in [408, 429, 500, 503] {
+        let (_, a) = drb_answer(status, "{}");
+        assert!(a.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { error, .. }) if error.outcome == Some(Outcome::Unknown))), "{status}: {a:?}");
+        assert_eq!(drb_unknown_fields(&a).len(), 1, "{status}: {a:?}");
+    }
+}
+
+#[test]
+fn drb_cancel_fanout_unknown_lists_no_cancelled_target_as_placed() {
+    let mut e = engine();
+    let row = |id: &str, label: &str, state: &str| {
+        let mut row = fixtures()["partial"].clone();
+        row["order"]["order_id"] = json!(id);
+        row["order"]["label"] = json!(label);
+        row["order"]["order_state"] = json!(state);
+        row
+    };
+    for (id, label) in [("94166", "fixture-entry"), ("94167", "fixture-second")] {
+        let mut o = opts();
+        o.client_order_id = Some(label.into());
+        let r = place(&mut e, o);
+        assert!(done(&reply(&mut e, &r, row(id, label, "open"))));
+    }
+    let a = command(
+        &mut e,
+        Command::CancelOrders {
+            command: 3,
+            ids: vec!["94166".into(), "94167".into()],
+        },
+    );
+    let first = requests(&a).pop().unwrap();
+    assert_eq!(packet(&first)["method"], "private/cancel");
+    let a = reply(
+        &mut e,
+        &first,
+        row("94166", "fixture-entry", "cancelled")["order"].clone(),
+    );
+    let second = requests(&a).pop().expect("second cancel");
+    let body = json!({"jsonrpc":"2.0","id":packet(&second)["id"],"error":fixtures()["unknown"]})
+        .to_string();
+    e.handle(
+        1002.,
+        Event::HttpResponse {
+            request: second.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: &body,
+            },
+        },
+    );
+    let a = prepared_now(&mut e);
+    assert!(a.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 3, error }) if error.outcome == Some(Outcome::Unknown))), "{a:?}");
+    let events = drb_unknown_fields(&a);
+    assert_eq!(events.len(), 1, "{a:?}");
+    assert!(
+        events[0].contains(&("placedOrderIds", "".into())),
+        "{events:?}"
+    );
+}

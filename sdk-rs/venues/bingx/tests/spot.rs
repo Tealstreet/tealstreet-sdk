@@ -191,6 +191,7 @@ fn limit_placement_and_cancel_preserve_native_ids_and_client_ids() {
             command: 42,
             orders: serde_json::from_value(json!([{"id":"9007199254740993","symbol":"BTCUSDT"}]))
                 .unwrap(),
+            own_orders: false,
         }),
     );
     let r = request(&collect(&mut e), "/spot/v1/trade/cancel");
@@ -849,6 +850,7 @@ fn lost_write_transport_is_unknown_network_and_never_resends() {
                             json!([{"id":"9007199254740993","symbol":"BTCUSDT"}]),
                         )
                         .unwrap(),
+                        own_orders: false,
                     }),
                 );
                 collect(&mut e)
@@ -896,4 +898,24 @@ fn lost_write_transport_is_unknown_network_and_never_resends() {
         }
         assert!(!collect(&mut e).iter().any(|a| matches!(a, Action::Http(r) if r.method == Method::Post && r.url.contains("/trade/"))));
     }
+}
+
+#[test]
+fn review_b_spot_order_above_min_notional_is_not_refused_by_the_price_derived_min_qty() {
+    let (mut e, _) = seed(true);
+    let orders = serde_json::from_value(
+        json!([{"symbol":"BTCUSDT","type":"limit","side":"sell","amount":0.00015,"price":41000}]),
+    )
+    .unwrap();
+    e.handle(
+        NOW,
+        Event::Command(Command::PlaceOrders {
+            command: 41,
+            orders,
+        }),
+    );
+    let actions = collect(&mut e);
+    let r = request(&actions, "/spot/v1/trade/order"); // panics at @3202ebef: no request
+    let b: Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+    assert_eq!(b["quantity"], 0.00015);
 }

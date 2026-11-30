@@ -3947,3 +3947,69 @@ fn a_lost_guarded_cancel_is_unknown_and_says_check_protection() {
         );
     }
 }
+
+/// BingX's linear-swap cancel acknowledgement (ccxt `bingx.ts` cancelOrder):
+/// the order nested under `data.order`, a numeric int64 id, REST `CANCELLED`.
+fn recorded_stop_cancel(executed: &str) -> String {
+    let id: u64 = order().id.parse().unwrap();
+    serde_json::json!({"code":0,"msg":"","data":{"order":{
+        "symbol":"BTC-USDT","orderId":id,"side":"SELL","positionSide":"BOTH",
+        "type":"STOP_MARKET","origQty":"1.0","price":"0.0000","executedQty":executed,
+        "avgPrice":"0.0000","cumQuote":"0","stopPrice":"90.0000","profit":"",
+        "commission":"","status":"CANCELLED","time":1669776330000u64,
+        "updateTime":1669776330000u64}}})
+    .to_string()
+}
+
+/// TEALSTREET-NEXT-EM6: the source's orders snapshot can drop the cancelled stop
+/// before the cancel reply lands. Absence is not a contradiction; the reply still
+/// has to prove the cancel on its own.
+#[test]
+fn a_stop_dropped_by_a_snapshot_before_the_cancel_reply_is_still_replaced() {
+    for websocket_first in [false, true] {
+        let mut h = guarded_stop(true);
+        edit_stop(&mut h);
+        assert_stop_cancel_request(&h);
+        if websocket_first {
+            h.engine
+                .store_mut()
+                .set_order_status(&order().id, OrderStatus::Canceled);
+        }
+        h.engine.store_mut().set_orders(vec![]);
+        h.reply(&recorded_stop_cancel("0.0"));
+        assert!(h.failures.is_empty(), "{:?}", h.failures);
+        assert_eq!(h.requests.len(), 1, "{:?}", h.done);
+        assert!(h.requests[0].url.ends_with("/trade/order"));
+        placed_stop(&mut h);
+        assert!(
+            h.done[0].as_ref().is_ok_and(|ids| ids.contains("555")),
+            "{:?}",
+            h.done
+        );
+    }
+    let mut h = guarded_stop(true);
+    edit_stop(&mut h);
+    h.engine.store_mut().set_orders(vec![]);
+    h.reply(&recorded_stop_cancel("0.5"));
+    assert!(h.requests.is_empty(), "a filled cancel must not place");
+    assert_eq!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::Unknown)
+    );
+}
+
+#[test]
+fn a_stop_changed_locally_before_the_cancel_reply_is_never_replaced() {
+    let mut h = guarded_stop(true);
+    edit_stop(&mut h);
+    h.engine
+        .store_mut()
+        .update_order(&order().id, |o| o.price = 89.0);
+    h.reply(&recorded_stop_cancel("0.0"));
+    assert!(h.requests.is_empty());
+    assert_eq!(h.failures.len(), 1, "{:?}", h.failures);
+    assert_eq!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::Unknown)
+    );
+}

@@ -181,7 +181,11 @@ fn zero_lot_row_is_skipped_but_caller_id_contract_still_preflights_entire_batch(
                 r#"{"code":"00000","data":{"successList":[{"orderId":"valid-id"}]}}"#
             },
         );
-        assert_eq!(h.done.last().unwrap().1.as_ref().unwrap(), "[\"valid-id\"]");
+        // PARITY-EXCEPTION: TS omitted the zero-lot row silently; it is now reported.
+        assert_eq!(
+            h.done.last().unwrap().1.as_ref().unwrap_err(),
+            "{\"message\":\"Order size 0.0001 BTC is below Bitget's smallest order step of 0.001 BTC.\",\"partialOrderIds\":[\"valid-id\"],\"partialOrderCount\":1}"
+        );
         h.command(Command::PlaceOrders {
             command: 2,
             orders: vec![order(0.002, None), order(0.0001, Some("cannot-drop"))],
@@ -194,7 +198,12 @@ fn zero_lot_row_is_skipped_but_caller_id_contract_still_preflights_entire_batch(
         command: 1,
         orders: vec![order(0.0, None), order(0.0001, None)],
     });
-    assert_eq!(h.done.last().unwrap().1.as_ref().unwrap(), "[]");
+    // Nothing to send is a refusal, not an empty success.
+    let error = h.done.last().unwrap().1.as_ref().unwrap_err();
+    assert!(
+        error.contains("Order size 0 BTC is below Bitget's smallest order step"),
+        "{error}"
+    );
     assert!(h.requests.iter().all(|r| r.method == Method::Get));
 }
 

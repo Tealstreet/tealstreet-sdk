@@ -1226,7 +1226,7 @@ Contract: `packages/safe-cex/CLAUDE.md` → "Client order ID contract" (honor ve
 - `updateOrder` is cancel+replace on all three; the replacement gets a generated ID (Spot refuses a reused ID until the old order fills).
 
 
-## Rust definitive client-ID lookup
+## Rust client-ID lookup
 
 When secondary GET credentials are configured, TS and Rust bypass cached
 client-ID matches: that cache may contain another account's orders. Primary
@@ -1237,8 +1237,10 @@ and cancellation; the native numeric ID remains in `info.orderId`.
 
 USD-M and PM engine lookups query the primary placement account through the
 correct fapi/papi order endpoint, even when ordinary GET reads use secondary
-credentials. Only the venue's explicit order-not-found code on an accepted
-HTTP status establishes a definitive miss. Unknown markets are non-definitive;
+credentials. `-2013` "Order does not exist" is a non-definitive miss: Binance
+documents no bound on when an accepted order (503 "execution status UNKNOWN")
+becomes visible to this read (TEAL-43). Only a found `REJECTED` row, or an
+`EXPIRED`/`EXPIRED_IN_MATCH` row with nothing filled, is definitive. Unknown markets are non-definitive;
 malformed, mismatched, authentication and transport failures are errors.
 `EXPIRED_IN_MATCH` is canceled, like `EXPIRED`, in both TS history/lookup and
 Rust; an STP expiration does not mean the order filled.

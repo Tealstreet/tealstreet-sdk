@@ -702,7 +702,8 @@ impl PhemexPerpetuals {
                 let result = serde_json::to_string(&Lookup {
                     found: !rows.is_empty(),
                     order: rows.first(),
-                    definitive: rows.is_empty().then_some(request.unplaced.unwrap_or(true)),
+                    // An empty search is never absence; only a refused or unfilled expired row is.
+                    definitive: rows.is_empty().then_some(request.unplaced.unwrap_or(false)),
                 });
                 match result.map_err(|error| error.to_string()) {
                     Ok(data) => {

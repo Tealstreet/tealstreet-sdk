@@ -2796,6 +2796,7 @@ pub fn build_with_signer_in_context<T: Visit>(
                     eea: venue.starts_with("okxeu"),
                     public_data_only: options.public_data_only,
                     credentials: identities.primary,
+                    broker_id: options.extra.take().and_then(|extra| extra.okx_broker_id),
                 }),
                 entropy,
             )?;
@@ -2820,12 +2821,17 @@ pub struct DisplayTuning {
     pub calculate_upnl_from_realtime_last_price: bool,
 }
 
-#[cfg(any(feature = "kucoin", feature = "kucoinspot"))]
+#[cfg(any(feature = "kucoin", feature = "kucoinspot", feature = "okx"))]
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct KucoinExtra {
+pub struct EngineExtra {
+    #[cfg(any(feature = "kucoin", feature = "kucoinspot"))]
     #[serde(default)]
     pub kucoin_broker: Option<kucoin_setup::BrokerInput>,
+    /// OKX sub-broker code; the venue keeps only a valid OKX `tag`.
+    #[cfg(feature = "okx")]
+    #[serde(default)]
+    pub okx_broker_id: Option<String>,
 }
 
 #[cfg(any(
@@ -3031,9 +3037,9 @@ pub struct EngineOptions {
     #[serde(default)]
     pub asterdex: AsterConfig,
 
-    #[cfg(any(feature = "kucoin", feature = "kucoinspot"))]
+    #[cfg(any(feature = "kucoin", feature = "kucoinspot", feature = "okx"))]
     #[serde(default)]
-    pub extra: Option<KucoinExtra>,
+    pub extra: Option<EngineExtra>,
     #[cfg(feature = "weex")]
     #[serde(default)]
     pub private_ws_headers: bool,

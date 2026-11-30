@@ -294,15 +294,20 @@ impl ContextRegistry {
             .owner_entry_mut(prepared.owner)
             .expect("prepared current owner");
         let seal = match prepared.journal {
-            Some(journal) => match owner
-                .writes
-                .as_mut()
-                .expect("prepared write journal")
-                .commit_seal(journal)
-            {
-                Some(error) => Seal::Failure(error, prepared.reports),
-                None => Seal::Success,
-            },
+            Some(journal) => {
+                let writes = owner.writes.as_mut().expect("prepared write journal");
+                match writes.commit_seal(journal) {
+                    Some(error) => {
+                        super::super::unknown_outcome::UnknownOutcomeSource::retain_journal(
+                            &mut owner.engine_unknown,
+                            writes,
+                            &error,
+                        );
+                        Seal::Failure(error, prepared.reports)
+                    }
+                    None => Seal::Success,
+                }
+            }
             None => Seal::Legacy(prepared.legacy),
         };
         (prepared.owner, seal)

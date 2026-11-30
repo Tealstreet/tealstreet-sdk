@@ -79,6 +79,7 @@ mod tests {
             stage: RefusalStage::PrivateRead,
             error_kind: Some(safe_cex_engine::ErrorKind::AuthPermission),
             venue_code: Some(10010),
+            released: false,
         });
         assert_eq!(
             fields,

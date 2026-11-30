@@ -436,10 +436,10 @@ const HyrotraderMetadata: ExchangeMetadata = {
   darkLogo: '/static/exchanges/logos/HYROTRADER/logo.svg',
   refLink: undefined,
   refImage: '/static/exchanges/logos/HYROTRADER/full-white.svg',
-  enabled: false,
+  // On in production and preview (Sam, AGT-240, 2026-11-25). Hyro fronts the
+  // production simulator at a TLS hostname with Tealstreet browser CORS.
+  enabled: true,
   enabledInDev: true,
-  // Hyro now fronts the production simulator at a TLS hostname with Tealstreet
-  // browser CORS, so preview can run direct while production stays explicitly dark.
   enableInPreview: true,
   forbidCors: false,
   enforceWsTunnel: false,
@@ -497,6 +497,9 @@ const BinanceMetadata: ExchangeMetadata = {
   ...defaultMetaData,
   supportsPublicOnly: true,
   exchangeName: 'binance' as ExchangeName,
+  // The engine serves `1s` on Spot only; the default's `true` let the chart offer it here
+  // and every subscription was refused (TEALSTREET-NEXT-E3Z). Inverse/options inherit this.
+  supportsKlineSeconds: false,
   logo: '/static/exchanges/logos/BINANCE/logo.svg',
   lightLogo: '/static/exchanges/logos/BINANCE/light.png',
   darkLogo: '/static/exchanges/logos/BINANCE/dark.png',
@@ -555,6 +558,8 @@ const BinancePMMetadata: ExchangeMetadata = {
   ...defaultMetaData,
   supportsPublicOnly: true,
   exchangeName: 'binancepm' as ExchangeName,
+  // `1s` is Spot-only in the engine (TEALSTREET-NEXT-E3Z).
+  supportsKlineSeconds: false,
   logo: '/static/exchanges/logos/BINANCE/logo.svg',
   lightLogo: '/static/exchanges/logos/BINANCE/light.png',
   darkLogo: '/static/exchanges/logos/BINANCE/dark.png',
@@ -2258,7 +2263,8 @@ const LighterRobinhoodMetadata: ExchangeMetadata = {
   refLink: 'https://lighter.xyz',
   prettyName: 'Lighter Robinhood',
   defaultQuote: 'USDG',
-  enabled: false,
+  // On in production and preview (Sam, AGT-240, 2026-11-25).
+  enabled: true,
   enabledInDev: true,
   enableInPreview: true,
   supportedOnMobile: false,

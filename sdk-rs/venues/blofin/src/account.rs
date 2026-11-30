@@ -48,6 +48,8 @@ const ORDERS_SCOPE: &str = "orders";
 /// The least wait before the census owed after one the stream outran, so a
 /// busy symbol cannot drive back-to-back census reads.
 const CENSUS_FOLLOW_UP_MS: f64 = 2_000.0;
+/// BloFin cancels a reduce-only order with nothing to reduce seconds after accepting it.
+const REDUCE_ONLY_NOTICE_WINDOW_MS: f64 = 5_000.0;
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -1001,12 +1003,8 @@ impl Blofin {
             extra: Some(OrderExtra {
                 remaining_native: Some(clean(o.size.0 - o.filled_size.0)),
                 filled_in_placement_units: Some(o.filled_size.0),
-                // The venue accepts a reduce-only with no position, then cancels it silently.
-                reject_reason: (o.state == "canceled"
-                    && o.reduce_only.0
-                    && o.filled_size.0 == 0.0
-                    && !cx.store.positions().iter().any(|p| p.symbol == m.symbol))
-                .then_some(safe_cex_engine::model::RejectReason::ReduceOnly),
+                // BloFin's cancel names no cause, and positions cannot prove one (its
+                // streams are unordered), so no reject reason is inferred.
                 ..OrderExtra::default()
             }),
         };
@@ -2140,14 +2138,54 @@ impl Blofin {
                         let source = Self::source(&row);
                         for order in orders {
                             if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                                let first_terminal = !self.account.terminal.contains(&order.id);
                                 self.account.remember_terminal(&order.id);
                                 self.account.sources.remove(&order.id);
+                                // BloFin accepts a reduce-only order with nothing to reduce and then
+                                // cancels it without a word. Say what happened, once, and claim no
+                                // cause: not the user's cancel, provably unfilled, within seconds.
+                                // Only a stored live order qualifies, so a frame replayed after the
+                                // terminal set forgot its id finds it already cancelled and stays quiet.
+                                let notice = first_terminal
+                                    && order.reduce_only
+                                    && row.state == "canceled"
+                                    && row.cancel_source != "user_canceled"
+                                    && filled.is_some_and(|qty| qty.0 == 0.0)
+                                    && self.filled_native(&order.id) == 0.0
+                                    && cx.store.order(&order.id).is_some_and(|existing| {
+                                        existing.filled == 0.0
+                                            && !matches!(
+                                                existing.status,
+                                                OrderStatus::Closed | OrderStatus::Canceled
+                                            )
+                                    })
+                                    && created.0 > 0.0
+                                    && updated.0 >= created.0
+                                    && updated.0 - created.0 <= REDUCE_ONLY_NOTICE_WINDOW_MS;
                                 if !cx
                                     .store
                                     .order(&order.id)
                                     .is_some_and(|existing| existing.status == OrderStatus::Closed)
                                 {
                                     cx.store.set_order_status(&order.id, order.status);
+                                }
+                                if notice {
+                                    let side = match order.side {
+                                        OrderSide::Buy => "buy",
+                                        OrderSide::Sell => "sell",
+                                    };
+                                    // The id keeps two such cancels from reading as one repeated message.
+                                    let message = format!(
+                                        "BloFin cancelled the reduce-only {side} {} order (ID {}) seconds \
+                                         after accepting it. Reduce-only orders are cancelled when there is \
+                                         no position to reduce.",
+                                        order.symbol, order.id
+                                    );
+                                    cx.notice_error(
+                                        Level::Error,
+                                        code::ORDER_REJECTED,
+                                        &VenueError::new(message).venue_message(row.state.as_ref()),
+                                    );
                                 }
                                 continue;
                             }
@@ -2605,10 +2643,12 @@ fn execution_prefix(
         })
 }
 
-/// BloFin key refusals no retry can fix (docs "Error Codes", 1524xx); 152405,
-/// 152407, 152410 (timestamp/nonce) and every other code stay transient.
-/// A typed cause for a failing positions read: a refused key, or a rate limit.
+/// A typed cause for a failing positions read: a refused key, a stale
+/// signature, or a rate limit.
 pub(crate) fn read_refusal(response: &Response<'_>, message: &str) -> Option<VenueError> {
+    if let Some(error) = crate::wire::stale_timestamp(response.body) {
+        return Some(error);
+    }
     #[derive(Deserialize)]
     struct Code<'a> {
         #[serde(borrow)]
@@ -2622,6 +2662,8 @@ pub(crate) fn read_refusal(response: &Response<'_>, message: &str) -> Option<Ven
     Some(VenueError::new(message).kind(kind))
 }
 
+/// BloFin key refusals no retry can fix (docs "Error Codes", 1524xx); 152405,
+/// 152407, 152410 (timestamp/nonce) and every other code stay transient.
 fn key_rejection(code: &str) -> Option<ErrorKind> {
     match code {
         "152401" | "152408" | "152409" => Some(ErrorKind::AuthInvalid),

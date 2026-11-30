@@ -519,6 +519,18 @@ impl Venue for Blofin {
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(unknown_telemetry::project)
     }
+
+    fn display_name(&self) -> Option<&str> {
+        Some("BloFin")
+    }
+    // BloFin orders count contracts; `limits.amount.min` keeps the legacy `minSz * ctVal`.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum::in_contracts(market)
+    }
     fn observe_unproven_http_response(
         &mut self,
         _: f64,
@@ -1035,9 +1047,14 @@ impl Venue for Blofin {
                 self.public_failure(cx, context, *pending, error);
             }
             other => {
-                let message = format!(
-                    "response did not contain the expected list: {}",
-                    response.body
+                let message = wire::stale_timestamp(response.body).map_or_else(
+                    || {
+                        format!(
+                            "response did not contain the expected list: {}",
+                            response.body
+                        )
+                    },
+                    |error| error.message,
                 );
                 self.account.read_error = account::read_refusal(&response, &message);
                 self.delivered_failure(cx, other, &message);

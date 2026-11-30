@@ -239,3 +239,63 @@ fn only_the_bracketed_orders_rows_are_named_in_a_mixed_batch() {
         ]
     );
 }
+
+/// Asserts the engine's one reduce-only refusal, keeping Binance's code and words.
+fn assert_reduce_only_refused(error: &safe_cex_engine::VenueError) {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    use safe_cex_engine::{ErrorKind, Outcome};
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(error.kind, Some(ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("-2022"));
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("ReduceOnly Order is rejected.")
+    );
+}
+
+#[test]
+// -2022 REDUCE_ONLY_REJECT reads as the engine's one reduce-only refusal on every venue.
+fn a_refused_reduce_only_order_says_there_is_no_position_to_reduce() {
+    let mut h = ready(Variant::UsdM);
+    h.event(Event::Command(Command::PlaceOrders {
+        command: 77,
+        orders: serde_json::from_str(r#"[{"symbol":"BTCUSDT","type":"limit","side":"sell","amount":5,"price":120,"reduceOnly":true}]"#).unwrap(),
+    }));
+    let order = h.take("/fapi/v1/order");
+    h.reply(
+        order.id,
+        400,
+        "",
+        r#"{"code":-2022,"msg":"ReduceOnly Order is rejected."}"#,
+    );
+    let failure = &h.failures.iter().find(|(id, _)| *id == 77).unwrap().1;
+    assert_reduce_only_refused(failure);
+}
+
+#[test]
+// The batch item's own error is what the app prints for that row.
+fn a_reduce_only_item_refused_in_a_batch_names_the_reason_on_its_row() {
+    use safe_cex_engine::write_plan::ElementResult;
+    let mut h = ready(Variant::UsdM);
+    h.event(Event::Command(Command::PlaceOrders {
+        command: 77,
+        orders: serde_json::from_str(r#"[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":5,"price":100},{"symbol":"BTCUSDT","type":"limit","side":"sell","amount":5,"price":120,"reduceOnly":true}]"#).unwrap(),
+    }));
+    let batch = h.take("/fapi/v1/batchOrders");
+    h.reply(
+        batch.id,
+        200,
+        "",
+        r#"[{"orderId":1},{"code":-2022,"msg":"ReduceOnly Order is rejected."}]"#,
+    );
+    let failure = &h.failures.iter().find(|(id, _)| *id == 77).unwrap().1;
+    // The command failed part-way, so only its words follow the refused row.
+    assert_eq!(failure.message, safe_cex_engine::error::REDUCE_ONLY_REFUSED);
+    let rows = failure.elements.as_ref().expect("each row's result");
+    assert!(matches!(rows[0].result, ElementResult::Placed { .. }));
+    let ElementResult::NotSent { error: Some(error) } = &rows[1].result else {
+        panic!("{:?}", rows[1].result)
+    };
+    assert_reduce_only_refused(error);
+}

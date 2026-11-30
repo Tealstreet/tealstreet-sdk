@@ -1,7 +1,11 @@
 //! Telemetry-only projection after engine-owned mutation uncertainty sealing.
 //! Venues opt in through `Venue::unknown_outcome_telemetry`; the default is inert.
 //! The callback sees no request body, credentials or engine capabilities.
-use super::{CommandId, LogEvent, RequestId, VenueError};
+use super::{CommandId, Level, LogEvent, RequestId, VenueError};
+use crate::log::Value;
+
+/// The one event code for an Unknown write, whether engine or venue authored.
+pub(super) const OUTCOME_UNKNOWN: &str = "order.outcome_unknown";
 
 /// Canonical venue-authored Unknown guidance; presentation only.
 pub const UNKNOWN_OUTCOME_TEXT: &str =
@@ -25,9 +29,122 @@ pub struct EngineUnknownOutcome<'a> {
 /// Static telemetry projection: no mutable venue receiver or engine capability.
 pub type UnknownOutcomeTelemetry = fn(&EngineUnknownOutcome<'_>) -> LogEvent;
 
+/// Closed fields for a venue without its own projection: no venue text or URL.
+pub(super) fn closed_event(facts: &EngineUnknownOutcome<'_>) -> LogEvent {
+    let mut fields = vec![
+        ("command", facts.command.into()),
+        ("outcome", Value::StaticStr("unknown")),
+        ("request", facts.request.0.to_string().into()),
+    ];
+    if let Some(status) = facts.status.filter(|status| (100..=599).contains(status)) {
+        fields.push(("status", status.into()));
+    }
+    LogEvent {
+        level: Level::Warn,
+        code: OUTCOME_UNKNOWN,
+        message: UNKNOWN_OUTCOME_TEXT.into(),
+        fields,
+    }
+}
+
+/// The command a venue's own Unknown event names: its numeric `command`
+/// field, or the decimal suffix of a prefixed one such as `asterdex.7`.
+pub(super) fn reported_command(fields: &[(&'static str, Value)]) -> Option<CommandId> {
+    let (_, value) = fields.iter().find(|(name, _)| *name == "command")?;
+    if let Value::Num(number) = value {
+        return (number.fract() == 0. && (0.0..=f64::from(CommandId::MAX)).contains(number))
+            .then_some(*number as CommandId);
+    }
+    let text = value.as_str()?;
+    let digits = text.bytes().rev().take_while(u8::is_ascii_digit).count();
+    text[text.len() - digits..].parse().ok()
+}
+
 /// First engine-owned uncertainty for one bounded owner generation.
 #[derive(Clone, Copy)]
 pub(super) struct UnknownOutcomeSource {
     pub request: RequestId,
     pub status: Option<u16>,
+    /// Only the sealed write journal made this Unknown: the venue saw a
+    /// definite terminal, so the engine reports it unless the venue did.
+    pub journal: bool,
+}
+
+impl UnknownOutcomeSource {
+    /// The journal's own source, kept only when no engine source exists.
+    pub(super) fn retain_journal(
+        slot: &mut Option<Self>,
+        writes: &crate::request_context::CommandWrites,
+        error: &VenueError,
+    ) {
+        if slot.is_none()
+            && error.outcome == Some(crate::Outcome::Unknown)
+            && let Some((request, status)) = writes.unreleased_resend_source()
+        {
+            *slot = Some(Self {
+                request,
+                status: Some(status),
+                journal: true,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reported_command_is_its_number_or_decimal_suffix() {
+        for (value, expected) in [
+            (Value::Num(7.), Some(7)),
+            (Value::Num(f64::from(CommandId::MAX)), Some(CommandId::MAX)),
+            (Value::Num(7.5), None),
+            (Value::Num(-1.), None),
+            (Value::Num(f64::from(CommandId::MAX) + 1.), None),
+            ("asterdex.12".into(), Some(12)),
+            ("command-9".into(), Some(9)),
+            (Value::StaticStr("3"), Some(3)),
+            ("demo".into(), None),
+            ("12.demo".into(), None),
+            ("99999999999".into(), None),
+            (Value::Bool(true), None),
+        ] {
+            let fields = [("outcome", Value::Num(1.)), ("command", value.clone())];
+            assert_eq!(reported_command(&fields), expected, "{value:?}");
+        }
+        assert_eq!(reported_command(&[("request", Value::Num(7.))]), None);
+    }
+
+    #[test]
+    fn the_closed_event_admits_only_a_real_http_status() {
+        let error = VenueError::new("https://venue.test/order?signature=secret");
+        for (status, kept) in [
+            (Some(99), false),
+            (Some(100), true),
+            (Some(599), true),
+            (Some(600), false),
+            (None, false),
+        ] {
+            let event = closed_event(&EngineUnknownOutcome {
+                now: 1.,
+                command: 7,
+                request: RequestId(11),
+                status,
+                error: &error,
+            });
+            assert_eq!(event.code, OUTCOME_UNKNOWN);
+            assert_eq!(event.level, Level::Warn);
+            assert_eq!(event.message, UNKNOWN_OUTCOME_TEXT);
+            let mut fields = vec![
+                ("command", Value::Num(7.)),
+                ("outcome", Value::StaticStr("unknown")),
+                ("request", "11".into()),
+            ];
+            if kept {
+                fields.push(("status", status.unwrap().into()));
+            }
+            assert_eq!(event.fields, fields, "{status:?}");
+        }
+    }
 }

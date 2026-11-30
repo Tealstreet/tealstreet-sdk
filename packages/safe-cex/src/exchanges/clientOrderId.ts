@@ -113,8 +113,8 @@ export const decodeWorkerOrderIds = (result: unknown): ReplacementOrderIds => {
 };
 
 /**
- * `definitive` is true only when the venue was asked about closed orders too
- * and said no order carries the ID; an open-orders scan can never say that.
+ * `definitive` is true only when the venue returned the order as refused. A
+ * "does not exist" answer never is: no venue bounds when an accepted order shows up.
  */
 export type ClientOrderLookup = { found: true; order: Order } | { found: false; definitive: boolean };
 

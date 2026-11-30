@@ -765,6 +765,9 @@ impl Venue for WeexFutures {
         }
     }
 
+    fn display_name(&self) -> Option<&str> {
+        Some("WEEX")
+    }
     fn observe_unproven_http_response(
         &mut self,
         now: f64,

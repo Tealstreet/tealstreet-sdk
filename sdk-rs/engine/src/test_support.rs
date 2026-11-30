@@ -856,3 +856,62 @@ pub mod error_corpus {
         }
     }
 }
+
+/// Signs through `inner` until `refuse` is set, then refuses every signature:
+/// a first write releases, and a later resend is refused before release.
+pub struct RefusingSigner {
+    pub inner: std::sync::Arc<dyn crate::signing::Signer>,
+    pub refuse: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl RefusingSigner {
+    fn refusing(&self) -> bool {
+        self.refuse.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl crate::signing::Signer for RefusingSigner {
+    // A refusal is always ready; otherwise the inner signer's dispatch mode holds.
+    fn immediate(&self) -> bool {
+        self.inner.immediate()
+    }
+    fn sign(&self, request: crate::signing::SignRequest) -> crate::signing::SignFuture {
+        if self.refusing() {
+            Box::pin(std::future::ready(Err(crate::signing::SignError::Refused)))
+        } else {
+            self.inner.sign(request)
+        }
+    }
+    fn sign_ready(
+        &self,
+        request: &crate::signing::SignRequest,
+    ) -> Option<Result<crate::signing::SignResult, crate::signing::SignError>> {
+        if self.refusing() {
+            Some(Err(crate::signing::SignError::Refused))
+        } else {
+            self.inner.sign_ready(request)
+        }
+    }
+    fn can_sign(
+        &self,
+        key: &crate::signing::KeyRef,
+        algorithm: crate::signing::Algorithm,
+    ) -> crate::signing::Capability {
+        self.inner.can_sign(key, algorithm)
+    }
+}
+
+/// Every `order.outcome_unknown` event among `actions`, whoever authored it.
+pub fn outcome_unknown_events(actions: &[Action]) -> Vec<&crate::LogEvent> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Notice(crate::Notice::Event(event))
+                if event.code == "order.outcome_unknown" =>
+            {
+                Some(event)
+            }
+            _ => None,
+        })
+        .collect()
+}

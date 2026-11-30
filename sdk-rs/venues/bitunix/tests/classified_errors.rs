@@ -655,3 +655,91 @@ fn undocumented_native_code_is_uncertain_even_with_an_empty_message() {
     );
     assert_eq!(error.venue_code.as_deref(), Some("99999"));
 }
+
+/// A released 10007 at HTTP 200 grants one re-signed resend; when its signature is then
+/// refused, the engine journal alone seals the placement Unknown and reports it exactly once.
+#[test]
+fn a_refused_resend_signature_after_a_signature_rejection_reports_unknown_once() {
+    use safe_cex_engine::Outcome;
+    use safe_cex_engine::test_support::{RefusingSigner, outcome_unknown_events};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for refused in [false, true] {
+        let (venue, inner, ids) = Options {
+            key: Some("replay-key".into()),
+            secret: Some("replay-secret".into()),
+            ..Options::default()
+        }
+        .build();
+        let refuse = Arc::new(AtomicBool::new(false));
+        let mut e = safe_cex_engine::test_support::seeded_engine(venue);
+        install(
+            &mut e,
+            Arc::new(RefusingSigner {
+                inner,
+                refuse: refuse.clone(),
+            }),
+            ids,
+        );
+        let (mut e, _) = startup_with_engine(e);
+        e.handle(
+            1.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1013,
+                orders: vec![order("")],
+            }),
+        );
+        let first = requests(&mut e).remove(0);
+        assert!(first.url.ends_with("/trade/place_order"), "{}", first.url);
+        refuse.store(refused, Ordering::SeqCst);
+        respond_status(
+            &mut e,
+            first.id,
+            200,
+            r#"{"code":10007,"msg":"Sign signature error"}"#,
+        );
+        let actions = safe_cex_engine::test_support::prepared_now(&mut e);
+        let resends = actions
+            .iter()
+            .filter(|a| matches!(a, Action::Http(r) if r.url.ends_with("/trade/place_order")))
+            .count();
+        if !refused {
+            // Control: the same answer grants and releases the one re-signed resend.
+            assert_eq!(resends, 1, "{actions:?}");
+            assert!(outcome_unknown_events(&actions).is_empty(), "{actions:?}");
+            continue;
+        }
+        assert_eq!(resends, 0, "the resend was refused unsigned");
+        let error = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed {
+                    command: 1013,
+                    error,
+                }) => Some(error),
+                _ => None,
+            })
+            .expect("one terminal");
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+        let events = outcome_unknown_events(&actions);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let fields = &events[0].fields;
+        assert!(
+            fields.contains(&("request", first.id.0.to_string().into())),
+            "{fields:?}"
+        );
+        assert!(fields.contains(&("status", 200u16.into())), "{fields:?}");
+        let mut later = safe_cex_engine::test_support::prepared_actions(&mut e, 2_000.0);
+        for (timer, at) in actions.iter().filter_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((*timer, at_ms.max(2_000.0))),
+            _ => None,
+        }) {
+            e.handle(at, Event::TimerFired { timer });
+            later.extend(safe_cex_engine::test_support::prepared_actions(&mut e, at));
+        }
+        assert!(
+            outcome_unknown_events(&later).is_empty(),
+            "reported exactly once: {later:?}"
+        );
+    }
+}

@@ -10,6 +10,7 @@ mod preparation_delegation_tests;
 pub mod provider;
 mod sign;
 mod trading;
+mod unknown_telemetry;
 mod wire;
 use safe_cex_engine::Level;
 use safe_cex_engine::book::{Book, BookSide};
@@ -867,6 +868,13 @@ impl Grvt {
     }
 }
 impl Venue for Grvt {
+    fn display_name(&self) -> Option<&str> {
+        Some("GRVT")
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_telemetry::engine)
+    }
+
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
         true
@@ -1475,6 +1483,16 @@ impl Venue for Grvt {
         }
     }
     fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
+        // GRVT cancels by order id alone: the symbol the algos name for a lost row adds nothing.
+        let command = match command {
+            Command::CancelOrdersWithSymbols {
+                command, orders, ..
+            } => Command::CancelOrders {
+                command,
+                ids: orders.into_iter().map(|order| order.id).collect(),
+            },
+            command => command,
+        };
         if let Command::FetchOrderBook { ref symbol, .. } = command {
             self.fetch_book_query(cx, symbol);
             return;
@@ -1599,6 +1617,8 @@ impl Venue for Grvt {
             | Command::FetchOptionChain { .. }
             | Command::FetchOptionExpiries { .. }
             | Command::FetchAccountGreeks { .. } => Self::unsupported_command(cx, Operation::Read),
+            // Only AmendOrderWithSymbol and SetStpMode reach here. The rest went to `trade_command`
+            // above (CancelOrdersWithSymbols as CancelOrders); this match is exhaustive.
             Command::CancelOrdersWithSymbols { .. }
             | Command::AmendOrderWithSymbol { .. }
             | Command::SetStpMode { .. }
