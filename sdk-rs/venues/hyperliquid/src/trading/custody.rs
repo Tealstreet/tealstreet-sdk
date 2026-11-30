@@ -644,7 +644,7 @@ impl Request {
                 .iter()
                 .map(|row| (row.symbol.clone(), Some(row.id.clone())))
                 .collect(),
-            Effect::Modify { source, record } => vec![
+            Effect::Modify { source, record, .. } => vec![
                 (source.symbol.clone(), Some(source.id.clone())),
                 (source.symbol.clone(), record.order.client_order_id.clone()),
             ],

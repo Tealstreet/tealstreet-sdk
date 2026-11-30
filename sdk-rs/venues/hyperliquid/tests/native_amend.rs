@@ -194,6 +194,20 @@ fn a_modify_whose_new_order_hl_refused_after_its_cancel_reports_the_lost_order()
     );
     assert!(!unknown_event(&actions), "{actions:?}");
     assert_eq!(exchange_writes(&actions), 0, "never resent: {actions:?}");
+    // HL cancelled it: the row is retired, and a lagging snapshot cannot bring it back.
+    assert!(e.store().order("9").is_none(), "{:?}", e.store().order("9"));
+    let lagging = json!([limit("B", "90", "1", "1", "Gtc")]).to_string();
+    let actions = advance_packet_timers(&mut e, actions, 6000.0);
+    let read = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if kind(r) == "frontendOpenOrders" => Some(r.clone()),
+            _ => None,
+        })
+        .expect("the lost order schedules an order read");
+    reply(&mut e, &read, 200, &lagging);
+    prepared_now(&mut e);
+    assert!(e.store().order("9").is_none(), "{:?}", e.store().order("9"));
     assert!(order_status_read(&actions).is_none(), "{actions:?}");
 }
 
@@ -339,23 +353,42 @@ fn live_batch_modify_capture_matches_the_request_and_reads_each_answer() {
     let cases = capture["cases"].as_object().unwrap();
     let (_, request) = boot_and_modify();
     let sent = &body(&request)["action"];
+    let keys = |row: &Value| {
+        let mut keys: Vec<_> = row.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        keys
+    };
+    // Every captured modify request, including the cloid sequence's.
+    let mut captured: Vec<(String, &Value)> = Vec::new();
     for (name, case) in cases {
-        let captured = &case["modify"]["request"];
-        assert_eq!(captured["type"], sent["type"], "{name}");
-        let keys = |row: &Value| {
-            let mut keys: Vec<_> = row.as_object().unwrap().keys().cloned().collect();
-            keys.sort();
-            keys
-        };
-        assert_eq!(keys(captured), keys(sent), "{name}");
+        match case["sequence"].as_array() {
+            Some(steps) => captured.extend(
+                steps
+                    .iter()
+                    .filter(|step| step["request"]["type"] == "batchModify")
+                    .map(|step| (format!("{name}/{}", step["step"]), &step["request"])),
+            ),
+            None => captured.push((name.clone(), &case["modify"]["request"])),
+        }
+    }
+    assert!(
+        captured.len() > cases.len(),
+        "the cloid sequence is included"
+    );
+    for (name, request) in captured {
+        assert_eq!(request["type"], sent["type"], "{name}");
+        assert_eq!(keys(request), keys(sent), "{name}");
         assert_eq!(
-            keys(&captured["modifies"][0]),
+            keys(&request["modifies"][0]),
             keys(&sent["modifies"][0]),
             "{name}"
         );
-        let mut order_keys = keys(&captured["modifies"][0]["order"]);
-        order_keys.push("c".into());
-        order_keys.sort();
+        // Captures without a cloid omit `c`; we always send one.
+        let mut order_keys = keys(&request["modifies"][0]["order"]);
+        if !order_keys.contains(&"c".to_owned()) {
+            order_keys.push("c".into());
+            order_keys.sort();
+        }
         assert_eq!(order_keys, keys(&sent["modifies"][0]["order"]), "{name}");
     }
     for (name, outcome) in [
@@ -491,4 +524,312 @@ fn a_modify_prepared_before_the_amend_deadline_cannot_claim_after_it() {
         assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
         assert_eq!(e.store().order("9").unwrap().price, 90.0);
     }
+}
+
+#[test]
+fn a_modify_of_an_order_hl_says_already_ended_reconciles_the_row() {
+    let (mut e, request) = boot_and_modify();
+    reply(
+        &mut e,
+        &request,
+        200,
+        &statuses(json!([{ "error": "Cannot modify canceled or filled order" }])),
+    );
+    let actions = prepared_now(&mut e);
+    assert_eq!(failed(&actions).unwrap().outcome, Some(Outcome::Rejected));
+    // It ended (filled or cancelled): an order read settles the row instead of leaving it Open.
+    let actions = advance_packet_timers(&mut e, actions, 6000.0);
+    let read = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if kind(r) == "frontendOpenOrders" => Some(r.clone()),
+            _ => None,
+        })
+        .expect("an order read reconciles the ended order");
+    reply(&mut e, &read, 200, "[]");
+    prepared_now(&mut e);
+    assert!(e.store().order("9").is_none(), "{:?}", e.store().order("9"));
+}
+
+#[test]
+fn a_modify_whose_price_became_executable_while_it_waited_is_not_sent() {
+    let (mut e, socket) = ready("disabled");
+    resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+    amend(&mut e, 85.0, None);
+    let issued = prepared_now(&mut e);
+    let read = order_status_read(&issued).expect("sizing precedes the modify");
+    // The mid falls through the new price while the sizing read is out.
+    message(
+        &mut e,
+        socket,
+        2002.0,
+        r#"{"channel":"allMids","data":{"mids":{"BTC":"80"}}}"#,
+    );
+    answer_order_status(&mut e, &read);
+    let actions = fire_timers(&mut e);
+    assert_eq!(exchange_writes(&actions), 0, "{actions:?}");
+    let error = failed(&actions).expect("refused");
+    assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+    assert!(
+        error
+            .message
+            .starts_with("Your BTC-PERP order was not changed"),
+        "{error:?}"
+    );
+    let order = e.store().order("9").unwrap();
+    assert_eq!((order.price, order.status), (90.0, OrderStatus::Open));
+}
+
+/// Accepts the passive modify of order 9 to 85 as new oid 12, on its own socket.
+fn modified_to_12() -> (Engine<Hyperliquid>, safe_cex_engine::SocketId) {
+    let (mut e, socket, request) = boot_and_modify_on_socket();
+    reply(
+        &mut e,
+        &request,
+        200,
+        &statuses(json!([{"resting":{"oid":12,"cloid":CLOID}}])),
+    );
+    done(&prepared_now(&mut e)).expect("accepted");
+    (e, socket)
+}
+
+#[test]
+fn a_second_amend_through_the_mid_after_a_modify_still_cancels_and_replaces_as_gtc() {
+    // HL rests the modified order as ALO; the caller's GTC must still decide the next amend.
+    let (mut e, _) = modified_to_12();
+    assert_eq!(
+        e.store().order("12").unwrap().time_in_force,
+        Some(TimeInForce::PostOnly)
+    );
+    e.handle(
+        3000.0,
+        Event::Command(Command::AmendOrder {
+            command: 8,
+            id: "12".into(),
+            price: Some(105.0),
+            amount: None,
+        }),
+    );
+    let cancel = write(&mut e);
+    assert_eq!(
+        body(&cancel)["action"]["type"],
+        "cancel",
+        "never an ALO modify that crosses"
+    );
+    reply(
+        &mut e,
+        &cancel,
+        200,
+        r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
+    );
+    let place = write(&mut e);
+    let wire = &body(&place)["action"]["orders"][0];
+    assert_eq!(wire["t"]["limit"]["tif"], "Gtc", "{wire}");
+    assert_eq!(wire["p"], "105");
+    // A separate order never reuses the cloid; only a modify carries it.
+    assert_ne!(wire["c"], CLOID);
+}
+
+#[test]
+fn a_refused_modify_leaves_the_order_record_as_it_was() {
+    let (mut e, socket, request) = boot_and_modify_on_socket();
+    reply(
+        &mut e,
+        &request,
+        200,
+        &statuses(json!([{ "error": "Price must be divisible by tick size. asset=0" }])),
+    );
+    failed(&prepared_now(&mut e)).expect("refused");
+    // A later frame for the unchanged original that omits its type must not adopt the
+    // refused modify's price or ALO.
+    let frame = json!({"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,
+        "cloid":CLOID,"side":"B","limitPx":"90","origSz":"1","sz":"1"},"status":"open"}]});
+    message(&mut e, socket, 2600.0, &frame.to_string());
+    prepared_now(&mut e);
+    let order = e.store().order("9").unwrap();
+    assert_eq!(order.price, 90.0);
+    assert_ne!(order.time_in_force, Some(TimeInForce::PostOnly));
+}
+
+#[test]
+fn a_stale_frame_for_the_modified_original_cannot_restore_it() {
+    let (mut e, socket) = modified_to_12();
+    resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+    assert!(e.store().order("9").is_none());
+    assert!(e.store().order("12").is_some());
+}
+
+#[test]
+fn the_moved_order_keeps_its_recorded_reduce_only_through_a_sparse_frame() {
+    let (mut e, socket) = ready("disabled");
+    let mut row = limit("A", "110", "1", "1", "Gtc");
+    row["reduceOnly"] = json!(true);
+    resting(&mut e, socket, row);
+    amend(&mut e, 115.0, None);
+    let request = write(&mut e);
+    assert_eq!(body(&request)["action"]["modifies"][0]["order"]["r"], true);
+    reply(
+        &mut e,
+        &request,
+        200,
+        &statuses(json!([{"resting":{"oid":12,"cloid":CLOID}}])),
+    );
+    done(&prepared_now(&mut e)).expect("accepted");
+    let cancelled = json!({"channel":"orderUpdates","data":[{"order":limit("A","110","1","1","Gtc"),"status":"canceled"}]});
+    message(&mut e, socket, 2600.0, &cancelled.to_string());
+    let sparse = json!({"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":12,
+        "cloid":CLOID,"side":"A","limitPx":"115","origSz":"1","sz":"1"},"status":"open"}]});
+    message(&mut e, socket, 2700.0, &sparse.to_string());
+    prepared_now(&mut e);
+    let order = e.store().order("12").expect("the moved order");
+    assert!(order.reduce_only, "{order:?}");
+    assert_eq!(order.price, 115.0);
+}
+
+#[test]
+fn a_modify_answered_filled_never_leaves_an_open_row() {
+    let (mut e, request) = boot_and_modify();
+    reply(
+        &mut e,
+        &request,
+        200,
+        &statuses(json!([{"filled":{"totalSz":"1","avgPx":"85","oid":12}}])),
+    );
+    let actions = prepared_now(&mut e);
+    let result = done(&actions).expect("settled");
+    assert_eq!(result["orderIds"], json!(["12"]));
+    assert!(e.store().order("9").is_none());
+    assert!(
+        e.store().order("12").is_none(),
+        "{:?}",
+        e.store().order("12")
+    );
+    let actions = advance_packet_timers(&mut e, actions, 6000.0);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if kind(r) == "clearinghouseState")),
+        "the fill refreshes the position: {actions:?}"
+    );
+}
+
+#[test]
+fn a_caller_client_id_already_on_an_open_order_is_refused_before_any_write() {
+    let (mut e, socket) = ready("disabled");
+    resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+    let order: safe_cex_engine::model::PlaceOrderOpts = serde_json::from_value(json!({
+        "symbol":"BTC-PERP","type":"limit","side":"buy","price":80,"amount":1,"clientOrderId":CLOID
+    }))
+    .unwrap();
+    e.handle(
+        2001.0,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: vec![order],
+        }),
+    );
+    let actions = fire_timers(&mut e);
+    let error = failed(&actions).expect("refused");
+    assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+    assert_eq!(exchange_writes(&actions), 0);
+}
+
+#[test]
+fn a_cancel_and_replace_amend_never_reuses_the_cloid() {
+    let (mut e, socket) = ready("disabled");
+    resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+    amend(&mut e, 105.0, None);
+    let cancel = write(&mut e);
+    reply(
+        &mut e,
+        &cancel,
+        200,
+        r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
+    );
+    let place = write(&mut e);
+    assert_ne!(body(&place)["action"]["orders"][0]["c"], CLOID);
+}
+
+#[test]
+fn a_client_id_lookup_after_a_modify_names_the_live_successor_without_an_order_status_read() {
+    // HL answers orderStatus(cloid) with the CANCELLED original after a modify (live,
+    // TEAL-29), so the lookup must come from the held successor, never from that read.
+    let (mut e, _) = modified_to_12();
+    e.handle_command(
+        5000.,
+        Command::Query {
+            command: 9,
+            query: safe_cex_engine::Query::OrderByClientId {
+                symbol: "BTC-PERP".into(),
+                client_order_id: CLOID.into(),
+            },
+        },
+        Some(safe_cex_engine::MAX_COMMAND_WAIT_MS),
+    )
+    .unwrap();
+    let actions = prepared_now(&mut e);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if kind(r) == "orderStatus")),
+        "{actions:?}"
+    );
+    let result = actions
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandDone { command: 9, result }) => {
+                Some(serde_json::from_str::<Value>(&result).unwrap())
+            }
+            _ => None,
+        })
+        .expect("answered");
+    assert_eq!(result["found"], true);
+    assert_eq!(result["order"]["id"], "12", "{result}");
+    assert_eq!(result["order"]["status"], "open", "{result}");
+}
+
+/// The live cloid capture (TEAL-29): the refused and accepted answers HL sent with a cloid.
+#[test]
+fn live_cloid_capture_keeps_the_cloid_on_the_new_oid() {
+    let capture: Value =
+        serde_json::from_str(include_str!("fixtures/hyperliquid-batch-modify.json")).unwrap();
+    let steps = capture["cases"]["cloid_reused_through_modify"]["sequence"]
+        .as_array()
+        .unwrap();
+    let step = |name: &str| {
+        steps
+            .iter()
+            .find(|s| s["step"] == name)
+            .unwrap_or_else(|| panic!("{name}"))
+    };
+    let modify = step("modify-accepted");
+    let sent = &modify["request"]["modifies"][0]["order"]["c"];
+    let kept = &modify["body"]["response"]["data"]["statuses"][0]["resting"]["cloid"];
+    assert_eq!(sent, kept, "HL keeps the cloid on the new oid");
+
+    let (mut e, request) = boot_and_modify();
+    reply(
+        &mut e,
+        &request,
+        200,
+        &step("modify-tick")["body"].to_string(),
+    );
+    let error = failed(&prepared_now(&mut e)).expect("tick refusal");
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(e.store().order("9").unwrap().price, 90.0);
+
+    let (mut e, request) = boot_and_modify();
+    reply(&mut e, &request, 200, &modify["body"].to_string());
+    let result = done(&prepared_now(&mut e)).expect("accepted");
+    let new_oid = modify["body"]["response"]["data"]["statuses"][0]["resting"]["oid"].to_string();
+    assert_eq!(result["orderIds"], json!([new_oid]));
+    assert!(e.store().order("9").is_none());
+    assert_eq!(
+        e.store()
+            .order(&new_oid)
+            .unwrap()
+            .client_order_id
+            .as_deref(),
+        Some(CLOID)
+    );
 }

@@ -1,12 +1,15 @@
 //! A plain limit amend's one `batchModify` row, read by what HL's answer proves.
 //! HL cancels the original first, then places the new order under a new oid.
-use super::custody::{MODIFY, table_message};
+use super::custody::{MODIFY, NOT_MODIFIABLE, table_message};
 use super::*;
 use safe_cex_engine::classify::{Native, NativeCode, WriteFact};
 use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
 
 /// The new order failed after HL's cancel ran, so nothing rests (live 2026-12-01, TEAL-29).
 const PLACEMENT_FAILED: &str = "Error placing new order during modify: ";
+
+/// The market reached the new price while the amend waited; a retry plans cancel-replace.
+pub(super) const NOW_EXECUTABLE: &str = "the market reached its new price before it was sent";
 
 pub(super) fn unchanged(symbol: &str, detail: &str) -> String {
     safe_cex_engine::error::with_detail(&format!("Your {symbol} order was not changed"), detail)
@@ -45,7 +48,7 @@ impl Hyperliquid {
         oid: u64,
         resting: bool,
     ) {
-        let Effect::Modify { source, record } = &request.effect else {
+        let Effect::Modify { source, record, .. } = &request.effect else {
             return;
         };
         let id = oid.to_string();
@@ -58,6 +61,7 @@ impl Hyperliquid {
                 None,
             )
             .is_err()
+            || cx.validate_http_write_effects(&request.context).is_err()
         {
             self.schedule_orders(cx);
             self.finish_trade(cx, Err(unproven("Invalid Hyperliquid modify response")));
@@ -70,11 +74,15 @@ impl Hyperliquid {
                 position_key: None,
             }]);
         }
-        self.acknowledge_order_write(cx, &source.symbol);
+        let intent = self
+            .trading
+            .intended_tif
+            .remove(&source.id)
+            .unwrap_or(source.time_in_force);
         if moved || !resting {
-            self.account.suppressed.insert(source.id.clone(), cx.now);
-            cx.store.remove_orders(&[&source.id]);
-            self.account.pending.remove(&source.id);
+            self.retire_modify_source(cx, source);
+        } else {
+            self.acknowledge_order_write(cx, &source.symbol);
         }
         let mut order = record.order.clone();
         order.id = id.clone();
@@ -88,6 +96,12 @@ impl Hyperliquid {
             );
         }
         if resting {
+            if self.trading.intended_tif.len() >= 500 {
+                self.trading
+                    .intended_tif
+                    .retain(|id, _| cx.store.order(id).is_some());
+            }
+            self.trading.intended_tif.insert(id.clone(), intent);
             order.status = OrderStatus::Open;
             // A stream row can precede the ACK; it keeps its own fills and status.
             if cx.store.order(&id).is_some() {
@@ -137,7 +151,8 @@ impl Hyperliquid {
                 )
             });
         self.schedule_orders(cx);
-        if recorded.is_err() {
+        // The recorded cancel is what authorizes retiring the source row.
+        if recorded.is_err() || cx.validate_http_write_effects(&request.context).is_err() {
             self.finish_trade(cx, Err(unproven("Invalid Hyperliquid modify response")));
             return;
         }
@@ -151,11 +166,27 @@ impl Hyperliquid {
             job.effective = true;
             job.replacing_order = Some(source.symbol.clone());
         }
+        // HL said it cancelled the original; a lagging read must not bring it back.
+        self.retire_modify_source(cx, source);
+        self.restore_cancel(cx, &request.effect);
         let error = VenueError::new(detail)
             .kind(ErrorKind::Rejected)
             .outcome(Outcome::Rejected)
             .venue_message(native.message);
         self.finish_trade(cx, Err(error));
+    }
+
+    /// HL cancelled the source: retire its row as a confirmed cancel does, so neither a
+    /// late stream frame nor a lagging snapshot can restore it.
+    fn retire_modify_source(&mut self, cx: &mut Cx<'_, Pending>, source: &Order) {
+        self.acknowledge_order_write(cx, &source.symbol);
+        self.account.suppressed.insert(source.id.clone(), cx.now);
+        cx.store.remove_orders(&[&source.id]);
+        self.account
+            .preplacements
+            .retain(|p| p.order.symbol != source.symbol || p.order.side != source.side);
+        self.account.pending.remove(&source.id);
+        self.trading.intended_tif.remove(&source.id);
     }
 
     /// Refused before the cancel, leaving the order as it was, or an unproven refusal.
@@ -207,6 +238,14 @@ impl Hyperliquid {
             self.schedule_orders(cx);
             self.finish_trade(cx, Err(unproven("Invalid Hyperliquid modify response")));
             return;
+        }
+        self.restore_cancel(cx, &request.effect);
+        // HL says the order already ended, but not whether it filled or was cancelled.
+        if refused && native.message == NOT_MODIFIABLE {
+            self.schedule_orders(cx);
+            if !self.spot_market(cx, &source.symbol) {
+                self.schedule_position_refresh(cx, &source.symbol);
+            }
         }
         let row = if refused {
             ElementResult::NotSent {

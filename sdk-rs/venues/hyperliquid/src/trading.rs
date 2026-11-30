@@ -91,6 +91,9 @@ pub struct Trading {
     amend_issuing: bool,
     amend_retry: Option<(TimerId, String, AmendRead)>,
     retired_intent_timers: Vec<TimerId>,
+    /// The caller's time in force for orders a modify moved: HL rests them as ALO,
+    /// which must not make a later amend through the mid post-only.
+    intended_tif: std::collections::HashMap<String, Option<TimeInForce>>,
 }
 /// A read continuation is bound to one genuine preflight and its original bound.
 #[derive(Clone, Copy, PartialEq)]
@@ -317,6 +320,8 @@ enum Effect {
     Modify {
         source: Box<Order>,
         record: Box<Placement>,
+        /// The client ID's record before the modify, restored when it does not apply.
+        previous: Option<Box<Placement>>,
     },
     Leverage {
         symbol: String,
@@ -468,6 +473,26 @@ impl Hyperliquid {
         let mut amend_size = None;
         let (command, steps) = match command {
             Command::PlaceOrders { command, orders } => {
+                // HL accepts a cloid already on a live order, and a cloid lookup then
+                // cannot tell them apart; only a modify carries one forward (TEAL-29).
+                if let Some(id) = orders
+                    .iter()
+                    .filter_map(|o| o.client_order_id.as_deref())
+                    .find(|id| {
+                        cx.store
+                            .orders()
+                            .iter()
+                            .any(|o| o.client_order_id.as_deref() == Some(*id))
+                    })
+                {
+                    cx.refuse_command(
+                        Operation::Mutation,
+                        not_sent(format!(
+                            "Hyperliquid client order ID {id} is already on an open order"
+                        )),
+                    );
+                    return;
+                }
                 if let Err(error) = self.preflight(cx, &orders) {
                     cx.refuse_command(Operation::Mutation, not_sent(error));
                     return;
@@ -579,7 +604,12 @@ impl Hyperliquid {
                         old.amount
                     }),
                     reduce_only: Some(old.reduce_only),
-                    time_in_force: old.time_in_force,
+                    time_in_force: self
+                        .trading
+                        .intended_tif
+                        .get(&old.id)
+                        .copied()
+                        .unwrap_or(old.time_in_force),
                     trigger_price: None,
                     stop_loss: None,
                     take_profit: None,
@@ -1219,6 +1249,10 @@ impl Hyperliquid {
             }
             Step::Restore => self.prepare_protective_restore(cx),
             Step::Modify { source, opts } => {
+                // The book can move during the queue wait and sizing read.
+                if !modifiable(cx, &source, &opts) {
+                    return Err(modify::unchanged(&source.symbol, modify::NOW_EXECUTABLE));
+                }
                 let (mut wires, grouping) = self.wires(cx, &opts)?;
                 if grouping != "na" || wires.len() != 1 {
                     return Err("Hyperliquid amendment is not a plain limit order".into());
@@ -1238,6 +1272,13 @@ impl Hyperliquid {
                         modifies: vec![ModifyWire { oid, order }],
                     },
                     Effect::Modify {
+                        previous: record
+                            .order
+                            .client_order_id
+                            .as_ref()
+                            .and_then(|c| self.account.records.get(c))
+                            .cloned()
+                            .map(Box::new),
                         source,
                         record: Box::new(record),
                     },
@@ -1421,17 +1462,6 @@ impl Hyperliquid {
                         Some(429) => rejected(error, ErrorKind::RateLimited),
                         Some(400..=407 | 409..=499) => rejected(error, ErrorKind::Rejected),
                         _ => error.outcome(Outcome::Unknown),
-                    };
-                    // HL refused the whole action, so its cancel never ran.
-                    let error = match &request.effect {
-                        Effect::Modify { source, .. }
-                            if error.outcome == Some(Outcome::Rejected) =>
-                        {
-                            let mut error = error;
-                            error.message = modify::unchanged(&source.symbol, &error.message);
-                            error
-                        }
-                        _ => error,
                     };
                     self.finish_trade(cx, Err(error));
                     return;
@@ -1748,7 +1778,24 @@ impl Hyperliquid {
     pub(crate) fn settings_uncertain(&self, symbol: &str) -> bool {
         self.trading.uncertain_settings.contains(symbol)
     }
-    fn restore_cancel(&self, cx: &mut Cx<'_, Pending>, effect: &Effect) {
+    fn restore_cancel(&mut self, cx: &mut Cx<'_, Pending>, effect: &Effect) {
+        // A frame for the unchanged order must not adopt the modify's price or tif.
+        if let Effect::Modify {
+            record, previous, ..
+        } = effect
+            && let Some(cloid) = &record.order.client_order_id
+        {
+            match previous {
+                Some(previous) => {
+                    self.account
+                        .records
+                        .insert(cloid.clone(), (**previous).clone());
+                }
+                None => {
+                    self.account.records.remove(cloid);
+                }
+            }
+        }
         if let Effect::Cancel(orders) = effect {
             for o in orders {
                 cx.store.update_order(&o.id, |live| {

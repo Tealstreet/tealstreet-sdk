@@ -73,24 +73,46 @@ Live mainnet captures (TEAL-29, `tests/fixtures/hyperliquid-batch-modify.json`)
 show that HL cancels the original first, then places the new order:
 
 - **Accepted** (`resting`/`filled`): HL returns a new oid and cancels the original.
-  The original row is retired, and the new oid takes its place under the same
-  client ID, resting as ALO. The result names the new oid.
+  The answer echoes the cloid (`{"resting":{"oid":N,"cloid":C}}`). The original row is
+  retired and suppressed, and the new oid takes its place under the same client ID,
+  resting as ALO. A `filled` answer leaves no open row and refreshes the position.
+  The result names the new oid.
 - **`Error placing new order during modify: …`**: HL cancelled the original before
   the new order failed, so nothing rests. This reports the same lost-order outcome
   as a refused cancel-then-replace replacement: the outcome is Unknown, the order
-  is noted as cancelled with its replacement declined, and nothing is resent.
+  is noted as cancelled with its replacement declined, and nothing is resent. The
+  recorded cancel (a known effect) retires and suppresses the row, so a lagging read
+  cannot restore it.
 - **Refused in validation** (`Price must be divisible by tick size.`, `Cannot modify
   canceled or filled order`), or a top-level `status: "err"`: the cancel never ran.
-  The outcome is Rejected: "Your X order was not changed".
+  The outcome is Rejected: "Your X order was not changed". `Cannot modify canceled or
+  filled order` also schedules order and position reads, because the order has
+  ended without saying how.
 - **Any other refusal**, a reply that is not one readable order row, an HTTP failure
   or a lost response: Unknown, fenced until a settled order read, never resent.
   An immediate `orderStatus` was seen to lag an accepted modify, so a single read
   is never taken as proof.
 
+A modify that does not apply restores the client ID's previous placement record,
+so a later frame for the unchanged order never adopts the refused price or ALO.
+
+**Client IDs.** `orderStatus` by cloid answered with the *cancelled* original after an
+accepted modify, while the new oid held the cloid. So nothing after a modify is read
+by cloid. Every check is keyed by oid, and a client-ID lookup is answered from the
+held successor. HL also accepts a cloid already on a live order. A placement whose
+caller client ID is already on an open order is therefore refused `notSent` before
+any write. Only a modify carries a cloid forward; a cancel-then-replace replacement
+always mints a fresh one.
+
 Modify is used only where the new price cannot take liquidity. HL rests the new
 order as ALO, and an ALO that would cross fails after the cancel, losing the
 order. So the modify path takes a post-only order, or a GTC limit on the passive
-side of the mid (the mark when there is no mid). These keep cancel-then-replace:
+side of the mid (the mark when there is no mid). The caller's time in force decides
+this, not the ALO HL rests a modified order with: a GTC modified once is still GTC
+to the next amend. The check runs again when the modify is prepared, after the
+queue wait and sizing read; a price that has become executable is refused `notSent`
+("the market reached its new price before it was sent"), and a retry plans
+cancel-then-replace. These keep cancel-then-replace:
 
 - a GTC limit priced at or through the mid, so that it may fill as asked;
 - an amend with no reference price;
