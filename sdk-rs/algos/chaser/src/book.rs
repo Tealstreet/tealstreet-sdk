@@ -181,6 +181,11 @@ fn settled_refusal(error: &VenueError) -> Option<(&'static str, &'static str)> {
         ErrorKind::InvalidInput | ErrorKind::InsufficientBalance | ErrorKind::Unsupported => {
             Some(("The venue refused the order", "the venue refused the order"))
         }
+        // The engine's one reduce-only refusal is `Rejected` like a post-only cross, but
+        // repricing cannot make it reduce anything, so it settles the chase too.
+        ErrorKind::Rejected if error.message == safe_cex_engine::error::REDUCE_ONLY_REFUSED => {
+            Some(("The venue refused the order", "the venue refused the order"))
+        }
         _ => None,
     }
 }

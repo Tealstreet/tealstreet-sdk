@@ -839,6 +839,31 @@ async fn a_reduce_only_refused_for_position_ends_the_chase_on_its_first_placemen
     .await;
 }
 
+// The engine's reduce-only refusal reads `Rejected`, yet ends the chase like the venue
+// text above did (Binance -2022 and Bybit 110017 were InvalidInput before #3917).
+#[tokio::test(start_paused = true)]
+async fn the_engine_reduce_only_refusal_ends_the_chase_on_its_first_placement() {
+    local(async {
+        let port = FakePort::new("binance");
+        let tries = refuse_placements(
+            &port,
+            VenueError::reduce_only_refused("ReduceOnly Order is rejected.").venue_code("-2022"),
+        );
+        let (factory, _cx) = start(&port, BUY_ONE);
+        settle(30_000).await;
+        assert_eq!(tries.get(), 1);
+        assert_eq!(port.completes().len(), 1);
+        assert!(
+            factory
+                .book()
+                .active_chasers()
+                .iter()
+                .all(|chaser| chaser.is_stopped)
+        );
+    })
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_unaffordable_or_unsupported_order_is_placed_once() {
     for kind in [ErrorKind::InsufficientBalance, ErrorKind::Unsupported] {
