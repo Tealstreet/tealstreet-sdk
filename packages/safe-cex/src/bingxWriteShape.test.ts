@@ -30,7 +30,7 @@ describe('closed BingX invalid-input shape', () => {
     Object.defineProperty(error, 'bingxWriteShape', {get() {throw new Error('unreadable');}});
     expect(serializeCommandError(error).bingxWriteShape).toBeUndefined();
   });
-  it('keeps a code-0 Unknown reason and drops it from a code-0 error that is not Unknown', () => {
+  it('keeps a code-0 Unknown reason; drops it from a code-0 non-Unknown and a non-zero-code Unknown', () => {
     const shape: BingxWriteShapeDetail = { ...record(), endpointFamily: 'amend', method: 'POST', unconfirmed: 'amendAck' };
     const unknown = new ExchangeError('fixture unknown', { message: 'fixture unknown', kind: 'internal', outcome: 'unknown', venueCode: '0', bingxWriteShape: shape });
     expect(exchangeErrorTags(classifiedError(deserializeCommandError(structuredClone(serializeCommandError(unknown)))))).toMatchObject({
@@ -38,6 +38,9 @@ describe('closed BingX invalid-input shape', () => {
     });
     const rejected = new ExchangeError('fixture', { message: 'fixture', kind: 'internal', outcome: 'rejected', venueCode: '0', bingxWriteShape: shape });
     expect(rejected.bingxWriteShape).toBeUndefined();
+    const otherCode = new ExchangeError('fixture', { message: 'fixture', kind: 'internal', outcome: 'unknown', venueCode: '109421', bingxWriteShape: shape });
+    expect(otherCode.bingxWriteShape).toBeUndefined();
+    expect(serializeCommandError({ message: 'fixture', kind: 'internal', outcome: 'unknown', venueCode: '109421', bingxWriteShape: shape }).bingxWriteShape).toBeUndefined();
   });
   it('does not invent a record for success, unrelated failures or malformed values', () => {
     expect(serializeCommandError(new Error('fixture success')).bingxWriteShape).toBeUndefined();

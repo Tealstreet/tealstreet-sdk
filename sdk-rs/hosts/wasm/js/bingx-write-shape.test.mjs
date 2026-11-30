@@ -23,6 +23,7 @@ test('a code-0 Unknown keeps its closed reason; other code-0 errors gain no shap
  const shape={...record(),endpointFamily:'amend',method:'POST',unconfirmed:'amendAck'};
  assert.deepEqual(host.bingxWriteShapeFromError({kind:'internal',outcome:'unknown',venueCode:'0',bingxWriteShape:shape}),shape);
  assert.equal(host.bingxWriteShapeFromError({kind:'internal',outcome:'rejected',venueCode:'0',bingxWriteShape:shape}),undefined);
+ assert.equal(host.bingxWriteShapeFromError({kind:'internal',outcome:'unknown',venueCode:'109421',bingxWriteShape:shape}),undefined);
 });
 
 test('nested indexed outcomes preserve the same validated record',()=>{

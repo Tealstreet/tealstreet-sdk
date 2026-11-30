@@ -155,38 +155,100 @@ fn success_auth_network_and_before_send_refusals_do_not_gain_shape() {
 }
 
 // A code-0 reply that does not prove the change is Unknown (EM6); its shape says
-// which endpoint and target answered, as a refusal's does.
+// which endpoint and target answered and, closed, which proof was missing.
 #[test]
-fn an_unproven_code_zero_cancel_or_amend_keeps_its_closed_shape() {
-    let mut guarded = guarded_stop(true);
-    edit_stop(&mut guarded);
-    guarded.reply(r#"{"code":0,"data":{}}"#);
-    let mut amend = Harness::new(Some((order(), "LIMIT")));
-    amend.command(Command::AmendOrder {
+fn an_unproven_code_zero_write_keeps_its_closed_shape_and_reason() {
+    let limit = || Harness::new(Some((order(), "LIMIT")));
+    let amend = |h: &mut Harness, amount: Option<f64>, price: Option<f64>| {
+        h.command(Command::AmendOrder {
+            command: 1,
+            id: order().id,
+            amount,
+            price,
+        })
+    };
+    let mut guarded_cancel = guarded_stop(true);
+    edit_stop(&mut guarded_cancel);
+    guarded_cancel.reply(r#"{"code":0,"data":{}}"#);
+
+    let mut cancel = limit();
+    cancel.command(Command::CancelOrders {
         command: 1,
-        id: order().id,
-        amount: Some(0.8),
-        price: None,
+        ids: vec![order().id],
     });
-    amend.reply(
+    cancel.reply(r#"{"code":0,"data":{"orderId":"another-order","status":"CANCELED"}}"#);
+
+    let mut size = limit();
+    amend(&mut size, Some(0.8), None);
+    size.reply(
         r#"{"code":0,"data":{"orderId":"another-order","symbol":"BTC-USDT","quantity":"0.8"}}"#,
     );
-    for (h, endpoint, method, kind, reason) in [
-        (&guarded, "order", "DELETE", "stopLoss", "cancelUnproven"),
-        (&amend, "amend", "POST", "limit", "amendAck"),
+
+    let mut replace = limit();
+    amend(&mut replace, None, Some(96.0));
+    replace.reply(r#"{"code":0,"data":{"cancelResult":"false","newOrderResult":"false"}}"#);
+
+    // Cancel proven, then the replacement's code-0 ACK names no order at all.
+    let mut place = guarded_stop(true);
+    edit_stop(&mut place);
+    cancel_stop(&mut place);
+    place.reply(r#"{"code":0,"data":{"order":{"symbol":"BTC-USDT","side":"SELL","type":"STOP_MARKET","status":"NEW"}}}"#);
+
+    // Cancel proven, then the replacement's ACK names the cancelled original.
+    let mut unproven = guarded_stop(true);
+    edit_stop(&mut unproven);
+    cancel_stop(&mut unproven);
+    unproven.reply(&serde_json::json!({"code":0,"data":{"order":{"orderId":order().id,"symbol":"BTC-USDT","side":"SELL","type":"STOP_MARKET","status":"NEW"}}}).to_string());
+
+    for (case, h, endpoint, method, kind, reason) in [
+        (
+            "guarded cancel",
+            &guarded_cancel,
+            "order",
+            "DELETE",
+            "stopLoss",
+            "cancelUnproven",
+        ),
+        ("cancel", &cancel, "order", "DELETE", "limit", "cancelAck"),
+        ("size amend", &size, "amend", "POST", "limit", "amendAck"),
+        (
+            "price replace",
+            &replace,
+            "cancelReplace",
+            "POST",
+            "limit",
+            "replaceAck",
+        ),
+        (
+            "guarded place",
+            &place,
+            "order",
+            "POST",
+            "stopLoss",
+            "placeAck",
+        ),
+        (
+            "guarded original id",
+            &unproven,
+            "order",
+            "POST",
+            "stopLoss",
+            "placementUnproven",
+        ),
     ] {
-        assert!(h.requests.is_empty(), "{endpoint}: nothing more is sent");
+        assert!(h.requests.is_empty(), "{case}: nothing more is sent");
         assert_eq!(
             h.failures[0].outcome,
-            Some(safe_cex_engine::Outcome::Unknown)
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{case}"
         );
         let actual = shape(h);
-        assert_eq!(actual["endpointFamily"], endpoint);
-        assert_eq!(actual["method"], method);
-        assert_eq!(actual["targetKind"], kind);
-        assert_eq!(actual["idClass"], "numeric");
-        assert_eq!(actual["unconfirmed"], reason);
-        assert!(!actual.to_string().contains(&order().id));
+        assert_eq!(actual["endpointFamily"], endpoint, "{case}");
+        assert_eq!(actual["method"], method, "{case}");
+        assert_eq!(actual["targetKind"], kind, "{case}");
+        assert_eq!(actual["idClass"], "numeric", "{case}");
+        assert_eq!(actual["unconfirmed"], reason, "{case}");
+        assert!(!actual.to_string().contains(&order().id), "{case}");
     }
 }
 
