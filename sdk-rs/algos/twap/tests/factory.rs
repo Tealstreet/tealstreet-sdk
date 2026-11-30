@@ -2035,8 +2035,11 @@ async fn a_lost_row_never_shares_a_by_id_cancel_with_a_resting_slice() {
         ("txflow", true),
         ("krakenspot", true),
         ("polymarket", true),
+        ("binance", true),
+        ("grvt", true),
+        ("phemex", true),
         ("okx", false),
-        ("binance", false),
+        ("paradex", false),
     ] {
         LocalSet::new()
             .run_until(async {
@@ -2057,6 +2060,17 @@ async fn a_lost_row_never_shares_a_by_id_cancel_with_a_resting_slice() {
                         (true, vec!["order-b".to_owned()]),
                         (!by_symbol, vec!["order-a".to_owned()]),
                     ],
+                    "{venue}"
+                );
+                // The TWAP's own slice proves its symbol (TEAL-23).
+                assert!(
+                    !port.commands.borrow().iter().any(|command| matches!(
+                        command,
+                        Command::CancelOrdersWithSymbols {
+                            own_orders: false,
+                            ..
+                        }
+                    )),
                     "{venue}"
                 );
             })

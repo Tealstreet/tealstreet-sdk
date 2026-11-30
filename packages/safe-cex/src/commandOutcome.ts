@@ -313,6 +313,7 @@ export const exchangeErrorTags = (value: unknown): Record<string, string> => {
     tags.bingx_target_kind = shape.targetKind;
     tags.bingx_symbol_format = shape.symbolFormat;
     tags.bingx_replacement = shape.replacement;
+    tags.bingx_unconfirmed = shape.unconfirmed;
   }
   const { causeCode, historyDecode } = historyErrorDiagnostics(value);
   if (causeCode) tags.cause_code = causeCode;

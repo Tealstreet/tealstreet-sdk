@@ -482,6 +482,7 @@ fn an_order_the_store_has_lost_is_cancelled_by_its_id_and_symbol() {
             id: "77".into(),
             symbol: "BTCUSDT".into(),
         }],
+        own_orders: false,
     });
     assert_eq!(count(&h, "cancel"), 1, "{:?}", h.done);
 }

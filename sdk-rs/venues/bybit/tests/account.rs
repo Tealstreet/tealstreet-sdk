@@ -217,6 +217,10 @@ fn private_startup_signs_reads_and_loads_the_account() {
         (10.0, 86000.5, Some(95.0))
     );
     assert_eq!(position.margin_type, Some(MarginType::Cross));
+    // AGT-391 control: linear PnL is already quote-valued, so it is published unchanged with no native coin PnL.
+    assert_eq!(position.unrealized_pnl, 10.0);
+    assert_eq!(store.public_unrealized_pnl(0), Some(10.0));
+    assert_eq!(store.position_output_extras(0).unwrap()[1], None);
     assert_eq!(store.setting("ETHUSDT").unwrap().leverage, 20.0);
     assert_eq!(store.setting("BTCUSDT").unwrap().leverage, 10.0);
 

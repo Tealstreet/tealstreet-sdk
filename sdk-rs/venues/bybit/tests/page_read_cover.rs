@@ -118,6 +118,7 @@ fn an_unknown_page_cancel_owes_one_successor_behind_a_pre_cancel_source_read() {
             id: "native-stop".into(),
             symbol: "BTCUSDT".into(),
         }],
+        own_orders: false,
     });
     let cancel = page.take("/v5/order/cancel");
     page.event(Event::HttpFailed {

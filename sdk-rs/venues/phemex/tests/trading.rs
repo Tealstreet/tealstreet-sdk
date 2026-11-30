@@ -435,16 +435,9 @@ fn explicit_stp_rejects_the_whole_batch_before_any_io() {
 
 #[test]
 fn unsupported_shared_commands_complete_with_error_without_io() {
-    use safe_cex_engine::model::{CancelOrderRef, StpMode};
+    use safe_cex_engine::model::StpMode;
     // Supported leverage reads are covered in leverage_context.rs.
     for unsupported in [
-        Command::CancelOrdersWithSymbols {
-            command: 1,
-            orders: vec![CancelOrderRef {
-                id: "unreconciled".into(),
-                symbol: "BTCUSDT".into(),
-            }],
-        },
         Command::FetchStpMode { command: 1 },
         Command::SetStpMode {
             command: 1,
@@ -1121,6 +1114,113 @@ fn an_id_never_seen_is_refused_unsent() {
     );
     assert!(writes(&a).is_empty());
     assert!(done(&a).unwrap_err().contains("requires a cached order"));
+}
+
+fn cancel_named(e: &mut Engine<PhemexPerpetuals>, id: &str, symbol: &str) -> Vec<Action> {
+    cancel_named_by(e, id, symbol, true)
+}
+
+fn cancel_named_by(
+    e: &mut Engine<PhemexPerpetuals>,
+    id: &str,
+    symbol: &str,
+    own_orders: bool,
+) -> Vec<Action> {
+    command(
+        e,
+        Command::CancelOrdersWithSymbols {
+            command: 1,
+            orders: vec![CancelOrderRef {
+                id: id.into(),
+                symbol: symbol.into(),
+            }],
+            own_orders,
+        },
+    )
+}
+
+/// The algos cancel an order whose row and kept copy are gone with its symbol
+/// (AGT-394). In one-way mode that and its id are all Phemex needs.
+#[test]
+fn an_id_never_seen_is_cancelled_by_its_named_symbol() {
+    for (answer, status) in [
+        (
+            json!({"code":0,"data":{"orderID":"stranger","ordStatus":"Canceled","bizError":0}}),
+            "Canceled",
+        ),
+        // OM_ORDER_NOT_FOUND: nothing rests under that id, filled or cancelled alike.
+        (
+            json!({"code":10002,"msg":"OM_ORDER_NOT_FOUND","data":null}),
+            "gone",
+        ),
+    ] {
+        let mut e = engine();
+        let a = cancel_named(&mut e, "stranger", "BTCUSDT");
+        let r = &writes(&a)[0];
+        assert!(r.url.contains("/g-orders/cancel?"), "{}", r.url);
+        assert_eq!(p(r, "orderID").as_deref(), Some("stranger"));
+        assert_eq!(p(r, "symbol").as_deref(), Some("BTCUSDT"));
+        assert_eq!(p(r, "posSide").as_deref(), Some("Merged"));
+        let a = respond(&mut e, r, answer);
+        assert!(done(&a).is_ok(), "{status}: {:?}", done(&a));
+        assert!(e.store().order("stranger").is_none(), "{status}");
+    }
+}
+
+/// A hedge-mode order's position side lived on its row: without that, a guessed
+/// side could be answered "not found" for an order still resting on the other.
+#[test]
+fn a_hedged_id_never_seen_is_refused_unsent() {
+    let mut e = engine_mode("Hedged");
+    let a = cancel_named(&mut e, "stranger", "BTCUSDT");
+    assert!(writes(&a).is_empty());
+    assert!(
+        done(&a).unwrap_err().contains("position side"),
+        "{:?}",
+        done(&a)
+    );
+}
+
+/// Only a whole order, on a market the store lists, gets a stand-in: a leg's
+/// cancel would name its entry order.
+#[test]
+fn a_named_cancel_phemex_cannot_resolve_is_refused_unsent() {
+    for (id, symbol) in [("stranger__stop_loss", "BTCUSDT"), ("stranger", "ETHUSDT")] {
+        let mut e = engine();
+        let a = cancel_named(&mut e, id, symbol);
+        assert!(writes(&a).is_empty(), "{id} {symbol}");
+        assert!(done(&a).is_err(), "{id} {symbol}");
+    }
+}
+
+/// A listed row's own symbol routes its cancel, as by id, whoever names it.
+#[test]
+fn a_named_cancel_of_a_listed_row_goes_by_that_row() {
+    for own_orders in [true, false] {
+        let mut e = engine_mode("Hedged");
+        let mut row = order("old");
+        row.side = OrderSide::Sell;
+        e.store_mut().upsert_order(row);
+        let a = cancel_named_by(&mut e, "old", "BTCUSDT", own_orders);
+        let r = &writes(&a)[0];
+        assert_eq!(p(r, "orderID").as_deref(), Some("old"));
+        assert_eq!(p(r, "posSide").as_deref(), Some("Short"));
+    }
+}
+
+/// Only an algo naming its own order proves the symbol (TEAL-23). Any other caller
+/// could name the wrong one, and 10002 there would read as gone while the order rests
+/// on its real symbol, so a rowless id is refused before sending.
+#[test]
+fn a_rowless_id_another_caller_names_is_refused_unsent() {
+    let mut e = engine();
+    let a = cancel_named_by(&mut e, "stranger", "BTCUSDT", false);
+    assert!(writes(&a).is_empty());
+    assert!(
+        done(&a).unwrap_err().contains("requires a cached order"),
+        "{:?}",
+        done(&a)
+    );
 }
 
 #[test]

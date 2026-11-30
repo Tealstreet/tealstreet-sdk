@@ -469,7 +469,9 @@ impl Hyperliquid {
                 (command, VecDeque::from([Step::Cancel(orders)]))
             }
             // An order the store has lost is still cancelled by its id and symbol.
-            Command::CancelOrdersWithSymbols { command, orders } => (
+            Command::CancelOrdersWithSymbols {
+                command, orders, ..
+            } => (
                 command,
                 VecDeque::from([Step::Cancel(
                     orders

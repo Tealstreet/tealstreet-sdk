@@ -732,6 +732,27 @@ async fn a_delegated_resume_completing_after_the_switch_is_refused() {
         .await;
 }
 
+// Review A on #3906: dropping the last owner would also erase the key, so only a second
+// owner (a settings predecessor, a transient `delegated()` clone) shows the switch revokes.
+#[tokio::test]
+async fn the_switch_revokes_the_key_even_while_another_owner_holds_it() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let other_owner = f.account.delegated().unwrap();
+            let (joined, _) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            assert!(joined.delegated().is_none());
+            assert!(
+                !other_owner.available(),
+                "the switch revokes, not only drops, the key"
+            );
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
 fn signing_modes(frames: &Mutex<Vec<String>>) -> Vec<Value> {
     frames
         .lock()

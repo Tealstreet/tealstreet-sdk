@@ -852,6 +852,7 @@ fn cancel_with_caller_symbol_works_before_reconciliation_and_for_external_orders
                 id: id.into(),
                 symbol: "BTCUSDT".into(),
             }],
+            own_orders: false,
         });
         let cancel = h.take(Method::Delete);
         assert!(

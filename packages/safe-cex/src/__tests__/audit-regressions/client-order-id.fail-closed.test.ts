@@ -410,11 +410,38 @@ describe('mintClientOrderId', () => {
     ['binance', BinanceExchange, 'x-s3vFFRQp'],
     ['binancepm', BinancePMExchange, 'x-s3vFFRQp'],
     ['binancespot', BinanceSpotExchange, 'x-s3vFFRQp'],
-    ['okx', OKXExchange, 'e847386590ce4dBC'],
+    ['okx', OKXExchange, '4415b2ef965e42BC'],
     ['blofin', BlofinExchange, 'b3cdedc0a20880ba'],
     ['phemex', PhemexExchange, 'Tealstreet_'],
   ] as Array<[string, ExchangeCtor, string]>)('%s keeps its broker prefix', (name, Ctor, prefix) => {
     expect(setup(name, Ctor).exchange.mintClientOrderId(order())).toMatch(new RegExp(`^${prefix}`));
+  });
+
+  describe('okx with a per-account broker code', () => {
+    const mint = (okxBrokerId: unknown) => {
+      const store = new FrameStore();
+      store.apply(
+        nativeFixture(
+          { markets: [MARKET] },
+          store.markets.map((row) => row.symbol),
+        ),
+      );
+      const options = { key: 'key', secret: 'secret', passphrase: 'passphrase', tealstreetTunnel: false };
+      const exchange = new RustEngineExchange('okx', { ...options, extra: { okxBrokerId } as never }, store);
+      adoptEngineCapabilities(exchange);
+      return exchange.mintClientOrderId(order());
+    };
+
+    it('prefixes a minted ID with a valid sub-broker code', () => {
+      expect(mint('9ab882ede824SUDE')).toMatch(/^9ab882ede824SUDE[A-Za-z0-9]{1,16}$/);
+    });
+
+    it.each([undefined, '', '9ab882ede824SUD-', '9ab882ede824SUDE0', 'süb', 42])(
+      'keeps the main code for %j',
+      (okxBrokerId) => {
+        expect(mint(okxBrokerId)).toMatch(/^4415b2ef965e42BC[A-Za-z0-9]{1,16}$/);
+      },
+    );
   });
 
   it.each(NOT_HONORING)('%s mints nothing', (name, Ctor) => {

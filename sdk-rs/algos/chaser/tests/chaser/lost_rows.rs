@@ -6,7 +6,8 @@ use safe_cex_chaser::ANSWER_BOUND_MS;
 
 /// The venue's refusals for an id its store lacks: a by-id cancel is refused
 /// whole before sending (Binance, Bybit, Hyperliquid, OKX), and the
-/// symbol-routed form goes unanswered (OKX) or is refused (Binance).
+/// symbol-routed form goes unanswered (OKX) or is refused (Paradex; elsewhere,
+/// an id the engine cannot resolve).
 fn venue_refuses_unlisted(port: &Rc<FakePort>, drops_symbol_route: bool) {
     let weak = Rc::downgrade(port);
     let mut inner = std::mem::replace(
@@ -69,15 +70,8 @@ fn told_open(port: &FakePort, id: &str) -> bool {
 #[tokio::test(start_paused = true)]
 async fn a_lost_row_goes_by_id_where_the_venue_plans_no_symbol_route_and_its_refusal_is_told() {
     local(async {
-        // Binance, GRVT, Paradex and Phemex refuse the symbol form; OKX never answers it.
-        for (venue, drops_symbol_route) in [
-            ("okx", true),
-            ("okxeu", true),
-            ("binance", false),
-            ("grvt", false),
-            ("paradex", false),
-            ("phemex", false),
-        ] {
+        // Paradex refuses the symbol form; OKX never answers it.
+        for (venue, drops_symbol_route) in [("okx", true), ("okxeu", true), ("paradex", false)] {
             let port = FakePort::new(venue);
             port.without_symbol_cancel();
             port.accept_placements();
@@ -119,6 +113,13 @@ async fn a_lost_row_goes_by_symbol_only_on_venues_that_plan_it() {
             "txflow",
             "krakenspot",
             "polymarket",
+            "binance",
+            "binanceinverse",
+            "binanceoptions",
+            "binancepm",
+            "binancespot",
+            "grvt",
+            "phemex",
         ] {
             let port = FakePort::new(venue);
             port.without_symbol_cancel();
@@ -132,7 +133,8 @@ async fn a_lost_row_goes_by_symbol_only_on_venues_that_plan_it() {
             assert!(
                 commands.iter().any(|command| matches!(
                     command,
-                    Command::CancelOrdersWithSymbols { orders, .. }
+                    // `own_orders`: the chaser's own order proves its symbol (TEAL-23).
+                    Command::CancelOrdersWithSymbols { orders, own_orders: true, .. }
                         if orders.len() == 1 && orders[0].id == "o1" && orders[0].symbol == "BTCUSDT"
                 )),
                 "{venue}: {commands:?}"
@@ -516,7 +518,7 @@ fn cancelled(port: &FakePort, id: &str) -> bool {
 
 /// Review B @f58ea9a3: on a fill-tracked venue a split part whose row dropped while it
 /// still rests is cancelled before any replacement (by symbol on Hyperliquid and Bybit
-/// Demo); GRVT refuses it by id, which stops the chase with nothing placed around it.
+/// Demo); a GRVT refusal of it stops the chase with nothing placed around it.
 #[tokio::test(start_paused = true)]
 async fn a_fill_tracked_requote_cancels_a_resting_lost_part_before_replacing() {
     local(async {
@@ -630,7 +632,7 @@ async fn review_b_a_partly_filled_lost_part_refused_unsent_is_told_possibly_open
             port.without_symbol_cancel();
             accept_with_fills(&port, Ok(r#"[{"orderId":"o2","qty":0.2}]"#));
             place_split(&port);
-            venue_refuses_unlisted(&port, true);
+            venue_refuses_unlisted(&port, venue == "okx");
             let (factory, _cx) = start(&port, BUY_ONE);
             settle(1100).await;
             let id = factory.book().active_chasers()[0].id.clone();
