@@ -2625,6 +2625,33 @@ fn a_refused_bracket_leg_is_reported_with_the_entry_as_partial() {
     assert!(h.result(9).is_err());
 }
 
+#[test]
+fn a_reduce_only_refusal_reads_as_the_engine_reason() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    let mut h = private();
+    let mut order = opts(OrderType::Limit);
+    order.reduce_only = Some(true);
+    place(&mut h, 90, vec![order]);
+    let r = h.take("/orders");
+    h.respond(
+        r,
+        400,
+        r#"{"error":"REDUCE_ONLY_NO_POSITION","message":"no position"}"#,
+    );
+    let error = failed(&h, 90);
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("REDUCE_ONLY_NO_POSITION"));
+    assert!(
+        error
+            .venue_message
+            .as_deref()
+            .is_some_and(|m| m.contains("REDUCE_ONLY_NO_POSITION")),
+        "{error:?}"
+    );
+}
+
 fn with_untriggered_stop() -> Harness {
     let mut h = private();
     let private = h
