@@ -2508,3 +2508,14 @@ post-only refusal and is covered by the reserve.
 | --- | ---: | ---: | ---: |
 | hyperliquid | 2519353 | 2516992 | 2530304 |
 | combined | 18275160 | 18271232 | 18285568 |
+
+## 2026-12-01 — #3869 Binance, BingX and Bitget Unknown telemetry raises the combined cap
+
+#3869 wires the engine-sealed Unknown telemetry hook into Binance, BingX and Bitget.
+At PR head `a75d9778a4d`, Rust SDK run 46532734249 fails `replay combined consumers`
+(job 142251516990): `combined wasm 18286298 exceeds 18285568 bytes`. Every family
+fits. Rule 17 gives ceil((18286298 + 10 KiB) / 1 KiB) KiB = 18296832.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18286298 | 18285568 | 18296832 |
