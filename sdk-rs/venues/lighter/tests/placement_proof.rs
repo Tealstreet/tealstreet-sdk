@@ -94,7 +94,7 @@ fn a_filled_market_order_is_proven_by_its_fill() {
 fn an_order_the_venue_cancels_for_margin_fails_rejected_with_the_reason() {
     for (status, reason) in [
         ("canceled-margin-not-allowed", "not enough margin"),
-        ("canceled-reduce-only", "would not reduce the position"),
+        ("canceled-reduce-only", "would not reduce a position"),
         ("canceled-not-enough-liquidity", "not enough liquidity"),
     ] {
         let (mut e, mut timers) = ready_testnet();
@@ -118,6 +118,23 @@ fn an_order_the_venue_cancels_for_margin_fails_rejected_with_the_reason() {
         );
         assert!(find(&out, "sendTx").is_none(), "nothing is resent");
     }
+}
+
+#[test]
+fn a_reduce_only_refusal_reads_as_the_engine_reason() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    let (mut e, mut timers) = ready_testnet();
+    let (out, id) = acknowledged(&mut e, &mut timers, limit());
+    let proof = find(&out, "/api/v1/accountOrders?").unwrap();
+    reply(&mut e, &proof, 200, &rows(&id, "canceled-reduce-only", "0"));
+    let out = drain(&mut e, &mut timers);
+    let Some(Err(error)) = terminal(&out) else {
+        panic!("a refused placement fails: {out:?}");
+    };
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.venue_message.as_deref(), Some("canceled-reduce-only"));
 }
 
 #[test]

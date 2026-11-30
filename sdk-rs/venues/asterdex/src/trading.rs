@@ -1449,9 +1449,10 @@ impl AsterDex {
                     let unchanged = modifying
                         .as_ref()
                         .map(|symbol| format!("Your {symbol} order was not changed"));
+                    let detail = refusal_text(*code, message);
                     let told = match gone.or(unchanged) {
-                        Some(text) => safe_cex_engine::error::with_detail(&text, message),
-                        None => message.clone(),
+                        Some(text) => safe_cex_engine::error::with_detail(&text, &detail),
+                        None => detail,
                     };
                     let table = if retired {
                         &ASTER_V1_RETIRED
@@ -1583,7 +1584,10 @@ impl AsterDex {
                             (!unknown).then_some(safe_cex_engine::error::Protection::Unprotected);
                         error.presents = true;
                         // The venue's own words; a classified message already carries gone text.
-                        error.message = safe_cex_engine::error::with_detail(&gone, message);
+                        error.message = safe_cex_engine::error::with_detail(
+                            &gone,
+                            &refusal_text(*code, message),
+                        );
                     }
                     job.error = Some(error);
                 }
@@ -2310,7 +2314,23 @@ fn protective_failure(code: i64, message: String) -> VenueError {
 }
 /// A trading failure classified by its Aster code; code 0 is a transport
 /// failure, a non-JSON HTTP error or an unproven acknowledgement.
+/// REDUCE_ONLY_REJECT: nothing on the order's side to reduce.
+const REDUCE_ONLY_REJECT: i64 = -2022;
+
+/// The user's words for a native refusal. A reduce-only refusal reads as the
+/// engine's one text on every venue; Aster's own words stay the venue message.
+fn refusal_text(code: i64, message: &str) -> String {
+    if code == REDUCE_ONLY_REJECT {
+        safe_cex_engine::error::REDUCE_ONLY_REFUSED.into()
+    } else {
+        message.to_owned()
+    }
+}
+
 fn failure(code: i64, message: String) -> VenueError {
+    if code == REDUCE_ONLY_REJECT {
+        return VenueError::reduce_only_refused(message).venue_code(code.to_string());
+    }
     let (kind, outcome) = match code {
         RETIRED_ROUTE => (Some(ErrorKind::AuthInvalid), Outcome::Rejected),
         -1000 if refusal_1000(&message) == Some(DEVICE_TIME) => {

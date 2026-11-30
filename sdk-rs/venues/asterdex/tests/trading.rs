@@ -1330,8 +1330,48 @@ fn a_refused_limit_replacement_says_the_order_is_gone() {
     // Sentry TEALSTREET-NEXT-ENF: the gone text was prefixed twice.
     assert_eq!(
         h.failures[0].1.message,
-        "Your BTCUSDT order was cancelled and its replacement was declined: ReduceOnly Order is rejected."
+        format!(
+            "Your BTCUSDT order was cancelled and its replacement was declined: {}",
+            safe_cex_engine::error::REDUCE_ONLY_REFUSED
+        )
     );
+}
+
+/// The engine's one reduce-only refusal, keeping Aster's code and words.
+fn assert_reduce_only_refused(error: &safe_cex_engine::VenueError) {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    use safe_cex_engine::{ErrorKind, Outcome};
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(error.kind, Some(ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("-2022"));
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("ReduceOnly Order is rejected.")
+    );
+}
+
+// -2022 reads as the engine's one reduce-only refusal, on the command and on its row.
+#[test]
+fn a_refused_reduce_only_order_says_there_is_no_position_to_reduce() {
+    use safe_cex_engine::write_plan::ElementResult;
+    let mut h = Harness::new();
+    let mut close = limit();
+    close["side"] = json!("sell");
+    close["reduceOnly"] = json!(true);
+    h.place(close);
+    let refused = h.take(Method::Post);
+    h.reply(
+        refused,
+        r#"{"code":-2022,"msg":"ReduceOnly Order is rejected."}"#,
+    );
+    let (_, error) = h.failures.last().expect("a refused placement");
+    assert_reduce_only_refused(error);
+    let rows = error.elements.as_ref().expect("the order's row");
+    let ElementResult::NotSent { error: Some(row) } = &rows[0].result else {
+        panic!("{:?}", rows[0].result)
+    };
+    assert_reduce_only_refused(row);
 }
 
 #[test]
