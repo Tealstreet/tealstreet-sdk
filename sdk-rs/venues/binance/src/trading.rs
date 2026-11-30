@@ -531,7 +531,9 @@ impl BinanceFutures {
                     .collect::<Result<Vec<Order>, String>>();
                 (command, orders.map(|orders| self.plan_cancel(&orders)))
             }
-            Command::CancelOrdersWithSymbols { command, orders } => {
+            Command::CancelOrdersWithSymbols {
+                command, orders, ..
+            } => {
                 let orders = orders
                     .iter()
                     .map(|named| {

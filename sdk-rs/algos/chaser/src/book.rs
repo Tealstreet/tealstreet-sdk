@@ -765,7 +765,11 @@ impl ChaserBook {
                 .collect();
             let sent = self.command(|command| {
                 if lost && lost_by_symbol {
-                    Command::CancelOrdersWithSymbols { command, orders }
+                    Command::CancelOrdersWithSymbols {
+                        command,
+                        orders,
+                        own_orders: true,
+                    }
                 } else {
                     safe_cex_algos::cancel_command(&capabilities, command, orders)
                 }

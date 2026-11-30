@@ -1735,7 +1735,9 @@ impl PhemexPerpetuals {
                 )
             }
             Command::CancelOrders { command, ids } => (command, self.cancel_plan(cx, ids)),
-            Command::CancelOrdersWithSymbols { command, orders } => (
+            Command::CancelOrdersWithSymbols {
+                command, orders, ..
+            } => (
                 command,
                 self.cancel_plan_named(
                     cx,

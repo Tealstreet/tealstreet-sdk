@@ -1125,6 +1125,7 @@ fn cancel_named(e: &mut Engine<PhemexPerpetuals>, id: &str, symbol: &str) -> Vec
                 id: id.into(),
                 symbol: symbol.into(),
             }],
+            own_orders: false,
         },
     )
 }

@@ -1893,6 +1893,7 @@ fn unsupported_aster_commands_complete_with_an_error_instead_of_waiting_forever(
         Command::CancelOrdersWithSymbols {
             command: 191,
             orders: vec![],
+            own_orders: false,
         },
     ] {
         let mut h = private();

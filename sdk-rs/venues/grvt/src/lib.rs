@@ -1485,7 +1485,9 @@ impl Venue for Grvt {
     fn on_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
         // GRVT cancels by order id alone: the symbol the algos name for a lost row adds nothing.
         let command = match command {
-            Command::CancelOrdersWithSymbols { command, orders } => Command::CancelOrders {
+            Command::CancelOrdersWithSymbols {
+                command, orders, ..
+            } => Command::CancelOrders {
                 command,
                 ids: orders.into_iter().map(|order| order.id).collect(),
             },

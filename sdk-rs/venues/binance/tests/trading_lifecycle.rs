@@ -851,6 +851,7 @@ fn cancel_named(h: &mut Harness, command: u32, id: &str, symbol: &str) {
             id: id.into(),
             symbol: symbol.into(),
         }],
+        own_orders: false,
     }));
 }
 

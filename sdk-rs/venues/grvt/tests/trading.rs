@@ -3789,6 +3789,7 @@ fn a_named_cancel_of_a_lost_or_unseen_id_goes_by_that_id() {
                     id: id.into(),
                     symbol: "BTC_USDT_PERP".into(),
                 }],
+                own_orders: false,
             },
         );
         assert!(
@@ -3809,6 +3810,7 @@ fn a_named_cancel_of_a_lost_or_unseen_id_goes_by_that_id() {
                 id: "outsider".into(),
                 symbol: "BTC_USDT_PERP".into(),
             }],
+            own_orders: false,
         },
     );
     assert_eq!(

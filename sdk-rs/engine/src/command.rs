@@ -1028,7 +1028,11 @@ impl From<CommandIn> for Command {
             CommandIn::CancelOrders { command, ids } => Self::CancelOrders { command, ids },
             #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
             CommandIn::CancelOrdersWithSymbols { command, orders } => {
-                Self::CancelOrdersWithSymbols { command, orders }
+                Self::CancelOrdersWithSymbols {
+                    command,
+                    orders,
+                    own_orders: false,
+                }
             }
             CommandIn::AmendOrder {
                 command,
@@ -1663,7 +1667,10 @@ mod tests {
             ))
         );
         if let Ok(cancel) = cancel {
-            let Command::CancelOrdersWithSymbols { command, orders } = cancel else {
+            let Command::CancelOrdersWithSymbols {
+                command, orders, ..
+            } = cancel
+            else {
                 panic!("symbol-scoped cancellation changed its command mapping");
             };
             assert_eq!(command, 78);
