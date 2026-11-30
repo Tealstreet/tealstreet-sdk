@@ -4291,6 +4291,7 @@ struct PublicFeedWatch {
     serial: u64,
     seen_serial: u64,
     last_attempt: f64,
+    last_check: Option<f64>,
     deadline: Option<f64>,
     noticed: bool,
 }
@@ -4315,6 +4316,15 @@ impl PublicFeedWatch {
     fn is_due(&mut self, now: f64) -> bool {
         if !now.is_finite() {
             return false;
+        }
+        // A failing feed delivers an event well inside the wait, so a longer silence means
+        // the engine was suspended (a sleeping laptop): the feed has had no time to recover.
+        let suspended = self
+            .last_check
+            .is_some_and(|last| now - last > Self::WAIT_MS);
+        self.last_check = Some(now);
+        if suspended && self.deadline.is_some() {
+            self.deadline = Some(now + Self::WAIT_MS);
         }
         if self.serial != self.seen_serial {
             self.seen_serial = self.serial;
@@ -4374,6 +4384,34 @@ mod public_feed_watch_tests {
         assert!(
             watch.is_due(70000.),
             "a fresh outage after recovery is noticed again"
+        );
+    }
+
+    /// TEALSTREET-NEXT-ECK/EDX: a laptop asleep past the wait woke and noticed the feed in
+    /// the same second, before its reconnect had run. A silence longer than the wait means
+    /// the engine was not running, so the feed gets the full wait after it resumes.
+    #[test]
+    fn a_wait_that_elapsed_while_the_engine_was_suspended_starts_again() {
+        let mut watch = PublicFeedWatch::default();
+        watch.attempted(SocketId(1));
+        assert!(!watch.is_due(0.));
+        assert!(!watch.is_due(8_000.));
+        let woke = 8_000. + 8. * 3_600_000.;
+        assert!(!watch.is_due(woke), "the wait ran out while suspended");
+        assert!(!watch.is_due(woke + 19_900.));
+        assert!(
+            watch.is_due(woke + 20_000.),
+            "still failing a full wait after waking"
+        );
+
+        let mut recovered = PublicFeedWatch::default();
+        recovered.attempted(SocketId(1));
+        assert!(!recovered.is_due(0.));
+        assert!(!recovered.is_due(woke));
+        recovered.opened(SocketId(1));
+        assert!(
+            !recovered.is_due(woke + 20_000.),
+            "reconnected after waking"
         );
     }
 }
