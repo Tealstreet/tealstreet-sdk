@@ -238,8 +238,14 @@ const REFUSALS: CodeTable = CodeTable {
 /// Phemex's name for code 11011, its documented reduce-only refusal.
 const REDUCE_ONLY_ABORT: &str = "TE_REDUCE_ONLY_ABORT";
 /// The engine's reduce-only refusal, keeping Phemex's code and words.
-fn reduce_only_abort(code: String) -> VenueError {
-    VenueError::reduce_only_refused(REDUCE_ONLY_ABORT).venue_code(code)
+/// Phemex's own words stay in `venue_message`; its code name stands in only when absent.
+fn reduce_only_abort((code, message): (String, String)) -> VenueError {
+    let message = if message.is_empty() {
+        REDUCE_ONLY_ABORT.to_owned()
+    } else {
+        message
+    };
+    VenueError::reduce_only_refused(message).venue_code(code)
 }
 /// How a failed write ended, which decides when its open orders are read.
 pub(crate) enum Outcome {
@@ -2468,7 +2474,7 @@ impl PhemexPerpetuals {
                     resolved = true;
                     refusal_code = Some(NativeCode::Int(code));
                     if reduce_only {
-                        reduce_only_code = Some(code.to_string());
+                        reduce_only_code = Some((code.to_string(), env.msg.to_string()));
                         return Err(safe_cex_engine::error::REDUCE_ONLY_REFUSED.to_owned());
                     }
                 }
@@ -2674,9 +2680,13 @@ impl PhemexPerpetuals {
                         .or_else(|| {
                             refusal_code.map(|code| Native {
                                 code,
-                                message: reduce_only_code
-                                    .as_ref()
-                                    .map_or("", |_| REDUCE_ONLY_ABORT),
+                                message: reduce_only_code.as_ref().map_or("", |(_, message)| {
+                                    if message.is_empty() {
+                                        REDUCE_ONLY_ABORT
+                                    } else {
+                                        message.as_str()
+                                    }
+                                }),
                             })
                         });
                     let fact = match cx.classify_write(

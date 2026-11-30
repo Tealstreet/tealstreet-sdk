@@ -4249,6 +4249,30 @@ fn a_reduce_only_abort_reads_as_the_engine_reason() {
     assert_eq!(error.venue_message.as_deref(), Some("TE_REDUCE_ONLY_ABORT"));
 }
 
+// Phemex's own words are kept, suffix and all.
+#[test]
+fn a_reduce_only_abort_keeps_the_venue_words() {
+    let mut e = engine();
+    let a = command(
+        &mut e,
+        Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts("first")],
+        },
+    );
+    let a = raw(
+        &mut e,
+        &writes(&a)[0],
+        r#"{"code":11011,"msg":"TE_REDUCE_ONLY_ABORT: no reducible quantity","data":null}"#,
+    );
+    let error = failure(&a);
+    assert_eq!(error.message, safe_cex_engine::error::REDUCE_ONLY_REFUSED);
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("TE_REDUCE_ONLY_ABORT: no reducible quantity")
+    );
+}
+
 // The abort's text under an unlisted code (19999 is REQUEST_IS_DUPLICATED) proves no
 // refusal: the placement stays unknown, never a definitive reduce-only rejection.
 #[test]
