@@ -1042,10 +1042,7 @@ impl Lighter {
             } else if *requested || cx.frame_fed() || job.handoff.is_some() {
                 // Frame-fed positions are the data source's; there is no read to wait for.
                 // A released proof has no call left to park a fresh read on either.
-                self.trade_finish(
-                    cx,
-                    not_sent("No open position available for this Lighter reduce-only order"),
-                );
+                self.trade_finish(cx, not_sent(safe_cex_engine::error::REDUCE_ONLY_REFUSED));
             } else {
                 if let Some(Step::Position { requested, .. }) =
                     self.trading.active.as_mut().unwrap().steps.front_mut()
