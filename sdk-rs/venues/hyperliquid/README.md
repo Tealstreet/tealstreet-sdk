@@ -92,6 +92,13 @@ store effects and empty created IDs, and pins journal, terminal guidance and
 diagnostics independently with the Unknown row first, middle and last. Confirmed
 and already-gone cancellations remain successful without Unknown diagnostics.
 
+`CancelOrdersWithSymbols` cancels an id the store holds no row for only when the
+command carries `own_orders`: the chaser or a TWAP naming an order it placed, so
+the asset is proven. Any other caller's rowless id is refused NotSent before
+sending (TEAL-25): "Order was never placed, already canceled, or filled" on a wrong
+asset is already-gone, so it would read as cancelled while the order rests on its
+real asset. A listed row's own asset routes its cancel.
+
 ## Protective-edit mark freshness
 
 A protective cancel-then-place is vetoed at the cancel's release unless the mark
