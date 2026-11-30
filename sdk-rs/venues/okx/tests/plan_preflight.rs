@@ -753,6 +753,8 @@ fn legacy_split_tail_below_native_minimum_is_not_newly_refused() {
 #[test]
 fn legacy_later_native_batch_row_is_not_prevalidated_against_minimum() {
     // TS okx.exchange.ts:2290-2315: pin released native writes, without a new gate.
+    // The engine's minimum gate refuses only a command whose every row is below it;
+    // OKX reports this row's own refusal after the valid rows.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: okx | trading.rs:723 later-row/20-row batch boundary
     let mut engine = ready(instrument());
     let mut rows = vec![limit(5.); 20];
@@ -780,6 +782,16 @@ fn legacy_later_native_batch_row_is_not_prevalidated_against_minimum() {
     let body: Value = serde_json::from_str(request.body.as_deref().expect("body")).expect("JSON");
     assert_eq!(body[0]["sz"], "1");
     assert_eq!(transport.write_count(), 2);
+}
+
+#[test]
+fn a_lone_order_below_the_minimum_is_refused_before_any_write() {
+    // OKX refuses a size below minSz; when every row is below it there is nothing to send.
+    not_sent(&mut ready(instrument()), vec![limit(1.)]);
+    assert_eq!(
+        refusal(&mut ready(instrument()), vec![limit(1.), limit(3.)]),
+        "Order size 1 contract is below OKX's minimum of 4 contracts."
+    );
 }
 
 #[test]
@@ -962,4 +974,44 @@ fn only_the_bracketed_orders_rows_are_named_in_a_mixed_batch() {
             Some(LegRole::TakeProfit)
         ]
     );
+}
+
+/// OKX order amounts are contracts while `limits.amount.min` is `minSz * ctVal` in
+/// base units: with ctVal 1000 the minimum is 4 contracts, not 4000.
+fn thousand_per_contract() -> Value {
+    let mut row = instrument();
+    row["ctVal"] = json!("1000");
+    row
+}
+fn refusal(engine: &mut Engine<Okx>, rows: Vec<Value>) -> String {
+    let actions = submit(engine, rows);
+    let results = terminals(&actions, 17);
+    let [Err(error)] = results.as_slice() else {
+        panic!("one refusal: {results:?}")
+    };
+    assert_eq!(error.kind, Some(ErrorKind::InvalidInput));
+    error.message.clone()
+}
+#[test]
+fn an_order_below_the_contract_minimum_is_refused_before_any_request() {
+    for (amount, row) in [(3.0, limit(3.)), (0.4, limit(0.4))] {
+        let mut engine = ready(thousand_per_contract());
+        not_sent(&mut engine, vec![row.clone()]);
+        assert_eq!(
+            refusal(&mut ready(thousand_per_contract()), vec![row]),
+            format!(
+                "Order size {amount} contracts is below OKX's minimum of 4 contracts (4000 BTC)."
+            )
+        );
+    }
+    let mut conditional = limit(2.);
+    conditional["type"] = json!("conditional");
+    conditional["triggerPrice"] = json!(39000);
+    not_sent(&mut ready(thousand_per_contract()), vec![conditional]);
+}
+#[test]
+fn an_order_at_the_contract_minimum_is_sent_unchanged() {
+    let (seen, _) = finish(&mut ready(thousand_per_contract()), vec![limit(4.)]);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].1["sz"], "4");
 }

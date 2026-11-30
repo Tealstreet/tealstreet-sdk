@@ -964,3 +964,46 @@ async fn known_partial_probe_remainder_continues_then_genuine_unknown_halts() {
         })
         .await;
 }
+
+/// BloFin 152405 (TEALSTREET-NEXT-E6R) refuses only a late copy: an earlier
+/// delivery may have placed the slice, so the venue reports it Unknown.
+fn blofin_stale_signature() -> VenueError {
+    VenueError::new(
+        "We couldn’t confirm this change: the request reached BloFin more than 60 seconds after it was signed (152405). Check your open orders before trying again.",
+    )
+    .outcome(safe_cex_engine::error::Outcome::Unknown)
+    .venue_code("152405")
+    .venue_message("Timestamp in header or signature has expired, need to be within 60s")
+}
+
+#[tokio::test(start_paused = true)]
+async fn blofin_stale_signature_slice_halts_without_replacing_it() {
+    LocalSet::new()
+        .run_until(async {
+            let _clock = ClockGuard::new();
+            let (port, _, factory) = fixture("blofin");
+            factory
+                .start(
+                    serde_json::from_str(&twap_options(json!({"size": 3, "ordersCount": 3})))
+                        .unwrap(),
+                )
+                .unwrap();
+            settle().await;
+            assert_eq!(placed_amounts(&port), [1.0]);
+            *port.next_failure.borrow_mut() = Some(blofin_stale_signature());
+            advance(21).await;
+            advance(100).await;
+            assert_eq!(
+                placed_amounts(&port),
+                [1.0, 1.0],
+                "the unconfirmed slice is neither re-placed nor followed by another"
+            );
+            assert!(factory.active_twaps("a").is_empty());
+            let emits = port.emits.borrow();
+            let error = &emits.iter().find(|(op, _)| op == "twap:outcome").unwrap().1["error"];
+            assert_eq!(error["elements"][1]["status"], "unknown");
+            assert_eq!(error["elements"][2]["status"], "notSent");
+            assert_eq!(error["elements"][1]["error"]["venueCode"], "152405");
+        })
+        .await;
+}

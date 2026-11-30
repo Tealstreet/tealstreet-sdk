@@ -81,6 +81,8 @@ pub(crate) struct ProbeRefusal {
     pub stage: RefusalStage,
     pub error_kind: Option<ErrorKind>,
     pub venue_code: Option<i64>,
+    /// An explicit Cosigned choice barred this DELEGATED join: answered `mode_released`.
+    pub released: bool,
 }
 impl ProbeRefusal {
     pub const INVALID: Self = Self {
@@ -91,6 +93,11 @@ impl ProbeRefusal {
         stage: RefusalStage::Unverified,
         error_kind: None,
         venue_code: None,
+        released: false,
+    };
+    pub const RELEASED: Self = Self {
+        released: true,
+        ..Self::INVALID
     };
     pub const TRANSIENT: Self = Self {
         transient: true,
@@ -130,6 +137,7 @@ impl ProbeRefusal {
             stage: RefusalStage::PrivateRead,
             error_kind: Some(kind),
             venue_code: None,
+            released: false,
         }
     }
 }

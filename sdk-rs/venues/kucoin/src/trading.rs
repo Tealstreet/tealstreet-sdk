@@ -1,13 +1,14 @@
 //! Preflighted write plans; a lost response never resends a mutation.
 pub(crate) mod protective;
 use crate::wire::{
-    Envelope, FUTURES_RATE_CODES, Number, dispatched_write_failure, not_sent, write_failure,
+    Envelope, FUTURES_RATE_CODES, Number, UNCONFIRMED_WRITE, dispatched_write_failure, not_sent,
+    write_failure,
 };
 use crate::{Kucoin, Pending, api_symbol, encode};
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::model::*;
 use safe_cex_engine::{
-    Command, CommandId, Cx, ErrorKind, Method, Outcome, TimerId, VenueError, num,
+    Command, CommandId, Cx, ErrorKind, Level, Method, Outcome, RequestId, TimerId, VenueError, num,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -152,6 +153,8 @@ pub struct Request {
     command: CommandId,
     step: Step,
     retried: bool,
+    /// The released write and reply status a 400005 resend follows.
+    resends: Option<(Option<RequestId>, u16)>,
     position_open: bool,
     position_invalid: bool,
 }
@@ -165,6 +168,8 @@ struct Job {
     metadata_started: HashSet<String>,
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
+    /// The latest signed write this job issued.
+    sent: Option<RequestId>,
 }
 impl Job {
     /// Keeps the first failure unless an Unknown leg supplies its own text and
@@ -931,6 +936,7 @@ impl Kucoin {
                 error: None,
                 metadata_started: HashSet::new(),
                 effective: false,
+                sent: None,
             },
         );
         self.trading.queue.push_back(id);
@@ -1010,6 +1016,7 @@ impl Kucoin {
                         command,
                         step,
                         retried: false,
+                        resends: None,
                         position_open: false,
                         position_invalid: false,
                     },
@@ -1037,6 +1044,7 @@ impl Kucoin {
         request: Request,
         error: VenueError,
     ) {
+        let error = self.unsent_resend(cx, &request, error);
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
@@ -1062,9 +1070,10 @@ impl Kucoin {
             && self.account_order_filled(id) > *filled
         {
             let error = "KuCoin newer fills invalidated cancellation proof";
-            cx.command_error(request.command, error);
+            let error = self.unsent_resend(cx, &request, not_sent(error));
+            cx.command_error(request.command, &error.message);
             let job = self.trading.jobs.get_mut(&request.command).unwrap();
-            job.error = Some(not_sent(error));
+            job.error = Some(error);
             job.steps.clear();
             self.trading.active = false;
             self.trading.queue.push_front(request.command);
@@ -1077,6 +1086,7 @@ impl Kucoin {
         if let Some(receipt) = &request.step.receipt {
             cx.command_progress(request.command, vec![receipt.clone()]);
         }
+        let command = request.command;
         if matches!(request.step.call, Call::CheckMode { .. }) {
             self.signed_streamed(
                 cx,
@@ -1086,9 +1096,41 @@ impl Kucoin {
                 ArrayAt::EnvelopeField("data"),
                 Pending::Trade(request),
             );
-        } else {
-            self.signed(cx, method, &path, body, Pending::Trade(request));
+        } else if let Some(sent) = self.signed(cx, method, &path, body, Pending::Trade(request))
+            && let Some(job) = self.trading.jobs.get_mut(&command)
+        {
+            job.sent = Some(sent);
         }
+    }
+    /// KuCoin's docs never say 400005 precedes order acceptance, so a resend
+    /// that never leaves keeps the released write's outcome Unknown, as the
+    /// engine journal rules for a refused resend after a released write.
+    fn unsent_resend(
+        &self,
+        cx: &mut Cx<'_, Pending>,
+        request: &Request,
+        mut error: VenueError,
+    ) -> VenueError {
+        let Some((released, status)) = request.resends else {
+            return error;
+        };
+        error.message = safe_cex_engine::error::with_detail(UNCONFIRMED_WRITE, &error.message);
+        error.outcome = Some(Outcome::Unknown);
+        let mut fields = vec![
+            ("command", request.command.into()),
+            ("outcome", "unknown".into()),
+        ];
+        if let Some(released) = released {
+            fields.push(("request", released.0.to_string().into()));
+        }
+        fields.push(("status", status.into()));
+        cx.event(
+            Level::Warn,
+            "order.outcome_unknown",
+            UNCONFIRMED_WRITE,
+            fields,
+        );
+        error
     }
     pub(crate) fn trading_item(
         &mut self,
@@ -1130,6 +1172,15 @@ impl Kucoin {
             && (request.step.method == Method::Get || !matches!(status, 408 | 429 | 500..))
         {
             request.retried = true;
+            // A write's resend that never leaves cannot prove the first was refused.
+            if request.step.method != Method::Get {
+                let released = self
+                    .trading
+                    .jobs
+                    .get(&request.command)
+                    .and_then(|job| job.sent);
+                request.resends = Some((released, status));
+            }
             request.position_open = false;
             request.position_invalid = false;
             self.send_trade(cx, request);
@@ -1160,6 +1211,7 @@ impl Kucoin {
                     command: request.command,
                     step,
                     retried: false,
+                    resends: None,
                     position_open: false,
                     position_invalid: false,
                 },

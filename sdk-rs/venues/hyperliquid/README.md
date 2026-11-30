@@ -27,9 +27,19 @@ Recording tests in `after_failure_parity.rs`, `write_plan_preflight.rs` and
 `spot.rs` cite the TS continuation sites and pin this exception, accepted prefixes,
 standard wording, journal rows, telemetry and absence of later writes.
 
-Engine-sealed HTTP503 Unknown retains halt, prefix IDs, journal and canonical
-message assertions. Telemetry for that path awaits a later engine hook; its
-telemetry assertion alone is deferred. Other Unknown pins require telemetry.
+The engine Unknown hook reports sealed HTTP failures and released transport loss,
+including frame-fed engines. Venue-decoded Unknown keeps its existing event;
+transport failure completion uses the engine reporter to avoid duplicate events.
+Both reporters use the NX #9262 projection: command is `command.<decimal ID>`
+(a bounded ASCII label), outcome is literally `unknown`, and the comma-separated
+placedOrderIds and unknownIndices lists are capped at 16 entries. Native order
+IDs contain 1–32 decimal digits and retain only a prefix of whole entries fitting
+the engine’s 512-byte string-field limit. Indices are integers in 0–65535. Invalid
+lists are omitted as a whole. These telemetry caps leave the complete journal intact.
+The engine hook adds only request (`^[0-9]{1,20}$`, an internal correlation ID)
+and optional numeric HTTP status in 100–599. Absent or invalid status is omitted.
+No URL, endpoint, query, body, signed payload or other field is projected.
+Hosts add the venue and account identifiers.
 
 ## Batched placements
 
@@ -71,7 +81,7 @@ report `unknown` with the native diagnostic. Cancel targets remain absent from
 created-order IDs; an empty created-ID list does not mean no cancellations applied.
 
 A decoded Unknown row publishes `We couldn’t confirm this change. Check your open orders before trying again.`
-and one independent `order.outcome_unknown` event correlated by `commandId`.
+and one independent `order.outcome_unknown` event correlated by its `command` label.
 Native error text remains available in `venueMessage`. The journal and diagnostic
 do not authorize dispatch, retries, restoration or store changes.
 Decoded cancellation facts settle the command's passive journal before terminal
@@ -81,6 +91,13 @@ publication; one correlated event retains the actual Unknown indices and placed 
 store effects and empty created IDs, and pins journal, terminal guidance and
 diagnostics independently with the Unknown row first, middle and last. Confirmed
 and already-gone cancellations remain successful without Unknown diagnostics.
+
+`CancelOrdersWithSymbols` cancels an id the store holds no row for only when the
+command carries `own_orders`: the chaser or a TWAP naming an order it placed, so
+the asset is proven. Any other caller's rowless id is refused NotSent before
+sending (TEAL-25): on perps "Order was never placed, already canceled, or filled"
+on a wrong asset is already-gone, so it would read as cancelled while the order
+rests on its real asset. A listed row's own asset routes its cancel.
 
 ## Protective-edit mark freshness
 
@@ -98,6 +115,12 @@ bound before anything is canceled. A failed, mismatched or unanswered read refus
 with the order unchanged; a 429 retries within the same bound, as the sizing read does.
 A read's mark is discarded when the stream observed the mark after the read was
 queued, so a delayed snapshot never replaces a newer mark.
+
+The sizing read (`orderStatus`) separates Hyperliquid's `{"status":"unknownOid"}`,
+the venue saying it does not know the order, from a reply it cannot read, as the
+history lookup does. That answer refuses `rejected` / `notSent` with "Hyperliquid
+does not know this order (it may have filled or been cancelled)"; only a reply it
+cannot parse says "unreadable". Neither cancels anything.
 
 The put-back after a refused replacement never consults the mark: the position is
 unprotected until it lands, and the original trigger was already accepted. It is

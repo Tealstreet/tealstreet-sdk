@@ -1069,6 +1069,9 @@ fn candle(text: &str) -> Result<Candle, String> {
 }
 
 impl Venue for KucoinSpot {
+    fn display_name(&self) -> Option<&str> {
+        Some("KuCoin")
+    }
     fn http_plans() -> bool {
         false
     }

@@ -1,6 +1,10 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Documented g-API payloads and mutation lifecycle regressions.
 mod support;
+#[path = "support/unknown_fields.rs"]
+mod unknown_fields;
+#[path = "trading/unknown_outcome.rs"]
+mod unknown_outcome;
 use safe_cex_engine::model::*;
 use safe_cex_engine::{Action, Command, Event, HttpRequest, Method, Notice, Response, SocketId};
 use safe_cex_venue_phemex::PhemexPerpetuals;
@@ -431,16 +435,9 @@ fn explicit_stp_rejects_the_whole_batch_before_any_io() {
 
 #[test]
 fn unsupported_shared_commands_complete_with_error_without_io() {
-    use safe_cex_engine::model::{CancelOrderRef, StpMode};
+    use safe_cex_engine::model::StpMode;
     // Supported leverage reads are covered in leverage_context.rs.
     for unsupported in [
-        Command::CancelOrdersWithSymbols {
-            command: 1,
-            orders: vec![CancelOrderRef {
-                id: "unreconciled".into(),
-                symbol: "BTCUSDT".into(),
-            }],
-        },
         Command::FetchStpMode { command: 1 },
         Command::SetStpMode {
             command: 1,
@@ -823,9 +820,10 @@ fn assert_split_unknown(unknown: usize, body: Value) {
             .any(|(key, value)| *key == "outcome" && value.as_str() == Some("unknown"))
     );
     assert!(
-        events[0].fields.iter().any(
-            |(key, value)| *key == "command" && *value == safe_cex_engine::log::Value::Num(93.)
-        )
+        events[0]
+            .fields
+            .iter()
+            .any(|(key, value)| *key == "command" && value.as_str() == Some("phemex.93"))
     );
     for (timer, at_ms) in actions.iter().filter_map(|a| match a {
         Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
@@ -1046,6 +1044,183 @@ fn cancel_row_rejection_rolls_back_and_does_not_retry() {
     assert!(done(&a).is_err());
     assert!(writes(&a).is_empty());
     assert_eq!(e.store().order("old").unwrap().status, OrderStatus::Open);
+}
+
+#[test]
+fn a_lost_row_is_still_cancelled_by_its_id_and_symbol() {
+    let mut e = engine();
+    e.store_mut().upsert_order(order("old"));
+    // A stale snapshot drops the resting row.
+    e.store_mut().set_orders(vec![]);
+    let a = command(
+        &mut e,
+        Command::CancelOrders {
+            command: 1,
+            ids: vec!["old".into()],
+        },
+    );
+    let r = &writes(&a)[0];
+    assert!(r.url.contains("/g-orders/cancel?"), "{}", r.url);
+    assert_eq!(p(r, "orderID").as_deref(), Some("old"));
+    assert_eq!(p(r, "symbol").as_deref(), Some("BTCUSDT"));
+    let a = respond(
+        &mut e,
+        r,
+        json!({"code":0,"data":{"orderID":"old","ordStatus":"Canceled","bizError":0}}),
+    );
+    assert!(done(&a).is_ok(), "{:?}", done(&a));
+}
+
+#[test]
+fn a_hedged_lost_row_cancels_on_its_own_position_side() {
+    for (side, reduce_only, pos) in [
+        (OrderSide::Buy, false, "Long"),
+        (OrderSide::Sell, true, "Long"),
+        (OrderSide::Sell, false, "Short"),
+        (OrderSide::Buy, true, "Short"),
+    ] {
+        let mut e = engine_mode("Hedged");
+        let mut row = order("old");
+        row.side = side;
+        row.reduce_only = reduce_only;
+        e.store_mut().upsert_order(row);
+        e.store_mut().set_orders(vec![]);
+        let a = command(
+            &mut e,
+            Command::CancelOrders {
+                command: 1,
+                ids: vec!["old".into()],
+            },
+        );
+        let r = &writes(&a)[0];
+        assert_eq!(p(r, "symbol").as_deref(), Some("BTCUSDT"));
+        assert_eq!(
+            p(r, "posSide").as_deref(),
+            Some(pos),
+            "{side:?} {reduce_only}"
+        );
+    }
+}
+
+#[test]
+fn an_id_never_seen_is_refused_unsent() {
+    let mut e = engine();
+    let a = command(
+        &mut e,
+        Command::CancelOrders {
+            command: 1,
+            ids: vec!["stranger".into()],
+        },
+    );
+    assert!(writes(&a).is_empty());
+    assert!(done(&a).unwrap_err().contains("requires a cached order"));
+}
+
+fn cancel_named(e: &mut Engine<PhemexPerpetuals>, id: &str, symbol: &str) -> Vec<Action> {
+    cancel_named_by(e, id, symbol, true)
+}
+
+fn cancel_named_by(
+    e: &mut Engine<PhemexPerpetuals>,
+    id: &str,
+    symbol: &str,
+    own_orders: bool,
+) -> Vec<Action> {
+    command(
+        e,
+        Command::CancelOrdersWithSymbols {
+            command: 1,
+            orders: vec![CancelOrderRef {
+                id: id.into(),
+                symbol: symbol.into(),
+            }],
+            own_orders,
+        },
+    )
+}
+
+/// The algos cancel an order whose row and kept copy are gone with its symbol
+/// (AGT-394). In one-way mode that and its id are all Phemex needs.
+#[test]
+fn an_id_never_seen_is_cancelled_by_its_named_symbol() {
+    for (answer, status) in [
+        (
+            json!({"code":0,"data":{"orderID":"stranger","ordStatus":"Canceled","bizError":0}}),
+            "Canceled",
+        ),
+        // OM_ORDER_NOT_FOUND: nothing rests under that id, filled or cancelled alike.
+        (
+            json!({"code":10002,"msg":"OM_ORDER_NOT_FOUND","data":null}),
+            "gone",
+        ),
+    ] {
+        let mut e = engine();
+        let a = cancel_named(&mut e, "stranger", "BTCUSDT");
+        let r = &writes(&a)[0];
+        assert!(r.url.contains("/g-orders/cancel?"), "{}", r.url);
+        assert_eq!(p(r, "orderID").as_deref(), Some("stranger"));
+        assert_eq!(p(r, "symbol").as_deref(), Some("BTCUSDT"));
+        assert_eq!(p(r, "posSide").as_deref(), Some("Merged"));
+        let a = respond(&mut e, r, answer);
+        assert!(done(&a).is_ok(), "{status}: {:?}", done(&a));
+        assert!(e.store().order("stranger").is_none(), "{status}");
+    }
+}
+
+/// A hedge-mode order's position side lived on its row: without that, a guessed
+/// side could be answered "not found" for an order still resting on the other.
+#[test]
+fn a_hedged_id_never_seen_is_refused_unsent() {
+    let mut e = engine_mode("Hedged");
+    let a = cancel_named(&mut e, "stranger", "BTCUSDT");
+    assert!(writes(&a).is_empty());
+    assert!(
+        done(&a).unwrap_err().contains("position side"),
+        "{:?}",
+        done(&a)
+    );
+}
+
+/// Only a whole order, on a market the store lists, gets a stand-in: a leg's
+/// cancel would name its entry order.
+#[test]
+fn a_named_cancel_phemex_cannot_resolve_is_refused_unsent() {
+    for (id, symbol) in [("stranger__stop_loss", "BTCUSDT"), ("stranger", "ETHUSDT")] {
+        let mut e = engine();
+        let a = cancel_named(&mut e, id, symbol);
+        assert!(writes(&a).is_empty(), "{id} {symbol}");
+        assert!(done(&a).is_err(), "{id} {symbol}");
+    }
+}
+
+/// A listed row's own symbol routes its cancel, as by id, whoever names it.
+#[test]
+fn a_named_cancel_of_a_listed_row_goes_by_that_row() {
+    for own_orders in [true, false] {
+        let mut e = engine_mode("Hedged");
+        let mut row = order("old");
+        row.side = OrderSide::Sell;
+        e.store_mut().upsert_order(row);
+        let a = cancel_named_by(&mut e, "old", "BTCUSDT", own_orders);
+        let r = &writes(&a)[0];
+        assert_eq!(p(r, "orderID").as_deref(), Some("old"));
+        assert_eq!(p(r, "posSide").as_deref(), Some("Short"));
+    }
+}
+
+/// Only an algo naming its own order proves the symbol (TEAL-23). Any other caller
+/// could name the wrong one, and 10002 there would read as gone while the order rests
+/// on its real symbol, so a rowless id is refused before sending.
+#[test]
+fn a_rowless_id_another_caller_names_is_refused_unsent() {
+    let mut e = engine();
+    let a = cancel_named_by(&mut e, "stranger", "BTCUSDT", false);
+    assert!(writes(&a).is_empty());
+    assert!(
+        done(&a).unwrap_err().contains("requires a cached order"),
+        "{:?}",
+        done(&a)
+    );
 }
 
 #[test]
@@ -5059,4 +5234,69 @@ fn a_trailing_entry_with_attached_legs_is_refused_before_any_write() {
         },
     );
     assert_eq!(p(&writes(&a)[0], "stopLossRp").as_deref(), Some("70000"));
+}
+
+#[test]
+fn review_b_b_a_lost_rows_cancel_answered_filled_forgets_its_copy() {
+    for status in ["Filled", "Canceled"] {
+        let mut e = engine();
+        e.store_mut().upsert_order(order("old"));
+        e.store_mut().set_orders(vec![]);
+        let a = command(
+            &mut e,
+            Command::CancelOrders {
+                command: 1,
+                ids: vec!["old".into()],
+            },
+        );
+        let r = &writes(&a)[0];
+        respond(
+            &mut e,
+            r,
+            json!({"code":0,"data":{"orderID":"old","ordStatus":status,"bizError":0}}),
+        );
+        // The venue said the order is over: its stale Open copy must not stay cancellable.
+        let kept = e.store().lost_order("old").is_some();
+        let a = command(
+            &mut e,
+            Command::CancelOrders {
+                command: 2,
+                ids: vec!["old".into()],
+            },
+        );
+        assert!(
+            writes(&a).is_empty(),
+            "{status}: the venue answered the order over, yet a second cancel reached the wire"
+        );
+        assert!(!kept, "{status}: copy kept");
+    }
+}
+
+#[test]
+fn review_b_d_a_lost_brackets_cancel_answered_filled_forgets_its_legs() {
+    let mut e = engine();
+    e.store_mut().upsert_order(order("old"));
+    for leg in ["old__stop_loss", "old__take_profit"] {
+        let mut row = order(leg);
+        row.kind = OrderType::StopLoss;
+        e.store_mut().upsert_order(row);
+    }
+    e.store_mut().set_orders(vec![]);
+    assert!(e.store().lost_order("old__stop_loss").is_some());
+    let a = command(
+        &mut e,
+        Command::CancelOrders {
+            command: 1,
+            ids: vec!["old".into()],
+        },
+    );
+    let r = &writes(&a)[0];
+    respond(
+        &mut e,
+        r,
+        json!({"code":0,"data":{"orderID":"old","ordStatus":"Filled","bizError":0}}),
+    );
+    for leg in ["old__stop_loss", "old__take_profit"] {
+        assert!(e.store().lost_order(leg).is_none(), "{leg} kept");
+    }
 }

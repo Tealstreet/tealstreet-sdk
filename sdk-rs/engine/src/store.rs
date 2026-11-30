@@ -14,7 +14,7 @@ use crate::order_read_cover::{Covers, OrderReadMark, OrderReadScope};
 #[cfg(test)]
 use crate::wire::market_flag;
 use crate::wire::{self, FrameWriter, loaded_flag, section};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Captured provider rows retain receive time, so snapshots do not freshen their age.
 type PublicMessageStats = std::collections::BTreeMap<(u8, String), (bool, bool, Option<f64>)>;
@@ -74,6 +74,9 @@ pub struct Store {
     /// Broad late-ACK fence: every row change advances it. Kept separate from
     /// the snapshot fence by docs/plans/RUST_ORDER_FENCE_DOMAINS.md.
     orders_revision: u64,
+    /// Open rows a snapshot dropped and nothing has shown since, oldest first, with
+    /// when: the order may still rest, so a cancel by its id can still name its symbol.
+    lost_orders: VecDeque<(f64, Order)>,
     /// Selective read fence: only `invalidate_order_snapshots` advances it.
     order_snapshot_epoch: Epoch,
     /// Which read the rows are as fresh as, and which reads may replace them.
@@ -125,6 +128,10 @@ pub struct OrderSnapshotToken(
     #[cfg(feature = "repair-mutations")]
     pub(crate) u64,
 );
+
+/// How many dropped open rows [`Store::lost_order`] keeps, and for how long.
+const LOST_ORDERS_KEPT: usize = 64;
+const LOST_ORDER_KEPT_MS: f64 = 24. * 3600. * 1000.;
 
 /// Packed ticker delta field order; matches `TICKER_FIELDS` in
 /// `sdk-rs/hosts/wasm/js/wire.mjs`.
@@ -688,6 +695,47 @@ impl Store {
         self.orders.iter().find(|order| order.id == id)
     }
 
+    /// The last row of an order a snapshot dropped while it was still open, for a
+    /// day and among the latest 64. Any later row of it, or its removal, forgets it.
+    pub fn lost_order(&self, id: &str) -> Option<&Order> {
+        if self.order(id).is_some() {
+            return None;
+        }
+        self.lost_orders
+            .iter()
+            .rev()
+            .find(|(at, order)| order.id == id && self.clock - at < LOST_ORDER_KEPT_MS)
+            .map(|(_, order)| order)
+    }
+
+    /// A venue reported these orders finished: their kept copies, if any, end.
+    pub fn forget_lost_orders(&mut self, ids: &[&str]) {
+        if !self.lost_orders.is_empty() {
+            self.lost_orders
+                .retain(|(_, order)| !ids.contains(&order.id.as_str()));
+        }
+    }
+
+    /// Remembers the open rows of `before` the list no longer has.
+    fn note_lost(&mut self, before: Vec<Order>) {
+        let clock = self.clock;
+        let orders = &self.orders;
+        let listed = |id: &str| orders.iter().any(|order| order.id == id);
+        self.lost_orders
+            .retain(|(at, order)| clock - at < LOST_ORDER_KEPT_MS && !listed(&order.id));
+        for order in before {
+            // Any row of it is newer evidence than a copy kept earlier.
+            self.lost_orders.retain(|(_, kept)| kept.id != order.id);
+            let open = !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled);
+            if open && !listed(&order.id) {
+                if self.lost_orders.len() == LOST_ORDERS_KEPT {
+                    self.lost_orders.pop_front();
+                }
+                self.lost_orders.push_back((clock, order));
+            }
+        }
+    }
+
     /// Late-ACK reconciliation only; logical reads use `begin_orders_snapshot`.
     pub(crate) fn orders_revision(&self) -> u64 {
         self.orders_revision
@@ -860,7 +908,8 @@ impl Store {
         );
         if next != self.orders {
             self.orders_revision = self.orders_revision.saturating_add(1);
-            self.orders = next;
+            let before = std::mem::replace(&mut self.orders, next);
+            self.note_lost(before);
             self.changes.orders = true;
         } else if self.read_covers.any() {
             // The cover moved: send it, beside the unchanged rows.
@@ -881,7 +930,8 @@ impl Store {
     /// Frame ingest: a data source's snapshot replaces every account section,
     /// so they start empty and unloaded (markets and tickers stay).
     pub fn reset_account(&mut self) {
-        self.orders.clear();
+        let before = std::mem::take(&mut self.orders);
+        self.note_lost(before);
         self.orders_revision = self.orders_revision.saturating_add(1);
         self.read_covers.reset();
         self.positions.clear();
@@ -904,7 +954,8 @@ impl Store {
     pub fn set_orders(&mut self, orders: Vec<Order>) {
         self.orders_revision = self.orders_revision.saturating_add(1);
         self.read_covers.mutated_all();
-        self.orders = orders;
+        let before = std::mem::replace(&mut self.orders, orders);
+        self.note_lost(before);
         self.changes.orders = true;
         self.set_loaded(|loaded| loaded.orders = true);
     }
@@ -912,6 +963,7 @@ impl Store {
     /// Insert or replace by id. A closed or canceled row stays, with its
     /// status, until the next snapshot replaces the list.
     pub fn upsert_order(&mut self, order: Order) {
+        self.forget_lost_orders(&[order.id.as_str()]);
         self.orders_revision = self.orders_revision.saturating_add(1);
         self.read_covers.mutated(&order.symbol);
         match self
@@ -932,9 +984,31 @@ impl Store {
 
     /// Mutate one order in place; returns whether it exists.
     pub fn update_order(&mut self, id: &str, update: impl FnOnce(&mut Order)) -> bool {
-        let Some(order) = self.orders.iter_mut().find(|order| order.id == id) else {
+        let Some(index) = self.orders.iter().position(|order| order.id == id) else {
+            // News of a lost order (its fill, a trigger, its end) forgets its copy, but for
+            // the engine's own Canceling mark, kept for a retry, and a partial fill, whose
+            // remainder still rests and stays cancellable with its new size.
+            if let Some(kept) = self
+                .lost_orders
+                .iter()
+                .position(|(_, order)| order.id == id)
+            {
+                let mut marked = self.lost_orders[kept].1.clone();
+                update(&mut marked);
+                match marked.status {
+                    OrderStatus::Canceling => {}
+                    OrderStatus::Open if marked.filled < marked.amount => {
+                        self.lost_orders[kept].1 = marked;
+                    }
+                    _ => {
+                        self.lost_orders.remove(kept);
+                    }
+                }
+            }
             return false;
         };
+        self.forget_lost_orders(&[id]);
+        let order = &mut self.orders[index];
         self.orders_revision = self.orders_revision.saturating_add(1);
         let before = order.symbol.clone();
         update(order);
@@ -952,6 +1026,7 @@ impl Store {
     }
 
     pub fn remove_orders(&mut self, ids: &[&str]) {
+        self.forget_lost_orders(ids);
         let before = self.orders.len();
         let covers = &mut self.read_covers;
         self.orders.retain(|order| {
@@ -1926,8 +2001,42 @@ impl Store {
         }))
     }
 
+    /// The quote-valued PnL POSITIONS publishes (AGT-391). Venue rows keep their
+    /// native PnL internally; an imported row already holds the published value.
+    pub fn public_unrealized_pnl(&self, index: usize) -> Option<f64> {
+        let position = self.positions.get(index)?;
+        if self.position_native_extras.get(index)?.imported[1] {
+            return Some(position.unrealized_pnl);
+        }
+        let market = self
+            .market_by_symbol
+            .get(position.symbol.as_str())
+            .map(|i| &self.markets[*i as usize]);
+        let mark = self.ticker(&position.symbol).map(|t| t.mark);
+        Some(crate::position_output::unrealized_pnl(
+            position,
+            market,
+            self.quantity_units,
+            mark,
+        ))
+    }
+
+    /// Positions as published, for host projections that read rows directly.
+    pub fn public_positions(&self) -> Vec<Position> {
+        (0..self.positions.len())
+            .map(|i| {
+                let mut position = self.positions[i].clone();
+                position.unrealized_pnl = self.public_unrealized_pnl(i).expect("position index");
+                position
+            })
+            .collect()
+    }
+
     fn write_positions<'a>(&'a self, w: &mut FrameWriter<'a>) {
         let positions = &self.positions;
+        let pnl: Vec<_> = (0..positions.len())
+            .map(|i| self.public_unrealized_pnl(i).expect("position index"))
+            .collect();
         let extras: Vec<_> = (0..positions.len())
             .map(|i| self.position_output_extras(i).expect("position index"))
             .collect();
@@ -1940,18 +2049,23 @@ impl Store {
                 | (u32::from(extra[1].is_some()) << 25)
         }));
         w.pad();
-        let columns: [fn(&Position) -> f64; 9] = [
+        let sizing: [fn(&Position) -> f64; 3] = [
             |p| p.entry_price,
             |p| p.notional,
             |p| crate::position_output::display(p.leverage),
-            |p| crate::position_output::display(p.unrealized_pnl),
+        ];
+        let rest: [fn(&Position) -> f64; 5] = [
             |p| p.realized_pnl.filter(|v| v.is_finite()).unwrap_or(f64::NAN),
             |p| p.contracts,
             |p| crate::position_output::liquidation(p.liquidation_price).unwrap_or(f64::NAN),
             |p| p.margin_size.filter(|v| v.is_finite()).unwrap_or(f64::NAN),
             |p| p.last_update.filter(|v| v.is_finite()).unwrap_or(f64::NAN),
         ];
-        for column in columns {
+        for column in sizing {
+            w.f64s(positions.iter().map(column));
+        }
+        w.f64s(pnl.iter().map(|v| crate::position_output::display(*v)));
+        for column in rest {
             w.f64s(positions.iter().map(column));
         }
         w.f64s(extras.iter().map(|extra| extra[0].unwrap_or(f64::NAN)));
@@ -2053,6 +2167,145 @@ mod tests {
             take_profit: None,
             stop_loss: None,
             extra: None,
+        }
+    }
+
+    #[test]
+    fn a_snapshot_dropping_an_open_row_keeps_it_as_lost_for_a_bounded_day() {
+        let mut store = Store::default();
+        let mut done = snapshot_order("done");
+        done.status = OrderStatus::Canceled;
+        store.set_orders(vec![snapshot_order("open"), done, snapshot_order("back")]);
+        assert!(
+            store.lost_order("open").is_none(),
+            "a listed row is not lost"
+        );
+        store.set_orders(vec![]);
+        assert_eq!(
+            store.lost_order("open").map(|o| o.symbol.as_str()),
+            Some("BTC/USDT")
+        );
+        assert!(
+            store.lost_order("done").is_none(),
+            "a finished row is not lost"
+        );
+        store.set_orders(vec![snapshot_order("back")]);
+        assert!(
+            store.lost_order("back").is_none(),
+            "a relisted row is not lost"
+        );
+        store.remove_orders(&["back"]);
+        assert!(
+            store.lost_order("back").is_none(),
+            "a removed row is gone, not lost"
+        );
+        store.set_orders(
+            (0..LOST_ORDERS_KEPT)
+                .map(|i| snapshot_order(&i.to_string()))
+                .collect(),
+        );
+        store.set_orders(vec![]);
+        assert!(
+            store.lost_order("open").is_none(),
+            "only the latest are kept"
+        );
+        assert!(store.lost_order("0").is_some());
+        store.set_clock(LOST_ORDER_KEPT_MS);
+        assert!(
+            store.lost_order("0").is_none(),
+            "a day later it is forgotten"
+        );
+    }
+
+    #[test]
+    fn review_b_a_lost_row_known_filled_after_relisting_is_not_kept() {
+        let mut store = Store::default();
+        store.set_orders(vec![snapshot_order("a")]);
+        store.set_orders(vec![]);
+        assert!(store.lost_order("a").is_some());
+        // The order is relisted by a stream update, then known filled.
+        let mut filled = snapshot_order("a");
+        filled.status = OrderStatus::Closed;
+        filled.filled = 2.0;
+        store.upsert_order(filled);
+        store.set_orders(vec![]);
+        assert!(
+            store.lost_order("a").is_none(),
+            "a row known filled resurfaces as an open lost row: {:?}",
+            store.lost_order("a").map(|o| o.status)
+        );
+    }
+
+    #[test]
+    fn review_b_a_relisted_row_removed_as_finished_is_not_kept() {
+        let mut store = Store::default();
+        store.set_orders(vec![snapshot_order("a")]);
+        store.set_orders(vec![]);
+        store.upsert_order(snapshot_order("a"));
+        store.remove_orders(&["a"]);
+        assert!(
+            store.lost_order("a").is_none(),
+            "remove_orders must not resurrect the stale open copy"
+        );
+    }
+
+    #[test]
+    fn review_a_a_kept_order_later_known_finished_or_removed_is_forgotten() {
+        let lost = |store: &mut Store| {
+            store.set_orders(vec![snapshot_order("x")]);
+            store.set_orders(vec![]);
+            assert!(store.lost_order("x").is_some());
+        };
+        let mut closed = snapshot_order("x");
+        closed.status = OrderStatus::Closed;
+        // Dropped, filled by a live update, dropped again.
+        let mut store = Store::default();
+        lost(&mut store);
+        store.upsert_order(closed.clone());
+        store.set_orders(vec![]);
+        assert!(store.lost_order("x").is_none());
+        // Dropped, filled, then removed as finished.
+        let mut store = Store::default();
+        lost(&mut store);
+        store.upsert_order(closed);
+        store.remove_orders(&["x"]);
+        assert!(store.lost_order("x").is_none());
+        // Dropped, then removed: the venue says it is gone.
+        let mut store = Store::default();
+        lost(&mut store);
+        store.remove_orders(&["x"]);
+        assert!(store.lost_order("x").is_none());
+        // The engine's own Canceling mark, with no row, keeps the copy for a retry.
+        let mut store = Store::default();
+        lost(&mut store);
+        assert!(!store.set_order_status("x", OrderStatus::Canceling));
+        assert!(store.lost_order("x").is_some());
+        // A partial fill with no row keeps the remainder cancellable, at its new size.
+        assert!(!store.update_order("x", |order| order.filled = 1.0));
+        assert_eq!(store.lost_order("x").map(|order| order.filled), Some(1.0));
+        // A full fill, or any end, forgets it.
+        assert!(!store.update_order("x", |order| order.filled = 2.0));
+        assert!(store.lost_order("x").is_none());
+        for status in [OrderStatus::Closed, OrderStatus::Canceled] {
+            let mut store = Store::default();
+            lost(&mut store);
+            assert!(!store.set_order_status("x", status));
+            assert!(store.lost_order("x").is_none(), "{status:?}");
+        }
+    }
+
+    #[test]
+    fn review_b_a_no_row_terminal_status_forgets_the_kept_copy() {
+        for status in [OrderStatus::Closed, OrderStatus::Canceled] {
+            let mut store = Store::default();
+            store.set_orders(vec![snapshot_order("x")]);
+            store.set_orders(vec![]);
+            // A venue stream reports it finished while the store lists no row.
+            store.set_order_status("x", status);
+            assert!(
+                store.lost_order("x").is_none(),
+                "{status:?} left the open copy cancellable"
+            );
         }
     }
 

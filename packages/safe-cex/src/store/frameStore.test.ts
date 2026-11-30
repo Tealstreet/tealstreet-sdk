@@ -1,10 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { Frame } from '@tealstreet/safe-cex-wasm/wire';
 import { nativeFixture, nativeStoreFrame } from '../__tests__/cutover/nativeFixture';
 import fixtures from '../../../../sdk-rs/engine/tests/fixtures/store-frames.json';
 import { PositionSide } from '../generated/PositionSide';
-import { FrameStore } from './frameStore';
+import { FrameApplyError, FrameStore } from './frameStore';
 
 const frame = (bytes: number[]) => new Frame(Uint8Array.from(bytes).buffer);
 
@@ -303,4 +303,148 @@ it('preserves accepted UI snapshot order when a throwing account observer reente
   );
   expect(ui).toEqual([1, 2]);
   expect(store.balance.total).toBe(2);
+});
+
+// Covers (docs/plans/RUST_FRAME_FED_READ_COVER.md §4.2) let a caller wait for an orders
+// read sent after its ask: they commit with the ORDERS beside them, on this realm's clock.
+describe('orders read covers', () => {
+  type Section = { kind: number; revision: number; payload: Uint8Array };
+  const scxf = (time: number, sections: Section[]) => {
+    const size = sections.reduce((total, section) => total + 8 + section.payload.length, 16);
+    const bytes = new Uint8Array(size);
+    const view = new DataView(bytes.buffer);
+    view.setUint32(0, 0x46584353, true);
+    view.setUint16(4, 1, true);
+    view.setUint16(6, sections.length, true);
+    view.setFloat64(8, time, true);
+    let offset = 16;
+    for (const section of sections) {
+      view.setUint16(offset, section.kind, true);
+      view.setUint16(offset + 2, section.revision, true);
+      view.setUint32(offset + 4, section.payload.length, true);
+      bytes.set(section.payload, offset + 8);
+      offset += 8 + section.payload.length;
+    }
+    return new Frame(bytes.buffer);
+  };
+  const strings = (texts: string[]): Section => {
+    const encoded = texts.map((text) => new TextEncoder().encode(text));
+    const head = 4 + 4 * (texts.length + 1);
+    const length = head + encoded.reduce((total, text) => total + text.length, 0);
+    const payload = new Uint8Array(Math.ceil(length / 8) * 8);
+    const view = new DataView(payload.buffer);
+    view.setUint32(0, texts.length, true);
+    let at = 0;
+    encoded.forEach((text, i) => {
+      view.setUint32(4 + 4 * i, at, true);
+      payload.set(text, head + at);
+      at += text.length;
+    });
+    view.setUint32(4 + 4 * texts.length, at, true);
+    return { kind: 1, revision: 0, payload };
+  };
+  const noOrders: Section = { kind: 7, revision: 1, payload: new Uint8Array(8) };
+  // ORDERS_READ revision 1, as `Store::write_orders_read` lays it out.
+  const ordersRead = (account: number, symbols: [string, number][] = []): Section[] => {
+    const coversAt = 16 + Math.ceil((symbols.length * 4) / 8) * 8;
+    const payload = new Uint8Array(coversAt + symbols.length * 8);
+    const view = new DataView(payload.buffer);
+    view.setUint32(0, symbols.length, true);
+    view.setFloat64(8, account, true);
+    symbols.forEach(([, sent], i) => {
+      view.setUint32(16 + 4 * i, i, true);
+      view.setFloat64(coversAt + 8 * i, sent, true);
+    });
+    return [strings(symbols.map(([symbol]) => symbol)), { kind: 23, revision: 1, payload }];
+  };
+  const at = (now: number) => vi.spyOn(Date, 'now').mockReturnValue(now);
+  afterEach(() => vi.restoreAllMocks());
+
+  it('converts source send times to this realm and takes a symbol’s newer cover', () => {
+    const store = new FrameStore();
+    expect(store.ordersReadCover('BTCUSDT')).toBeUndefined();
+    // The source clock reads 10 000 when this realm reads 1 000 000.
+    at(1_000_000);
+    const read = ordersRead(5_000, [
+      ['BTCUSDT', 9_000],
+      ['SOLUSDT', 4_000],
+    ]);
+    store.ingest(scxf(10_000, [noOrders, ...read]), { snapshot: true });
+    expect(store.ordersReadCover('BTCUSDT')).toBe(999_000);
+    expect(store.ordersReadCover('SOLUSDT')).toBe(995_000);
+    expect(store.ordersReadCover('ETHUSDT')).toBe(995_000);
+    expect(store.ordersReadCover('')).toBe(995_000);
+  });
+
+  it('takes the clock offset from the fastest recent frame', () => {
+    const store = new FrameStore();
+    at(1_000_500);
+    store.ingest(scxf(10_000, [noOrders, ...ordersRead(5_000)]), { snapshot: true });
+    expect(store.ordersReadCover('BTCUSDT')).toBe(995_500);
+    at(1_001_000);
+    store.ingest(scxf(11_000, []));
+    expect(store.ordersReadCover('BTCUSDT')).toBe(995_000);
+    at(1_002_900);
+    store.ingest(scxf(12_000, []));
+    expect(store.ordersReadCover('BTCUSDT')).toBe(995_000);
+  });
+
+  it('proves nothing account-wide from per-symbol reads alone', () => {
+    const store = new FrameStore();
+    at(10_000);
+    store.ingest(scxf(10_000, [noOrders, ...ordersRead(Number.NaN, [['ETHUSDT', 7_000]])]), { snapshot: true });
+    expect(store.ordersReadCover('ETHUSDT')).toBe(7_000);
+    expect(store.ordersReadCover('BTCUSDT')).toBeUndefined();
+    expect(store.ordersReadCover('')).toBeUndefined();
+  });
+
+  it('keeps covers until ORDERS arrive without them, and clears them on snapshots and reset', () => {
+    const store = new FrameStore();
+    at(10_000);
+    store.ingest(scxf(10_000, [noOrders, ...ordersRead(5_000)]), { snapshot: true });
+    store.ingest(scxf(10_000, []));
+    expect(store.ordersReadCover('BTCUSDT')).toBe(5_000);
+    store.ingest(scxf(10_000, [noOrders]));
+    expect(store.ordersReadCover('BTCUSDT')).toBeUndefined();
+
+    store.ingest(scxf(10_000, [noOrders, ...ordersRead(6_000)]));
+    expect(store.ordersReadCover('BTCUSDT')).toBe(6_000);
+    store.ingest(scxf(10_000, []), { snapshot: true });
+    expect(store.ordersReadCover('BTCUSDT')).toBeUndefined();
+
+    store.ingest(scxf(10_000, [noOrders, ...ordersRead(7_000)]));
+    store.reset();
+    expect(store.ordersReadCover('BTCUSDT')).toBeUndefined();
+    // A fresh stamp after reset must not revive the old cover beside empty orders.
+    store.ingest(scxf(10_000, []));
+    expect(store.orders).toEqual([]);
+    expect(store.ordersReadCover('BTCUSDT')).toBeUndefined();
+  });
+
+  it('forgets the old source clock on reset', () => {
+    const store = new FrameStore();
+    at(10_000);
+    store.ingest(scxf(10_000, [noOrders, ...ordersRead(7_000)]), { snapshot: true });
+    store.reset();
+    // Covers from an unstamped frame cannot borrow the previous source's offset.
+    store.ingest(scxf(0, [noOrders, ...ordersRead(8_000)]), { snapshot: true });
+    expect(store.ordersReadCover('BTCUSDT')).toBeUndefined();
+  });
+
+  it('never adopts covers beside ORDERS that failed to decode', () => {
+    const store = new FrameStore();
+    at(10_000);
+    store.ingest(scxf(10_000, [noOrders, ...ordersRead(5_000)]), { snapshot: true });
+    const truncated = new Uint8Array(8);
+    new DataView(truncated.buffer).setUint32(0, 5, true);
+    const bad = scxf(10_000, [{ kind: 7, revision: 1, payload: truncated }, ...ordersRead(8_000)]);
+    expect(() => store.ingest(bad)).toThrow(FrameApplyError);
+    expect(store.ordersReadCover('BTCUSDT')).toBe(5_000);
+  });
+
+  it('reports no cover until a frame stamp has measured the source clock', () => {
+    const store = new FrameStore();
+    store.ingest(scxf(0, [noOrders, ...ordersRead(5_000)]), { snapshot: true });
+    expect(store.ordersReadCover('BTCUSDT')).toBeUndefined();
+  });
 });

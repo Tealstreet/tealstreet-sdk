@@ -8,8 +8,9 @@ use safe_cex_engine::classify::{CodeTable, Key, Native, NativeCode, Row, Verdict
 use safe_cex_engine::credential_selection::CredentialRole;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
-    MarginType, Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide, OrderStatus, OrderType,
-    PlaceOrderOpts, PositionMode, PositionSide, StopTriggerType, TimeInForce,
+    CancelOrderRef, MarginType, Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide,
+    OrderStatus, OrderType, PlaceOrderOpts, PositionMode, PositionSide, StopTriggerType,
+    TimeInForce,
 };
 use safe_cex_engine::request_context::plan::{SerialCall, SerialPolicy, Slot};
 use safe_cex_engine::request_context::{
@@ -948,14 +949,25 @@ impl PhemexPerpetuals {
         cx: &Cx<'_, Pending>,
         ids: Vec<String>,
     ) -> Result<VecDeque<Step>, String> {
+        self.cancel_plan_named(cx, ids.into_iter().map(|id| (id, None)).collect())
+    }
+
+    /// Each id with the symbol its caller named, if any: an order the store holds no
+    /// row, acknowledgement or kept copy of is cancelled by that symbol (AGT-394).
+    fn cancel_plan_named(
+        &self,
+        cx: &Cx<'_, Pending>,
+        orders: Vec<(String, Option<String>)>,
+    ) -> Result<VecDeque<Step>, String> {
         let mut groups: Vec<(String, String, Vec<String>)> = Vec::new();
         let mut seen = HashSet::new();
-        for id in ids {
+        for (id, named_symbol) in orders {
             let base = native(&id)?.to_owned();
             if !seen.insert(base.clone()) {
                 continue;
             }
-            let o = cx
+            let stand_in;
+            let (o, rowless) = match cx
                 .store
                 .order(&base)
                 .or_else(|| cx.store.order(&id))
@@ -965,9 +977,29 @@ impl PhemexPerpetuals {
                         .get(&base)
                         .filter(|_| self.live_acknowledged(cx, &base))
                 })
-                .ok_or(
-                    "Phemex cancel requires a cached order to resolve symbol and position side",
-                )?;
+                // A row a snapshot dropped may still rest: its last row names its symbol.
+                .or_else(|| cx.store.lost_order(&base))
+                .or_else(|| cx.store.lost_order(&id))
+            {
+                Some(o) => (o, false),
+                // Only a whole order: a leg's cancel would name its entry order.
+                None => match named_symbol.filter(|_| base == id) {
+                    Some(symbol) => {
+                        stand_in = CancelOrderRef {
+                            id: base.clone(),
+                            symbol,
+                        }
+                        .limit_stand_in();
+                        (&stand_in, true)
+                    }
+                    None => {
+                        return Err(
+                            "Phemex cancel requires a cached order to resolve symbol and position side"
+                                .into(),
+                        );
+                    }
+                },
+            };
             // Already over: a terminal row must not stop the live ones being canceled.
             if !active(o) {
                 continue;
@@ -995,6 +1027,11 @@ impl PhemexPerpetuals {
                     .ok_or("Phemex cancel position mode is unknown")?;
                 if mode == PositionMode::Oneway {
                     "Merged".into()
+                } else if rowless {
+                    // A guessed side could be answered "not found" for an order resting on the other.
+                    return Err(format!(
+                        "Phemex cannot cancel order {base} without its row in hedge mode: its position side is unknown"
+                    ));
                 } else if (o.side == OrderSide::Buy) != o.reduce_only {
                     "Long".into()
                 } else {
@@ -1668,8 +1705,7 @@ impl PhemexPerpetuals {
             _ => None,
         };
         let (id, planned) = match command {
-            Command::CancelOrdersWithSymbols { command, .. }
-            | Command::FetchStpMode { command }
+            Command::FetchStpMode { command }
             | Command::SetStpMode { command, .. }
             | Command::FetchAccount { command }
             | Command::FetchOrderBook { command, .. }
@@ -1699,6 +1735,22 @@ impl PhemexPerpetuals {
                 )
             }
             Command::CancelOrders { command, ids } => (command, self.cancel_plan(cx, ids)),
+            // Only an algo's own order proves its symbol: elsewhere 10002 on the wrong
+            // one would read as gone, so a rowless id needs its row (TEAL-23).
+            Command::CancelOrdersWithSymbols {
+                command,
+                orders,
+                own_orders,
+            } => (
+                command,
+                self.cancel_plan_named(
+                    cx,
+                    orders
+                        .into_iter()
+                        .map(|order| (order.id, own_orders.then_some(order.symbol)))
+                        .collect(),
+                ),
+            ),
             Command::Venue {
                 command,
                 action: safe_cex_engine::VenueAction::CancelAccountOrders,
@@ -2776,6 +2828,23 @@ impl PhemexPerpetuals {
                 }
             }
             Err(error) => {
+                if !resolved
+                    && let (Some(command), Some(request_id)) =
+                        (request.command, request.released_request)
+                    && let Some(job) = self.trading.jobs.get(&command)
+                {
+                    let reporting = classified_http_error
+                        .clone()
+                        .unwrap_or_else(|| VenueError::new(error.clone()))
+                        .partial_ids(&job.ids);
+                    let event = crate::unknown_outcome::project(
+                        command,
+                        request_id,
+                        Some(response.status),
+                        &reporting,
+                    );
+                    cx.event(event.level, event.code, event.message, event.fields);
+                }
                 if let Some(error) = classified_http_error {
                     self.finish_failed_trade(cx, request, error, true);
                     return;
@@ -2884,8 +2953,16 @@ impl PhemexPerpetuals {
         for id in accepted {
             self.trading.acknowledged.remove(id);
         }
-        for id in finalized.keys() {
+        for (id, status) in finalized {
             self.account.terminal(id, cx.now);
+            // A lost row has no row to finish: its kept copy, and its legs', end instead.
+            if matches!(status, OrderStatus::Closed | OrderStatus::Canceled)
+                && cx.store.order(id).is_none()
+            {
+                let legs = [format!("{id}__stop_loss"), format!("{id}__take_profit")];
+                cx.store
+                    .forget_lost_orders(&[id.as_str(), legs[0].as_str(), legs[1].as_str()]);
+            }
         }
         for o in before {
             if native(&o.id).is_ok_and(|id| gone.contains(id)) {
@@ -3009,15 +3086,7 @@ impl PhemexPerpetuals {
                     "We couldn’t confirm this change. Check your open orders before trying again."
                         .into();
                 error.presents = true;
-                cx.event(
-                    Level::Warn,
-                    "order.outcome_unknown",
-                    &error.message,
-                    vec![
-                        ("command", (command as f64).into()),
-                        ("outcome", "unknown".into()),
-                    ],
-                );
+                // The response decoder reports this once with the closed projection.
             }
             if error.outcome == Some(safe_cex_engine::Outcome::Rejected) {
                 error.presents = true;

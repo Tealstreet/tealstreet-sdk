@@ -1119,6 +1119,7 @@ fn caller_symbol_cancels_an_order_before_any_snapshot_has_seen_it() {
             id: "uncached-order".into(),
             symbol: "ETH-USDT".into(),
         }],
+        own_orders: false,
     });
     let r = h.http("/hf/orders/uncached-order");
     assert_eq!(
@@ -1158,6 +1159,30 @@ fn caller_symbol_native_amend_works_before_the_order_is_cached() {
         assert_eq!(h.done(1).unwrap(), json!([expected]));
     }
 }
+// The engine checks a symbol-routed amend against the named market even before
+// the order is cached; its kind is unknown, so it is held only to one step.
+#[test]
+fn caller_symbol_amend_rounding_to_zero_is_refused_before_the_alter() {
+    let mut h = H::new(true);
+    h.command(Command::AmendOrderWithSymbol {
+        command: 1,
+        id: "uncached-order".into(),
+        symbol: "ETH-USDT".into(),
+        price: Some(12.345),
+        amount: Some(0.001),
+    });
+    let error = h.done(1).unwrap_err();
+    assert!(
+        error.contains("Order size 0.001 ETH is below KuCoin's smallest order step"),
+        "{error}"
+    );
+    assert!(
+        !h.requests.iter().any(|r| r.url.contains("/orders/alter")),
+        "{:?}",
+        h.requests
+    );
+}
+
 #[test]
 fn malformed_active_order_rows_keep_only_their_own_stored_copies() {
     for items in [
@@ -1623,6 +1648,7 @@ fn secondary_reads_preserve_primary_mutations_and_unsigned_public_gets() {
                 id: "uncached".into(),
                 symbol: "BTC-USDT".into(),
             }],
+            own_orders: false,
         });
         let cancel = h.http("/hf/orders/uncached");
         assert_eq!(cancel.method, Method::Delete);

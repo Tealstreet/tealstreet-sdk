@@ -45,27 +45,38 @@ jobs:
           path: gate
           sparse-checkout: .github/scripts
           persist-credentials: false
-      # NX master is resolved once, by this checkout; every later step uses this tree.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # NX master and copybara/sdk-import-ready are resolved once, by this checkout.
+      # Full commit history without blobs lets the base step test ancestry and merge.
       - uses: actions/checkout@v7
         with:
           repository: Tealstreet/tealstreet-next
           ref: master
           path: nx
+          fetch-depth: 0
+          filter: blob:none
           ssh-key: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}
           persist-credentials: false
-      - name: Record the resolved NX baseline
+      # A staged, unadmitted SDK import makes NX master lag SDK master; PR deltas touching
+      # files it changed would conflict. The key lives only for this step's blob fetches.
+      - name: Select the NX baseline and the SDK revision it carries
         id: baseline
+        env:
+          NX_KEY: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}
+          SDK_PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          sha=$(git -C nx rev-parse HEAD)
-          [[ "$sha" =~ ^[a-f0-9]{40}$ ]] || exit 1
-          printf 'NX baseline: %s\n' "$sha" >> "$GITHUB_STEP_SUMMARY"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
+          ssh_dir=$(mktemp -d "$RUNNER_TEMP/nx-ssh.XXXXXX")
+          trap 'rm -rf "$ssh_dir"' EXIT
+          (umask 077 && printf '%s\n' "$NX_KEY" > "$ssh_dir/key")
+          unset NX_KEY
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
+          GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts" \
+            node gate/.github/scripts/nx-base.mjs "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/nx" "$SDK_PR_BASE"
       - name: Apply the exact SDK PR delta with conflict refusal
         env:
-          SDK_BASE: ${{ github.event.pull_request.base.sha }}
+          SDK_BASE: ${{ steps.baseline.outputs.sdk-base }}
           SDK_HEAD: ${{ github.event.pull_request.head.sha }}
         run: node gate/.github/scripts/nx-overlay.mjs "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/nx" "$SDK_BASE" "$SDK_HEAD"
       - name: Check NX reader and release-runbook contracts

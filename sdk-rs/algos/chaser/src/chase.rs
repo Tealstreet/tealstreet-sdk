@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use safe_cex_algos::executor::Instant;
 use safe_cex_algos::{AlgoStore, Scope};
@@ -143,9 +143,14 @@ struct State {
     current: Vec<String>,
     orders_released: bool,
     ever: Vec<String>,
+    /// Orders a store row showed filled or cancelled: a later snapshot may drop the row.
+    ended: Vec<String>,
+    /// Each order's size from its row, in placement units, kept after the row drops.
+    row_amounts: HashMap<String, f64>,
     filled_by: HashMap<String, f64>,
     /// Fill events per order: the same fills a row's `filled` reports.
     event_fills: HashMap<String, f64>,
+    fill_ids: HashSet<String>,
     /// What each order was placed for, in placement units.
     placed: HashMap<String, f64>,
     remaining: f64,
@@ -175,6 +180,8 @@ pub struct Chase {
     pub scope: Scope,
     /// The change watcher and timers, disposed first by cleanup.
     pub watch_scope: Scope,
+    /// Notes finished orders until the completion is out, past the supervisor's scope.
+    pub end_watch: Scope,
     /// Wakes the supervisor: a change arrived or the chase stopped.
     pub wake: Notify,
     pub dirty: Cell<Dirty>,
@@ -208,6 +215,7 @@ impl Chase {
         options: ChaserOptions,
         store: &AlgoStore,
         scope: Scope,
+        end_watch: Scope,
         started_ms: f64,
     ) -> Self {
         let target_position_contracts = (!options.reduce_only()).then(|| {
@@ -227,6 +235,7 @@ impl Chase {
             target_position_contracts,
             scope,
             watch_scope,
+            end_watch,
             wake: Notify::new(),
             dirty: Cell::new(Dirty::default()),
             needs_reconcile: Cell::new(false),
@@ -342,11 +351,17 @@ impl Chase {
     }
 
     /// An incremental fill event. Malformed amounts never grow the remainder.
-    pub fn add_fill_amount(&self, order_id: &str, amount: f64) {
+    /// A fill event; one delivered again under the same fill id counts once.
+    pub fn add_fill_amount(&self, order_id: &str, fill_id: Option<&str>, amount: f64) {
         if !amount.is_finite() || amount <= 0.0 {
             return;
         }
         let mut state = self.state.borrow_mut();
+        if let Some(fill_id) = fill_id
+            && !state.fill_ids.insert(fill_id.to_owned())
+        {
+            return;
+        }
         state.last_partial_fill_at = Some(Instant::now());
         let events = state.event_fills.entry(order_id.into()).or_default();
         *events += amount;
@@ -477,6 +492,42 @@ impl Chase {
 
     pub fn ever(&self) -> Vec<String> {
         self.state.borrow().ever.clone()
+    }
+
+    pub fn note_ended(&self, order_id: &str) {
+        let mut state = self.state.borrow_mut();
+        if !state.ended.iter().any(|id| id == order_id) {
+            state.ended.push(order_id.to_owned());
+        }
+    }
+
+    pub fn note_row_amount(&self, order_id: &str, amount: f64) {
+        self.state
+            .borrow_mut()
+            .row_amounts
+            .insert(order_id.to_owned(), amount);
+    }
+
+    pub fn forget_row_amount(&self, order_id: &str) {
+        self.state.borrow_mut().row_amounts.remove(order_id);
+    }
+
+    /// Fills cover the whole order, sized by its placement rounded to `step` (as the
+    /// venue rests it) or a row in placement units: nothing of it can still rest.
+    /// An order of unknown size is never covered.
+    pub fn fully_filled(&self, order_id: &str, step: Option<f64>) -> bool {
+        let filled = self.filled_by(order_id);
+        let state = self.state.borrow();
+        let rests = match (state.placed.get(order_id), step) {
+            (Some(placed), Some(step)) if step.is_finite() && step > 0.0 => adjust(*placed, step),
+            (Some(placed), _) => *placed,
+            (None, _) => state.row_amounts.get(order_id).copied().unwrap_or(0.0),
+        };
+        rests > 0.0 && filled >= rests * (1.0 - 1e-9)
+    }
+
+    pub fn seen_ended(&self, order_id: &str) -> bool {
+        self.state.borrow().ended.iter().any(|id| id == order_id)
     }
 
     pub fn is_stopped(&self) -> bool {

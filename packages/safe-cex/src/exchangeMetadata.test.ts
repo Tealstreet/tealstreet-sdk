@@ -459,3 +459,18 @@ describe('Hyperliquid candle capabilities', () => {
     ]);
   });
 });
+
+// TEALSTREET-NEXT-E3Z: the default claims 1s candles, but the Binance engine serves `1s` on Spot
+// only, so the chart offered 1s on USD-M and the engine refused every subscription as an error.
+describe('Binance second candles', () => {
+  it.each(['binance', 'binanceinverse', 'binancepm', 'binanceoptions'] as const)(
+    'does not offer 1s candles on %s, which the engine refuses',
+    (name) => {
+      expect(exchangeMetadata[name].supportsKlineSeconds).toBe(false);
+    },
+  );
+
+  it('keeps 1s candles on Binance Spot', () => {
+    expect(exchangeMetadata.binancespot.supportsKlineSeconds).toBe(true);
+  });
+});

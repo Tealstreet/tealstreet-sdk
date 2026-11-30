@@ -497,6 +497,9 @@ const BinanceMetadata: ExchangeMetadata = {
   ...defaultMetaData,
   supportsPublicOnly: true,
   exchangeName: 'binance' as ExchangeName,
+  // The engine serves `1s` on Spot only; the default's `true` let the chart offer it here
+  // and every subscription was refused (TEALSTREET-NEXT-E3Z). Inverse/options inherit this.
+  supportsKlineSeconds: false,
   logo: '/static/exchanges/logos/BINANCE/logo.svg',
   lightLogo: '/static/exchanges/logos/BINANCE/light.png',
   darkLogo: '/static/exchanges/logos/BINANCE/dark.png',
@@ -555,6 +558,8 @@ const BinancePMMetadata: ExchangeMetadata = {
   ...defaultMetaData,
   supportsPublicOnly: true,
   exchangeName: 'binancepm' as ExchangeName,
+  // `1s` is Spot-only in the engine (TEALSTREET-NEXT-E3Z).
+  supportsKlineSeconds: false,
   logo: '/static/exchanges/logos/BINANCE/logo.svg',
   lightLogo: '/static/exchanges/logos/BINANCE/light.png',
   darkLogo: '/static/exchanges/logos/BINANCE/dark.png',

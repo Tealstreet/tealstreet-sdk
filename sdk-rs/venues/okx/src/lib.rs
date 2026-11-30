@@ -39,6 +39,9 @@ pub struct Options {
     pub public_data_only: bool,
     pub credentials: Option<Identity>,
     pub read_credentials: Option<Identity>,
+    /// A per-account broker code (an OKX sub-broker) for order attribution.
+    /// Anything that is not a valid OKX `tag` is ignored in favour of the main code.
+    pub broker_id: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -197,6 +200,11 @@ fn discovery_error(response: &Response<'_>) -> safe_cex_engine::VenueError {
 }
 
 impl Okx {
+    /// The code every create is attributed to: the account's broker override, else ours.
+    pub(crate) fn broker_tag(&self) -> &str {
+        self.options.broker_id.as_deref().unwrap_or(trading::BROKER)
+    }
+
     fn public_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -220,7 +228,10 @@ impl Okx {
         );
     }
 
-    pub fn new(options: Options) -> Self {
+    pub fn new(mut options: Options) -> Self {
+        options.broker_id = options
+            .broker_id
+            .filter(|id| trading::valid_broker_code(id));
         let credentials = options
             .credentials
             .clone()
@@ -861,6 +872,17 @@ impl Okx {
 }
 
 impl Venue for Okx {
+    fn display_name(&self) -> Option<&str> {
+        Some("OKX")
+    }
+    // OKX orders count contracts; `limits.amount.min` keeps the legacy `minSz * ctVal`.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum::in_contracts(market)
+    }
     fn http_release_veto(
         &self,
         store: &safe_cex_engine::Store,
@@ -1832,7 +1854,7 @@ impl Venue for Okx {
             Pending::Candles { root, .. } => {
                 let _ = cx.fail_context(&root, error);
             }
-            Pending::History(read) => Self::history_sign_failed(cx, *read, error),
+            Pending::History(read) => self.history_sign_failed(cx, *read, error),
             pending => self.on_request_failed(cx, pending, &error.message),
         });
     }

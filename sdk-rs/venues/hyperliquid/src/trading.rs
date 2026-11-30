@@ -2,7 +2,44 @@
 mod custody;
 mod protective;
 mod schedule;
+mod unknown_telemetry;
 mod write_plan;
+
+#[derive(Clone, Copy)]
+enum UnknownReporter {
+    Venue,
+    Engine,
+}
+
+pub(crate) fn engine_unknown_telemetry(
+    facts: &safe_cex_engine::EngineUnknownOutcome<'_>,
+) -> safe_cex_engine::LogEvent {
+    use safe_cex_engine::write_plan::ElementResult;
+    let placed = facts
+        .error
+        .partial
+        .iter()
+        .flat_map(|partial| partial.order_ids.iter().map(String::as_str));
+    let unknown = facts.error.elements.iter().flat_map(|elements| {
+        elements
+            .0
+            .iter()
+            .filter(|row| matches!(row.result, ElementResult::Unknown { .. }))
+            .map(|row| row.element.index)
+    });
+    let mut event = unknown_telemetry::event(facts.command, placed, unknown);
+    event
+        .fields
+        .push(("request", facts.request.0.to_string().into()));
+    if let Some(status) = facts
+        .status
+        .filter(|status: &u16| (100..=599).contains(status))
+    {
+        event.fields.push(("status", status.into()));
+    }
+    event
+}
+
 pub(crate) use custody::PACING;
 use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::text::JoinWith;
@@ -209,6 +246,8 @@ impl Job {
 const BUILDER_RECHECK_MS: f64 = 60_000.0;
 const AMEND_READ_MS: f64 = 5_000.0;
 const AMEND_RETRY_MS: f64 = 1_000.0;
+/// The amend source status for Hyperliquid's `unknownOid`: the venue has no such order.
+pub(crate) const UNKNOWN_OID: &str = "unknownOid";
 /// Hyperliquid refuses an order worth less than this.
 const MIN_ORDER_VALUE: f64 = 10.0;
 /// Batched order actions weigh `1 + floor(n / 40)`, so 40 orders still cost one request.
@@ -429,21 +468,34 @@ impl Hyperliquid {
                 };
                 (command, VecDeque::from([Step::Cancel(orders)]))
             }
-            // An order the store has lost is still cancelled by its id and symbol.
-            Command::CancelOrdersWithSymbols { command, orders } => (
+            // An algo's own lost order is still cancelled by its id and symbol. Any other
+            // caller's rowless id needs its row: "never placed" on the wrong asset would
+            // read as cancelled while the order rests on its real one (TEAL-25).
+            Command::CancelOrdersWithSymbols {
                 command,
-                VecDeque::from([Step::Cancel(
-                    orders
-                        .iter()
-                        .map(|order| {
-                            cx.store
-                                .order(&order.id)
-                                .cloned()
-                                .unwrap_or_else(|| order.limit_stand_in())
-                        })
-                        .collect(),
-                )]),
-            ),
+                orders,
+                own_orders,
+            } => {
+                let orders = orders
+                    .iter()
+                    .map(|named| match cx.store.order(&named.id) {
+                        Some(order) => Ok(order.clone()),
+                        None if own_orders => Ok(named.limit_stand_in()),
+                        None => Err(format!(
+                            "Order {} not found; cancellation requires its row",
+                            named.id
+                        )),
+                    })
+                    .collect::<Result<Vec<_>, String>>();
+                let orders = match orders {
+                    Ok(orders) => orders,
+                    Err(error) => {
+                        cx.refuse_command(Operation::Mutation, not_sent(error));
+                        return;
+                    }
+                };
+                (command, VecDeque::from([Step::Cancel(orders)]))
+            }
             Command::CancelSymbolOrders { command, symbol } => (
                 command,
                 VecDeque::from([Step::Cancel(
@@ -1618,6 +1670,15 @@ impl Hyperliquid {
         }
     }
     fn finish_trade(&mut self, cx: &mut Cx<'_, Pending>, result: Result<(), VenueError>) {
+        self.finish_trade_with_reporter(cx, result, UnknownReporter::Venue);
+    }
+
+    fn finish_trade_with_reporter(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        result: Result<(), VenueError>,
+        reporter: UnknownReporter,
+    ) {
         if let Some((timer, _)) = self.trading.amend_wait.take() {
             cx.clear_timer(timer);
         }
@@ -1674,7 +1735,7 @@ impl Hyperliquid {
                 {
                     error.outcome = Some(Outcome::Unknown);
                 }
-                self.finish_trade_owner(cx, &job, Err(error));
+                self.finish_trade_owner(cx, &job, Err(error), reporter);
                 self.pump_trades(cx);
                 return;
             }
@@ -1693,7 +1754,7 @@ impl Hyperliquid {
             } else {
                 serde_json::to_string(&job.ids).unwrap()
             };
-            self.finish_trade_owner(cx, &job, Ok(data));
+            self.finish_trade_owner(cx, &job, Ok(data), reporter);
         }
         self.pump_trades(cx);
     }
@@ -1760,7 +1821,11 @@ impl Hyperliquid {
         if let Some((timer, _)) = self.trading.amend_wait.take() {
             cx.clear_timer(timer);
         }
+        let gone = matches!(read, Ok((UNKNOWN_OID, _, _)));
         let sized = read.and_then(|(status, total, left)| {
+            if status == UNKNOWN_OID {
+                return Err("Hyperliquid does not know this order (it may have filled or been cancelled)".into());
+            }
             if !matches!(status, "open" | "triggered") {
                 return Err(format!("Hyperliquid order is already {status}"));
             }
@@ -1807,7 +1872,10 @@ impl Hyperliquid {
                 self.release_trade_builder(cx);
             }
             Err(error) => {
-                let error = not_sent(format!("Hyperliquid amendment not sent: {error}"));
+                let mut error = not_sent(format!("Hyperliquid amendment not sent: {error}"));
+                if gone {
+                    error = error.kind(ErrorKind::Rejected);
+                }
                 self.finish_trade(cx, Err(error));
             }
         }

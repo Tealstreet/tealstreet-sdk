@@ -60,6 +60,7 @@ import { uuid } from '../../../utils/uuid';
 import { virtualClock } from '../../../utils/virtualClock';
 import { nativeLiquidationPrice } from '../../cutover/nativePosition';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
+import { inverseUnrealizedPnlInQuote } from '../inverseUnrealizedPnl';
 import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, replacing } from '../stopEntryLegs';
 import { createAPI, createPublicAPI } from './binanceinverse.api';
 import { BinanceInversePrivateWebsocket } from './binanceinverse.ws-private';
@@ -512,6 +513,10 @@ export class BinanceInverseExchange extends BaseExchange {
         : leverage > 0 && (markPrice || entryPrice) > 0
           ? this.nativeContractsToBase(p.symbol, nativeContracts, markPrice || entryPrice) / leverage
           : undefined;
+    const contracts = this.nativeContractsToBase(p.symbol, nativeContracts, markPrice || entryPrice);
+    // COIN-M PnL is in the margin coin; the published value is its quote value (AGT-391).
+    const unrealizedPnlNative = parseFloat(p.unRealizedProfit || '0');
+    const ticker = this.store.tickersBySymbol[p.symbol];
     return {
       id: createPositionId(p.symbol, side, positionMode || mode),
       symbol: p.symbol,
@@ -519,8 +524,9 @@ export class BinanceInverseExchange extends BaseExchange {
       entryPrice,
       notional,
       leverage,
-      unrealizedPnl: parseFloat(p.unRealizedProfit || '0'),
-      contracts: this.nativeContractsToBase(p.symbol, nativeContracts, markPrice || entryPrice),
+      unrealizedPnl: inverseUnrealizedPnlInQuote(unrealizedPnlNative, notional, contracts, ticker?.mark),
+      extra: { unrealizedPnlNative },
+      contracts,
       liquidationPrice: nativeLiquidationPrice(parseFloat(p.liquidationPrice || '0')),
       marginSize,
       marginType: String(p.marginType || '').toLowerCase() === 'isolated' ? MarginType.Isolated : MarginType.Cross,

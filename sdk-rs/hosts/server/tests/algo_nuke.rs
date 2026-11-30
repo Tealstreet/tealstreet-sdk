@@ -43,6 +43,9 @@ struct NukeVenue {
     cancel_all: safe_cex_engine::CancelAll,
 }
 impl Venue for NukeVenue {
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         safe_cex_engine::Capabilities {
             cancel_all: self.cancel_all,

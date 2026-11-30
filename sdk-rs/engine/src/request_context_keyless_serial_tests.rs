@@ -202,6 +202,9 @@ mod keyless_serial {
         }
     }
     impl Venue for Probe {
+        fn answers_cancel_with_symbols(&self) -> bool {
+            true
+        }
         fn http_mutation_barriers() -> bool {
             true
         }
@@ -617,6 +620,7 @@ mod keyless_serial {
             Command::CancelOrdersWithSymbols {
                 command: 8,
                 orders: vec![],
+                own_orders: false,
             },
             None,
         )
@@ -767,6 +771,7 @@ mod keyless_serial {
             Command::CancelOrdersWithSymbols {
                 command: 7,
                 orders: vec![],
+                own_orders: false,
             },
             None,
         )

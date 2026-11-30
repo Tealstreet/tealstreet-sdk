@@ -276,6 +276,24 @@ test('borrowed binary notification fails after all sends without retaining or de
   assert.equal(r.events.some(([kind]) => ['binary', 'text', 'preparationFailed'].includes(kind)), false);
   assert.equal(r.host.dead, true);
 });
+test('responses dispatched before a post-handoff engine failure never reject unhandled', async () => {
+  let callbacks;
+  const leaked = [];
+  const record = (reason) => leaked.push(reason);
+  const r = rig({
+    dispatch(_, id) { if (id === 7) callbacks.onBinary(new Uint8Array([1])); },
+    response: () => Promise.reject(new DOMException('HTTP request cancelled by the engine', 'AbortError')),
+  });
+  r.openSocket(); callbacks = r.socket();
+  process.on('unhandledRejection', record);
+  try {
+    await r.start();
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally { process.off('unhandledRejection', record); }
+  assert.deepEqual(r.events.filter(([kind]) => kind === 'send'), [['send', 7], ['send', 8]]);
+  assert.equal(r.host.dead, true);
+  assert.deepEqual(leaked, []);
+});
 test('bounded control notification overflow fails after every handoff and before replay', async () => {
   let callbacks;
   const r = rig({ dispatch(host, id) {

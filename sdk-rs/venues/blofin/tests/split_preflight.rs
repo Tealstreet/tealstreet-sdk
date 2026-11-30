@@ -502,36 +502,41 @@ fn forty_one_rows_keep_global_outcomes_after_partial_or_ambiguous_second_batch()
     }
 }
 
+/// BloFin's minSize counts contracts (4 here, 0.004 BTC at contractValue 0.001).
+const BELOW_MINIMUM: &str =
+    "Order size 3 contracts is below BloFin's minimum of 4 contracts (0.004 BTC).";
+
+fn refused_below_minimum(h: &Harness) {
+    not_sent(h);
+    assert_eq!(h.failures[0].message, BELOW_MINIMUM);
+    assert_eq!(
+        h.failures[0].kind,
+        Some(safe_cex_engine::ErrorKind::InvalidInput)
+    );
+}
+
 #[test]
-fn legacy_native_bounds_are_left_to_the_venue() {
-    // TS:2188-2220/2240 sends without a minimum gate (amount 3 is unchanged).
+fn an_order_below_the_minimum_is_refused_but_a_split_tail_is_left_to_the_venue() {
+    // TS:2188-2220/2240 sent 3 and BloFin refused it (102014); the engine's
+    // minimum-quantity gate now refuses it before any request.
+    let mut h = harness(4.0, 5.0, 1.0);
+    place(&mut h, json!([order(3.0)]));
+    refused_below_minimum(&h);
     // KNOWN-ISSUE: legacy TS under-allocates (sum 10 of requested 11); kept for exact TS parity per Sam's decision
-    for amount in [3.0, 11.0] {
-        let mut h = harness(4.0, 5.0, 1.0);
-        place(&mut h, json!([order(amount)]));
-        let rows = accept_batch(&mut h, 100);
-        let sizes: Vec<_> = rows.iter().map(|row| row["size"].clone()).collect();
-        assert_eq!(
-            sizes,
-            if amount == 3.0 {
-                vec![json!("3")]
-            } else {
-                vec![json!("3"), json!("3"), json!("3"), json!("1")]
-            }
-        );
-        let allocated = rows
-            .iter()
-            .map(|row| row["size"].as_str().unwrap().parse::<u64>().unwrap())
-            .sum::<u64>();
-        assert_eq!(allocated, if amount == 3.0 { 3 } else { 10 });
-        assert_eq!(h.requests.len(), 1);
-        assert!(h.failures.is_empty());
-    }
+    let mut h = harness(4.0, 5.0, 1.0);
+    place(&mut h, json!([order(11.0)]));
+    let rows = accept_batch(&mut h, 100);
+    let sizes: Vec<_> = rows.iter().map(|row| row["size"].clone()).collect();
+    assert_eq!(sizes, vec![json!("3"), json!("3"), json!("3"), json!("1")]);
+    assert_eq!(h.requests.len(), 1);
+    assert!(h.failures.is_empty());
 }
 
 #[test]
 fn legacy_grouped_late_native_refusal_keeps_the_accepted_prefix() {
-    // TS:2240-2250 sends the first chunk before a later native refusal.
+    // TS:2240-2250 sends the first chunk before a later native refusal. The engine's
+    // minimum gate refuses only a command whose every row is below it, so BloFin
+    // reports this row's own refusal after the valid rows.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: blofin | trading.rs:890 grouped-batch-chunking
     let mut h = harness(4.0, 5.0, 1.0);
     let mut rows = vec![order(4.0); 20];
@@ -637,45 +642,15 @@ fn legacy_unknown_protection_reference_normalizes_to_last() {
 }
 
 #[test]
-fn legacy_replacement_native_refusal_occurs_after_the_cancel() {
-    // TS:1355-1361 cancels before replacement and does not restore after refusal.
-    // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: blofin | trading.rs:1449 cancel-replace ordinary/protective
-    use safe_cex_engine::write_plan::{AppliedEffect, ElementResult};
+fn an_amend_below_the_minimum_is_refused_before_the_cancel() {
+    // TS:1355-1361 cancelled the order, then BloFin refused the size-3 replacement
+    // (102014), leaving nothing; the engine now refuses the amend before the cancel.
     let mut h = harness(4.0, 5.0, 1.0);
     seed_entry(&mut h);
+    h.requests.clear();
     amend(&mut h, 3.0);
-    h.reply(
-        "cancel-batch-orders",
-        r#"{"code":"0","data":[{"orderId":"12","code":"0"}]}"#,
-    );
-    next_batch(&mut h);
-    h.reply("order-detail",r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"0"}}"#);
-    let request = h.take("batch-orders");
-    let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
-    assert_eq!(body[0]["size"], "3");
-    h.respond(
-        request,
-        r#"{"code":"1","data":[{"orderId":"0","code":"102014","msg":"below minSize"}]}"#,
-    );
-    let error = h
-        .failures
-        .last()
-        .expect("native refusal after cancellation");
-    let elements = error.elements.as_ref().expect("reported effects");
-    assert_eq!(elements.len(), 2);
-    assert!(
-        matches!(&elements[0].result,ElementResult::Applied { effect: AppliedEffect::Cancel,target_order_id:Some(id),.. } if id=="12")
-    );
-    assert!(
-        matches!(&elements[1].result,ElementResult::NotSent { error: Some(error) } if error.outcome==Some(Outcome::Rejected))
-    );
-    assert_eq!(
-        h.requests
-            .iter()
-            .filter(|(method, _)| *method == safe_cex_engine::Method::Post)
-            .count(),
-        2
-    );
+    refused_below_minimum(&h);
+    assert!(h.e.store().order("12").is_some(), "the order is untouched");
 }
 
 #[test]

@@ -875,6 +875,9 @@ impl Bitrue {
     }
 }
 impl Venue for Bitrue {
+    fn display_name(&self) -> Option<&str> {
+        Some("Bitrue")
+    }
     fn guard_pending_placements(&self) -> bool {
         true
     }

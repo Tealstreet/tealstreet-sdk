@@ -53,6 +53,11 @@ authenticates the private socket. A generic WS HMAC login remains refused.
 | V3 controls          | GET/POST `stpMode`; GET `builder`, `agent`                                                                                |
 | Private WS session   | POST/PUT `listenKey`                                                                                                      |
 
+A history row the parser refuses fails the whole read as `Malformed Aster
+<axis> history response: <cause>`. The cause is closed: a field name and its
+JSON kind, an unmapped `type`/`status` venue code, or the bounded-fills rule the
+row broke. Row values never enter it (Sentry TEALSTREET-NEXT-EDM).
+
 Amend uses cancel, order proof and replacement placement. V1 requests sign a
 fixed 20,000 ms receive window. Every authenticated V3 request signs the exact
 query as a network-specific EIP-712 `Message.msg`, with a microsecond nonce and
@@ -75,7 +80,11 @@ settings routes still answer. An envelope-less 404 on the V1 `openOrders`
 startup read therefore reports `AuthInvalid` at once, naming the V3 API wallet
 key as the replacement, instead of retrying until the host's start deadline
 (Sentry TEALSTREET-NEXT-C0W/EGX). A 404 on any other V1 read, whose route
-still serves, and every V3 404 keep their ordinary retry.
+still serves, and every V3 404 keep their ordinary retry. A V1 order write
+(place, cancel, cancel-all) answered by that 404 never reached an order handler,
+so it is a refusal carrying the same text, never Unknown and never resent; its
+V1 leverage, margin and mode writes keep their classification. Adding a V1 key
+is refused by `validateAccount` before any engine starts.
 Known signature refusals (`-1022`, or `-1000` with `Signature check failed`)
 report `Aster API key signature rejected: re-create the key (V3)`. Position-mode
 refusal is terminal for that account configuration: no retry timer is armed,

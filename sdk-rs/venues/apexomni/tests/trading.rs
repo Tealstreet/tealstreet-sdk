@@ -1,5 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 mod support;
+#[path = "trading/unknown_hook.rs"]
+mod unknown_hook;
 use safe_cex_crypto::signer::{
     LocalExtra, LocalExtras, LocalIdentity, LocalSetup, LocalSigner, Secret,
 };
@@ -3028,4 +3030,61 @@ fn engine_ambiguity_429_signature_code_cannot_resend() {
         "ambiguous status resends: {:?}",
         out
     );
+}
+
+/// A released 20016 grants one resend; when its signature is then refused, the
+/// engine journal alone seals the placement Unknown and reports it exactly once.
+#[test]
+fn a_refused_resend_signature_after_a_signature_rejection_reports_unknown_once() {
+    use safe_cex_engine::Outcome;
+    use safe_cex_engine::test_support::{RefusingSigner, outcome_unknown_events};
+    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (mut e, _) = ready_with_signer(false, |inner| {
+        Arc::new(RefusingSigner {
+            inner,
+            refuse: refuse.clone(),
+        })
+    });
+    let first = http(place(&mut e, vec![order(serde_json::json!({}))])).remove(0);
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    e.handle(
+        NOW + 11.0,
+        Event::HttpResponse {
+            request: first.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: r#"{"code":20016,"msg":"signature invalid"}"#,
+            },
+        },
+    );
+    let failed = actions(&mut e);
+    assert!(
+        without_reconcile_read(http(failed.clone())).is_empty(),
+        "the resend was refused unsigned"
+    );
+    let error = failed
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 42, error }) => Some(error),
+            _ => None,
+        })
+        .expect("one terminal");
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    let events = outcome_unknown_events(&failed);
+    assert_eq!(events.len(), 1, "{events:?}");
+    let fields = &events[0].fields;
+    assert!(
+        fields.contains(&("request", first.id.0.to_string().into())),
+        "{fields:?}"
+    );
+    assert!(fields.contains(&("status", 200u16.into())), "{fields:?}");
+    e.now += 1_000.0;
+    assert!(outcome_unknown_events(&actions(&mut e)).is_empty());
+}
+
+#[test]
+fn trade_dispatch_has_no_panic_arm() {
+    // venues/apexomni/tests
+    assert!(!include_str!("../src/trading.rs").contains("Err(_) => unreachable!(),"));
 }

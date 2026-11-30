@@ -45,7 +45,11 @@ before classification or cancel-family fallback; Spot retains its distinct nativ
 code meanings. The write-only classifier weakens these failures before job
 settlement, including after an accepted cancel or placement. User text directs reconciliation through Open Orders; these replies
 cannot authorize a resend or a protective put-back. The ordinary Futures `400005`
-signature retry excludes these ambiguous write statuses. A native rate limit on
+signature retry excludes these ambiguous write statuses. KuCoin's docs never say
+`400005` precedes order acceptance, so when that one resend never leaves (the
+signer refuses it, or newer fills void its cancellation proof) the command ends
+`Outcome::Unknown`, not NotSent. KuCoin then reports one `order.outcome_unknown`
+event naming the released write and its reply status. A native rate limit on
 HTTP 404 cannot authorize the ordinary cancel's order-family fallback. Protective
 replacement text states uncertainty without claiming the position has no stop.
 Managed protective writes retain the engine's unproven-fact boundary. Private

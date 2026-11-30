@@ -1540,7 +1540,8 @@ For inverse perpetuals (`BybitInverseExchange`):
 - Amounts are rounded to integers with `Math.round()` and floored with `Math.floor()` for API strings
 - Position `contracts` field is converted from USD to BTC: `contractsNative / referencePrice` (8 decimal precision)
 - `extra.contractsNative` stores the raw USD contract count
-- `extra.unrealizedPnlNative` stores PnL in native currency (BTC for inverse)
+- `extra.unrealizedPnlNative` stores PnL in native currency (BTC for inverse); `unrealizedPnl` is its USD value at
+  `notional / contracts` (AGT-391)
 
 ### Batch Order Cancellation
 
