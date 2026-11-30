@@ -966,6 +966,11 @@ impl Cryptocom {
                     Ok(None)
                 }
             }
+            // 1110 REDUCE_ONLY_REJECTED reads as the engine's one reduce-only reason;
+            // the code and venue words still ride the native evidence.
+            Ok(envelope) if envelope.code == 1110 => {
+                Err(safe_cex_engine::error::REDUCE_ONLY_REFUSED.to_owned())
+            }
             Ok(envelope) => Err(format!(
                 "Crypto.com API Error {}: {}",
                 envelope.code, envelope.message
