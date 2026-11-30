@@ -844,14 +844,14 @@ fn an_id_never_listed_is_refused_unsent() {
     assert!(refusal.contains("Order 999 not found"), "{refusal}");
 }
 
-fn cancel_named(h: &mut Harness, command: u32, id: &str, symbol: &str) {
+fn cancel_named(h: &mut Harness, command: u32, id: &str, symbol: &str, own_orders: bool) {
     h.event(Event::Command(Command::CancelOrdersWithSymbols {
         command,
         orders: vec![CancelOrderRef {
             id: id.into(),
             symbol: symbol.into(),
         }],
-        own_orders: false,
+        own_orders,
     }));
 }
 
@@ -864,7 +864,7 @@ fn an_id_never_listed_is_cancelled_by_its_named_symbol() {
         (Variant::CoinM, "31", "BTCUSD_PERP", "orderId=31"),
     ] {
         let mut h = ready(variant);
-        cancel_named(&mut h, 97, id, symbol);
+        cancel_named(&mut h, 97, id, symbol, true);
         assert!(h.result(97).is_none(), "{variant:?}: {:?}", h.result(97));
         let cancel = h.take(path(variant));
         assert!(
@@ -895,7 +895,7 @@ fn an_id_never_listed_is_cancelled_by_its_named_symbol() {
 #[test]
 fn an_unknown_answer_to_a_never_listed_ids_cancel_marks_no_row() {
     let mut h = ready(Variant::CoinM);
-    cancel_named(&mut h, 98, "31", "BTCUSD_PERP");
+    cancel_named(&mut h, 98, "31", "BTCUSD_PERP", true);
     let cancel = h.take("/dapi/v1/order");
     h.reply(
         cancel.id,
@@ -915,11 +915,12 @@ fn a_named_cancel_binance_cannot_resolve_is_refused_unsent() {
     for (variant, id, symbol) in [
         (Variant::CoinM, "ghost", "BTCUSD_PERP"),
         (Variant::CoinM, "31", "ETHUSD_PERP"),
+        (Variant::CoinM, "0", "BTCUSD_PERP"),
         (Variant::Spot, "", "BTCUSDT"),
         (Variant::Spot, "ghost", "ETHUSDT"),
     ] {
         let mut h = ready(variant);
-        cancel_named(&mut h, 99, id, symbol);
+        cancel_named(&mut h, 99, id, symbol, true);
         assert!(!h.has_request(path(variant)), "{variant:?} {id} {symbol}");
         assert!(
             h.result(99).is_some_and(|result| result.is_err()),
@@ -929,24 +930,63 @@ fn a_named_cancel_binance_cannot_resolve_is_refused_unsent() {
     }
 }
 
-/// A listed row's own symbol and kind route its cancel, as by id.
+/// A listed row's own symbol and kind route its cancel, as by id, whoever names it.
 #[test]
 fn a_named_cancel_of_a_listed_row_goes_by_that_row() {
-    let mut h = ready(Variant::CoinM);
-    cancel_named(&mut h, 100, "12", "BTCUSD_PERP");
-    let cancel = h.take("/dapi/v1/order");
-    assert!(cancel.url.contains("orderId=12"), "{}", cancel.url);
-    h.reply(
-        cancel.id,
-        200,
-        "",
-        &ack(Variant::CoinM, 12, "2", "CANCELED"),
-    );
-    assert!(h.result(100).unwrap().is_ok(), "{:?}", h.result(100));
-    assert_eq!(
-        h.engine.store().order("12").map(|order| order.status),
-        Some(OrderStatus::Canceled)
-    );
+    for own_orders in [true, false] {
+        let mut h = ready(Variant::CoinM);
+        cancel_named(&mut h, 100, "12", "BTCUSD_PERP", own_orders);
+        let cancel = h.take("/dapi/v1/order");
+        assert!(cancel.url.contains("orderId=12"), "{}", cancel.url);
+        h.reply(
+            cancel.id,
+            200,
+            "",
+            &ack(Variant::CoinM, 12, "2", "CANCELED"),
+        );
+        assert!(h.result(100).unwrap().is_ok(), "{:?}", h.result(100));
+        assert_eq!(
+            h.engine.store().order("12").map(|order| order.status),
+            Some(OrderStatus::Canceled)
+        );
+    }
+}
+
+/// Only an algo naming its own order proves the symbol (TEAL-23). Any other caller
+/// could name the wrong one, and Binance's -2011 there would read as cancelled while
+/// the order rests on its real symbol, so a rowless id is refused before sending.
+#[test]
+fn a_rowless_id_another_caller_names_is_refused_unsent() {
+    for (variant, id, symbol) in [
+        (Variant::Spot, "ghost", "BTCUSDT"),
+        (Variant::CoinM, "31", "BTCUSD_PERP"),
+    ] {
+        let mut h = ready(variant);
+        cancel_named(&mut h, 101, id, symbol, false);
+        assert!(!h.has_request(path(variant)), "{variant:?}");
+        let refusal = h.result(101).unwrap().as_ref().unwrap_err();
+        assert!(
+            refusal.contains(&format!("Order {id} not found")),
+            "{refusal}"
+        );
+    }
+}
+
+/// A captured cancel whose client id moved to a new order is not proven by the old
+/// order's ack, even once no row is left: only a stand-in, with no captured order id,
+/// is proven by its ack alone.
+#[test]
+fn an_old_ack_stays_unproven_after_the_reused_ids_row_leaves() {
+    let mut h = ready(Variant::Spot);
+    h.event(Event::Command(Command::CancelOrders {
+        command: 102,
+        ids: vec!["maker".into()],
+    }));
+    let cancel = h.take("/api/v3/order");
+    reuse_spot_id(&mut h);
+    h.engine.store_mut().set_orders(vec![]);
+    h.reply(cancel.id, 200, "", &ack(Variant::Spot, 12, "3", "CANCELED"));
+    assert!(h.result(102).unwrap().is_err(), "{:?}", h.result(102));
 }
 
 #[test]

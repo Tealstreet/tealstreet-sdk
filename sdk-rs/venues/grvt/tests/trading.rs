@@ -3820,6 +3820,63 @@ fn a_named_cancel_of_a_lost_or_unseen_id_goes_by_that_id() {
     assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
 }
 
+/// GRVT's create ack stores the order's row at once, so `placement_acks` never holds
+/// a cancel of it: a cancel by id and an algo's own named cancel both go at once,
+/// by our client id (AGT-394).
+#[test]
+fn a_cancel_right_after_a_placement_ack_is_not_held() {
+    for named in [false, true] {
+        let mut e = boot();
+        let r = http(
+            command(
+                &mut e,
+                Command::PlaceOrders {
+                    command: 1,
+                    orders: vec![opts()],
+                },
+            ),
+            "create_order",
+        );
+        let actions = reply(&mut e, &r, 200, r#"{"r":{"oi":"0x00"}}"#);
+        assert_eq!(
+            done(&actions, 1).unwrap().as_ref().unwrap(),
+            "[\"9223372036854775807\"]"
+        );
+        assert!(e.store().order("9223372036854775807").is_some());
+        let actions = command(
+            &mut e,
+            if named {
+                Command::CancelOrdersWithSymbols {
+                    command: 2,
+                    orders: vec![CancelOrderRef {
+                        id: "9223372036854775807".into(),
+                        symbol: "BTC_USDT_PERP".into(),
+                    }],
+                    own_orders: true,
+                }
+            } else {
+                Command::CancelOrders {
+                    command: 2,
+                    ids: vec!["9223372036854775807".into()],
+                }
+            },
+        );
+        assert!(done(&actions, 2).is_none(), "named={named}");
+        let cancel = http(actions, "cancel_order");
+        assert!(
+            cancel
+                .body
+                .as_deref()
+                .unwrap()
+                .contains(r#""co":"9223372036854775807""#),
+            "named={named}: {:?}",
+            cancel.body
+        );
+        let actions = reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#);
+        assert!(done(&actions, 2).unwrap().is_ok(), "named={named}");
+    }
+}
+
 #[test]
 fn review_b_a_malformed_0x_id_never_seen_is_refused_unsent() {
     let mut e = boot();

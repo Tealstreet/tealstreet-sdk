@@ -1061,3 +1061,82 @@ fn an_already_gone_amend_reports_plain_words_without_a_replacement() {
         );
     }
 }
+
+fn cancel_named(h: &mut Harness, command: u32, id: &str, own_orders: bool) {
+    h.event(Event::Command(Command::CancelOrdersWithSymbols {
+        command,
+        orders: vec![safe_cex_engine::model::CancelOrderRef {
+            id: id.into(),
+            symbol: "BTCUSDT".into(),
+        }],
+        own_orders,
+    }));
+}
+
+/// An algo's own order the store holds no row of is cancelled by its named symbol
+/// (AGT-394): by Binance's order id on USD-M, by our client id on PM. Its ack proves
+/// the cancel, -2011 says it is no longer open, and no row is invented either way.
+#[test]
+fn an_own_order_never_listed_is_cancelled_by_its_named_symbol() {
+    for (variant, id, named) in [
+        (Variant::UsdM, "31", "orderId=31"),
+        (Variant::PortfolioMargin, "ghost", "origClientOrderId=ghost"),
+    ] {
+        for unknown in [false, true] {
+            let mut h = ready(variant);
+            cancel_named(&mut h, 120, id, true);
+            let cancel = h.take(&format!("{}/order", root(variant)));
+            assert_eq!(cancel.method, Method::Delete, "{variant:?}");
+            assert!(cancel.url.contains("symbol=BTCUSDT"), "{}", cancel.url);
+            assert!(cancel.url.contains(named), "{variant:?}: {}", cancel.url);
+            if unknown {
+                h.reply(
+                    cancel.id,
+                    400,
+                    "",
+                    r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+                );
+            } else {
+                h.reply(cancel.id, 200, "", &format!(r#"{{"symbol":"BTCUSDT","orderId":31,"clientOrderId":"cancel-request","origClientOrderId":"{id}","origQty":"7","executedQty":"0","status":"CANCELED"}}"#));
+            }
+            assert!(
+                h.result(120).unwrap().is_ok(),
+                "{variant:?} unknown={unknown}: {:?}",
+                h.result(120)
+            );
+            assert!(h.engine.store().order(id).is_none(), "{variant:?}");
+        }
+    }
+}
+
+/// Only an algo naming its own order proves the symbol (TEAL-23): from any other
+/// caller a rowless id is refused before sending, and a listed row still goes by it.
+#[test]
+fn another_callers_named_cancel_needs_the_row() {
+    for variant in [Variant::UsdM, Variant::PortfolioMargin] {
+        let mut h = ready(variant);
+        cancel_named(
+            &mut h,
+            121,
+            if variant == Variant::UsdM {
+                "31"
+            } else {
+                "ghost"
+            },
+            false,
+        );
+        assert!(
+            !h.has_request(&format!("{}/order", root(variant))),
+            "{variant:?}"
+        );
+        assert!(h.result(121).unwrap().is_err(), "{variant:?}");
+        cancel_named(&mut h, 122, id(variant), false);
+        let cancel = h.take(&format!("{}/order", root(variant)));
+        h.reply(cancel.id, 200, "", &ack(2, "CANCELED"));
+        assert!(
+            h.result(122).unwrap().is_ok(),
+            "{variant:?}: {:?}",
+            h.result(122)
+        );
+    }
+}
