@@ -4219,6 +4219,37 @@ fn listed_refusals_leave_no_uncertain_lock() {
     }
 }
 
+// TE_REDUCE_ONLY_ABORT names the refusal whatever code carries it.
+#[test]
+fn a_reduce_only_abort_reads_as_the_engine_reason() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    // An unlisted code is no refusal evidence; the abort's name stands as the code.
+    for (code, venue_code) in [(11011, "11011"), (19999, "TE_REDUCE_ONLY_ABORT")] {
+        let mut e = engine();
+        let a = command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 1,
+                orders: vec![opts("first")],
+            },
+        );
+        let body = format!(r#"{{"code":{code},"msg":"TE_REDUCE_ONLY_ABORT","data":null}}"#);
+        let a = raw(&mut e, &writes(&a)[0], &body);
+        let error = failure(&a);
+        assert_eq!(error.message, REDUCE_ONLY_REFUSED, "{code}");
+        assert_eq!(
+            (error.kind, error.outcome),
+            (
+                Some(safe_cex_engine::ErrorKind::Rejected),
+                Some(safe_cex_engine::Outcome::Rejected)
+            ),
+            "{code}"
+        );
+        assert_eq!(error.venue_code.as_deref(), Some(venue_code));
+        assert_eq!(error.venue_message.as_deref(), Some("TE_REDUCE_ONLY_ABORT"));
+    }
+}
+
 #[test]
 fn a_never_touched_symbol_reads_its_mode_then_trades() {
     let mut e = engine();

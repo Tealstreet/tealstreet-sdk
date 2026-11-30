@@ -230,11 +230,23 @@ const REFUSALS: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
+        // The reduce-only abort under a code this table does not list.
+        Row {
+            key: Key::Text(REDUCE_ONLY_ABORT),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
     ],
     success: &[Key::Int(0)],
     unlisted: Verdict::Unknown(None),
     status: &[],
 };
+/// Phemex's reduce-only refusal: its text is definitive whatever code carries it.
+const REDUCE_ONLY_ABORT: &str = "TE_REDUCE_ONLY_ABORT";
+/// The engine's reduce-only refusal, keeping Phemex's code and words.
+fn reduce_only_abort(code: String) -> VenueError {
+    VenueError::reduce_only_refused(REDUCE_ONLY_ABORT).venue_code(code)
+}
 /// How a failed write ended, which decides when its open orders are read.
 pub(crate) enum Outcome {
     /// The venue proved no order was created; no read is owed.
@@ -2390,6 +2402,7 @@ impl PhemexPerpetuals {
         self.trading.answered = false;
         let mut resolved = false;
         let mut refusal_code = None;
+        let mut reduce_only_code = None;
         let mut known_effects = false;
         let http_failure = (!(200..300).contains(&response.status))
             .then(|| serde_json::from_str::<crate::wire::Envelope<'_>>(response.body).ok())
@@ -2425,37 +2438,52 @@ impl PhemexPerpetuals {
                 // https://github.com/phemex/phemex-api-docs/blob/master/TradingErrorCode.md
                 let call = &request.call;
                 self.trading.answered = true;
+                let reduce_only = env.msg == REDUCE_ONLY_ABORT;
+                let listed = matches!(
+                    code,
+                    11001
+                        | 11011
+                        | 11027
+                        | 11034
+                        | 11035
+                        | 11036
+                        | 11038
+                        | 11041
+                        | 11043
+                        | 11044
+                        | 11048
+                        | 11053
+                        | 11055
+                        | 11056
+                        | 11058
+                        | 11081
+                        | 11082
+                        | 11150
+                        | 20004
+                        | 39999
+                );
                 if matches!(call, Call::Place { .. })
                     && env.data.as_ref().is_none_or(|data| data.get() == "null")
-                    && matches!(
-                        code,
-                        11001
-                            | 11011
-                            | 11027
-                            | 11034
-                            | 11035
-                            | 11036
-                            | 11038
-                            | 11041
-                            | 11043
-                            | 11044
-                            | 11048
-                            | 11053
-                            | 11055
-                            | 11056
-                            | 11058
-                            | 11081
-                            | 11082
-                            | 11150
-                            | 20004
-                            | 39999
-                    )
+                    && (listed || reduce_only)
                 {
                     request
                         .command
                         .inspect(|&command| cx.placement_resolved(command));
                     resolved = true;
-                    refusal_code = Some(NativeCode::Int(code));
+                    // An unlisted code proves nothing; the abort's own name is the refusal code.
+                    refusal_code = Some(if listed {
+                        NativeCode::Int(code)
+                    } else {
+                        NativeCode::Text(REDUCE_ONLY_ABORT)
+                    });
+                    if reduce_only {
+                        reduce_only_code = Some(if listed {
+                            code.to_string()
+                        } else {
+                            REDUCE_ONLY_ABORT.to_owned()
+                        });
+                        return Err(safe_cex_engine::error::REDUCE_ONLY_REFUSED.to_owned());
+                    }
                 }
                 return Err(format!("Phemex {} {}", code, env.msg));
             }
@@ -2656,7 +2684,14 @@ impl PhemexPerpetuals {
                             code: envelope.code.map_or(NativeCode::None, NativeCode::Int),
                             message: &envelope.msg,
                         })
-                        .or_else(|| refusal_code.map(|code| Native { code, message: "" }));
+                        .or_else(|| {
+                            refusal_code.map(|code| Native {
+                                code,
+                                message: reduce_only_code
+                                    .as_ref()
+                                    .map_or("", |_| REDUCE_ONLY_ABORT),
+                            })
+                        });
                     let fact = match cx.classify_write(
                         context,
                         &REFUSALS,
@@ -2755,8 +2790,13 @@ impl PhemexPerpetuals {
                 // TS placeOrder keeps later payloads after a proven native refusal.
                 match cx.continue_serial_plan(plan, slot, context, serial_call()) {
                     Ok(next) => {
-                        let error = VenueError::new(message.clone())
-                            .outcome(safe_cex_engine::Outcome::Rejected);
+                        let error = reduce_only_code
+                            .clone()
+                            .map(reduce_only_abort)
+                            .unwrap_or_else(|| {
+                                VenueError::new(message.clone())
+                                    .outcome(safe_cex_engine::Outcome::Rejected)
+                            });
                         job.record_placement(
                             &order.client_order_id,
                             ElementResult::NotSent {
@@ -2847,6 +2887,10 @@ impl PhemexPerpetuals {
                 }
                 if let Some(error) = classified_http_error {
                     self.finish_failed_trade(cx, request, error, true);
+                    return;
+                }
+                if let Some(code) = reduce_only_code {
+                    self.finish_failed_trade(cx, request, reduce_only_abort(code), false);
                     return;
                 }
                 let outcome = if resolved {
