@@ -159,7 +159,11 @@ mod tests {
     const SERIES: &str = "bybit|BTCUSDT";
 
     fn options(from: f64, to: f64, limit: f64) -> Value {
-        json!({"interval": "1m", "from": from, "to": to, "limit": limit})
+        options_in("1m", from, to, limit)
+    }
+
+    fn options_in(interval: &str, from: f64, to: f64, limit: f64) -> Value {
+        json!({"interval": interval, "from": from, "to": to, "limit": limit})
     }
 
     /// A venue answering every bar in the asked range, its close marking which read served it.
@@ -174,6 +178,7 @@ mod tests {
     impl Venue {
         async fn fetch(&self, options: &Value) -> Result<Value, String> {
             self.reads.set(self.reads.get() + 1);
+            let read = f64::from(self.reads.get());
             tokio::task::yield_now().await;
             if self.fail_next.replace(false) {
                 return Err("Too many visits".into());
@@ -186,7 +191,6 @@ mod tests {
                 .opens_before
                 .get()
                 .map_or(to, |open| to.min(open - MINUTE));
-            let read = f64::from(self.reads.get());
             let mut bars = Vec::new();
             let mut t = from;
             while t <= last {
@@ -377,5 +381,122 @@ mod tests {
         let retried = read(&reads, &venue, range.clone(), BOUNDARY + 300.).await;
         assert_eq!(venue.reads.get(), 2);
         assert_eq!(bars(&retried), [(BOUNDARY, 2.)]);
+    }
+
+    #[tokio::test]
+    async fn a_reader_past_the_close_never_joins_a_read_from_before_it() {
+        let (reads, venue) = (UpstreamReads::default(), Venue::default());
+        // The leader read while bar N formed. The follower's client sent a `to`
+        // inside N just before the boundary, and its owner, already past the
+        // close, would persist whatever it gets as N's final values.
+        let range = options(BOUNDARY, BOUNDARY, 1.);
+        let (leader, follower) = tokio::join!(
+            read(&reads, &venue, range.clone(), BOUNDARY + MINUTE - 100.),
+            read(&reads, &venue, range.clone(), BOUNDARY + MINUTE + 50.),
+        );
+        assert_eq!(venue.reads.get(), 2);
+        assert_eq!(bars(&leader), [(BOUNDARY, 1.)]);
+        assert_eq!(bars(&follower), [(BOUNDARY, 2.)], "read after the close");
+    }
+
+    #[tokio::test]
+    async fn a_reader_past_a_week_or_month_close_never_joins_a_read_from_before_it() {
+        // Monday 2025-11-24, and the November and December 2025 month starts (UTC).
+        const WEEK_START: f64 = 1_763_942_400_000.;
+        const WEEK: f64 = 7. * 86_400_000.;
+        const NOVEMBER: f64 = 1_761_955_200_000.;
+        const DECEMBER: f64 = 1_764_547_200_000.;
+        for (interval, bar, close) in [
+            ("1w", WEEK_START, WEEK_START + WEEK),
+            ("1M", NOVEMBER, DECEMBER),
+        ] {
+            let (reads, venue) = (UpstreamReads::default(), Venue::default());
+            let range = options_in(interval, bar, bar, 1.);
+            let (_, follower) = tokio::join!(
+                read(&reads, &venue, range.clone(), close - 100.),
+                read(&reads, &venue, range.clone(), close + 50.),
+            );
+            assert_eq!(venue.reads.get(), 2, "{interval}");
+            assert_eq!(bars(&follower), [(bar, 2.)], "{interval}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_read_never_answers_a_wider_or_different_range() {
+        let (reads, venue) = (UpstreamReads::default(), Venue::default());
+        read(
+            &reads,
+            &venue,
+            options(BOUNDARY, BOUNDARY, 1.),
+            BOUNDARY + 150.,
+        )
+        .await;
+        let wider = read(
+            &reads,
+            &venue,
+            options(BOUNDARY - MINUTE, BOUNDARY, 2.),
+            BOUNDARY + 300.,
+        )
+        .await;
+        assert_eq!(venue.reads.get(), 2, "the hold lacks the earlier bar");
+        assert_eq!(bars(&wider), [(BOUNDARY - MINUTE, 2.), (BOUNDARY, 2.)]);
+        read(
+            &reads,
+            &venue,
+            options(BOUNDARY - MINUTE, BOUNDARY - MINUTE, 1.),
+            BOUNDARY + 400.,
+        )
+        .await;
+        assert_eq!(venue.reads.get(), 3, "a read not ending in the held bar");
+    }
+
+    #[tokio::test]
+    async fn a_truncated_read_is_not_held_for_a_complete_one() {
+        let (reads, venue) = (UpstreamReads::default(), Venue::default());
+        read(
+            &reads,
+            &venue,
+            options(BOUNDARY - MINUTE, BOUNDARY, 1.),
+            BOUNDARY + 150.,
+        )
+        .await;
+        read(
+            &reads,
+            &venue,
+            options(BOUNDARY, BOUNDARY, 1.),
+            BOUNDARY + 300.,
+        )
+        .await;
+        assert_eq!(venue.reads.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn reads_of_other_intervals_or_ranges_do_not_share() {
+        let (reads, venue) = (UpstreamReads::default(), Venue::default());
+        let (minute, five, wider) = (
+            options(BOUNDARY, BOUNDARY, 1.),
+            options_in("5m", BOUNDARY, BOUNDARY, 1.),
+            options(BOUNDARY - MINUTE, BOUNDARY, 2.),
+        );
+        let now = BOUNDARY + 150.;
+        let _ = tokio::join!(
+            read(&reads, &venue, minute, now),
+            read(&reads, &venue, five, now),
+            read(&reads, &venue, wider, now),
+        );
+        assert_eq!(venue.reads.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn expired_holds_are_dropped() {
+        let (reads, venue) = (UpstreamReads::default(), Venue::default());
+        let range = options(BOUNDARY, BOUNDARY, 1.);
+        read(&reads, &venue, range.clone(), BOUNDARY + 150.).await;
+        let later = BOUNDARY + 150. + FORMING_HOLD_MS;
+        reads
+            .read("bybit|ETHUSDT", &range, later, || venue.fetch(&range))
+            .await
+            .unwrap();
+        assert_eq!(reads.held.borrow().len(), 1, "only the live hold remains");
     }
 }
