@@ -70,6 +70,8 @@ fn is_stop_kind(kind: OrderType) -> bool {
 const MARGIN_TYPE_ALREADY_SET: i64 = -4046;
 const POSITION_MODE_ALREADY_SET: i64 = -4059;
 const POST_ONLY_REJECTED: i64 = -5022;
+/// REDUCE_ONLY_REJECT: nothing on the order's side to reduce.
+const REDUCE_ONLY_REJECT: i64 = -2022;
 
 pub struct Request {
     command: CommandId,
@@ -1263,9 +1265,12 @@ impl BinanceFutures {
                                         .msg
                                         .as_deref()
                                         .unwrap_or("Binance batch order rejected");
-                                    let mut detail = VenueError::new(message)
-                                        .venue_code(code.to_string())
-                                        .venue_message(message);
+                                    let mut detail = if code == REDUCE_ONLY_REJECT {
+                                        VenueError::reduce_only_refused(message)
+                                    } else {
+                                        VenueError::new(message).venue_message(message)
+                                    }
+                                    .venue_code(code.to_string());
                                     detail.kind = BINANCE
                                         .verdict(
                                             &Native {
@@ -1450,10 +1455,11 @@ impl BinanceFutures {
                     .jobs
                     .get(&command)
                     .and_then(|job| job.restoring.clone());
+                let detail = refusal_text(code, &message);
                 let told = match (&gone, &restoring) {
                     (Some(gone), Some(refusal)) if refused => safe_cex_engine::error::with_detail(
                         gone,
-                        &format!("{refusal}; putting it back failed too: {message}"),
+                        &format!("{refusal}; putting it back failed too: {detail}"),
                     ),
                     // The replacement was declined; only the put-back may have landed.
                     (Some(gone), Some(refusal)) => {
@@ -1466,11 +1472,11 @@ impl BinanceFutures {
                         safe_cex_engine::error::restore_unconfirmed_text(
                             &safe_cex_engine::error::with_detail(&declined, refusal),
                             gone,
-                            &message,
+                            &detail,
                         )
                     }
-                    (Some(gone), None) => safe_cex_engine::error::with_detail(gone, &message),
-                    _ => message.clone(),
+                    (Some(gone), None) => safe_cex_engine::error::with_detail(gone, &detail),
+                    _ => detail,
                 };
                 // Only a proven refusal of a stop's replacement puts the old stop back, once;
                 // an unknown one may have landed, and a second protective order is never added.
@@ -2935,6 +2941,16 @@ impl BinanceFutures {
 /// supported for this endpoint. Please use the Algo Order API endpoints instead."
 const ALGO_ONLY_TYPE: i64 = -4120;
 
+/// The user's words for a native refusal. A reduce-only refusal reads as the
+/// engine's one text on every venue; Binance's own words stay the venue message.
+fn refusal_text(code: i64, message: &str) -> String {
+    if code == REDUCE_ONLY_REJECT {
+        safe_cex_engine::error::REDUCE_ONLY_REFUSED.into()
+    } else {
+        message.to_owned()
+    }
+}
+
 fn algo_only_refusal(code: i64, message: String) -> String {
     if code != ALGO_ONLY_TYPE {
         return message;
@@ -3045,11 +3061,18 @@ pub(crate) const BINANCE: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::InsufficientBalance),
             only: None,
         },
-        // Order rules the order itself broke: UNABLE_TO_FILL,
-        // ORDER_WOULD_IMMEDIATELY_TRIGGER and REDUCE_ONLY_REJECT.
+        // Order rules the order itself broke: UNABLE_TO_FILL and
+        // ORDER_WOULD_IMMEDIATELY_TRIGGER.
         Row {
-            key: Key::Range(-2022, -2020),
+            key: Key::Range(-2021, -2020),
             verdict: Verdict::Refused(ErrorKind::InvalidInput),
+            only: None,
+        },
+        // REDUCE_ONLY_REJECT is the account's state, not the order's input: the
+        // engine's one reduce-only refusal (`VenueError::reduce_only_refused`).
+        Row {
+            key: Key::Int(REDUCE_ONLY_REJECT),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
         // FOK_ORDER_REJECT and GTX_ORDER_REJECT (post-only): the book was against
