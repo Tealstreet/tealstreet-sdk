@@ -44,6 +44,10 @@ caller IDs before any engine command.
 | Hyperliquid (+spot)          | `0x` + 32 lowercase hex  | random `0x…`        | builder fee          | **`Order.clientOrderId`** (WS and REST)                   |
 | TxFlow (testnet)             | 1–64 UTF-8 bytes, no `0x` prefix | `ts_…` | none configured | `Order.clientOrderId` (WS and REST) |
 
+OKX mints with the account's sub-broker code instead when `extra.okxBrokerId`
+is a valid OKX `tag` (1-16 alphanumerics); the engine sends the same code as
+`tag`. Anything else keeps `4415b2ef965e42BC`.
+
 Hyperliquid is the one venue that honors (and mints for) every shape it places,
 stops and brackets included; only a trailing stop, which it does not support,
 mints nothing. It also puts a cloid on every order it sends, so the WS handler
