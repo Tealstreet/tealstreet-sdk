@@ -6,7 +6,8 @@ use safe_cex_chaser::ANSWER_BOUND_MS;
 
 /// The venue's refusals for an id its store lacks: a by-id cancel is refused
 /// whole before sending (Binance, Bybit, Hyperliquid, OKX), and the
-/// symbol-routed form goes unanswered (OKX) or is refused (Binance).
+/// symbol-routed form goes unanswered (OKX) or is refused (Paradex; elsewhere,
+/// an id the engine cannot resolve).
 fn venue_refuses_unlisted(port: &Rc<FakePort>, drops_symbol_route: bool) {
     let weak = Rc::downgrade(port);
     let mut inner = std::mem::replace(
@@ -69,15 +70,8 @@ fn told_open(port: &FakePort, id: &str) -> bool {
 #[tokio::test(start_paused = true)]
 async fn a_lost_row_goes_by_id_where_the_venue_plans_no_symbol_route_and_its_refusal_is_told() {
     local(async {
-        // Binance, GRVT, Paradex and Phemex refuse the symbol form; OKX never answers it.
-        for (venue, drops_symbol_route) in [
-            ("okx", true),
-            ("okxeu", true),
-            ("binance", false),
-            ("grvt", false),
-            ("paradex", false),
-            ("phemex", false),
-        ] {
+        // Paradex refuses the symbol form; OKX never answers it.
+        for (venue, drops_symbol_route) in [("okx", true), ("okxeu", true), ("paradex", false)] {
             let port = FakePort::new(venue);
             port.without_symbol_cancel();
             port.accept_placements();
@@ -119,6 +113,13 @@ async fn a_lost_row_goes_by_symbol_only_on_venues_that_plan_it() {
             "txflow",
             "krakenspot",
             "polymarket",
+            "binance",
+            "binanceinverse",
+            "binanceoptions",
+            "binancepm",
+            "binancespot",
+            "grvt",
+            "phemex",
         ] {
             let port = FakePort::new(venue);
             port.without_symbol_cancel();
@@ -132,7 +133,8 @@ async fn a_lost_row_goes_by_symbol_only_on_venues_that_plan_it() {
             assert!(
                 commands.iter().any(|command| matches!(
                     command,
-                    Command::CancelOrdersWithSymbols { orders, .. }
+                    // `own_orders`: the chaser's own order proves its symbol (TEAL-23).
+                    Command::CancelOrdersWithSymbols { orders, own_orders: true, .. }
                         if orders.len() == 1 && orders[0].id == "o1" && orders[0].symbol == "BTCUSDT"
                 )),
                 "{venue}: {commands:?}"
@@ -223,7 +225,7 @@ async fn a_replacement_closed_before_its_placement_answer_is_known_finished() {
         port.without_symbol_cancel();
         accept_with_fills(&port, Ok(r#"[{"orderId":"o2","qty":1}]"#));
         venue_refuses_unlisted(&port, true);
-        let (factory, cx) = start(&port, BUY_ONE);
+        let (factory, _cx) = start(&port, BUY_ONE);
         settle(1100).await;
         port.place_answer_ms.set(500);
         port.set_ticker(101.0, 101.5);
@@ -237,11 +239,108 @@ async fn a_replacement_closed_before_its_placement_answer_is_known_finished() {
         settle(450).await;
         port.remove_orders();
         settle(10).await;
-        stop(&factory, &cx);
+        // o2's whole fill, seen with its placement answer, completes the chase (#3866).
+        assert!(factory.book().active_chasers().is_empty());
         settle(2_000).await;
         assert!(port.errors().is_empty(), "{:?}", port.errors());
         assert_eq!(port.cancels(), ["o1"], "o2 finished: no cancel");
         assert_eq!(completions(&port), 1);
+    })
+    .await;
+}
+
+/// Review A @6039a96d: a replacement cancelled part-filled before its placement
+/// answer, its row then dropped, leaves the chase running: the stop must not cancel it.
+#[tokio::test(start_paused = true)]
+async fn review_a_a_replacement_cancelled_before_its_answer_is_not_cancelled_by_the_stop() {
+    local(async {
+        let port = FakePort::new("okx");
+        port.without_symbol_cancel();
+        accept_with_fills(&port, Ok(r#"[{"orderId":"o2","qty":0.4}]"#));
+        venue_refuses_unlisted(&port, true);
+        let (factory, cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        port.place_answer_ms.set(500);
+        port.set_ticker(101.0, 101.5);
+        settle(100).await;
+        assert_eq!(port.placements().len(), 2);
+        port.update_order("o2", |order| {
+            order.status = OrderStatus::Canceled;
+            order.filled = 0.4;
+            order.remaining = 0.0;
+        });
+        settle(450).await;
+        port.remove_orders();
+        settle(10).await;
+        assert_eq!(
+            factory.book().active_chasers().len(),
+            1,
+            "0.6 left: still chasing"
+        );
+        stop(&factory, &cx);
+        settle(2_000).await;
+        assert!(port.errors().is_empty(), "{:?}", port.errors());
+        assert!(
+            !port.cancels().iter().any(|id| id == "o2"),
+            "{:?}",
+            port.cancels()
+        );
+        assert_eq!(completions(&port), 1);
+    })
+    .await;
+}
+
+/// Review B @6039a96d: a split part Canceled with a 0.2 fill at its placement answer,
+/// then dropped, is known finished: the requote cancels only o1 and places 0.8.
+#[tokio::test(start_paused = true)]
+async fn review_b_partly_filled_part_closed_before_its_answer_is_left_alone() {
+    local(async {
+        let port = FakePort::new("okx");
+        port.without_symbol_cancel();
+        accept_with_fills(&port, Ok(r#"[{"orderId":"o2","qty":0.2}]"#));
+        let weak = Rc::downgrade(&port);
+        let mut inner = std::mem::replace(
+            &mut *port.responder.borrow_mut(),
+            Box::new(|_| Ok("[]".into())),
+        );
+        let placed = Cell::new(false);
+        *port.responder.borrow_mut() = Box::new(move |command| match command {
+            Command::PlaceOrders { orders, .. } if !placed.replace(true) => {
+                let port = weak.upgrade().unwrap();
+                let price = orders[0].price.unwrap();
+                let mut store = port.store.borrow_mut();
+                store
+                    .orders
+                    .push(order("o1", price, 0.5, 0.0, OrderStatus::Open));
+                store
+                    .orders
+                    .push(order("o2", price, 0.5, 0.2, OrderStatus::Canceled));
+                Ok(r#"["o1","o2"]"#.into())
+            }
+            other => inner(other),
+        });
+        venue_refuses_unlisted(&port, true);
+        let (factory, _cx) = start(&port, BUY_ONE);
+        settle(1100).await;
+        {
+            let mut store = port.store.borrow_mut();
+            store.orders.retain(|order| order.id != "o2");
+            store.update_ids.orders += 1;
+        }
+        port.publish(Change {
+            orders: true,
+            ..Change::default()
+        });
+        settle(10).await;
+        port.set_ticker(101.0, 101.5);
+        settle(2_000).await;
+        assert!(port.errors().is_empty(), "{:?}", port.errors());
+        assert_eq!(port.cancels(), ["o1"], "o2 finished: no cancel");
+        let placed = port.placements();
+        assert!(placed.len() >= 2, "{placed:?}");
+        let total: f64 = placed[1..].iter().map(|(_, amount)| amount).sum();
+        assert!((total - 0.8).abs() < 1e-9, "replacement {placed:?}");
+        assert_eq!(factory.book().active_chasers().len(), 1);
     })
     .await;
 }
@@ -419,7 +518,7 @@ fn cancelled(port: &FakePort, id: &str) -> bool {
 
 /// Review B @f58ea9a3: on a fill-tracked venue a split part whose row dropped while it
 /// still rests is cancelled before any replacement (by symbol on Hyperliquid and Bybit
-/// Demo); GRVT refuses it by id, which stops the chase with nothing placed around it.
+/// Demo); a GRVT refusal of it stops the chase with nothing placed around it.
 #[tokio::test(start_paused = true)]
 async fn a_fill_tracked_requote_cancels_a_resting_lost_part_before_replacing() {
     local(async {
@@ -533,7 +632,7 @@ async fn review_b_a_partly_filled_lost_part_refused_unsent_is_told_possibly_open
             port.without_symbol_cancel();
             accept_with_fills(&port, Ok(r#"[{"orderId":"o2","qty":0.2}]"#));
             place_split(&port);
-            venue_refuses_unlisted(&port, true);
+            venue_refuses_unlisted(&port, venue == "okx");
             let (factory, _cx) = start(&port, BUY_ONE);
             settle(1100).await;
             let id = factory.book().active_chasers()[0].id.clone();

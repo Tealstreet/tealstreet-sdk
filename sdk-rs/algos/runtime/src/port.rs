@@ -54,7 +54,11 @@ pub fn cancel_command(
     orders: Vec<CancelOrderRef>,
 ) -> Command {
     if capabilities.cancel_with_symbols {
-        Command::CancelOrdersWithSymbols { command, orders }
+        Command::CancelOrdersWithSymbols {
+            command,
+            orders,
+            own_orders: false,
+        }
     } else {
         Command::CancelOrders {
             command,

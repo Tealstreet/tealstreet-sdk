@@ -9,6 +9,7 @@ mod read;
 pub mod sign;
 mod socket_codec;
 mod trading;
+mod unknown_outcome;
 
 use read::Split;
 use safe_cex_engine::book::Book;
@@ -75,6 +76,24 @@ struct Envelope<'a> {
     code: Option<Code>,
     #[serde(borrow, default)]
     msg: std::borrow::Cow<'a, str>,
+    /// ApeX's symbolic name for the refusal; code 3 alone covers several reasons.
+    /// Any other JSON type is ignored so it never costs the code and message.
+    #[serde(borrow, default)]
+    key: Option<EnvelopeKey<'a>>,
+}
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum EnvelopeKey<'a> {
+    Text(#[serde(borrow)] std::borrow::Cow<'a, str>),
+    Other(serde::de::IgnoredAny),
+}
+impl Envelope<'_> {
+    fn key(&self) -> Option<&str> {
+        match &self.key {
+            Some(EnvelopeKey::Text(key)) => Some(key),
+            _ => None,
+        }
+    }
 }
 
 /// The venue may refuse with an empty `msg`; the user is never shown nothing.
@@ -204,6 +223,13 @@ impl ApexOmni {
 }
 
 impl Venue for ApexOmni {
+    fn display_name(&self) -> Option<&str> {
+        Some("ApeX")
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_outcome::telemetry)
+    }
+
     fn managed_sockets() -> bool {
         true
     }

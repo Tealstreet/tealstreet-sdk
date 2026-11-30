@@ -108,7 +108,6 @@ fn found(order: Order, info: Option<&RawValue>) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 const UNKNOWN: &str = r#"{"found":false,"definitive":false}"#;
-const ABSENT: &str = r#"{"found":false,"definitive":true}"#;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -791,8 +790,10 @@ impl Okx {
         let result = (|| {
             let envelope: crate::wire::Envelope<'_> = serde_json::from_str(response.body)
                 .map_err(|e| format!("Malformed OKX lookup: {e}"))?;
+            // "Order does not exist" is never absence: OKX says an accepted order "may not
+            // entered matching engine" yet and bounds that only by an `expTime` we don't send.
             if envelope.code == "51603" && (200..300).contains(&response.status) {
-                return Ok(ABSENT.into());
+                return Ok(UNKNOWN.into());
             }
             if envelope.code != "0" {
                 return Err(format!("OKX {}: {}", envelope.code, envelope.msg));

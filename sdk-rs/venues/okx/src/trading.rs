@@ -23,7 +23,13 @@ use safe_cex_engine::{
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-const BROKER: &str = "e847386590ce4dBC";
+pub(crate) const BROKER: &str = "4415b2ef965e42BC";
+
+/// OKX takes `tag` as up to 16 case-sensitive alphanumerics, and the code also
+/// prefixes a 32-character `clOrdId`; a broker code outside that never reaches the venue.
+pub(crate) fn valid_broker_code(id: &str) -> bool {
+    (1..=16).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
 const UNKNOWN_OUTCOME_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
 
@@ -404,7 +410,7 @@ struct OrderPayload {
     role: Option<LegRole>,
     inst_id: String,
     td_mode: &'static str,
-    tag: &'static str,
+    tag: String,
     side: OrderSide,
     ord_type: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1077,7 +1083,7 @@ impl Okx {
             symbol: o.symbol.clone(),
             inst_id: m.id.clone(),
             td_mode: "cross",
-            tag: BROKER,
+            tag: self.broker_tag().into(),
             side: o.side,
             ord_type: match o.kind {
                 OrderType::Limit if o.time_in_force == Some(TimeInForce::PostOnly) => "post_only",
@@ -1088,9 +1094,9 @@ impl Okx {
                 _ => "conditional",
             },
             pos_side,
-            ..empty_payload()
+            ..empty_payload(self.broker_tag())
         };
-        let generated = || generated_order_id(cx);
+        let generated = || generated_order_id(cx, self.broker_tag());
         if algo {
             p.algo_cl_ord_id = Some(generated()?);
         } else {
@@ -1471,9 +1477,9 @@ impl Okx {
                     replacement.callback_ratio = num::format(ratio);
                 }
             }
-            replacement.algo_cl_ord_id = generated_order_id(cx)?;
+            replacement.algo_cl_ord_id = generated_order_id(cx, self.broker_tag())?;
             let mut restored = native.clone();
-            restored.algo_cl_ord_id = generated_order_id(cx)?;
+            restored.algo_cl_ord_id = generated_order_id(cx, self.broker_tag())?;
             let restore = trailing_step(&o.symbol, &restored)?;
             let mut result = self.plan_cancel(cx, vec![id.into()])?;
             result
@@ -2937,13 +2943,13 @@ fn not_sent(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(Outcome::NotSent)
 }
 
-fn empty_payload() -> OrderPayload {
+fn empty_payload(broker: &str) -> OrderPayload {
     OrderPayload {
         symbol: String::new(),
         role: None,
         inst_id: String::new(),
         td_mode: "cross",
-        tag: BROKER,
+        tag: broker.into(),
         side: OrderSide::Buy,
         ord_type: "limit",
         pos_side: None,
@@ -3074,9 +3080,9 @@ fn lookup_job(
     }));
     Ok(result)
 }
-fn generated_order_id(cx: &Cx<'_, Pending>) -> Result<String, String> {
+fn generated_order_id(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
     safe_cex_crypto::uuid::uuid_with_entropy(|bytes| cx.fill_entropy(bytes))
-        .map(|id| format!("{BROKER}{id}").chars().take(32).collect::<String>())
+        .map(|id| format!("{broker}{id}").chars().take(32).collect::<String>())
 }
 fn trailing_step(symbol: &str, payload: &TrailingOrder) -> Result<Step, String> {
     let mut write = step("/api/v5/trade/order-algo", payload, 1, true)?;

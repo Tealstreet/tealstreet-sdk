@@ -42,6 +42,11 @@ fn classic_startup_signs_and_structural_login_subscribes_all_channels() {
         (balance.used, balance.free, balance.total, balance.upnl),
         (110.0, 900.0, 1000.0, 10.0)
     );
+    // AGT-391 control: linear PnL is already quote-valued, so it is published unchanged with no native coin PnL.
+    let store = h.engine.store();
+    assert_eq!(store.positions()[0].unrealized_pnl, 10.0);
+    assert_eq!(store.public_unrealized_pnl(0), Some(10.0));
+    assert_eq!(store.position_output_extras(0).unwrap()[1], None);
     assert_eq!(h.engine.store().setting("BTCUSDT").unwrap().leverage, 20.0);
 }
 

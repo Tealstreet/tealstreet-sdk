@@ -156,6 +156,10 @@ fn private_startup_signs_reads_and_loads_the_account() {
     assert_eq!(position.margin_type, Some(MarginType::Cross));
     assert_eq!(position.liquidation_price, 80000.5);
     assert_eq!(position.margin_size, Some(48.0));
+    // AGT-391 control: linear PnL is already quote-valued, so it is published unchanged with no native coin PnL.
+    assert_eq!(position.unrealized_pnl, 10.0);
+    assert_eq!(store.public_unrealized_pnl(0), Some(10.0));
+    assert_eq!(store.position_output_extras(0).unwrap()[1], None);
     assert_eq!(store.setting("BTCUSDT").unwrap().leverage, 20.0);
 
     let balance = store.balance();
@@ -2496,4 +2500,70 @@ fn review_b_d_a_partly_filled_lost_rows_cancel_answered_unknown_order_forgets_it
         kept.is_none(),
         "-2011 answered, yet the copy stays cancellable: {kept:?}"
     );
+}
+
+/// A released -1022 grants one resend; when its signature is then refused, the
+/// engine journal alone seals the placement Unknown and reports it exactly once.
+#[test]
+fn a_refused_resend_signature_after_a_signature_rejection_reports_unknown_once() {
+    let (venue, inner) = credentials().build();
+    let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut engine = safe_cex_engine::test_support::seeded_engine(venue);
+    engine
+        .set_signer(Some(std::sync::Arc::new(
+            safe_cex_engine::test_support::RefusingSigner {
+                inner,
+                refuse: refuse.clone(),
+            },
+        )))
+        .unwrap();
+    engine
+        .set_public_feed_policy(safe_cex_engine::PublicFeedPolicy::Direct)
+        .unwrap();
+    let mut h = Harness::from_engine(engine);
+    h.respond("/fapi/v1/exchangeInfo", 200, support::EXCHANGE_INFO);
+    h.respond("/fapi/v1/leverageBracket", 200, r#"[{"symbol":"BTCUSDT","brackets":[{"bracket":1,"initialLeverage":125,"notionalCap":50000}]}]"#);
+    let mut h = ready_from(h);
+    place(&mut h, 92, vec![limit(OrderSide::Buy, 1., 100.)]);
+    let write = h.take("/fapi/v1/order");
+    let before = h.events.len();
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.reply(
+        write.id,
+        400,
+        "",
+        r#"{"code":-1022,"msg":"Signature for this request is not valid."}"#,
+    );
+    assert!(
+        !h.has_request("/fapi/v1/order"),
+        "the resend was refused unsigned"
+    );
+    let error = &h
+        .failures
+        .iter()
+        .find(|(command, _)| *command == 92)
+        .expect("one terminal")
+        .1;
+    assert_eq!(
+        error.outcome,
+        Some(safe_cex_engine::Outcome::Unknown),
+        "{error:?}"
+    );
+    let events: Vec<_> = h.events[before..]
+        .iter()
+        .filter(|event| event.code == "order.outcome_unknown")
+        .collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let fields = &events[0].fields;
+    assert!(
+        fields.contains(&("request", write.id.0.to_string().into())),
+        "{fields:?}"
+    );
+    assert!(fields.contains(&("status", 400u16.into())), "{fields:?}");
+    h.advance(1_000.);
+    let later = h.events[before..]
+        .iter()
+        .filter(|event| event.code == "order.outcome_unknown")
+        .count();
+    assert_eq!(later, 1, "reported exactly once");
 }

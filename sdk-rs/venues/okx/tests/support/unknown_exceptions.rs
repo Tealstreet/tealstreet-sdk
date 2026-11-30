@@ -117,7 +117,8 @@ fn placement(case: &str) {
     let mut e = trading_engine();
     e.store_mut().update_markets(|m| {
         m.precision.amount = 1.;
-        m.limits.amount.min = 4.;
+        // minSz 4 contracts, stored as the mapper does: minSz * ctVal (0.01).
+        m.limits.amount.min = 0.04;
         m.limits.amount.max = 5.;
     });
     let rows = match case {

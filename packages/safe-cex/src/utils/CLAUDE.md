@@ -237,7 +237,14 @@ completion. The timer rechecks monotonic elapsed time; `stop()` clears pending w
   messages; ordinary IDs and timestamps remain diagnostic context. Complete
   prefixed JSON is parsed before escape decoding and reserialized after redaction;
   truncated auth text uses the same operation fields/namespaces as structured
-  frames. Header tuples require two strings and a valid HTTP header name, so
+  frames. A credential role in free text redacts from the role to the end,
+  keeping the text before it only when `isSafeDiagnosticPrefix` (shared from
+  http-over-websocket) passes, else the whole string (TEALSTREET-NEXT-E48). The
+  inner `scrub` returns whether it cut; the JSON-prefix branch drops the record on
+  that flag, never by reading the output, and a label counts there even when its
+  value is already a marker (Review B on SDK #3879). Before a record, a change the
+  URL pass made also cuts, since that pass can erase
+  the label itself. Header tuples require two strings and a valid HTTP header name, so
   ordinary error argument arrays retain startup classification and phase metadata.
   Copied Error name/message/stack/cause remain non-enumerable; explicit diagnostic
   text formatting includes their redacted values. Plain JSON/key enumeration

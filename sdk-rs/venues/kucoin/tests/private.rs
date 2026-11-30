@@ -1728,3 +1728,210 @@ fn native_stop_limit_rest_rows_keep_a_separate_limit_price() {
         Some(79.0)
     );
 }
+
+#[test]
+fn newer_fills_voiding_a_400005_resend_after_a_released_replacement_is_unknown() {
+    let mut h = Harness::new();
+    h.ready();
+    let id = "5cdfc138b21023a909e5ad55";
+    h.event(Event::Command(Command::AmendOrder {
+        command: 1,
+        id: id.into(),
+        price: Some(91.0),
+        amount: None,
+    }));
+    h.reply(
+        &format!("/orders/{id}"),
+        r#"{"code":"200000","data":{"cancelledOrderIds":["5cdfc138b21023a909e5ad55"]}}"#,
+    );
+    h.pace();
+    h.reply(&format!("/orders/{id}"), &format!(r#"{{"code":"200000","data":{{"id":"{id}","isActive":false,"cancelExist":true,"size":10,"filledSize":4}}}}"#));
+    h.pace();
+    let place = h.http("/api/v1/orders");
+    h.ws("/contractMarket/tradeOrders", &format!(r#"{{"orderId":"{id}","symbol":"XBTUSDTM","side":"buy","orderType":"limit","type":"canceled","size":10,"filledSize":6,"remainSize":0,"price":"90","ts":1610000000021000000}}"#));
+    let before = h.actions.len();
+    h.respond(
+        &place,
+        200,
+        r#"{"code":"400005","msg":"Invalid KC-API-SIGN"}"#,
+    );
+    h.pace();
+    assert!(
+        !h.actions[before..]
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.method == safe_cex_engine::Method::Post))
+    );
+    // then: one CommandFailed with Outcome::Unknown, and one order.outcome_unknown event whose request = place.id
+    let failed: Vec<_> = h.actions[before..]
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 1, error }) => {
+                Some(error)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failed.len(), 1, "{:?}", h.actions);
+    assert_eq!(failed[0].outcome, Some(safe_cex_engine::Outcome::Unknown));
+    let events: Vec<_> = h.actions[before..]
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.code == "order.outcome_unknown" =>
+            {
+                Some(event)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(
+        events[0]
+            .fields
+            .contains(&("request", place.id.0.to_string().into())),
+        "{:?}",
+        events[0].fields
+    );
+}
+
+const REVIEW_ID: &str = "5cdfc138b21023a909e5ad55";
+fn review_amend_until_confirm(h: &mut Harness) -> HttpRequest {
+    h.ready();
+    h.event(Event::Command(Command::AmendOrder {
+        command: 1,
+        id: REVIEW_ID.into(),
+        price: Some(91.0),
+        amount: None,
+    }));
+    h.reply(
+        &format!("/orders/{REVIEW_ID}"),
+        r#"{"code":"200000","data":{"cancelledOrderIds":["5cdfc138b21023a909e5ad55"]}}"#,
+    );
+    h.pace();
+    h.http(&format!("/orders/{REVIEW_ID}"))
+}
+fn review_confirm(h: &mut Harness, confirm: &HttpRequest) {
+    h.respond(confirm, 200, r#"{"code":"200000","data":{"id":"5cdfc138b21023a909e5ad55","isActive":false,"cancelExist":true,"size":10,"filledSize":2}}"#);
+}
+fn review_late_fill(h: &mut Harness) {
+    h.ws("/contractMarket/tradeOrders", r#"{"orderId":"5cdfc138b21023a909e5ad55","symbol":"XBTUSDTM","orderType":"limit","side":"buy","type":"match","status":"done","size":"10","filledSize":"3","remainSize":"0","price":"90","matchPrice":"90","matchSize":"1","tradeId":"late-3","ts":1610000000001000000}"#);
+}
+fn review_events(h: &Harness) -> Vec<safe_cex_engine::LogEvent> {
+    h.actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::Event(e))
+                if e.code == "order.outcome_unknown" =>
+            {
+                Some(e.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+fn review_terminal(h: &Harness) -> safe_cex_engine::VenueError {
+    h.actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::CommandFailed { command: 1, error }) => {
+                Some(error.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no terminal: {:?}", h.actions))
+}
+fn review_writes(h: &Harness) -> usize {
+    h.actions
+        .iter()
+        .filter(|a| matches!(a, Action::Http(r) if r.url.contains("/api/v1/orders") && r.method == safe_cex_engine::Method::Post))
+        .count()
+}
+
+#[test]
+fn review_newer_fills_void_the_400005_resend_is_unknown_once() {
+    for status in [200u16, 400] {
+        let mut h = Harness::new();
+        let confirm = review_amend_until_confirm(&mut h);
+        review_confirm(&mut h, &confirm);
+        h.pace();
+        let first = h.http("/api/v1/orders");
+        review_late_fill(&mut h);
+        h.respond(
+            &first,
+            status,
+            r#"{"code":"400005","msg":"Invalid KC-API-SIGN"}"#,
+        );
+        assert_eq!(
+            review_writes(&h),
+            0,
+            "{status}: the voided resend never sends"
+        );
+        h.pace();
+        let error = review_terminal(&h);
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{status}: {error:?}"
+        );
+        assert!(
+            error.message.contains("Check your open orders"),
+            "{error:?}"
+        );
+        let events = review_events(&h);
+        assert_eq!(events.len(), 1, "{status}: {events:?}");
+        let keys: Vec<_> = events[0].fields.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys, ["command", "outcome", "request", "status"]);
+        assert!(
+            events[0]
+                .fields
+                .contains(&("request", first.id.0.to_string().into()))
+        );
+        assert!(events[0].fields.contains(&("status", status.into())));
+    }
+}
+
+#[test]
+fn review_newer_fills_before_any_release_stay_silent() {
+    let mut h = Harness::new();
+    let confirm = review_amend_until_confirm(&mut h);
+    review_confirm(&mut h, &confirm);
+    review_late_fill(&mut h);
+    h.pace();
+    assert_eq!(review_writes(&h), 0, "{:?}", h.actions);
+    h.pace();
+    let error = review_terminal(&h);
+    assert_ne!(
+        error.outcome,
+        Some(safe_cex_engine::Outcome::Unknown),
+        "{error:?}"
+    );
+    assert!(review_events(&h).is_empty());
+}
+
+#[test]
+fn review_lost_resend_is_unknown_without_a_kucoin_event() {
+    let mut h = Harness::new();
+    let confirm = review_amend_until_confirm(&mut h);
+    review_confirm(&mut h, &confirm);
+    h.pace();
+    let first = h.http("/api/v1/orders");
+    h.respond(
+        &first,
+        400,
+        r#"{"code":"400005","msg":"Invalid KC-API-SIGN"}"#,
+    );
+    let second = h.http("/api/v1/orders");
+    h.event(Event::HttpFailed {
+        request: second.id,
+        error: "connection reset",
+    });
+    h.pace();
+    let error = review_terminal(&h);
+    assert_eq!(
+        error.outcome,
+        Some(safe_cex_engine::Outcome::Unknown),
+        "{error:?}"
+    );
+    // A released resend lost in transport is the transport's Unknown, not an unsent resend.
+    assert!(review_events(&h).is_empty(), "{:?}", review_events(&h));
+}

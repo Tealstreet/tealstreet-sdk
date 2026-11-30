@@ -23,7 +23,7 @@ caller IDs before any engine command.
 | Binance Spot                 | `[A-Za-z0-9_-]{1,36}`    | `x-s3vFFRQp…`       | in the ID            | **`Order.id`**                                            |
 | Binance Options              | `[A-Za-z0-9_-]{1,36}`    | generic, no prefix  | none                 | `Order.clientOrderId`                                     |
 | Binance PM                   | `[.A-Z:/a-z0-9_-]{1,32}` | `x-s3vFFRQp…`       | in the ID            | **`Order.id`**                                            |
-| OKX (+EU, demo)              | `[A-Za-z0-9]{1,32}`      | `e847386590ce4dBC…` | ID + `tag`           | `info.clOrdId`                                            |
+| OKX (+EU, demo)              | `[A-Za-z0-9]{1,32}`      | `4415b2ef965e42BC…` | ID + `tag`           | `info.clOrdId`                                            |
 | BloFin                       | `[A-Za-z0-9]{1,32}`      | `b3cdedc0a20880ba…` | ID + body `brokerId` | `info.clientOrderId`                                      |
 | Phemex                       | `.{1,40}`                | `Tealstreet_…`      | in the ID            | `info.clOrdID`                                            |
 | Bybit (+demo, inverse, spot) | `[A-Za-z0-9_-]{1,36}`    | `ts…`               | header               | `info.orderLinkId`                                        |
@@ -44,6 +44,10 @@ caller IDs before any engine command.
 | Hyperliquid (+spot)          | `0x` + 32 lowercase hex  | random `0x…`        | builder fee          | **`Order.clientOrderId`** (WS and REST)                   |
 | TxFlow (testnet)             | 1–64 UTF-8 bytes, no `0x` prefix | `ts_…` | none configured | `Order.clientOrderId` (WS and REST) |
 
+OKX mints with the account's sub-broker code instead when `extra.okxBrokerId`
+is a valid OKX `tag` (1-16 alphanumerics); the engine sends the same code as
+`tag`. Anything else keeps `4415b2ef965e42BC`.
+
 Hyperliquid is the one venue that honors (and mints for) every shape it places,
 stops and brackets included; only a trailing stop, which it does not support,
 mints nothing. It also puts a cloid on every order it sends, so the WS handler
@@ -59,39 +63,47 @@ venue, and matches with `orderCarriesClientOrderId` — the ID's location on the
 mapped `Order` in the table above. It never writes the store. The base version
 scans `fetchOrders([symbol])`, which lists OPEN orders only and on several
 venues returns the store on failure, so its miss is `definitive: false`: it
-cannot tell an order never placed from one already filled or cancelled. Only a
-venue override that asks about closed orders as well may return
-`definitive: true`. A venue that refuses caller IDs always misses without a
+cannot tell an order never placed from one already filled or cancelled. A venue
+override that asks about closed orders too returns `definitive: true` only when
+the venue RETURNED the order as refused. A venue that refuses caller IDs always misses without a
 request. A venue fetch that fails can throw (Backpack) — treat that as "could
 not check". A match is returned with its status, which may already be filled
 or cancelled, so read `order.status` rather than assuming it is open. Crypto.com and Backpack drop the ID from their mapped orders, so their
 lookup can never find one.
 
-**Definitive lookups** ask a single-order endpoint that also sees filled and
-cancelled orders: **OKX** (+EU, demo; `GET /api/v5/trade/order` by `clOrdId`; `51603` is a
-definitive miss) and **Binance USD-M** (`GET /fapi/v1/order` by
-`origClientOrderId`, on the PRIMARY key; `-2013` is a definitive miss and is
-silent, so a lookup never toasts "Order does not exist"). Every other venue
-uses the open-orders scan. Bybit is deliberately not definitive: its order
-history lags, so a just-filled order can be missing from both endpoints.
-**Hyperliquid** asks `orderStatus` by cloid, which sees filled and cancelled
-orders and never writes the store (its `fetchOrders` would), but a miss is
-still not definitive: the venue accepts a nonce up to two days old, so nothing
-bounds when a send still in flight can land.
+**A "does not exist" answer is never definitive, on any venue (TEAL-43).** No
+venue documents a bound on when an accepted order becomes visible to its query:
+OKX says an `sCode` 0 order "may not entered matching engine at this point in
+time" and bounds that only by an opt-in `expTime` header the SDK does not send;
+Binance documents 503 "execution status UNKNOWN … could have been a success"
+and no query-visibility guarantee. So **OKX** (+EU, demo; `GET
+/api/v5/trade/order` by `clOrdId`, `51603`), **Binance USD-M/PM** (`GET
+/fapi/v1/order` / `/papi/v1/um/order` by `origClientOrderId`, `-2013`, silent so
+a lookup never toasts "Order does not exist"), **Phemex** (an empty
+`/api-data/g-futures/orders/by-order-id`) and **Paradex** (an empty open+history
+scan) all answer a miss with `definitive: false`. Each still uses the primary
+key. What stays definitive is a found refusal row: Binance `REJECTED` or
+unfilled `EXPIRED`/`EXPIRED_IN_MATCH`, Phemex rejected or unfilled expired,
+Paradex rejected/expired or a non-user cancel with nothing filled, Hyperliquid
+and GRVT rejected. Bybit is not definitive either: its order history lags, so a
+just-filled order can be missing from both endpoints. **Hyperliquid** asks
+`orderStatus` by cloid, which sees filled and cancelled orders and never writes
+the store (its `fetchOrders` would); the venue accepts a nonce up to two days
+old, so nothing bounds when a send still in flight can land.
 
-**A definitive miss right after a lost send is still not proof.** A placement
-the venue is still processing (Binance documents 503 "execution status
-unknown") can answer "does not exist" for a few seconds. Callers decide "never
-placed" only after misses some seconds apart, well after the send — the web
-resolver's rule is in `apps/web/src/order/CLAUDE.md`.
+Callers that want "never placed" therefore get it only from a refusal row, and
+otherwise tell the user to check open orders — the web resolver's rule is in
+`apps/web/src/order/CLAUDE.md`, and the TWAP restore re-places a slice only on a
+definitive miss.
 
 ## Gaps this leaves
 
-- **Only OKX (+EU, demo) and Binance USD-M look up closed orders.** Every other
-  venue scans open orders, so a filled or cancelled order is invisible to it.
+- **Few venues look up closed orders** (OKX +EU/demo, Binance USD-M/PM,
+  Phemex, Paradex, Hyperliquid, GRVT). Every other venue scans open orders, so a
+  filled or cancelled order is invisible to it.
   Several expose a single-order endpoint that could be wired the same way
   (KuCoin `byClientOid`, Crypto.com `ORDER_DETAIL`, Backpack `ORDER_QUERY`,
-  Binance Spot/PM `ORDER` with `origClientOrderId`).
+  Binance Spot `ORDER` with `origClientOrderId`).
 - **The ID's location differs by venue** (`Order.id`, `parentId`, several
   `info.*` names, sometimes different between REST and WS on one venue), so a
   matcher needs a per-venue accessor rather than one field.

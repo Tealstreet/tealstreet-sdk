@@ -927,6 +927,98 @@ fn only_uncertain_submissions_report_an_unknown_outcome() {
 }
 
 #[test]
+fn unknown_telemetry_is_once_per_completion_and_absent_for_refusals() {
+    check_unknown_telemetry(&[
+        (503, r#"{"code":503,"message":"unavailable"}"#, 1),
+        (400, r#"{"code":21600,"message":"invalid order"}"#, 0),
+    ]);
+}
+
+#[test]
+fn unknown_telemetry_is_once_for_venue_decoded_uncertainty() {
+    check_unknown_telemetry(&[
+        (200, "not json", 1),
+        (200, r#"{"code":23000,"message":"quota"}"#, 1),
+    ]);
+}
+
+fn check_unknown_telemetry(cases: &[(u16, &str, usize)]) {
+    for &(status, body, expected) in cases {
+        let (mut e, _) = ready_unattributed();
+        let r = begin(&mut e, vec![limit()]);
+        reply(&mut e, &r, status, body);
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        let events: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.len(), expected, "{status} {body}");
+        assert_eq!(
+            actions
+                .iter()
+                .filter(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 7, .. })))
+                .count(),
+            1
+        );
+        // A nonempty Unknown journal reports through `trade_finish`'s journal
+        // event; only an empty journal uses the request-correlated projection.
+        if let Some(event) = events
+            .first()
+            .filter(|event| event.fields.iter().all(|(key, _)| *key != "journal"))
+        {
+            assert!(
+                event
+                    .fields
+                    .contains(&("request", r.id.0.to_string().into()))
+            );
+            assert!(event.fields.contains(&("status", status.into())));
+        }
+        reply(&mut e, &r, status, body);
+        reply(&mut e, &r, 200, r#"{"code":200,"tx_hash":"late"}"#);
+        assert!(
+            !safe_cex_engine::test_support::prepared_actions(&mut e, NOW)
+                .iter()
+                .any(|a| matches!(a,
+            Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown"))
+        );
+    }
+}
+
+#[test]
+fn unknown_telemetry_omits_status_for_released_transport_failure() {
+    let (mut e, _) = ready_unattributed();
+    let r = begin(&mut e, vec![limit()]);
+    e.handle(
+        NOW,
+        Event::HttpFailed {
+            request: r.id,
+            error: "synthetic transport loss",
+        },
+    );
+    let events: Vec<_> = safe_cex_engine::test_support::prepared_actions(&mut e, NOW)
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
+                Some(event)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert!(
+        events[0]
+            .fields
+            .contains(&("request", r.id.0.to_string().into()))
+    );
+    assert!(!events[0].fields.iter().any(|(key, _)| *key == "status"));
+}
+
+#[test]
 fn trailing_stop_is_rejected_instead_of_placing_a_market_order() {
     let (mut e, _) = ready_unattributed();
     place(
@@ -1962,22 +2054,13 @@ fn unknown_exception_empty_hash(mut e: Engine<Lighter>, orders: Vec<PlaceOrderOp
             .iter()
             .any(|(key, value)| *key == "outcome" && value.as_str() == Some("unknown"))
     );
-    let report = event
-        .fields
-        .iter()
-        .find_map(|(key, value)| (*key == "journal").then(|| value.as_str()).flatten())
-        .expect("journal snapshot");
-    let decoded: Value = serde_json::from_str(report).unwrap();
-    // Pin the legacy Value encoding: sorted keys, compact arrays, and string indexes.
-    assert_eq!(
-        report,
-        format!(
-            r#"{{"notSent":{},"placed":{},"unknown":{}}}"#,
-            decoded["notSent"],
-            json!([accepted]),
-            json!(unknown_ids)
-        )
+    assert!(
+        event
+            .fields
+            .contains(&("placedOrderIds", accepted.clone().into())),
+        "{event:?}"
     );
+    assert!(!event.fields.iter().any(|(key, _)| *key == "journal"));
     assert_eq!(
         error.message,
         format!(
@@ -1986,10 +2069,6 @@ fn unknown_exception_empty_hash(mut e: Engine<Lighter>, orders: Vec<PlaceOrderOp
             json!([accepted])
         )
     );
-    let report = decoded;
-    assert_eq!(report["placed"], json!([accepted]));
-    assert_eq!(report["unknown"], json!(unknown_ids));
-    assert!(!report["notSent"].as_array().unwrap().is_empty());
 }
 
 #[test]
@@ -2132,31 +2211,29 @@ fn unknown_exception_prior_group(observed: usize) {
         .expect("terminal Unknown");
     assert_eq!(error.outcome, Some(Outcome::Unknown));
     assert!(error.message.contains(ENGINE_UNKNOWN_TEXT));
-    let journal = actions
+    let placed = actions
         .iter()
         .find_map(|a| match a {
-            Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => event
-                .fields
-                .iter()
-                .find_map(|(key, value)| (*key == "journal").then(|| value.as_str()).flatten()),
+            Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
+                event.fields.iter().find_map(|(key, value)| {
+                    (*key == "placedOrderIds").then(|| value.as_str()).flatten()
+                })
+            }
             _ => None,
         })
-        .expect("journal");
-    let journal: Value = serde_json::from_str(journal).unwrap();
-    assert_eq!(journal["placed"], json!(group_ids[..observed]), "{error:?}");
-    assert_eq!(journal["unknown"], json!(unknown), "{error:?}");
-    assert_eq!(journal["notSent"].as_array().unwrap().len(), 1);
+        .expect("Unknown telemetry");
+    assert_eq!(placed, group_ids[..observed].join(","), "{error:?}");
     assert!(
         error
             .message
-            .contains(&format!("unknown order indexes: {}", journal["unknown"]))
+            .contains(&format!("unknown order indexes: {}", json!(unknown)))
     );
     if observed == 0 {
         assert!(!error.message.contains("previously placed"), "{error:?}");
     } else {
         assert!(error.message.contains(&format!(
             "previously placed order indexes: {}",
-            journal["placed"]
+            json!(group_ids[..observed])
         )));
     }
 }
@@ -2369,4 +2446,122 @@ fn a_nonce_retry_after_the_exemption_expires_is_signed_as_the_gate_decided() {
     assert!(sent.next().is_none(), "{out:?}");
     assert_eq!(wire(retry)["Nonce"], 20);
     assert!(wire(retry).get("L2TxAttributes").is_none());
+}
+
+#[test]
+fn decoded_unknown_uses_closed_fields() {
+    for (status, body) in [
+        (200, "not json"),
+        (200, r#"{"code":23000,"message":"quota"}"#),
+    ] {
+        let (mut e, _) = ready_unattributed();
+        let r = begin(&mut e, vec![limit()]);
+        reply(&mut e, &r, status, body);
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        let events: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::Event(ev)) if ev.code == "order.outcome_unknown" => Some(ev),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.len(), 1);
+        let mut keys: Vec<_> = events[0].fields.iter().map(|(k, _)| *k).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "command",
+                "outcome",
+                "placedOrderIds",
+                "request",
+                "status",
+                "unknownIndices"
+            ],
+            "{body}: {:?}",
+            events[0]
+        );
+    }
+}
+
+#[test]
+fn review_venue_decoded_unknown_uses_the_closed_nx_projection() {
+    for body in ["not json", r#"{"code":23000,"message":"quota"}"#] {
+        let (mut e, _) = ready_unattributed();
+        let r = begin(&mut e, vec![limit()]);
+        reply(&mut e, &r, 200, body);
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        let events: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.len(), 1, "{body}");
+        let event = events[0];
+        let mut keys: Vec<_> = event.fields.iter().map(|(key, _)| *key).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "command",
+                "outcome",
+                "placedOrderIds",
+                "request",
+                "status",
+                "unknownIndices"
+            ],
+            "{body}: NX #9262 closed field set, got {event:?}"
+        );
+        assert!(event.fields.contains(&("command", "command.7".into())));
+        assert!(
+            event
+                .fields
+                .contains(&("request", r.id.0.to_string().into()))
+        );
+        assert_eq!(event.level, safe_cex_engine::Level::Warn);
+        assert_eq!(event.message, safe_cex_engine::UNKNOWN_OUTCOME_TEXT);
+    }
+}
+
+#[test]
+fn review_decoded_setting_unknown_is_request_correlated_once() {
+    for body in ["not json", r#"{"code":23000,"message":"quota"}"#] {
+        let (mut e, _) = ready_unattributed();
+        e.handle(
+            NOW,
+            Event::Command(Command::SetLeverage {
+                command: 8,
+                symbol: "ETH".into(),
+                leverage: 12.0,
+                side: None,
+            }),
+        );
+        let nonce = http(&mut e, "nextNonce");
+        reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+        let write = http(&mut e, "sendTx");
+        reply(&mut e, &write, 200, body);
+        let actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+        assert!(actions.iter().any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 8, error }) if error.outcome == Some(Outcome::Unknown))), "{body}: {actions:?}");
+        let events: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
+                    Some(event)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.len(), 1, "{body}: {events:?}");
+        assert!(events[0].fields.contains(&("command", "command.8".into())));
+        assert!(
+            events[0]
+                .fields
+                .contains(&("request", write.id.0.to_string().into()))
+        );
+        assert!(events[0].fields.contains(&("status", 200u16.into())));
+    }
 }

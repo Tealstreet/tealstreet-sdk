@@ -1445,7 +1445,9 @@ impl BitgetFutures {
                             .into(),
                     );
                 }
-                job.calls = self.place_calls(cx, orders)?.into();
+                let (calls, below_lot) = self.place_calls(cx, orders)?;
+                job.calls = calls.into();
+                job.batch_error = below_lot;
             }
             Command::CancelOrders { ids, .. } => {
                 let native = ids
@@ -1488,17 +1490,23 @@ impl BitgetFutures {
                     job.calls.push_back(call.clone());
                 }
             }
-            // An order the store has lost is still cancelled by its id and symbol.
-            Command::CancelOrdersWithSymbols { orders, .. } => {
-                let orders: Vec<_> = orders
+            // An algo's own lost order is still cancelled by its id and symbol. Any other
+            // caller's rowless id needs its row: 24056 on the wrong symbol would read as
+            // cancelled while the order rests on its real one (TEAL-25).
+            Command::CancelOrdersWithSymbols {
+                orders, own_orders, ..
+            } => {
+                let orders = orders
                     .iter()
-                    .map(|order| {
-                        cx.store
-                            .order(&order.id)
-                            .cloned()
-                            .unwrap_or_else(|| order.limit_stand_in())
+                    .map(|named| match cx.store.order(&named.id) {
+                        Some(order) => Ok(order.clone()),
+                        None if *own_orders => Ok(named.limit_stand_in()),
+                        None => Err(format!(
+                            "Order {} not found; cancellation requires its row",
+                            named.id
+                        )),
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, String>>()?;
                 job.calls = self.cancel_calls(cx, &orders, true)?.into();
             }
             Command::CancelSymbolOrders { symbol, .. } => {
@@ -1904,23 +1912,36 @@ impl BitgetFutures {
         Ok(())
     }
 
+    /// The calls for `orders`, and the refusal of any row that rounds below one lot.
     fn place_calls(
         &self,
         cx: &Cx<'_, Pending>,
         orders: &[PlaceOrderOpts],
-    ) -> Result<Vec<Planned>, String> {
+    ) -> Result<(Vec<Planned>, Option<VenueError>), String> {
         // Recheck the detected route after queued work or an account-mode change.
         for order in orders {
             self.tpsl_trigger_selection(order)?;
         }
         let mut calls = vec![];
         let mut groups: Vec<(String, Vec<Payload>)> = vec![];
+        let mut below_lot = None;
         for o in orders.iter().filter(|o| !is_algo(o.kind)) {
             let m = cx.store.market(&o.symbol).ok_or("unknown market")?;
             let total = num::adjust(o.amount, m.precision.amount);
-            // TS drops an order that rounds below one lot. Explicit caller ids
-            // were rejected in preflight because dropping cannot honor them.
+            // TS silently dropped an order that rounds below one lot; it is now
+            // refused visibly while the rest of the batch is sent. Explicit caller
+            // ids were rejected in preflight because a dropped row cannot honor them.
             if total <= 0.0 {
+                below_lot.get_or_insert_with(|| {
+                    VenueError::new(format!(
+                        "Order size {} {base} is below Bitget's smallest order step of {} {base}.",
+                        num::format(o.amount),
+                        num::format(m.precision.amount),
+                        base = m.base,
+                    ))
+                    .kind(ErrorKind::InvalidInput)
+                    .outcome(Outcome::NotSent)
+                });
                 continue;
             }
             let cap = self
@@ -2010,7 +2031,7 @@ impl BitgetFutures {
                 effect: Effect::Place { expected: 1 },
             });
         }
-        Ok(calls)
+        Ok((calls, below_lot))
     }
 
     fn normal_payload(
@@ -2748,7 +2769,10 @@ impl BitgetFutures {
         let mut replacement = if standalone && self.account.uta {
             vec![]
         } else {
-            self.place_calls(cx, &[opts.clone()])?
+            match self.place_calls(cx, &[opts.clone()])? {
+                (_, Some(below_lot)) => return Err(below_lot.message),
+                (calls, None) => calls,
+            }
         };
         if standalone && self.account.uta {
             let retained = if order.kind == OrderType::TrailingStopLoss {

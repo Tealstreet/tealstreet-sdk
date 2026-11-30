@@ -24,6 +24,14 @@ pub struct InitPayload {
     /// Connection-local, like `sealed`; never a setting or fingerprint field.
     #[serde(default, skip_serializing)]
     pub resume: Option<bool>,
+    /// An explicit COSIGNED choice: once this join proves possession, a DELEGATED resident is
+    /// stopped and its key erased instead of being joined. Connection-local, like `resume`.
+    #[serde(default, skip_serializing)]
+    pub release_delegated: Option<bool>,
+    /// An explicit DELEGATED choice: the only init that may lift the bar a release left on
+    /// this account. Connection-local, like `release_delegated`.
+    #[serde(default, skip_serializing)]
+    pub claim_delegated: Option<bool>,
     /// The previous socket's in-band `resumeProof`; the URL's resume id alone is not enough.
     #[serde(default, skip_serializing)]
     pub resume_proof: Option<String>,
@@ -79,6 +87,14 @@ pub struct InitPayload {
     pub enable_spot_markets: Option<bool>,
     pub enable_inverse_markets: Option<bool>,
     pub enable_option_markets: Option<bool>,
+    /// The client's OKX sub-broker code, untrusted: `engine_options` sends only a valid
+    /// OKX `tag`, on OKX venues, and a malformed one never fails the init.
+    #[serde(
+        default,
+        deserialize_with = "lenient_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub okx_broker_id: Option<String>,
     /// Diagnostics only; excluded from the init fingerprint.
     #[serde(skip_serializing)]
     pub verbose: Option<bool>,
@@ -104,6 +120,16 @@ fn text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Stri
                 &"a string",
             ));
         }
+    })
+}
+
+/// A string, or nothing for any other JSON value.
+fn lenient_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::String(text) => Some(text),
+        _ => None,
     })
 }
 
@@ -483,6 +509,28 @@ impl ModeTransitionRefusal {
     pub fn transient(self) -> bool {
         self == Self::Busy
     }
+}
+
+/// A registration whose DELEGATED account a verified explicit Cosigned choice released.
+/// Permanent: an automatic re-init from it must not quietly upgrade the account again.
+pub fn delegated_released(account_name: &str) -> String {
+    msg(
+        account_name,
+        "error",
+        json!([
+            "Cosigned was chosen for this account in another tab or on another device, so Delegated stopped here. Choose Delegated again to switch back.",
+            {
+                "forceToast": true,
+                "initRefused": true,
+                "kind": "admission",
+                "reason": "mode_released",
+                "transient": false,
+                "requestedMode": AccountSigningMode::Delegated,
+                "residentMode": AccountSigningMode::Cosigned,
+                "attached": false,
+            }
+        ]),
+    )
 }
 
 /// Resident mode describes the account, not authority granted to this candidate.

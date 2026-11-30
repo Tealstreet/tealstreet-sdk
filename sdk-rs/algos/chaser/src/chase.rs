@@ -512,16 +512,18 @@ impl Chase {
         self.state.borrow_mut().row_amounts.remove(order_id);
     }
 
-    /// Fills cover the whole order, sized by its placement or a row in placement
-    /// units: nothing of it can still rest. An order of unknown size is never covered.
-    pub fn fully_filled(&self, order_id: &str) -> bool {
+    /// Fills cover the whole order, sized by its placement rounded to `step` (as the
+    /// venue rests it) or a row in placement units: nothing of it can still rest.
+    /// An order of unknown size is never covered.
+    pub fn fully_filled(&self, order_id: &str, step: Option<f64>) -> bool {
         let filled = self.filled_by(order_id);
         let state = self.state.borrow();
-        state
-            .placed
-            .get(order_id)
-            .or_else(|| state.row_amounts.get(order_id))
-            .is_some_and(|amount| *amount > 0.0 && filled >= amount * (1.0 - 1e-9))
+        let rests = match (state.placed.get(order_id), step) {
+            (Some(placed), Some(step)) if step.is_finite() && step > 0.0 => adjust(*placed, step),
+            (Some(placed), _) => *placed,
+            (None, _) => state.row_amounts.get(order_id).copied().unwrap_or(0.0),
+        };
+        rests > 0.0 && filled >= rests * (1.0 - 1e-9)
     }
 
     pub fn seen_ended(&self, order_id: &str) -> bool {

@@ -51,7 +51,7 @@ for (const secondary of [false, true]) {
       );
       const signature = new SigningKey(secondary ? ASTER_READ_PRIVATE_KEY : ASTER_PRIVATE_KEY).sign(digest).serialized;
       const tape = createTape(records, { requestUrl: asterRequestUrl, createRequestValidator: createAsterRequestValidator },
-        true, { credentials: records.find((record) => record.type === 'config').options });
+        true, { impl: 'rust', credentials: records.find((record) => record.type === 'config').options });
       const response = tape.respond('GET', `${parsed.origin}${parsed.pathname}?${query}&signature=${signature}`,
         undefined, { 'X-MBX-APIKEY': parsed.searchParams.get('signer') });
       assert.equal(response.status, 200);
@@ -125,6 +125,7 @@ for (const testnet of [false, true]) {
     ['GET', 'openOrders'],
     ['GET', 'order'],
     ['DELETE', 'order'],
+    ['PUT', 'order'],
     ['DELETE', 'allOpenOrders'],
     ['POST', 'listenKey'],
     ['PUT', 'listenKey'],

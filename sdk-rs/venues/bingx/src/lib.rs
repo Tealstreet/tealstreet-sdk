@@ -906,6 +906,9 @@ impl Venue for Bingx {
         Some(trading::engine_unknown_telemetry)
     }
 
+    fn display_name(&self) -> Option<&str> {
+        Some("BingX")
+    }
     /// Its native trigger kind decides, and it refuses a trigger that fires before canceling.
     fn judges_protective_amend(
         &self,

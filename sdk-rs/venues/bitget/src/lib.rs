@@ -895,6 +895,9 @@ impl Venue for BitgetFutures {
         Some(telemetry::engine_unknown_outcome)
     }
 
+    fn display_name(&self) -> Option<&str> {
+        Some("Bitget")
+    }
     /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
     fn answers_cancel_with_symbols(&self) -> bool {
         true

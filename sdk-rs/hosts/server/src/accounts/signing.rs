@@ -83,6 +83,12 @@ impl AccountSigner {
     pub(crate) fn set_test_resident(&self, resident: Arc<ResidentCopy>) {
         *self.resident.lock().unwrap() = Some(resident);
     }
+    /// An in-flight signature, held until the returned guard drops.
+    #[cfg(test)]
+    pub(crate) fn hold_signing_for_test(&self) -> Box<dyn std::any::Any> {
+        self.state.lock().unwrap().active += 1;
+        Box::new(Lease(self.state.clone()))
+    }
 
     pub(super) fn public_binding(
         &self,

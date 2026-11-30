@@ -789,6 +789,9 @@ pub enum Command {
     CancelOrdersWithSymbols {
         command: CommandId,
         orders: Vec<CancelOrderRef>,
+        /// Set only by an algo naming orders it placed, so each symbol is proven: a venue
+        /// may cancel an id it holds no row for on that symbol. The wire never sets it (TEAL-23).
+        own_orders: bool,
     },
     /// Change an open order's price or amount.
     AmendOrder {
@@ -1978,6 +1981,10 @@ struct IoCore {
     websocket_write_issuer: u64,
     write_failure_text: Option<fn(&VenueError) -> String>,
     unknown_outcome_telemetry: Option<crate::UnknownOutcomeTelemetry>,
+    /// Journal-only Unknowns, published at drain unless their venue reported.
+    journal_unknowns: Vec<(CommandId, LogEvent)>,
+    /// Commands whose venue emitted `order.outcome_unknown`, pruned at drain.
+    venue_unknown_reports: Vec<CommandId>,
     command_failure_summary: fn(&VenueError) -> Option<String>,
     startup_causes: crate::startup_causes::Causes,
     startup_delivery: crate::startup_causes::Delivery,
@@ -2287,6 +2294,8 @@ impl Default for IoCore {
             websocket_write_issuer: 0,
             write_failure_text: None,
             unknown_outcome_telemetry: None,
+            journal_unknowns: Vec::new(),
+            venue_unknown_reports: Vec::new(),
             command_failure_summary: |_| None,
             #[cfg(feature = "address-nonce")]
             address_setup: Default::default(),
@@ -3962,6 +3971,18 @@ impl crate::engine::CoreCx<'_> {
         if code == log_code::AUTH_REJECTED {
             count_auth_failure(self.io.core, None);
         }
+        if code == unknown_outcome::OUTCOME_UNKNOWN
+            && let Some(command) =
+                unknown_outcome::reported_command(&fields).or_else(|| {
+                    match self.io.core.http_delivery.as_ref()?.context.owner() {
+                        crate::request_context::Owner::Command { id, .. } => Some(id),
+                        _ => None,
+                    }
+                })
+            && !self.io.core.venue_unknown_reports.contains(&command)
+        {
+            self.io.core.venue_unknown_reports.push(command);
+        }
         push_event(
             &mut self.io.core.actions,
             &mut self.io.core.health,
@@ -4187,16 +4208,25 @@ impl crate::engine::CoreCx<'_> {
             engine_unknown,
             self.io.core.unknown_outcome_telemetry,
         ) {
-            (Notice::CommandFailed { error, .. }, Some(source), Some(telemetry))
-                if error.outcome == Some(crate::Outcome::Unknown) =>
+            (Notice::CommandFailed { error, .. }, Some(source), telemetry)
+                if error.outcome == Some(crate::Outcome::Unknown)
+                    && (source.journal || telemetry.is_some()) =>
             {
-                Some(telemetry(&crate::EngineUnknownOutcome {
+                let facts = crate::EngineUnknownOutcome {
                     now: self.now,
                     command,
                     request: source.request,
                     status: source.status,
                     error,
-                }))
+                };
+                let event = telemetry.unwrap_or(unknown_outcome::closed_event)(&facts);
+                if source.journal {
+                    // The venue saw a definite terminal and may report it itself.
+                    self.io.core.journal_unknowns.push((command, event));
+                    None
+                } else {
+                    Some(event)
+                }
             }
             _ => None,
         };
@@ -4775,6 +4805,21 @@ pub trait Venue {
     /// a position, so such a close passes the uncertain-placement fence.
     fn enforces_reduce_only(&self, _store: &Store, _symbol: &str) -> bool {
         false
+    }
+
+    /// The venue's name in refusals the engine words for it ("below Bybit's minimum").
+    fn display_name(&self) -> Option<&str> {
+        None
+    }
+
+    /// The smallest order on `market`, in this venue's order-amount units. The
+    /// engine refuses a placement or amend whose rounded size is below it.
+    fn order_minimum(
+        &self,
+        market: &crate::model::Market,
+        _kind: crate::model::OrderType,
+    ) -> crate::order_minimum::OrderMinimum {
+        crate::order_minimum::OrderMinimum::of_market(market)
     }
 
     /// What this venue answers beyond the common commands; the engine gates
@@ -6245,21 +6290,22 @@ impl<V: Venue> Engine<V> {
         let delivery = request
             .and_then(|request| self.io.core.managed_http.get(&request))
             .map(|managed| managed.delivery());
-        let released_unknown = (V::unknown_outcome_telemetry().is_some()
-            && matches!(event, Event::HttpFailed { .. }))
-        .then_some(delivery.as_ref())
-        .flatten()
-        .filter(|delivery| {
-            delivery.context.operation() == crate::request_context::Operation::Mutation
-                && request.is_some_and(|request| {
-                    self.io
-                        .core
-                        .managed_http
-                        .get(&request)
-                        .is_some_and(|managed| managed.released_delivery(delivery))
-                })
-        })
-        .is_some();
+        // Recorded with or without a venue hook: it is the engine-owned
+        // source, and only its publication needs the hook.
+        let released_unknown = matches!(event, Event::HttpFailed { .. })
+            .then_some(delivery.as_ref())
+            .flatten()
+            .filter(|delivery| {
+                delivery.context.operation() == crate::request_context::Operation::Mutation
+                    && request.is_some_and(|request| {
+                        self.io
+                            .core
+                            .managed_http
+                            .get(&request)
+                            .is_some_and(|managed| managed.released_delivery(delivery))
+                    })
+            })
+            .is_some();
         if let Event::HttpFailed { error, .. } = &event
             && let Some(delivery) = delivery.as_ref()
             && delivery.context.operation() == crate::request_context::Operation::Mutation
@@ -6722,6 +6768,53 @@ impl<V: Venue> Engine<V> {
                     );
                     return;
                 }
+                let minimum =
+                    |market: &crate::model::Market, kind| self.venue.order_minimum(market, kind);
+                let below_minimum = match &command {
+                    Command::PlaceOrders { command, orders } => {
+                        crate::order_minimum::placement_refusal(
+                            cx.store,
+                            orders,
+                            minimum,
+                            self.venue.display_name(),
+                        )
+                        .map(|reason| (*command, reason))
+                    }
+                    Command::AmendOrder {
+                        command,
+                        id,
+                        amount,
+                        ..
+                    } => crate::order_minimum::amend_refusal(
+                        cx.store,
+                        id,
+                        None,
+                        *amount,
+                        minimum,
+                        self.venue.display_name(),
+                    )
+                    .map(|reason| (*command, reason)),
+                    Command::AmendOrderWithSymbol {
+                        command,
+                        id,
+                        symbol,
+                        amount,
+                        ..
+                    } => crate::order_minimum::amend_refusal(
+                        cx.store,
+                        id,
+                        Some(symbol),
+                        *amount,
+                        minimum,
+                        self.venue.display_name(),
+                    )
+                    .map(|reason| (*command, reason)),
+                    _ => None,
+                };
+                if let Some((command, reason)) = below_minimum {
+                    cx.refuse_before_entry(command, crate::order_minimum::refused(reason));
+                    return;
+                }
                 #[cfg(feature = "order-locks")]
                 let guarded = self.venue.guard_order_mutations()
                     || self.venue.guards_order_mutation(cx.store, &command);
@@ -6779,7 +6872,11 @@ impl<V: Venue> Engine<V> {
                                     cx.io.core.fence_hold.as_deref(),
                                 )
                             }
-                            _ => "Order amendment or cancellation is already in flight".into(),
+                            // Refused before entry, so nothing went out (EKT).
+                            _ => VenueError::new(
+                                "Order amendment or cancellation is already in flight",
+                            )
+                            .outcome(crate::Outcome::NotSent),
                         };
                         let (crate::order_locks::Refusal::Conflict(id)
                         | crate::order_locks::Refusal::Capacity(id)
@@ -8140,7 +8237,21 @@ impl<V: Venue> Engine<V> {
             self.arm_socket_continuations(self.io.core.dispatch_now);
             self.io.assert_actions_safe();
         }
+        self.flush_journal_unknowns();
         self.io.core.actions.drain(..)
+    }
+
+    /// Publish each journal-only Unknown its venue did not report, exactly once.
+    fn flush_journal_unknowns(&mut self) {
+        let core = &mut self.io.core;
+        for (command, event) in std::mem::take(&mut core.journal_unknowns) {
+            if !core.venue_unknown_reports.contains(&command) {
+                push_event(&mut core.actions, &mut core.health, core.min_level, event);
+            }
+        }
+        let contexts = &core.request_contexts;
+        core.venue_unknown_reports
+            .retain(|command| contexts.owns_command(*command));
     }
 
     pub fn has_actions(&self) -> bool {
@@ -9437,6 +9548,7 @@ mod streaming_tests {
                         id: "x".into(),
                         symbol: symbol.into(),
                     }],
+                    own_orders: false,
                 }),
             );
         }
