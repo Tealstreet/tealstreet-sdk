@@ -76,6 +76,24 @@ struct Envelope<'a> {
     code: Option<Code>,
     #[serde(borrow, default)]
     msg: std::borrow::Cow<'a, str>,
+    /// ApeX's symbolic name for the refusal; code 3 alone covers several reasons.
+    /// Any other JSON type is ignored so it never costs the code and message.
+    #[serde(borrow, default)]
+    key: Option<EnvelopeKey<'a>>,
+}
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum EnvelopeKey<'a> {
+    Text(#[serde(borrow)] std::borrow::Cow<'a, str>),
+    Other(serde::de::IgnoredAny),
+}
+impl Envelope<'_> {
+    fn key(&self) -> Option<&str> {
+        match &self.key {
+            Some(EnvelopeKey::Text(key)) => Some(key),
+            _ => None,
+        }
+    }
 }
 
 /// The venue may refuse with an empty `msg`; the user is never shown nothing.
