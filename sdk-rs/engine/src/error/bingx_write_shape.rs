@@ -50,6 +50,8 @@ pub enum IdClass {
     Numeric,
     Other,
     Missing,
+    /// All digits, but above BingX's signed int64 `orderId` (TEALSTREET-NEXT-EK1).
+    NumericOverInt64,
 }
 #[derive(Clone, Copy)]
 pub enum SymbolFormat {
@@ -132,7 +134,7 @@ impl Serialize for BingxWriteShape {
             method: if b >> 25 & 1 == 0 { "DELETE" } else { "POST" },
             parameter_names: Names(b),
             has_other_parameters: b >> 22 & 1 != 0,
-            id_class: ["numeric", "other", "missing"][(b >> 30 & 3) as usize],
+            id_class: ["numeric", "other", "missing", "numericOverInt64"][(b >> 30 & 3) as usize],
             id_digits: (b >> 32 & 127) as u8,
             target_kind: [
                 "limit",

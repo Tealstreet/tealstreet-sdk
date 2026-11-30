@@ -41,6 +41,34 @@ persisted by this module, and chases are never automatically restored.
 Unheard algo outcomes are in memory too: a restart, drain or lease move loses
 the replay a suspended device would have got, and it reads its chase as lost.
 
+An explicit Cosigned choice (`releaseDelegated`) erases the key and bars the account
+from DELEGATED for this same 48-hour window. **That bar is memory-only and does not
+survive a restart or a move to another box.** After either, the box has neither the
+key nor the bar, so it asks for the key again: a device still set to Delegated that
+missed its `mode_released` notice (parked, backgrounded or offline at the release)
+can hand the key over on its next connect, reverting the Cosigned choice without a
+user action. A device whose saved choice is Cosigned never offers Delegated, since
+its init asks for Cosigned. Persisting the bar is out of scope (lead decision,
+2026-11-28).
+
+Two more cases let such a device hand the key over again on the same box:
+
+- **The bar lapses after 48 hours.** A device that returns later (a phone offline for
+  three days) is not refused.
+- **A Cosigned choice sets no bar when this box holds no DELEGATED resident for the
+  account.** That covers no account at all, a COSIGNED one, or one stopped earlier by
+  a signer failure, proxy-token expiry or a settings rebuild that erased the key.
+  There is no key to release, so there is nothing to bar.
+
+The TWAP ids a release stopped (those listed when it ran, plus any its `Dispose` stops)
+are kept, each for 48 hours from the release that stopped it; a client's saved copy of
+one is answered `twap:complete` instead of being restored. The record is bounded (64
+ids per account, the soonest to lapse dropped first; 4096 accounts per box; ids over
+128 bytes are not kept), and whatever it drops restores like any saved copy. Like the bar, this record is memory-only: a box restart or a
+user move to another box loses it, and so does the 48 h lapse. After any of those a
+device's saved copy of a released TWAP restores as running, unless a router
+interruption marker happens to cover that id, which restores it paused.
+
 Retained running or paused jobs continue to refuse idle release after the session
 resume grace ends. Drain and router-lease fences remain authoritative throughout
 retention.

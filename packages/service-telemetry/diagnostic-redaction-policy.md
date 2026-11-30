@@ -94,15 +94,35 @@ to erase the whole string, so a worker error reached Sentry titled only
 `[REDACTED]` (TEALSTREET-NEXT-E48); `Exchange Error: API key: [REDACTED]` is the
 shape the cut exists for. A credential word anywhere in the kept prefix (`passphrase`,
 `password`, `secret`, `listenKey`, `token`, `jwt`…, matched case-insensitively, by
-hyphen/underscore/camelCase part and by substring for the long forms) is a label
-without a separator, so it fails too (Review A @4d97f26f).
+hyphen/underscore/camelCase part, by substring for the long forms, and with - and _
+stripped as the key matchers do, so `j-w-t` counts; `pw`, `passcode`, `creds`, `totp`,
+`privkey` and `pkey` are included) is a label
+without a separator, so it fails too (Review A @4d97f26f), with one exception: it reads
+as prose when the word itself is made only of credential parts and the qualifiers
+`api listen private access account sub ws`, and every word after it, to the end of the
+prefix, is one of `is was are has does not invalid expired rejected missing failed
+required denied revoked disabled mismatch error exist exists`, with at least one
+(`API key is invalid (`). The run does not stop at punctuation: a token that is only a
+leading `(` and trailing `.,:;!?)` (such as `(` or `,`) is skipped, and that punctuation
+is stripped from words (`is:`, `expired,`). Any other punctuation token (`-`, `[`, `"`)
+fails the exception, and a number is a value, not punctuation. The words after it are
+still judged (`password is: <value>` and `token expired, <value>` go
+whole; Review A and B @f831ee80). Checking only the next word would keep
+`password is <value>`. `for` is not in the set: it begins an object phrase
+(`Signature for this request`) that is never all closed-set words, so it would make no
+real message readable, and the set stays minimal.
+`Unauthorized`/`unauthorised` are not credential words; `authorization` is.
 
 **Accepted residuals (Review A @4d97f26f).** With no credential word in the prefix,
 these shapes are kept even when they happen to hold a value, because the predicate
 cannot tell them from prose: a lone letters-only word of at most 15 letters; a number
 of at most 8 digits (so a short numeric PIN); a `[tag]` token; a lowercase joined word
 of at most 3 parts and 32 characters (`correct-horse-battery`); and any of these with
-trailing `.,:;!?)` stripped (`Hunter!` counts as a word). No exchange key, secret,
+trailing `.,:;!?)` stripped (`Hunter!` counts as a word). Also kept: a plain word after
+`Unauthorized`, which is not a credential word (`Unauthorized hunterword apiKey=x`),
+and a value placed before a credential word that reads as prose
+(`hunterword password is invalid apiKey=x`), since that value is judged as a plain
+word (Review A @f831ee80). No exchange key, secret,
 signature or token format fits them. The safe-cex `span-fail-closed` test pins each
 boundary. Decoded text is never emitted beside a redaction: if a decoding layer and
 any redaction meet, the whole string goes. Before a JSON record, any change an inner

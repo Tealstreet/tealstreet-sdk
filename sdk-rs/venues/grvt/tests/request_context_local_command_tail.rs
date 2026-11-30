@@ -1,8 +1,6 @@
 //! Original controls for GRVT local unsupported refusal and dead dispatch deletion.
 use safe_cex_engine::book::Book;
-use safe_cex_engine::model::{
-    CancelOrderRef, Interval, Limits, Market, MinMax, Precision, StpMode,
-};
+use safe_cex_engine::model::{Interval, Limits, Market, MinMax, Precision, StpMode};
 use safe_cex_engine::request_context::{Context, Error, Operation, Policy, RetryPolicy};
 use safe_cex_engine::{
     Action, Capabilities, Command, Cx, Engine, ErrorKind, Event, Notice, Outcome, Query, Response,
@@ -134,7 +132,6 @@ fn boot(options: Options) -> Engine<Probe> {
 }
 #[derive(Clone, Copy)]
 enum Case {
-    CancelWithSymbols,
     MaxLeverage,
     ReadStp,
     SetStp,
@@ -142,13 +139,6 @@ enum Case {
 impl Case {
     fn command(self, command: u32) -> Command {
         match self {
-            Self::CancelWithSymbols => Command::CancelOrdersWithSymbols {
-                command,
-                orders: vec![CancelOrderRef {
-                    id: "1".into(),
-                    symbol: KNOWN.into(),
-                }],
-            },
             Self::MaxLeverage => Command::FetchMaxLeverage {
                 command,
                 symbol: KNOWN.into(),
@@ -165,17 +155,12 @@ impl Case {
     }
     fn shared_outcome(self) -> Option<Outcome> {
         match self {
-            Self::CancelWithSymbols | Self::SetStp => Some(Outcome::NotSent),
+            Self::SetStp => Some(Outcome::NotSent),
             _ => None,
         }
     }
 }
-const CASES: [Case; 4] = [
-    Case::CancelWithSymbols,
-    Case::MaxLeverage,
-    Case::ReadStp,
-    Case::SetStp,
-];
+const CASES: [Case; 3] = [Case::MaxLeverage, Case::ReadStp, Case::SetStp];
 fn outcomes(actions: &[Action], command: u32) -> Vec<Result<String, VenueError>> {
     actions
         .iter()
@@ -304,11 +289,6 @@ macro_rules! paired_controls {
     };
 }
 paired_controls!(
-    capacity_precedes_cancel_symbols,
-    native_cancel_symbols_reaches_venue,
-    CancelWithSymbols
-);
-paired_controls!(
     capacity_precedes_max_leverage,
     native_max_leverage_reaches_venue,
     MaxLeverage
@@ -334,10 +314,6 @@ fn invalid_clock(case: Case) {
     assert_eq!(error.kind, Some(ErrorKind::InvalidInput));
     assert_eq!(error.outcome, case.shared_outcome());
     unchanged(&engine);
-}
-#[test]
-fn invalid_clock_cancel_symbols() {
-    invalid_clock(Case::CancelWithSymbols);
 }
 #[test]
 fn invalid_clock_max_leverage() {

@@ -41,7 +41,8 @@ export interface BingxWriteShapeDetail {
     | 'priceProtect' | 'quantity' | 'reduceOnly' | 'side' | 'signature' | 'stopGuaranteed'
     | 'stopPrice' | 'symbol' | 'timeInForce' | 'timestamp' | 'type' | 'workingType'>;
   hasOtherParameters: boolean;
-  idClass: 'numeric' | 'other' | 'missing';
+  /** `numericOverInt64`: all digits but above BingX's signed int64 `orderId`. */
+  idClass: 'numeric' | 'other' | 'missing' | 'numericOverInt64';
   /** 64 means 64 or more digits; other/missing identities use zero. */
   idDigits: number;
   targetKind: 'limit' | 'takeProfit' | 'stopLoss' | 'trigger' | 'attached' | 'trailing' | 'other' | 'unavailable' | 'multiple';

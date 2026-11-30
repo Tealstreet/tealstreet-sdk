@@ -1028,6 +1028,100 @@ assert.equal(stop().extra?.isFromTwap, undefined);
         assert!(child.wait().unwrap().success());
     }
 
+    /// AGT-426: the page's FrameStore reads the engine's real ORDERS_READ covers
+    /// (docs/plans/RUST_FRAME_FED_READ_COVER.md §4.2) on its own clock, so a caller
+    /// can tell when an orders read sent after its ask has landed.
+    #[test]
+    fn frame_store_reads_the_engines_orders_read_covers_on_the_page_clock() {
+        use safe_cex_engine::order_read_cover::{OrderReadMark, OrderReadScope};
+        use safe_cex_engine::wire::{FrameWriter, section, sections};
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        const ACCOUNT: OrderReadScope<'static> = OrderReadScope::Account {
+            key: "all",
+            account: &["all"],
+        };
+        let release = |store: &safe_cex_engine::Store, sent| OrderReadMark {
+            seq: store.order_read_sequence(),
+            sent,
+            epoch: 0,
+        };
+        let frame = |store: &mut safe_cex_engine::Store, time, snapshot: bool| {
+            let pending = if snapshot {
+                store.take_pending();
+                store.everything()
+            } else {
+                store.take_pending()
+            };
+            let mut writer = FrameWriter::new(Vec::new(), time);
+            store.write(&pending, &mut writer);
+            let bytes = writer.finish();
+            let kinds: Vec<u16> = sections(&bytes).map(|(kind, _)| kind).collect();
+            let orders = kinds.iter().position(|kind| *kind == section::ORDERS);
+            assert_eq!(
+                orders.map(|at| kinds.get(at + 1)),
+                Some(Some(&section::ORDERS_READ)),
+                "covers ride directly after ORDERS"
+            );
+            bytes
+        };
+        let mut store = store();
+        let rows = store.orders().to_vec();
+        let read = release(&store, 5_000.0);
+        assert_eq!(
+            store.commit_orders_read(read, ACCOUNT, |_| true, rows.clone(), &[]),
+            Some(vec![])
+        );
+        let read = release(&store, 9_000.0);
+        let btc = OrderReadScope::Symbols(&["BTCUSDT"]);
+        assert_eq!(
+            store.commit_orders_read(read, btc, |_| false, rows.clone(), &[]),
+            Some(vec![])
+        );
+        let snapshot = frame(&mut store, 10_000.0, true);
+        // A later account read with unchanged rows still sends ORDERS and its cover.
+        let read = release(&store, 13_000.0);
+        store.commit_orders_read(read, ACCOUNT, |_| true, rows, &[]);
+        let delta = frame(&mut store, 14_000.0, false);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .canonicalize()
+            .unwrap();
+        // The source clock runs 990 000 ms behind the page's.
+        let script = r#"
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {Frame} from './sdk-rs/hosts/wasm/js/wire.mjs';
+import {FrameStore} from './packages/safe-cex/src/store/frameStore.ts';
+const [snapshot, delta] = JSON.parse(readFileSync(0, 'utf8')).map(bytes => new Frame(Uint8Array.from(bytes).buffer));
+const store = new FrameStore();
+Date.now = () => 1_000_000;
+store.ingest(snapshot, {snapshot: true});
+assert.equal(store.orders.length, 2);
+assert.equal(store.ordersReadCover('BTCUSDT'), 999_000);
+assert.equal(store.ordersReadCover('ETHUSDT'), 995_000);
+assert.equal(store.ordersReadCover(''), 995_000);
+Date.now = () => 1_004_000;
+store.ingest(delta);
+assert.equal(store.orders.length, 2);
+assert.equal(store.ordersReadCover('BTCUSDT'), 1_003_000);
+assert.equal(store.ordersReadCover(''), 1_003_000);
+"#;
+        let mut child = Command::new("node")
+            .current_dir(root)
+            .args(["--import", "tsx", "--input-type=module", "-e", script])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&[snapshot, delta]).unwrap())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+
     #[test]
     fn venue_metadata_revalues_nonzero_reported_pnl_without_mutating_positions() {
         for (venue, tuning, expected) in [

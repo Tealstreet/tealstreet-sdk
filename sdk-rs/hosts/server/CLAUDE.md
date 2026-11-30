@@ -141,7 +141,46 @@ construction also retains original typed identity facts bound to the same provid
 venue and serialized refs; JSON must never restore ScalarOnly credential absence.
 Public mode is recorded explicitly. Unproved/trusted construction still refuses cross-mode
 attachment. Socket joins first prove their own credentials: COSIGNED can attach
-to a DELEGATED resident without downgrading it; a proved DELEGATED join upgrades
+to a DELEGATED resident without downgrading it, unless its init carries
+`releaseDelegated: true` (an explicit Cosigned choice; the newest explicit mode
+choice wins, Sam 2026-11-15). Only after that join's possession proof does
+`release_delegated` revoke the resident key, stop its algos with the audited
+reason "Cosigned was selected" (`Disposal::ModeReleased`) and rebuild the account
+as COSIGNED for the joining socket; resting venue orders stay. A release from a
+stale account is refused, and `stop` never revokes a resident a successor shares.
+Every live holder hears the algo finals; every other confirmed DELEGATED
+registration (never a COSIGNED one) gets a permanent `mode_released` refusal tagged
+with its own instanceId.
+The release also bars the account itself (`delegated_bars`, keyed by `(user,
+registry_name)`, so owner + venue scope + key id, never a client instanceId) for
+`DELEGATED_RETENTION`: parked, retained and offline devices are refused with
+`mode_released` when they return, and no new client instance slips past. The bar is
+inserted under the `accounts` lock in the same step as the currency check and the
+release's own is-it-DELEGATED decision. Every DELEGATED publish checks it under that
+lock, and an in-place upgrade runs `upgrade_proven` itself under it (after checking the
+account is still the current map entry, so a claim cannot lift its bar by upgrading a
+just-replaced account), so a racing
+Delegated join either makes the release stale or is refused. Only an init carrying
+`claimDelegated` (an explicit Delegated choice) lifts it, and only the bar its
+`ProbePermit` saw when the init ARRIVED (snapshotted in `probe_permit`, before the
+proof's awaits): a release during the proof is the newer choice and wins. The bar is
+removed only once the DELEGATED mode is established; a claim whose upgrade fails
+(`Busy`) leaves it. A bar met after the proof is answered `mode_released`
+(`ProbeRefusal::RELEASED`), never a generic transient refusal. The release removes the
+account from `accounts` in the same locked step, so no join attaches to it unnoticed,
+and records the TWAP ids it stopped (`ReleasedTwaps`): the algo host drops a restore of
+one and answers `twap:complete`, so no device restarts it under Cosigned. The release's
+snapshot misses a TWAP queued ahead of its `Dispose`, so it also marks `Running` and the
+host records its final `active_twaps` when it reads that `Dispose` (or the
+`RouterFence` a lease-fenced account gets instead). Each id lapses on its own release's
+deadline and `ReleasedTwapRecord` is capped per account, per id length and per box, so
+an account cycling Delegated/Cosigned cannot grow it. **The bar and this
+record are memory-only and have gaps** (after one, a saved copy of a released TWAP
+restores as running): a box restart, a user move to another box, the 48 h
+lapse, and a Cosigned choice made while this box holds no DELEGATED resident for the
+account all let a Delegated device that missed `mode_released` hand its key over again
+(accepted by the lead as a limitation, 2026-11-28; `DELEGATED_RETENTION.md`). The caller contract is in
+`docs/plans/callers/delegated-action-frames.md` -> "Mode release and claim". In-place handover that keeps algos running is not implemented (AGT-383). A proved DELEGATED join upgrades
 a supported COSIGNED resident without replacing its actor, orders or algo jobs.
 Public-key handovers locally match the candidate to the original provider's
 completed Ethereum/Stark binding or canonical Ed25519 public identity. Schnorr

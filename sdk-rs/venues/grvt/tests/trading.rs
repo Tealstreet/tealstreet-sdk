@@ -986,13 +986,6 @@ fn unsupported_self_trade_prevention_rejects_the_entire_batch_before_any_write()
 fn foreign_commands_fail_without_bypassing_known_order_cancellation_identity() {
     let mut e = boot();
     for request in [
-        Command::CancelOrdersWithSymbols {
-            command: 33,
-            orders: vec![CancelOrderRef {
-                id: "42".into(),
-                symbol: "BTC_USDT_PERP".into(),
-            }],
-        },
         Command::FetchStpMode { command: 33 },
         Command::SetStpMode {
             command: 33,
@@ -3774,6 +3767,52 @@ fn an_id_never_seen_is_cancelled_only_in_grvts_own_id_forms() {
     );
     assert_eq!(
         done(&actions, 97).unwrap().unwrap_err(),
+        "Unknown GRVT order to cancel"
+    );
+    assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
+}
+
+/// The algos cancel a row the store lost with its symbol (AGT-394). GRVT cancels by
+/// its own order id or our client id alone, so the named symbol changes nothing.
+#[test]
+fn a_named_cancel_of_a_lost_or_unseen_id_goes_by_that_id() {
+    let mut e = boot();
+    seed(&mut e);
+    e.store_mut().set_orders(vec![]);
+    // 42's kept copy names GRVT's own order id; 77 was never seen, so it goes by our client id.
+    for (command_id, id, wire) in [(101, "42", r#""oi":"0x1234""#), (102, "77", r#""co":"77""#)] {
+        let actions = command(
+            &mut e,
+            Command::CancelOrdersWithSymbols {
+                command: command_id,
+                orders: vec![CancelOrderRef {
+                    id: id.into(),
+                    symbol: "BTC_USDT_PERP".into(),
+                }],
+            },
+        );
+        assert!(
+            done(&actions, command_id).is_none(),
+            "{id}: {:?}",
+            done(&actions, command_id)
+        );
+        let r = http(actions, "cancel_order");
+        assert!(r.body.as_deref().unwrap().contains(wire), "{:?}", r.body);
+        let actions = reply(&mut e, &r, 200, r#"{"r":{"a":true}}"#);
+        assert!(done(&actions, command_id).unwrap().is_ok(), "{id}");
+    }
+    let actions = command(
+        &mut e,
+        Command::CancelOrdersWithSymbols {
+            command: 103,
+            orders: vec![CancelOrderRef {
+                id: "outsider".into(),
+                symbol: "BTC_USDT_PERP".into(),
+            }],
+        },
+    );
+    assert_eq!(
+        done(&actions, 103).unwrap().unwrap_err(),
         "Unknown GRVT order to cancel"
     );
     assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));

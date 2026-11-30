@@ -1219,6 +1219,20 @@ missing order ID or missing order leg is not evidence of one-way mode. Native
 close rows are left untouched and can be re-read through the existing raw history
 path; only a complete join can publish the aggregate's stable key/count. This does
 not add persistent raw-event storage (the separate retention/rebuild decision).
+The window's own order read misses a closing order created before it (a resting TP/SL
+or limit close) or dated after it, and V5 does not say which time its range filters on.
+So an unjoined close is searched for by symbol over widening spans each side of the
+window (1h, 1d, 7d), never past now (TEALSTREET-NEXT-EK8: every 5-minute positions window
+holding such a close stayed `unresolvedHedgeLeg` and stored nothing). A failed search,
+or an order older than seven days, still leaves the window `unresolvedHedgeLeg`.
+A leg joins only by the found order's own id, never by symbol (the decoy test pins it).
+A search that came up empty with every read complete is remembered per window and
+order id, in memory (256 entries, oldest first), so that window's retries skip it for 24h;
+the expiry lets an order that was still resting, and so absent from history, join later.
+Search reads pass `reportFailure: false` (`OrderHistoryOptions`, which crosses the worker
+bridge), so `command()` does not send them to Sentry: the window's `unresolvedHedgeLeg` is
+already reported. A failed search logs one Info line with EngineEvent
+`bybit.hedge_leg.search_failed` (`kind`, `failureCount`), which NX keeps as an `engine` breadcrumb (TEAL-24).
 
 Optional `completeness.failure: { operation, kind, venueCode? }` retains a Bybit
 later-page failure through the same owning-result mapping and serialization.

@@ -134,3 +134,14 @@ are preserved, and additional reads occur only when a physical page saturates.
 All pages retain that request's original read root and deadline. The fold
 reconstructs intervals after native draining and refuses an incomplete source.
 Other venues retain their existing fill-read windows.
+
+## Lost-row cancels
+
+`CancelOrdersWithSymbols` plans from the store's row or kept lost copy
+(`Store::lost_order`). For an id with neither (AGT-394), it plans a limit stand-in
+on the named symbol. That stand-in cancels on the order endpoint by our client id
+on Spot and PM, or by Binance's numeric order id on USD-M, COIN-M and Options.
+An unknown market, or an id in the wrong form, is refused NotSent.
+A validated cancel ack proves the stand-in cancelled. A -2011 answer means no such
+order is open, filled or cancelled. It is answered as it is for a listed row, and
+no row is marked or invented. The chaser then reads the venue's fills.

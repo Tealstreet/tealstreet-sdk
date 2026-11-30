@@ -88,11 +88,15 @@ parameter and timestamp refusals keep their existing classifications.
 
 Invalid-input diagnostics for a sent cancel/amend retain a closed
 `bingxWriteShape`: endpoint family, method, allowlisted parameter names (including
-only the *names* `timestamp`/`signature`), numeric/other/missing target-ID class
-and digit count, closed target kind, symbol-format class and replacement origin.
+only the *names* `timestamp`/`signature`), numeric/numericOverInt64/other/missing
+target-ID class and digit count, closed target kind, symbol-format class and replacement origin.
 No parameter values, native identities, symbols, keys, prices or signatures enter
 this record. Unknown parameter names are omitted and set `hasOtherParameters`.
-Digit count64 means64 or more; nonnumeric/missing IDs use zero. Request shape is
+Digit count64 means64 or more; nonnumeric/missing IDs use zero.
+`numericOverInt64` is all digits above 9223372036854775807: BingX's int64 `orderId`
+binder answers 109400 "does not meet the requirements" to it, as it does to a
+fractional or exponent number. A precision-rounded id would still parse, so it
+cannot produce that text (TEALSTREET-NEXT-EK1). Request shape is
 captured before dispatch and survives authoritative row removal and journal
 sealing. Success, ordinary auth/network errors and unsent local validation gain
 no shape. A final109400 refusal is included even when its kind is not invalidInput.

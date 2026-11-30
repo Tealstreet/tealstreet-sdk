@@ -179,6 +179,31 @@ fn identity_and_symbol_classes_never_serialize_their_source_values() {
     }
 }
 
+// TEALSTREET-NEXT-EK1: BingX answers 109400 "does not meet the requirements" to an
+// orderId its signed int64 binder cannot parse; a rounded id still parses.
+#[test]
+fn an_all_digit_id_above_int64_has_its_own_closed_class() {
+    for (id, class) in [
+        ("9223372036854775807", "numeric"),
+        ("9223372036854775808", "numericOverInt64"),
+        ("18446744073709551615", "numericOverInt64"),
+    ] {
+        let mut target = order();
+        target.id = id.into();
+        let mut h = Harness::new(Some((target, "LIMIT")));
+        h.command(Command::CancelOrders {
+            command: 1,
+            ids: vec![id.into()],
+        });
+        assert!(h.requests[0].url.contains(&format!("orderId={id}&")));
+        h.reply(REFUSED);
+        let actual = shape(&h);
+        assert_eq!(actual["idClass"], class, "{id}");
+        assert_eq!(actual["idDigits"], id.len(), "{id}");
+        assert!(!actual.to_string().contains(id));
+    }
+}
+
 #[test]
 fn target_metadata_is_the_sent_snapshot_even_if_the_row_disappears() {
     let mut target = order();
