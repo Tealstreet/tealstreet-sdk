@@ -640,7 +640,7 @@ impl AsterDex {
                     }),
                 )
             }
-            Command::CancelOrdersWithSymbols { command, orders } => {
+            Command::CancelOrdersWithSymbols { command, orders, .. } => {
                 (command, self.plan_cancel_refs(&orders))
             }
             Command::CancelSymbolOrders { command, symbol } => {

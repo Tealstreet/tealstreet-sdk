@@ -4306,6 +4306,7 @@ fn cancel_orders_with_symbols_cancels_an_order_the_store_has_lost() {
                 id: "any".into(),
                 symbol: "BTCUSDT".into(),
             }],
+            own_orders: false,
         });
         assert!(
             h.requests.iter().any(|r| r.url.contains("/v5/order/cancel")

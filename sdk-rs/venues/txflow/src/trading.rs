@@ -169,9 +169,9 @@ impl TxFlow {
                     .collect::<Result<Vec<_>, _>>();
                 (command, refs.and_then(|refs| self.cancel_steps(cx, &refs)))
             }
-            Command::CancelOrdersWithSymbols { command, orders } => {
-                (command, self.cancel_steps(cx, &orders))
-            }
+            Command::CancelOrdersWithSymbols {
+                command, orders, ..
+            } => (command, self.cancel_steps(cx, &orders)),
             Command::CancelSymbolOrders { command, symbol } => {
                 let refs = cx
                     .store

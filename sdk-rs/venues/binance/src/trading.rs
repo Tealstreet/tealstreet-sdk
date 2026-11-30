@@ -13,8 +13,8 @@ use safe_cex_engine::credential_selection::CredentialRole;
 use safe_cex_engine::json::{ArrayAt, ArraySplitter, ItemCheck};
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
-    Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide, OrderStatus, OrderType,
-    PlaceOrderOpts, PositionSide, StopTriggerType, TimeInForce,
+    CancelOrderRef, Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide, OrderStatus,
+    OrderType, PlaceOrderOpts, PositionSide, StopTriggerType, TimeInForce,
 };
 use safe_cex_engine::request_context::{
     Context, Operation, Owner, Policy, RejectionReports, RetryPolicy, UnprovenEvidence,
@@ -477,7 +477,6 @@ impl BinanceFutures {
             Command::FetchStpMode { .. }
                 | Command::AmendOrderWithSymbol { .. }
                 | Command::SetStpMode { .. }
-                | Command::CancelOrdersWithSymbols { .. }
                 | Command::FetchAccount { .. }
                 | Command::FetchOrderBook { .. }
         ) {
@@ -528,6 +527,31 @@ impl BinanceFutures {
                             .ok_or_else(|| {
                                 format!("Order {id} not found; cancellation requires its symbol")
                             })
+                    })
+                    .collect::<Result<Vec<Order>, String>>();
+                (command, orders.map(|orders| self.plan_cancel(&orders)))
+            }
+            Command::CancelOrdersWithSymbols {
+                command,
+                orders,
+                own_orders,
+            } => {
+                let orders = orders
+                    .iter()
+                    .map(|named| {
+                        match cx
+                            .store
+                            .order(&named.id)
+                            .or_else(|| cx.store.lost_order(&named.id))
+                        {
+                            Some(order) => Ok(order.clone()),
+                            None if own_orders => self.cancel_stand_in(cx, named),
+                            // An unproven symbol's -2011 would read as cancelled (TEAL-23).
+                            None => Err(format!(
+                                "Order {} not found; cancellation requires its row",
+                                named.id
+                            )),
+                        }
                     })
                     .collect::<Result<Vec<Order>, String>>();
                 (command, orders.map(|orders| self.plan_cancel(&orders)))
@@ -1921,6 +1945,34 @@ impl BinanceFutures {
             return native_algo(order);
         }
         is_algo(order.kind)
+    }
+
+    /// An order the store holds no row or kept copy of (AGT-394), cancelled by the id
+    /// and symbol the caller named. Its limit stand-in goes to the order endpoint, by
+    /// our client id on Spot and PM, else by Binance's order id; nothing is guessed.
+    fn cancel_stand_in(
+        &self,
+        cx: &Cx<'_, Pending>,
+        named: &CancelOrderRef,
+    ) -> Result<Order, String> {
+        let id = &named.id;
+        if cx.store.market(&named.symbol).is_none() {
+            return Err(format!(
+                "Order {id} not found and market {} is unknown; cancellation requires its symbol",
+                named.symbol
+            ));
+        }
+        let valid = if self.is_spot() || self.options.portfolio_margin {
+            valid_client_order_id(id)
+        } else {
+            id.parse::<u64>().is_ok_and(|native| native > 0)
+        };
+        if !valid {
+            return Err(format!(
+                "Order {id} not found and is no Binance order ID; cancellation requires its row"
+            ));
+        }
+        Ok(named.limit_stand_in())
     }
 
     fn plan_cancel(&self, orders: &[Order]) -> Job {
@@ -3564,7 +3616,10 @@ impl BinanceFutures {
                 if !self.valid_cancel_ack(&target, &ack) {
                     return invalid();
                 }
-                if !self.apply_cancel_ack(cx, &target, &ack) {
+                // A lost order's stand-in has no row or captured native id: its validated
+                // ack alone proves the cancel. A captured target the id since left is not.
+                let stand_in = target.native.is_none() && cx.store.order(&target.id).is_none();
+                if !self.apply_cancel_ack(cx, &target, &ack) && !stand_in {
                     return invalid();
                 }
             }

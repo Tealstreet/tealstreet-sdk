@@ -250,7 +250,7 @@ fn ordinary_limit_placement_and_amend_bodies_are_unchanged() {
     let placed = raw(&post(&prepared(&mut e, 5.), "/batch-orders"));
     assert_eq!(
         placed,
-        r#"[{"instId":"BTC-USDT-SWAP","tdMode":"cross","tag":"e847386590ce4dBC","side":"buy","ordType":"limit","clOrdId":"Pinned1","sz":"2","px":"38000"}]"#
+        r#"[{"instId":"BTC-USDT-SWAP","tdMode":"cross","tag":"4415b2ef965e42BC","side":"buy","ordType":"limit","clOrdId":"Pinned1","sz":"2","px":"38000"}]"#
     );
     e.store_mut().upsert_order(Order {
         id: "77".into(),

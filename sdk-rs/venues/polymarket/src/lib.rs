@@ -1489,7 +1489,9 @@ impl Venue for Polymarket {
                     cx.clear_timer(t);
                 }
             }
-            Command::CancelOrdersWithSymbols { command, orders } => self.trading_command(
+            Command::CancelOrdersWithSymbols {
+                command, orders, ..
+            } => self.trading_command(
                 cx,
                 Command::CancelOrders {
                     command,

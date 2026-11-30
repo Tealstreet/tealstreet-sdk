@@ -23,7 +23,7 @@ caller IDs before any engine command.
 | Binance Spot                 | `[A-Za-z0-9_-]{1,36}`    | `x-s3vFFRQp…`       | in the ID            | **`Order.id`**                                            |
 | Binance Options              | `[A-Za-z0-9_-]{1,36}`    | generic, no prefix  | none                 | `Order.clientOrderId`                                     |
 | Binance PM                   | `[.A-Z:/a-z0-9_-]{1,32}` | `x-s3vFFRQp…`       | in the ID            | **`Order.id`**                                            |
-| OKX (+EU, demo)              | `[A-Za-z0-9]{1,32}`      | `e847386590ce4dBC…` | ID + `tag`           | `info.clOrdId`                                            |
+| OKX (+EU, demo)              | `[A-Za-z0-9]{1,32}`      | `4415b2ef965e42BC…` | ID + `tag`           | `info.clOrdId`                                            |
 | BloFin                       | `[A-Za-z0-9]{1,32}`      | `b3cdedc0a20880ba…` | ID + body `brokerId` | `info.clientOrderId`                                      |
 | Phemex                       | `.{1,40}`                | `Tealstreet_…`      | in the ID            | `info.clOrdID`                                            |
 | Bybit (+demo, inverse, spot) | `[A-Za-z0-9_-]{1,36}`    | `ts…`               | header               | `info.orderLinkId`                                        |
@@ -43,6 +43,10 @@ caller IDs before any engine command.
 | GRVT                         | decimal, < 2^63          | 9-digit number      | builder fee          | **`Order.id`**                                            |
 | Hyperliquid (+spot)          | `0x` + 32 lowercase hex  | random `0x…`        | builder fee          | **`Order.clientOrderId`** (WS and REST)                   |
 | TxFlow (testnet)             | 1–64 UTF-8 bytes, no `0x` prefix | `ts_…` | none configured | `Order.clientOrderId` (WS and REST) |
+
+OKX mints with the account's sub-broker code instead when `extra.okxBrokerId`
+is a valid OKX `tag` (1-16 alphanumerics); the engine sends the same code as
+`tag`. Anything else keeps `4415b2ef965e42BC`.
 
 Hyperliquid is the one venue that honors (and mints for) every shape it places,
 stops and brackets included; only a trailing stop, which it does not support,

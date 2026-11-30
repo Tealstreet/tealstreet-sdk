@@ -50,6 +50,8 @@ pub enum IdClass {
     Numeric,
     Other,
     Missing,
+    /// All digits, but above BingX's signed int64 `orderId` (TEALSTREET-NEXT-EK1).
+    NumericOverInt64,
 }
 #[derive(Clone, Copy)]
 pub enum SymbolFormat {
@@ -63,6 +65,18 @@ pub enum Replacement {
     Observed,
     Unobserved,
     NotApplicable,
+}
+
+/// Why a code-0 reply did not prove its change; set only on that Unknown.
+#[derive(Clone, Copy)]
+pub enum Unconfirmed {
+    NotApplicable,
+    CancelUnproven,
+    CancelAck,
+    AmendAck,
+    ReplaceAck,
+    PlaceAck,
+    PlacementUnproven,
 }
 
 pub struct Parts {
@@ -92,6 +106,10 @@ impl BingxWriteShape {
             | (parts.symbol_format as u64) << 39
             | (parts.replacement as u64) << 41
             | 1 << 63;
+        Self(NonZeroU64::new(bits).expect("fixed presence bit"))
+    }
+    pub fn unconfirmed(self, reason: Unconfirmed) -> Self {
+        let bits = self.0.get() & !(7 << 43) | (reason as u64) << 43;
         Self(NonZeroU64::new(bits).expect("fixed presence bit"))
     }
 }
@@ -124,6 +142,7 @@ impl Serialize for BingxWriteShape {
             target_kind: &'static str,
             symbol_format: &'static str,
             replacement: &'static str,
+            unconfirmed: &'static str,
         }
         let b = self.0.get();
         Wire {
@@ -132,7 +151,7 @@ impl Serialize for BingxWriteShape {
             method: if b >> 25 & 1 == 0 { "DELETE" } else { "POST" },
             parameter_names: Names(b),
             has_other_parameters: b >> 22 & 1 != 0,
-            id_class: ["numeric", "other", "missing"][(b >> 30 & 3) as usize],
+            id_class: ["numeric", "other", "missing", "numericOverInt64"][(b >> 30 & 3) as usize],
             id_digits: (b >> 32 & 127) as u8,
             target_kind: [
                 "limit",
@@ -147,6 +166,16 @@ impl Serialize for BingxWriteShape {
             ][(b >> 26 & 15) as usize],
             symbol_format: ["hyphenated", "compact", "other", "missing"][(b >> 39 & 3) as usize],
             replacement: ["observed", "unobserved", "notApplicable"][(b >> 41 & 3) as usize],
+            unconfirmed: [
+                "notApplicable",
+                "cancelUnproven",
+                "cancelAck",
+                "amendAck",
+                "replaceAck",
+                "placeAck",
+                "placementUnproven",
+                "notApplicable",
+            ][(b >> 43 & 7) as usize],
         }
         .serialize(serializer)
     }
