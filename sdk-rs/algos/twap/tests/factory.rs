@@ -2062,6 +2062,17 @@ async fn a_lost_row_never_shares_a_by_id_cancel_with_a_resting_slice() {
                     ],
                     "{venue}"
                 );
+                // The TWAP's own slice proves its symbol (TEAL-23).
+                assert!(
+                    !port.commands.borrow().iter().any(|command| matches!(
+                        command,
+                        Command::CancelOrdersWithSymbols {
+                            own_orders: false,
+                            ..
+                        }
+                    )),
+                    "{venue}"
+                );
             })
             .await;
     }
