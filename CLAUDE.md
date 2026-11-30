@@ -64,6 +64,11 @@ captured validation refusals leave the order unchanged. A GTC price that may exe
 cancel-then-replace; a post-only one, or an ALO row of unknown intent after a reload, is
 refused `notSent`, never switched to GTC. See `sdk-rs/venues/hyperliquid/README.md` "Native limit amends".
 
+BingX swap LIMIT price moves use `cancelReplace`, which has no mode that keeps the original
+when the new order is refused. Quantity bounds and `tradeMinUSDT` are refused `notSent` first;
+a reply that cancelled without a replacement says so, and other backend refusals say the order
+may have been cancelled (TEAL-32). See `sdk-rs/venues/bingx/README.md`.
+
 Lighter placements complete only on venue proof (an `accountOrders` row or a
 failed `tx`), never on the `sendTx` ACK alone; plain limit amends are one native
 modify, completed only by its executed `tx`. A failed or unproven transaction

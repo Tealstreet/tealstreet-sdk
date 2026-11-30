@@ -43,9 +43,20 @@ update both hedge sides sequentially, matching the engine's symbol-level API.
 Legacy TS formats all placement rows before sending them, but does not validate
 every lot or TP/SL child for notional, require a MARKET last-price reference,
 or impose a combined native-write count limit. Ordinary quantity amendment
-checks normalized quantity bounds; atomic price replacement leaves its new
-notional and quantity rules to the venue. These known partial-placement cases
+checks normalized quantity bounds. These known partial-placement cases
 retain the pre-existing behavior rather than adding a new validation gate.
+
+An unguarded LIMIT price move uses native `cancelReplace`. BingX documents only
+`STOP_ON_FAILURE` (stop if the cancel fails) and `ALLOW_FAILURE` (place even if
+it fails); no mode keeps the original when the new order is refused
+([Cancel and Replace Order](https://github.com/BingX-API/api-ai-skills/blob/main/skills/swap-trade/api-reference.md)).
+So, unlike legacy TS, the replacement's quantity bounds and `tradeMinUSDT` value
+are checked first and a breach is refused `notSent` (TEAL-32). BingX publishes
+limit-price ratios in `tradingRules` but not the price they apply to, so no band
+is guessed. A reply with a successful `cancelResult` and no accepted replacement
+says the order was cancelled; any other non-gateway refusal says it may have
+been. Gateway codes (100xxx), stale timestamps and missing-order replies precede
+the cancel and say neither. Outcomes, fences and the no-resend rule are unchanged.
 Protective edits are cancel, confirm, place, with no automatic put-back (#3828).
 The cancel reply alone must prove the id, terminal status and zero fill. A local
 row that changed or filled contradicts it; a row an orders snapshot dropped after
