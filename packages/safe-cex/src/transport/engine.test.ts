@@ -208,6 +208,31 @@ describe('engine HTTP routing at the raw transport boundary', () => {
     } finally { routed.dispose!(); }
   });
 
+  it('raises no relay outage for a request that expired while the page was frozen (TEALSTREET-NEXT-E48)', async () => {
+    const url = 'https://api-demo.bybit.com/v5/market/instruments-info';
+    const frozen = new TradeTunnelTimeoutError('HTTP tunnel was not ready within 30 s', {
+      config: {}, method: 'GET', url, frozenMs: 28_395_935,
+      route: { selectedRegion: 'JA', tunnelHost: 'tokyo' },
+    });
+    mocks.adapter.mockRejectedValueOnce(frozen);
+    const reports: string[] = [];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const routed = createEngineTransport('bybitdemo', options({ tealstreetTunnel: true }), makeRaw(), undefined, (message) => reports.push(message));
+    try {
+      await expect(routed.request(request(url))).rejects.toBe(frozen);
+      expect(reports).toEqual([]);
+      expect(String(warn.mock.lastCall?.[0])).toContain('frozen for 28396 s');
+      // The next on-time expiry is a relay that is really down.
+      const onTime = new TradeTunnelTimeoutError('HTTP tunnel was not ready within 30 s', {
+        config: {}, method: 'GET', url, route: { selectedRegion: 'JA', tunnelHost: 'tokyo' },
+      });
+      mocks.adapter.mockRejectedValueOnce(onTime);
+      await expect(routed.request(request(url))).rejects.toBe(onTime);
+      expect(reports).toHaveLength(1);
+      expect(reports[0]).toContain('The connection to the Tealstreet relay failed');
+    } finally { warn.mockRestore(); routed.dispose!(); }
+  });
+
   it.each(['coinbase', 'coinbasespot'] as const)('preserves %s venue JWT separately from REST proxy authorization', async (exchange) => {
     const raw = makeRaw();
     const opts = options({ tealstreetProxy: true, tealstreetTunnel: false });

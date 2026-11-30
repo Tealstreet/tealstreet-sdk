@@ -531,6 +531,24 @@ describe('HOWWebSocket reconnect recovery (real socket stack, fake tunnel)', () 
     );
   });
 
+  // TEALSTREET-NEXT-E48: a tab frozen for 7.9 h expired its 30 s readiness wait on waking.
+  // The elapsed time is real, but the relay never had a chance to answer, so it says so.
+  it('a readiness wait that expired while the page was frozen carries how late it ran', async () => {
+    FakeTunnelSocket.defaultMode = { neverOpen: true };
+    const onTime = track(adapter(instrumentsInfo(90_000)));
+    await advance(30_500);
+    expect(onTime.error()).toMatchObject({ name: 'TradeTunnelReadinessError' });
+    expect(onTime.error().frozenMs).toBeUndefined();
+
+    const frozen = track(adapter(instrumentsInfo(90_000)));
+    await advance(100);
+    vi.setSystemTime(Date.now() + 8 * 3_600_000);
+    await advance(30_000);
+    expect(frozen.error()).toMatchObject({ name: 'TradeTunnelReadinessError' });
+    expect(frozen.error().frozenMs).toBeGreaterThanOrEqual(8 * 3_600_000 - 30_000);
+    expect(String(frozen.error().message)).toContain('was not ready within 30 s');
+  });
+
   it('a readiness failure names what it was waiting for and the socket loop state', async () => {
     FakeTunnelSocket.defaultMode = { neverOpen: true };
     const neverOpened = track(adapter(instrumentsInfo(90_000)));
