@@ -8,8 +8,9 @@ pub mod bingx_write_shape;
 use serde::Serialize;
 use std::fmt;
 
-/// The reason text for a reduce-only order with nothing on its side to reduce.
-pub const REDUCE_ONLY_REFUSED: &str = "the reduce-only order has no position on its side to reduce";
+/// The reason text for a reduce-only order the venue refused. It names no cause: a code
+/// such as Binance -2022 does not say whether any position exists.
+pub const REDUCE_ONLY_REFUSED: &str = "the reduce-only order would not reduce a position";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[cfg_attr(any(test, feature = "test-support"), derive(serde::Deserialize))]
@@ -692,8 +693,8 @@ impl VenueError {
         self
     }
 
-    /// A reduce-only order with no position on its side to reduce, refused at send or
-    /// cancelled after acceptance. Every venue uses this one text so both read the same;
+    /// A reduce-only order the venue refused, at send or by cancelling it after
+    /// acceptance. Every venue uses this one text so both read the same;
     /// the venue's own words stay in `venue_message`.
     pub fn reduce_only_refused(venue_text: impl Into<String>) -> Self {
         Self::new(REDUCE_ONLY_REFUSED)

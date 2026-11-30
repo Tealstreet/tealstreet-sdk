@@ -94,7 +94,7 @@ fn a_filled_market_order_is_proven_by_its_fill() {
 fn an_order_the_venue_cancels_for_margin_fails_rejected_with_the_reason() {
     for (status, reason) in [
         ("canceled-margin-not-allowed", "not enough margin"),
-        ("canceled-reduce-only", "no position on its side to reduce"),
+        ("canceled-reduce-only", "would not reduce a position"),
         ("canceled-not-enough-liquidity", "not enough liquidity"),
     ] {
         let (mut e, mut timers) = ready_testnet();
