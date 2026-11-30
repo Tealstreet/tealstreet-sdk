@@ -96,6 +96,13 @@ Digit count64 means64 or more; nonnumeric/missing IDs use zero. Request shape is
 captured before dispatch and survives authoritative row removal and journal
 sealing. Success, ordinary auth/network errors and unsent local validation gain
 no shape. A final109400 refusal is included even when its kind is not invalidInput.
+A code-0 reply that still fails to prove its change ends Unknown and carries the
+shape too, with a closed `unconfirmed` reason: `cancelUnproven` (a guarded edit's
+cancel ACK did not prove CANCELLED, same id and zero fill), `cancelAck`, `amendAck`,
+`replaceAck`, `placeAck` (that call's ACK did not match) or `placementUnproven` (a
+guarded replacement proved no new order). Every other shape says `notApplicable`.
+It stands in for the free-text `venueMessage`, which can echo venue text and is
+never sent to Sentry (TEALSTREET-NEXT-EM6, DZG).
 
 Replacement `observed` means this engine accepted that replacement ID;
 `unobserved` makes no claim about earlier sessions or evicted evidence. The passive

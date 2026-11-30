@@ -26,7 +26,7 @@ fn invalid_input_cancel_has_closed_shape_without_identity_or_parameter_values() 
         serde_json::json!({
             "endpointFamily":"order","method":"DELETE", "parameterNames":["orderId","signature","symbol","timestamp"],
             "hasOtherParameters":false,"idClass":"numeric","idDigits":19,"targetKind":"takeProfit",
-            "symbolFormat":"hyphenated","replacement":"unobserved"
+            "symbolFormat":"hyphenated","replacement":"unobserved","unconfirmed":"notApplicable"
         })
     );
     let encoded = shape(&h).to_string();
@@ -152,6 +152,42 @@ fn success_auth_network_and_before_send_refusals_do_not_gain_shape() {
             .get(SHAPE)
             .is_none()
     );
+}
+
+// A code-0 reply that does not prove the change is Unknown (EM6); its shape says
+// which endpoint and target answered, as a refusal's does.
+#[test]
+fn an_unproven_code_zero_cancel_or_amend_keeps_its_closed_shape() {
+    let mut guarded = guarded_stop(true);
+    edit_stop(&mut guarded);
+    guarded.reply(r#"{"code":0,"data":{}}"#);
+    let mut amend = Harness::new(Some((order(), "LIMIT")));
+    amend.command(Command::AmendOrder {
+        command: 1,
+        id: order().id,
+        amount: Some(0.8),
+        price: None,
+    });
+    amend.reply(
+        r#"{"code":0,"data":{"orderId":"another-order","symbol":"BTC-USDT","quantity":"0.8"}}"#,
+    );
+    for (h, endpoint, method, kind, reason) in [
+        (&guarded, "order", "DELETE", "stopLoss", "cancelUnproven"),
+        (&amend, "amend", "POST", "limit", "amendAck"),
+    ] {
+        assert!(h.requests.is_empty(), "{endpoint}: nothing more is sent");
+        assert_eq!(
+            h.failures[0].outcome,
+            Some(safe_cex_engine::Outcome::Unknown)
+        );
+        let actual = shape(h);
+        assert_eq!(actual["endpointFamily"], endpoint);
+        assert_eq!(actual["method"], method);
+        assert_eq!(actual["targetKind"], kind);
+        assert_eq!(actual["idClass"], "numeric");
+        assert_eq!(actual["unconfirmed"], reason);
+        assert!(!actual.to_string().contains(&order().id));
+    }
 }
 
 #[test]
