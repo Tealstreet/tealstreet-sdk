@@ -58,6 +58,7 @@ fn ready(eea: bool, testnet: bool, private: bool) -> Engine<Okx> {
         eea,
         testnet,
         public_data_only: !private,
+        broker_id: None,
     });
     let mut now = 1_710_000_000_000.0;
     e.start(now);
