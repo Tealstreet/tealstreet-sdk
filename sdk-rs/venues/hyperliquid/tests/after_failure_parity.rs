@@ -29,6 +29,26 @@ fn amend_trace_statuses(
     expected: &[&str],
     unknown: bool,
 ) {
+    let (failure, events) = amend_trace_failure(
+        protective,
+        cancel_status,
+        replacement_status,
+        expected,
+        unknown,
+    );
+    if unknown {
+        support::assert_unknown_publication(&failure.expect("failure"), &events, 77);
+    }
+}
+
+/// The terminal failure (if any) and the engine events of one cancel-then-place amend.
+fn amend_trace_failure(
+    protective: bool,
+    cancel_status: Value,
+    replacement_status: Value,
+    expected: &[&str],
+    unknown: bool,
+) -> (Option<Value>, Vec<safe_cex_engine::log::LogEvent>) {
     let (mut engine, socket) = ready("disabled");
     let source = if protective {
         json!({"coin":"BTC","oid":9,"side":"A","limitPx":"70","triggerPx":"80",
@@ -57,7 +77,7 @@ fn amend_trace_statuses(
     let mut actions = prepared_now(&mut engine);
     let mut writes = Vec::new();
     let mut terminal = false;
-    let mut unknown_failure = None;
+    let mut failure = None;
     let mut events = Vec::new();
     for _ in 0..10 {
         for action in &actions {
@@ -91,8 +111,8 @@ fn amend_trace_statuses(
                     assert!(!terminal, "one terminal notice");
                     if unknown {
                         assert_eq!(error.outcome, Some(Outcome::Unknown));
-                        unknown_failure = Some(serde_json::to_value(error).expect("error"));
                     }
+                    failure = Some(serde_json::to_value(error).expect("error"));
                     terminal = true;
                 }
                 Action::Notice(Notice::CommandDone { command: 77, .. }) => {
@@ -109,9 +129,7 @@ fn amend_trace_statuses(
     }
     assert_eq!(writes, expected);
     assert!(terminal, "one terminal notice");
-    if let Some(error) = unknown_failure {
-        support::assert_unknown_publication(&error, &events, 77);
-    }
+    (failure, events)
 }
 
 #[test]
@@ -156,6 +174,39 @@ fn ordinary_replacement_refusal_pins_cancel_then_failed_place_without_suffix() {
         Some("Order has invalid price."),
         &["cancel", "order"],
     );
+}
+
+#[test]
+fn documented_replacement_refusal_is_declined_not_unknown() {
+    // TEALSTREET-NEXT-EKA: a GTC amend with no reference price still cancels then places.
+    // The replacement is a placement, so HL's documented place refusals apply to it.
+    for refusal in [
+        "Post only order would have immediately matched, bbo was 109.5. asset=0",
+        "Insufficient margin to place order. asset=0",
+    ] {
+        let (failure, events) = amend_trace_failure(
+            false,
+            json!("success"),
+            json!({"error": refusal}),
+            &["cancel", "order"],
+            false,
+        );
+        let failure = failure.expect("terminal failure");
+        assert!(
+            !events.iter().any(|e| e.code == "order.outcome_unknown"),
+            "a declined replacement is not an unknown outcome: {events:?}"
+        );
+        let message = failure["message"].as_str().expect("message");
+        assert!(!message.contains(support::ENGINE_UNKNOWN_TEXT), "{failure}");
+        assert!(
+            message.contains(refusal.split(" asset=").next().unwrap()),
+            "{failure}"
+        );
+        let elements = failure["elements"].as_array().expect("journal");
+        assert_eq!(elements[0]["status"], "applied", "{failure}");
+        assert_eq!(elements[1]["status"], "notSent", "{failure}");
+        assert_eq!(failure["kind"], "rejected", "{failure}");
+    }
 }
 
 #[test]
