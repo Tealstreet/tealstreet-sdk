@@ -485,31 +485,155 @@ fn the_modify_count_limit_is_reported_and_never_falls_back_to_cancel_replace() {
 }
 
 #[test]
-fn an_order_binance_no_longer_has_is_reported_as_no_longer_open() {
+fn an_order_binance_no_longer_has_is_reported_and_its_row_is_read_again() {
     for variant in BOTH {
-        for code in [-2011, -2013] {
+        for (code, words) in [
+            (-2011, "it is no longer open"),
+            (-2013, "it is no longer open"),
+            (-4000, "Invalid order status."),
+        ] {
             let mut h = ready(variant);
+            settle_startup_refresh(&mut h, variant);
             amend(&mut h, 91, Some(base(variant) + 1.0), None);
             let modify = take_modify(&mut h, variant);
             h.reply(
                 modify.id,
                 400,
                 "",
-                &format!(r#"{{"code":{code},"msg":"Order does not exist."}}"#),
+                &format!(r#"{{"code":{code},"msg":"Invalid order status."}}"#),
             );
             assert!(writes(&h).is_empty());
             let error = failure(&h, 91);
             assert_eq!(error.outcome, Some(Outcome::Rejected));
             assert_eq!(
                 error.message,
-                format!(
-                    "Your {} order was not changed: it is no longer open",
-                    symbol(variant)
-                ),
+                format!("Your {} order was not changed: {words}", symbol(variant)),
                 "{variant:?} {code}"
+            );
+            // The row may have filled or been cancelled: the open-orders snapshot settles it.
+            h.requests.clear();
+            h.advance(10_001.0);
+            assert!(
+                h.has_request("openOrders"),
+                "{variant:?} {code}: {:?}",
+                h.paths()
             );
         }
     }
+}
+
+/// Modify-only refusals in Binance's futures error tables keep the order as it was.
+#[test]
+fn every_documented_modify_refusal_leaves_the_order_resting() {
+    for (variant, code, msg) in [
+        (
+            Variant::UsdM,
+            -5024,
+            "Symbol is not in trading status. Order amendment is not permitted.",
+        ),
+        (
+            Variant::CoinM,
+            -4199,
+            "Symbol is not in trading status. Order amendment is not permitted.",
+        ),
+        (Variant::UsdM, -5025, "Only limit order is supported."),
+        (Variant::CoinM, -4196, "Only limit order is supported."),
+        (
+            Variant::UsdM,
+            -5028,
+            "Timestamp for this request is outside of the ME recvWindow.",
+        ),
+        (
+            Variant::CoinM,
+            -4188,
+            "Timestamp for this request is outside of the ME recvWindow.",
+        ),
+        (
+            Variant::UsdM,
+            -5029,
+            "Order's notional must be no smaller than 5",
+        ),
+        (
+            Variant::UsdM,
+            -5047,
+            "The original order is not a reduce-only order.",
+        ),
+        (Variant::UsdM, -4014, "Price not increased by tick size."),
+        (
+            Variant::CoinM,
+            -4024,
+            "Price is lower than mark price multiplier floor.",
+        ),
+    ] {
+        let mut h = ready(variant);
+        amend(&mut h, 91, Some(base(variant) + 1.0), None);
+        let modify = take_modify(&mut h, variant);
+        h.reply(
+            modify.id,
+            400,
+            "",
+            &format!(r#"{{"code":{code},"msg":"{msg}"}}"#),
+        );
+        assert!(
+            writes(&h).is_empty(),
+            "{variant:?} {code}: {:?}",
+            writes(&h)
+        );
+        let error = failure(&h, 91);
+        assert_eq!(error.outcome, Some(Outcome::Rejected), "{variant:?} {code}");
+        assert_eq!(
+            error.message,
+            format!("Your {} order was not changed: {msg}", symbol(variant)),
+            "{variant:?} {code}"
+        );
+        assert_eq!(row(&h).status, OrderStatus::Open);
+        assert_eq!(row(&h).price, base(variant), "{variant:?} {code}");
+    }
+}
+
+/// A reduce-only refusal reads as the engine's one reason, so a chaser settles on it.
+#[test]
+fn a_reduce_only_modify_refusal_says_the_engine_reason() {
+    let mut h = ready_with(Variant::UsdM, "GTC", true);
+    amend(&mut h, 91, Some(base(Variant::UsdM) + 1.0), None);
+    let modify = take_modify(&mut h, Variant::UsdM);
+    h.reply(
+        modify.id,
+        400,
+        "",
+        r#"{"code":-2022,"msg":"ReduceOnly Order is rejected."}"#,
+    );
+    let error = failure(&h, 91);
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(
+        error.message,
+        format!(
+            "Your BTCUSDT order was not changed: {}",
+            safe_cex_engine::error::REDUCE_ONLY_REFUSED
+        )
+    );
+    assert_eq!(row(&h).status, OrderStatus::Open);
+}
+
+/// USD-M -5043: another modify of this order is still in flight, so only this one is refused.
+#[test]
+fn a_pending_modification_says_another_change_is_in_flight() {
+    let mut h = ready(Variant::UsdM);
+    amend(&mut h, 91, Some(base(Variant::UsdM) + 1.0), None);
+    let modify = take_modify(&mut h, Variant::UsdM);
+    h.reply(
+        modify.id,
+        400,
+        "",
+        r#"{"code":-5043,"msg":"A pending modification already exists for this order."}"#,
+    );
+    assert!(writes(&h).is_empty());
+    let error = failure(&h, 91);
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(
+        error.message,
+        "Your BTCUSDT order was not changed: another change to it is still pending. Check your open orders before trying again."
+    );
 }
 
 #[test]

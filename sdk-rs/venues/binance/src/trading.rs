@@ -37,6 +37,9 @@ const BROKER_PREFIX: &str = "x-s3vFFRQp";
 const SILENT_CODES: [i64; 4] = [-2011, -2013, -4059, -5022];
 const UNKNOWN_ORDER: i64 = -2011;
 const NO_SUCH_ORDER: i64 = -2013;
+const INVALID_ORDER_STATUS: i64 = -4000;
+/// USD-M Existing_Pending_Modification: an earlier modify of this order has not finished.
+const PENDING_MODIFICATION: i64 = -5043;
 const UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
 
@@ -1535,6 +1538,13 @@ impl BinanceFutures {
                         _ => detail,
                     },
                 };
+                // Binance says the order can no longer change: read what it became.
+                if modify_symbol.is_some()
+                    && refused
+                    && matches!(code, UNKNOWN_ORDER | NO_SUCH_ORDER | INVALID_ORDER_STATUS)
+                {
+                    self.schedule_orders_refresh(cx);
+                }
                 // Only a proven refusal of a stop's replacement puts the old stop back, once;
                 // an unknown one may have landed, and a second protective order is never added.
                 if gone.is_some() && refused {
@@ -1864,6 +1874,10 @@ impl BinanceFutures {
             )
         } else if matches!(code, UNKNOWN_ORDER | NO_SUCH_ORDER) {
             format!("{unchanged}: it is no longer open")
+        } else if code == PENDING_MODIFICATION && !self.is_inverse() {
+            format!(
+                "{unchanged}: another change to it is still pending. Check your open orders before trying again."
+            )
         } else {
             safe_cex_engine::error::with_detail(&unchanged, message)
         }

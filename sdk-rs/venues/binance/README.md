@@ -132,6 +132,16 @@ did in Sentry TEALSTREET-NEXT-ENF.
   (Rejected), and nothing else is sent. The modify-count limit (-5026 USD-M,
   -4198 COIN-M; "less than 10000" per order) says so plainly, and so does an
   order Binance no longer has (-2011/-2013). Neither falls back to cancel-replace.
+  -2011, -2013 and -4000 (INVALID_ORDER_STATUS) also refresh open orders, since
+  the row may have filled or been cancelled. USD-M -5043 (a modification already
+  pending) says another change is still pending and asks the user to check first.
+  A reduce-only refusal (-2022) carries the engine's one reduce-only reason.
+  Every other modify code in Binance's futures error tables is a refusal that
+  keeps the order: -5024/-4199 (symbol not trading), -5025/-4196 (LIMIT only),
+  -5028/-4188 (outside the matching engine's recvWindow), -5029 (modified
+  notional), -5047 (reduceOnly inconsistent with the order), and the filter codes.
+  -1000, -1006 and -1007 stay Unknown. Codes come from the documentation; no live
+  capture was taken.
 - SAME_ORDER (-5027 USD-M, -4197 COIN-M) completes the amend: the order already
   has that price and size.
 - A 200 whose row names this order is applied to it. NEW, PARTIALLY_FILLED and
