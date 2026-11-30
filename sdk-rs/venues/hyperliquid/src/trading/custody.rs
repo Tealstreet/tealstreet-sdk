@@ -562,6 +562,7 @@ const NATIVE_ERROR: safe_cex_engine::classify::CodeTable = safe_cex_engine::clas
 const WALLET_MISSING: &str = "User or API Wallet does not exist.";
 const SCHEDULE_VOLUME: &str = "Cannot set scheduled cancel time until enough volume traded";
 const POST_ONLY: &str = "Post only order would have immediately matched";
+const REDUCE_ONLY: &str = "Reduce only order would increase position.";
 const fn refusal(message: &'static str, kind: ErrorKind) -> safe_cex_engine::classify::Row {
     safe_cex_engine::classify::Row {
         key: safe_cex_engine::classify::Key::Message(message),
@@ -576,12 +577,21 @@ const fn place_refusal(message: &'static str) -> safe_cex_engine::classify::Row 
         only: Some(safe_cex_engine::classify::Intent::Place),
     }
 }
+/// The user's words for a row refusal. A reduce-only refusal reads as the engine's
+/// one text on every venue; Hyperliquid's own words stay the venue message.
+pub(super) fn refusal_text(error: &str) -> &str {
+    if table_message(error) == REDUCE_ONLY {
+        safe_cex_engine::error::REDUCE_ONLY_REFUSED
+    } else {
+        error
+    }
+}
 /// The fixed text of a venue message: it appends " asset=N" and embeds live values.
 fn table_message(message: &str) -> &str {
     let message = message
         .split_once(" asset=")
         .map_or(message, |(text, _)| text);
-    for fixed in [POST_ONLY, SCHEDULE_VOLUME] {
+    for fixed in [POST_ONLY, SCHEDULE_VOLUME, REDUCE_ONLY] {
         if message.starts_with(fixed) {
             return fixed;
         }
@@ -597,7 +607,7 @@ const BATCH: safe_cex_engine::classify::CodeTable = safe_cex_engine::classify::C
     rows: &[
         place_refusal("Insufficient margin to place order."),
         place_refusal("Post only order would have immediately matched"),
-        place_refusal("Reduce only order would increase position."),
+        place_refusal(REDUCE_ONLY),
         place_refusal("Order must have minimum value of $10."),
         place_refusal("Order could not immediately match against any resting orders."),
         place_refusal("Order has invalid price."),
@@ -807,7 +817,7 @@ impl Hyperliquid {
                         intent,
                         Released::Response(&response),
                         Some(&native),
-                        error.clone(),
+                        refusal_text(error),
                     ));
                     if matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected)) {
                         ElementResult::NotSent { error: Some(error) }
@@ -1075,7 +1085,11 @@ impl Hyperliquid {
                 &request.context,
                 &BATCH,
                 Some(&native),
-                if message.is_empty() { error } else { message },
+                if message.is_empty() {
+                    refusal_text(error)
+                } else {
+                    message
+                },
             )?;
             let unknown = matches!(fact.verdict(), Verdict::Unknown(_));
             if failure.is_none() || unknown {
