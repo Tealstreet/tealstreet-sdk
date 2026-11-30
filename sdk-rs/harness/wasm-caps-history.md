@@ -2508,3 +2508,15 @@ post-only refusal and is covered by the reserve.
 | --- | ---: | ---: | ---: |
 | hyperliquid | 2519353 | 2516992 | 2530304 |
 | combined | 18275160 | 18271232 | 18285568 |
+
+## 2026-12-01 — #3870 OKX, KuCoin, BloFin, WEEX and Bitunix Unknown telemetry raises the combined cap
+
+#3870 wires the engine-sealed Unknown telemetry hook into OKX, KuCoin, BloFin, WEEX
+and Bitunix. At PR head `39a396e09f4`, Rust SDK run 46534735399 fails `combined
+consumers` (job 142258414723) and `replay combined consumers`: `combined wasm
+18292574 exceeds 18285568 bytes`. Every family fits. Rule 17 gives
+ceil((18292574 + 10 KiB) / 1 KiB) KiB = 18302976.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18292574 | 18285568 | 18302976 |
