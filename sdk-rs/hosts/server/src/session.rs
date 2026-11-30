@@ -554,22 +554,32 @@ impl Session {
                         self.out.retire_account(&completed.account_name);
                     }
                     out = out.account(&completed.account_name);
-                    if !account.hold_registration(
+                    match account.hold_registration(
                         self.socket,
                         out.outbox(),
                         self.identity.token.clone(),
                         &completed.account_name,
                         requested_mode,
-                    ) && requested_mode == envelope::AccountSigningMode::Delegated
-                        && account.delegated().is_none()
-                    {
+                    ) {
+                        crate::accounts::HoldOutcome::Held => {}
                         // An in-place return to COSIGNED (AGT-383) landed after the join.
-                        self.drop_early(
-                            &completed.account_name,
-                            "delegated registration was released",
-                        );
-                        out.send(envelope::delegated_released(&completed.account_name));
-                        return Ok(());
+                        crate::accounts::HoldOutcome::Released => {
+                            self.drop_early(
+                                &completed.account_name,
+                                "delegated registration was released",
+                            );
+                            out.send(envelope::delegated_released(&completed.account_name));
+                            return Ok(());
+                        }
+                        // The DELEGATED account stopped or lost its key after the join.
+                        crate::accounts::HoldOutcome::Refused => {
+                            self.drop_early(&completed.account_name, "account stopped");
+                            out.send(envelope::error(
+                                Some(&completed.account_name),
+                                "account stopped",
+                            ));
+                            return Ok(());
+                        }
                     }
                     if let Some(joined) = self.joined.get_mut(&completed.account_name)
                         && Arc::ptr_eq(&joined.account, &account)
@@ -596,7 +606,7 @@ impl Session {
                             .await;
                     }
                     if self.joined.contains_key(&completed.account_name) {
-                        self.joined[&completed.account_name]
+                        let confirmed = self.joined[&completed.account_name]
                             .account
                             .confirm_signing_mode(
                                 self.socket,
@@ -605,6 +615,13 @@ impl Session {
                                 out.outbox(),
                                 out.instance_id(),
                             );
+                        if !confirmed && requested_mode == envelope::AccountSigningMode::Delegated {
+                            // Released meanwhile (AGT-383): no key status, replay or join remain.
+                            if let Some(joined) = self.joined.remove(&completed.account_name) {
+                                Self::leave_engine(joined);
+                            }
+                            return Ok(());
+                        }
                         if self.joined[&completed.account_name]
                             .account
                             .delegated()
@@ -1195,7 +1212,7 @@ impl Session {
             self.drop_early(&name, "delegated resume unavailable");
             // A Cosigned choice (release or in-place return) barred it: say so, not "retry".
             out.account(&name)
-                .send(if self.registry.delegated_barred(self.user(), &init) {
+                .send(if self.registry.delegated_bar_set(self.user(), &init) {
                     envelope::delegated_released(&name)
                 } else {
                     envelope::init_resume_unavailable(&name)
@@ -1213,7 +1230,14 @@ impl Session {
             return;
         };
         let account = joined.account.clone();
-        account.confirm_signing_mode(self.socket, &name, mode, out.outbox(), out.instance_id());
+        if !account.confirm_signing_mode(self.socket, &name, mode, out.outbox(), out.instance_id())
+        {
+            // Released meanwhile (AGT-383): no key status, replay or join remain.
+            if let Some(joined) = self.joined.remove(&name) {
+                Self::leave_engine(joined);
+            }
+            return;
+        }
         self.registry.interruptions.delegated_status(
             self.user(),
             &name,

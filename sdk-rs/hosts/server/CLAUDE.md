@@ -201,7 +201,14 @@ refuses the switch with transient `mode_transition_busy`: that work finishes und
 resident alone and the bar is not set. `park` and `resume` skip a holder the switch
 detached (`Holders::detached_sockets`), so a DELEGATED device can never take signing on
 the COSIGNED account; a detached socket that holds again (a COSIGNED rejoin with its own
-proof) is an ordinary holder and parks normally, and its one close consumes the entry. From
+proof) is an ordinary holder and parks normally, and its one close consumes the entry.
+The joiner's own other DELEGATED labels are detached too, and a label detached from a
+socket that keeps another alias loses `holds_label` (`Holders::detached_labels`). An
+AGT-79 dispose decided before the switch rechecks the mode under the accounts lock
+(`dispose_departed_delegated`): a returned account that is still held is kept. Holds
+report the locked decision (`HoldOutcome`), and a DELEGATED confirm that did not commit
+leaves no key status, replay or join behind. A resume never passes the bar, even with
+`claimDelegated` (`delegated_bar_set`). From
 then on the ordinary COSIGNED lifecycle applies (60 s resume window, 15 s signature
 timeout). An account built DELEGATED (no link) is still released and rebuilt as above
 until slice 2. A proved DELEGATED join upgrades
