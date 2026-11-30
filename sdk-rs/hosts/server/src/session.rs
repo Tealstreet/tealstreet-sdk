@@ -554,12 +554,23 @@ impl Session {
                         self.out.retire_account(&completed.account_name);
                     }
                     out = out.account(&completed.account_name);
-                    account.hold_registration(
+                    if !account.hold_registration(
                         self.socket,
                         out.outbox(),
                         self.identity.token.clone(),
                         &completed.account_name,
-                    );
+                        requested_mode,
+                    ) && requested_mode == envelope::AccountSigningMode::Delegated
+                        && account.delegated().is_none()
+                    {
+                        // An in-place return to COSIGNED (AGT-383) landed after the join.
+                        self.drop_early(
+                            &completed.account_name,
+                            "delegated registration was released",
+                        );
+                        out.send(envelope::delegated_released(&completed.account_name));
+                        return Ok(());
+                    }
                     if let Some(joined) = self.joined.get_mut(&completed.account_name)
                         && Arc::ptr_eq(&joined.account, &account)
                     {
@@ -1182,8 +1193,13 @@ impl Session {
                 self.socket
             ));
             self.drop_early(&name, "delegated resume unavailable");
+            // A Cosigned choice (release or in-place return) barred it: say so, not "retry".
             out.account(&name)
-                .send(envelope::init_resume_unavailable(&name));
+                .send(if self.registry.delegated_barred(self.user(), &init) {
+                    envelope::delegated_released(&name)
+                } else {
+                    envelope::init_resume_unavailable(&name)
+                });
             return;
         };
         Log::info(&format!(
@@ -1692,6 +1708,7 @@ impl Session {
                     out.outbox(),
                     self.identity.token.clone(),
                     &init.account_name,
+                    requested_mode,
                 );
             } else {
                 account.update_reply_outbox(self.socket, out.outbox(), &init.account_name);

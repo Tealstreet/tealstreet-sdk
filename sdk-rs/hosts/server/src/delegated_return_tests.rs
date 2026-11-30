@@ -567,6 +567,171 @@ async fn an_account_built_delegated_has_no_browser_signer_and_is_still_released(
         .await;
 }
 
+fn asked_to_sign(frames: &Mutex<Vec<String>>) -> bool {
+    frames
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|frame| frame.starts_with(r#"{"t":"sign-req""#))
+}
+
+/// The signature an algo would request next goes to the joining browser only.
+async fn next_signature_reaches_only(
+    f: &Upgraded,
+    browser: &Mutex<Vec<String>>,
+    device: &Mutex<Vec<String>>,
+) {
+    browser.lock().unwrap().clear();
+    let work = f
+        .account
+        .signing
+        .provider()
+        .sign(sign_request(&f.engine_key));
+    tokio::pin!(work);
+    assert!(
+        std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    assert!(
+        asked_to_sign(browser),
+        "the joining browser is asked to sign"
+    );
+    assert!(
+        !asked_to_sign(device),
+        "the DELEGATED device is never asked"
+    );
+}
+
+// Review B on #3906 (BLOCK at 134dbd3a): a DELEGATED join whose confirmation was still
+// pending at the switch later confirmed, parked and resumed, and took the link.
+#[tokio::test]
+async fn a_delegated_join_confirming_after_the_switch_is_detached_and_never_signs() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let (tablet_out, tablet) = capture();
+            assert!(f.account.hold_label(
+                12,
+                Live {
+                    outbox: tablet_out.clone(),
+                    token: None,
+                },
+                &f.account.name,
+            ));
+            let (joined, browser) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            joined.confirm_signing_mode(
+                12,
+                &joined.name,
+                Delegated,
+                tablet_out.clone(),
+                Some("tablet"),
+            );
+            assert!(
+                !registry.holds(&joined, 12),
+                "the late DELEGATED confirm detaches"
+            );
+            assert!(mode_released(&tablet), "and tells the device");
+            registry.park("tablet-resume".into(), "A", vec![(joined.clone(), 12)]);
+            let resumed = registry.resume(
+                "tablet-resume",
+                "A",
+                13,
+                ("synthetic-valid-token".into(), u64::MAX),
+                &|_| tablet_out.clone(),
+            );
+            assert!(resumed.is_empty());
+            assert_eq!(tests::signing_holder(&joined), Some(9));
+            assert_eq!(f.link.socket(), 9);
+            next_signature_reaches_only(&f, &browser, &tablet).await;
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn an_unconfirmed_delegated_hold_is_detached_and_told_at_the_switch() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let (tablet_out, tablet) = capture();
+            assert!(f.account.hold_registration(
+                12,
+                tablet_out.clone(),
+                None,
+                &f.account.name,
+                Delegated,
+            ));
+            let (joined, browser) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            assert!(!registry.holds(&joined, 12), "detached before it confirms");
+            assert!(mode_released(&tablet));
+            registry.park("tablet-resume".into(), "A", vec![(joined.clone(), 12)]);
+            assert!(!joined.has_parked_holders());
+            next_signature_reaches_only(&f, &browser, &tablet).await;
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// The probed DELEGATED join reads the mode, then holds: a switch between the two must
+// not let that hold land on the now-COSIGNED account.
+#[tokio::test]
+async fn a_delegated_hold_committed_after_the_switch_is_refused() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let (joined, browser) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            let (tablet_out, tablet) = capture();
+            assert!(
+                !joined.hold_registration(12, tablet_out, None, &joined.name, Delegated),
+                "a DELEGATED hold commits only while the account is DELEGATED"
+            );
+            assert!(!registry.holds(&joined, 12));
+            assert_eq!(tests::signing_holder(&joined), Some(9));
+            assert_eq!(f.link.socket(), 9);
+            next_signature_reaches_only(&f, &browser, &tablet).await;
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// `resume_delegated` releases the parked label, then holds: the same window.
+#[tokio::test]
+async fn a_delegated_resume_completing_after_the_switch_is_refused() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            registry.park("phone-resume".into(), "A", vec![(f.account.clone(), 7)]);
+            let park_holder = registry.parked.lock().unwrap()["phone-resume"].accounts[0].1;
+            f.account.release_parked_label(park_holder, &f.account.name);
+            let (joined, browser) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            let (phone_out, phone) = capture();
+            assert!(!joined.hold_requested(
+                20,
+                Live {
+                    outbox: phone_out,
+                    token: Some(("synthetic-valid-token".into(), u64::MAX)),
+                },
+                &joined.name,
+                Some(Delegated),
+            ));
+            assert!(!registry.holds(&joined, 20));
+            assert_eq!(tests::signing_holder(&joined), Some(9));
+            assert!(registry.delegated_barred("A", &delegated_reinit("phone")));
+            next_signature_reaches_only(&f, &browser, &phone).await;
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
 fn signing_modes(frames: &Mutex<Vec<String>>) -> Vec<Value> {
     frames
         .lock()

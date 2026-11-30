@@ -399,6 +399,8 @@ struct Holders {
     labels: HashMap<u64, std::collections::BTreeMap<String, Option<Live>>>,
     /// Each confirmed registration's requested mode, output and client `instanceId`.
     confirmed: HashMap<(u64, String), Confirmed>,
+    /// Labels held under a DELEGATED request, confirmed or not yet (AGT-383).
+    delegated_holds: std::collections::HashSet<(u64, String)>,
     /// The socket the signer and proxy token follow.
     signing: Option<u64>,
 }
@@ -452,27 +454,34 @@ impl Holders {
             .map(|(key, _)| key.clone())
             .collect();
         for (id, label) in stale {
-            self.confirmed.remove(&(id, label.clone()));
-            let remaining = self.labels.get_mut(&id).and_then(|labels| {
-                labels.remove(&label);
-                labels.values().find_map(Clone::clone)
-            });
-            if let Some(live) = remaining {
-                self.by_id.insert(id, Some(live.clone()));
-                if self.signing == Some(id) {
-                    account.sign_through(self, id, &live);
-                }
-            } else if self.by_id.contains_key(&id) {
-                self.remove(id);
-                self.labels.remove(&id);
-                account.hand_over(self, id);
+            self.detach_label(account, id, &label);
+        }
+    }
+
+    /// Detaches one socket's label; a socket left with no label stops holding.
+    fn detach_label(&mut self, account: &Account, id: u64, label: &str) {
+        self.confirmed.remove(&(id, label.to_owned()));
+        self.delegated_holds.remove(&(id, label.to_owned()));
+        let remaining = self.labels.get_mut(&id).and_then(|labels| {
+            labels.remove(label);
+            labels.values().find_map(Clone::clone)
+        });
+        if let Some(live) = remaining {
+            self.by_id.insert(id, Some(live.clone()));
+            if self.signing == Some(id) {
+                account.sign_through(self, id, &live);
             }
+        } else if self.by_id.contains_key(&id) {
+            self.remove(id);
+            self.labels.remove(&id);
+            account.hand_over(self, id);
         }
     }
 
     /// AGT-383: an in-place return to COSIGNED keeps only what can sign through a browser.
     /// Parked holders go (none can be told which mode it held), and so does every other
-    /// socket's DELEGATED registration; those are returned to be told `mode_released`.
+    /// socket's DELEGATED hold, confirmed or not yet; those are returned to be told
+    /// `mode_released`. Signing is left to the joiner's hold that follows, never handed on.
     fn detach_for_cosigned(&mut self, joiner: u64) -> Vec<(String, Outbox, Option<Arc<str>>)> {
         let parked: Vec<u64> = self
             .by_id
@@ -484,18 +493,34 @@ impl Holders {
             self.remove(id);
             self.labels.remove(&id);
         }
-        let delegated: Vec<(u64, String)> = self
+        let mut delegated: Vec<(u64, String)> = self
             .confirmed
             .iter()
-            .filter(|((id, _), (requested, _, _))| {
-                *id != joiner && *requested == crate::envelope::AccountSigningMode::Delegated
+            .filter(|(_, (requested, _, _))| {
+                *requested == crate::envelope::AccountSigningMode::Delegated
             })
             .map(|(key, _)| key.clone())
+            .chain(self.delegated_holds.iter().cloned())
+            .filter(|(id, _)| *id != joiner)
             .collect();
+        delegated.sort();
+        delegated.dedup();
         let mut told = Vec::with_capacity(delegated.len());
         for (id, label) in delegated {
-            if let Some((_, out, instance)) = self.confirmed.remove(&(id, label.clone())) {
-                told.push((label.clone(), out, instance));
+            self.delegated_holds.remove(&(id, label.clone()));
+            let held = self
+                .labels
+                .get(&id)
+                .and_then(|labels| labels.get(&label))
+                .cloned()
+                .flatten();
+            match self.confirmed.remove(&(id, label.clone())) {
+                Some((_, out, instance)) => told.push((label.clone(), out, instance)),
+                None => {
+                    if let Some(live) = held {
+                        told.push((label.clone(), live.outbox, None));
+                    }
+                }
             }
             let remaining = self.labels.get_mut(&id).and_then(|labels| {
                 labels.remove(&label);
@@ -516,6 +541,7 @@ impl Holders {
 
     fn remove(&mut self, id: u64) {
         self.confirmed.retain(|(holder, _), _| *holder != id);
+        self.delegated_holds.retain(|(holder, _)| *holder != id);
         self.init_order.retain(|holder| *holder != id);
         self.by_id.remove(&id);
     }
@@ -571,6 +597,19 @@ impl Account {
                     .is_some_and(|(_, expiry)| *expiry <= now_ms())
             })
         {
+            return;
+        }
+        // AGT-383: a DELEGATED registration never confirms on an account that left
+        // DELEGATED (an in-place return during its join); it is detached and told.
+        if requested == crate::envelope::AccountSigningMode::Delegated && self.delegated().is_none()
+        {
+            holders.detach_label(self, holder, label);
+            drop(holders);
+            let notice = crate::envelope::delegated_released(label);
+            outbox(match registration {
+                Some(instance) => crate::envelope::with_instance_id(notice, instance),
+                None => notice,
+            });
             return;
         }
         let actual = self.actual_signing_mode();
@@ -686,7 +725,13 @@ impl Account {
         self.hold_label(id, live, &self.name)
     }
 
-    fn hold_before_publication(&self, id: u64, live: Live, label: &str) -> bool {
+    fn hold_before_publication(
+        &self,
+        id: u64,
+        live: Live,
+        label: &str,
+        requested: crate::envelope::AccountSigningMode,
+    ) -> bool {
         let mut holders = self.holders.lock().unwrap();
         // A settings successor may share a retained owner. Only publication
         // admits it; a superseded build must leave the old deadline intact.
@@ -695,12 +740,30 @@ impl Account {
         }) {
             return false;
         }
-        self.record_hold(&mut holders, id, live, label);
+        self.record_hold(&mut holders, id, live, label, Some(requested));
         true
     }
 
     fn hold_label(&self, id: u64, live: Live, label: &str) -> bool {
+        self.hold_requested(id, live, label, None)
+    }
+
+    /// A hold whose join requested `requested`. A DELEGATED request commits only while the
+    /// account still holds a resident: checked under the holders lock an in-place return to
+    /// COSIGNED also takes (AGT-383), so a DELEGATED device never holds a COSIGNED account.
+    fn hold_requested(
+        &self,
+        id: u64,
+        live: Live,
+        label: &str,
+        requested: Option<crate::envelope::AccountSigningMode>,
+    ) -> bool {
         let mut holders = self.holders.lock().unwrap();
+        if requested == Some(crate::envelope::AccountSigningMode::Delegated)
+            && self.delegated().is_none()
+        {
+            return false;
+        }
         if self.delegated().as_ref().is_some_and(|resident| {
             holders.disposed
                 || holders
@@ -712,12 +775,28 @@ impl Account {
             return false;
         }
         holders.cancel_retention();
-        self.record_hold(&mut holders, id, live, label);
+        self.record_hold(&mut holders, id, live, label, requested);
         true
     }
 
-    fn record_hold(&self, holders: &mut Holders, id: u64, live: Live, label: &str) {
+    fn record_hold(
+        &self,
+        holders: &mut Holders,
+        id: u64,
+        live: Live,
+        label: &str,
+        requested: Option<crate::envelope::AccountSigningMode>,
+    ) {
         holders.confirmed.remove(&(id, label.into()));
+        match requested {
+            Some(crate::envelope::AccountSigningMode::Delegated) => {
+                holders.delegated_holds.insert((id, label.to_owned()));
+            }
+            Some(_) => {
+                holders.delegated_holds.remove(&(id, label.to_owned()));
+            }
+            None => {}
+        }
         holders
             .labels
             .entry(id)
@@ -781,14 +860,17 @@ impl Account {
             .unwrap_or_default()
     }
 
+    /// False when the hold was refused, e.g. a DELEGATED request on an account that left
+    /// DELEGATED meanwhile.
     pub(crate) fn hold_registration(
         &self,
         id: u64,
         outbox: Outbox,
         token: Option<(String, u64)>,
         label: &str,
-    ) {
-        self.hold_label(id, Live { outbox, token }, label);
+        requested: crate::envelope::AccountSigningMode,
+    ) -> bool {
+        self.hold_requested(id, Live { outbox, token }, label, Some(requested))
     }
 
     pub(crate) fn has_parked_holders(&self) -> bool {
@@ -1961,6 +2043,11 @@ impl Registry {
             return Err("The server is restarting; reconnecting".into());
         }
         let delegated = setup.is_some();
+        let requested = if delegated {
+            crate::envelope::AccountSigningMode::Delegated
+        } else {
+            crate::envelope::AccountSigningMode::Cosigned
+        };
         let probed = proof.is_some();
         if let Some((reason, refusal)) =
             self.signing_mode_refusal_detail(user, init, public_only, delegated)
@@ -2121,7 +2208,16 @@ impl Registry {
                             account.broadcast_signing_mode();
                         }
                     }
-                    if !account.hold_label(holder, Live { outbox, token }, &init.account_name) {
+                    if !account.hold_requested(
+                        holder,
+                        Live { outbox, token },
+                        &init.account_name,
+                        Some(requested),
+                    ) {
+                        // An in-place return to COSIGNED won the race since the mode check.
+                        if delegated && account.delegated().is_none() {
+                            return Err(DELEGATED_RELEASED.into());
+                        }
                         return Err("account stopped".into());
                     }
                     return Ok(account);
@@ -2131,7 +2227,15 @@ impl Registry {
                 }
                 if account.fingerprint == fingerprint && account.is_public() == public_only {
                     crate::auth::Verifier::check_expiry(expires_at_ms, now_ms())?;
-                    if !account.hold_label(holder, Live { outbox, token }, &init.account_name) {
+                    if !account.hold_requested(
+                        holder,
+                        Live { outbox, token },
+                        &init.account_name,
+                        Some(requested),
+                    ) {
+                        if delegated && account.delegated().is_none() {
+                            return Err(DELEGATED_RELEASED.into());
+                        }
                         return Err("account stopped".into());
                     }
                     return Ok(account);
@@ -2194,7 +2298,7 @@ impl Registry {
             return Err("The user is draining; reconnecting".into());
         }
         *account.algo_owner.lock().unwrap() = Some(Arc::downgrade(&account));
-        if !account.hold_before_publication(holder, live, &init.account_name) {
+        if !account.hold_before_publication(holder, live, &init.account_name, requested) {
             account.handle.dispose();
             return Err("account stopped".into());
         }
@@ -3100,7 +3204,13 @@ impl Registry {
             );
             holders.cancel_retention();
             let told = holders.detach_for_cosigned(holder);
-            account.record_hold(&mut holders, holder, Live { outbox, token }, label);
+            account.record_hold(
+                &mut holders,
+                holder,
+                Live { outbox, token },
+                label,
+                Some(crate::envelope::AccountSigningMode::Cosigned),
+            );
             told
         };
         Log::info(&format!(
@@ -3660,13 +3770,14 @@ impl Registry {
                     } else {
                         outbox.clone()
                     };
-                    account.hold_label(
+                    account.hold_requested(
                         holder,
                         Live {
                             outbox: routed,
                             token: Some(token.clone()),
                         },
                         &label,
+                        Some(crate::envelope::AccountSigningMode::Cosigned),
                     );
                 }
                 Some(account)
@@ -3752,13 +3863,14 @@ impl Registry {
             .is_some_and(|current| Arc::ptr_eq(current, &account));
         // A disposed, replaced or expired account is never revived by a resume.
         (current
-            && account.hold_label(
+            && account.hold_requested(
                 socket,
                 Live {
                     outbox,
                     token: Some(token),
                 },
                 label,
+                Some(crate::envelope::AccountSigningMode::Delegated),
             ))
         .then_some(account)
     }

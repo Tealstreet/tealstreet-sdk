@@ -187,9 +187,15 @@ runs instead, in one step under the `accounts`, holders and signer locks:
 `AccountSigner::return_to_browser` (the reverse of `upgrade_proven`) reinstalls the
 original remote provider, drops the alias map, revokes the resident key and returns the
 link from server-owned to the joining socket (`SignerLink::return_to_browser`); the bar
-is set as for a release; parked holders and every other socket's DELEGATED registration
-are detached (told `mode_released`), since a DELEGATED device cannot sign; the joining
-socket takes the hold. The actor, its chases and TWAPs are never told anything; COSIGNED
+is set as for a release; parked holders and every other socket's DELEGATED hold are
+detached (told `mode_released`), since a DELEGATED device cannot sign; the joining
+socket takes the hold. A DELEGATED hold is found by the mode it was admitted with
+(`Holders::delegated_holds`), not only by its later confirmation: the session confirms
+after `join().await`, and a hold still unconfirmed at the switch once survived it,
+then confirmed, parked, resumed and took the link (Review B, #3906). Any DELEGATED hold
+or confirmation after the switch (a probed DELEGATED join past its mode check,
+`resume_delegated` past `release_parked_label`, a late `confirm_signing_mode`) rechecks
+the account's mode under the holders lock and is refused with `mode_released`. The actor, its chases and TWAPs are never told anything; COSIGNED
 tabs stay attached and hear `actualMode: cosigned`. A signature in flight (an algo mid-sign)
 refuses the switch with transient `mode_transition_busy`: that work finishes under the
 resident alone and the bar is not set. `park` and `resume` skip a holder the switch

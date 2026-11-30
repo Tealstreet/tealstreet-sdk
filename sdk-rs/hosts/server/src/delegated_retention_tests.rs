@@ -1261,7 +1261,8 @@ async fn successor_publication_control(published: bool) {
             outbox: Arc::new(|_| true),
             token: None
         },
-        &successor.name
+        &successor.name,
+        Delegated,
     ));
     if published {
         assert!(

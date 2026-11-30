@@ -551,7 +551,13 @@ async fn fixround_fatal_signer_notices_reach_each_live_alias() {
                         .account(label)
                         .with_account_label(label)
                         .with_instance_id(Some(label));
-                    account.hold_registration(holder, out.outbox(), None, label);
+                    account.hold_registration(
+                        holder,
+                        out.outbox(),
+                        None,
+                        label,
+                        crate::envelope::AccountSigningMode::Cosigned,
+                    );
                     outputs.push((label, out, sent));
                 }
                 account.holders.lock().unwrap().labels.remove(&9);
@@ -568,7 +574,13 @@ async fn fixround_fatal_signer_notices_reach_each_live_alias() {
                     let other = self::account(&registry, "v", &first);
                     let (next, mut next_sent, _) = crate::out::Out::channel(16);
                     let next = next.account("first").with_account_label("first");
-                    other.hold_registration(7, next.outbox(), None, "first");
+                    other.hold_registration(
+                        7,
+                        next.outbox(),
+                        None,
+                        "first",
+                        crate::envelope::AccountSigningMode::Cosigned,
+                    );
                     for (label, out, _) in &outputs {
                         out.retire_account(label);
                     }
@@ -613,7 +625,13 @@ async fn fixround_superseded_settings_keep_the_resident_account() {
             let mut original = init();
             original.signing_mode = Some("delegated".into());
             let account = account(&registry, "u", &original);
-            account.hold_registration(7, Arc::new(|_| true), None, &original.account_name);
+            account.hold_registration(
+                7,
+                Arc::new(|_| true),
+                None,
+                &original.account_name,
+                crate::envelope::AccountSigningMode::Delegated,
+            );
             registry.pacer.admit().await;
             let changed = InitPayload {
                 enable_spot_markets: Some(true),
