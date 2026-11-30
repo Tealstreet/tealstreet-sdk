@@ -566,3 +566,115 @@ async fn an_account_built_delegated_has_no_browser_signer_and_is_still_released(
         })
         .await;
 }
+
+fn signing_modes(frames: &Mutex<Vec<String>>) -> Vec<Value> {
+    frames
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|frame| serde_json::from_str::<Value>(frame).ok())
+        .filter(|frame| frame["d"]["op"] == "account-signing-mode")
+        .map(|frame| frame["d"]["data"].clone())
+        .collect()
+}
+
+/// TEAL-26: before a Cosigned choice, a page must know whether that choice keeps the
+/// account's algos running. A Delegated confirmation says so; a Cosigned one has nothing to say.
+#[tokio::test]
+async fn a_delegated_confirmation_says_whether_a_cosigned_choice_returns_the_account_in_place() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let (out, frames) = capture();
+            f.account.confirm_signing_mode(
+                7,
+                &f.account.name,
+                Delegated,
+                out.clone(),
+                Some("phone"),
+            );
+            assert_eq!(
+                signing_modes(&frames),
+                vec![
+                    json!({"version":1,"requestedMode":"delegated","actualMode":"delegated",
+                    "attached":true,"reason":"requested","returnsInPlace":true})
+                ]
+            );
+
+            // A COSIGNED tab already on the resident hears the same answer.
+            let (tab_out, tab) = capture();
+            f.account.hold(
+                8,
+                Live {
+                    outbox: tab_out.clone(),
+                    token: None,
+                },
+            );
+            f.account
+                .confirm_signing_mode(8, &f.account.name, Cosigned, tab_out, Some("tab"));
+            assert_eq!(signing_modes(&tab)[0]["returnsInPlace"], true);
+            tab.lock().unwrap().clear();
+
+            let (joined, _) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            assert!(Arc::ptr_eq(&joined, &f.account));
+            let after = signing_modes(&tab);
+            assert!(!after.is_empty());
+            assert!(
+                after
+                    .iter()
+                    .all(|data| data["actualMode"] == "cosigned"
+                        && data.get("returnsInPlace").is_none()),
+                "a Cosigned confirmation carries no returnsInPlace: {after:?}"
+            );
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn an_account_built_delegated_says_a_cosigned_choice_does_not_return_it_in_place() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let request = init(false);
+            let running = Arc::new(crate::algos::Running::new(registry.algos_ended.clone()));
+            let (mut account, _inbox) = testing::account_on(
+                testing::HeldLoad {
+                    placed: Arc::default(),
+                    load_after_ms: Some(0.),
+                    ticker: true,
+                },
+                ("A", &request.account_name, &request.exchange_name),
+                None,
+                crate::delegated::fingerprint(&request),
+                running,
+            );
+            let inner = Arc::get_mut(&mut account).unwrap();
+            inner.public_only = false;
+            inner
+                .signing
+                .set_test_resident(resident_key(Arc::new(AtomicUsize::new(0))));
+            testing::bind_identity(&mut account, &request);
+            testing::register(&registry, &account);
+            let (out, frames) = capture();
+            account.hold(
+                7,
+                Live {
+                    outbox: out.clone(),
+                    token: None,
+                },
+            );
+            account.confirm_signing_mode(7, &account.name, Delegated, out, Some("phone"));
+            assert_eq!(
+                signing_modes(&frames),
+                vec![
+                    json!({"version":1,"requestedMode":"delegated","actualMode":"delegated",
+                    "attached":true,"reason":"requested","returnsInPlace":false})
+                ]
+            );
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
