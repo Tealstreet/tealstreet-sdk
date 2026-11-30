@@ -1932,6 +1932,18 @@ fn review_lost_resend_is_unknown_without_a_kucoin_event() {
         Some(safe_cex_engine::Outcome::Unknown),
         "{error:?}"
     );
-    // A released resend lost in transport is the transport's Unknown, not an unsent resend.
-    assert!(review_events(&h).is_empty(), "{:?}", review_events(&h));
+    // A released resend lost in transport is the transport's Unknown, not an unsent resend:
+    // the engine-sealed hook reports it once, for the resend and with no status.
+    let events = review_events(&h);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(
+        events[0]
+            .fields
+            .contains(&("request", second.id.0.to_string().into())),
+        "{events:?}"
+    );
+    assert!(
+        !events[0].fields.iter().any(|(key, _)| *key == "status"),
+        "{events:?}"
+    );
 }
