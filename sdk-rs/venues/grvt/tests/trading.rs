@@ -1168,6 +1168,77 @@ fn uncertain_write_is_not_retried_and_exposes_reconciliation_identity() {
             .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
     );
 }
+/// GRVT's answer to a reduce-only order on a flat symbol, captured live (TEAL-42).
+fn reduce_only_failure(status: u16, answer: &str) -> (safe_cex_engine::VenueError, Vec<Action>) {
+    let mut e = boot();
+    let r = http(
+        command(
+            &mut e,
+            Command::PlaceOrders {
+                command: 42,
+                orders: vec![PlaceOrderOpts {
+                    reduce_only: Some(true),
+                    ..opts()
+                }],
+            },
+        ),
+        "create_order",
+    );
+    assert!(body(&r).o.ro);
+    let actions = reply(&mut e, &r, status, answer);
+    (failure(&actions).clone(), actions)
+}
+
+#[test]
+fn a_reduce_only_order_with_nothing_to_reduce_is_the_engine_refusal() {
+    use safe_cex_engine::{ErrorKind, Outcome, error::REDUCE_ONLY_REFUSED};
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/reduce-only-refusal.json")).unwrap();
+    let status = fixture["response"]["status"].as_u64().unwrap() as u16;
+    let body = fixture["response"]["body"].as_str().unwrap();
+    let (error, actions) = reduce_only_failure(status, body);
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(error.kind, Some(ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("2400"));
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("Reduce only order with no position")
+    );
+    // A proven refusal is never resent.
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("create_order"))),
+        "{actions:?}"
+    );
+    // Without the exact captured shape (a 400, integer code 2400, string message)
+    // the answer keeps master's verdict and text.
+    for (status, body, outcome) in [
+        (409, body.to_owned(), Outcome::Rejected),
+        (503, body.to_owned(), Outcome::Unknown),
+        (400, body.replace("2400", "2401"), Outcome::Rejected),
+        (400, body.replace("2400", "\"2400\""), Outcome::Rejected),
+        (
+            400,
+            body.replace("\"Reduce only order with no position\"", "null"),
+            Outcome::Rejected,
+        ),
+    ] {
+        let (error, _) = reduce_only_failure(status, &body);
+        assert_eq!(error.outcome, Some(outcome), "{status} {body}");
+        assert_ne!(error.message, REDUCE_ONLY_REFUSED, "{status} {body}");
+        assert!(
+            [Some(error.message.as_str()), error.venue_message.as_deref()]
+                .iter()
+                .flatten()
+                .any(|text| text.starts_with("GRVT rejected request")),
+            "{error:?}"
+        );
+        assert_eq!(error.venue_code, None, "{status} {body}");
+    }
+}
+
 #[test]
 fn cancellation_preflights_all_identities_and_symbol_snapshot_is_native() {
     let mut e = boot();
