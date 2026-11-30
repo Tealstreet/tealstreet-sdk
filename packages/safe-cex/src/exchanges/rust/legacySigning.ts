@@ -324,9 +324,9 @@ export const signHostedHttp = async (
     } : bitunix ? {
       ...(options.testnet ? { 'x-simulated-trading': 1 } : {}),
     } : bingx ? {
+      // Only a POST body declares JSON; finishBingxRequest sets it (TEALSTREET-NEXT-EK1).
       'X-BX-APIKEY': credential,
       'X-SOURCE-KEY': 'Tealstreet',
-      'Content-Type': 'application/json; charset=utf-8',
     } : mexc || cryptocom ? { 'Content-Type': 'application/json' } : woo ? { 'cache-control': 'no-cache' } : phemex ? {} : blofin ? {
       'Content-Type': 'application/json',
     } : binance ? {
