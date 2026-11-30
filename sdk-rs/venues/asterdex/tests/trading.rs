@@ -18,6 +18,23 @@ struct Harness {
     failures: Vec<(u32, safe_cex_engine::VenueError)>,
     events: Vec<safe_cex_engine::log::LogEvent>,
 }
+static V3_WALLET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+thread_local! {
+    static WALLET_HELD: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// V3 nonces come from one process-wide sequence per wallet, so parallel tests on the
+/// shared fixture wallet would stale each other's nonces. A test's thread takes the
+/// lock once (a test may build several harnesses) and releases it when the test ends.
+fn hold_v3_wallet() {
+    WALLET_HELD.with(|held| {
+        held.borrow_mut().get_or_insert_with(|| {
+            V3_WALLET
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
+    });
+}
 impl Harness {
     fn new() -> Self {
         Self::options(Options {
@@ -27,6 +44,9 @@ impl Harness {
         })
     }
     fn options(options: Options) -> Self {
+        if options.application_id.is_some() {
+            hold_v3_wallet();
+        }
         let mut engine = support::engine(options);
         engine.store_mut().set_markets(vec![Market {
             id: "BTCUSDT".into(),

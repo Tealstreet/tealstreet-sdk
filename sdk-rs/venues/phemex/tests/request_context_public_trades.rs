@@ -510,7 +510,7 @@ fn native_signed_read_selection_and_lookup_primary_are_preserved() {
         if offset == 4. {
             assert_eq!(
                 done(&output, OWNER),
-                Some(r#"{"found":false,"definitive":true}"#),
+                Some(r#"{"found":false,"definitive":false}"#),
             );
         }
     }

@@ -48,8 +48,8 @@ const ORDERS_SCOPE: &str = "orders";
 /// The least wait before the census owed after one the stream outran, so a
 /// busy symbol cannot drive back-to-back census reads.
 const CENSUS_FOLLOW_UP_MS: f64 = 2_000.0;
-/// A reduce-only cancel this soon after creation is the venue refusing it, not a close outliving its position.
-const REDUCE_ONLY_REFUSAL_WINDOW_MS: f64 = 5_000.0;
+/// BloFin cancels a reduce-only order with nothing to reduce seconds after accepting it.
+const REDUCE_ONLY_NOTICE_WINDOW_MS: f64 = 5_000.0;
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -151,9 +151,6 @@ pub(crate) struct Account {
     fill_order: VecDeque<String>,
     terminal: HashSet<String>,
     terminal_order: VecDeque<String>,
-    /// Reduce-only orders first seen live while their symbol held a position: their
-    /// cancel is housekeeping, never a refusal.
-    held_at_open: HashSet<String>,
     tick: Option<TimerId>,
     debounce: Option<TimerId>,
     retry: Option<(TimerId, u32)>,
@@ -1006,13 +1003,8 @@ impl Blofin {
             extra: Some(OrderExtra {
                 remaining_native: Some(clean(o.size.0 - o.filled_size.0)),
                 filled_in_placement_units: Some(o.filled_size.0),
-                // The venue accepts a reduce-only with no position, then cancels it silently.
-                reject_reason: (o.state == "canceled"
-                    && o.cancel_source != "user_canceled"
-                    && o.reduce_only.0
-                    && o.filled_size.0 == 0.0
-                    && !cx.store.positions().iter().any(|p| p.symbol == m.symbol))
-                .then_some(safe_cex_engine::model::RejectReason::ReduceOnly),
+                // BloFin's cancel names no cause, and positions cannot prove one (its
+                // streams are unordered), so no reject reason is inferred.
                 ..OrderExtra::default()
             }),
         };
@@ -2149,50 +2141,51 @@ impl Blofin {
                                 let first_terminal = !self.account.terminal.contains(&order.id);
                                 self.account.remember_terminal(&order.id);
                                 self.account.sources.remove(&order.id);
-                                let held = self.account.held_at_open.remove(&order.id);
                                 // BloFin accepts a reduce-only order with nothing to reduce and then
-                                // cancels it without a word. It is a refusal only on this evidence: not
-                                // the user's cancel, nothing held when it opened, and cancelled within
-                                // the window of valid, ordered timestamps (not a long-rested close).
-                                let reject = order
-                                    .extra
-                                    .as_ref()
-                                    .and_then(|extra| extra.reject_reason)
-                                    .filter(|&reason| {
-                                        reason != RejectReason::ReduceOnly
-                                            || (!held
-                                                && created.0 > 0.0
-                                                && updated.0 >= created.0
-                                                && updated.0 - created.0
-                                                    <= REDUCE_ONLY_REFUSAL_WINDOW_MS)
-                                    });
+                                // cancels it without a word. Say what happened, once, and claim no
+                                // cause: not the user's cancel, provably unfilled, within seconds.
+                                // Only a stored live order qualifies, so a frame replayed after the
+                                // terminal set forgot its id finds it already cancelled and stays quiet.
+                                let notice = first_terminal
+                                    && order.reduce_only
+                                    && row.state == "canceled"
+                                    && row.cancel_source != "user_canceled"
+                                    && filled.is_some_and(|qty| qty.0 == 0.0)
+                                    && self.filled_native(&order.id) == 0.0
+                                    && cx.store.order(&order.id).is_some_and(|existing| {
+                                        existing.filled == 0.0
+                                            && !matches!(
+                                                existing.status,
+                                                OrderStatus::Closed | OrderStatus::Canceled
+                                            )
+                                    })
+                                    && created.0 > 0.0
+                                    && updated.0 >= created.0
+                                    && updated.0 - created.0 <= REDUCE_ONLY_NOTICE_WINDOW_MS;
                                 if !cx
                                     .store
                                     .order(&order.id)
                                     .is_some_and(|existing| existing.status == OrderStatus::Closed)
                                 {
-                                    // Only the status and reason move: the stored fill progress stays.
-                                    cx.store.update_order(&order.id, |stored| {
-                                        stored.status = order.status;
-                                        if let Some(reason) = reject {
-                                            stored
-                                                .extra
-                                                .get_or_insert_with(OrderExtra::default)
-                                                .reject_reason = Some(reason);
-                                        }
-                                    });
-                                    if first_terminal && reject == Some(RejectReason::ReduceOnly) {
-                                        cx.notice_error(
-                                            Level::Error,
-                                            code::ORDER_REJECTED,
-                                            &VenueError::reduce_only_cancelled(
-                                                "BloFin",
-                                                order.side,
-                                                &order.symbol,
-                                                row.state.as_ref(),
-                                            ),
-                                        );
-                                    }
+                                    cx.store.set_order_status(&order.id, order.status);
+                                }
+                                if notice {
+                                    let side = match order.side {
+                                        OrderSide::Buy => "buy",
+                                        OrderSide::Sell => "sell",
+                                    };
+                                    // The id keeps two such cancels from reading as one repeated message.
+                                    let message = format!(
+                                        "BloFin cancelled the reduce-only {side} {} order (ID {}) seconds \
+                                         after accepting it. Reduce-only orders are cancelled when there is \
+                                         no position to reduce.",
+                                        order.symbol, order.id
+                                    );
+                                    cx.notice_error(
+                                        Level::Error,
+                                        code::ORDER_REJECTED,
+                                        &VenueError::new(message).venue_message(row.state.as_ref()),
+                                    );
                                 }
                                 continue;
                             }
@@ -2221,15 +2214,6 @@ impl Blofin {
                                     self.account.execution_progress(&order.id, 0.0, Some(0.0));
                                 }
                                 self.account.observe_live_order(&order.id);
-                            }
-                            if order.reduce_only
-                                && cx
-                                    .store
-                                    .positions()
-                                    .iter()
-                                    .any(|p| p.symbol == order.symbol && p.contracts > 0.0)
-                            {
-                                self.account.held_at_open.insert(order.id.clone());
                             }
                             self.account
                                 .sources

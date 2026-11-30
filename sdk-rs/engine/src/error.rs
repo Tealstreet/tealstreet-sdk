@@ -703,7 +703,8 @@ impl VenueError {
             .venue_message(venue_text)
     }
 
-    /// The same refusal arriving as a cancel after the venue accepted the order.
+    /// The same refusal arriving as a cancel whose own status names it (Lighter
+    /// `canceled-reduce-only`); a cancel that names no cause must not use this.
     pub fn reduce_only_cancelled(
         venue: &str,
         side: crate::model::OrderSide,
@@ -1178,14 +1179,14 @@ mod tests {
     #[test]
     fn a_reduce_only_cancel_reads_as_the_same_refusal_naming_the_order() {
         let error = VenueError::reduce_only_cancelled(
-            "BloFin",
+            "Lighter",
             crate::model::OrderSide::Sell,
             "BTCUSDT",
-            "canceled",
+            "canceled-reduce-only",
         );
         assert_eq!(
             error.message,
-            format!("BloFin cancelled the sell BTCUSDT order: {REDUCE_ONLY_REFUSED}")
+            format!("Lighter cancelled the sell BTCUSDT order: {REDUCE_ONLY_REFUSED}")
         );
         assert_eq!(
             (error.kind, error.outcome),

@@ -715,10 +715,12 @@ impl BinanceFutures {
         response: Response<'_>,
     ) -> Result<String, String> {
         if let Ok(error) = serde_json::from_str::<crate::wire::ErrorBody<'_>>(response.body) {
+            // "Order does not exist" is never absence: Binance documents no bound on when an
+            // accepted order (503 "execution status UNKNOWN") becomes visible to this read.
             if error.code == -2013
                 && ((200..300).contains(&response.status) || response.status == 400)
             {
-                return Ok(ABSENT.into());
+                return Ok(UNKNOWN.into());
             }
             if error.code != 0 {
                 return Err(format!("Binance {}: {}", error.code, error.msg));
