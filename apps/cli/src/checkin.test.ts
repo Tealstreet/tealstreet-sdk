@@ -7,7 +7,7 @@ vi.mock('./auth', () => ({
 }));
 
 import { getProxyTokenFromConfig, isLoggedIn } from './auth';
-import { __resetCheckinFiredForTest, fireCheckin } from './checkin';
+import { __resetCheckinFiredForTest, checkinOutcome, describeCheckinProblem, fireCheckin } from './checkin';
 
 const fetchMock = vi.fn(() => Promise.resolve(new Response(null, { status: 200 })));
 
@@ -77,12 +77,48 @@ describe('fireCheckin', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('swallows fetch rejections', async () => {
+  it('reports a network failure as an outcome instead of throwing', async () => {
     fetchMock.mockImplementationOnce(() => Promise.reject(new Error('network down')));
     vi.mocked(isLoggedIn).mockReturnValue(true);
     vi.mocked(getProxyTokenFromConfig).mockReturnValue('tok');
     expect(() => fireCheckin()).not.toThrow();
-    // Give the microtask queue a tick to surface any unhandled rejection.
-    await Promise.resolve();
+    await expect(checkinOutcome()).resolves.toEqual({ kind: 'failed', reason: 'network down' });
+  });
+
+  // TEAL-54: the server answered 500 for months and nothing said so.
+  it('reports a server error status as a failure', async () => {
+    fetchMock.mockImplementationOnce(() => Promise.resolve(new Response(null, { status: 503 })));
+    vi.mocked(isLoggedIn).mockReturnValue(true);
+    vi.mocked(getProxyTokenFromConfig).mockReturnValue('tok');
+    fireCheckin();
+    await expect(checkinOutcome()).resolves.toEqual({ kind: 'failed', reason: 'HTTP 503' });
+  });
+
+  it('resolves ok on success and not-logged-in without a token', async () => {
+    vi.mocked(isLoggedIn).mockReturnValue(true);
+    vi.mocked(getProxyTokenFromConfig).mockReturnValue('tok');
+    fireCheckin();
+    await expect(checkinOutcome()).resolves.toEqual({ kind: 'ok' });
+
+    __resetCheckinFiredForTest();
+    vi.mocked(isLoggedIn).mockReturnValue(false);
+    fireCheckin();
+    await expect(checkinOutcome()).resolves.toEqual({ kind: 'not-logged-in' });
+  });
+});
+
+describe('describeCheckinProblem', () => {
+  it('says nothing for a successful check-in', () => {
+    expect(describeCheckinProblem({ kind: 'ok' }, 'Tealstreet')).toBeNull();
+  });
+
+  it('names the cause and the way out for each failure', () => {
+    expect(describeCheckinProblem({ kind: 'failed', reason: 'HTTP 503' }, 'Tealstreet')).toMatch(
+      /HTTP 503.*will not offer to connect.*account add/,
+    );
+    expect(describeCheckinProblem({ kind: 'not-logged-in' }, 'Tealstreet')).toMatch(/not logged in.*`login`/);
+    expect(describeCheckinProblem({ kind: 'unsupported-platform', platform: 'freebsd' }, 'Tealstreet')).toMatch(
+      /freebsd/,
+    );
   });
 });
