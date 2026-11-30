@@ -32,15 +32,16 @@ function rig({ nativePurr = false, mismatchedStatusCoin = false } = {}) {
       const statuses = body.action.modifies.map(({ oid: original, order }) => {
         const row = open.get(original);
         open.delete(original);
-        const moved = { ...row, oid: ++oid, limitPx: order.p, sz: order.s, origSz: order.s, tif: 'Alo' };
+        const moved = { ...row, oid: ++oid, limitPx: order.p, sz: order.s, origSz: order.s, tif: 'Alo', cloid: order.c ?? null };
         open.set(moved.oid, moved);
-        return { resting: { oid: moved.oid } };
+        return { resting: { oid: moved.oid, ...(order.c && { cloid: order.c }) } };
       });
       return spotResponse({ status: 'ok', response: { type: 'order', data: { statuses } } });
     }
     assert.equal(body.action.type, 'order');
+    // HL lists each order with the cloid it was placed with, or null.
     const statuses = body.action.orders.map(() => ({ resting: { oid: ++oid } }));
-    for (const { resting } of statuses) open.set(resting.oid, { coin, side: 'B', limitPx: '90', sz: '0.25', origSz: '0.25', oid: resting.oid, timestamp: 1792454400000, orderType: 'Limit', tif: 'Gtc', reduceOnly: false, isTrigger: false, isPositionTpsl: false, triggerPx: '0', triggerCondition: 'N/A', children: [] });
+    statuses.forEach(({ resting }, index) => open.set(resting.oid, { coin, side: 'B', limitPx: '90', sz: '0.25', origSz: '0.25', oid: resting.oid, cloid: body.action.orders[index].c ?? null, timestamp: 1792454400000, orderType: 'Limit', tif: 'Gtc', reduceOnly: false, isTrigger: false, isPositionTpsl: false, triggerPx: '0', triggerCondition: 'N/A', children: [] }));
     return spotResponse({ status: 'ok', response: { type: 'order', data: { statuses } } });
   });
   return { ...r, rejectCancel() { rejectCancel = true; } };

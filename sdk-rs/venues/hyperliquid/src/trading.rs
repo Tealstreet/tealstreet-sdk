@@ -650,13 +650,13 @@ impl Hyperliquid {
                     );
                     return;
                 }
-                // A modified order keeps its client ID; a replacement never reuses one.
-                let kept = old
-                    .client_order_id
-                    .clone()
-                    .filter(|c| native && valid_cloid(c));
-                let cloid = match kept.map_or_else(|| mint_cloid(cx), Ok) {
-                    Ok(c) => Some(c),
+                // A modified order keeps its client ID, or has none; a replacement never reuses one.
+                let cloid = match native {
+                    true => Ok(old.client_order_id.clone().filter(|c| valid_cloid(c))),
+                    false => mint_cloid(cx).map(Some),
+                };
+                let cloid = match cloid {
+                    Ok(c) => c,
                     Err(e) => {
                         cx.refuse_command(Operation::Mutation, not_sent(e));
                         return;
@@ -1268,6 +1268,9 @@ impl Hyperliquid {
                 let (mut wires, grouping) = self.wires(cx, &opts)?;
                 if grouping != "na" || wires.len() != 1 {
                     return Err("Hyperliquid amendment is not a plain limit order".into());
+                }
+                if opts.client_order_id.is_none() {
+                    wires[0].c.clear();
                 }
                 let oid = source
                     .id
@@ -2277,7 +2280,7 @@ fn placement_records(cx: &Cx<'_, Pending>, symbol: &str, wires: &[OrderWire]) ->
                     remaining: amount,
                     reduce_only: wire.r,
                     close: None,
-                    client_order_id: Some(wire.c.clone()),
+                    client_order_id: (!wire.c.is_empty()).then(|| wire.c.clone()),
                     time_in_force: tif,
                     last_update: cx.now,
                     trigger_type: None,

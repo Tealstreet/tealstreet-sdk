@@ -65,9 +65,11 @@ physical request cannot settle several owners (`docs/plans/RUST_EXECUTION_GROUPS
 
 A resting plain limit amends with one `batchModify` row (TEAL-33). TS amended by
 cancel-then-replace; this is a deliberate departure. The action never carries
-`always_place`. The row keeps the order's client ID when it has one; otherwise it
-mints one. The fresh `orderStatus` sizing read still runs first, so a partly filled
-order modifies only what is left.
+`always_place`. The row keeps the order's client ID when it has one. An order
+without one (placed elsewhere) is modified without one, never given an invented
+client ID; HL echoes the cloid on `frontendOpenOrders` and `orderUpdates` rows of
+every order placed with one. The fresh `orderStatus` sizing read still runs first,
+so a partly filled order modifies only what is left.
 
 Live mainnet captures (TEAL-29, `tests/fixtures/hyperliquid-batch-modify.json`)
 show that HL cancels the original first, then places the new order:

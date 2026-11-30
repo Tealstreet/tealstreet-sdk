@@ -801,6 +801,34 @@ fn a_cancel_and_replace_amend_never_reuses_the_cloid() {
 }
 
 #[test]
+fn a_modify_of_an_order_without_a_client_id_never_invents_one() {
+    // An order placed elsewhere without a cloid; HL lists it with none.
+    let (mut e, socket) = ready("disabled");
+    let mut row = limit("B", "90", "1", "1", "Gtc");
+    row.as_object_mut().unwrap().remove("cloid");
+    resting(&mut e, socket, row);
+    assert_eq!(e.store().order("9").unwrap().client_order_id, None);
+    amend(&mut e, 85.0, None);
+    let request = write(&mut e);
+    let action = &body(&request)["action"];
+    assert_eq!(action["type"], "batchModify", "{action}");
+    assert!(
+        action["modifies"][0]["order"].get("c").is_none(),
+        "{action}"
+    );
+    reply(
+        &mut e,
+        &request,
+        200,
+        &statuses(json!([{"resting":{"oid":12}}])),
+    );
+    let result = done(&prepared_now(&mut e)).expect("accepted");
+    // With no client ID the result is the bare id list.
+    assert_eq!(result, json!(["12"]));
+    assert_eq!(e.store().order("12").unwrap().client_order_id, None);
+}
+
+#[test]
 fn a_client_id_lookup_after_a_modify_names_the_live_successor_without_an_order_status_read() {
     // HL answers orderStatus(cloid) with the CANCELLED original after a modify (live,
     // TEAL-29), so the lookup must come from the held successor, never from that read.
