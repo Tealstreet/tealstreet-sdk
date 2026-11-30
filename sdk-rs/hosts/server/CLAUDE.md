@@ -206,8 +206,11 @@ The joiner's own other DELEGATED labels are detached too, and a label detached f
 socket that keeps another alias loses `holds_label` (`Holders::detached_labels`). An
 AGT-79 dispose decided before the switch rechecks the mode under the accounts lock
 (`dispose_departed_delegated`): a returned account that is still held is kept. Holds
-report the locked decision (`HoldOutcome`), and a DELEGATED confirm that did not commit
-leaves no key status, replay or join behind. A resume never passes the bar, even with
+report the locked decision (`HoldOutcome`). Every path that drops a join releases its
+hold too (`Session::drop_unconfirmed_join`, like a closed socket): a DELEGATED confirm that
+did not commit (released, or its token expired during the join) and a refused or released
+post-join hold (`commit_join_hold`). A last DELEGATED holder leaving then arms retention, or
+evicts an already stopped account, instead of pinning the key past its bound. A resume never passes the bar, even with
 `claimDelegated` (`delegated_bar_set`). From
 then on the ordinary COSIGNED lifecycle applies (60 s resume window, 15 s signature
 timeout). An account built DELEGATED (no link) is still released and rebuilt as above

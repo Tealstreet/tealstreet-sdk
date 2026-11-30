@@ -1015,3 +1015,141 @@ async fn a_barred_resume_carrying_claim_delegated_is_still_told_mode_released() 
         })
         .await;
 }
+
+// Review A on #3906 (8ea1160a): a DELEGATED resume whose token expires during
+// `join().await` does not confirm. Dropping only the join left its hold live forever, so
+// the last-holder retention clock never armed and the key outlived its retention bound.
+#[tokio::test]
+async fn a_delegated_resume_whose_token_expires_mid_join_releases_its_hold_and_arms_retention() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            registry.park("phone-resume".into(), "A", vec![(f.account.clone(), 7)]);
+            registry.bind_resume_proof("phone-resume", "synthetic-proof");
+            let (out, _sent, _) = crate::out::Out::channel(256);
+            let mut session = crate::session::Session::new(
+                registry.clone(),
+                Arc::new(crate::state::Metrics::default()),
+                crate::session::Identity {
+                    user: Some("A".into()),
+                    chat_handle: None,
+                    token: Some(("synthetic-valid-token".into(), u64::MAX / 1000)),
+                    resume_from: Some("phone-resume".into()),
+                    resumable: true,
+                },
+                out,
+            );
+            session.open().await;
+            let socket = session.socket;
+            // The token lapses once the resume holds the account, while it awaits the join.
+            let account = f.account.clone();
+            let lapsed = tokio::task::spawn_local(async move {
+                loop {
+                    {
+                        let mut holders = account.holders.lock().unwrap();
+                        if let Some(Some(live)) = holders
+                            .labels
+                            .get_mut(&socket)
+                            .and_then(|labels| labels.get_mut(&account.name))
+                        {
+                            live.token = Some(("synthetic-valid-token".into(), 1));
+                            break;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            });
+            let mut frame = json!(delegated_reinit("phone"));
+            frame["resume"] = json!(true);
+            frame["resumeProof"] = json!("synthetic-proof");
+            session
+                .handle(&json!({"t": "init", "d": frame}).to_string())
+                .await
+                .unwrap();
+            assert!(
+                lapsed.is_finished(),
+                "the resume held the account and its token lapsed"
+            );
+            assert!(
+                !registry.holds(&f.account, socket),
+                "the unconfirmed resume leaves no hold behind"
+            );
+            assert!(
+                f.account.holders.lock().unwrap().retention.is_some(),
+                "the last DELEGATED holder gone arms the retention clock"
+            );
+            assert!(
+                f.account.delegated().is_some(),
+                "retention keeps the key until its deadline"
+            );
+            registry.dispose(&f.account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// Review B on #3906 (8ea1160a): a hard stop between obtain's hold and the session's own
+// `hold_registration` returned Refused and dropped the join, but left obtain's hold live,
+// so the stopped account was never evicted by its last holder leaving.
+#[tokio::test]
+async fn a_refused_post_join_hold_releases_obtains_hold_and_the_stopped_account_is_evicted() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let (out, mut sent, _) = crate::out::Out::channel(64);
+            let mut session = crate::session::Session::new(
+                registry.clone(),
+                Arc::new(crate::state::Metrics::default()),
+                crate::session::Identity {
+                    user: Some("A".into()),
+                    chat_handle: None,
+                    token: Some(("synthetic-valid-token".into(), u64::MAX / 1000)),
+                    resume_from: None,
+                    resumable: true,
+                },
+                out,
+            );
+            let name = f.account.name.clone();
+            let out = session.out_for_test(&name);
+            // Obtain's hold for this socket, then the phone leaves: this join is the last.
+            assert_eq!(
+                f.account.hold_registration(
+                    session.socket,
+                    out.outbox(),
+                    None,
+                    &name,
+                    Delegated
+                ),
+                HoldOutcome::Held
+            );
+            registry.release(&f.account, 7, Disposal::SocketClosed);
+            // A hard stop (as proxy-token expiry makes) keeps live holders for final notices.
+            registry.stop(&f.account, "proxy-token-expired", None, DisposalCause::Stopped, None);
+            assert!(registry.holds(&f.account, session.socket));
+
+            assert!(!session.commit_join_hold(&f.account, &out, &name, Delegated));
+            assert!(
+                !registry.holds(&f.account, session.socket),
+                "the refused join releases obtain's hold"
+            );
+            assert!(
+                registry.accounts.lock().unwrap().get(&(
+                    "A".to_owned(),
+                    f.account.registry_name().to_owned()
+                )).is_none(),
+                "its last holder gone, the stopped account is evicted (a stopped account never re-arms retention)"
+            );
+            let mut refusals = Vec::new();
+            while let Ok(frame) = sent.try_recv() {
+                let frame: Value = serde_json::from_str(&frame).unwrap();
+                refusals.push(frame["d"]["data"].clone());
+            }
+            assert!(
+                refusals.iter().any(|data| data.as_str() == Some("account stopped")
+                    || data[0] == "account stopped"),
+                "the refusal is told: {refusals:?}"
+            );
+        })
+        .await;
+}
