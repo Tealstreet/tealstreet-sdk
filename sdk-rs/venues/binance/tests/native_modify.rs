@@ -1,0 +1,706 @@
+//! USD-M and COIN-M limit amends use Binance's native modify, which keeps the
+//! original order when it refuses the new price or size.
+//! https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade#modify-order
+//! https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-coin-m-futures/api/rest-api/trade#modify-order
+use support::Options;
+mod support;
+
+use safe_cex_engine::error::Outcome;
+use safe_cex_engine::model::OrderStatus;
+use safe_cex_engine::{Command, Event, Method};
+use safe_cex_venue_binance::Variant;
+use support::Harness;
+
+const BOTH: [Variant; 2] = [Variant::UsdM, Variant::CoinM];
+
+fn symbol(variant: Variant) -> &'static str {
+    if variant == Variant::CoinM {
+        "BTCUSD_PERP"
+    } else {
+        "BTCUSDT"
+    }
+}
+fn path(variant: Variant) -> &'static str {
+    if variant == Variant::CoinM {
+        "/dapi/v1/order"
+    } else {
+        "/fapi/v1/order"
+    }
+}
+fn base(variant: Variant) -> f64 {
+    if variant == Variant::CoinM {
+        9000.0
+    } else {
+        100.0
+    }
+}
+fn same_order_code(variant: Variant) -> i64 {
+    if variant == Variant::CoinM {
+        -4197
+    } else {
+        -5027
+    }
+}
+fn modify_limit_code(variant: Variant) -> i64 {
+    if variant == Variant::CoinM {
+        -4198
+    } else {
+        -5026
+    }
+}
+
+/// Order 12 rests: BUY 7 at the base price with 2 filled. `tif` is its time in force.
+fn ready_with(variant: Variant, tif: &str, reduce_only: bool) -> Harness {
+    ready_inner(variant, tif, reduce_only, "[]")
+}
+fn ready_with_algo(variant: Variant, algo: &str) -> Harness {
+    ready_inner(variant, "GTC", false, algo)
+}
+fn ready_inner(variant: Variant, tif: &str, reduce_only: bool, algo: &str) -> Harness {
+    let mut h = Harness::started(Options {
+        variant,
+        key: Some("api-key".into()),
+        secret: Some("secret".into()),
+        ..Options::default()
+    });
+    let symbol = symbol(variant);
+    let price = base(variant);
+    let order = format!(
+        r#"[{{"symbol":"{symbol}","orderId":12,"clientOrderId":"maker","price":"{price}","origQty":"7","executedQty":"2","type":"LIMIT","side":"BUY","status":"PARTIALLY_FILLED","timeInForce":"{tif}","reduceOnly":{reduce_only}}}]"#
+    );
+    if variant == Variant::CoinM {
+        h.respond("/dapi/v1/exchangeInfo", 200, r#"{"symbols":[{"symbol":"BTCUSD_PERP","status":"TRADING","baseAsset":"BTC","quoteAsset":"USD","marginAsset":"BTC","contractType":"PERPETUAL","contractSize":100,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"1","minQty":"1","maxQty":"100"},{"filterType":"MARKET_LOT_SIZE","stepSize":"1","minQty":"1","maxQty":"100"}]}]}"#);
+        h.respond("/dapi/v2/leverageBracket", 200, "[]");
+        h.respond("/dapi/v1/ticker/24hr", 200, r#"[{"symbol":"BTCUSD_PERP","lastPrice":"10000","bidPrice":"9999","askPrice":"10001","priceChangePercent":"0","volume":"1","quoteVolume":"10000","baseVolume":"1"}]"#);
+        h.respond(
+            "/dapi/v1/ticker/bookTicker",
+            200,
+            r#"[{"symbol":"BTCUSD_PERP","bidPrice":"9999","askPrice":"10001"}]"#,
+        );
+        h.respond("/dapi/v1/premiumIndex", 200, r#"[{"symbol":"BTCUSD_PERP","markPrice":"10000","indexPrice":"10000","lastFundingRate":"0","nextFundingTime":100000}]"#);
+        h.respond("/dapi/v1/listenKey", 200, r#"{"listenKey":"coin-key"}"#);
+        h.respond(
+            "/dapi/v1/positionSide/dual",
+            200,
+            r#"{"dualSidePosition":false}"#,
+        );
+        h.respond("/dapi/v1/positionRisk", 200, r#"[{"symbol":"BTCUSD_PERP","positionSide":"BOTH","positionAmt":"7","entryPrice":"9000","markPrice":"10000","unRealizedProfit":"0","liquidationPrice":"7000","leverage":"20","marginType":"cross","isolatedMargin":"0"}]"#);
+        h.respond("/dapi/v1/account", 200, r#"{"assets":[]}"#);
+        h.respond("/dapi/v1/openOrders", 200, &order);
+        h.respond("/dapi/v1/openAlgoOrders", 200, algo);
+        let socket = h.socket("/ws/coin-key").unwrap();
+        h.event(Event::WsOpened { socket });
+    } else {
+        h.respond("/fapi/v1/exchangeInfo", 200, support::EXCHANGE_INFO);
+        h.respond("/fapi/v1/leverageBracket", 200, "[]");
+        h.respond("/fapi/v1/ticker/24hr", 200, support::DAILY);
+        h.respond("/fapi/v1/ticker/bookTicker", 200, support::BOOK_TICKERS);
+        h.respond("/fapi/v1/premiumIndex", 200, support::PREMIUM);
+        h.respond("/fapi/v1/listenKey", 200, r#"{"listenKey":"private-key"}"#);
+        h.respond(
+            "/fapi/v1/positionSide/dual",
+            200,
+            r#"{"dualSidePosition":false}"#,
+        );
+        h.respond("/fapi/v3/positionRisk", 200, r#"[{"symbol":"BTCUSDT","positionSide":"BOTH","positionAmt":"7","entryPrice":"100","markPrice":"100","unRealizedProfit":"0","leverage":"20","marginType":"cross","notional":"700","liquidationPrice":"50"}]"#);
+        h.respond("/fapi/v1/symbolConfig", 200, "[]");
+        h.respond("/fapi/v3/account", 200, r#"{"assets":[]}"#);
+        h.respond("/fapi/v1/openOrders", 200, &order);
+        h.respond("/fapi/v1/openAlgoOrders", 200, algo);
+        let socket = h.socket("/private/ws").unwrap();
+        h.event(Event::WsOpened { socket });
+    }
+    h.answer_open_position_read();
+    h.requests.clear();
+    h
+}
+fn ready(variant: Variant) -> Harness {
+    ready_with(variant, "GTC", false)
+}
+fn amend(h: &mut Harness, command: u32, price: Option<f64>, amount: Option<f64>) {
+    h.event(Event::Command(Command::AmendOrder {
+        command,
+        id: "12".into(),
+        price,
+        amount,
+    }));
+}
+fn param<'a>(url: &'a str, name: &str) -> Option<&'a str> {
+    url.split_once('?')?
+        .1
+        .split('&')
+        .find_map(|field| field.strip_prefix(name)?.strip_prefix('='))
+}
+/// Binance's modify answer is the whole order row.
+fn answer(
+    variant: Variant,
+    order_id: u64,
+    status: &str,
+    price: f64,
+    qty: &str,
+    filled: &str,
+) -> String {
+    format!(
+        r#"{{"orderId":{order_id},"symbol":"{}","status":"{status}","clientOrderId":"maker","price":"{price}","origQty":"{qty}","executedQty":"{filled}","timeInForce":"GTC","type":"LIMIT","side":"BUY","origType":"LIMIT","updateTime":1}}"#,
+        symbol(variant)
+    )
+}
+/// Answer the open-orders refresh startup schedules, so a later one is the amend's own.
+fn settle_startup_refresh(h: &mut Harness, variant: Variant) {
+    h.advance(10_001.0);
+    let root = if variant == Variant::CoinM {
+        "/dapi/v1"
+    } else {
+        "/fapi/v1"
+    };
+    let order = format!(
+        r#"[{{"symbol":"{}","orderId":12,"clientOrderId":"maker","price":"{}","origQty":"7","executedQty":"2","type":"LIMIT","side":"BUY","status":"PARTIALLY_FILLED","timeInForce":"GTX"}}]"#,
+        symbol(variant),
+        base(variant)
+    );
+    h.respond(&format!("{root}/openOrders"), 200, &order);
+    h.respond(&format!("{root}/openAlgoOrders"), 200, "[]");
+    h.requests.clear();
+}
+fn take_modify(h: &mut Harness, variant: Variant) -> safe_cex_engine::HttpRequest {
+    let modify = h.take(path(variant));
+    assert_eq!(
+        modify.method,
+        Method::Put,
+        "{variant:?}: a limit amend is one modify"
+    );
+    modify
+}
+fn writes(h: &Harness) -> Vec<String> {
+    h.requests
+        .iter()
+        .filter(|r| r.method != Method::Get)
+        .map(|r| format!("{} {}", r.method.as_str(), r.url))
+        .collect()
+}
+fn failure(h: &Harness, command: u32) -> &safe_cex_engine::VenueError {
+    &h.failures
+        .iter()
+        .find(|(id, _)| *id == command)
+        .unwrap_or_else(|| panic!("no failure for {command}; done {:?}", h.done))
+        .1
+}
+fn row(h: &Harness) -> safe_cex_engine::model::Order {
+    h.engine.store().order("12").unwrap().clone()
+}
+
+#[test]
+fn a_limit_amend_modifies_in_place_and_never_cancels() {
+    for variant in BOTH {
+        let mut h = ready(variant);
+        let price = base(variant) + 1.0;
+        amend(&mut h, 91, Some(price), None);
+        let modify = take_modify(&mut h, variant);
+        assert_eq!(modify.method, Method::Put, "{variant:?}");
+        assert_eq!(param(&modify.url, "symbol"), Some(symbol(variant)));
+        assert_eq!(param(&modify.url, "orderId"), Some("12"));
+        assert_eq!(param(&modify.url, "side"), Some("BUY"));
+        assert_eq!(param(&modify.url, "quantity"), Some("7"));
+        assert_eq!(
+            param(&modify.url, "price"),
+            Some(price.to_string().as_str())
+        );
+        assert_eq!(param(&modify.url, "reduceOnly"), None);
+        assert!(writes(&h).is_empty(), "{variant:?}: {:?}", writes(&h));
+        h.reply(
+            modify.id,
+            200,
+            "",
+            &answer(variant, 12, "NEW", price, "7", "2"),
+        );
+        assert!(writes(&h).is_empty(), "{variant:?}: {:?}", writes(&h));
+        assert_eq!(
+            h.result(91),
+            Some(&Ok(r#"["12"]"#.to_owned())),
+            "{variant:?}"
+        );
+        let order = row(&h);
+        assert_eq!(order.status, OrderStatus::Open);
+        assert_eq!(order.price, price);
+        assert_eq!(order.amount, 7.0);
+        assert_eq!(order.filled, 2.0);
+        assert_eq!(order.remaining, 5.0);
+    }
+}
+
+#[test]
+fn a_size_amend_sends_the_requested_total_size_at_the_current_price() {
+    for variant in BOTH {
+        let mut h = ready(variant);
+        amend(&mut h, 91, None, Some(9.0));
+        let modify = take_modify(&mut h, variant);
+        assert_eq!(modify.method, Method::Put);
+        assert_eq!(param(&modify.url, "quantity"), Some("9"), "{variant:?}");
+        assert_eq!(
+            param(&modify.url, "price"),
+            Some(base(variant).to_string().as_str())
+        );
+        h.reply(
+            modify.id,
+            200,
+            "",
+            &answer(variant, 12, "PARTIALLY_FILLED", base(variant), "9", "2"),
+        );
+        assert!(h.result(91).unwrap().is_ok());
+        assert_eq!(row(&h).amount, 9.0);
+        assert_eq!(row(&h).remaining, 7.0);
+    }
+}
+
+#[test]
+fn a_usdm_reduce_only_limit_asks_binance_to_skip_the_notional_minimum() {
+    let mut h = ready_with(Variant::UsdM, "GTC", true);
+    amend(&mut h, 91, Some(101.0), None);
+    let modify = h.take("/fapi/v1/order");
+    assert_eq!(param(&modify.url, "reduceOnly"), Some("true"));
+    // COIN-M documents no reduceOnly modify parameter.
+    let mut h = ready_with(Variant::CoinM, "GTC", true);
+    amend(&mut h, 91, Some(9001.0), None);
+    assert_eq!(param(&h.take("/dapi/v1/order").url, "reduceOnly"), None);
+}
+
+#[test]
+fn a_price_band_refusal_leaves_the_order_resting_and_says_not_changed() {
+    for variant in BOTH {
+        let mut h = ready(variant);
+        amend(&mut h, 91, Some(base(variant) * 2.0), None);
+        let modify = take_modify(&mut h, variant);
+        h.reply(
+            modify.id,
+            400,
+            "",
+            r#"{"code":-4016,"msg":"Limit price can't be higher than 110.0."}"#,
+        );
+        assert!(writes(&h).is_empty(), "{variant:?}: {:?}", writes(&h));
+        assert!(h.result(91).unwrap().is_err());
+        let error = failure(&h, 91);
+        assert_eq!(error.outcome, Some(Outcome::Rejected), "{variant:?}");
+        assert_eq!(
+            error.message,
+            format!(
+                "Your {} order was not changed: Limit price can't be higher than 110.0.",
+                symbol(variant)
+            )
+        );
+        let order = row(&h);
+        assert_eq!(order.status, OrderStatus::Open);
+        assert_eq!(order.price, base(variant));
+    }
+}
+
+#[test]
+fn an_unreadable_or_foreign_200_is_unknown_and_never_resent() {
+    for variant in BOTH {
+        let price = base(variant) + 1.0;
+        for body in [
+            "not json".to_owned(),
+            "{}".to_owned(),
+            "[]".to_owned(),
+            answer(variant, 99, "NEW", price, "7", "2"),
+            answer(variant, 12, "NEW", price, "7", "2").replace(symbol(variant), "ETHUSDT"),
+            answer(variant, 12, "NEW", price, "seven", "2"),
+            answer(variant, 12, "NEW", price, "7", "8"),
+            answer(variant, 12, "WEIRD", price, "7", "2"),
+            answer(variant, 12, "NEW", price, "7", "2")
+                .replace(&format!(r#""price":"{price}""#), r#""price":"0""#),
+            // An array is never an order row, even one whose values line up with its fields.
+            format!(r#"[12,"{}","NEW","{price}","7","2"]"#, symbol(variant)),
+            r#"{"code":-1000,"msg":"An unknown error occurred while processing the request."}"#
+                .to_owned(),
+        ] {
+            let mut h = ready(variant);
+            amend(&mut h, 91, Some(price), None);
+            let modify = take_modify(&mut h, variant);
+            h.reply(modify.id, 200, "", &body);
+            assert!(
+                h.only_reconcile_reads(),
+                "{variant:?} {body}: {:?}",
+                h.paths()
+            );
+            let error = failure(&h, 91);
+            assert_eq!(error.outcome, Some(Outcome::Unknown), "{variant:?} {body}");
+            assert!(!error.message.contains("not changed"), "{}", error.message);
+            assert!(
+                error.message.contains("Check your open orders"),
+                "{}",
+                error.message
+            );
+            assert_eq!(row(&h).price, base(variant), "{variant:?} {body}");
+            assert_eq!(row(&h).status, OrderStatus::Open);
+        }
+    }
+}
+
+#[test]
+fn no_answer_a_408_or_a_5xx_is_unknown_and_never_resent() {
+    for variant in BOTH {
+        for status in [None, Some(408), Some(500), Some(502), Some(503)] {
+            let mut h = ready(variant);
+            amend(&mut h, 91, Some(base(variant) + 1.0), None);
+            let modify = take_modify(&mut h, variant);
+            match status {
+                None => h.event(Event::HttpFailed {
+                    request: modify.id,
+                    error: "connection reset",
+                }),
+                Some(status) => h.reply(modify.id, status, "", "<html>gateway</html>"),
+            }
+            assert!(
+                h.only_reconcile_reads(),
+                "{variant:?} {status:?}: {:?}",
+                h.paths()
+            );
+            let error = failure(&h, 91);
+            assert_eq!(
+                error.outcome,
+                Some(Outcome::Unknown),
+                "{variant:?} {status:?}"
+            );
+            assert!(!error.message.contains("not changed"), "{}", error.message);
+            assert_eq!(row(&h).status, OrderStatus::Open);
+        }
+    }
+}
+
+#[test]
+fn an_answer_that_ends_the_order_says_so_and_marks_the_row() {
+    for variant in BOTH {
+        for (status, said) in [
+            ("CANCELED", "was cancelled"),
+            ("EXPIRED", "expired"),
+            ("EXPIRED_IN_MATCH", "expired"),
+            ("REJECTED", "was rejected"),
+        ] {
+            let mut h = ready(variant);
+            let price = base(variant) + 1.0;
+            amend(&mut h, 91, Some(price), None);
+            let modify = take_modify(&mut h, variant);
+            h.reply(
+                modify.id,
+                200,
+                "",
+                &answer(variant, 12, status, price, "7", "2"),
+            );
+            assert!(writes(&h).is_empty(), "{variant:?} {status}");
+            let error = failure(&h, 91);
+            assert_eq!(
+                error.message,
+                format!("Your {} order {said} instead of moving", symbol(variant)),
+                "{variant:?} {status}"
+            );
+            assert_ne!(error.outcome, Some(Outcome::Rejected), "{status}");
+            assert_ne!(error.outcome, Some(Outcome::Unknown), "{status}");
+            assert_eq!(
+                row(&h).status,
+                OrderStatus::Canceled,
+                "{variant:?} {status}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_modify_that_fills_the_order_closes_its_row() {
+    for variant in BOTH {
+        let mut h = ready(variant);
+        let price = base(variant) + 1.0;
+        amend(&mut h, 91, Some(price), None);
+        let modify = take_modify(&mut h, variant);
+        h.reply(
+            modify.id,
+            200,
+            "",
+            &answer(variant, 12, "FILLED", price, "7", "7"),
+        );
+        assert!(h.result(91).unwrap().is_ok());
+        let order = row(&h);
+        assert_eq!(order.status, OrderStatus::Closed, "{variant:?}");
+        assert_eq!(order.filled, 7.0);
+        assert_eq!(order.remaining, 0.0);
+    }
+}
+
+#[test]
+fn a_size_at_or_below_the_filled_amount_is_refused_before_sending() {
+    // Binance cancels a partly filled order modified to quantity <= executedQty.
+    for variant in BOTH {
+        for amount in [2.0, 1.0, 0.0] {
+            let mut h = ready(variant);
+            amend(&mut h, 91, None, Some(amount));
+            assert!(
+                writes(&h).is_empty(),
+                "{variant:?} {amount}: {:?}",
+                writes(&h)
+            );
+            let error = failure(&h, 91);
+            assert_eq!(
+                error.outcome,
+                Some(Outcome::NotSent),
+                "{variant:?} {amount}"
+            );
+            assert_eq!(
+                error.message,
+                format!(
+                    "Your {} order was not changed: its size must exceed the 2 already filled",
+                    symbol(variant)
+                )
+            );
+            assert_eq!(row(&h).status, OrderStatus::Open);
+        }
+    }
+}
+
+#[test]
+fn the_modify_count_limit_is_reported_and_never_falls_back_to_cancel_replace() {
+    for variant in BOTH {
+        let mut h = ready(variant);
+        amend(&mut h, 91, Some(base(variant) + 1.0), None);
+        let modify = take_modify(&mut h, variant);
+        h.reply(
+            modify.id,
+            400,
+            "",
+            &format!(
+                r#"{{"code":{},"msg":"Exceed maximum modify order limit."}}"#,
+                modify_limit_code(variant)
+            ),
+        );
+        assert!(writes(&h).is_empty(), "{variant:?}: {:?}", writes(&h));
+        let error = failure(&h, 91);
+        assert_eq!(error.outcome, Some(Outcome::Rejected));
+        assert_eq!(
+            error.message,
+            format!(
+                "Your {} order was not changed: Binance allows each order fewer than 10,000 changes. Cancel it and place a new one.",
+                symbol(variant)
+            )
+        );
+        assert_eq!(row(&h).status, OrderStatus::Open);
+    }
+}
+
+#[test]
+fn an_order_binance_no_longer_has_is_reported_as_no_longer_open() {
+    for variant in BOTH {
+        for code in [-2011, -2013] {
+            let mut h = ready(variant);
+            amend(&mut h, 91, Some(base(variant) + 1.0), None);
+            let modify = take_modify(&mut h, variant);
+            h.reply(
+                modify.id,
+                400,
+                "",
+                &format!(r#"{{"code":{code},"msg":"Order does not exist."}}"#),
+            );
+            assert!(writes(&h).is_empty());
+            let error = failure(&h, 91);
+            assert_eq!(error.outcome, Some(Outcome::Rejected));
+            assert_eq!(
+                error.message,
+                format!(
+                    "Your {} order was not changed: it is no longer open",
+                    symbol(variant)
+                ),
+                "{variant:?} {code}"
+            );
+        }
+    }
+}
+
+#[test]
+fn binance_saying_nothing_needs_changing_completes_the_amend() {
+    for variant in BOTH {
+        let mut h = ready(variant);
+        amend(&mut h, 91, Some(base(variant)), None);
+        let modify = take_modify(&mut h, variant);
+        h.reply(
+            modify.id,
+            400,
+            "",
+            &format!(
+                r#"{{"code":{},"msg":"No need to modify the order."}}"#,
+                same_order_code(variant)
+            ),
+        );
+        assert!(writes(&h).is_empty());
+        assert_eq!(
+            h.result(91),
+            Some(&Ok(r#"["12"]"#.to_owned())),
+            "{variant:?}"
+        );
+        assert_eq!(row(&h).status, OrderStatus::Open);
+    }
+}
+
+#[test]
+fn a_rate_limited_answer_never_counts_as_nothing_to_change() {
+    for variant in BOTH {
+        let mut h = ready(variant);
+        amend(&mut h, 91, Some(base(variant)), None);
+        let modify = take_modify(&mut h, variant);
+        h.reply(
+            modify.id,
+            429,
+            "",
+            &format!(
+                r#"{{"code":{},"msg":"No need to modify the order."}}"#,
+                same_order_code(variant)
+            ),
+        );
+        assert!(h.only_reconcile_reads(), "{variant:?}: {:?}", h.paths());
+        assert_eq!(
+            failure(&h, 91).outcome,
+            Some(Outcome::Unknown),
+            "{variant:?}"
+        );
+    }
+}
+
+#[test]
+fn a_post_only_refusal_says_binance_cancelled_the_order() {
+    // Binance cancels a GTX order whose new price would execute immediately.
+    for variant in BOTH {
+        let mut h = ready_with(variant, "GTX", false);
+        settle_startup_refresh(&mut h, variant);
+        amend(&mut h, 91, Some(base(variant) * 1.05), None);
+        let modify = take_modify(&mut h, variant);
+        assert_eq!(modify.method, Method::Put);
+        h.reply(
+            modify.id,
+            400,
+            "",
+            r#"{"code":-5022,"msg":"Due to the order could not be executed as maker, the Post Only order will be rejected."}"#,
+        );
+        assert!(writes(&h).is_empty());
+        let error = failure(&h, 91);
+        assert!(!error.message.contains("not changed"), "{}", error.message);
+        assert_eq!(
+            error.message,
+            format!(
+                "Your {} post-only order was cancelled: its new price would have filled immediately",
+                symbol(variant)
+            ),
+            "{variant:?}"
+        );
+        assert_ne!(error.outcome, Some(Outcome::Rejected));
+        // No row proof came back: the open-orders snapshot settles it.
+        h.requests.clear();
+        h.advance(10_001.0);
+        assert!(h.has_request("openOrders"), "{variant:?}: {:?}", h.paths());
+    }
+}
+
+#[test]
+fn a_post_only_code_on_an_ordinary_limit_is_a_plain_refusal() {
+    for variant in BOTH {
+        let mut h = ready(variant);
+        amend(&mut h, 91, Some(base(variant) + 1.0), None);
+        let modify = take_modify(&mut h, variant);
+        h.reply(
+            modify.id,
+            400,
+            "",
+            r#"{"code":-5022,"msg":"Due to the order could not be executed as maker, the Post Only order will be rejected."}"#,
+        );
+        let error = failure(&h, 91);
+        assert_eq!(error.outcome, Some(Outcome::Rejected), "{variant:?}");
+        assert!(
+            error
+                .message
+                .starts_with(&format!("Your {} order was not changed: ", symbol(variant))),
+            "{}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn a_snapshot_read_before_the_modify_landed_cannot_restore_the_old_price() {
+    for variant in BOTH {
+        let mut h = ready(variant);
+        let price = base(variant) + 1.0;
+        amend(&mut h, 91, Some(price), None);
+        let modify = take_modify(&mut h, variant);
+        h.event(Event::Command(Command::Venue {
+            command: 92,
+            action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+        }));
+        let open = if variant == Variant::CoinM {
+            "/dapi/v1/openOrders"
+        } else {
+            "/fapi/v1/openOrders"
+        };
+        let stale = h.take(open);
+        h.reply(
+            modify.id,
+            200,
+            "",
+            &answer(variant, 12, "NEW", price, "7", "2"),
+        );
+        let old = format!(
+            r#"[{{"symbol":"{}","orderId":12,"clientOrderId":"maker","price":"{}","origQty":"7","executedQty":"2","type":"LIMIT","side":"BUY","status":"PARTIALLY_FILLED","timeInForce":"GTC"}}]"#,
+            symbol(variant),
+            base(variant)
+        );
+        h.reply(stale.id, 200, "", &old);
+        let algo = if variant == Variant::CoinM {
+            "/dapi/v1/openAlgoOrders"
+        } else {
+            "/fapi/v1/openAlgoOrders"
+        };
+        if h.has_request(algo) {
+            h.respond(algo, 200, "[]");
+        }
+        assert_eq!(row(&h).price, price, "{variant:?}");
+    }
+}
+
+#[test]
+fn a_second_amend_while_a_modify_is_in_flight_is_refused_unsent() {
+    for variant in BOTH {
+        let mut h = ready(variant);
+        amend(&mut h, 91, Some(base(variant) + 1.0), None);
+        let first = take_modify(&mut h, variant);
+        amend(&mut h, 92, Some(base(variant) + 2.0), None);
+        assert!(writes(&h).is_empty(), "{variant:?}: {:?}", writes(&h));
+        assert_eq!(failure(&h, 92).outcome, Some(Outcome::NotSent));
+        h.reply(
+            first.id,
+            200,
+            "",
+            &answer(variant, 12, "NEW", base(variant) + 1.0, "7", "2"),
+        );
+        assert!(h.result(91).unwrap().is_ok());
+    }
+}
+
+#[test]
+fn stop_amends_keep_cancel_replace() {
+    // Binance modifies LIMIT orders only; a stop is an algo order.
+    let mut h = ready_with_algo(
+        Variant::UsdM,
+        r#"[{"algoId":42,"clientAlgoId":"stop","algoType":"CONDITIONAL","orderType":"STOP_MARKET","symbol":"BTCUSDT","side":"SELL","quantity":"7","algoStatus":"NEW","triggerPrice":"90","workingType":"MARK_PRICE","closePosition":false,"reduceOnly":true}]"#,
+    );
+    let stop = h
+        .engine
+        .store()
+        .orders()
+        .iter()
+        .find(|o| o.id != "12")
+        .map(|o| o.id.clone())
+        .expect("the snapshot lists the stop");
+    h.event(Event::Command(Command::AmendOrder {
+        command: 93,
+        id: stop,
+        price: Some(91.0),
+        amount: None,
+    }));
+    let cancel = h.take("/fapi/v1/algoOrder");
+    assert_eq!(cancel.method, Method::Delete);
+    assert!(!h.has_request("/fapi/v1/order"));
+}

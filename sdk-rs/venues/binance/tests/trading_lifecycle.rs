@@ -6,6 +6,9 @@ use safe_cex_engine::{Command, Event, Method};
 use safe_cex_venue_binance::Variant;
 use support::Harness;
 
+/// Spot limits still cancel, then replace; COIN-M limits modify in place (`native_modify`).
+const LIMIT_CANCEL_REPLACE: [Variant; 1] = [Variant::Spot];
+
 fn ready(variant: Variant) -> Harness {
     let spot = variant == Variant::Spot;
     let mut h = Harness::started(Options {
@@ -117,7 +120,7 @@ fn quantity(url: &str) -> Option<&str> {
 
 #[test]
 fn replacement_uses_remaining_after_snapshot_fills_and_authoritative_cancel_ack() {
-    for variant in [Variant::Spot, Variant::CoinM] {
+    for variant in LIMIT_CANCEL_REPLACE {
         let mut h = ready(variant);
         amend(&mut h, variant);
         let cancel = h.take(path(variant));
@@ -144,7 +147,7 @@ fn replacement_uses_remaining_after_snapshot_fills_and_authoritative_cancel_ack(
 }
 #[test]
 fn racing_fill_recomputes_remaining_and_closed_wins_over_late_cancel() {
-    for variant in [Variant::Spot, Variant::CoinM] {
+    for variant in LIMIT_CANCEL_REPLACE {
         for (filled, expected) in [("4", Some("3")), ("7", None)] {
             let mut h = ready(variant);
             amend(&mut h, variant);
@@ -175,7 +178,7 @@ fn racing_fill_recomputes_remaining_and_closed_wins_over_late_cancel() {
 }
 #[test]
 fn missing_rejected_mismatched_or_unknown_cancel_never_places_a_replacement() {
-    for variant in [Variant::Spot, Variant::CoinM] {
+    for variant in LIMIT_CANCEL_REPLACE {
         for body in [
             "{}".to_owned(),
             ack(variant, 999, "2", "CANCELED"),
@@ -199,7 +202,7 @@ fn missing_rejected_mismatched_or_unknown_cancel_never_places_a_replacement() {
 }
 #[test]
 fn cancel_ack_filled_is_authoritative_without_a_stream_execution() {
-    for variant in [Variant::Spot, Variant::CoinM] {
+    for variant in LIMIT_CANCEL_REPLACE {
         let mut h = ready(variant);
         amend(&mut h, variant);
         let cancel = h.take(path(variant));
@@ -318,7 +321,7 @@ fn inverse_full_close_stop_price_amend_recreates_a_zero_quantity_close_position_
 
 #[test]
 fn removed_original_order_fences_amendment_instead_of_replacing_the_original_total() {
-    for variant in [Variant::Spot, Variant::CoinM] {
+    for variant in LIMIT_CANCEL_REPLACE {
         let mut h = ready(variant);
         amend(&mut h, variant);
         let cancel = h.take(path(variant));
@@ -573,7 +576,7 @@ fn unquantified_old_spot_execution_emits_once_without_mutating_a_reused_client_o
 
 #[test]
 fn original_order_cannot_be_amended_again_while_its_replacement_post_is_in_flight() {
-    for variant in [Variant::Spot, Variant::CoinM] {
+    for variant in LIMIT_CANCEL_REPLACE {
         let mut h = ready(variant);
         amend(&mut h, variant);
         let cancel = h.take(path(variant));

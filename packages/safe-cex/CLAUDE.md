@@ -1417,7 +1417,7 @@ SDK.
   its positional TP/SL replacement answers with no order ID at all.
 - **`updateOrder` never moves a caller ID to a different native order.** A
   native amend keeps the venue order and so its client ID (Bybit `REPLACE_ORDER`,
-  OKX amend, Crypto.com, KuCoin Spot, WOO, Orderly, Paradex, BingX, Bitunix,
+  OKX amend, Binance USD-M/COIN-M limit modify, Crypto.com, KuCoin Spot, WOO, Orderly, Paradex, BingX, Bitunix,
   Coinbase). A cancel+replace path gives the replacement a GENERATED ID: reuse
   collides with venue uniqueness rules (Bybit/OKX/Bitget reject it, Binance Spot
   refuses it until the old order fills, Coinbase dedupes and returns the

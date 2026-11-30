@@ -58,6 +58,10 @@ A reduce-only or `close` order carrying a non-zero stop-loss or take-profit is r
 (`PlaceOrderOpts::reduce_only_with_attached_legs`, AGT-120). The TS reference mirrors it in
 every `placeOrder`/`placeOrders` with `reduceOnlyWithAttachedLegs`.
 
+Binance USD-M/COIN-M limit amends are one native modify, so a refused move leaves the
+order resting; PM, Spot, Options and every stop keep cancel-replace. Answer mapping and
+the modify-count limit: `sdk-rs/venues/binance/README.md` "Limit amends" (TEAL-30).
+
 Lighter placements complete only on venue proof (an `accountOrders` row or a
 failed `tx`), never on the `sendTx` ACK alone; plain limit amends are one native
 modify, completed only by its executed `tx`. A failed or unproven transaction
