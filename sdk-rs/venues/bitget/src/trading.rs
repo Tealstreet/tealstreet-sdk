@@ -167,6 +167,8 @@ const fn refused(code: i64, kind: ErrorKind) -> Row {
 pub struct Trading {
     /// minTradeUSDT by symbol. Market limits carry no value minimum.
     pub(crate) min_order_value: HashMap<String, f64>,
+    /// Published `buyLimitPriceRatio`/`sellLimitPriceRatio` by symbol; zero is unpublished.
+    pub(crate) price_limits: HashMap<String, (f64, f64)>,
     acknowledged: HashMap<String, (String, Planned)>,
     /// Commands behind the active job, each a Preflight parked with no I/O.
     queue: VecDeque<Queued>,
@@ -2746,6 +2748,12 @@ impl BitgetFutures {
                 "Bitget amendment would leave {replacement_value} USDT, below the {min_value} USDT minimum; the order is unchanged"
             ));
         }
+        if !standalone
+            && opts.kind == OrderType::Limit
+            && let Some(refusal) = self.price_limit_refusal(cx, &opts)
+        {
+            return Err(refusal);
+        }
         let mut replacement = if standalone && self.account.uta {
             vec![]
         } else {
@@ -2883,6 +2891,44 @@ impl BitgetFutures {
             job.calls = fallback;
         }
         Ok(())
+    }
+
+    /// Bitget's published limit-price band, checked before an amend sends anything (TEAL-31).
+    /// Bitget does not name the band's reference price, so a breach of any live mark, last or
+    /// index price refuses; without a published ratio or a live price nothing is guessed.
+    fn price_limit_refusal(&self, cx: &Cx<'_, Pending>, opts: &PlaceOrderOpts) -> Option<String> {
+        let price = opts.price?;
+        let (buy, sell) = self.trading.price_limits.get(&opts.symbol).copied()?;
+        let ticker = cx.store.ticker(&opts.symbol)?;
+        let references = [ticker.mark, ticker.last, ticker.index]
+            .into_iter()
+            .filter(|reference| reference.is_finite() && *reference > 0.0);
+        let (direction, ratio, limit) = match opts.side {
+            OrderSide::Buy if buy > 0.0 => (
+                "above",
+                buy,
+                references.map(|r| r * (1.0 + buy)).reduce(f64::min)?,
+            ),
+            OrderSide::Sell if sell > 0.0 && sell < 1.0 => (
+                "below",
+                sell,
+                references.map(|r| r * (1.0 - sell)).reduce(f64::max)?,
+            ),
+            _ => return None,
+        };
+        let breached = match opts.side {
+            OrderSide::Buy => price > limit,
+            OrderSide::Sell => price < limit,
+        };
+        breached.then(|| {
+            format!(
+                "Your {} order was not changed: Bitget refuses a {} limit {direction} {} ({}% from the current price)",
+                opts.symbol,
+                if opts.side == OrderSide::Buy { "buy" } else { "sell" },
+                num::format(num::adjust(limit, 1e-8)),
+                num::format(num::adjust(ratio * 100.0, 1e-6)),
+            )
+        })
     }
 
     /// One call's DATA, validated as this Plan's exact delivery before decode.
@@ -3181,6 +3227,9 @@ impl BitgetFutures {
         if error.is_some()
             && request.call.is_amend()
             && explicit_rejection
+            && parsed
+                .as_ref()
+                .is_ok_and(|reply| reply.code.0.is_some_and(modify_refusal_allows_replacement))
             && let Some(fallback) = job.fallback.take()
         {
             let message = error.clone().unwrap_or_default();
@@ -3555,9 +3604,18 @@ impl BitgetFutures {
             }
             let native_unchanged = !uncertain
                 && explicit_rejection
-                && matches!(request.call.effect, Effect::ProtectiveAmend { .. });
+                && matches!(
+                    request.call.effect,
+                    Effect::ProtectiveAmend { .. } | Effect::Amend { .. }
+                );
             if native_unchanged {
-                message.push_str("; your stop is unchanged");
+                message = match &request.call.effect {
+                    Effect::Amend { .. } => format!(
+                        "Your {} order was not changed: {message}",
+                        request.call.payload.symbol.as_deref().unwrap_or_default()
+                    ),
+                    _ => format!("{message}; your stop is unchanged"),
+                };
             }
             let (_, _, native_unknown) =
                 self.record_once(cx, &request, native, answer, &message, &mut recorded);
@@ -4611,6 +4669,13 @@ impl Payload {
 
 fn leverage_limit(value: f64, fallback: f64) -> f64 {
     if value == 0.0 { fallback } else { value }
+}
+
+/// Only 40922 ("Only work order modifications are allowed": not a `live` limit) says nothing
+/// against a fresh placement; any other refusal would refuse the replacement too, means the
+/// order is gone, or is unknown, so the order stays untouched (TEAL-31, README).
+fn modify_refusal_allows_replacement(code: f64) -> bool {
+    code == 40922.0
 }
 
 /// Refused before any request was sent.

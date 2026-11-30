@@ -7,6 +7,9 @@ use serde_json::{Value, json};
 use support::*;
 
 const REJECTED: &str = r#"{"code":"40017","msg":"native refusal","data":null}"#;
+/// The one modify refusal that releases cancel/replace (TEAL-31).
+const NOT_LIVE: &str =
+    r#"{"code":"40922","msg":"Only work order modifications are allowed","data":null}"#;
 
 fn ready(uta: bool) -> Harness {
     if !uta {
@@ -122,10 +125,14 @@ fn stopped(h: &Harness) {
 }
 
 fn pending_terminal_kind(h: &Harness) {
+    pending_terminal_kind_coded(h, "40017");
+}
+
+fn pending_terminal_kind_coded(h: &Harness, code: &str) {
     stopped(h);
     assert_eq!(h.failures[0].kind, Some(ErrorKind::Rejected));
     assert_eq!(h.failures[0].outcome, None);
-    assert_eq!(h.failures[0].venue_code.as_deref(), Some("40017"));
+    assert_eq!(h.failures[0].venue_code.as_deref(), Some(code));
 }
 
 fn row_refusal(h: &mut Harness, r: HttpRequest, body: &Value, uta: bool) {
@@ -290,10 +297,10 @@ fn amend_fallback(h: &mut Harness, amount: f64) {
     assert_eq!(body["newSize"], amount.to_string());
     assert_eq!(body["newPrice"], "95");
     assert_ne!(body["newClientOid"], "caller");
-    h.reply(r.id, 200, REJECTED);
+    h.reply(r.id, 200, NOT_LIVE);
     assert!(
         h.done.is_empty(),
-        "native refusal must release cancel/replace fallback"
+        "a 40922 modify refusal must release cancel/replace fallback"
     );
 }
 
@@ -423,7 +430,8 @@ fn classic_amend_fallback_replacement_envelope_refusal_continues_to_later_lots()
     h.reply(first.id, 200, REJECTED);
     let (last, body) = take_write(&mut h, "/batch-place-order");
     accepted(&mut h, last, &body);
-    pending_terminal_kind(&h);
+    // The plan's first recorded refusal, the modify's 40922, supplies the code.
+    pending_terminal_kind_coded(&h, "40922");
     assert_eq!(
         h.failures[0]
             .partial
@@ -557,7 +565,7 @@ fn amend_fallback_sends_each_below_minimum_value_lot_after_cancel() {
     let (amend, body) = take_write(&mut h, "/modify-order");
     assert_eq!(body["newSize"], "6");
     assert_eq!(body["newPrice"], "1");
-    h.reply(amend.id, 200, REJECTED);
+    h.reply(amend.id, 200, NOT_LIVE);
     cancel_ack(&mut h);
     let (replace, body) = take_write(&mut h, "/batch-place-order");
     let rows = body["orderList"].as_array().expect("replacement lots");
@@ -868,7 +876,7 @@ fn unknown_amend_leg(cancel: bool, replacement: bool) {
         });
         let (r, body) = take_write(&mut h, "/modify-order");
         if cancel {
-            h.reply(r.id, 200, REJECTED);
+            h.reply(r.id, 200, NOT_LIVE);
             let (r, _) = take_write(&mut h, "/batch-cancel-orders");
             h.reply(r.id, 200, r#"{"code":"00000","data":{}}"#);
             unknown_pin(&h, &[], "1");

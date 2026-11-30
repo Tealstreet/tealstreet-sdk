@@ -647,7 +647,7 @@ fn rejected_amend_falls_back_but_cancel_failure_prevents_replacement() {
     h.respond(
         "/modify-order",
         200,
-        r#"{"code":"40017","msg":"cannot modify","data":null}"#,
+        r#"{"code":"40922","msg":"Only work order modifications are allowed","data":null}"#,
     );
     let (request, _) = body(&mut h, "/batch-cancel-orders");
     h.reply(request,200,r#"{"code":"00000","data":{"successList":[],"failureList":[{"orderId":"1","errorMsg":"cancel failed"}]}}"#);
@@ -1375,7 +1375,7 @@ fn native_amend_receipt_excludes_unused_fallback_replacement() {
     h.reply(
         request.id,
         200,
-        r#"{"code":"40017","msg":"cannot modify","data":null}"#,
+        r#"{"code":"40922","msg":"Only work order modifications are allowed","data":null}"#,
     );
     let cancel = h.take("/batch-cancel-orders");
     h.reply(cancel.id,200,r#"{"code":"00000","data":{"successList":[],"failureList":[{"orderId":"1","errorMsg":"cancel failed"}]}}"#);
@@ -1755,7 +1755,7 @@ fn a_replacement_refused_after_the_cancel_says_the_order_is_gone() {
     h.respond(
         "/modify-order",
         200,
-        r#"{"code":"40017","msg":"cannot modify","data":null}"#,
+        r#"{"code":"40922","msg":"Only work order modifications are allowed","data":null}"#,
     );
     let (request, _) = body(&mut h, "/batch-cancel-orders");
     h.reply(
@@ -1802,7 +1802,7 @@ fn an_amend_finding_its_order_gone_does_not_place_the_replacement() {
     h.respond(
         "/modify-order",
         200,
-        r#"{"code":"40017","msg":"cannot modify","data":null}"#,
+        r#"{"code":"40922","msg":"Only work order modifications are allowed","data":null}"#,
     );
     let (request, _) = body(&mut h, "/batch-cancel-orders");
     h.reply(

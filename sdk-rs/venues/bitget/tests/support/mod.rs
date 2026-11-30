@@ -81,7 +81,10 @@ impl Harness {
         h
     }
     pub fn load_public(&mut self) {
-        self.respond("/contracts", 200, CONTRACTS);
+        self.load_public_with(CONTRACTS);
+    }
+    pub fn load_public_with(&mut self, contracts: &str) {
+        self.respond("/contracts", 200, contracts);
         self.respond("/tickers", 200, TICKERS);
         for (socket, _) in self.sockets.clone() {
             self.event(Event::WsOpened { socket });
@@ -213,17 +216,23 @@ pub const OPEN_ORDER: &str = r#"{"code":"00000","data":{"entrustedList":[{"order
 
 impl Harness {
     pub fn private_started() -> Self {
+        Self::private_started_with(CONTRACTS)
+    }
+    pub fn private_started_with(contracts: &str) -> Self {
         let mut h = Self::started(Options {
             key: Some("key".into()),
             secret: Some("secret".into()),
             passphrase: Some("pass".into()),
             ..Options::default()
         });
-        h.load_public();
+        h.load_public_with(contracts);
         h
     }
     pub fn classic() -> Self {
-        let mut h = Self::private_started();
+        Self::classic_with(CONTRACTS)
+    }
+    pub fn classic_with(contracts: &str) -> Self {
+        let mut h = Self::private_started_with(contracts);
         h.respond(
             "/account/settings",
             200,
