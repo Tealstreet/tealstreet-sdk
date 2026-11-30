@@ -165,7 +165,8 @@ trait AnyEngine {
         Err(safe_cex_engine::request_context::Error::Revoked)
     }
     fn capabilities(&self) -> safe_cex_engine::Capabilities;
-    /// The venue's `order_minimum` (`Engine::order_minimum`).
+    /// The venue's `order_minimum` (`Engine::order_minimum`), read by the algo store projection.
+    #[cfg(feature = "algos")]
     fn order_minimum(
         &self,
         market: &safe_cex_engine::model::Market,
@@ -344,6 +345,7 @@ impl<V: Venue> AnyEngine for Engine<V> {
     fn capabilities(&self) -> safe_cex_engine::Capabilities {
         Engine::capabilities(self)
     }
+    #[cfg(feature = "algos")]
     fn order_minimum(
         &self,
         market: &safe_cex_engine::model::Market,
