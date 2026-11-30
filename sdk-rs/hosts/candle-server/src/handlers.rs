@@ -575,25 +575,30 @@ async fn fetch_once(
     }
 }
 
-/// Candle requests in flight by their exact parameters.
-#[derive(Default)]
-pub struct InFlight(RefCell<HashMap<String, Vec<oneshot::Sender<Reply>>>>);
+/// Work in flight by key: candle requests by their exact parameters, venue reads by range.
+pub struct InFlight<T>(RefCell<HashMap<String, Vec<oneshot::Sender<T>>>>);
+
+impl<T> Default for InFlight<T> {
+    fn default() -> Self {
+        Self(RefCell::default())
+    }
+}
 
 /// Drops the entry if its request never answered, so its waiters ask for themselves.
-struct Leading<'a> {
-    in_flight: &'a InFlight,
+struct Leading<'a, T> {
+    in_flight: &'a InFlight<T>,
     key: String,
 }
 
-impl Drop for Leading<'_> {
+impl<T> Drop for Leading<'_, T> {
     fn drop(&mut self) {
         self.in_flight.0.borrow_mut().remove(&self.key);
     }
 }
 
-impl InFlight {
+impl<T: Clone> InFlight<T> {
     /// The first request for `key` runs `fetch`; identical ones arriving meanwhile get its reply.
-    async fn share<F: Future<Output = Reply>>(&self, key: String, fetch: impl Fn() -> F) -> Reply {
+    pub async fn share<F: Future<Output = T>>(&self, key: String, fetch: impl Fn() -> F) -> T {
         let waiting = {
             let mut in_flight = self.0.borrow_mut();
             match in_flight.get_mut(&key) {
@@ -627,7 +632,8 @@ impl InFlight {
     }
 }
 
-/// Identical requests in flight share the first one's answer: one venue read, not one per page.
+/// Identical requests in flight share the first one's answer; their venue reads are
+/// shared again by aligned range in [`crate::upstream::UpstreamReads`].
 pub async fn candles(app: &App, query: &Query) -> Reply {
     let request = match parse_candle_request(query) {
         Ok(request) => request,

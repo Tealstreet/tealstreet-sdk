@@ -45,7 +45,7 @@ pub struct App {
     pub redis: health::RedisHealth,
     pub started: std::time::Instant,
     /// Identical candle requests in flight, each waiting on the first's answer.
-    pub candles_in_flight: handlers::InFlight,
+    pub candles_in_flight: handlers::InFlight<Reply>,
     /// Venue candle reads, shared by the owner's aligned range.
     pub upstream_reads: Rc<upstream::UpstreamReads>,
 }
