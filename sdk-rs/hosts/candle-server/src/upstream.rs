@@ -32,10 +32,16 @@ impl Range {
         })
     }
 
-    /// A limit covering every bar cannot change what the venue returns, so its
-    /// exact value (which differs per client) does not tell reads apart.
+    /// Whether the limit covers every bar. Its exact value differs per client
+    /// and then changes only how many real bars before `from` a venue adds
+    /// (Bybit reads the newest `limit` up to `to`), so it does not tell reads apart.
     fn complete(&self) -> bool {
         self.limit >= calendar::chart_candles_in_range(&self.interval, self.from, self.to)
+    }
+
+    /// Whether `to`'s bar had closed by `now_ms`: `now_ms` falls in a later bar.
+    fn closed_at(&self, now_ms: f64) -> bool {
+        calendar::chart_candles_in_range(&self.interval, self.to, now_ms) > 1.
     }
 }
 
@@ -88,7 +94,14 @@ impl UpstreamReads {
         } else {
             range.limit.to_string()
         };
-        let key = format!("{held_key}|{}|{}|{limit}", range.from, range.to);
+        // A reader past the close of `to`'s bar persists what it gets as that
+        // bar's final values, so it never joins a read that started before the close.
+        let phase = if range.closed_at(now_ms) {
+            "closed"
+        } else {
+            "forming"
+        };
+        let key = format!("{held_key}|{}|{}|{limit}|{phase}", range.from, range.to);
         self.in_flight
             .share(key, || async {
                 let result = fetch().await;

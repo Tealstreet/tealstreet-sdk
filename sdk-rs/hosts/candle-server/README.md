@@ -42,15 +42,23 @@ a further cold start answers 503, so a caller cycling exchanges cannot
 amplify venue market loads. Per-IP rate limiting belongs to the edge.
 
 Venue candle reads are shared by the owner's bar-aligned range
-(`src/upstream.rs`), not by the caller's millisecond `from`/`to`. At a candle
-boundary every chart then asks the venue once. A read whose limit covers its
-range shares with any read of the same range in flight. If it ends in the
-forming bar and returned it, it also answers later reads ending in that bar,
-trimmed to their range, for `FORMING_HOLD_MS` (3 s) or until the bar closes,
-whichever is sooner. A closed bar is never served from that hold, and a
-truncated, failed or forming-bar-less read is never held. Calendar intervals
-share in flight only. The caller still bypasses this server for account-scoped
-candles (testnet, demo, Brazil).
+(`src/upstream.rs`), not by the caller's millisecond `from`/`to`, so at a candle
+boundary every chart asks the venue once.
+
+- A read whose limit covers its range shares with any read of the same range in
+  flight. A different covering limit only changes how many real bars before
+  `from` a venue adds (Bybit reads the newest `limit` up to `to`).
+- A reader past the close of the range's last bar never joins a read that
+  started before that close: its cache persists what it gets as the closed bar.
+- A read that ends in the forming bar and returned it also answers later reads
+  ending in that bar, trimmed to their range, for `FORMING_HOLD_MS` (3 s) or
+  until the bar closes, whichever is sooner. A closed bar is never served from
+  that hold.
+- Truncated, failed and forming-bar-less reads are never held. Calendar
+  intervals share in flight only.
+
+The caller still bypasses this server for account-scoped candles (testnet, demo,
+Brazil).
 
 The first request for a venue waits for its catalogue, at most 30 s, and stops
 waiting at the first failed or empty read while the engine retries behind it.
