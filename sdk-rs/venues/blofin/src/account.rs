@@ -151,6 +151,9 @@ pub(crate) struct Account {
     fill_order: VecDeque<String>,
     terminal: HashSet<String>,
     terminal_order: VecDeque<String>,
+    /// Reduce-only orders first seen live while their symbol held a position: their
+    /// cancel is housekeeping, never a refusal.
+    held_at_open: HashSet<String>,
     tick: Option<TimerId>,
     debounce: Option<TimerId>,
     retry: Option<(TimerId, u32)>,
@@ -1005,6 +1008,7 @@ impl Blofin {
                 filled_in_placement_units: Some(o.filled_size.0),
                 // The venue accepts a reduce-only with no position, then cancels it silently.
                 reject_reason: (o.state == "canceled"
+                    && o.cancel_source != "user_canceled"
                     && o.reduce_only.0
                     && o.filled_size.0 == 0.0
                     && !cx.store.positions().iter().any(|p| p.symbol == m.symbol))
@@ -2145,8 +2149,23 @@ impl Blofin {
                                 let first_terminal = !self.account.terminal.contains(&order.id);
                                 self.account.remember_terminal(&order.id);
                                 self.account.sources.remove(&order.id);
-                                let reject =
-                                    order.extra.as_ref().and_then(|extra| extra.reject_reason);
+                                let held = self.account.held_at_open.remove(&order.id);
+                                // BloFin accepts a reduce-only order with nothing to reduce and then
+                                // cancels it without a word. It is a refusal only on this evidence: not
+                                // the user's cancel, nothing held when it opened, and cancelled within
+                                // the window of valid, ordered timestamps (not a long-rested close).
+                                let reject = order
+                                    .extra
+                                    .as_ref()
+                                    .and_then(|extra| extra.reject_reason)
+                                    .filter(|&reason| {
+                                        reason != RejectReason::ReduceOnly
+                                            || (!held
+                                                && created.0 > 0.0
+                                                && updated.0 >= created.0
+                                                && updated.0 - created.0
+                                                    <= REDUCE_ONLY_REFUSAL_WINDOW_MS)
+                                    });
                                 if !cx
                                     .store
                                     .order(&order.id)
@@ -2162,13 +2181,7 @@ impl Blofin {
                                                 .reject_reason = Some(reason);
                                         }
                                     });
-                                    // BloFin accepts a reduce-only order with nothing to reduce and then
-                                    // cancels it without a word; say so, unless it had long rested (a close
-                                    // order outliving its position is housekeeping, not a refusal).
-                                    if first_terminal
-                                        && reject == Some(RejectReason::ReduceOnly)
-                                        && updated.0 - created.0 <= REDUCE_ONLY_REFUSAL_WINDOW_MS
-                                    {
+                                    if first_terminal && reject == Some(RejectReason::ReduceOnly) {
                                         cx.notice_error(
                                             Level::Error,
                                             code::ORDER_REJECTED,
@@ -2208,6 +2221,15 @@ impl Blofin {
                                     self.account.execution_progress(&order.id, 0.0, Some(0.0));
                                 }
                                 self.account.observe_live_order(&order.id);
+                            }
+                            if order.reduce_only
+                                && cx
+                                    .store
+                                    .positions()
+                                    .iter()
+                                    .any(|p| p.symbol == order.symbol && p.contracts > 0.0)
+                            {
+                                self.account.held_at_open.insert(order.id.clone());
                             }
                             self.account
                                 .sources

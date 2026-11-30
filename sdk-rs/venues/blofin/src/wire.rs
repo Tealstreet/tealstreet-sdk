@@ -264,6 +264,9 @@ pub struct OrderRow<'a> {
     pub order_type: Str<'a>,
     #[serde(borrow, default)]
     pub state: Str<'a>,
+    /// `user_canceled` for a user's cancel (BloFin documents no other values).
+    #[serde(borrow, default, deserialize_with = "nullable_text")]
+    pub cancel_source: Str<'a>,
     #[serde(borrow, default)]
     pub side: Str<'a>,
     #[serde(borrow, default)]

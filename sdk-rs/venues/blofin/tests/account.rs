@@ -2825,7 +2825,64 @@ fn a_reduce_only_order_cancelled_long_after_it_rested_stays_quiet() {
     assert_eq!(order.status, OrderStatus::Canceled);
     assert_eq!(
         order.extra.as_ref().and_then(|extra| extra.reject_reason),
-        Some(RejectReason::ReduceOnly)
+        None::<RejectReason>
     );
     assert!(rejections(&mut h).is_empty());
+}
+
+/// Cancels that are not evidence of a refusal: no reason is kept and nothing is said.
+fn assert_quiet_cancel(h: &mut Harness, id: &str) {
+    use safe_cex_engine::model::OrderStatus;
+    let order = h.e.store().order(id).unwrap();
+    assert_eq!(order.status, OrderStatus::Canceled, "{id}");
+    assert_eq!(
+        order.extra.as_ref().and_then(|extra| extra.reject_reason),
+        None,
+        "{id}"
+    );
+    assert!(rejections(h).is_empty(), "{id}");
+}
+
+// The trader's own cancel within the window is not a refusal.
+#[test]
+fn a_reduce_only_order_the_user_cancels_on_arrival_stays_quiet() {
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("603", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("603", "canceled", 1_000, 1_040).replace(
+        r#""state":"canceled""#,
+        r#""state":"canceled","cancelSource":"user_canceled""#,
+    ));
+    assert_quiet_cancel(&mut h, "603");
+}
+
+// Missing or reversed times cannot place the cancel inside the arrival window.
+#[test]
+fn a_reduce_only_cancel_without_ordered_times_stays_quiet() {
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("604", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("604", "canceled", 1_000, 1_000).replace(r#","updateTime":"1000""#, ""));
+    assert_quiet_cancel(&mut h, "604");
+    h.ws(&reduce_only_event("605", "live", 2_000, 2_000));
+    h.ws(&reduce_only_event("605", "canceled", 2_000, 1_000));
+    assert_quiet_cancel(&mut h, "605");
+    h.ws(&reduce_only_event("606", "live", 0, 0));
+    h.ws(&reduce_only_event("606", "canceled", 0, 0)
+        .replace(r#","createTime":"0","updateTime":"0""#, ""));
+    assert_quiet_cancel(&mut h, "606");
+}
+
+// A close order placed while a position was open had something to reduce: when another
+// order flattens the position and BloFin cancels it moments later, that is housekeeping.
+#[test]
+fn a_reduce_only_order_opened_against_a_position_stays_quiet_when_it_closes() {
+    let mut h = flat_harness();
+    h.ws(&format!(
+        r#"{{"arg":{{"channel":"positions"}},"data":[{POSITION}]}}"#
+    ));
+    assert!(!h.e.store().positions().is_empty());
+    h.ws(&reduce_only_event("607", "live", 1_000, 1_000));
+    h.ws(r#"{"arg":{"channel":"positions"},"data":[]}"#);
+    assert!(h.e.store().positions().is_empty());
+    h.ws(&reduce_only_event("607", "canceled", 1_000, 1_040));
+    assert_quiet_cancel(&mut h, "607");
 }

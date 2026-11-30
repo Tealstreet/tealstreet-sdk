@@ -4269,7 +4269,11 @@ fn a_reduce_only_text_under_an_unlisted_code_stays_unknown() {
     );
     let error = failure(&a);
     assert_ne!(error.message, REDUCE_ONLY_REFUSED);
-    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown), "{error:?}");
+    assert_eq!(
+        error.outcome,
+        Some(safe_cex_engine::Outcome::Unknown),
+        "{error:?}"
+    );
 }
 
 #[test]
