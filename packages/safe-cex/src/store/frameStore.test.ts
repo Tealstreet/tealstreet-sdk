@@ -415,6 +415,20 @@ describe('orders read covers', () => {
     store.ingest(scxf(10_000, [noOrders, ...ordersRead(7_000)]));
     store.reset();
     expect(store.ordersReadCover('BTCUSDT')).toBeUndefined();
+    // A fresh stamp after reset must not revive the old cover beside empty orders.
+    store.ingest(scxf(10_000, []));
+    expect(store.orders).toEqual([]);
+    expect(store.ordersReadCover('BTCUSDT')).toBeUndefined();
+  });
+
+  it('forgets the old source clock on reset', () => {
+    const store = new FrameStore();
+    at(10_000);
+    store.ingest(scxf(10_000, [noOrders, ...ordersRead(7_000)]), { snapshot: true });
+    store.reset();
+    // Covers from an unstamped frame cannot borrow the previous source's offset.
+    store.ingest(scxf(0, [noOrders, ...ordersRead(8_000)]), { snapshot: true });
+    expect(store.ordersReadCover('BTCUSDT')).toBeUndefined();
   });
 
   it('never adopts covers beside ORDERS that failed to decode', () => {
