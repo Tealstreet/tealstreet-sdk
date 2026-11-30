@@ -157,8 +157,11 @@ test('the bot workflow measures master Rust runs, pushes only changed caps and d
   ]);
   assert.doesNotMatch(workflow, /gh workflow run/, 'dispatched runs are shadowed by the queued PR runs');
   assert.match(workflow, /if: env\.PUSHED == 'true'/);
-  // Caps identical to the bot branch push nothing, so an open PR's head and checks stay put.
-  assert.match(workflow, /cmp -s "\$RUNNER_TEMP\/bot-wasm-caps\.json" sdk-rs\/harness\/wasm-caps\.json[\s\S]*exit 0[\s\S]*git push/);
+  // Only a bot head equal to current master plus these caps skips the push, so an open PR's
+  // head stays put; matching caps on a stale master base still repush (#3737 conflicted).
+  assert.match(workflow, /BOT_TREE=\$\(git rev-parse 'FETCH_HEAD\^\{tree\}'\)/);
+  assert.match(workflow, /git commit [\s\S]*\[ "\$\(git rev-parse 'HEAD\^\{tree\}'\)" = "\$\{BOT_TREE:-\}" \][\s\S]*exit 0[\s\S]*git push/);
+  assert.doesNotMatch(workflow, /cmp -s/);
   assert.match(workflow, /permissions:\n\s+contents: write\n(\s+#[^\n]*\n)?\s+actions: write\n\n/);
   assert.doesNotMatch(workflow, /secrets\./, 'GITHUB_TOKEN only');
   for (const [, action] of workflow.matchAll(/uses: ([^@\s]+)@/g)) assert.match(action, /^actions\//, 'GitHub-owned actions only');
