@@ -6,6 +6,7 @@
  * - Exit key messages
  * - Raw mode stdin management
  * - Alternate screen buffer
+ * - Scrolling a frame taller than the terminal (the alt screen has no scrollback)
  * - Cleanup and readline restoration
  */
 import { terminalText } from '../console-glyphs';
@@ -22,6 +23,60 @@ export const ENTER_ALT_SCREEN = '\x1b[?1049h';
 export const EXIT_ALT_SCREEN = '\x1b[?1049l';
 export const CURSOR_HOME = '\x1b[H';
 export const CLEAR_SCREEN = '\x1b[2J';
+
+// Keys that scroll a frame taller than the terminal (TEAL-53). Most Linux
+// terminals also send Up/Down for the mouse wheel inside the alternate screen.
+const SCROLL_KEYS: Record<string, 'up' | 'down' | 'pageUp' | 'pageDown' | 'home' | 'end'> = {
+  '\x1b[A': 'up',
+  '\x1bOA': 'up',
+  '\x1b[B': 'down',
+  '\x1bOB': 'down',
+  '\x1b[5~': 'pageUp',
+  '\x1b[6~': 'pageDown',
+  '\x1b[H': 'home',
+  '\x1bOH': 'home',
+  '\x1b[1~': 'home',
+  '\x1b[F': 'end',
+  '\x1bOF': 'end',
+  '\x1b[4~': 'end',
+};
+
+const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
+
+/** Terminal rows a logical line occupies once wrapped at `cols` (at least 1). */
+const visualRows = (line: string, cols: number): number =>
+  Math.max(1, Math.ceil(line.replace(ANSI_RE, '').length / Math.max(1, cols)));
+
+/**
+ * The visible part of `content` for a `rows` x `cols` screen, scrolled to
+ * `offset` lines (pure, exported for tests). When everything fits it is returned
+ * unchanged with offset 0. Otherwise one row is kept for a dimmed hint naming
+ * the visible line range and the scroll keys, and `offset` is clamped so the
+ * last line can be reached but never scrolled past.
+ */
+export function viewportFrame(
+  content: string,
+  rows: number,
+  cols: number,
+  offset: number,
+): { frame: string; offset: number; overflow: boolean } {
+  const lines = content.replace(/\n+$/, '').split('\n');
+  const heights = lines.map((line) => visualRows(line, cols));
+  const total = heights.reduce((sum, h) => sum + h, 0);
+  if (total <= rows || rows < 2) return { frame: lines.join('\n'), offset: 0, overflow: false };
+  const body = rows - 1;
+  // Smallest offset from which the remaining lines fit the body: scrolling
+  // further would only leave blank rows.
+  let maxOffset = lines.length;
+  for (let used = 0; maxOffset > 0 && used + heights[maxOffset - 1] <= body; maxOffset--) {
+    used += heights[maxOffset - 1];
+  }
+  const start = Math.min(Math.max(0, offset), Math.min(maxOffset, lines.length - 1));
+  let end = start;
+  for (let used = 0; end < lines.length && used + heights[end] <= body; end++) used += heights[end];
+  const hint = `\x1b[2m-- lines ${start + 1}-${end} of ${lines.length}  Up/Down PgUp/PgDn Home/End --\x1b[0m`;
+  return { frame: [...lines.slice(start, Math.max(end, start + 1)), hint].join('\n'), offset: start, overflow: true };
+}
 
 /**
  * Execution mode determines which exit keys are active
@@ -75,6 +130,8 @@ export class WatchMode {
   private _isActive = false;
   private onRawKey: ((data: Buffer) => void) | null = null;
   private exitResolvers: Array<() => void> = [];
+  private scrollOffset = 0;
+  private lastContent: string | null = null;
 
   constructor(config: WatchModeConfig) {
     this.config = {
@@ -82,6 +139,9 @@ export class WatchMode {
       onCleanup: () => {},
       ...config,
     };
+    // Redirected output keeps plain, scrollable text: never switch a pipe or a
+    // file to the alternate screen.
+    if (!process.stdout.isTTY) this.config.useAltScreen = false;
   }
 
   /**
@@ -148,10 +208,18 @@ export class WatchMode {
       process.stdout.write(ENTER_ALT_SCREEN);
     }
 
-    // Set up raw key handler
+    this.scrollOffset = 0;
+    this.lastContent = null;
+
+    // Set up raw key handler. Arrow and paging keys arrive as escape sequences
+    // starting with the ESC byte, so only a lone ESC byte counts as Escape.
     this.onRawKey = (data: Buffer) => {
-      const key = data[0];
-      if (this.isExitKey(key)) {
+      const scroll = SCROLL_KEYS[data.toString('latin1')];
+      if (scroll) {
+        this.scroll(scroll);
+        return;
+      }
+      if (data.length === 1 && this.isExitKey(data[0])) {
         this.exit();
       }
     };
@@ -219,15 +287,40 @@ export class WatchMode {
   }
 
   /**
-   * Render content to the screen (handles alt screen cursor positioning)
+   * Render content to the screen (handles alt screen cursor positioning). On the
+   * alt screen a frame taller than the terminal shows a scrollable window onto
+   * it; the scroll position is kept across the view's periodic re-renders.
    */
   render(content: string): void {
     if (!this._isActive) return;
     if (this.config.useAltScreen) {
-      process.stdout.write(CURSOR_HOME + CLEAR_SCREEN + terminalText(content));
+      this.lastContent = content;
+      const { frame, offset } = viewportFrame(
+        content,
+        process.stdout.rows || 24,
+        process.stdout.columns || 80,
+        this.scrollOffset,
+      );
+      this.scrollOffset = offset;
+      process.stdout.write(CURSOR_HOME + CLEAR_SCREEN + terminalText(frame));
     } else {
       process.stdout.write(terminalText(content));
     }
+  }
+
+  /** Scroll the last rendered frame and redraw it at once. */
+  private scroll(direction: 'up' | 'down' | 'pageUp' | 'pageDown' | 'home' | 'end'): void {
+    if (!this._isActive || this.lastContent === null || !this.config.useAltScreen) return;
+    const page = Math.max(1, (process.stdout.rows || 24) - 2);
+    const step = { up: -1, down: 1, pageUp: -page, pageDown: page, home: -Infinity, end: Infinity }[direction];
+    const next = this.scrollOffset + step;
+    this.scrollOffset = Number.isFinite(next) ? next : next < 0 ? 0 : Number.MAX_SAFE_INTEGER;
+    this.render(this.lastContent);
+  }
+
+  /** Current scroll offset in lines (for tests). */
+  get offset(): number {
+    return this.scrollOffset;
   }
 
   /**

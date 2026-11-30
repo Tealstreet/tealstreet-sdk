@@ -62,7 +62,7 @@ Where each stream goes:
   Everything else prints **above** the prompt (readline-aware, so async output
   never shreds what you're mid-typing).
 - `console.warn / error` → log file + printed above the prompt, and the latest
-  one is mirrored on the [top status bar](#status-bar--footer). The terminal
+  one is mirrored on the [alert bar](#status-bar--footer). The terminal
   line always carries the cause: an error's message, a venue envelope's
   `retMsg`/`ret_msg`/`msg` (also inside a proxied `raw_response`), else its
   code or kind, else the body serialized to 300 characters. The full body is
@@ -127,16 +127,15 @@ Changing login clears the old status and watch messages, stops its redraws and
 loads the new user's footer settings. Late exchange events, command output and
 webhook replies from the previous session are discarded.
 
-Two pinned single-line surfaces frame the scrolling output, both reserved via
-one shared ANSI scroll region (so they never fight each other or corrupt the
-prompt):
+Two pinned single-line surfaces sit at the bottom of the screen, under the
+scrolling output, both reserved via one shared ANSI scroll region (so they
+never fight each other or corrupt the prompt):
 
-- **Top alert bar — transient.** Mirrors the latest _notable_ event
+- **Alert bar — transient.** Mirrors the latest _notable_ event
   (warn / error / critical) with category colour, then dims a few seconds after
   it lands so it stays glanceable without nagging. Routine info / operational
   lines never appear here (they'd flicker it), so a real error still surfaces
-  even if the scrollback has moved on. A dimmed divider separates it from the
-  content once an alert has fired.
+  even if the scrollback has moved on. It sits directly above the footer.
 - **Bottom footer — always-on** (opt out with `footer off`). A customizable,
   glanceable status line: connection, account, symbol, balance, PnL, clock,
   CLI version, literal text, and custom-script segments. Arrange it with the
@@ -145,7 +144,26 @@ prompt):
   above it.
 
 Both **no-op on a non-TTY** (pipes / CI) and suspend/resume cleanly around
-watch-mode alt-screen. Source: `apps/cli/src/scroll-region.ts` (the single
+watch-mode alt-screen.
+
+### Scrollback {#scrollback}
+
+Everything the REPL prints stays in your terminal's own scrollback: scroll up
+with the mouse wheel or your terminal's keys (Shift+PgUp in most Linux
+terminals) to read earlier output, including the top of anything taller than
+the window. The scroll region always starts at the top row, which is what
+xterm, gnome-terminal and other VTE terminals, Konsole and iTerm2 need to keep
+scrolled-off lines.
+
+**Inside tmux or GNU screen the alert bar and footer are hidden.** Those
+multiplexers keep history only for a full-screen region, so pinning anything
+would discard your output; alerts still print in the scrollback. Set
+`TEALSTREET_PINNED_SURFACES=on` to show them anyway, or `=off` to hide them in
+any terminal. Older versions pinned the alert bar to the top two rows, which
+made Linux terminals drop every scrolled-off line.
+
+Redirected output (`| less`, `> file`) is always plain text: no pinned
+surfaces, no alternate screen. Source: `apps/cli/src/scroll-region.ts` (the single
 region owner), `status-line.ts`, `footer.ts`, `footer-segments.ts`.
 
 Order and position sizes (`o`, `ps`, `p`, the prompt, charts, and the footer
@@ -233,6 +251,15 @@ Live, full-screen views that refresh every **1000 ms**.
 | One-shot CLI | `Ctrl+C`, `Escape`, `Ctrl+X` |
 
 (In the REPL, `Ctrl+C` is reserved for readline line-cancel.)
+
+### Scrolling a tall view
+
+The alternate screen has no scrollback, so a view taller than the window shows
+a scrollable window onto it with a `-- lines 1-20 of 57 --` hint on the last
+row. Scroll with `Up`/`Down`, `PgUp`/`PgDn` and `Home`/`End`; most Linux
+terminals also send `Up`/`Down` for the mouse wheel here. The position is kept
+while the view refreshes. Arrow keys used to exit a watch view; now only a lone
+`Escape` does.
 
 ### Terminal recovery
 

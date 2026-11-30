@@ -1,23 +1,33 @@
 /**
  * Single owner of the terminal's DECSTBM scroll region (`ESC[top;bottomr`).
  *
- * A terminal has exactly ONE scroll region, so the top alert bar
- * (`status-line.ts`) and the bottom footer (`footer.ts`) cannot each set it
- * independently — they'd clobber each other. Instead both register how many
- * rows they reserve at the top / bottom here, and this module computes the one
- * combined region and applies it.
+ * A terminal has exactly ONE scroll region, so the alert bar (`status-line.ts`)
+ * and the footer (`footer.ts`) cannot each set it independently — they'd
+ * clobber each other. Both register how many BOTTOM rows they reserve here, and
+ * this module computes the one combined region and applies it.
  *
- * Reservation math (1-indexed rows): with `topReserved` rows pinned at the top
- * and `bottomReserved` at the bottom, the scrollable region is
- * `[topReserved + 1, rows - bottomReserved]`. The status bar reserves 2 (bar +
- * gap); a 1-row footer reserves 1. When nothing is reserved, or the terminal is
- * too short to leave any scrollable rows, the region is reset to full-screen so
- * a clipped region can never strand the prompt or the user's shell.
+ * **The region always starts at row 1, and both surfaces stack at the bottom
+ * (TEAL-53).** xterm, VTE (gnome-terminal and most Linux terminals), Konsole and
+ * xterm.js push a line that scrolls out of the region into scrollback ONLY when
+ * the region's top margin is row 1. The alert bar used to pin rows 1-2, so every
+ * REPL line was discarded instead of saved: users could not scroll back, and
+ * output taller than the window lost its top. Never reserve rows at the top.
+ *
+ * tmux and GNU screen keep history only for a FULL-screen region, so inside them
+ * no region is applied at all (`pinnedSurfacesEnabled`) and both surfaces stay
+ * hidden; alerts still print in the scrollback. `TEALSTREET_PINNED_SURFACES=off`
+ * forces that plain mode anywhere, `=on` forces the pinned surfaces back on.
+ *
+ * Layout (1-indexed rows), bottom up: footer rows, then alert rows above them,
+ * then the scrollable region `[1, rows - footer - alert]`. When nothing is
+ * reserved, or the terminal is too short to leave a scrollable row, the region
+ * is reset to full-screen so a clipped region can never strand the prompt.
  *
  * Surfaces keep owning their own CONTENT (drawing into their reserved rows) and
- * register a resize callback here so they redraw after the region is re-applied.
- * This module owns the single `resize` + `process 'exit'` handlers; the exit
- * reset is the bulletproof bit — a leaked region breaks the user's shell.
+ * register a listener here so they redraw after the region is re-applied — on
+ * resize and whenever a reservation changes (which moves the alert row). This
+ * module owns the single `resize` + `process 'exit'` handlers; the exit reset is
+ * the bulletproof bit — a leaked region breaks the user's shell.
  */
 const ESC = '\x1b';
 const RESET_REGION = `${ESC}[r`;
@@ -25,8 +35,8 @@ const SAVE_CURSOR = `${ESC}7`;
 const RESTORE_CURSOR = `${ESC}8`;
 const setRegionSeq = (top: number, bottom: number): string => `${ESC}[${top};${bottom}r`;
 
-let topReserved = 0;
-let bottomReserved = 0;
+let footerReserved = 0;
+let alertReserved = 0;
 let applied = false;
 let suspended = false;
 let handlersAttached = false;
@@ -36,24 +46,51 @@ const isTty = (): boolean => Boolean(process.stdout.isTTY);
 const rows = (): number => process.stdout.rows || 24;
 
 /**
- * Pure region math (exported for unit tests). Returns the 1-indexed
- * `[top, bottom]` scroll region, or `null` when the region should be
- * full-screen: nothing reserved, or not enough room for at least one
- * scrollable row.
+ * Whether pinned surfaces may reserve rows in this terminal (pure, for tests).
+ * Off inside tmux/screen, whose history only receives lines scrolled out of a
+ * full-screen region, so any reservation there would cost the user scrollback.
  */
-export function computeRegion(totalRows: number, top: number, bottom: number): [number, number] | null {
-  const t = Math.max(0, top);
-  const b = Math.max(0, bottom);
-  if (t === 0 && b === 0) return null;
-  const regionTop = t + 1;
+export function pinnedSurfacesEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const override = env.TEALSTREET_PINNED_SURFACES?.trim().toLowerCase();
+  if (override === 'off' || override === '0' || override === 'false') return false;
+  if (override === 'on' || override === '1' || override === 'true') return true;
+  if (env.TMUX || env.STY) return false;
+  const term = env.TERM ?? '';
+  return !(term.startsWith('screen') || term.startsWith('tmux'));
+}
+
+/**
+ * Pure region math (exported for unit tests). Returns the 1-indexed
+ * `[1, bottom]` scroll region, or `null` when the region should be full-screen:
+ * nothing reserved, or not enough room for at least one scrollable row. The top
+ * is always row 1 so scrolled-off lines reach the terminal's scrollback.
+ */
+export function computeRegion(totalRows: number, reservedBottom: number): [number, number] | null {
+  const b = Math.max(0, reservedBottom);
+  if (b === 0) return null;
   const regionBottom = totalRows - b;
-  if (regionBottom < regionTop) return null;
-  return [regionTop, regionBottom];
+  if (regionBottom < 1) return null;
+  return [1, regionBottom];
+}
+
+/**
+ * 1-indexed row of the first alert row (the alert bar sits directly above the
+ * footer), or `null` when no alert rows are reserved or the region is not
+ * applied (too short, suspended, or pinned surfaces are off).
+ */
+export function alertRow(): number | null {
+  if (alertReserved === 0 || !applied) return null;
+  return rows() - footerReserved - alertReserved + 1;
+}
+
+/** Whether the bottom reservation is currently in effect, so surfaces may draw. */
+export function regionActive(): boolean {
+  return applied;
 }
 
 function applyRegion(): void {
-  if (!isTty() || suspended) return;
-  const region = computeRegion(rows(), topReserved, bottomReserved);
+  if (!isTty() || suspended || !pinnedSurfacesEnabled()) return;
+  const region = computeRegion(rows(), footerReserved + alertReserved);
   if (!region) {
     if (applied) {
       process.stdout.write(RESET_REGION);
@@ -67,8 +104,7 @@ function applyRegion(): void {
   applied = true;
 }
 
-function onResize(): void {
-  applyRegion();
+function notifyListeners(): void {
   for (const cb of resizeListeners) {
     try {
       cb();
@@ -76,6 +112,11 @@ function onResize(): void {
       // A surface's redraw must never break the resize handler for the others.
     }
   }
+}
+
+function onResize(): void {
+  applyRegion();
+  notifyListeners();
 }
 
 function onExit(): void {
@@ -92,24 +133,29 @@ function ensureHandlers(): void {
   process.on('exit', onExit);
 }
 
-/** Reserve `n` rows at the top of the screen and re-apply the region. */
-export function reserveTop(n: number): void {
-  topReserved = Math.max(0, n);
+/**
+ * Reserve `n` footer rows at the very bottom and re-apply the region. Listeners
+ * are notified because the alert row above the footer moves with it.
+ */
+export function reserveBottom(n: number): void {
+  footerReserved = Math.max(0, n);
   ensureHandlers();
   applyRegion();
+  notifyListeners();
 }
 
-/** Reserve `n` rows at the bottom of the screen and re-apply the region. */
-export function reserveBottom(n: number): void {
-  bottomReserved = Math.max(0, n);
+/** Reserve `n` alert rows directly above the footer and re-apply the region. */
+export function reserveAlert(n: number): void {
+  alertReserved = Math.max(0, n);
   ensureHandlers();
   applyRegion();
+  notifyListeners();
 }
 
 /**
- * Register a callback fired after the region is re-applied on resize, so a
- * surface can redraw its content at the (possibly new) width. Returns an
- * unsubscribe function.
+ * Register a callback fired after the region is re-applied (on resize or a
+ * reservation change), so a surface can redraw its content at the (possibly
+ * new) row and width. Returns an unsubscribe function.
  */
 export function addResizeListener(cb: () => void): () => void {
   resizeListeners.add(cb);
@@ -138,8 +184,8 @@ export function resumeRegion(): void {
 
 /** Hard reset: drop all reservations and restore the full-screen region. */
 export function resetRegion(): void {
-  topReserved = 0;
-  bottomReserved = 0;
+  footerReserved = 0;
+  alertReserved = 0;
   if (applied) {
     process.stdout.write(RESET_REGION);
     applied = false;
@@ -155,8 +201,8 @@ export function __resetScrollRegionForTest(): void {
     process.off('exit', onExit);
     handlersAttached = false;
   }
-  topReserved = 0;
-  bottomReserved = 0;
+  footerReserved = 0;
+  alertReserved = 0;
   applied = false;
   suspended = false;
   resizeListeners.clear();

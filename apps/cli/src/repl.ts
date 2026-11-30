@@ -122,7 +122,7 @@ import {
   type FooterSegmentType,
   type FooterState,
 } from './footer-segments';
-import { enableStatusLine } from './status-line';
+import { enableStatusLine, redrawStatusLine } from './status-line';
 import { startListener, stopListener } from './listener';
 import { webhookBodyRefusal, webhookChainRefusal, webhookRefusal } from '@tealstreet/cli-core';
 import { restartWebhookRelay, startWebhookRelay, stopWebhookRelay } from './listener/webhook-relay';
@@ -376,6 +376,8 @@ function hookFooterRepaint(rl: readline.Interface): void {
   r._refreshLine = function patchedRefreshLine(this: unknown) {
     orig.call(this);
     redrawFooter();
+    // The alert bar sits above the footer, so readline's clearScreenDown wipes it too.
+    redrawStatusLine();
   };
   r.__footerHooked = true;
 }
