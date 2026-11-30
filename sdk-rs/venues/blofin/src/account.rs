@@ -48,6 +48,8 @@ const ORDERS_SCOPE: &str = "orders";
 /// The least wait before the census owed after one the stream outran, so a
 /// busy symbol cannot drive back-to-back census reads.
 const CENSUS_FOLLOW_UP_MS: f64 = 2_000.0;
+/// A reduce-only cancel this soon after creation is the venue refusing it, not a close outliving its position.
+const REDUCE_ONLY_REFUSAL_WINDOW_MS: f64 = 5_000.0;
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -2140,14 +2142,44 @@ impl Blofin {
                         let source = Self::source(&row);
                         for order in orders {
                             if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                                let first_terminal = !self.account.terminal.contains(&order.id);
                                 self.account.remember_terminal(&order.id);
                                 self.account.sources.remove(&order.id);
+                                let reject =
+                                    order.extra.as_ref().and_then(|extra| extra.reject_reason);
                                 if !cx
                                     .store
                                     .order(&order.id)
                                     .is_some_and(|existing| existing.status == OrderStatus::Closed)
                                 {
-                                    cx.store.set_order_status(&order.id, order.status);
+                                    // Only the status and reason move: the stored fill progress stays.
+                                    cx.store.update_order(&order.id, |stored| {
+                                        stored.status = order.status;
+                                        if let Some(reason) = reject {
+                                            stored
+                                                .extra
+                                                .get_or_insert_with(OrderExtra::default)
+                                                .reject_reason = Some(reason);
+                                        }
+                                    });
+                                    // BloFin accepts a reduce-only order with nothing to reduce and then
+                                    // cancels it without a word; say so, unless it had long rested (a close
+                                    // order outliving its position is housekeeping, not a refusal).
+                                    if first_terminal
+                                        && reject == Some(RejectReason::ReduceOnly)
+                                        && updated.0 - created.0 <= REDUCE_ONLY_REFUSAL_WINDOW_MS
+                                    {
+                                        cx.notice_error(
+                                            Level::Error,
+                                            code::ORDER_REJECTED,
+                                            &VenueError::reduce_only_cancelled(
+                                                "BloFin",
+                                                order.side,
+                                                &order.symbol,
+                                                row.state.as_ref(),
+                                            ),
+                                        );
+                                    }
                                 }
                                 continue;
                             }

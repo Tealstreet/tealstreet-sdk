@@ -2745,3 +2745,87 @@ fn refused_startup_read_seeds_only_real_execution_suffixes() {
             .is_empty()
     );
 }
+
+/// A reduce-only row on a flat account; BloFin accepts it, then cancels it without a reason.
+fn reduce_only_event(id: &str, state: &str, created: u64, updated: u64) -> String {
+    format!(
+        r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"{id}","orderType":"limit","side":"sell","size":"200","price":"60200","reduceOnly":"true","createTime":"{created}","updateTime":"{updated}","filledSize":"0","averagePrice":"0","state":"{state}"}}]}}"#
+    )
+}
+
+fn flat_harness() -> Harness {
+    let mut h = Harness::new();
+    h.open_private();
+    h.modes();
+    h.reply("account/positions", r#"{"code":"0","data":[]}"#);
+    h.reply(
+        "balances",
+        r#"{"code":"0","data":[{"currency":"USDT","balance":"11012","available":"11012","frozen":"0"}]}"#,
+    );
+    for path in [
+        "orders-pending",
+        "orders-tpsl-pending",
+        "orders-algo-pending",
+    ] {
+        h.reply(path, r#"{"code":"0","data":[]}"#);
+    }
+    h.actions.clear();
+    h
+}
+
+fn rejections(h: &mut Harness) -> Vec<String> {
+    std::mem::take(&mut h.actions)
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.code == "order.rejected" =>
+            {
+                Some(event.message)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// Debbi, 2026-11-30: two reduce-only sells appeared and vanished with no message.
+#[test]
+fn a_reduce_only_order_cancelled_on_arrival_keeps_its_reason_and_says_so_once() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    use safe_cex_engine::model::{OrderStatus, RejectReason};
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("601", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("601", "canceled", 1_000, 1_040));
+    let order = h.e.store().order("601").unwrap();
+    assert_eq!(order.status, OrderStatus::Canceled);
+    assert_eq!(
+        order.extra.as_ref().and_then(|extra| extra.reject_reason),
+        Some(RejectReason::ReduceOnly)
+    );
+    assert_eq!(
+        rejections(&mut h),
+        [format!(
+            "BloFin cancelled the sell BTCUSDT order: {REDUCE_ONLY_REFUSED}"
+        )]
+    );
+    h.ws(&reduce_only_event("601", "canceled", 1_000, 1_080));
+    assert!(
+        rejections(&mut h).is_empty(),
+        "a repeated terminal frame must not toast again"
+    );
+}
+
+// A close order outliving its position is housekeeping, not a refusal of what the trader just sent.
+#[test]
+fn a_reduce_only_order_cancelled_long_after_it_rested_stays_quiet() {
+    use safe_cex_engine::model::{OrderStatus, RejectReason};
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("602", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("602", "canceled", 1_000, 3_600_000));
+    let order = h.e.store().order("602").unwrap();
+    assert_eq!(order.status, OrderStatus::Canceled);
+    assert_eq!(
+        order.extra.as_ref().and_then(|extra| extra.reject_reason),
+        Some(RejectReason::ReduceOnly)
+    );
+    assert!(rejections(&mut h).is_empty());
+}

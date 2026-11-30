@@ -8,6 +8,9 @@ pub mod bingx_write_shape;
 use serde::Serialize;
 use std::fmt;
 
+/// The reason text for a reduce-only order with nothing on its side to reduce.
+pub const REDUCE_ONLY_REFUSED: &str = "the reduce-only order has no position on its side to reduce";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[cfg_attr(any(test, feature = "test-support"), derive(serde::Deserialize))]
 #[serde(rename_all = "camelCase")]
@@ -689,6 +692,33 @@ impl VenueError {
         self
     }
 
+    /// A reduce-only order with no position on its side to reduce, refused at send or
+    /// cancelled after acceptance. Every venue uses this one text so both read the same;
+    /// the venue's own words stay in `venue_message`.
+    pub fn reduce_only_refused(venue_text: impl Into<String>) -> Self {
+        Self::new(REDUCE_ONLY_REFUSED)
+            .kind(ErrorKind::Rejected)
+            .outcome(Outcome::Rejected)
+            .venue_message(venue_text)
+    }
+
+    /// The same refusal arriving as a cancel after the venue accepted the order.
+    pub fn reduce_only_cancelled(
+        venue: &str,
+        side: crate::model::OrderSide,
+        symbol: &str,
+        venue_text: impl Into<String>,
+    ) -> Self {
+        let side = match side {
+            crate::model::OrderSide::Buy => "buy",
+            crate::model::OrderSide::Sell => "sell",
+        };
+        let mut error = Self::reduce_only_refused(venue_text);
+        error.message =
+            format!("{venue} cancelled the {side} {symbol} order: {REDUCE_ONLY_REFUSED}");
+        error
+    }
+
     /// A non-finite delay is dropped rather than serialized as `null`.
     pub fn retry_after_ms(mut self, ms: f64) -> Self {
         self.retry_after_ms = ms.is_finite().then_some(ms);
@@ -1131,6 +1161,36 @@ pub fn stop_gone_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reduce_only_refused_is_a_definitive_rejection_keeping_the_venue_words() {
+        let error = VenueError::reduce_only_refused("ReduceOnly Order is rejected.");
+        assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+        assert_eq!(error.kind, Some(ErrorKind::Rejected));
+        assert_eq!(error.outcome, Some(Outcome::Rejected));
+        assert_eq!(
+            error.venue_message.as_deref(),
+            Some("ReduceOnly Order is rejected.")
+        );
+    }
+
+    #[test]
+    fn a_reduce_only_cancel_reads_as_the_same_refusal_naming_the_order() {
+        let error = VenueError::reduce_only_cancelled(
+            "BloFin",
+            crate::model::OrderSide::Sell,
+            "BTCUSDT",
+            "canceled",
+        );
+        assert_eq!(
+            error.message,
+            format!("BloFin cancelled the sell BTCUSDT order: {REDUCE_ONLY_REFUSED}")
+        );
+        assert_eq!(
+            (error.kind, error.outcome),
+            (Some(ErrorKind::Rejected), Some(Outcome::Rejected))
+        );
+    }
 
     /// Venue refusals naming the key's IP whitelist, as the venues word them.
     const NAMED: [&str; 9] = [
