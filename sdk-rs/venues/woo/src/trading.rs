@@ -1794,6 +1794,22 @@ fn not_sent(message: impl Into<String>) -> VenueError {
 /// generic `-1012`, captured from a flat account (tests/fixtures/reduce-only-refusal.json).
 const REDUCE_ONLY_ERROR_CODE: i64 = 302_138;
 
+/// Only the exact captured shape: a 400 whose integer `code`, integer `errorCode`
+/// and string `message` all parse. Anything else keeps the ordinary classification.
+fn reduce_only_refusal(response: &Response<'_>) -> Option<VenueError> {
+    #[derive(Deserialize)]
+    struct Refusal {
+        code: i64,
+        #[serde(rename = "errorCode")]
+        error_code: i64,
+        message: String,
+    }
+    let refusal = serde_json::from_str::<Refusal>(response.body).ok()?;
+    (response.status == 400
+        && (refusal.code, refusal.error_code) == (-1012, REDUCE_ONLY_ERROR_CODE))
+        .then(|| VenueError::reduce_only_refused(refusal.message).venue_code("-1012"))
+}
+
 /// A refused write answer, classified by HTTP status and WOO's documented
 /// error codes. Rate limits, 408/5xx and malformed answers do not prove a refusal.
 pub(crate) fn answer_failure(response: &Response<'_>, message: String) -> VenueError {
@@ -1801,21 +1817,14 @@ pub(crate) fn answer_failure(response: &Response<'_>, message: String) -> VenueE
     struct Code {
         code: Option<i64>,
         success: Option<bool>,
-        #[serde(rename = "errorCode")]
-        error_code: Option<i64>,
-        #[serde(default)]
-        message: String,
+    }
+    if let Some(refusal) = reduce_only_refusal(response) {
+        return refusal;
     }
     let error = VenueError::new(message);
     let rejected = |error: VenueError, kind| error.kind(kind).outcome(Outcome::Rejected);
     let parsed = serde_json::from_str::<Code>(response.body).ok();
     let code = parsed.as_ref().and_then(|c| c.code);
-    if let Some(parsed) = parsed.as_ref()
-        && response.status == 400
-        && (code, parsed.error_code) == (Some(-1012), Some(REDUCE_ONLY_ERROR_CODE))
-    {
-        return VenueError::reduce_only_refused(parsed.message.as_str()).venue_code("-1012");
-    }
     let error = match code {
         Some(code) => error.venue_code(code.to_string()),
         None => error,

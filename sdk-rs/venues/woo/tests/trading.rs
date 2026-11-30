@@ -788,11 +788,21 @@ fn a_reduce_only_order_with_nothing_to_reduce_is_the_engine_refusal() {
             .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/v1/order"))),
         "{actions:?}"
     );
-    // -1012 is WOO's generic RPC refusal: without the reduce-only errorCode, or
-    // on a 5xx, it still proves nothing.
+    // -1012 is WOO's generic RPC refusal. Without the exact captured shape (the
+    // errorCode, a 400, a string message) it still proves nothing, as on master.
     for (status, body) in [
         (400, body.replace(",\"errorCode\":302138", "")),
         (503, body.to_owned()),
+        (409, body.to_owned()),
+        (
+            400,
+            body.replace("\"Insufficient position for reduce only order.\"", "null"),
+        ),
+        (
+            400,
+            body.replace("\"Insufficient position for reduce only order.\"", "42"),
+        ),
+        (400, body.replace("302138", "\"302138\"")),
     ] {
         let (error, _) = reduce_only_failure(status, &body);
         assert_eq!(
@@ -802,6 +812,26 @@ fn a_reduce_only_order_with_nothing_to_reduce_is_the_engine_refusal() {
         );
         assert_ne!(error.message, safe_cex_engine::error::REDUCE_ONLY_REFUSED);
     }
+    // The errorCode under another code keeps that code's verdict.
+    let (error, _) = reduce_only_failure(400, &body.replace("-1012", "-1005"));
+    assert_eq!(
+        (error.kind, error.outcome),
+        (
+            Some(safe_cex_engine::ErrorKind::Rejected),
+            Some(safe_cex_engine::Outcome::Rejected)
+        )
+    );
+    assert_ne!(error.message, safe_cex_engine::error::REDUCE_ONLY_REFUSED);
+    assert_eq!(error.venue_code.as_deref(), Some("-1005"));
+    // A null message must not hide a rate limit.
+    let (error, _) = reduce_only_failure(400, r#"{"success":false,"code":-1003,"message":null}"#);
+    assert_eq!(
+        (error.kind, error.outcome),
+        (
+            Some(safe_cex_engine::ErrorKind::RateLimited),
+            Some(safe_cex_engine::Outcome::Unknown)
+        )
+    );
 }
 
 #[test]

@@ -1364,16 +1364,44 @@ fn a_reduce_only_order_with_nothing_to_reduce_is_the_engine_refusal() {
 }
 
 #[test]
-fn code_3_under_another_key_stays_unknown() {
+fn only_the_exact_reduce_only_key_under_code_3_is_the_refusal() {
+    const KEY: &str = "\"ORDER_WITH_THIS_PRICE_CANNOT_REDUCE_POSITION_ONLY\"";
     let (_, body) = captured_reduce_only_refusal();
-    let other = body.replace(
-        "ORDER_WITH_THIS_PRICE_CANNOT_REDUCE_POSITION_ONLY",
-        "ORDER_PRICE_OUT_OF_RANGE",
-    );
-    let (error, _) = place_failure(&other);
-    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
-    assert_eq!(error.venue_code.as_deref(), Some("3"));
-    assert_ne!(error.message, safe_cex_engine::error::REDUCE_ONLY_REFUSED);
+    let message = "Order with this price 0.8347 cannot be Reduce-Only.";
+    for (other, code) in [
+        (body.replace(KEY, "\"ORDER_PRICE_OUT_OF_RANGE\""), "3"),
+        // Keys sharing a prefix with it, either way.
+        (
+            body.replace(
+                KEY,
+                "\"ORDER_WITH_THIS_PRICE_CANNOT_REDUCE_POSITION_ONLY_X\"",
+            ),
+            "3",
+        ),
+        (
+            body.replace(KEY, "\"ORDER_WITH_THIS_PRICE_CANNOT_REDUCE\""),
+            "3",
+        ),
+        // A key of another JSON type keeps the code and message.
+        (body.replace(KEY, "42"), "3"),
+        (body.replace(KEY, "null"), "3"),
+        // The key under another code.
+        (body.replace("\"code\":3,", "\"code\":4,"), "4"),
+    ] {
+        let (error, _) = place_failure(&other);
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{other}"
+        );
+        assert_eq!(error.venue_code.as_deref(), Some(code), "{other}");
+        assert_eq!(error.venue_message.as_deref(), Some(message), "{other}");
+        assert_ne!(
+            error.message,
+            safe_cex_engine::error::REDUCE_ONLY_REFUSED,
+            "{other}"
+        );
+    }
 }
 
 fn hmac_write_failure_is_unknown(command: Command, status: u16, body: &str, code: &str) {

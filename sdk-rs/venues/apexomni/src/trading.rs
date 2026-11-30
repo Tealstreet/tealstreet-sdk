@@ -57,7 +57,7 @@ use std::collections::{HashSet, VecDeque};
 const REDUCE_ONLY_CODE: i64 = 3;
 const REDUCE_ONLY_KEY: &str = "ORDER_WITH_THIS_PRICE_CANNOT_REDUCE_POSITION_ONLY";
 fn reduce_only_refusal(code: Option<i64>, envelope: &crate::Envelope<'_>) -> bool {
-    code == Some(REDUCE_ONLY_CODE) && envelope.key == REDUCE_ONLY_KEY
+    code == Some(REDUCE_ONLY_CODE) && envelope.key() == Some(REDUCE_ONLY_KEY)
 }
 
 #[derive(Clone)]
