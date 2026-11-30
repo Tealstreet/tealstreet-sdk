@@ -789,6 +789,9 @@ pub enum Command {
     CancelOrdersWithSymbols {
         command: CommandId,
         orders: Vec<CancelOrderRef>,
+        /// Set only by an algo naming orders it placed, so each symbol is proven: a venue
+        /// may cancel an id it holds no row for on that symbol. The wire never sets it (TEAL-23).
+        own_orders: bool,
     },
     /// Change an open order's price or amount.
     AmendOrder {
@@ -9545,6 +9548,7 @@ mod streaming_tests {
                         id: "x".into(),
                         symbol: symbol.into(),
                     }],
+                    own_orders: false,
                 }),
             );
         }

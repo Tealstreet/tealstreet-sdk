@@ -159,8 +159,9 @@ fn nonambiguous_native_refusals_keep_their_reason_and_release_the_fence() {
             "{body}: {}",
             error.legacy_text()
         );
+        // 1110's reason moved to `venue_message` under the engine's reduce-only text.
         assert!(
-            error.legacy_text().contains(reason),
+            error.legacy_text().contains(reason) || error.venue_message.as_deref() == Some(reason),
             "{}",
             error.legacy_text()
         );
@@ -177,4 +178,38 @@ fn nonambiguous_native_refusals_keep_their_reason_and_release_the_fence() {
             "{body}: the next order is fenced"
         );
     }
+}
+
+// 1110 is the venue's reduce-only refusal; it reads as the engine's one reason.
+#[test]
+fn a_reduce_only_refusal_reads_as_the_engine_reason() {
+    let mut h = Harness::new();
+    h.load();
+    h.actions.clear();
+    h.event(Event::Command(Command::PlaceOrders {
+        command: 7,
+        orders: vec![order()],
+    }));
+    let r = h.http("private/create-order");
+    h.event(Event::HttpResponse {
+        request: r.id,
+        response: Response {
+            status: 400,
+            headers: "",
+            body: r#"{"code":1110,"message":"REDUCE_ONLY_REJECTED"}"#,
+        },
+    });
+    pace(&mut h);
+    let error = h.failures.first().cloned().expect("a failure");
+    assert_eq!(error.message, safe_cex_engine::error::REDUCE_ONLY_REFUSED);
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("1110"));
+    assert!(
+        error
+            .venue_message
+            .as_deref()
+            .is_some_and(|m| m.contains("REDUCE_ONLY_REJECTED")),
+        "{error:?}"
+    );
 }

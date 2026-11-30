@@ -1194,7 +1194,14 @@ Account construction, from `init`:
 2. Build options JSON for `safe_cex_venues::build_with_signer`:
    - credential refs only;
    - the remote signer's `options_json` (`remoteSigning: true`, `payloadSigner: false`);
-   - `hyperliquidBuilder` validated as in `server.ts`.
+   - `hyperliquidBuilder` validated as in `server.ts`;
+   - on OKX venues (`okx`, `okxeu`, `okxdemo`, `okxeudemo`) of a private account, the init's
+     optional `okxBrokerId` becomes `extra.okxBrokerId` only when it is 1-16 ASCII
+     alphanumerics (a valid OKX `tag`). Anything else, including a non-string, is dropped
+     without refusing the init, and the engine sends the main code. COSIGNED and DELEGATED
+     share this path; the box never looks the code up itself. The code is part of the
+     account fingerprint (`extra`), so a device joining with a different code needs
+     apply-settings, as for `hyperliquidBuilder`.
 3. Get the routing plan from m26ps4's `resolve_routing_plan`. Build `NetworkTransport::with_routing(plan, token_provider)`. `token_provider` returns the socket's current `proxyToken`; after a resume it returns the new socket's token.
 4. Register the account on an account thread, join this socket, and send a snapshot frame.
 

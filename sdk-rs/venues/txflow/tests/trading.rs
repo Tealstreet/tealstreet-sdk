@@ -254,6 +254,40 @@ fn unknown_and_notional_margin_modes_still_allow_cancelling_native_ids() {
         assert_eq!(body["action"]["cancels"][0]["o"], 99);
     }
 }
+/// TEAL-25: TxFlow builds no stand-in row and never reads an unknown order as
+/// cancelled. A rowless named cancel from any caller sends its named asset, and the
+/// venue's "never placed" answer for a wrong one is an explicit rejection, so a
+/// wrong symbol cannot report the order cancelled while it rests on its real one.
+#[test]
+fn a_rowless_named_cancels_unknown_order_answer_is_rejected_never_cancelled() {
+    for own_orders in [false, true] {
+        let mut e = engine();
+        e.handle(
+            NOW,
+            Event::Command(Command::CancelOrdersWithSymbols {
+                command: 708,
+                orders: vec![CancelOrderRef {
+                    id: "77".into(),
+                    symbol: "BTC-USDC".into(),
+                }],
+                own_orders,
+            }),
+        );
+        let r = write(&mut e);
+        let body: Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["action"]["type"], "cancel");
+        assert_eq!(body["action"]["cancels"][0]["o"], 77);
+        ack(
+            &mut e,
+            &r,
+            200,
+            r#"{"status":"ok","confirm":"executed","code":0,"data":{"type":"CancelOrder","data":{"statuses":[{"error":"Order was never placed, already canceled, or filled."}]}}}"#,
+        );
+        let [error] = failures(&mut e).try_into().unwrap();
+        assert!(error.message.contains("never placed"), "{}", error.message);
+        assert_eq!(error.outcome, Some(Outcome::Rejected), "{own_orders}");
+    }
+}
 #[test]
 fn explicit_false_margin_mode_retains_placement_and_amendment() {
     let mut e = engine();

@@ -62,6 +62,12 @@ Binance USD-M/COIN-M limit amends are one native modify, so a refused move leave
 order resting; PM, Spot, Options and every stop keep cancel-replace. Answer mapping and
 the modify-count limit: `sdk-rs/venues/binance/README.md` "Limit amends" (TEAL-30).
 
+Hyperliquid amends a passive plain limit with one `batchModify` (TEAL-33). HL cancels
+first, so "Error placing new order during modify" is the lost-order outcome; only its
+captured validation refusals leave the order unchanged. A GTC price that may execute keeps
+cancel-then-replace; a post-only one, or an ALO row of unknown intent after a reload, is
+refused `notSent`, never switched to GTC. See `sdk-rs/venues/hyperliquid/README.md` "Native limit amends".
+
 Lighter placements complete only on venue proof (an `accountOrders` row or a
 failed `tx`), never on the `sendTx` ACK alone; plain limit amends are one native
 modify, completed only by its executed `tx`. A failed or unproven transaction

@@ -174,9 +174,14 @@ export const RUST_VENUES: ReadonlySet<ExchangeName> = new Set(BETA_VENUES);
 export const isRustVenue = (name: ExchangeName) => isBetaVenue(name);
 export const runsOnRustEngine = (name: ExchangeName, _options?: Partial<ExchangeOptions>) => isBetaVenue(name);
 
-const okxClientOrderIdRule = patternClientOrderIdRule('OKX', /^[A-Za-z0-9]{1,32}$/, {
-  mint: () => `${OKX_BROKER_ID}${uuid()}`.slice(0, 32),
-});
+/** OKX takes `tag` as up to 16 alphanumerics; a broker code outside that is never sent. */
+export const isValidOkxBrokerCode = (id: unknown): id is string =>
+  typeof id === 'string' && /^[A-Za-z0-9]{1,16}$/.test(id);
+const okxClientOrderIdRuleFor = (brokerCode: string) =>
+  patternClientOrderIdRule('OKX', /^[A-Za-z0-9]{1,32}$/, {
+    mint: () => `${brokerCode}${uuid()}`.slice(0, 32),
+  });
+const okxClientOrderIdRule = okxClientOrderIdRuleFor(OKX_BROKER_ID);
 const bybitClientOrderIdRule = patternClientOrderIdRule('Bybit', /^[A-Za-z0-9_-]{1,36}$/);
 const LIGHTER_TIER_SYNC_MS = 15_000;
 /** Past a hold's `liftAfterMs`, so the source's read goes out after the write it must cover. */
@@ -592,7 +597,11 @@ export class RustEngineExchange extends BaseExchange {
     this.workerOwnerSource = source;
   };
 
-  protected readonly clientOrderIdRule = clientOrderIdRules[this.name];
+  // A per-account OKX sub-broker code prefixes minted IDs as the engine's `tag` does.
+  protected readonly clientOrderIdRule =
+    clientOrderIdRules[this.name] === okxClientOrderIdRule && isValidOkxBrokerCode(this.options.extra?.okxBrokerId)
+      ? okxClientOrderIdRuleFor(this.options.extra.okxBrokerId)
+      : clientOrderIdRules[this.name];
   private readonly defaultHistoricalPositions = (this as BaseExchange).fetchHistoricalPositions;
   private host?: EngineHostType;
   private readReconnectDiagnostics?: ReturnType<typeof createEngineTransport>['reconnectDiagnostics'];
@@ -1212,7 +1221,7 @@ export class RustEngineExchange extends BaseExchange {
       seen: tabSeenEnds(this.name, () => this.seenEndsAccount),
     });
     this.algoControlWatch = watch;
-    for (const op of ALGO_CONTROL_OPS) this.on(op, (data: unknown) => watch.observe(op, data));
+    for (const op of ALGO_CONTROL_OPS) this.on(op, (data: unknown, claim?: unknown) => watch.observe(op, data, claim));
     this.on('chaser:complete', (event?: ChaseEnd) => {
       if (event) watch.chaseCompleted(event);
     });
@@ -1902,7 +1911,7 @@ export class RustEngineExchange extends BaseExchange {
           apiKeyIndexPresent: Boolean(options.apiKeyIndex),
         },
         remoteSigning: this.delegatedIntent !== undefined || Boolean(options.remoteSigner || options.payloadSigner),
-        extra: { kucoinBroker: options.extra?.kucoinBroker },
+        extra: { kucoinBroker: options.extra?.kucoinBroker, okxBrokerId: options.extra?.okxBrokerId },
         hyrotrader: {
           mode: options.extra?.hyrotraderMode,
           production: {

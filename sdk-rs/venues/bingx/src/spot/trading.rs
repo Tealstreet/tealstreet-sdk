@@ -414,7 +414,9 @@ impl BingxSpot {
                     }
                     Ok((command, steps))
                 }
-                Command::CancelOrdersWithSymbols { command, orders } => {
+                Command::CancelOrdersWithSymbols {
+                    command, orders, ..
+                } => {
                     let steps = orders
                         .iter()
                         .map(|o| self.prepare_cancel(cx, &o.id, &o.symbol))

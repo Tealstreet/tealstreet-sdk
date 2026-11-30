@@ -193,7 +193,10 @@ Hyperliquid and OKX, which would strand the slices beside it. It goes by symbol
 only where the engine cancels such a row (bybit*, hyrotrader, hyperliquid*,
 bitget*, binance*, grvt, phemex, txflow, krakenspot, polymarket, and
 `cancel_with_symbols` venues: the chaser's list), and by id elsewhere, where that
-refusal is toasted as unconfirmed. Other venues never plan `CancelOrdersWithSymbols`;
+refusal is toasted as unconfirmed. It carries `own_orders`, the proof Binance,
+Phemex, Bybit/HyroTrader, Bitget and Hyperliquid need to cancel an id with no row;
+any other caller's is refused (TEAL-23, TEAL-25). TxFlow, Kraken Spot and
+Polymarket need no proof: an unknown id there is a refusal, never a cancel. Other venues never plan `CancelOrdersWithSymbols`;
 the engine refuses it NotSent before it takes an order lock (`Venue::answers_cancel_with_symbols`),
 because on OKX an unanswered one held the lock and blocked cancel-all. Each cancel is bounded by
 `CANCEL_BOUND_MS` (8 s) and counted in `placements_settled`, so disposal and nuke

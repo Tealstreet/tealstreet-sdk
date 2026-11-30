@@ -181,6 +181,16 @@ fn settled_refusal(error: &VenueError) -> Option<(&'static str, &'static str)> {
         ErrorKind::InvalidInput | ErrorKind::InsufficientBalance | ErrorKind::Unsupported => {
             Some(("The venue refused the order", "the venue refused the order"))
         }
+        // The engine's one reduce-only refusal is `Rejected` like a post-only cross, but
+        // repricing cannot make it reduce anything, so it settles the chase too. A batch
+        // wrapper prefixes it ("Failed to place batch orders: …"), so match the ending.
+        ErrorKind::Rejected
+            if error
+                .message
+                .ends_with(safe_cex_engine::error::REDUCE_ONLY_REFUSED) =>
+        {
+            Some(("The venue refused the order", "the venue refused the order"))
+        }
         _ => None,
     }
 }
@@ -765,7 +775,11 @@ impl ChaserBook {
                 .collect();
             let sent = self.command(|command| {
                 if lost && lost_by_symbol {
-                    Command::CancelOrdersWithSymbols { command, orders }
+                    Command::CancelOrdersWithSymbols {
+                        command,
+                        orders,
+                        own_orders: true,
+                    }
                 } else {
                     safe_cex_algos::cancel_command(&capabilities, command, orders)
                 }

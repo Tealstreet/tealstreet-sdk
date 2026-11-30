@@ -49,7 +49,7 @@ authenticates the private socket. A generic WS HMAC login remains refused.
 | -------------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | Account and reads    | GET `account` (V1 uses `/fapi/v4/account`), `positionRisk`, `openOrders`, `order`, `leverageBracket`, `positionSide/dual` |
 | History              | GET `allOrders`, `userTrades`, `income`                                                                                   |
-| Trading and settings | POST `order`, `leverage`, `marginType`, `positionSide/dual`; DELETE `order`, `allOpenOrders`                              |
+| Trading and settings | POST `order`, `leverage`, `marginType`, `positionSide/dual`; PUT `order` (V3); DELETE `order`, `allOpenOrders`            |
 | V3 controls          | GET/POST `stpMode`; GET `builder`, `agent`                                                                                |
 | Private WS session   | POST/PUT `listenKey`                                                                                                      |
 
@@ -58,7 +58,16 @@ A history row the parser refuses fails the whole read as `Malformed Aster
 JSON kind, an unmapped `type`/`status` venue code, or the bounded-fills rule the
 row broke. Row values never enter it (Sentry TEALSTREET-NEXT-EDM).
 
-Amend uses cancel, order proof and replacement placement. V1 requests sign a
+A V3 LIMIT amend is one native `PUT /fapi/v3/order` (symbol, orderId, side, the
+order's whole quantity and price). Aster documents that a modify failing
+PRICE_FILTER, PERCENT_PRICE or LOT_SIZE "will be rejected and the original order
+will remain", so a refusal reports `Your <symbol> order was not changed: <venue
+text>` and the order stays resting; a cancel-replace there lost the order to the
+mark-price band (Sentry TEALSTREET-NEXT-ENF). A modify answer whose status is
+CANCELED/EXPIRED/REJECTED reports that the order ended instead of moving; an
+unreadable answer or a 408/5xx stays Unknown and is never resent. Every other
+amend (V1, and V3 stops) uses cancel, order proof and replacement placement.
+V1 requests sign a
 fixed 20,000 ms receive window. Every authenticated V3 request signs the exact
 query as a network-specific EIP-712 `Message.msg`, with a microsecond nonce and
 no timestamp/recvWindow fields. The old endpoint-specific EIP-191 branch is retired.

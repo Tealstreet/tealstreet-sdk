@@ -1132,8 +1132,10 @@ Contract: `packages/safe-cex/CLAUDE.md` → "Client order ID contract" (honor ve
 - With secondary GET credentials, cached client-ID hits cannot prove primary
   identity and are bypassed in both TS and Rust. The primary response determines
   success, absence or failure without changing the cached secondary snapshot.
-- Definitive client-ID lookup always uses the primary REST client that placed
-  the order. A secondary read key can belong to another account; its not-found
+- Client-ID lookup always uses the primary REST client that placed
+  the order. `51603` "Order does not exist" is a non-definitive miss: OKX says an
+  accepted order "may not entered matching engine" yet and bounds that only by an
+  `expTime` header we don't send (TEAL-43). A secondary read key can belong to another account; its not-found
   response cannot establish absence from the primary account. Rust also tags
   this request with the explicit primary routing hint.
 

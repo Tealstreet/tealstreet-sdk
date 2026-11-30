@@ -201,7 +201,7 @@ describe('OKX primary account lookup', () => {
     try {
       await expect(exchange.findOrderByClientOrderId('BTCUSDT', 'caller')).resolves.toEqual({
         found: false,
-        definitive: true,
+        definitive: false,
       });
       expect(primary).toHaveBeenCalledWith('/api/v5/trade/order', {
         params: { instId: 'BTC-USDT-SWAP', clOrdId: 'caller' },
@@ -264,14 +264,14 @@ describe('primary lookup with a colliding secondary-account cache', () => {
     return { exchange, store, cached, primary, read };
   };
   it.each(['binance', 'okx'] as const)(
-    '%s asks the primary account for absence, found and errors without changing the cache',
+    '%s asks the primary account for a miss, found and errors without changing the cache',
     async (name) => {
       const { exchange, store, cached, primary, read } = setup(name, true);
       try {
         primary.mockRejectedValueOnce({ response: { data: { code: name === 'okx' ? '51603' : -2013 } } });
         await expect(exchange.findOrderByClientOrderId('BTCUSDT', 'caller')).resolves.toEqual({
           found: false,
-          definitive: true,
+          definitive: false,
         });
         const row =
           name === 'okx'

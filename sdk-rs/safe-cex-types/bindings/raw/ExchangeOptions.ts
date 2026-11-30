@@ -68,7 +68,11 @@ hyrotraderMode?: "demo" | "production",
 /**
  * @ts-mutable
  */
-kucoinBroker?: { partner: string, brokerKey: string, brokerName: string, verify?: boolean, }, }, 
+kucoinBroker?: { partner: string, brokerKey: string, brokerName: string, verify?: boolean, }, 
+/**
+ * @ts-mutable
+ */
+okxBrokerId?: string, }, 
 /**
  * Typed extension consumed by the Polymarket source constructor.
  */

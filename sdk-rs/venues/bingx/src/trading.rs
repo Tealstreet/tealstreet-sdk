@@ -1070,6 +1070,7 @@ impl Trading {
                             || ids.iter().any(|id| id == &guard.order.id)
                     })
             });
+        let placement_unproven = unproven_replacement.is_some();
         let decoded = match unproven_replacement {
             Some(guard) => Err(unknown(format!(
                 "BingX didn’t confirm a new {} order. Check your open orders before trying again.",
@@ -1191,7 +1192,20 @@ impl Trading {
                     fact.verdict(),
                     Verdict::Refused(_) | Verdict::RefusedResend(_)
                 );
-            let fact = if fact.error().kind == Some(ErrorKind::InvalidInput)
+            let fact = if envelope.as_ref().is_ok_and(|e| e.code == 0) {
+                // A code-0 reply that still failed did not prove its change (EM6, DZG).
+                use safe_cex_engine::error::bingx_write_shape::Unconfirmed;
+                let reason = match call {
+                    _ if missing_cancel_proof => Unconfirmed::CancelUnproven,
+                    _ if placement_unproven => Unconfirmed::PlacementUnproven,
+                    Call::Cancel { .. } => Unconfirmed::CancelAck,
+                    Call::Amend { .. } => Unconfirmed::AmendAck,
+                    Call::Replace { .. } => Unconfirmed::ReplaceAck,
+                    Call::Place => Unconfirmed::PlaceAck,
+                    _ => Unconfirmed::NotApplicable,
+                };
+                fact.with_bingx_write_shape(request.shape.map(|shape| shape.unconfirmed(reason)))
+            } else if fact.error().kind == Some(ErrorKind::InvalidInput)
                 || envelope.as_ref().is_ok_and(|e| e.code == 109400)
             {
                 fact.with_bingx_write_shape(request.shape)

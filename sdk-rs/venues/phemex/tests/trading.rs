@@ -1117,6 +1117,15 @@ fn an_id_never_seen_is_refused_unsent() {
 }
 
 fn cancel_named(e: &mut Engine<PhemexPerpetuals>, id: &str, symbol: &str) -> Vec<Action> {
+    cancel_named_by(e, id, symbol, true)
+}
+
+fn cancel_named_by(
+    e: &mut Engine<PhemexPerpetuals>,
+    id: &str,
+    symbol: &str,
+    own_orders: bool,
+) -> Vec<Action> {
     command(
         e,
         Command::CancelOrdersWithSymbols {
@@ -1125,6 +1134,7 @@ fn cancel_named(e: &mut Engine<PhemexPerpetuals>, id: &str, symbol: &str) -> Vec
                 id: id.into(),
                 symbol: symbol.into(),
             }],
+            own_orders,
         },
     )
 }
@@ -1183,17 +1193,34 @@ fn a_named_cancel_phemex_cannot_resolve_is_refused_unsent() {
     }
 }
 
-/// A listed row's own symbol routes its cancel, as by id.
+/// A listed row's own symbol routes its cancel, as by id, whoever names it.
 #[test]
 fn a_named_cancel_of_a_listed_row_goes_by_that_row() {
-    let mut e = engine_mode("Hedged");
-    let mut row = order("old");
-    row.side = OrderSide::Sell;
-    e.store_mut().upsert_order(row);
-    let a = cancel_named(&mut e, "old", "BTCUSDT");
-    let r = &writes(&a)[0];
-    assert_eq!(p(r, "orderID").as_deref(), Some("old"));
-    assert_eq!(p(r, "posSide").as_deref(), Some("Short"));
+    for own_orders in [true, false] {
+        let mut e = engine_mode("Hedged");
+        let mut row = order("old");
+        row.side = OrderSide::Sell;
+        e.store_mut().upsert_order(row);
+        let a = cancel_named_by(&mut e, "old", "BTCUSDT", own_orders);
+        let r = &writes(&a)[0];
+        assert_eq!(p(r, "orderID").as_deref(), Some("old"));
+        assert_eq!(p(r, "posSide").as_deref(), Some("Short"));
+    }
+}
+
+/// Only an algo naming its own order proves the symbol (TEAL-23). Any other caller
+/// could name the wrong one, and 10002 there would read as gone while the order rests
+/// on its real symbol, so a rowless id is refused before sending.
+#[test]
+fn a_rowless_id_another_caller_names_is_refused_unsent() {
+    let mut e = engine();
+    let a = cancel_named_by(&mut e, "stranger", "BTCUSDT", false);
+    assert!(writes(&a).is_empty());
+    assert!(
+        done(&a).unwrap_err().contains("requires a cached order"),
+        "{:?}",
+        done(&a)
+    );
 }
 
 #[test]
@@ -4190,6 +4217,87 @@ fn listed_refusals_leave_no_uncertain_lock() {
         );
         assert_eq!(writes(&a).len(), 1, "{code}: no lock after a refusal");
     }
+}
+
+// 11011 TE_REDUCE_ONLY_ABORT reads as the engine's one reduce-only refusal.
+#[test]
+fn a_reduce_only_abort_reads_as_the_engine_reason() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    let mut e = engine();
+    let a = command(
+        &mut e,
+        Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts("first")],
+        },
+    );
+    let a = raw(
+        &mut e,
+        &writes(&a)[0],
+        r#"{"code":11011,"msg":"TE_REDUCE_ONLY_ABORT","data":null}"#,
+    );
+    let error = failure(&a);
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(
+        (error.kind, error.outcome),
+        (
+            Some(safe_cex_engine::ErrorKind::Rejected),
+            Some(safe_cex_engine::Outcome::Rejected)
+        )
+    );
+    assert_eq!(error.venue_code.as_deref(), Some("11011"));
+    assert_eq!(error.venue_message.as_deref(), Some("TE_REDUCE_ONLY_ABORT"));
+}
+
+// Phemex's own words are kept, suffix and all.
+#[test]
+fn a_reduce_only_abort_keeps_the_venue_words() {
+    let mut e = engine();
+    let a = command(
+        &mut e,
+        Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts("first")],
+        },
+    );
+    let a = raw(
+        &mut e,
+        &writes(&a)[0],
+        r#"{"code":11011,"msg":"TE_REDUCE_ONLY_ABORT: no reducible quantity","data":null}"#,
+    );
+    let error = failure(&a);
+    assert_eq!(error.message, safe_cex_engine::error::REDUCE_ONLY_REFUSED);
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("TE_REDUCE_ONLY_ABORT: no reducible quantity")
+    );
+}
+
+// The abort's text under an unlisted code (19999 is REQUEST_IS_DUPLICATED) proves no
+// refusal: the placement stays unknown, never a definitive reduce-only rejection.
+#[test]
+fn a_reduce_only_text_under_an_unlisted_code_stays_unknown() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    let mut e = engine();
+    let a = command(
+        &mut e,
+        Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts("first")],
+        },
+    );
+    let a = raw(
+        &mut e,
+        &writes(&a)[0],
+        r#"{"code":19999,"msg":"TE_REDUCE_ONLY_ABORT","data":null}"#,
+    );
+    let error = failure(&a);
+    assert_ne!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(
+        error.outcome,
+        Some(safe_cex_engine::Outcome::Unknown),
+        "{error:?}"
+    );
 }
 
 #[test]
