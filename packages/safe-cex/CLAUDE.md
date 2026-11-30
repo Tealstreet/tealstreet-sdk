@@ -1420,7 +1420,9 @@ SDK.
 - **`updateOrder` never moves a caller ID to a different native order.** A
   native amend keeps the venue order and so its client ID (Bybit `REPLACE_ORDER`,
   OKX amend, Crypto.com, KuCoin Spot, WOO, Orderly, Paradex, BingX, Bitunix,
-  Coinbase). A cancel+replace path gives the replacement a GENERATED ID: reuse
+  Coinbase). Hyperliquid's passive limit modify moves the order to a new oid
+  and sends the same cloid with it, as HL's own SDK example does; HL then
+  modifies by that cloid again. A cancel+replace path gives the replacement a GENERATED ID: reuse
   collides with venue uniqueness rules (Bybit/OKX/Bitget reject it, Binance Spot
   refuses it until the old order fills, Coinbase dedupes and returns the
   cancelled order without creating one), and `Order` carries no record of

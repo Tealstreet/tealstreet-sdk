@@ -1,5 +1,6 @@
 //! Sequenced writes. A lost response reconciles account state; writes never retry.
 mod custody;
+mod modify;
 mod protective;
 mod schedule;
 mod unknown_telemetry;
@@ -137,6 +138,11 @@ enum Step {
     Places(Vec<PlaceOrderOpts>),
     Restore,
     Cancel(Vec<Order>),
+    /// A plain resting limit's amend: one native `batchModify` row for `source`.
+    Modify {
+        source: Box<Order>,
+        opts: Box<PlaceOrderOpts>,
+    },
     Leverage {
         symbol: String,
         leverage: Option<f64>,
@@ -191,6 +197,7 @@ impl Job {
             Step::Place(order) => order.symbol == symbol,
             Step::Places(orders) => orders.iter().any(|order| order.symbol == symbol),
             Step::Cancel(orders) => orders.iter().any(|order| order.symbol == symbol),
+            Step::Modify { source, .. } => source.symbol == symbol,
             Step::Leverage { symbol: market, .. } => market == symbol,
         })
     }
@@ -204,6 +211,9 @@ impl Job {
                 Step::Cancel(orders) => orders
                     .iter()
                     .any(|order| order.id == id || order.client_order_id.as_deref() == Some(id)),
+                Step::Modify { source, opts } => {
+                    source.id == id || opts.client_order_id.as_deref() == Some(id)
+                }
                 _ => false,
             })
     }
@@ -227,7 +237,7 @@ impl Job {
                     .is_none_or(|id| !older.references(id))
         };
         self.steps.iter().all(|step| match step {
-            Step::ScheduleCancel { .. } | Step::Restore => false,
+            Step::ScheduleCancel { .. } | Step::Restore | Step::Modify { .. } => false,
             Step::Place(order) => place(order),
             Step::Places(orders) => orders.iter().all(place),
             Step::Cancel(orders) => orders.iter().all(|order| {
@@ -303,6 +313,11 @@ enum Effect {
     ScheduleCancel,
     Place(Vec<Placement>),
     Cancel(Vec<Order>),
+    /// `record` is the order the modify asks for, under the client ID it carries.
+    Modify {
+        source: Box<Order>,
+        record: Box<Placement>,
+    },
     Leverage {
         symbol: String,
         leverage: f64,
@@ -346,6 +361,11 @@ struct TriggerWire {
     tpsl: &'static str,
 }
 #[derive(Serialize)]
+struct ModifyWire {
+    oid: u64,
+    order: OrderWire,
+}
+#[derive(Serialize)]
 struct CancelWire {
     a: u32,
     o: u64,
@@ -367,6 +387,10 @@ enum Action {
     },
     #[serde(rename = "cancel")]
     Cancel { cancels: Vec<CancelWire> },
+    /// Never carries `always_place` (`a`): it can place after a failed cancel, and HL
+    /// refuses an action hashed with `a: false`.
+    #[serde(rename = "batchModify")]
+    BatchModify { modifies: Vec<ModifyWire> },
     #[serde(rename = "updateLeverage")]
     Leverage {
         asset: u32,
@@ -587,7 +611,13 @@ impl Hyperliquid {
                 }
                 // Modify without always_place excludes triggers; always_place can place after failed cancel.
                 // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#modify-an-order
-                let cloid = match mint_cloid(cx) {
+                let native = modifiable(cx, &old, &opts);
+                // A modified order keeps its client ID; a replacement never reuses one.
+                let kept = old
+                    .client_order_id
+                    .clone()
+                    .filter(|c| native && valid_cloid(c));
+                let cloid = match kept.map_or_else(|| mint_cloid(cx), Ok) {
                     Ok(c) => Some(c),
                     Err(e) => {
                         cx.refuse_command(Operation::Mutation, not_sent(e));
@@ -601,7 +631,15 @@ impl Hyperliquid {
                     return;
                 }
                 amend_source = Some(id);
-                let steps = VecDeque::from([Step::Cancel(vec![old]), Step::Place(opts)]);
+                let steps = if native {
+                    replacing_order = None;
+                    VecDeque::from([Step::Modify {
+                        source: Box::new(old),
+                        opts: Box::new(opts),
+                    }])
+                } else {
+                    VecDeque::from([Step::Cancel(vec![old]), Step::Place(opts)])
+                };
                 (command, steps)
             }
             Command::SetLeverage {
@@ -924,7 +962,7 @@ impl Hyperliquid {
             return;
         }
         if self.trading.active.as_ref().is_some_and(|job| {
-            matches!(job.steps.front(), Some(Step::Cancel(_)))
+            job.releases_source()
                 && job
                     .amend_deadline
                     .is_some_and(|deadline| !before_amend_deadline(cx.now, deadline))
@@ -944,7 +982,7 @@ impl Hyperliquid {
             self.finish_trade(cx, Err(not_sent("Hyperliquid amendment source was filled")));
             return;
         }
-        if matches!(job.steps.front(), Some(Step::Cancel(_)))
+        if job.releases_source()
             && let Some(source) = &job.amend_source
             && cx.store.order(source).is_none_or(|order| {
                 !matches!(order.status, OrderStatus::Open | OrderStatus::Creating)
@@ -958,7 +996,7 @@ impl Hyperliquid {
         }
         // Partial fills send no orderUpdates, so the stored row can be far behind:
         // an amend sizes itself from a fresh read, before anything is canceled.
-        if matches!(job.steps.front(), Some(Step::Cancel(_)))
+        if job.releases_source()
             && !job.amend_read
             && let Some(source) = job.amend_source.clone()
         {
@@ -975,10 +1013,7 @@ impl Hyperliquid {
             self.trading.amend_issuing = false;
             return;
         }
-        if matches!(job.steps.front(), Some(Step::Cancel(_)))
-            && job.amend_source.is_some()
-            && !job.builder_checked
-        {
+        if job.releases_source() && job.amend_source.is_some() && !job.builder_checked {
             let builder = self
                 .account
                 .builder_approved
@@ -1070,6 +1105,11 @@ impl Hyperliquid {
                 cx.store.set_order_status(&order.id, OrderStatus::Canceling);
             }
         }
+        if let Effect::Modify { record, .. } = effect
+            && let Some(c) = &record.order.client_order_id
+        {
+            self.account.records.insert(c.clone(), (**record).clone());
+        }
         if let Effect::Place(records) = effect {
             for record in records {
                 if let Some(c) = &record.order.client_order_id {
@@ -1107,6 +1147,9 @@ impl Hyperliquid {
         command: CommandId,
         effect: &Effect,
     ) {
+        if let Effect::Modify { record, .. } = effect {
+            self.publish_trade_receipts(cx, command, &Effect::Place(vec![(**record).clone()]));
+        }
         if let Effect::Place(records) = effect {
             cx.command_progress(
                 command,
@@ -1175,6 +1218,31 @@ impl Hyperliquid {
                 ))
             }
             Step::Restore => self.prepare_protective_restore(cx),
+            Step::Modify { source, opts } => {
+                let (mut wires, grouping) = self.wires(cx, &opts)?;
+                if grouping != "na" || wires.len() != 1 {
+                    return Err("Hyperliquid amendment is not a plain limit order".into());
+                }
+                let oid = source
+                    .id
+                    .parse()
+                    .map_err(|_| "Invalid Hyperliquid order ID")?;
+                let mut record = placement_records(cx, &opts.symbol, &wires)
+                    .pop()
+                    .ok_or("Hyperliquid amendment has no order")?;
+                // HL rests the modified order as ALO (live, TEAL-29).
+                record.order.time_in_force = Some(TimeInForce::PostOnly);
+                let order = wires.pop().ok_or("Hyperliquid amendment has no order")?;
+                Ok((
+                    Action::BatchModify {
+                        modifies: vec![ModifyWire { oid, order }],
+                    },
+                    Effect::Modify {
+                        source,
+                        record: Box::new(record),
+                    },
+                ))
+            }
             Step::Cancel(orders) => {
                 let cancels = orders
                     .iter()
@@ -1354,6 +1422,17 @@ impl Hyperliquid {
                         Some(400..=407 | 409..=499) => rejected(error, ErrorKind::Rejected),
                         _ => error.outcome(Outcome::Unknown),
                     };
+                    // HL refused the whole action, so its cancel never ran.
+                    let error = match &request.effect {
+                        Effect::Modify { source, .. }
+                            if error.outcome == Some(Outcome::Rejected) =>
+                        {
+                            let mut error = error;
+                            error.message = modify::unchanged(&source.symbol, &error.message);
+                            error
+                        }
+                        _ => error,
+                    };
                     self.finish_trade(cx, Err(error));
                     return;
                 }
@@ -1385,6 +1464,13 @@ impl Hyperliquid {
                             )
                         ))
             }
+            Effect::Modify { .. } => {
+                kind == "order"
+                    && matches!(
+                        statuses.as_slice(),
+                        [Status::Resting { .. } | Status::Filled { .. } | Status::Error { .. }]
+                    )
+            }
             Effect::Leverage { .. } => kind == "default" && statuses.is_empty(),
         };
         if !valid_shape {
@@ -1394,6 +1480,10 @@ impl Hyperliquid {
             self.mark_settings_uncertain(cx, &request.effect);
             self.schedule_orders(cx);
             self.finish_trade(cx, Err(unproven("Invalid Hyperliquid command response")));
+            return;
+        }
+        if let Effect::Modify { .. } = &request.effect {
+            self.modify_reply(cx, request, statuses);
             return;
         }
         let errors = statuses
@@ -1441,7 +1531,7 @@ impl Hyperliquid {
         // Independent rows have no parent, so a deferred row proves nothing.
         let independent = request.order_reply == OrderReply::Independent;
         match request.effect {
-            Effect::ScheduleCancel => unreachable!(),
+            Effect::ScheduleCancel | Effect::Modify { .. } => unreachable!(),
             Effect::Place(records) => {
                 self.trading.active.as_mut().unwrap().builder_checked = false;
                 if statuses.is_empty() {
@@ -1833,6 +1923,7 @@ impl Hyperliquid {
             let filled = (total - left).max(0.0);
             let Some(opts) = job.steps.iter_mut().find_map(|step| match step {
                 Step::Place(opts) => Some(opts),
+                Step::Modify { opts, .. } => Some(&mut **opts),
                 _ => None,
             }) else {
                 return Err("Hyperliquid amendment has no replacement".into());
@@ -1963,6 +2054,13 @@ impl Hyperliquid {
     }
 }
 impl Job {
+    /// The next write is the one that gives up the amend source (its cancel or modify).
+    fn releases_source(&self) -> bool {
+        matches!(
+            self.steps.front(),
+            Some(Step::Cancel(_) | Step::Modify { .. })
+        )
+    }
     fn amend_owner(&self) -> Option<AmendRead> {
         Some(AmendRead {
             owner: self.custody.as_ref()?.owner(),
@@ -2031,6 +2129,31 @@ fn only_terminal_cancel(error: &str) -> bool {
                 .trim()
                 .strip_prefix("asset=")
                 .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// HL's modify cancels the order, then places the new one as a resting ALO, so a refused
+/// placement still loses it (live, TEAL-29). It is used only where the new price cannot
+/// take liquidity: a post-only order, or a limit on the passive side of the mid (mark when
+/// there is no mid). A price that may execute, or has no reference, keeps cancel-then-replace.
+fn modifiable(cx: &Cx<'_, Pending>, old: &Order, opts: &PlaceOrderOpts) -> bool {
+    if old.kind != OrderType::Limit || opts.kind != OrderType::Limit {
+        return false;
+    }
+    if opts.time_in_force == Some(TimeInForce::PostOnly) {
+        return true;
+    }
+    let Some(price) = opts.price.filter(|p| p.is_finite() && *p > 0.0) else {
+        return false;
+    };
+    let reference = cx.store.ticker(&opts.symbol).and_then(|t| {
+        [t.mid_price.unwrap_or(0.0), t.mark]
+            .into_iter()
+            .find(|p| p.is_finite() && *p > 0.0)
+    });
+    reference.is_some_and(|mid| match opts.side {
+        OrderSide::Buy => price < mid,
+        OrderSide::Sell => price > mid,
     })
 }
 

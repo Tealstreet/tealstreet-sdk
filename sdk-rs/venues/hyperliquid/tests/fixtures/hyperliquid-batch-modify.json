@@ -1,0 +1,899 @@
+{
+ "captured": "2026-12-01, Hyperliquid mainnet, team agent key (row 33) on a team account with no SOL position (TEAL-29). Account address replaced; signatures were never recorded. Every order rested at about 0.7x mid, and all were cancelled afterwards.",
+ "cases": {
+  "refused_min_value_cancels_original": {
+   "note": "The replacement fails after HL has cancelled the original, so nothing rests.",
+   "place": {
+    "request": {
+     "type": "order",
+     "orders": [
+      {
+       "a": 5,
+       "b": true,
+       "p": "49.364",
+       "s": "0.23",
+       "r": false,
+       "t": {
+        "limit": {
+         "tif": "Gtc"
+        }
+       }
+      }
+     ],
+     "grouping": "na"
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "resting": {
+          "oid": 620455165473
+         }
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   },
+   "modify": {
+    "request": {
+     "type": "batchModify",
+     "modifies": [
+      {
+       "oid": 620455165473,
+       "order": {
+        "a": 5,
+        "b": true,
+        "p": "7.0545",
+        "s": "0.23",
+        "r": false,
+        "t": {
+         "limit": {
+          "tif": "Gtc"
+         }
+        }
+       }
+      }
+     ]
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "error": "Error placing new order during modify: Order must have minimum value of $10."
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   },
+   "orderStatusOriginalAfter": {
+    "request": {
+     "type": "orderStatus",
+     "user": "0x2222222222222222222222222222222222222222",
+     "oid": 620455165473
+    },
+    "status": 200,
+    "body": {
+     "status": "order",
+     "order": {
+      "order": {
+       "coin": "SOL",
+       "side": "B",
+       "limitPx": "49.364",
+       "sz": "0.23",
+       "oid": 620455165473,
+       "timestamp": 1796063994661,
+       "triggerCondition": "N/A",
+       "isTrigger": false,
+       "triggerPx": "0.0",
+       "children": [],
+       "isPositionTpsl": false,
+       "reduceOnly": false,
+       "orderType": "Limit",
+       "origSz": "0.23",
+       "tif": "Gtc",
+       "cloid": null
+      },
+      "status": "canceled",
+      "statusTimestamp": 1796063995539
+     }
+    },
+    "endpoint": "/info"
+   }
+  },
+  "refused_min_value_first_run": {
+   "note": "The same case on the first run; a later modify of that oid answers \"Cannot modify canceled or filled order\".",
+   "place": {
+    "request": {
+     "type": "order",
+     "orders": [
+      {
+       "a": 5,
+       "b": true,
+       "p": "49.382",
+       "s": "0.23",
+       "r": false,
+       "t": {
+        "limit": {
+         "tif": "Gtc"
+        }
+       }
+      }
+     ],
+     "grouping": "na"
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "resting": {
+          "oid": 620454736934
+         }
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   },
+   "modify": {
+    "request": {
+     "type": "batchModify",
+     "modifies": [
+      {
+       "oid": 620454736934,
+       "order": {
+        "a": 5,
+        "b": true,
+        "p": "7.0556",
+        "s": "0.23",
+        "r": false,
+        "t": {
+         "limit": {
+          "tif": "Gtc"
+         }
+        }
+       }
+      }
+     ]
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "error": "Error placing new order during modify: Order must have minimum value of $10."
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   },
+   "orderStatusOriginalAfter": {
+    "request": {
+     "type": "orderStatus",
+     "user": "0x2222222222222222222222222222222222222222",
+     "oid": 620454736934
+    },
+    "status": 200,
+    "body": {
+     "status": "order",
+     "order": {
+      "order": {
+       "coin": "SOL",
+       "side": "B",
+       "limitPx": "49.382",
+       "sz": "0.23",
+       "oid": 620454736934,
+       "timestamp": 1796063962699,
+       "triggerCondition": "N/A",
+       "isTrigger": false,
+       "triggerPx": "0.0",
+       "children": [],
+       "isPositionTpsl": false,
+       "reduceOnly": false,
+       "orderType": "Limit",
+       "origSz": "0.23",
+       "tif": "Gtc",
+       "cloid": null
+      },
+      "status": "canceled",
+      "statusTimestamp": 1796063963720
+     }
+    },
+    "endpoint": "/info"
+   },
+   "followUpModify": {
+    "request": {
+     "type": "batchModify",
+     "modifies": [
+      {
+       "oid": 620454736934,
+       "order": {
+        "a": 5,
+        "b": true,
+        "p": "48.676",
+        "s": "0.23",
+        "r": false,
+        "t": {
+         "limit": {
+          "tif": "Gtc"
+         }
+        }
+       }
+      }
+     ]
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "error": "Cannot modify canceled or filled order"
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   }
+  },
+  "refused_tick_size_keeps_original": {
+   "note": "Refused in validation; the original stays open.",
+   "place": {
+    "request": {
+     "type": "order",
+     "orders": [
+      {
+       "a": 5,
+       "b": true,
+       "p": "49.364",
+       "s": "0.23",
+       "r": false,
+       "t": {
+        "limit": {
+         "tif": "Gtc"
+        }
+       }
+      }
+     ],
+     "grouping": "na"
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "resting": {
+          "oid": 620455134876
+         }
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   },
+   "modify": {
+    "request": {
+     "type": "batchModify",
+     "modifies": [
+      {
+       "oid": 620455134876,
+       "order": {
+        "a": 5,
+        "b": true,
+        "p": "49.3653",
+        "s": "0.23",
+        "r": false,
+        "t": {
+         "limit": {
+          "tif": "Gtc"
+         }
+        }
+       }
+      }
+     ]
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "error": "Price must be divisible by tick size. asset=5"
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   },
+   "orderStatusOriginalAfter": {
+    "request": {
+     "type": "orderStatus",
+     "user": "0x2222222222222222222222222222222222222222",
+     "oid": 620455134876
+    },
+    "status": 200,
+    "body": {
+     "status": "order",
+     "order": {
+      "order": {
+       "coin": "SOL",
+       "side": "B",
+       "limitPx": "49.364",
+       "sz": "0.23",
+       "oid": 620455134876,
+       "timestamp": 1796063992003,
+       "triggerCondition": "N/A",
+       "isTrigger": false,
+       "triggerPx": "0.0",
+       "children": [],
+       "isPositionTpsl": false,
+       "reduceOnly": false,
+       "orderType": "Limit",
+       "origSz": "0.23",
+       "tif": "Gtc",
+       "cloid": null
+      },
+      "status": "open",
+      "statusTimestamp": 1796063992003
+     }
+    },
+    "endpoint": "/info"
+   }
+  },
+  "refused_unknown_oid_keeps_original": {
+   "note": "oid 1 does not exist; the order placed beforehand stays open.",
+   "place": {
+    "request": {
+     "type": "order",
+     "orders": [
+      {
+       "a": 5,
+       "b": true,
+       "p": "49.364",
+       "s": "0.23",
+       "r": false,
+       "t": {
+        "limit": {
+         "tif": "Gtc"
+        }
+       }
+      }
+     ],
+     "grouping": "na"
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "resting": {
+          "oid": 620455177298
+         }
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   },
+   "modify": {
+    "request": {
+     "type": "batchModify",
+     "modifies": [
+      {
+       "oid": 1,
+       "order": {
+        "a": 5,
+        "b": true,
+        "p": "49.364",
+        "s": "0.23",
+        "r": false,
+        "t": {
+         "limit": {
+          "tif": "Gtc"
+         }
+        }
+       }
+      }
+     ]
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "error": "Cannot modify canceled or filled order"
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   },
+   "orderStatusOriginalAfter": {
+    "request": {
+     "type": "orderStatus",
+     "user": "0x2222222222222222222222222222222222222222",
+     "oid": 620455177298
+    },
+    "status": 200,
+    "body": {
+     "status": "order",
+     "order": {
+      "order": {
+       "coin": "SOL",
+       "side": "B",
+       "limitPx": "49.364",
+       "sz": "0.23",
+       "oid": 620455177298,
+       "timestamp": 1796063996490,
+       "triggerCondition": "N/A",
+       "isTrigger": false,
+       "triggerPx": "0.0",
+       "children": [],
+       "isPositionTpsl": false,
+       "reduceOnly": false,
+       "orderType": "Limit",
+       "origSz": "0.23",
+       "tif": "Gtc",
+       "cloid": null
+      },
+      "status": "open",
+      "statusTimestamp": 1796063996490
+     }
+    },
+    "endpoint": "/info"
+   }
+  },
+  "accepted_new_oid_original_cancelled": {
+   "note": "Accepted: HL answers a NEW resting oid, and the original is cancelled.",
+   "place": {
+    "request": {
+     "type": "order",
+     "orders": [
+      {
+       "a": 5,
+       "b": true,
+       "p": "49.413",
+       "s": "0.23",
+       "r": false,
+       "t": {
+        "limit": {
+         "tif": "Gtc"
+        }
+       }
+      }
+     ],
+     "grouping": "na"
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "resting": {
+          "oid": 620455626871
+         }
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   },
+   "modify": {
+    "request": {
+     "type": "batchModify",
+     "modifies": [
+      {
+       "oid": 620455626871,
+       "order": {
+        "a": 5,
+        "b": true,
+        "p": "48.707",
+        "s": "0.23",
+        "r": false,
+        "t": {
+         "limit": {
+          "tif": "Gtc"
+         }
+        }
+       }
+      }
+     ]
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "resting": {
+          "oid": 620455638119
+         }
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   },
+   "orderStatusOriginalAfter": {
+    "request": {
+     "type": "orderStatus",
+     "user": "0x2222222222222222222222222222222222222222",
+     "oid": 620455626871
+    },
+    "status": 200,
+    "body": {
+     "status": "order",
+     "order": {
+      "order": {
+       "coin": "SOL",
+       "side": "B",
+       "limitPx": "49.413",
+       "sz": "0.23",
+       "oid": 620455626871,
+       "timestamp": 1796064034237,
+       "triggerCondition": "N/A",
+       "isTrigger": false,
+       "triggerPx": "0.0",
+       "children": [],
+       "isPositionTpsl": false,
+       "reduceOnly": false,
+       "orderType": "Limit",
+       "origSz": "0.23",
+       "tif": "Gtc",
+       "cloid": null
+      },
+      "status": "canceled",
+      "statusTimestamp": 1796064035141
+     }
+    },
+    "endpoint": "/info"
+   },
+   "orderStatusNewOid": {
+    "request": {
+     "type": "orderStatus",
+     "user": "0x2222222222222222222222222222222222222222",
+     "oid": 620455638119
+    },
+    "status": 200,
+    "body": {
+     "status": "order",
+     "order": {
+      "order": {
+       "coin": "SOL",
+       "side": "B",
+       "limitPx": "48.707",
+       "sz": "0.23",
+       "oid": 620455638119,
+       "timestamp": 1796064035141,
+       "triggerCondition": "N/A",
+       "isTrigger": false,
+       "triggerPx": "0.0",
+       "children": [],
+       "isPositionTpsl": false,
+       "reduceOnly": false,
+       "orderType": "Limit",
+       "origSz": "0.23",
+       "tif": "Alo",
+       "cloid": null
+      },
+      "status": "open",
+      "statusTimestamp": 1796064035141
+     }
+    },
+    "endpoint": "/info"
+   }
+  },
+  "accepted_info_lag": {
+   "note": "On another run, the immediate orderStatus still showed the original open at its old price, with the new oid unknownOid. openOrders a moment later listed only the new oid at the new price.",
+   "place": {
+    "request": {
+     "type": "order",
+     "orders": [
+      {
+       "a": 5,
+       "b": true,
+       "p": "49.364",
+       "s": "0.23",
+       "r": false,
+       "t": {
+        "limit": {
+         "tif": "Gtc"
+        }
+       }
+      }
+     ],
+     "grouping": "na"
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "resting": {
+          "oid": 620455196812
+         }
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   },
+   "modify": {
+    "request": {
+     "type": "batchModify",
+     "modifies": [
+      {
+       "oid": 620455196812,
+       "order": {
+        "a": 5,
+        "b": true,
+        "p": "48.659",
+        "s": "0.23",
+        "r": false,
+        "t": {
+         "limit": {
+          "tif": "Gtc"
+         }
+        }
+       }
+      }
+     ]
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "resting": {
+          "oid": 620455208736
+         }
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   },
+   "orderStatusOriginalAfter": {
+    "request": {
+     "type": "orderStatus",
+     "user": "0x2222222222222222222222222222222222222222",
+     "oid": 620455196812
+    },
+    "status": 200,
+    "body": {
+     "status": "order",
+     "order": {
+      "order": {
+       "coin": "SOL",
+       "side": "B",
+       "limitPx": "49.364",
+       "sz": "0.23",
+       "oid": 620455196812,
+       "timestamp": 1796063999175,
+       "triggerCondition": "N/A",
+       "isTrigger": false,
+       "triggerPx": "0.0",
+       "children": [],
+       "isPositionTpsl": false,
+       "reduceOnly": false,
+       "orderType": "Limit",
+       "origSz": "0.23",
+       "tif": "Gtc",
+       "cloid": null
+      },
+      "status": "open",
+      "statusTimestamp": 1796063999175
+     }
+    },
+    "endpoint": "/info"
+   },
+   "orderStatusNewOid": {
+    "request": {
+     "type": "orderStatus",
+     "user": "0x2222222222222222222222222222222222222222",
+     "oid": 620455208736
+    },
+    "status": 200,
+    "body": {
+     "status": "unknownOid"
+    },
+    "endpoint": "/info"
+   },
+   "openOrdersLater": {
+    "request": {
+     "type": "openOrders",
+     "user": "0x2222222222222222222222222222222222222222"
+    },
+    "status": 200,
+    "body": [
+     {
+      "coin": "SOL",
+      "side": "B",
+      "limitPx": "48.659",
+      "sz": "0.23",
+      "oid": 620455208736,
+      "timestamp": 1796064000115,
+      "origSz": "0.23"
+     },
+     {
+      "coin": "SOL",
+      "side": "B",
+      "limitPx": "7.0545",
+      "sz": "1.56",
+      "oid": 620455119482,
+      "timestamp": 1796063991032,
+      "origSz": "1.56"
+     }
+    ],
+    "endpoint": "/info"
+   }
+  },
+  "far_below_oracle_accepted": {
+   "note": "A modify to 0.1x the oracle price (size raised to clear $10) was ACCEPTED as a new oid, not refused by an oracle band; the original is cancelled.",
+   "place": {
+    "request": {
+     "type": "order",
+     "orders": [
+      {
+       "a": 5,
+       "b": true,
+       "p": "49.364",
+       "s": "0.23",
+       "r": false,
+       "t": {
+        "limit": {
+         "tif": "Gtc"
+        }
+       }
+      }
+     ],
+     "grouping": "na"
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "resting": {
+          "oid": 620455106506
+         }
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   },
+   "modify": {
+    "request": {
+     "type": "batchModify",
+     "modifies": [
+      {
+       "oid": 620455106506,
+       "order": {
+        "a": 5,
+        "b": true,
+        "p": "7.0545",
+        "s": "1.56",
+        "r": false,
+        "t": {
+         "limit": {
+          "tif": "Gtc"
+         }
+        }
+       }
+      }
+     ]
+    },
+    "status": 200,
+    "body": {
+     "status": "ok",
+     "response": {
+      "type": "order",
+      "data": {
+       "statuses": [
+        {
+         "resting": {
+          "oid": 620455119482
+         }
+        }
+       ]
+      }
+     }
+    },
+    "endpoint": "/exchange"
+   },
+   "orderStatusOriginalAfter": {
+    "request": {
+     "type": "orderStatus",
+     "user": "0x2222222222222222222222222222222222222222",
+     "oid": 620455106506
+    },
+    "status": 200,
+    "body": {
+     "status": "order",
+     "order": {
+      "order": {
+       "coin": "SOL",
+       "side": "B",
+       "limitPx": "49.364",
+       "sz": "0.23",
+       "oid": 620455106506,
+       "timestamp": 1796063990015,
+       "triggerCondition": "N/A",
+       "isTrigger": false,
+       "triggerPx": "0.0",
+       "children": [],
+       "isPositionTpsl": false,
+       "reduceOnly": false,
+       "orderType": "Limit",
+       "origSz": "0.23",
+       "tif": "Gtc",
+       "cloid": null
+      },
+      "status": "canceled",
+      "statusTimestamp": 1796063991032
+     }
+    },
+    "endpoint": "/info"
+   }
+  }
+ }
+}
