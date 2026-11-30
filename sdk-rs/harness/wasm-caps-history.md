@@ -2508,3 +2508,15 @@ post-only refusal and is covered by the reserve.
 | --- | ---: | ---: | ---: |
 | hyperliquid | 2519353 | 2516992 | 2530304 |
 | combined | 18275160 | 18271232 | 18285568 |
+
+## 2026-12-01 — #3882 venue order minimum on the algo store raises the asterdex cap
+
+#3882 lends each venue's `order_minimum` to the TWAP start gate through
+`Engine::order_minimum`. At PR head `1613c9371fa`, Rust SDK run 46531840127 fails
+`wasm family (asterdex)` (job 142248562878) and the asterdex replay measurement:
+`venue wasm 2470720 exceeds 2469888 bytes`. `combined consumers` passes, and every
+other family fits. Rule 17 gives ceil((2470720 + 10 KiB) / 1 KiB) KiB = 2481152.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| asterdex | 2470720 | 2469888 | 2481152 |
