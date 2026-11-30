@@ -1660,6 +1660,35 @@ fn cancellation_with_symbol_uses_native_id_without_store_lookup() {
     h.respond(request, 200, r#"{"canceled":["unseen"],"not_canceled":{}}"#);
     assert!(matches!(&h.done[..], [(91, Ok(_))]));
 }
+/// TEAL-25: Polymarket cancels by order id alone and never sends the named market,
+/// so a wrong symbol cannot misroute a rowless named cancel from any caller, and a
+/// `not_canceled` answer fails the command (unconfirmed), never reports a cancel.
+#[test]
+fn a_rowless_named_cancels_not_found_answer_fails_never_cancelled() {
+    for own_orders in [false, true] {
+        let mut h = H::new();
+        h.command(Command::CancelOrdersWithSymbols {
+            command: 92,
+            orders: vec![CancelOrderRef {
+                id: "unseen".into(),
+                symbol: "wrong-market".into(),
+            }],
+            own_orders,
+        });
+        let request = h.take("/orders");
+        assert_eq!(request.body.as_deref(), Some(r#"["unseen"]"#));
+        h.respond(
+            request,
+            200,
+            r#"{"canceled":[],"not_canceled":{"unseen":"Order not found or already canceled"}}"#,
+        );
+        assert!(
+            matches!(&h.done[..], [(92, Err(_))]),
+            "{own_orders}: {:?}",
+            h.done
+        );
+    }
+}
 
 #[test]
 fn write_failures_preserve_definitive_text_and_separate_ambiguous_diagnostics() {
