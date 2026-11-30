@@ -78,6 +78,8 @@ const CODES: CodeTable = CodeTable {
         // Authentication.
         refused(Key::Int(152401), ErrorKind::AuthInvalid),
         refused(Key::Int(152402), ErrorKind::AuthExpired),
+        // Stale ACCESS-TIMESTAMP, checked before processing; never resent.
+        refused(Key::Int(152405), ErrorKind::Rejected),
         refused(Key::Int(152406), ErrorKind::AuthPermission),
         refused(Key::Int(152408), ErrorKind::AuthInvalid),
         refused(Key::Int(152409), ErrorKind::AuthInvalid),

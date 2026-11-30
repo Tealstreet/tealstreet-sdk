@@ -107,3 +107,14 @@ row acknowledgement to the Store and cannot authorize put-back or replacement.
 Success code `0` and aggregate status codes `1`/`2` retain their row semantics.
 An uncertain error envelope emits one `order.outcome_unknown` event alongside
 the existing logical child-failure report and its per-element journal.
+
+## Stale request timestamps (152405)
+
+BloFin refuses an `ACCESS-TIMESTAMP` more than 60 s behind its clock with 152405,
+before processing. Every request is signed at dispatch, so a 152405 means the
+signed request was held before delivery (typically across device sleep) or the
+host clock was off. Reads report it as that refusal, with its venue code, instead of a missing
+list, and keep their existing retries, each freshly signed. Writes classify it as a known
+`Rejected` refusal and are never resent. Startup still treats it as transient.
+BloFin documents no server-time endpoint; protocol time stays the host's
+synchronized clock (TEALSTREET-NEXT-E6R).
