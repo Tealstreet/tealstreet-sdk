@@ -456,22 +456,25 @@ impl AccountSigningMode {
 }
 
 /// An attachment acknowledgement, never a requested-mode or pending-proof hint.
+/// A Delegated one also says whether a Cosigned choice would return the account in
+/// place with its algos running (`returnsInPlace`, AGT-383) or release and rebuild it.
 pub fn account_signing_mode(
     account_name: &str,
     requested: AccountSigningMode,
     actual: AccountSigningMode,
+    returns_in_place: bool,
 ) -> String {
-    msg(
-        account_name,
-        "account-signing-mode",
-        json!({
-            "version": 1,
-            "requestedMode": requested,
-            "actualMode": actual,
-            "attached": true,
-            "reason": if requested == actual { "requested" } else { "delegated-enabled-elsewhere" },
-        }),
-    )
+    let mut data = json!({
+        "version": 1,
+        "requestedMode": requested,
+        "actualMode": actual,
+        "attached": true,
+        "reason": if requested == actual { "requested" } else { "delegated-enabled-elsewhere" },
+    });
+    if actual == AccountSigningMode::Delegated {
+        data["returnsInPlace"] = returns_in_place.into();
+    }
+    msg(account_name, "account-signing-mode", data)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1080,7 +1083,7 @@ mod mode_state_tests {
     fn a_mode_confirmation_is_bound_to_the_attached_registration() {
         for requested in [AccountSigningMode::Cosigned, AccountSigningMode::Delegated] {
             let frame: Value = serde_json::from_str(&with_instance_id(
-                account_signing_mode("alias", requested, AccountSigningMode::Delegated),
+                account_signing_mode("alias", requested, AccountSigningMode::Delegated, false),
                 "current-registration",
             ))
             .unwrap();
@@ -1090,7 +1093,7 @@ mod mode_state_tests {
             assert_eq!(frame["d"]["instanceId"], "current-registration");
             assert_eq!(
                 frame["d"]["data"],
-                json!({"version":1,"requestedMode":requested,"actualMode":"delegated","attached":true,"reason":if requested == AccountSigningMode::Delegated {"requested"} else {"delegated-enabled-elsewhere"}})
+                json!({"version":1,"requestedMode":requested,"actualMode":"delegated","attached":true,"reason":if requested == AccountSigningMode::Delegated {"requested"} else {"delegated-enabled-elsewhere"},"returnsInPlace":false})
             );
         }
     }

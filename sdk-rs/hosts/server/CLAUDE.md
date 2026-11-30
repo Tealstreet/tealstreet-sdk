@@ -215,6 +215,10 @@ dispatch handles never retain it. Reconfiguration shares that authority between
 accounts, and the last account owner drop erases retained engine handles.
 Confirmed joins and upgrades publish `account-signing-mode` to each confirmed
 registration's label/instanceId. Refusals have attached=false and no actualMode.
+An actualMode `delegated` confirmation also carries boolean `returnsInPlace`
+(`Account.link.is_some()`): true means a Cosigned choice returns the account in place
+with its algos running (AGT-383); false means it is released and rebuilt. Cosigned
+confirmations omit it; clients treat absence (older boxes) as false.
 Socket handover and possession verification precede any transition. A verified
 resident public-key join uses the local key proof, not an unsigned startup read.
 Coinbase COSIGNED proves its opaque CDP key through native JWT/private startup,

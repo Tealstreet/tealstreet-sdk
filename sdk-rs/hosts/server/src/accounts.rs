@@ -579,7 +579,11 @@ impl Account {
             (requested, outbox.clone(), registration.map(Arc::from)),
         );
         outbox(crate::envelope::account_signing_mode(
-            label, requested, actual,
+            label,
+            requested,
+            actual,
+            // A browser signer survives, so a Cosigned choice returns it in place (AGT-383).
+            self.link.is_some(),
         ));
     }
 
@@ -599,7 +603,10 @@ impl Account {
                 })
             {
                 outbox(crate::envelope::account_signing_mode(
-                    label, *requested, actual,
+                    label,
+                    *requested,
+                    actual,
+                    self.link.is_some(),
                 ));
             }
         }
