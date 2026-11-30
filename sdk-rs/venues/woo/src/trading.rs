@@ -5,6 +5,7 @@ use crate::{
 };
 use safe_cex_engine::model::*;
 use safe_cex_engine::text::JoinWith;
+use safe_cex_engine::write_plan::LegRole;
 use safe_cex_engine::{
     Command, CommandId, Cx, ErrorKind, Method, Outcome, Response, TimerId, VenueError, num,
 };
@@ -13,8 +14,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone)]
 enum Accepted {
-    Regular(Option<OrderIdentityReceipt>),
-    Algo,
+    /// Reporting only: a bracketed order's entry lots carry `Entry` (AGT-214).
+    Regular(Option<OrderIdentityReceipt>, Option<LegRole>),
+    /// Reporting only: an entry's positional TP/SL carries its part in the split (AGT-214).
+    Algo(Option<LegRole>),
     Ids(Vec<String>),
     Canceled(String),
     CancelAll,
@@ -68,6 +71,29 @@ struct Job {
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
     split_report: Option<crate::split_report::SplitReport>,
+    telemetry_write: Option<(safe_cex_engine::RequestId, Option<u16>)>,
+    telemetry_unknown: Option<(safe_cex_engine::RequestId, Option<u16>)>,
+}
+
+impl Job {
+    fn unknown_event(&self, now: f64, error: &VenueError) -> Option<safe_cex_engine::LogEvent> {
+        let (request, status) = self.telemetry_unknown.or(self.telemetry_write)?;
+        (error.outcome == Some(Outcome::Unknown)).then(|| {
+            crate::unknown_outcome::event(&safe_cex_engine::EngineUnknownOutcome {
+                now,
+                command: self.command,
+                request,
+                status,
+                error,
+            })
+        })
+    }
+}
+
+fn emit_unknown(cx: &mut Cx<'_, Pending>, event: Option<safe_cex_engine::LogEvent>) {
+    if let Some(event) = event {
+        cx.event(event.level, event.code, event.message, event.fields);
+    }
 }
 #[derive(Default)]
 pub struct Trading {
@@ -423,7 +449,7 @@ impl Woo {
             "/v3/algo/order",
             vec![],
             Some(body),
-            Accepted::Algo,
+            Accepted::Algo(None),
         ))
     }
     fn build_places(
@@ -466,6 +492,7 @@ impl Woo {
                 } else {
                     "LIMIT"
                 };
+                let lots = steps.len();
                 for quantity in quantities(o.amount, m)? {
                     let mut params = vec![
                         ("symbol".into(), symbol.clone()),
@@ -491,26 +518,53 @@ impl Woo {
                         "/v1/order",
                         params,
                         None,
-                        Accepted::Regular(o.client_order_id.as_ref().map(|identity| {
-                            OrderIdentityReceipt {
-                                symbol: o.symbol.clone(),
-                                kind: OrderIdentityKind::ClientOrderId,
-                                identity: identity.clone(),
-                            }
-                        })),
+                        Accepted::Regular(
+                            o.client_order_id
+                                .as_ref()
+                                .map(|identity| OrderIdentityReceipt {
+                                    symbol: o.symbol.clone(),
+                                    kind: OrderIdentityKind::ClientOrderId,
+                                    identity: identity.clone(),
+                                }),
+                            None,
+                        ),
                     ));
                 }
-                if o.stop_loss.is_some_and(|v| v > 0.0) || o.take_profit.is_some_and(|v| v > 0.0) {
+                let sl = o.stop_loss.is_some_and(|v| v > 0.0);
+                let tp = o.take_profit.is_some_and(|v| v > 0.0);
+                if sl || tp {
+                    for lot in steps.range_mut(lots..) {
+                        if let Step::Write {
+                            accepted: Accepted::Regular(_, role),
+                            ..
+                        } = lot
+                        {
+                            *role = Some(LegRole::Entry);
+                        }
+                    }
                     let mut closing = o.clone();
                     closing.side = o.side.opposite();
-                    steps.push_back(self.positional(
+                    let mut legs = self.positional(
                         cx,
                         &closing,
                         o.stop_loss,
                         o.take_profit,
                         o.sl_trigger_type.or(o.trigger_type),
                         o.tp_trigger_type.or(o.trigger_type),
-                    )?);
+                    )?;
+                    // One native algo holds both legs; together they are `Other`.
+                    if let Step::Write {
+                        accepted: Accepted::Algo(role),
+                        ..
+                    } = &mut legs
+                    {
+                        *role = Some(match (sl, tp) {
+                            (true, false) => LegRole::StopLoss,
+                            (false, true) => LegRole::TakeProfit,
+                            _ => LegRole::Other,
+                        });
+                    }
+                    steps.push_back(legs);
                 }
             } else if o.kind == OrderType::TrailingStopLoss {
                 let t = cx.store.ticker(&o.symbol).unwrap();
@@ -549,7 +603,7 @@ impl Woo {
                     "/v3/algo/order",
                     vec![],
                     Some(body),
-                    Accepted::Algo,
+                    Accepted::Algo(None),
                 ));
             } else if o.amount > 0.0 {
                 for quantity in quantities(o.amount, m)? {
@@ -579,7 +633,7 @@ impl Woo {
                         "/v3/algo/order",
                         vec![],
                         Some(body),
-                        Accepted::Algo,
+                        Accepted::Algo(None),
                     ));
                 }
             } else {
@@ -981,6 +1035,8 @@ impl Woo {
                     errors: Vec::new(),
                     effective: false,
                     split_report: None,
+                    telemetry_write: None,
+                    telemetry_unknown: None,
                 });
                 self.trade_pump(cx);
             }
@@ -1023,7 +1079,9 @@ impl Woo {
                     error.message = message;
                     // Independent legs cannot prove that the whole command was refused.
                     error.outcome = unknown.then_some(Outcome::Unknown);
+                    let event = job.unknown_event(cx.now, &error);
                     cx.fail(job.command, error);
+                    emit_unknown(cx, event);
                 }
                 continue;
             };
@@ -1038,18 +1096,20 @@ impl Woo {
                                 .iter()
                                 .filter_map(|step| match step {
                                     Step::Write { accepted, .. } => Some(match accepted {
-                                        Accepted::Regular(receipt) => {
-                                            receipt.as_ref().map(|r| r.identity.clone())
+                                        Accepted::Regular(receipt, role) => {
+                                            (receipt.as_ref().map(|r| r.identity.clone()), *role)
                                         }
-                                        _ => None,
+                                        Accepted::Algo(role) => (None, *role),
+                                        _ => (None, None),
                                     }),
                                     _ => None,
                                 })
                                 .enumerate()
-                                .map(|(index, client_order_id)| {
+                                .map(|(index, (client_order_id, role))| {
                                     safe_cex_engine::write_plan::Element {
                                         index,
                                         client_order_id,
+                                        role,
                                     }
                                 })
                                 .collect();
@@ -1107,7 +1167,7 @@ impl Woo {
                         }
                     }
                     if let Step::Write {
-                        accepted: Accepted::Regular(Some(receipt)),
+                        accepted: Accepted::Regular(Some(receipt), _),
                         ..
                     } = &outbound
                     {
@@ -1142,6 +1202,7 @@ impl Woo {
                     {
                         report.request_id = Some(request);
                     }
+                    self.trading.active.as_mut().unwrap().telemetry_write = Some((request, None));
                     self.trading.next_write =
                         cx.now + if method == Method::Put { 200.0 } else { 100.0 };
                     if is_algo {
@@ -1224,6 +1285,7 @@ impl Woo {
             {
                 error.outcome = None;
             }
+            let mut event = None;
             if let Some(report) = job.split_report.as_ref() {
                 if error.outcome == Some(Outcome::Unknown) {
                     cx.command_error(job.command, error.message.clone());
@@ -1231,12 +1293,21 @@ impl Woo {
                     cx.event(event.level, event.code, event.message, event.fields);
                 }
                 error = report.attach(error);
+            } else {
+                event = job.unknown_event(cx.now, &error);
             }
             cx.fail(job.command, error);
+            emit_unknown(cx, event);
         }
         self.trading.waiting = false;
     }
     fn trade_write_failed(&mut self, cx: &mut Cx<'_, Pending>, step: &Step, mut error: VenueError) {
+        if error.outcome == Some(Outcome::Unknown)
+            && let Some(job) = &mut self.trading.active
+            && job.telemetry_unknown.is_none()
+        {
+            job.telemetry_unknown = job.telemetry_write;
+        }
         if let Step::Write {
             accepted: Accepted::CancelAll,
             path,
@@ -1349,6 +1420,12 @@ impl Woo {
         {
             report.status = Some(response.status);
         }
+        if matches!(request.step, Step::Write { .. })
+            && let Some(job) = &mut self.trading.active
+            && let Some((_, status)) = &mut job.telemetry_write
+        {
+            *status = Some(response.status);
+        }
         if let Step::Touch { ref symbol, side } = request.step {
             #[derive(Deserialize)]
             struct Touch {
@@ -1439,7 +1516,7 @@ impl Woo {
                         return Err("WOO mutation was not accepted".into());
                     }
                     match accepted {
-                        Accepted::Regular(_) => {
+                        Accepted::Regular(..) => {
                             #[derive(Deserialize)]
                             struct Placed {
                                 #[serde(deserialize_with = "id")]
@@ -1457,7 +1534,7 @@ impl Woo {
                                 .ids
                                 .push(result.order_id);
                         }
-                        Accepted::Algo => {
+                        Accepted::Algo(_) => {
                             #[derive(Deserialize)]
                             struct Rows {
                                 rows: Vec<Row>,
@@ -1713,6 +1790,26 @@ fn not_sent(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(Outcome::NotSent)
 }
 
+/// "Insufficient position for reduce only order.": WOO's `errorCode` under its
+/// generic `-1012`, captured from a flat account (tests/fixtures/reduce-only-refusal.json).
+const REDUCE_ONLY_ERROR_CODE: i64 = 302_138;
+
+/// Only the exact captured shape: a 400 whose integer `code`, integer `errorCode`
+/// and string `message` all parse. Anything else keeps the ordinary classification.
+fn reduce_only_refusal(response: &Response<'_>) -> Option<VenueError> {
+    #[derive(Deserialize)]
+    struct Refusal {
+        code: i64,
+        #[serde(rename = "errorCode")]
+        error_code: i64,
+        message: String,
+    }
+    let refusal = serde_json::from_str::<Refusal>(response.body).ok()?;
+    (response.status == 400
+        && (refusal.code, refusal.error_code) == (-1012, REDUCE_ONLY_ERROR_CODE))
+        .then(|| VenueError::reduce_only_refused(refusal.message).venue_code("-1012"))
+}
+
 /// A refused write answer, classified by HTTP status and WOO's documented
 /// error codes. Rate limits, 408/5xx and malformed answers do not prove a refusal.
 pub(crate) fn answer_failure(response: &Response<'_>, message: String) -> VenueError {
@@ -1720,6 +1817,9 @@ pub(crate) fn answer_failure(response: &Response<'_>, message: String) -> VenueE
     struct Code {
         code: Option<i64>,
         success: Option<bool>,
+    }
+    if let Some(refusal) = reduce_only_refusal(response) {
+        return refusal;
     }
     let error = VenueError::new(message);
     let rejected = |error: VenueError, kind| error.kind(kind).outcome(Outcome::Rejected);

@@ -21,6 +21,8 @@ Ticker seen-times survive `Store::set_tickers` for unchanged prices; see
 Bitget login-only timestamp-expiry recovery samples a bounded public clock and
 re-signs on the current socket at dispatch. See `sdk-rs/venues/bitget/README.md`.
 
+Tests that build throwaway git repos must isolate the environment first (`sdk-rs/scripts/git_fixture_isolation.py`, `sdk-rs/harness/git-fixture-isolation.mjs`, `scripts/git-fixture-isolation.cjs`): an inherited `GIT_DIR` sent fixture commits into a real checkout and replaced PR #3858's branch.
+
 Synthetic-fixture scan provenance is documented beside exact historical records
 in [`.gitleaksignore`](.gitleaksignore); current fixture construction stays in its package tests.
 
@@ -56,10 +58,24 @@ A reduce-only or `close` order carrying a non-zero stop-loss or take-profit is r
 (`PlaceOrderOpts::reduce_only_with_attached_legs`, AGT-120). The TS reference mirrors it in
 every `placeOrder`/`placeOrders` with `reduceOnlyWithAttachedLegs`.
 
+Hyperliquid amends a passive plain limit with one `batchModify` (TEAL-33). HL cancels
+first, so "Error placing new order during modify" is the lost-order outcome; only its
+captured validation refusals leave the order unchanged. A GTC price that may execute keeps
+cancel-then-replace; a post-only one, or an ALO row of unknown intent after a reload, is
+refused `notSent`, never switched to GTC. See `sdk-rs/venues/hyperliquid/README.md` "Native limit amends".
+
 Lighter placements complete only on venue proof (an `accountOrders` row or a
 failed `tx`), never on the `sendTx` ACK alone; plain limit amends are one native
 modify, completed only by its executed `tx`. A failed or unproven transaction
 resyncs the nonce. See `sdk-rs/venues/lighter/README.md` (AGT-45, AGT-77).
+
+A split bracket's own entry and legs, never another order's rows, carry an optional
+`role` (`entry`/`takeProfit`/`stopLoss`/`other`) on OKX, Binance, BingX futures, AsterDEX,
+GRVT, Backpack limit entries, Hyperliquid and WOO, whose one positional algo holding both
+legs is `other`. Display data only, never outcome evidence (AGT-214; `delegated-order-frames.md`).
+DELEGATED receipts carry it too (`DELEGATED_LEG_ROLES` on since the router accepted it, AGT-252).
+Hosted `callMethod:done` errors already forward the engine error with roles, so readers of
+those frames must stay lenient: an unknown `role` drops only itself, never the leg or list.
 
 Bitunix keeps one position TP/SL order per position, both legs under one id, and
 a placement without a leg replaces it. The REST pending list has no `type`, so

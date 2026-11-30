@@ -136,16 +136,28 @@ What it captures:
   transport failures, through `safe_cex_native::report`. Each account's
   transport is built `with_venue`, so its failures carry `venue` beside `kind`
   and `target` (host and route, never a URL). The shared HTTP-tunnel socket
-  pool serves many venues and reports none.
+  pool serves many venues and reports none. A transport failure also carries
+  closed `cause` (from the transport's own wording, e.g. `tunnel_closed`,
+  `timeout`, `http_5xx`) and, for a request, `route` (`direct`, `proxy`,
+  `tunnel`) and `endpoint_class` (the engine request class). It groups by
+  kind + route + cause for a request and kind + host + cause for a socket open:
+  venue and request class are tags, so one tunnel condition is one issue whose
+  venue split shows in its tags. The throttle key still includes `target`, so
+  each venue host and route sends its own sample. Transport failures are sent
+  at warning level (the engine retries them) except `proxy_auth`, our own proxy
+  refusing our authorization, which stays an error. Until this grouping, the
+  fingerprint was kind + target, so one tunnel condition became one issue per
+  venue host (EXCHANGE-SERVER-A7, AA, AD, AC, B2, AX and AP).
 
-Warnings are not sent.
+Other warnings are not sent.
 
 Every event is rebuilt from an allowlist:
-- a fixed summary per condition, never error text or a venue payload;
+- a fixed summary per condition, never error text or a venue payload; a
+  transport failure's summary appends its closed cause and route or host;
 - a scrubbed fingerprint and exception type;
 - stack frames' function, module, file, line and column only;
-- tags `service`, `box`, `kind`, `error_kind`, `venue_code`, `venue` and
-  `target`;
+- tags `service`, `box`, `kind`, `error_kind`, `venue_code`, `venue`,
+  `target`, `route`, `endpoint_class` and `cause`;
 - `user.id` and tag `user_id` from the account's captured, verified proxy-token
   `userId`, identical to the web Sentry authentication subject. This explicit
   identity is never an account label, key digest, credential or token. Only the
@@ -198,6 +210,7 @@ chase or TWAP is cut short. `scripts/roll.sh` runs the whole roll on the box.
 - **While waiting:** a socket whose accounts run no chase or TWAP gets the moved close when the drain starts, and again as each algo ends. A socket with a running algo stays until those algos end. The drain never stops an algo.
   - An `init` from a user with no account on this box gets the moved close. A user already here (a second tab, a resume) is still accepted.
   - A moved socket releases its accounts instead of parking them: its page is reconnecting elsewhere.
+- **Unheard algo outcomes:** chase/TWAP ends and algo notices a device missed are replayed only from this box's memory (30 min, `hosts/server/CLAUDE.md` "Algo outcome notices"). A restart, drain or router-lease move to another box loses them; a device away then reads its chase as lost.
 - **Break-glass:** sticky force intent is published before any cleanup await and excludes planned-move classification until explicit undrain. It stops every account through the SIGTERM path. Each live page gets the algo host's own stop notice ("Chase on X stopped: the server is restarting."), and the cancels settle while browsers can still sign. Only then does every socket get the moved close, with the stop notice flushed first.
 - **`roll.sh [--now] [--ceiling SECONDS] [--unit NAME] [ADMIN_URL]`:** drains, then polls `/health` until no chase or TWAP runs. The ceiling defaults to 1800s; past it the script fails and leaves the box drained. It then runs `systemctl restart exchange-server`, waits up to 120s for `/health` ok, and undrains. `--now` uses break-glass instead of waiting.
 
@@ -1181,7 +1194,14 @@ Account construction, from `init`:
 2. Build options JSON for `safe_cex_venues::build_with_signer`:
    - credential refs only;
    - the remote signer's `options_json` (`remoteSigning: true`, `payloadSigner: false`);
-   - `hyperliquidBuilder` validated as in `server.ts`.
+   - `hyperliquidBuilder` validated as in `server.ts`;
+   - on OKX venues (`okx`, `okxeu`, `okxdemo`, `okxeudemo`) of a private account, the init's
+     optional `okxBrokerId` becomes `extra.okxBrokerId` only when it is 1-16 ASCII
+     alphanumerics (a valid OKX `tag`). Anything else, including a non-string, is dropped
+     without refusing the init, and the engine sends the main code. COSIGNED and DELEGATED
+     share this path; the box never looks the code up itself. The code is part of the
+     account fingerprint (`extra`), so a device joining with a different code needs
+     apply-settings, as for `hyperliquidBuilder`.
 3. Get the routing plan from m26ps4's `resolve_routing_plan`. Build `NetworkTransport::with_routing(plan, token_provider)`. `token_provider` returns the socket's current `proxyToken`; after a resume it returns the new socket's token.
 4. Register the account on an account thread, join this socket, and send a snapshot frame.
 
@@ -1473,3 +1493,20 @@ restored job or create persistence. Client-held TWAPs retain the existing paused
 restore/explicit-resume gate; lost chases and absent schedules cannot be rebuilt.
 See [restart recovery](../../../docs/plans/callers/delegated-restart-recovery.md)
 for the wire contract, scope and measured recovery limits.
+
+### Financial references in a selected ticker table
+
+The server independently unions the requested selection with non-flat positions
+and nonterminal orders. Initial snapshot chunks retain private-first ordering
+for historical-fill handling; the union arrives before readiness. Zero contracts
+alone do not prove flatness: notional must
+also be zero. A changed live reference set publishes a complete public catalogue and
+ticker baseline before the private rows, retains the old/new union until those
+rows pass, then emits the reduced baseline. This also covers private-only updates
+while the public timer is waiting. Catalogue publication avoids references to a
+public catalogue still queued by pacing. Such structural changes are infrequent;
+ordinary quantity changes retain existing pacing. Legacy full-table bytes pass
+unchanged. All private section payloads/string references and their relative order
+remain original; source ticker observations are remapped, never replaced with a
+receipt timestamp. Unreadable financial state uses the existing resnapshot path
+instead of guessing which ticker rows can be removed. No wire or input limit changes.

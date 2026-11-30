@@ -138,7 +138,7 @@ export function normalizeAccount(account, venue, impl, venueName = venue.rust) {
     entryPrice: p.entryPrice ?? null,
     contracts: p.contracts ?? null,
     notional: p.notional ?? null,
-    ...((venue.inverseNativeAmounts || venue.coinNativeAmounts) ? { contractsNative: p.extra?.contractsNative ?? p.info?.contractsNative ?? null, unrealizedPnlNative: p.extra?.unrealizedPnlNative ?? (venue.coinNativeAmounts ? p.unrealizedPnl : null) ?? null } : {}),
+    ...((venue.inverseNativeAmounts || venue.coinNativeAmounts) ? { contractsNative: p.extra?.contractsNative ?? p.info?.contractsNative ?? null, unrealizedPnlNative: p.extra?.unrealizedPnlNative ?? null } : {}),
     leverage: p.leverage ?? null,
     unrealizedPnl: p.unrealizedPnl ?? null,
     realizedPnl: finiteOrNull(p.realizedPnl),

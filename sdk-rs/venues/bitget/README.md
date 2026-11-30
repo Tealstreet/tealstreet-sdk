@@ -106,8 +106,21 @@ with the collected IDs instead. This terminal-classification parity exception is
 pending Sam's decision; the current pins deliberately retain the Rust result.
 Native amend rejection still releases its cancel/replace fallback. A rejected
 UTA protective replacement still attempts the original stop once; a refused
-restore ends the sequence. Zero-rounded anonymous rows remain omitted before
-dispatch. These rules add no whole-plan sizing gate or tail rebalancing.
+restore ends the sequence. A row that rounds below one lot is not sent, and the
+rest of the batch is. PARITY-EXCEPTION: legacy TS (`bitget.exchange.ts:1997,2003`)
+silently omitted that row and resolved with the other IDs. Rust reports it in the
+terminal error ("Order size … is below Bitget's smallest order step of …",
+`kind=invalidInput`, with no outcome after partial success), because every failed
+action needs a visible outcome. When every row is below its minimum, the engine
+refuses the command before it reaches Bitget (`engine/src/order_minimum.rs`).
+These rules add no whole-plan sizing gate or tail rebalancing.
+
+`CancelOrdersWithSymbols` cancels an id the store holds no row for only when the
+command carries `own_orders`: the chaser or a TWAP naming an order it placed, so
+the symbol is proven. Any other caller's rowless id is refused NotSent before
+sending (TEAL-25): a Classic batch cancel answering 24056 (not existed) on a wrong
+symbol would count as done while the order rests on its real one. A listed row's
+own symbol routes its cancel.
 
 Classic entry presets expose no documented trigger selector; their default is
 UNPROVEN without a DEMO capture. Explicit selections refuse before send, and

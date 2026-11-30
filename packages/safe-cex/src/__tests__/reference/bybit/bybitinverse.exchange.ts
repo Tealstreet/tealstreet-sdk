@@ -76,6 +76,7 @@ import { isUnknownOutcome } from '../../../utils/unknownSendOutcome';
 import { virtualClock } from '../../../utils/virtualClock';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { compareClosedPnlTimes } from '../closed-pnl-sort';
+import { inverseUnrealizedPnlInQuote } from '../inverseUnrealizedPnl';
 import { REDUCE_ONLY_LEGS_REFUSAL, refusesReduceOnlyLegs, stopEntryLegsRefusal } from '../stopEntryLegs';
 import { createAPI } from './bybit.api';
 import { mapBybitClosedPnl } from './bybit.closed-pnl';
@@ -745,7 +746,8 @@ export class BybitInverseExchange extends BaseExchange {
       return this.store.balance;
     }
     const [firstAccount] = rawBalance;
-    const upnl = this.store.positions.reduce((acc, p) => acc + p.unrealizedPnl, 0);
+    // The coin account nets coin PnL; positions publish its quote value.
+    const upnl = this.store.positions.reduce((acc, p) => acc + (p.extra?.unrealizedPnlNative ?? p.unrealizedPnl), 0);
     const total = subtract(parseFloat(firstAccount.totalEquity), upnl);
 
     const balance: Balance = {
@@ -2560,10 +2562,10 @@ export class BybitInverseExchange extends BaseExchange {
           ? PositionSide.Short
           : POSITION_SIDE[p.side] || PositionSide.Long;
 
-    let unrealizedPnl = parseFloat(v(p, 'unrealisedPnl') || 0);
+    const unrealizedPnlNative = parseFloat(v(p, 'unrealisedPnl') || 0); // PnL in the settle coin (BTC for inverse)
+    let unrealizedPnl = unrealizedPnlNative;
     const market = this.store.marketsBySymbol[p.symbol];
     let notional = parseFloat(v(p, 'positionValue') || 0);
-    let unrealizedPnlNative = unrealizedPnl; // PnL in native currency (BTC for inverse)
 
     // For BybitInverse, all markets should be inverse
     if (market?.isInverse) {
@@ -2589,6 +2591,7 @@ export class BybitInverseExchange extends BaseExchange {
       }
       // Notional is the USD value
       notional = contractsNative;
+      unrealizedPnl = inverseUnrealizedPnlInQuote(unrealizedPnlNative, notional, contracts, ticker?.mark);
     }
 
     const positionMode =

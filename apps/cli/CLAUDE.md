@@ -294,6 +294,13 @@ that. Any future account-creation surface must expose the same fields.
 Note the proxy/tunnel path then requires `login` — an account can be added
 non-interactively but not _used_ through the proxy until the OAuth flow has run.
 
+### `account list` never prints signing material
+
+On `requiresNoSecret` venues (Paradex, Polymarket) `apiKey` holds a private key, so
+the old first-4/last-4 line leaked 8 characters of it (AGT-321). Print account keys only
+through `src/account-key-display.ts`: those venues, and unknown ones, show the public
+`paradexAddress` when present, otherwise a fixed mask. `--json` prints no key at all.
+
 ## Auth Flow
 
 1. CLI opens browser → `{web}/cli-login?callback=http://localhost:9876/callback`
@@ -547,7 +554,12 @@ name}` footer segment auto-runs the named script ~1×/sec
   Engine: `@tealstreet/feature-flags-core/src/rules.ts`.
 - Logger rate-limits to 5 msg/sec with 10s dedup window. Subcommand output in `src/index.ts` uses `printOutput()`, never `console.log`: the limit silently dropped every venue past the second from `account exchanges` and the second task from `tasks list` (AGT-172)
 - Exchange integration delegates to `@tealstreet/safe-cex`
-- Build inlines env vars via `--define` (TEALSTREET_CLI_VERSION, URLs)
+- Build inlines env vars via `--define` (`TEALSTREET_CLI_VERSION`, `TEALSTREET_BRAND`, `TEALSTREET_API`)
+- **The CLI has no exchange-server client.** It never opens `connect.tealstreet.io` or
+  `connect-tyo`; trades go direct or through the proxy/tunnel. The
+  `TEALSTREET_EXCHANGE_RELAY_*` defines, and the `serve` supervisor examples
+  that used them, outlived `serve` and were removed 2026-11-30 (AGT-409). Do
+  not add a connect URL back to `build.sh` without a reader in `src/`.
 - **Preprocess pipeline.** `processCommand` in `repl.ts` runs every input
   through `preprocessCommand` from `cli-core` first: expands repeat blocks,
   splits the result on `;` and `&`, expands leading aliases, substitutes

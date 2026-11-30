@@ -1856,3 +1856,36 @@ fn rounded_original_quantity_does_not_gate_guarded_amend_or_put_back()
     assert!(posts(&out).is_empty());
     Ok(())
 }
+
+#[test]
+fn lost_guarded_replacement_emits_once() {
+    let mut e = resting_stop();
+    amend_stop(&mut e, 125.0);
+    let cancel = requests(&mut e).pop().unwrap();
+    reply(
+        &mut e,
+        &cancel,
+        200,
+        r#"{"id":"123","status":"Cancelled","executedQuantity":"0"}"#,
+    );
+    let place = posts(&actions(&mut e)).pop().expect("the replacement");
+    e.handle(
+        1000.0,
+        Event::HttpFailed {
+            request: place.id,
+            error: "reset",
+        },
+    );
+    let out = actions(&mut e);
+    assert_eq!(
+        failure(&out).outcome,
+        Some(safe_cex_engine::Outcome::Unknown)
+    );
+    assert_eq!(
+        out.iter()
+            .filter(|a| matches!(a,
+        Action::Notice(Notice::Event(ev)) if ev.code == "order.outcome_unknown"))
+            .count(),
+        1
+    );
+}

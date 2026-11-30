@@ -10,8 +10,10 @@ Binance documents the all-market `!bookTicker` stream at a five-second cadence
 and individual symbol book tickers as real time. An open book's ticker therefore
 stays level with its independently streamed depth book during a price move. Both
 streams deliver that symbol, so a quote older than the last applied update id
-(`u`) is ignored. The stored id resets when the public socket reopens, in case
-the new connection restarts the sequence. See [Binance's public stream documentation](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public).
+(`u`) is ignored. That id is kept per symbol across book unsubscribe and
+resubscribe and resets when the public socket reopens, in case the new
+connection restarts the sequence. A REST seed carries the same id as `lastUpdateId`: a seed older than
+the applied stream quote keeps that quote, and a newer one moves the id with it. See [Binance's public stream documentation](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public).
 
 PM streamed every market's own book ticker until AGT-175. That came to about 950
 subscriptions and over 10,000 frames a second for each account. Each quiet market
@@ -133,3 +135,25 @@ are preserved, and additional reads occur only when a physical page saturates.
 All pages retain that request's original read root and deadline. The fold
 reconstructs intervals after native draining and refuses an incomplete source.
 Other venues retain their existing fill-read windows.
+
+## Lost-row cancels
+
+`CancelOrdersWithSymbols` plans from the store's row or kept lost copy
+(`Store::lost_order`). For an id with neither (AGT-394), it plans a limit stand-in
+on the named symbol, but only for a command carrying `own_orders`: the chaser or a
+TWAP naming an order it placed, so the symbol is proven. Any other caller's rowless
+id is refused NotSent (TEAL-23): -2011 on a wrong symbol would read as cancelled
+while the order rests on its real one. The wire never sets `own_orders`.
+
+The stand-in cancels on the order endpoint by our client id on Spot and PM, or by
+Binance's numeric order id (a positive integer) on USD-M, COIN-M and Options. An
+unknown market, or an id in the wrong form, is refused NotSent. `placement_acks`
+holds only `CancelOrders` and `AmendOrder`, so a stand-in for an acknowledged
+placement whose row has not arrived goes at once, planned as the row would plan it.
+
+A validated cancel ack proves the stand-in cancelled. A -2011 answer means no such
+order is open, filled or cancelled. It is answered as it is for a listed row, and no
+store row is invented. On USD-M and COIN-M the stand-in carries the numeric id, so
+-2011 records the same native evidence as for a listed row (`note_unknown_cancels`:
+the id counts as gone until later snapshots keep listing it); Spot and PM record
+none. The chaser then reads the venue's fills.

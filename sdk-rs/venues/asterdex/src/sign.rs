@@ -266,7 +266,7 @@ pub fn hosted_digest(
             endpoint,
             "order" | "leverage" | "marginType" | "positionSide/dual" | "stpMode" | "listenKey"
         ),
-        Method::Put => endpoint == "listenKey",
+        Method::Put => matches!(endpoint, "order" | "listenKey"),
         Method::Delete => matches!(endpoint, "order" | "allOpenOrders" | "listenKey"),
         _ => false,
     };
@@ -677,5 +677,36 @@ mod tests {
             "a=2&c=3&e=1.25"
         );
         assert_eq!(Query::new().str("a", "1").str("a", "").as_str(), "");
+    }
+
+    // The device signs only the V3 writes the engine sends: PUT modifies an order
+    // and keeps a listen key alive, and nothing else.
+    #[test]
+    fn hosted_statements_allow_put_only_for_order_and_listen_key() {
+        let user = "0x63DD5aCC6b1aa0f563956C0e534DD30B6dcF7C4e";
+        let signer = "0x21cF8Ae13Bb72632562c6Fff438652Ba1a151bb0";
+        let now = 1_700_000_000_000.0;
+        let digest = |method: &str, path: &str| {
+            let statement = serde_json::json!({
+                "method": method, "path": path, "query": [["symbol", "BTCUSDT"]],
+                "user": user, "signer": signer, "nonce": "1700000000000000",
+                "stampMs": now as u64, "testnet": false,
+            });
+            hosted_digest(&statement.to_string(), user, signer, false, now)
+        };
+        for path in ["/fapi/v3/order", "/fapi/v3/listenKey"] {
+            assert!(digest("PUT", path).is_ok(), "{path}");
+        }
+        for path in [
+            "/fapi/v3/batchOrders",
+            "/fapi/v3/leverage",
+            "/fapi/v3/marginType",
+            "/fapi/v3/positionSide/dual",
+            "/fapi/v3/stpMode",
+            "/fapi/v3/allOpenOrders",
+            "/fapi/v1/order",
+        ] {
+            assert!(digest("PUT", path).is_err(), "{path}");
+        }
     }
 }

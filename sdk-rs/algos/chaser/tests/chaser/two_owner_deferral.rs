@@ -425,14 +425,15 @@ async fn owner_switch_drops_a_queued_changes_even_with_colliding_chase_and_order
         a.accept_placements();
         let (factory, cx) = start_owner(a.clone());
         settle(1100).await;
-        let watcher = {
-            let subscribers = a.subscribers.borrow();
-            assert_eq!(subscribers.len(), 1, "A's order watcher is subscribed");
-            subscribers[0].clone()
-        };
+        let watchers = a.subscribers.borrow().clone();
+        assert_eq!(
+            watchers.len(),
+            2,
+            "A's order watcher and its finished-order watch are subscribed"
+        );
         assert!(
-            !watcher.is_closed(),
-            "A's watcher is live before retirement"
+            watchers.iter().all(|watcher| !watcher.is_closed()),
+            "A's watchers are live before retirement"
         );
         // Enqueue without yielding: A's watcher has not consumed these messages at the switch.
         a.set_ticker(150.0, 150.5);
@@ -453,8 +454,8 @@ async fn owner_switch_drops_a_queued_changes_even_with_colliding_chase_and_order
         let (b, next, next_cx) = select_b();
         retire_a(&factory, &cx).await;
         assert!(
-            watcher.is_closed(),
-            "retirement must drop A's watcher receiver and its queued changes"
+            watchers.iter().all(|watcher| watcher.is_closed()),
+            "retirement must drop A's watcher receivers and their queued changes"
         );
         let emitted = a.emitted.borrow().len();
         assert_eq!(
@@ -475,8 +476,10 @@ async fn owner_switch_drops_a_queued_changes_even_with_colliding_chase_and_order
             ..Change::default()
         };
         assert!(
-            watcher.send(late).is_err(),
-            "the retired watcher cannot receive A's late fill"
+            watchers
+                .iter()
+                .all(|watcher| watcher.send(late.clone()).is_err()),
+            "the retired watchers cannot receive A's late fill"
         );
         b_still_works(&b, &next, &next_cx).await;
         assert_eq!(a.placements().len(), 1);

@@ -13,15 +13,15 @@ use safe_cex_engine::credential_selection::CredentialRole;
 use safe_cex_engine::json::{ArrayAt, ArraySplitter, ItemCheck};
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{
-    Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide, OrderStatus, OrderType,
-    PlaceOrderOpts, PositionSide, StopTriggerType, TimeInForce,
+    CancelOrderRef, Order, OrderIdentityKind, OrderIdentityReceipt, OrderSide, OrderStatus,
+    OrderType, PlaceOrderOpts, PositionSide, StopTriggerType, TimeInForce,
 };
 use safe_cex_engine::request_context::{
     Context, Operation, Owner, Policy, RejectionReports, RetryPolicy, UnprovenEvidence,
 };
 use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::text::JoinWith;
-use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, WritePlan};
+use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, LegRole, WritePlan};
 use safe_cex_engine::{
     Command, CommandId, Cx, ErrorKind, Method, Outcome, Response, VenueError, num,
 };
@@ -70,6 +70,8 @@ fn is_stop_kind(kind: OrderType) -> bool {
 const MARGIN_TYPE_ALREADY_SET: i64 = -4046;
 const POSITION_MODE_ALREADY_SET: i64 = -4059;
 const POST_ONLY_REJECTED: i64 = -5022;
+/// REDUCE_ONLY_REJECT: nothing on the order's side to reduce.
+const REDUCE_ONLY_REJECT: i64 = -2022;
 
 pub struct Request {
     command: CommandId,
@@ -165,6 +167,8 @@ struct Planned {
     path: &'static str,
     query: Query,
     call: Call,
+    /// Reporting only: each reported row's part in a split bracket (AGT-214).
+    roles: Vec<Option<LegRole>>,
 }
 
 #[derive(Default)]
@@ -204,16 +208,18 @@ impl PlacementReport {
             .flatten()
             .flat_map(|planned| {
                 (0..reporting_count(&planned.call)).map(|index| {
-                    planned
+                    let client_order_id = planned
                         .receipts
                         .get(index)
-                        .map(|receipt| receipt.identity.clone())
+                        .map(|receipt| receipt.identity.clone());
+                    (client_order_id, planned.roles.get(index).copied().flatten())
                 })
             })
             .enumerate()
-            .map(|(index, client_order_id)| Element {
+            .map(|(index, (client_order_id, role))| Element {
                 index,
                 client_order_id,
+                role,
             })
             .collect();
         Self {
@@ -326,6 +332,9 @@ enum CancelProof {
 pub struct TradingState {
     /// MIN_NOTIONAL by symbol. Market limits carry no value minimum.
     pub(crate) min_notional: HashMap<String, f64>,
+    /// Futures LOT_SIZE minQty by symbol: market limits merge it with MARKET_LOT_SIZE,
+    /// which binds market orders only.
+    pub(crate) lot_minimum: HashMap<String, f64>,
     jobs: HashMap<CommandId, Job>,
     /// While an amendment plans its replacement: the original row's hedge side.
     amended_position_side: Option<&'static str>,
@@ -335,9 +344,10 @@ pub struct TradingState {
     id_generator: Option<fn() -> Result<String, String>>,
 }
 
-/// Request parameters in order, rendered as a query or as a batch JSON object.
+/// Request parameters in order, rendered as a query or as a batch JSON object, and
+/// (reporting only, never sent) the order's part in a split bracket (AGT-214).
 #[derive(Clone, Default)]
-struct Params(Vec<(&'static str, String)>);
+struct Params(Vec<(&'static str, String)>, Option<LegRole>);
 
 impl Params {
     fn set(&mut self, name: &'static str, value: impl Into<String>) {
@@ -469,7 +479,6 @@ impl BinanceFutures {
             Command::FetchStpMode { .. }
                 | Command::AmendOrderWithSymbol { .. }
                 | Command::SetStpMode { .. }
-                | Command::CancelOrdersWithSymbols { .. }
                 | Command::FetchAccount { .. }
                 | Command::FetchOrderBook { .. }
         ) {
@@ -512,9 +521,39 @@ impl BinanceFutures {
                 let orders = ids
                     .iter()
                     .map(|id| {
-                        cx.store.order(id).cloned().ok_or_else(|| {
-                            format!("Order {id} not found; cancellation requires its symbol")
-                        })
+                        // A row a snapshot dropped may still rest: its last row names its symbol.
+                        cx.store
+                            .order(id)
+                            .or_else(|| cx.store.lost_order(id))
+                            .cloned()
+                            .ok_or_else(|| {
+                                format!("Order {id} not found; cancellation requires its symbol")
+                            })
+                    })
+                    .collect::<Result<Vec<Order>, String>>();
+                (command, orders.map(|orders| self.plan_cancel(&orders)))
+            }
+            Command::CancelOrdersWithSymbols {
+                command,
+                orders,
+                own_orders,
+            } => {
+                let orders = orders
+                    .iter()
+                    .map(|named| {
+                        match cx
+                            .store
+                            .order(&named.id)
+                            .or_else(|| cx.store.lost_order(&named.id))
+                        {
+                            Some(order) => Ok(order.clone()),
+                            None if own_orders => self.cancel_stand_in(cx, named),
+                            // An unproven symbol's -2011 would read as cancelled (TEAL-23).
+                            None => Err(format!(
+                                "Order {} not found; cancellation requires its row",
+                                named.id
+                            )),
+                        }
                     })
                     .collect::<Result<Vec<Order>, String>>();
                 (command, orders.map(|orders| self.plan_cancel(&orders)))
@@ -550,6 +589,7 @@ impl BinanceFutures {
                             }),
                             ids: ids(regular),
                         },
+                        roles: Vec::new(),
                     },
                     Planned {
                         receipts: Vec::new(),
@@ -566,6 +606,7 @@ impl BinanceFutures {
                             }),
                             ids: ids(algo),
                         },
+                        roles: Vec::new(),
                     },
                 ];
                 if self.is_spot() || self.is_inverse() || self.is_options() {
@@ -1135,6 +1176,12 @@ impl BinanceFutures {
                 Ok(body),
             ) if self.is_spot() => match serde_json::from_str::<PlacedOrder>(body) {
                 Ok(placed) if placed.order_id.is_some() => {
+                    // Spot keys the order by this client id; the placer claims
+                    // its native id (AGT-196). Native only.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let (Some(native), Some(symbol)) = (placed.order_id, &placed.symbol) {
+                        cx.placement_native_id(command, symbol, &id, &native.to_string());
+                    }
                     ids.push(id);
                     None
                 }
@@ -1147,14 +1194,24 @@ impl BinanceFutures {
                 Call::PlaceOne {
                     client_id: Some(id),
                 },
-                Ok(_),
+                Ok(_body),
             )
             | (
                 Call::PlaceAlgo {
                     client_id: Some(id),
                 },
-                Ok(_),
+                Ok(_body),
             ) => {
+                // Portfolio margin keys the order by this client id; the placer
+                // claims its native order or algo id (AGT-196). An ack without
+                // one claims nothing. Native only.
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Ok(placed) = serde_json::from_str::<PlacedOrder>(_body)
+                    && let (Some(native), Some(symbol)) =
+                        (placed.order_id.or(placed.algo_id), &placed.symbol)
+                {
+                    cx.placement_native_id(command, symbol, &id, &native.to_string());
+                }
                 ids.push(id);
                 None
             }
@@ -1208,9 +1265,12 @@ impl BinanceFutures {
                                         .msg
                                         .as_deref()
                                         .unwrap_or("Binance batch order rejected");
-                                    let mut detail = VenueError::new(message)
-                                        .venue_code(code.to_string())
-                                        .venue_message(message);
+                                    let mut detail = if code == REDUCE_ONLY_REJECT {
+                                        VenueError::reduce_only_refused(message)
+                                    } else {
+                                        VenueError::new(message).venue_message(message)
+                                    }
+                                    .venue_code(code.to_string());
                                     detail.kind = BINANCE
                                         .verdict(
                                             &Native {
@@ -1395,10 +1455,11 @@ impl BinanceFutures {
                     .jobs
                     .get(&command)
                     .and_then(|job| job.restoring.clone());
+                let detail = refusal_text(code, &message);
                 let told = match (&gone, &restoring) {
                     (Some(gone), Some(refusal)) if refused => safe_cex_engine::error::with_detail(
                         gone,
-                        &format!("{refusal}; putting it back failed too: {message}"),
+                        &format!("{refusal}; putting it back failed too: {detail}"),
                     ),
                     // The replacement was declined; only the put-back may have landed.
                     (Some(gone), Some(refusal)) => {
@@ -1411,11 +1472,11 @@ impl BinanceFutures {
                         safe_cex_engine::error::restore_unconfirmed_text(
                             &safe_cex_engine::error::with_detail(&declined, refusal),
                             gone,
-                            &message,
+                            &detail,
                         )
                     }
-                    (Some(gone), None) => safe_cex_engine::error::with_detail(gone, &message),
-                    _ => message.clone(),
+                    (Some(gone), None) => safe_cex_engine::error::with_detail(gone, &detail),
+                    _ => detail,
                 };
                 // Only a proven refusal of a stop's replacement puts the old stop back, once;
                 // an unknown one may have landed, and a second protective order is never added.
@@ -1771,7 +1832,7 @@ impl BinanceFutures {
                     }
                 }
             }
-            let (r, a) = if self.is_options() {
+            let (mut r, mut a) = if self.is_options() {
                 (self.format_option(cx, opts)?, Vec::new())
             } else if self.is_spot() {
                 (self.format_spot(cx, opts)?, Vec::new())
@@ -1780,6 +1841,12 @@ impl BinanceFutures {
             } else {
                 self.format_order(cx, opts)?
             };
+            if opts.has_attached_legs() {
+                // The legs already carry theirs; the rest are this order's entry lots.
+                for params in r.iter_mut().chain(a.iter_mut()) {
+                    params.1.get_or_insert(LegRole::Entry);
+                }
+            }
             regular.extend(r);
             algo.extend(a);
         }
@@ -1811,6 +1878,7 @@ impl BinanceFutures {
                             .then(|| only.get("newClientOrderId"))
                             .flatten(),
                     },
+                    roles: vec![only.1],
                 },
                 (_, Some(path)) => {
                     let batch: Vec<String> = lot.iter().map(Params::json).collect();
@@ -1823,6 +1891,7 @@ impl BinanceFutures {
                         call: Call::PlaceBatch {
                             expected: lot.len(),
                         },
+                        roles: lot.iter().map(|params| params.1).collect(),
                     }
                 }
                 (_, None) => unreachable!("lots are single orders without a batch endpoint"),
@@ -1838,6 +1907,7 @@ impl BinanceFutures {
                 call: Call::PlaceAlgo {
                     client_id: pm.then(|| params.get("clientAlgoId")).flatten(),
                 },
+                roles: vec![params.1],
             }]);
         }
         job.report = Some(PlacementReport::new(&job.steps));
@@ -1883,6 +1953,34 @@ impl BinanceFutures {
         is_algo(order.kind)
     }
 
+    /// An order the store holds no row or kept copy of (AGT-394), cancelled by the id
+    /// and symbol the caller named. Its limit stand-in goes to the order endpoint, by
+    /// our client id on Spot and PM, else by Binance's order id; nothing is guessed.
+    fn cancel_stand_in(
+        &self,
+        cx: &Cx<'_, Pending>,
+        named: &CancelOrderRef,
+    ) -> Result<Order, String> {
+        let id = &named.id;
+        if cx.store.market(&named.symbol).is_none() {
+            return Err(format!(
+                "Order {id} not found and market {} is unknown; cancellation requires its symbol",
+                named.symbol
+            ));
+        }
+        let valid = if self.is_spot() || self.options.portfolio_margin {
+            valid_client_order_id(id)
+        } else {
+            id.parse::<u64>().is_ok_and(|native| native > 0)
+        };
+        if !valid {
+            return Err(format!(
+                "Order {id} not found and is no Binance order ID; cancellation requires its row"
+            ));
+        }
+        Ok(named.limit_stand_in())
+    }
+
     fn plan_cancel(&self, orders: &[Order]) -> Job {
         let mut job = Job::default();
         if self.is_options() {
@@ -1898,6 +1996,7 @@ impl BinanceFutures {
                         ids: vec![order.id.clone()],
                         proof: Some(CancelProof::One(self.cancel_target(order))),
                     },
+                    roles: Vec::new(),
                 }]);
             }
             return job;
@@ -1944,6 +2043,7 @@ impl BinanceFutures {
                             CancelProof::One(self.cancel_target(order))
                         }),
                     },
+                    roles: Vec::new(),
                 }]);
                 if strategy {
                     job.steps.push_back(vec![Planned {
@@ -1952,6 +2052,7 @@ impl BinanceFutures {
                         path: crate::paths::PM_ALGO_QUERY,
                         query: Query::new().str("algoId", &identity),
                         call: Call::VerifyPmAlgo { target },
+                        roles: Vec::new(),
                     }]);
                 }
             }
@@ -1986,6 +2087,7 @@ impl BinanceFutures {
                             })
                         }),
                     },
+                    roles: Vec::new(),
                 }]);
                 continue;
             }
@@ -2013,6 +2115,7 @@ impl BinanceFutures {
                             )
                         }),
                     },
+                    roles: Vec::new(),
                 }]);
             }
         }
@@ -2039,6 +2142,7 @@ impl BinanceFutures {
                     ids: vec![order.id.clone()],
                     proof: Some(CancelProof::Algo(self.cancel_target(order))),
                 },
+                roles: Vec::new(),
             })
             .collect()
     }
@@ -2198,6 +2302,11 @@ impl BinanceFutures {
                 // Attached protection keeps the whole intent quantity, independent of entry lots.
                 p.set("quantity", number(amount));
                 p.set("newClientOrderId", self.generated_id(cx)?);
+                p.1 = Some(if kind == "STOP_LOSS" {
+                    LegRole::StopLoss
+                } else {
+                    LegRole::TakeProfit
+                });
                 out.push(p);
             }
         }
@@ -2339,7 +2448,10 @@ impl BinanceFutures {
                 bracket.take_profit = None;
                 bracket.reduce_only = Some(true);
                 bracket.close = Some(false);
-                let (r, a) = self.format_inverse(cx, &bracket, false)?;
+                let (mut r, mut a) = self.format_inverse(cx, &bracket, false)?;
+                for params in r.iter_mut().chain(a.iter_mut()) {
+                    params.1 = Some(LegRole::of_kind(kind));
+                }
                 regular.extend(r);
                 algo.extend(a);
             }
@@ -2748,6 +2860,7 @@ impl BinanceFutures {
             };
             params.set("workingType", working_type(&bracket));
             params.set("clientAlgoId", self.generated_id(cx)?);
+            params.1 = Some(LegRole::of_kind(kind));
             algo.push(params);
         }
         Ok((regular, algo))
@@ -2827,6 +2940,16 @@ impl BinanceFutures {
 /// Since the CM-UM integration the order endpoints refuse stop types: "Order type not
 /// supported for this endpoint. Please use the Algo Order API endpoints instead."
 const ALGO_ONLY_TYPE: i64 = -4120;
+
+/// The user's words for a native refusal. A reduce-only refusal reads as the
+/// engine's one text on every venue; Binance's own words stay the venue message.
+fn refusal_text(code: i64, message: &str) -> String {
+    if code == REDUCE_ONLY_REJECT {
+        safe_cex_engine::error::REDUCE_ONLY_REFUSED.into()
+    } else {
+        message.to_owned()
+    }
+}
 
 fn algo_only_refusal(code: i64, message: String) -> String {
     if code != ALGO_ONLY_TYPE {
@@ -2909,6 +3032,13 @@ pub(crate) const BINANCE: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::AuthInvalid),
             only: None,
         },
+        // INACTIVE_ACCOUNT: the futures account is not activated. A read refused
+        // with it ends the start instead of polling the same refusal forever.
+        Row {
+            key: Key::Int(-4109),
+            verdict: Verdict::Refused(ErrorKind::AuthPermission),
+            only: None,
+        },
         Row {
             key: Key::Int(-1002),
             verdict: Verdict::Refused(ErrorKind::AuthPermission),
@@ -2931,11 +3061,18 @@ pub(crate) const BINANCE: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::InsufficientBalance),
             only: None,
         },
-        // Order rules the order itself broke: UNABLE_TO_FILL,
-        // ORDER_WOULD_IMMEDIATELY_TRIGGER and REDUCE_ONLY_REJECT.
+        // Order rules the order itself broke: UNABLE_TO_FILL and
+        // ORDER_WOULD_IMMEDIATELY_TRIGGER.
         Row {
-            key: Key::Range(-2022, -2020),
+            key: Key::Range(-2021, -2020),
             verdict: Verdict::Refused(ErrorKind::InvalidInput),
+            only: None,
+        },
+        // REDUCE_ONLY_REJECT is the account's state, not the order's input: the
+        // engine's one reduce-only refusal (`VenueError::reduce_only_refused`).
+        Row {
+            key: Key::Int(REDUCE_ONLY_REJECT),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
         // FOK_ORDER_REJECT and GTX_ORDER_REJECT (post-only): the book was against
@@ -3009,6 +3146,7 @@ fn single(method: Method, path: &'static str, query: Query, call: Call) -> Job {
             path,
             query,
             call,
+            roles: Vec::new(),
         }]]),
         ..Job::default()
     }
@@ -3253,12 +3391,13 @@ fn canceled_status(status: &str) -> bool {
 
 fn mark_canceled_preserving_closed(cx: &mut Cx<'_, Pending>, ids: &[String]) {
     for id in ids {
-        if cx
-            .store
-            .order(id)
-            .is_some_and(|order| order.status != OrderStatus::Closed)
-        {
-            cx.store.set_order_status(id, OrderStatus::Canceled);
+        match cx.store.order(id) {
+            Some(order) if order.status != OrderStatus::Closed => {
+                cx.store.set_order_status(id, OrderStatus::Canceled);
+            }
+            Some(_) => {}
+            // A lost row has no row to end: the venue's answer ends its kept copy.
+            None => cx.store.forget_lost_orders(&[id.as_str()]),
         }
     }
 }
@@ -3500,7 +3639,10 @@ impl BinanceFutures {
                 if !self.valid_cancel_ack(&target, &ack) {
                     return invalid();
                 }
-                if !self.apply_cancel_ack(cx, &target, &ack) {
+                // A lost order's stand-in has no row or captured native id: its validated
+                // ack alone proves the cancel. A captured target the id since left is not.
+                let stand_in = target.native.is_none() && cx.store.order(&target.id).is_none();
+                if !self.apply_cancel_ack(cx, &target, &ack) && !stand_in {
                     return invalid();
                 }
             }

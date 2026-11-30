@@ -1,6 +1,7 @@
 //! Bounds on client-supplied TWAP options and restored state. The TS worker
 //! trusted them; a server shared by every account cannot.
 
+use crate::TwapMarketView;
 use crate::types::{TwapOptions, TwapState, TwapStatus};
 
 /// The web form's and frame API's slice cap (`TWAP_MAX_ORDERS`).
@@ -42,6 +43,35 @@ pub fn options(options: &TwapOptions) -> Result<(), String> {
     Ok(())
 }
 
+/// A new plan with a slice below the market minimum (the larger of the amount
+/// step and `limits.amount.min`) would refuse every such slice (AGT-286). The
+/// smallest slice is the worst randomness can draw, floored to the step as
+/// `whole_steps` sends it; the web preflight checks the same amount.
+/// The reason is static because every venue's wasm carries it; hosts add numbers.
+pub fn slice_minimum(options: &TwapOptions, view: &dyn TwapMarketView) -> Result<(), String> {
+    let Some((step, minimum)) = view
+        .amount_rules(options.symbol())
+        .map(|(step, min)| (step, step.max(min)))
+        .filter(|(_, minimum)| minimum.is_finite() && *minimum > 0.0)
+    else {
+        return Ok(());
+    };
+    let mut smallest = options.size / f64::from(options.orders_count);
+    if options.orders_count > 1 {
+        smallest *= 1.0 - options.randomness_percentage / 100.0;
+    }
+    // A NaN step fails this test; an infinite one already failed the filter.
+    if step > 0.0 {
+        smallest = (smallest / step + 1e-9).floor() * step;
+    }
+    if smallest / minimum + 1e-9 < 1.0 {
+        return Err(
+            "a slice is below the market minimum; use fewer slices or a larger size".to_owned(),
+        );
+    }
+    Ok(())
+}
+
 /// A restore is a claim from one client's storage, which can be stale or come
 /// from another tab: refuse anything finished, inflated or no longer driven.
 pub fn restored(options: &TwapOptions, state: &TwapState, now_ms: f64) -> Result<(), String> {
@@ -71,8 +101,9 @@ pub fn restored(options: &TwapOptions, state: &TwapState, now_ms: f64) -> Result
         TwapStatus::Running | TwapStatus::Paused => {}
     }
     let in_flight = state.in_flight.as_ref();
-    // A last slice still being placed is settled on restore, not refused.
-    if state.orders_sizes.is_empty() && in_flight.is_none() {
+    // A last slice still being placed is settled on restore, not refused, and resting
+    // limit slices in their last interval are the TWAP's to cancel when it ends.
+    if state.orders_sizes.is_empty() && in_flight.is_none() && state.limit_slices.is_empty() {
         return Err("no slices remain".to_owned());
     }
     if in_flight.is_some_and(|slice| !(slice.size.is_finite() && slice.size > 0.0)) {

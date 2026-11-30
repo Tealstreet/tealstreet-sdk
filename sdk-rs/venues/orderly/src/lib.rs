@@ -723,6 +723,9 @@ fn interval_valid(i: Interval) -> bool {
 }
 
 impl Venue for Orderly {
+    fn display_name(&self) -> Option<&str> {
+        Some("Orderly")
+    }
     fn http_plans() -> bool {
         false
     }

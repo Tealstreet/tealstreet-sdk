@@ -1707,6 +1707,122 @@ pub(crate) mod tests {
         }
     }
 
+    /// AGT-391: public `unrealizedPnl` is quote-valued on every market. A coin
+    /// PnL is valued at the row's own sizing price and kept as the native column.
+    fn inverse_pnl_store(units: crate::QuantityUnits, inverse: bool, notional: f64) -> Store {
+        let mut store = Store::default();
+        let mut m = market("BTCUSD");
+        m.is_inverse = Some(inverse);
+        m.contract_size = Some(1.);
+        store.set_quantity_units(units);
+        store.set_markets(vec![m]);
+        store.set_tickers(vec![crate::model::Ticker {
+            id: "BTCUSD".into(),
+            symbol: "BTCUSD".into(),
+            mark: 4_000.,
+            last: 4_000.,
+            ..Default::default()
+        }]);
+        let mut position = native_position();
+        position.symbol = "BTCUSD".into();
+        position.notional = notional;
+        position.contracts = 0.5;
+        position.unrealized_pnl = 0.25;
+        store.set_positions(vec![position]);
+        store
+    }
+
+    #[test]
+    fn frame_fed_receiver_with_the_catalogue_republishes_without_converting_again() {
+        let source = inverse_pnl_store(crate::QuantityUnits::Base, true, 1_000.);
+        let (mut target, _) = round_trip(&source);
+        // A real frame-fed page engine holds the catalogue and tickers too.
+        target.set_markets(source.markets().to_vec());
+        target.set_quantity_units(crate::QuantityUnits::Base);
+        target.set_tickers(source.tickers().to_vec());
+        assert_eq!(target.public_unrealized_pnl(0), Some(500.));
+        let (again, _) = round_trip(&target);
+        assert_eq!(again.positions()[0].unrealized_pnl, 500.);
+    }
+
+    #[test]
+    fn review_a_frame_fed_receiver_with_its_market_publishes_imported_pnl_once() {
+        let source = inverse_pnl_store(crate::QuantityUnits::Base, true, 1_000.);
+        let (mut target, _) = round_trip(&source);
+        if target.markets().is_empty() {
+            target.set_markets(source.markets().to_vec());
+        }
+        assert_eq!(target.markets()[0].is_inverse, Some(true));
+        assert_eq!(target.positions()[0].unrealized_pnl, 500.);
+        assert_eq!(target.public_unrealized_pnl(0), Some(500.)); // guard removed: Some(1000000.0)
+        assert_eq!(target.public_positions()[0].unrealized_pnl, 500.);
+    }
+
+    #[test]
+    fn review_a_inverse_loss_keeps_its_sign() {
+        let mut source = inverse_pnl_store(crate::QuantityUnits::Base, true, 1_000.);
+        source.update_positions(|p| p.unrealized_pnl = -0.25);
+        assert_eq!(source.public_unrealized_pnl(0), Some(-500.)); // abs mutant: Some(500.0)
+    }
+
+    #[test]
+    fn inverse_coin_pnl_is_published_in_quote_with_the_coin_as_native() {
+        use crate::QuantityUnits;
+        for units in [
+            QuantityUnits::Base,
+            QuantityUnits::InverseNative,
+            QuantityUnits::InverseContractSized,
+        ] {
+            let source = inverse_pnl_store(units, true, 1_000.);
+            // 0.25 BTC at 1000 USD / 0.5 BTC = 2000 USD/BTC.
+            assert_eq!(source.public_unrealized_pnl(0), Some(500.), "{units:?}");
+            assert_eq!(
+                source.public_positions()[0].unrealized_pnl,
+                500.,
+                "{units:?}"
+            );
+            assert_eq!(source.positions()[0].unrealized_pnl, 0.25, "{units:?}");
+            assert_eq!(
+                position_native_columns(&source)[0].1[1],
+                Some(0.25),
+                "{units:?}"
+            );
+            let (target, _) = round_trip(&source);
+            assert_eq!(target.positions()[0].unrealized_pnl, 500., "{units:?}");
+            // A frame-fed receiver republishes the imported value, never converting twice.
+            let (again, _) = round_trip(&target);
+            assert_eq!(again.positions()[0].unrealized_pnl, 500., "{units:?}");
+            assert_eq!(
+                position_native_columns(&again)[0].1[1],
+                Some(0.25),
+                "{units:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inverse_coin_pnl_without_a_sizing_price_uses_the_mark() {
+        let source = inverse_pnl_store(crate::QuantityUnits::Base, true, f64::NAN);
+        assert_eq!(source.public_unrealized_pnl(0), Some(1_000.));
+    }
+
+    #[test]
+    fn quote_pnl_is_published_unchanged() {
+        use crate::QuantityUnits;
+        // Linear rows, and OKX's contract counts, already hold quote PnL.
+        for (units, inverse) in [
+            (QuantityUnits::Base, false),
+            (QuantityUnits::NativePlacement, false),
+            (QuantityUnits::ContractCount, true),
+            (QuantityUnits::InverseContractSized, false),
+        ] {
+            let source = inverse_pnl_store(units, inverse, 1_000.);
+            assert_eq!(source.public_unrealized_pnl(0), Some(0.25), "{units:?}");
+            let (target, _) = round_trip(&source);
+            assert_eq!(target.positions()[0].unrealized_pnl, 0.25, "{units:?}");
+        }
+    }
+
     fn explicit_position_frame(native: [f64; 2], presence: u32) -> Vec<u8> {
         explicit_position_columns(
             [

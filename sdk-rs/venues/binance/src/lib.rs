@@ -220,8 +220,6 @@ struct BookState {
     sync: Sync,
     generation: u64,
     failures: u32,
-    /// PM only: the newest quote update applied from either book-ticker stream.
-    quote_update_id: u64,
 }
 
 /// Diffs buffered while a snapshot is in flight; beyond this the snapshot is stale.
@@ -237,6 +235,8 @@ struct TickerSeed {
     tickers: Vec<Ticker>,
     /// Which sources have reported each market.
     reported: Vec<u8>,
+    /// Each market's REST book-ticker update id (0 when absent).
+    book_update_ids: Vec<u64>,
     /// Which sources have finished.
     finished: u8,
     failed: bool,
@@ -261,6 +261,9 @@ pub struct BinanceFutures {
     private: Connection,
     spot_tickers: Vec<Connection>,
     books: HashMap<String, BookState>,
+    /// PM only: the newest quote update applied per symbol from either book-ticker
+    /// stream. It outlives book subscriptions, whose resubscribe would reset it.
+    quote_update_ids: HashMap<String, u64>,
     /// Removing and re-adding a book must not reuse an in-flight snapshot ID.
     snapshot_generation: u64,
     candles: HashMap<(String, Interval), u32>,
@@ -323,6 +326,7 @@ impl BinanceFutures {
             private: Connection::new(true),
             spot_tickers: Vec::new(),
             books: HashMap::new(),
+            quote_update_ids: HashMap::new(),
             snapshot_generation: 0,
             candles: HashMap::new(),
             ticker_seed: TickerSeed::default(),
@@ -792,6 +796,7 @@ impl BinanceFutures {
                 })
                 .collect(),
             reported: vec![0; cx.store.markets().len()],
+            book_update_ids: vec![0; cx.store.markets().len()],
             finished: 0,
             failed: false,
         };
@@ -879,15 +884,16 @@ impl BinanceFutures {
         let seed = std::mem::take(&mut self.ticker_seed);
         self.ticker_reading = false;
         let refresh = std::mem::take(&mut self.ticker_refresh_pending);
-        let mut tickers: Vec<Ticker> = if seed.failed {
-            Vec::new()
+        let (mut tickers, book_update_ids): (Vec<Ticker>, Vec<u64>) = if seed.failed {
+            Default::default()
         } else {
             seed.tickers
                 .into_iter()
                 .zip(seed.reported)
-                .filter(|(_, reported)| *reported == required)
-                .map(|(ticker, _)| ticker)
-                .collect()
+                .zip(seed.book_update_ids)
+                .filter(|((_, reported), _)| *reported == required)
+                .map(|((ticker, _), id)| (ticker, id))
+                .unzip()
         };
         cx.notice(
             Level::Info,
@@ -897,7 +903,11 @@ impl BinanceFutures {
                 tickers.len().min(cx.store.markets().len())
             ),
         );
+        let rest_quotes: Vec<(f64, f64)> = tickers.iter().map(|t| (t.bid, t.ask)).collect();
         self.live_tickers.finish(cx.store, &mut tickers);
+        if self.options.portfolio_margin {
+            self.reconcile_seeded_quotes(cx, &mut tickers, &rest_quotes, &book_update_ids);
+        }
         cx.store.set_tickers(tickers);
         self.revalue_pending_wallet(cx);
         if !self.credentials.has_primary() {
@@ -922,23 +932,49 @@ impl BinanceFutures {
         }
     }
 
+    /// PM: the stored quote and its update-id watermark come from one source, so
+    /// a seed never replaces a newer streamed quote and older samples stay rejected.
+    fn reconcile_seeded_quotes(
+        &mut self,
+        cx: &Cx<'_, Pending>,
+        tickers: &mut [Ticker],
+        rest_quotes: &[(f64, f64)],
+        book_update_ids: &[u64],
+    ) {
+        for ((ticker, &(bid, ask)), &rest_id) in
+            tickers.iter_mut().zip(rest_quotes).zip(book_update_ids)
+        {
+            let streamed = cx.store.ticker(&ticker.symbol).filter(|_| {
+                self.quote_update_ids
+                    .get(&ticker.symbol)
+                    .is_some_and(|&applied| applied > rest_id)
+            });
+            if let Some(streamed) = streamed {
+                (ticker.bid, ticker.ask) = (streamed.bid, streamed.ask);
+            } else {
+                (ticker.bid, ticker.ask) = (bid, ask);
+                self.quote_update_ids.insert(ticker.symbol.clone(), rest_id);
+            }
+        }
+    }
+
     fn on_public_frame(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
         match event_type(text) {
             Some("bookTicker") | None if self.is_spot() || event_type(text).is_some() => {
                 if let Ok(event) = serde_json::from_str::<BookTickerEvent>(text) {
-                    let book = self
-                        .options
-                        .portfolio_margin
-                        .then(|| self.books.get_mut(&*event.s))
-                        .flatten();
-                    if let Some(state) = book {
-                        // Both streams carry this symbol; a 5s sample can be older.
-                        if event.u < state.quote_update_id {
-                            return;
+                    if self.options.portfolio_margin {
+                        // Both streams carry an open book's symbol; a 5s sample can be older.
+                        match self.quote_update_ids.get_mut(&*event.s) {
+                            Some(applied) if event.u < *applied => return,
+                            Some(applied) => *applied = event.u,
+                            None => {
+                                self.quote_update_ids.insert(event.s.to_string(), event.u);
+                            }
                         }
-                        state.quote_update_id = event.u;
-                        cx.record_socket_symbol_topic(&event.s, &["@bookTicker"]);
-                    } else if self.is_spot() {
+                    }
+                    if self.is_spot()
+                        || (self.options.portfolio_margin && self.books.contains_key(&*event.s))
+                    {
                         cx.record_socket_symbol_topic(&event.s, &["@bookTicker"]);
                     } else {
                         cx.record_socket_topic(&["!bookTicker"]);
@@ -1237,7 +1273,6 @@ impl BinanceFutures {
                 sync: Sync::Idle,
                 generation: 0,
                 failures: 0,
-                quote_update_id: 0,
             });
         state.subscribers += 1;
         if state.subscribers == 1 {
@@ -1394,6 +1429,38 @@ fn buffered(event: &DepthEvent<'_>) -> BufferedDepth {
 }
 
 impl Venue for BinanceFutures {
+    fn display_name(&self) -> Option<&str> {
+        Some("Binance")
+    }
+    // Futures `limits.amount.min` is max(LOT_SIZE, MARKET_LOT_SIZE) minQty; MARKET_LOT_SIZE
+    // binds market orders only, so other kinds take LOT_SIZE, or the step where it is unknown.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        let minimum = safe_cex_engine::order_minimum::OrderMinimum::of_market(market);
+        if !matches!(
+            self.options.variant,
+            Variant::UsdM | Variant::PortfolioMargin | Variant::CoinM
+        ) || kind == safe_cex_engine::model::OrderType::Market
+        {
+            return minimum;
+        }
+        safe_cex_engine::order_minimum::OrderMinimum {
+            amount: self
+                .trading
+                .lot_minimum
+                .get(&market.symbol)
+                .copied()
+                .unwrap_or(0.0),
+            ..minimum
+        }
+    }
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn write_failure_text() -> Option<fn(&VenueError) -> String> {
         Some(trading::terminal_failure_text)
     }
@@ -1677,9 +1744,9 @@ impl Venue for BinanceFutures {
                         for state in self.books.values_mut() {
                             state.book.clear();
                             state.sync = Sync::Idle;
-                            // A new socket may restart the venue's update-id sequence.
-                            state.quote_update_id = 0;
                         }
+                        // A new socket may restart the venue's update-id sequence.
+                        self.quote_update_ids.clear();
                     }
                     Channel::Private => self.on_private_open(cx),
                     Channel::Market | Channel::SpotTicker(_) => {}
@@ -1860,6 +1927,18 @@ impl Venue for BinanceFutures {
                         safe_cex_engine::startup::skipped_row(cx);
                         return;
                     }
+                    // Only an accepted row replaces the minimum; one without it clears it.
+                    match m
+                        .filters
+                        .iter()
+                        .find(|f| f.filter_type == "LOT_SIZE")
+                        .and_then(|f| f.min_qty.as_deref())
+                        .map(num::parse)
+                        .filter(|lot| lot.is_finite())
+                    {
+                        Some(lot) => self.trading.lot_minimum.insert(market.symbol.clone(), lot),
+                        None => self.trading.lot_minimum.remove(&market.symbol),
+                    };
                     markets.push(market);
                 }
             }
@@ -1899,6 +1978,13 @@ impl Venue for BinanceFutures {
                         t.bid = num::parse(&b.bid_price);
                         t.ask = num::parse(&b.ask_price);
                     });
+                    if let Some(id) = cx
+                        .store
+                        .market_index(&b.symbol)
+                        .and_then(|index| self.ticker_seed.book_update_ids.get_mut(index as usize))
+                    {
+                        *id = b.last_update_id;
+                    }
                 }
             }
             Pending::PremiumIndex => {

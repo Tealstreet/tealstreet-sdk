@@ -69,6 +69,29 @@ pub(crate) fn native_extras(
     }
 }
 
+/// Public `unrealizedPnl` is quote-valued on every market (AGT-391). Where
+/// `native_extras` publishes the row's own PnL as an inverse native column, that
+/// PnL is in the settle coin and is valued at the row's sizing price.
+pub(crate) fn unrealized_pnl(
+    position: &Position,
+    market: Option<&Market>,
+    units: u32,
+    mark: Option<f64>,
+) -> f64 {
+    let coin = market.is_some_and(|m| m.is_inverse == Some(true))
+        && native_extras(position, market, units)[1].is_some();
+    // Zero coin is zero quote: a flat leg needs no price, which it may not have yet.
+    if !coin || position.unrealized_pnl == 0.0 {
+        return position.unrealized_pnl;
+    }
+    if position.notional.is_finite() && position.contracts != 0.0 {
+        // Same order as the Bybit balance valuation, so the two sums agree.
+        position.unrealized_pnl * position.notional.abs() / position.contracts.abs()
+    } else {
+        position.unrealized_pnl * mark.filter(|p| *p > 0.0).unwrap_or(f64::NAN)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
