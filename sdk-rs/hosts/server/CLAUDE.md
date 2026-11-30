@@ -720,7 +720,9 @@ Only the socket whose resume consumed the id may claim, one label at a time, and
 owner, label, venue, identity digest and `same_handover_settings` must match.
 The claim cancels retention like any admitted hold and never revives a disposed,
 replaced or retention-expired account. Every refusal is the transient
-`resume_unavailable` init error; the client falls back to the ordinary handover.
+`resume_unavailable` init error, and the client falls back to the ordinary handover,
+except on an account a Cosigned choice barred (a release or an AGT-383 in-place
+return): that refusal is the permanent `mode_released`.
 Clients send `resume` only for advertised labels, so an older box never sees it.
 
 ## DELEGATED intent clock skew

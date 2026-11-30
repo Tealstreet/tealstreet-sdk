@@ -401,6 +401,10 @@ struct Holders {
     confirmed: HashMap<(u64, String), Confirmed>,
     /// Labels held under a DELEGATED request, confirmed or not yet (AGT-383).
     delegated_holds: std::collections::HashSet<(u64, String)>,
+    /// Sockets an in-place return to COSIGNED detached (AGT-383). Their sessions still list
+    /// the account until their next ping, so a close must not park them on it. Socket ids
+    /// are never reused, and only DELEGATED holders of this account are ever added.
+    detached_sockets: std::collections::HashSet<u64>,
     /// The socket the signer and proxy token follow.
     signing: Option<u64>,
 }
@@ -533,6 +537,7 @@ impl Holders {
                 None => {
                     self.remove(id);
                     self.labels.remove(&id);
+                    self.detached_sockets.insert(id);
                 }
             }
         }
@@ -604,6 +609,9 @@ impl Account {
         if requested == crate::envelope::AccountSigningMode::Delegated && self.delegated().is_none()
         {
             holders.detach_label(self, holder, label);
+            if !holders.by_id.contains_key(&holder) {
+                holders.detached_sockets.insert(holder);
+            }
             drop(holders);
             let notice = crate::envelope::delegated_released(label);
             outbox(match registration {
@@ -3587,14 +3595,19 @@ impl Registry {
             {
                 let mut holders = account.holders.lock().unwrap();
                 // A socket an in-place return to COSIGNED detached (AGT-383) parks nothing.
-                if !holders.by_id.get(&holder).is_some_and(Option::is_some) {
+                if holders.detached_sockets.contains(&holder) {
                     continue;
                 }
-                if account.delegated().is_some() && holders.disposed {
-                    // Stopped accounts keep live holders only for their final notices.
-                    drop(holders);
-                    self.release(&account, holder, Disposal::SocketClosed);
-                    continue;
+                if account.delegated().is_some() {
+                    if !holders.by_id.get(&holder).is_some_and(Option::is_some) {
+                        continue;
+                    }
+                    if holders.disposed {
+                        // Stopped accounts keep live holders only for their final notices.
+                        drop(holders);
+                        self.release(&account, holder, Disposal::SocketClosed);
+                        continue;
+                    }
                 }
                 holders.remove(holder);
                 if let Some(mut labels) = holders.labels.remove(&holder) {
