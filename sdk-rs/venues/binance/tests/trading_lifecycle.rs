@@ -1,7 +1,7 @@
 //! Adversarial cancel/replace cases with documented full cancellation replies.
 use support::Options;
 mod support;
-use safe_cex_engine::model::OrderStatus;
+use safe_cex_engine::model::{CancelOrderRef, OrderStatus};
 use safe_cex_engine::{Command, Event, Method};
 use safe_cex_venue_binance::Variant;
 use support::Harness;
@@ -842,6 +842,110 @@ fn an_id_never_listed_is_refused_unsent() {
     assert!(!h.has_request("/dapi/v1/order"));
     let refusal = h.result(94).unwrap().as_ref().unwrap_err();
     assert!(refusal.contains("Order 999 not found"), "{refusal}");
+}
+
+fn cancel_named(h: &mut Harness, command: u32, id: &str, symbol: &str) {
+    h.event(Event::Command(Command::CancelOrdersWithSymbols {
+        command,
+        orders: vec![CancelOrderRef {
+            id: id.into(),
+            symbol: symbol.into(),
+        }],
+    }));
+}
+
+/// A cancel naming its symbol reaches an order the store holds no row or kept copy
+/// of (AGT-394): a chase or TWAP order whose row was lost can still be cancelled.
+#[test]
+fn an_id_never_listed_is_cancelled_by_its_named_symbol() {
+    for (variant, id, symbol, named) in [
+        (Variant::Spot, "ghost", "BTCUSDT", "origClientOrderId=ghost"),
+        (Variant::CoinM, "31", "BTCUSD_PERP", "orderId=31"),
+    ] {
+        let mut h = ready(variant);
+        cancel_named(&mut h, 97, id, symbol);
+        assert!(h.result(97).is_none(), "{variant:?}: {:?}", h.result(97));
+        let cancel = h.take(path(variant));
+        assert!(
+            cancel.url.contains(&format!("symbol={symbol}")),
+            "{variant:?}: {}",
+            cancel.url
+        );
+        assert!(cancel.url.contains(named), "{variant:?}: {}", cancel.url);
+        h.reply(
+            cancel.id,
+            200,
+            "",
+            &format!(
+                r#"{{"symbol":"{symbol}","orderId":31,"clientOrderId":"cancel-request","origClientOrderId":"{id}","origQty":"7","executedQty":"0","status":"CANCELED"}}"#
+            ),
+        );
+        assert!(
+            h.result(97).unwrap().is_ok(),
+            "{variant:?}: {:?}",
+            h.result(97)
+        );
+        assert!(h.engine.store().order(id).is_none(), "{variant:?}");
+    }
+}
+
+/// -2011 says no such order is open, filled or cancelled alike: the cancel is
+/// answered as for a listed row, and no row is invented for the order.
+#[test]
+fn an_unknown_answer_to_a_never_listed_ids_cancel_marks_no_row() {
+    let mut h = ready(Variant::CoinM);
+    cancel_named(&mut h, 98, "31", "BTCUSD_PERP");
+    let cancel = h.take("/dapi/v1/order");
+    h.reply(
+        cancel.id,
+        400,
+        "",
+        r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+    );
+    assert!(h.result(98).unwrap().is_ok(), "{:?}", h.result(98));
+    assert!(h.engine.store().order("31").is_none());
+    assert!(h.engine.store().lost_order("31").is_none());
+}
+
+/// A stand-in names only what Binance can resolve: an order id in the variant's id
+/// form, on a market the store lists. Anything else is refused before sending.
+#[test]
+fn a_named_cancel_binance_cannot_resolve_is_refused_unsent() {
+    for (variant, id, symbol) in [
+        (Variant::CoinM, "ghost", "BTCUSD_PERP"),
+        (Variant::CoinM, "31", "ETHUSD_PERP"),
+        (Variant::Spot, "", "BTCUSDT"),
+        (Variant::Spot, "ghost", "ETHUSDT"),
+    ] {
+        let mut h = ready(variant);
+        cancel_named(&mut h, 99, id, symbol);
+        assert!(!h.has_request(path(variant)), "{variant:?} {id} {symbol}");
+        assert!(
+            h.result(99).is_some_and(|result| result.is_err()),
+            "{variant:?} {id} {symbol}: {:?}",
+            h.result(99)
+        );
+    }
+}
+
+/// A listed row's own symbol and kind route its cancel, as by id.
+#[test]
+fn a_named_cancel_of_a_listed_row_goes_by_that_row() {
+    let mut h = ready(Variant::CoinM);
+    cancel_named(&mut h, 100, "12", "BTCUSD_PERP");
+    let cancel = h.take("/dapi/v1/order");
+    assert!(cancel.url.contains("orderId=12"), "{}", cancel.url);
+    h.reply(
+        cancel.id,
+        200,
+        "",
+        &ack(Variant::CoinM, 12, "2", "CANCELED"),
+    );
+    assert!(h.result(100).unwrap().is_ok(), "{:?}", h.result(100));
+    assert_eq!(
+        h.engine.store().order("12").map(|order| order.status),
+        Some(OrderStatus::Canceled)
+    );
 }
 
 #[test]

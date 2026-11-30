@@ -2035,8 +2035,11 @@ async fn a_lost_row_never_shares_a_by_id_cancel_with_a_resting_slice() {
         ("txflow", true),
         ("krakenspot", true),
         ("polymarket", true),
+        ("binance", true),
+        ("grvt", true),
+        ("phemex", true),
         ("okx", false),
-        ("binance", false),
+        ("paradex", false),
     ] {
         LocalSet::new()
             .run_until(async {
