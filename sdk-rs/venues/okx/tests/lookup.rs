@@ -261,8 +261,10 @@ fn lookup_handles_closed_and_canceled_orders_without_reopening_store() {
         assert_unchanged_account(&before, e.snapshot_frame(42.0), [1, 0, 0, 0, 0]);
     }
 }
+// OKX documents no bound on when an accepted order becomes visible to this read
+// ("may not entered matching engine"), so 51603 is a miss, never absence (TEAL-43).
 #[test]
-fn only_exact_native_51603_is_definitive_absence() {
+fn native_51603_is_only_a_nondefinitive_miss() {
     for (status, body, absent) in [
         (200, r#"{"code":"51603","msg":"missing","data":[]}"#, true),
         (400, r#"{"code":"51603","msg":"missing","data":[]}"#, false),
@@ -289,7 +291,7 @@ fn only_exact_native_51603_is_definitive_absence() {
         if absent {
             let value = value.unwrap();
             assert!(!value.found);
-            assert_eq!(value.definitive, Some(true));
+            assert_eq!(value.definitive, Some(false));
             assert!(value.order.is_none());
         } else {
             assert!(value.is_err(), "{body}");
@@ -488,7 +490,7 @@ fn secondary_account_cache_never_answers_primary_lookup() {
             "absent" => {
                 let lookup = lookup.unwrap();
                 assert!(!lookup.found);
-                assert_eq!(lookup.definitive, Some(true));
+                assert_eq!(lookup.definitive, Some(false));
                 assert!(lookup.order.is_none());
             }
             _ => assert!(lookup.is_err()),

@@ -72,11 +72,8 @@ pub struct Request {
     raw_rows: usize,
     fallback: bool,
     lookup_history: bool,
-    lookup_complete: bool,
-    /// The venue answered for this client ID with an order it never placed, or one it cannot tell.
+    /// The venue answered for this client ID with an order it never placed.
     lookup_refused: bool,
-    lookup_unconfirmed: bool,
-    open_complete: bool,
 }
 /// What a lookup row says about placement: a refusal, or a terminal row with nothing
 /// filled and no reason, is not evidence the order was placed.
@@ -449,10 +446,7 @@ impl History {
             raw_rows: 0,
             fallback: false,
             lookup_history: false,
-            lookup_complete: false,
             lookup_refused: false,
-            lookup_unconfirmed: false,
-            open_complete: false,
         };
         self.issue(cx, account, request);
     }
@@ -596,7 +590,7 @@ impl History {
                     match placement(&row) {
                         Placement::Placed => page.stage(Output::Lookup(order)),
                         Placement::Refused => request.lookup_refused = true,
-                        Placement::Unconfirmed => request.lookup_unconfirmed = true,
+                        Placement::Unconfirmed => {}
                     }
                 } else {
                     request.valid = false;
@@ -836,7 +830,6 @@ impl History {
                 }
                 CursorStep::Stalled(_) | CursorStep::Done => {}
             }
-            request.open_complete = next.is_none();
             request.lookup_history = true;
             if !request.history.restart_stage() {
                 let _ = request
@@ -891,7 +884,6 @@ impl History {
             Query::OrderByClientId { .. } => (kept > 0, true),
             _ => (false, false),
         };
-        request.lookup_complete = request.open_complete && request.lookup_history && next.is_none();
         let single = request.fallback || matches!(request.query, Query::PublicTrades { .. });
         let page = CursorPage {
             next: if single { None } else { next },
@@ -962,8 +954,8 @@ impl History {
         };
         let lookup = matches!(request.query, Query::OrderByClientId { .. });
         let sort = !matches!(request.query, Query::PublicTrades { .. });
-        let definitive =
-            request.lookup_refused || (request.lookup_complete && !request.lookup_unconfirmed);
+        // Even a complete open+history scan is never absence; only a refusal row is (TEAL-43).
+        let definitive = request.lookup_refused;
         let _ = request.history.finish_with(cx, result, move |mut rows| {
             if lookup {
                 #[derive(Serialize)]

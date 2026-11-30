@@ -171,7 +171,7 @@ export class BinanceExchange extends BaseExchange {
     mint: () => 'x-s3vFFRQp' + uuid(),
   });
 
-  // Query order sees filled and cancelled orders too, so Binance can say an ID was never placed.
+  // Query order sees filled and cancelled orders too; only a found refusal says it was never placed.
   findOrderByClientOrderId = async (symbol: string, clientOrderId: string): Promise<ClientOrderLookup> => {
     const inStore = this.store.orders.find(
       (order) => order.symbol === symbol && orderCarriesClientOrderId(order, clientOrderId),
@@ -206,7 +206,8 @@ export class BinanceExchange extends BaseExchange {
         },
       };
     } catch (error: any) {
-      if (error?.response?.data?.code === BINANCE_ORDER_DOES_NOT_EXIST) return { found: false, definitive: true };
+      // Never proof: Binance documents no bound on when an accepted order shows here (TEAL-43).
+      if (error?.response?.data?.code === BINANCE_ORDER_DOES_NOT_EXIST) return { found: false, definitive: false };
       throw error;
     }
   };
