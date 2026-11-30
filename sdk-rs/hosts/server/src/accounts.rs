@@ -470,6 +470,50 @@ impl Holders {
         }
     }
 
+    /// AGT-383: an in-place return to COSIGNED keeps only what can sign through a browser.
+    /// Parked holders go (none can be told which mode it held), and so does every other
+    /// socket's DELEGATED registration; those are returned to be told `mode_released`.
+    fn detach_for_cosigned(&mut self, joiner: u64) -> Vec<(String, Outbox, Option<Arc<str>>)> {
+        let parked: Vec<u64> = self
+            .by_id
+            .iter()
+            .filter(|(_, live)| live.is_none())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in parked {
+            self.remove(id);
+            self.labels.remove(&id);
+        }
+        let delegated: Vec<(u64, String)> = self
+            .confirmed
+            .iter()
+            .filter(|((id, _), (requested, _, _))| {
+                *id != joiner && *requested == crate::envelope::AccountSigningMode::Delegated
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut told = Vec::with_capacity(delegated.len());
+        for (id, label) in delegated {
+            if let Some((_, out, instance)) = self.confirmed.remove(&(id, label.clone())) {
+                told.push((label.clone(), out, instance));
+            }
+            let remaining = self.labels.get_mut(&id).and_then(|labels| {
+                labels.remove(&label);
+                labels.values().find_map(Clone::clone)
+            });
+            match remaining {
+                Some(live) => {
+                    self.by_id.insert(id, Some(live));
+                }
+                None => {
+                    self.remove(id);
+                    self.labels.remove(&id);
+                }
+            }
+        }
+        told
+    }
+
     fn remove(&mut self, id: u64) {
         self.confirmed.retain(|(holder, _), _| *holder != id);
         self.init_order.retain(|holder| *holder != id);
@@ -2007,7 +2051,20 @@ impl Registry {
                     }
                     if !delegated && init.release_delegated == Some(true) {
                         attempt.authority.check_admission()?;
-                        if self.release_delegated(&account, holder, outbox.clone())? {
+                        // Built COSIGNED: its browser signer survives, so it returns in
+                        // place and its algos keep running (AGT-383). Built DELEGATED: no
+                        // browser signer yet, so it is released and rebuilt as before.
+                        if account.link.is_some() {
+                            if self.return_delegated(
+                                &account,
+                                holder,
+                                outbox.clone(),
+                                token.clone(),
+                                &init.account_name,
+                            )? {
+                                return Ok(account);
+                            }
+                        } else if self.release_delegated(&account, holder, outbox.clone())? {
                             break 'existing;
                         }
                     }
@@ -2993,6 +3050,68 @@ impl Registry {
         Ok(true)
     }
 
+    /// AGT-383: an account built COSIGNED and upgraded to DELEGATED still has its browser
+    /// signer, so a verified explicit COSIGNED join returns it to that signer in place.
+    /// One locked step (accounts, holders, signer) erases the resident key, re-points the
+    /// link at the joining socket, bars a quiet DELEGATED return and detaches the DELEGATED
+    /// devices, which cannot sign; the actor and its algos are never told anything.
+    /// `Ok(false)`: the account holds no DELEGATED key, so the join attaches as usual.
+    pub(crate) fn return_delegated(
+        &self,
+        account: &Arc<Account>,
+        holder: u64,
+        outbox: Outbox,
+        token: Option<(String, u64)>,
+        label: &str,
+    ) -> Result<bool, String> {
+        let key = (account.user.clone(), account.registry_name().to_owned());
+        let told = {
+            let accounts = self.accounts.lock().unwrap();
+            if !accounts
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, account))
+            {
+                return Err("The account registration changed; account not attached".into());
+            }
+            if account.delegated().is_none() {
+                return Ok(false);
+            }
+            let mut holders = account.holders.lock().unwrap();
+            if holders.disposed
+                || account.handle.disposal_cause().is_some()
+                || !account.running.io_allowed()
+            {
+                return Err("Account is retiring; account not attached".into());
+            }
+            account
+                .signing
+                .return_to_browser(holder, outbox.clone())
+                .map_err(|reason| reason.reason().to_owned())?;
+            self.delegated_bars.lock().unwrap().insert(
+                key,
+                tokio::time::Instant::now() + retention::DELEGATED_RETENTION,
+            );
+            holders.cancel_retention();
+            let told = holders.detach_for_cosigned(holder);
+            account.record_hold(&mut holders, holder, Live { outbox, token }, label);
+            told
+        };
+        Log::info(&format!(
+            "return {}: Cosigned was selected; the resident key is erased and {} DELEGATED registration(s) detached",
+            account.name,
+            told.len()
+        ));
+        account.broadcast_signing_mode();
+        for (label, out, instance) in &told {
+            let notice = crate::envelope::delegated_released(label);
+            out(match instance {
+                Some(instance) => crate::envelope::with_instance_id(notice, instance),
+                None => notice,
+            });
+        }
+        Ok(true)
+    }
+
     fn released_twap_guard(&self, user: &str, registry_name: &str) -> ReleasedTwapGuard {
         ReleasedTwapGuard {
             released: self.released_twaps.clone(),
@@ -3357,16 +3476,15 @@ impl Registry {
             let park_holder = self.next_id();
             {
                 let mut holders = account.holders.lock().unwrap();
-                if account.delegated().is_some() {
-                    if !holders.by_id.get(&holder).is_some_and(Option::is_some) {
-                        continue;
-                    }
-                    if holders.disposed {
-                        // Stopped accounts keep live holders only for their final notices.
-                        drop(holders);
-                        self.release(&account, holder, Disposal::SocketClosed);
-                        continue;
-                    }
+                // A socket an in-place return to COSIGNED detached (AGT-383) parks nothing.
+                if !holders.by_id.get(&holder).is_some_and(Option::is_some) {
+                    continue;
+                }
+                if account.delegated().is_some() && holders.disposed {
+                    // Stopped accounts keep live holders only for their final notices.
+                    drop(holders);
+                    self.release(&account, holder, Disposal::SocketClosed);
+                    continue;
                 }
                 holders.remove(holder);
                 if let Some(mut labels) = holders.labels.remove(&holder) {
@@ -3510,9 +3628,13 @@ impl Registry {
         drop(parked);
         accounts
             .into_iter()
-            .map(|(account, park_holder)| {
+            .filter_map(|(account, park_holder)| {
                 let labels = {
                     let mut holders = account.holders.lock().unwrap();
+                    // An in-place return to COSIGNED ended this park (AGT-383).
+                    if !holders.by_id.get(&park_holder).is_some_and(Option::is_none) {
+                        return None;
+                    }
                     holders.remove(park_holder);
                     holders.labels.remove(&park_holder).unwrap_or_default()
                 };
@@ -3540,7 +3662,7 @@ impl Registry {
                         &label,
                     );
                 }
-                account
+                Some(account)
             })
             .collect()
     }
@@ -6557,6 +6679,10 @@ mod delegated_construction_tests;
 #[cfg(test)]
 #[path = "delegated_retention_tests.rs"]
 mod delegated_retention_tests;
+
+#[cfg(test)]
+#[path = "delegated_return_tests.rs"]
+mod delegated_return_tests;
 
 #[cfg(test)]
 mod apply_settings_tests {

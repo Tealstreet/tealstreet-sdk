@@ -180,7 +180,23 @@ restores as running): a box restart, a user move to another box, the 48 h
 lapse, and a Cosigned choice made while this box holds no DELEGATED resident for the
 account all let a Delegated device that missed `mode_released` hand its key over again
 (accepted by the lead as a limitation, 2026-11-28; `DELEGATED_RETENTION.md`). The caller contract is in
-`docs/plans/callers/delegated-action-frames.md` -> "Mode release and claim". In-place handover that keeps algos running is not implemented (AGT-383). A proved DELEGATED join upgrades
+`docs/plans/callers/delegated-action-frames.md` -> "Mode release and claim".
+**AGT-383 slice 1, in-place return:** an account built COSIGNED and later upgraded still
+has its browser signer, so its release does not stop or rebuild it. `return_delegated`
+runs instead, in one step under the `accounts`, holders and signer locks:
+`AccountSigner::return_to_browser` (the reverse of `upgrade_proven`) reinstalls the
+original remote provider, drops the alias map, revokes the resident key and returns the
+link from server-owned to the joining socket (`SignerLink::return_to_browser`); the bar
+is set as for a release; parked holders and every other socket's DELEGATED registration
+are detached (told `mode_released`), since a DELEGATED device cannot sign; the joining
+socket takes the hold. The actor, its chases and TWAPs are never told anything; COSIGNED
+tabs stay attached and hear `actualMode: cosigned`. A signature in flight (an algo mid-sign)
+refuses the switch with transient `mode_transition_busy`: that work finishes under the
+resident alone and the bar is not set. `park` and `resume` skip a holder the switch
+detached, so a DELEGATED device can never take signing on the COSIGNED account. From
+then on the ordinary COSIGNED lifecycle applies (60 s resume window, 15 s signature
+timeout). An account built DELEGATED (no link) is still released and rebuilt as above
+until slice 2. A proved DELEGATED join upgrades
 a supported COSIGNED resident without replacing its actor, orders or algo jobs.
 Public-key handovers locally match the candidate to the original provider's
 completed Ethereum/Stark binding or canonical Ed25519 public identity. Schnorr

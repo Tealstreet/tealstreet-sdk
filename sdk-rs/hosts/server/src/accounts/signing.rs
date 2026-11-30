@@ -234,6 +234,36 @@ impl AccountSigner {
         *owner = Some(resident);
         Ok(true)
     }
+
+    /// The reverse of `upgrade_proven` (AGT-383): browser signing resumes on `socket` and
+    /// the resident key is erased, in one step under the state lock, so no signature
+    /// acquired afterwards reaches it. A signature in flight refuses transiently instead.
+    pub(super) fn return_to_browser(
+        &self,
+        socket: u64,
+        out: Outbox,
+    ) -> Result<(), ModeTransitionRefusal> {
+        use ModeTransitionRefusal::{Busy, Unavailable};
+        let mut state = self.state.lock().unwrap();
+        let mut owner = self.resident.lock().unwrap();
+        if owner.is_none() {
+            return Err(Unavailable);
+        }
+        if state.active != 0 {
+            return Err(Busy);
+        }
+        let original = self.original.clone().ok_or(Unavailable)?;
+        let link = self.link.as_ref().ok_or(Unavailable)?;
+        if !link.return_to_browser(socket, out) {
+            return Err(Unavailable);
+        }
+        state.provider = Some(original);
+        state.aliases = None;
+        if let Some(resident) = owner.take() {
+            resident.revoke();
+        }
+        Ok(())
+    }
 }
 impl EngineSigner {
     fn acquire(

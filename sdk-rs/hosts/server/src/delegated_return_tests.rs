@@ -1,0 +1,568 @@
+// AGT-383 slice 1: an account built COSIGNED and upgraded to DELEGATED keeps its browser
+// signer, so an explicit Cosigned choice returns it in place and its algos keep running.
+use super::*;
+use crate::envelope::AccountSigningMode::{Cosigned, Delegated};
+use safe_cex_engine::signing::{
+    Algorithm, Capability, Identities, Identity, KeyRef, Operation, PayloadPart, ProtectedProvider,
+    ProtectedSigner, SignError, SignFuture, SignReceipt, SignRequest, SignResult, Signer,
+};
+use std::future::Future;
+use std::sync::atomic::AtomicUsize;
+use std::task::Poll;
+
+/// A synthetic resident key that owns no secret: it counts what it is asked to sign.
+/// Protected native storage is Linux-only, so a real resident cannot run everywhere.
+struct ResidentKey(Arc<AtomicUsize>);
+impl ProtectedSigner for ResidentKey {}
+impl Signer for ResidentKey {
+    fn immediate(&self) -> bool {
+        true
+    }
+    fn can_sign(&self, key: &KeyRef, algorithm: Algorithm) -> Capability {
+        if key.0 == "resident/signing"
+            && matches!(
+                algorithm,
+                Algorithm::HmacSha256 | Algorithm::HmacSha512 | Algorithm::Sha256SecretSuffix
+            )
+        {
+            Capability::Supported
+        } else {
+            Capability::Unsupported
+        }
+    }
+    fn sign_ready(&self, _: &SignRequest) -> Option<Result<SignResult, SignError>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Some(Err(SignError::Refused))
+    }
+    fn sign(&self, request: SignRequest) -> SignFuture {
+        Box::pin(std::future::ready(self.sign_ready(&request).unwrap()))
+    }
+}
+
+fn resident_key(signed: Arc<AtomicUsize>) -> Arc<ResidentCopy> {
+    ResidentCopy::test_protected_provider(
+        ProtectedProvider::new(Arc::new(ResidentKey(signed))).unwrap(),
+        Identities {
+            primary: Some(Identity::new(
+                KeyRef("resident/credential".into()),
+                Some(KeyRef("resident/signing".into())),
+            )),
+            secondary: None,
+        },
+    )
+}
+
+fn init(release: bool) -> InitPayload {
+    InitPayload {
+        account_name: "synthetic-main".into(),
+        exchange_name: "bybit".into(),
+        key: "synthetic-key".into(),
+        signing_mode: Some("cosigned".into()),
+        release_delegated: release.then_some(true),
+        ..Default::default()
+    }
+}
+
+fn delegated_reinit(instance: &str) -> InitPayload {
+    InitPayload {
+        signing_mode: Some("delegated".into()),
+        instance_id: Some(instance.into()),
+        ..init(false)
+    }
+}
+
+fn capture() -> (Outbox, Arc<Mutex<Vec<String>>>) {
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let sink = frames.clone();
+    (
+        Arc::new(move |frame: String| {
+            sink.lock().unwrap().push(frame);
+            true
+        }),
+        frames,
+    )
+}
+
+struct Upgraded {
+    account: Arc<Account>,
+    inbox: mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
+    link: Arc<SignerLink>,
+    /// The engine's own (remote) key refs, as the account was built.
+    engine_key: KeyRef,
+    /// A handle on the resident key, kept to prove it is erased.
+    resident: safe_cex_engine::signing::Provider,
+    resident_key: KeyRef,
+    /// Signatures the resident key was asked for.
+    resident_signed: Arc<AtomicUsize>,
+    /// The DELEGATED device holding the account on socket 7.
+    phone: Arc<Mutex<Vec<String>>>,
+}
+
+/// A COSIGNED account with a running TWAP, upgraded in place to DELEGATED by socket 7.
+fn upgraded(registry: &Registry) -> Upgraded {
+    let request = init(false);
+    let link = SignerLink::new(7, Arc::new(|_| true));
+    let running = Arc::new(crate::algos::Running::new(registry.algos_ended.clone()));
+    running.refresh(
+        &[],
+        &[json!({"id": "running-twap", "status": "running"})],
+        1,
+    );
+    let (mut account, inbox) = testing::account_on(
+        testing::HeldLoad {
+            placed: Arc::default(),
+            load_after_ms: Some(0.),
+            ticker: true,
+        },
+        ("A", &request.account_name, &request.exchange_name),
+        Some(link.clone()),
+        request.fingerprint(),
+        running,
+    );
+    let remote = prepare(&request, false, Some(link.clone()))
+        .unwrap()
+        .remote
+        .unwrap();
+    let options: Value = serde_json::from_str(&remote.options_json).unwrap();
+    let identities: Identities = serde_json::from_value(options["signing"].clone()).unwrap();
+    let engine_key = identities
+        .primary
+        .as_ref()
+        .unwrap()
+        .signing_ref()
+        .unwrap()
+        .clone();
+    let inner = Arc::get_mut(&mut account).unwrap();
+    inner.public_only = false;
+    inner.signing = AccountSigner::new(Some(remote.provider), identities, Some(link.clone()), None);
+    testing::bind_identity(&mut account, &request);
+    testing::register(registry, &account);
+    let (phone_out, phone) = capture();
+    account.hold(
+        7,
+        Live {
+            outbox: phone_out.clone(),
+            token: None,
+        },
+    );
+    let resident_signed = Arc::new(AtomicUsize::new(0));
+    let resident = resident_key(resident_signed.clone());
+    let resident_key = resident
+        .identities()
+        .primary
+        .as_ref()
+        .unwrap()
+        .signing_ref()
+        .unwrap()
+        .clone();
+    let resident_provider = resident.provider();
+    assert_eq!(account.signing.upgrade(resident), Ok(true));
+    account.confirm_signing_mode(7, &account.name, Delegated, phone_out, Some("phone"));
+    phone.lock().unwrap().clear();
+    Upgraded {
+        account,
+        inbox,
+        link,
+        engine_key,
+        resident: resident_provider,
+        resident_key,
+        resident_signed,
+        phone,
+    }
+}
+
+/// A verified COSIGNED join on socket `holder`, its frames captured.
+async fn cosigned_join(
+    registry: &Arc<Registry>,
+    init: &InitPayload,
+    holder: u64,
+) -> (
+    Result<Arc<Account>, crate::delegated::probe::ProbeRefusal>,
+    Arc<Mutex<Vec<String>>>,
+) {
+    let (outbox, frames) = capture();
+    let permit = match registry.probe_permit("A", init) {
+        Ok(permit) => permit.verified_fixture(holder),
+        Err(refusal) => return (Err(refusal), frames),
+    };
+    let joined = registry
+        .obtain_probed_join(
+            "A",
+            init,
+            holder,
+            Some(("synthetic-valid-token".into(), u64::MAX)),
+            outbox,
+            None,
+            permit,
+        )
+        .await;
+    (joined, frames)
+}
+
+fn sign_request(key: &KeyRef) -> SignRequest {
+    SignRequest {
+        receipt: SignReceipt {
+            stamp_ms: Some(now_ms() as f64),
+            expiry_ms: Some(now_ms() as f64 + 5_000.),
+            ..Default::default()
+        },
+        context: safe_cex_engine::signing::Context {
+            venue: "bybit".into(),
+            method: "POST".into(),
+            path: "/v5/order/create".into(),
+            ..Default::default()
+        },
+        operations: vec![Operation::Sign {
+            key: key.clone(),
+            algorithm: Algorithm::HmacSha256,
+            payload: vec![PayloadPart::Bytes {
+                bytes: b"synthetic payload".to_vec(),
+            }],
+        }],
+    }
+}
+
+fn mode_released(frames: &Mutex<Vec<String>>) -> bool {
+    frames.lock().unwrap().iter().any(|frame| {
+        serde_json::from_str::<Value>(frame)
+            .is_ok_and(|frame| frame["d"]["data"][1]["reason"] == "mode_released")
+    })
+}
+
+#[tokio::test]
+async fn a_cosigned_choice_returns_an_upgraded_account_in_place_and_its_algos_keep_running() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let mut f = upgraded(&registry);
+            let before = f.account.twap_owner.snapshot();
+            assert_eq!(
+                f.resident.can_sign(&f.resident_key, Algorithm::HmacSha256),
+                Capability::Supported
+            );
+
+            let (joined, browser) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+
+            assert!(
+                Arc::ptr_eq(&joined, &f.account),
+                "the same account, not a rebuild"
+            );
+            assert!(
+                joined.delegated().is_none(),
+                "the account is Cosigned again"
+            );
+            assert!(joined.handle.disposal_cause().is_none());
+            assert!(
+                f.inbox.try_recv().is_err(),
+                "the algo host is never told to dispose, cancel or restart"
+            );
+            assert_eq!(joined.running.counts(), (0, 1), "the running TWAP survives");
+            assert_eq!(joined.twap_owner.snapshot(), before);
+            assert!(Arc::ptr_eq(
+                &registry.accounts.lock().unwrap()
+                    [&("A".to_owned(), joined.registry_name().to_owned())],
+                &joined
+            ));
+            assert_eq!(f.link.socket(), 9, "signing follows the joining browser");
+            assert!(f.link.is_available());
+            assert_eq!(tests::signing_holder(&joined), Some(9));
+
+            // The newest explicit choice still bars a quiet DELEGATED return.
+            assert!(registry.delegated_barred("A", &delegated_reinit("phone")));
+            assert!(mode_released(&f.phone), "the DELEGATED device is told");
+            assert!(
+                !registry.holds(&joined, 7),
+                "the DELEGATED device no longer holds the Cosigned account"
+            );
+            assert!(!mode_released(&browser));
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn the_switch_erases_the_resident_key_and_every_later_signature_goes_to_the_browser() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let engine = f.account.signing.provider();
+            assert!(engine.sign(sign_request(&f.engine_key)).await.is_err());
+            assert_eq!(
+                f.resident_signed.load(Ordering::SeqCst),
+                1,
+                "before the switch the resident key signs"
+            );
+
+            let (joined, browser) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+
+            assert_eq!(
+                f.resident.can_sign(&f.resident_key, Algorithm::HmacSha256),
+                Capability::Unsupported,
+                "the resident key is erased at the switch, not parked"
+            );
+            assert!(
+                engine.sign_ready(&sign_request(&f.engine_key)).is_none(),
+                "nothing answers a signature synchronously: no resident key is left"
+            );
+            browser.lock().unwrap().clear();
+            let work = engine.sign(sign_request(&f.engine_key));
+            tokio::pin!(work);
+            assert!(
+                std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx)))
+                    .await
+                    .is_pending(),
+                "the browser has not answered yet"
+            );
+            assert!(
+                browser
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|frame| frame.starts_with(r#"{"t":"sign-req""#)),
+                "the joining browser is asked to sign"
+            );
+            assert!(
+                !f.phone
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|frame| frame.starts_with(r#"{"t":"sign-req""#)),
+                "the DELEGATED device, which cannot sign, is never asked"
+            );
+            assert_eq!(
+                f.resident_signed.load(Ordering::SeqCst),
+                1,
+                "no signature after the switch reaches the resident key"
+            );
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn an_algo_signing_during_the_switch_keeps_the_resident_signer_and_the_switch_is_busy() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let mut f = upgraded(&registry);
+            let in_flight = f.account.signing.hold_signing_for_test();
+
+            let (busy, _) = cosigned_join(&registry, &init(true), 9).await;
+            let busy = busy.map(|account| account.delegated().is_some());
+            assert!(
+                matches!(
+                    busy,
+                    Err(crate::delegated::probe::ProbeRefusal {
+                        transient: true,
+                        transition: Some(crate::envelope::ModeTransitionRefusal::Busy),
+                        ..
+                    })
+                ),
+                "a signature in flight refuses the switch transiently: {busy:?}"
+            );
+            assert!(
+                f.account.delegated().is_some(),
+                "one signer finishes the work"
+            );
+            assert_eq!(
+                f.resident.can_sign(&f.resident_key, Algorithm::HmacSha256),
+                Capability::Supported
+            );
+            assert!(!registry.delegated_barred("A", &delegated_reinit("phone")));
+            assert!(registry.holds(&f.account, 7));
+            assert!(!mode_released(&f.phone));
+            assert!(f.inbox.try_recv().is_err());
+
+            drop(in_flight);
+            let (joined, _) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            assert!(Arc::ptr_eq(&joined, &f.account));
+            assert!(joined.delegated().is_none());
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_the_joining_browser_the_cosigned_resume_window_applies() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let mut f = upgraded(&registry);
+            let (joined, _) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+
+            registry.park("browser-resume".into(), "A", vec![(joined.clone(), 9)]);
+            assert!(f.link.absent_for().is_some(), "a COSIGNED link suspends");
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(59)).await;
+            tokio::task::yield_now().await;
+            assert!(
+                f.inbox.try_recv().is_err(),
+                "kept through the resume window"
+            );
+            tokio::time::advance(Duration::from_secs(2)).await;
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                matches!(
+                    f.inbox.try_recv(),
+                    Ok(crate::algos::AlgoInput::Dispose { .. })
+                ),
+                "no browser after the window: the algos stop with a recorded reason"
+            );
+            assert_eq!(joined.handle.disposal_cause(), Some(DisposalCause::Stopped));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_delegated_device_parked_before_the_switch_cannot_resume_onto_the_cosigned_account() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            registry.park("phone-resume".into(), "A", vec![(f.account.clone(), 7)]);
+            let (joined, _) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+
+            let (phone_out, phone_frames) = capture();
+            let resumed = registry.resume(
+                "phone-resume",
+                "A",
+                20,
+                ("synthetic-valid-token".into(), u64::MAX),
+                &|_| phone_out.clone(),
+            );
+            assert!(
+                resumed.is_empty(),
+                "the DELEGATED device's park ended at the switch"
+            );
+            assert!(!registry.holds(&joined, 20));
+            assert_eq!(tests::signing_holder(&joined), Some(9));
+            assert_eq!(f.link.socket(), 9);
+            assert!(phone_frames.lock().unwrap().is_empty());
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_detached_delegated_socket_closing_later_parks_nothing_on_the_cosigned_account() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let (joined, _) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+
+            // The phone's session still lists the account until its next ping.
+            registry.park("phone-resume".into(), "A", vec![(joined.clone(), 7)]);
+            assert!(!joined.has_parked_holders());
+            let (phone_out, _) = capture();
+            let resumed = registry.resume(
+                "phone-resume",
+                "A",
+                21,
+                ("synthetic-valid-token".into(), u64::MAX),
+                &|_| phone_out.clone(),
+            );
+            assert!(resumed.is_empty());
+            assert_eq!(tests::signing_holder(&joined), Some(9));
+            assert_eq!(f.link.socket(), 9);
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_cosigned_tab_already_on_the_resident_keeps_its_hold_through_the_switch() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let (tab_out, tab) = capture();
+            f.account.hold(
+                8,
+                Live {
+                    outbox: tab_out.clone(),
+                    token: None,
+                },
+            );
+            f.account
+                .confirm_signing_mode(8, &f.account.name, Cosigned, tab_out, Some("tab"));
+            let (joined, _) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            assert!(registry.holds(&joined, 8), "a COSIGNED tab is not detached");
+            assert!(!mode_released(&tab));
+            assert!(
+                tab.lock().unwrap().iter().any(|frame| {
+                    serde_json::from_str::<Value>(frame).is_ok_and(|frame| {
+                        frame["d"]["op"] == "account-signing-mode"
+                            && frame["d"]["data"]["actualMode"] == "cosigned"
+                    })
+                }),
+                "a confirmed COSIGNED tab hears the account is Cosigned again"
+            );
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn an_account_built_delegated_has_no_browser_signer_and_is_still_released() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let request = init(false);
+            let running = Arc::new(crate::algos::Running::new(registry.algos_ended.clone()));
+            let (mut account, mut inbox) = testing::account_on(
+                testing::HeldLoad {
+                    placed: Arc::default(),
+                    load_after_ms: Some(0.),
+                    ticker: true,
+                },
+                ("A", &request.account_name, &request.exchange_name),
+                None,
+                crate::delegated::fingerprint(&request),
+                running,
+            );
+            let signed = Arc::new(AtomicUsize::new(0));
+            let inner = Arc::get_mut(&mut account).unwrap();
+            inner.public_only = false;
+            inner.signing.set_test_resident(resident_key(signed));
+            testing::bind_identity(&mut account, &request);
+            testing::register(&registry, &account);
+            account.hold(
+                7,
+                Live {
+                    outbox: Arc::new(|_| true),
+                    token: None,
+                },
+            );
+            let resident = account.delegated().unwrap().provider();
+            let key = KeyRef("resident/signing".into());
+
+            let (joined, _) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            assert!(
+                !Arc::ptr_eq(&joined, &account),
+                "the slice-2 shape is rebuilt, as before AGT-383"
+            );
+            assert!(joined.delegated().is_none());
+            assert_eq!(
+                resident.can_sign(&key, Algorithm::HmacSha256),
+                Capability::Unsupported
+            );
+            assert!(matches!(
+                inbox.try_recv(),
+                Ok(crate::algos::AlgoInput::Dispose { .. })
+            ));
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
