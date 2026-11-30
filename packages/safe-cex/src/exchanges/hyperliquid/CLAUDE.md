@@ -66,6 +66,13 @@ omit the captured fee. Standalone placements retain their existing approval wait
 `transport.http.timing` distinguishes identity, builder approval, order status,
 cancel and place using closed labels derived from the final bound packet; ordinary info reads remain aggregated.
 
+A passive plain limit amends with one native `batchModify` (TEAL-33). HL cancels
+the original and rests the new order under a new oid as ALO, carrying the same
+cloid. A GTC price that may execute, or one with no reference, keeps cancel/place;
+a post-only one (including an ALO row of unknown intent after a reload) is refused.
+Refusal classification and the live captures are in `sdk-rs/venues/hyperliquid/README.md`
+under "Native limit amends".
+
 Rust SL/TP edits use guarded cancel/place. Hyperliquid's modify contract excludes
 trigger replacements without `always_place`; that flag can place after failed
 cancellation, so it is never used. The owner-bound sizing read verifies source

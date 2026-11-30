@@ -30,9 +30,16 @@ fn dispatched_ambiguity_covers_ordinary_and_protective_writes() {
             r#"{"status":"err","response":"User or API Wallet does not exist."}"#,
         ),
     ] {
-        for operation in ["create", "cancel", "amend", "amend-replacement", "setting"] {
+        for operation in [
+            "create",
+            "cancel",
+            "amend",
+            "amend-replacement",
+            "modify",
+            "setting",
+        ] {
             for protective in [false, true] {
-                if protective && matches!(operation, "setting" | "amend-replacement") {
+                if protective && matches!(operation, "setting" | "amend-replacement" | "modify") {
                     continue;
                 }
                 let (mut e, socket) = ready("disabled");
@@ -50,10 +57,18 @@ fn dispatched_ambiguity_covers_ordinary_and_protective_writes() {
                         command: 1,
                         ids: vec!["9".into()],
                     },
+                    // A sell limit moved below the 100 mid may execute: cancel-then-replace.
                     "amend" | "amend-replacement" => Command::AmendOrder {
                         command: 1,
                         id: "9".into(),
-                        price: Some(if protective { 75.0 } else { 110.0 }),
+                        price: Some(if protective { 75.0 } else { 90.0 }),
+                        amount: None,
+                    },
+                    // Moved further from the mid: one native batchModify.
+                    "modify" => Command::AmendOrder {
+                        command: 1,
+                        id: "9".into(),
+                        price: Some(110.0),
                         amount: None,
                     },
                     _ => Command::SetLeverage {
@@ -76,6 +91,9 @@ fn dispatched_ambiguity_covers_ordinary_and_protective_writes() {
                     assert_eq!(body(&request)["action"]["type"], "order");
                 }
                 assert!(request.url.ends_with("/exchange"));
+                if operation == "modify" {
+                    assert_eq!(body(&request)["action"]["type"], "batchModify");
+                }
                 reply(&mut e, &request, status, text);
                 let actions = prepared_now(&mut e);
                 let errors: Vec<_> = actions
@@ -802,6 +820,8 @@ fn action_write(actions: &[Action]) -> &HttpRequest {
         })
         .unwrap()
 }
+/// A resting buy at 90. These cases amend it to 105, above the 100 mid, where it may
+/// execute, so they exercise cancel-then-replace; `native_amend.rs` covers the modify.
 fn open_order(e: &mut Engine<Hyperliquid>, socket: safe_cex_engine::SocketId, now: f64) {
     message(
         e,
@@ -831,7 +851,7 @@ fn queued_amend_reserves_source_and_rechecks_terminal_order_before_cancel() {
             Event::Command(Command::AmendOrder {
                 command: 2,
                 id: "9".into(),
-                price: Some(85.0),
+                price: Some(105.0),
                 amount: None,
             }),
         );
@@ -893,7 +913,7 @@ fn queued_amend_reserves_source_and_rechecks_terminal_order_before_cancel() {
             );
             let actions = fire_timers(&mut e);
             let replacement = action_write(&actions);
-            assert_eq!(body(replacement)["action"]["orders"][0]["p"], "85");
+            assert_eq!(body(replacement)["action"]["orders"][0]["p"], "105");
             reply_at(
                 &mut e,
                 replacement,
@@ -1146,7 +1166,7 @@ fn terminal_cancel_miss_allows_amend_and_regular_cancel_as_ts() {
                 Command::AmendOrder {
                     command: 1,
                     id: "9".into(),
-                    price: Some(85.0),
+                    price: Some(105.0),
                     amount: None,
                 }
             } else {
@@ -1208,7 +1228,7 @@ fn filled_source_aborts_inflight_amend_but_own_cancel_frame_allows_replacement()
             Event::Command(Command::AmendOrder {
                 command: 1,
                 id: "9".into(),
-                price: Some(85.0),
+                price: Some(105.0),
                 amount: None,
             }),
         );
@@ -1239,7 +1259,7 @@ fn filled_source_aborts_inflight_amend_but_own_cancel_frame_allows_replacement()
                 if error.legacy_text().contains("source was filled"))));
         } else {
             let replacement = action_write(&actions);
-            assert_eq!(body(replacement)["action"]["orders"][0]["p"], "85");
+            assert_eq!(body(replacement)["action"]["orders"][0]["p"], "105");
         }
     }
 }
@@ -1253,7 +1273,7 @@ fn delayed_source_fill_after_replacement_dispatch_preserves_confirmed_replacemen
         Event::Command(Command::AmendOrder {
             command: 1,
             id: "9".into(),
-            price: Some(85.0),
+            price: Some(105.0),
             amount: None,
         }),
     );

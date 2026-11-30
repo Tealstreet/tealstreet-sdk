@@ -2491,3 +2491,20 @@ that logged size. Every family keeps its cap.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18260575 | 18259968 | 18271232 |
+
+## 2026-11-30 — #3921 Hyperliquid native modify raises the hyperliquid and combined caps
+
+#3921 amends a passive Hyperliquid limit with one native `batchModify` instead of
+cancel-then-replace (TEAL-33). At PR head `198c5438`, Rust SDK run 46494650631
+fails `wasm family (hyperliquid)` (job 142117474039) and both Hyperliquid replay
+measurements: `venue wasm 2519353 exceeds 2516992 bytes`. `combined consumers`
+(job 142117473766) fails with `combined wasm 18275160 exceeds 18271232 bytes`.
+The hyperliquid family itself grew, so its cap rises; every other family keeps
+its cap. A package over its cap is not uploaded, so this rule-17 raise applies
+the `nextWasmCap` rule to the logged sizes. The follow-up `992837bc` adds one
+post-only refusal and is covered by the reserve.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| hyperliquid | 2519353 | 2516992 | 2530304 |
+| combined | 18275160 | 18271232 | 18285568 |
