@@ -1308,6 +1308,74 @@ fn p0_write_unlisted_native_code_is_explicitly_unknown() {
     assert_eq!(failures[0].outcome, Some(safe_cex_engine::Outcome::Unknown));
 }
 
+/// ApeX's answer to a reduce-only order on a flat account, captured live (TEAL-42).
+fn captured_reduce_only_refusal() -> (serde_json::Value, String) {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/reduce-only-refusal.json")).unwrap();
+    let body = fixture["response"]["body"].as_str().unwrap().to_owned();
+    (fixture, body)
+}
+
+fn place_failure(body: &str) -> (safe_cex_engine::VenueError, Vec<HttpRequest>) {
+    let mut e = ready();
+    let first = http(place(
+        &mut e,
+        vec![order(serde_json::json!({"reduceOnly": true}))],
+    ))
+    .remove(0);
+    assert_eq!(form(&first)["reduceOnly"], "true");
+    response(&mut e, &first, NOW + 11.0, body);
+    let actions = actions(&mut e);
+    let failures: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Notice(Notice::CommandFailed { command: 42, error }) => Some(error.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 1, "{actions:?}");
+    (failures[0].clone(), http(actions))
+}
+
+#[test]
+fn a_reduce_only_order_with_nothing_to_reduce_is_the_engine_refusal() {
+    let (fixture, body) = captured_reduce_only_refusal();
+    assert_eq!(fixture["response"]["status"], 200);
+    assert!(
+        fixture["request"]["form"]
+            .as_str()
+            .unwrap()
+            .contains("reduceOnly=true")
+    );
+    let (error, requests) = place_failure(&body);
+    assert_eq!(error.message, safe_cex_engine::error::REDUCE_ONLY_REFUSED);
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(
+        error.venue_code.as_deref(),
+        Some("ORDER_WITH_THIS_PRICE_CANNOT_REDUCE_POSITION_ONLY")
+    );
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("Order with this price 0.8347 cannot be Reduce-Only.")
+    );
+    // A proven refusal owes no reconciliation read and is never resent.
+    assert!(requests.is_empty(), "{requests:?}");
+}
+
+#[test]
+fn code_3_under_another_key_stays_unknown() {
+    let (_, body) = captured_reduce_only_refusal();
+    let other = body.replace(
+        "ORDER_WITH_THIS_PRICE_CANNOT_REDUCE_POSITION_ONLY",
+        "ORDER_PRICE_OUT_OF_RANGE",
+    );
+    let (error, _) = place_failure(&other);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_eq!(error.venue_code.as_deref(), Some("3"));
+    assert_ne!(error.message, safe_cex_engine::error::REDUCE_ONLY_REFUSED);
+}
+
 fn hmac_write_failure_is_unknown(command: Command, status: u16, body: &str, code: &str) {
     let mut e = ready();
     e.handle(NOW + 10.0, Event::Command(command));

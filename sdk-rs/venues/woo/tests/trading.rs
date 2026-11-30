@@ -737,6 +737,73 @@ fn global_cancel_reports_algo_failure_after_regular_success() {
     );
     assert!(result(&a).unwrap_err().contains("algo failed"));
 }
+/// WOO's answer to a reduce-only order on a flat account, captured live (TEAL-42).
+fn reduce_only_failure(status: u16, body: &str) -> (safe_cex_engine::VenueError, Vec<Action>) {
+    let mut e = engine();
+    let mut order = opts();
+    order.reduce_only = Some(true);
+    let a = placed(&mut e, vec![order]);
+    let r = req(&a, Method::Post, "/v1/order");
+    assert!(
+        r.body
+            .as_deref()
+            .unwrap_or_default()
+            .contains("reduce_only=true"),
+        "{r:?}"
+    );
+    e.handle(
+        1010.0,
+        Event::HttpResponse {
+            request: r.id,
+            response: Response {
+                status,
+                headers: "",
+                body,
+            },
+        },
+    );
+    let a: Vec<_> = e.drain_actions().collect();
+    (failure(&a).clone(), a)
+}
+
+#[test]
+fn a_reduce_only_order_with_nothing_to_reduce_is_the_engine_refusal() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/reduce-only-refusal.json")).unwrap();
+    let status = fixture["response"]["status"].as_u64().unwrap() as u16;
+    let body = fixture["response"]["body"].as_str().unwrap();
+    let (error, actions) = reduce_only_failure(status, body);
+    assert_eq!(error.message, safe_cex_engine::error::REDUCE_ONLY_REFUSED);
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("-1012"));
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("Insufficient position for reduce only order.")
+    );
+    // A proven refusal is never resent.
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/v1/order"))),
+        "{actions:?}"
+    );
+    // -1012 is WOO's generic RPC refusal: without the reduce-only errorCode, or
+    // on a 5xx, it still proves nothing.
+    for (status, body) in [
+        (400, body.replace(",\"errorCode\":302138", "")),
+        (503, body.to_owned()),
+    ] {
+        let (error, _) = reduce_only_failure(status, &body);
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{status} {body}"
+        );
+        assert_ne!(error.message, safe_cex_engine::error::REDUCE_ONLY_REFUSED);
+    }
+}
+
 #[test]
 fn ambiguous_write_failure_never_retries_and_fifo_advances_to_next_command() {
     let mut e = engine();

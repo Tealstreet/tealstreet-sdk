@@ -76,6 +76,9 @@ struct Envelope<'a> {
     code: Option<Code>,
     #[serde(borrow, default)]
     msg: std::borrow::Cow<'a, str>,
+    /// ApeX's symbolic name for the refusal; code 3 alone covers several reasons.
+    #[serde(borrow, default)]
+    key: std::borrow::Cow<'a, str>,
 }
 
 /// The venue may refuse with an empty `msg`; the user is never shown nothing.
