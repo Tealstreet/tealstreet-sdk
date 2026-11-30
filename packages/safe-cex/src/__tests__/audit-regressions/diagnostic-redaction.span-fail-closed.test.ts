@@ -144,6 +144,11 @@ describe('generated corpus: the cut never leaks where the old policy removed the
     'args: {S} ',
     '[REDACTED] ',
     '{"a":1} ',
+    // Credential words read as prose only before closed-set words (readability follow-up).
+    'password is {S} ',
+    'API key is invalid {S} ',
+    'token expired, {S} ',
+    'secret, {S} ',
   ];
   const roles = [
     'apiKey=x',
@@ -171,7 +176,7 @@ describe('generated corpus: the cut never leaks where the old policy removed the
   ];
 
   it.each(pairs)('%s', (_name, redact, legacy) => {
-    expect(corpus.length).toBe(14 * 24 * 10);
+    expect(corpus.length).toBe(18 * 24 * 10);
     const leaks = corpus.filter(
       ({ input, needle }) => !String(legacy(input)).includes(needle) && String(redact(input)).includes(needle),
     );
@@ -202,11 +207,39 @@ it.each([
 // Why S6 and SC4 (a later role or auth operation moving the cut) are equivalent mutants:
 // every label safe-cex and the URL pass treat as a role, in any shape the safe prefix
 // otherwise allows, is itself a credential word, so a prefix still holding an earlier
-// label fails whatever the cut order. Pinned per label family.
+// label fails whatever the cut order. That holds because the predicate matches with - and
+// _ stripped, as the key matchers do; before that, `j-w-t` and `sess-ion` were labels the
+// predicate missed (Review A @06ad470d). Pinned per label family.
 it.each([
   'key', 'Key', 'SIGN', 'sig', 'auth', 'session', 'apiKey', 'api_key', 'listenKey', 'secret', 'password',
   'passphrase', 'privateKey', 'accessKey', 'token', 'signature', 'Authorization', 'authentication',
   'cookie', 'jwt', 'myjwt', 'XBAPISIGN', 'OKACCESSSIGN', 'kcapisign', 'hmac', 'nonce', 'timestamp',
+  'j-w-t', 'sess-ion', 'se-cret', 'to-ken',
 ])('a prefix holding the role word %s is never kept', (label) => {
   expect(isSafeDiagnosticPrefix(`request ${label} hunter `)).toBe(false);
+});
+
+// Review A @06ad470d: its S6/SC4 kill cases (separator-split labels), a split credential
+// word with no separator after it, the added synonyms, and P15 (camelCase split only).
+// The URL pass recognises neither `j-w-t` nor `authentication` (nor did the merge-base).
+it('j-w-t: hunterword authentication=x keeps no value in safe-cex and telemetry', () => {
+  for (const [, redact] of redactors.slice(0, 2))
+    expect(String(redact('j-w-t: hunterword authentication=x'))).not.toContain('hunterword');
+});
+it.each([
+  'sess-ion: hunterword authentication=x',
+  'se-cret hunterword apiKey=x',
+  'pw hunterword apiKey=x',
+  'passcode 12345678 token=x',
+  'creds hunterword apiKey=x',
+  'totp 12345678 apiKey=x',
+  'privkey hunterword apiKey=x',
+  'pkey hunterword apiKey=x',
+  'myKey hunterword apiKey=x',
+])('%s keeps no value', (input) => {
+  for (const [, redact] of redactors) {
+    const output = String(redact(input));
+    expect(output).not.toContain('hunterword');
+    expect(output).not.toContain('12345678');
+  }
 });
