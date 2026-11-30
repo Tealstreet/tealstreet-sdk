@@ -1846,6 +1846,19 @@ mod product_semantics {
         assert_eq!(balance.total, 9870.0);
         assert_eq!(balance.free, 9276.0, "retain44USD order reserve");
         assert_eq!(e.store().positions().len(), 2);
+        // AGT-391: linear and inverse both publish USD PnL. Like its TS reference,
+        // OKX converts in the mapper and publishes no native coin PnL.
+        for (symbol, pnl) in [("BTCUSDT", 50.0), ("BTCUSD", 80.0)] {
+            let store = e.store();
+            let i = store.positions().iter().position(|p| p.symbol == symbol);
+            let i = i.unwrap_or_else(|| panic!("{symbol}"));
+            assert_eq!(store.public_unrealized_pnl(i), Some(pnl), "{symbol}");
+            assert_eq!(
+                store.position_output_extras(i).unwrap()[1],
+                None,
+                "{symbol}"
+            );
+        }
         ws(
             &mut e,
             private,
