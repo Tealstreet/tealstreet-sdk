@@ -935,7 +935,12 @@ fn a_named_cancel_of_a_listed_row_goes_by_that_row() {
     cancel_named(&mut h, 100, "12", "BTCUSD_PERP");
     let cancel = h.take("/dapi/v1/order");
     assert!(cancel.url.contains("orderId=12"), "{}", cancel.url);
-    h.reply(cancel.id, 200, "", &ack(Variant::CoinM, 12, "2", "CANCELED"));
+    h.reply(
+        cancel.id,
+        200,
+        "",
+        &ack(Variant::CoinM, 12, "2", "CANCELED"),
+    );
     assert!(h.result(100).unwrap().is_ok(), "{:?}", h.result(100));
     assert_eq!(
         h.engine.store().order("12").map(|order| order.status),

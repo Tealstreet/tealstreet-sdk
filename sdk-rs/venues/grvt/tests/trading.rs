@@ -986,13 +986,6 @@ fn unsupported_self_trade_prevention_rejects_the_entire_batch_before_any_write()
 fn foreign_commands_fail_without_bypassing_known_order_cancellation_identity() {
     let mut e = boot();
     for request in [
-        Command::CancelOrdersWithSymbols {
-            command: 33,
-            orders: vec![CancelOrderRef {
-                id: "42".into(),
-                symbol: "BTC_USDT_PERP".into(),
-            }],
-        },
         Command::FetchStpMode { command: 33 },
         Command::SetStpMode {
             command: 33,
@@ -3786,7 +3779,8 @@ fn a_named_cancel_of_a_lost_or_unseen_id_goes_by_that_id() {
     let mut e = boot();
     seed(&mut e);
     e.store_mut().set_orders(vec![]);
-    for (command_id, id, wire) in [(101, "42", r#""co":"42""#), (102, "77", r#""co":"77""#)] {
+    // 42's kept copy names GRVT's own order id; 77 was never seen, so it goes by our client id.
+    for (command_id, id, wire) in [(101, "42", r#""oi":"0x1234""#), (102, "77", r#""co":"77""#)] {
         let actions = command(
             &mut e,
             Command::CancelOrdersWithSymbols {

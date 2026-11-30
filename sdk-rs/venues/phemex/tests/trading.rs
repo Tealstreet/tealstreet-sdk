@@ -435,16 +435,9 @@ fn explicit_stp_rejects_the_whole_batch_before_any_io() {
 
 #[test]
 fn unsupported_shared_commands_complete_with_error_without_io() {
-    use safe_cex_engine::model::{CancelOrderRef, StpMode};
+    use safe_cex_engine::model::StpMode;
     // Supported leverage reads are covered in leverage_context.rs.
     for unsupported in [
-        Command::CancelOrdersWithSymbols {
-            command: 1,
-            orders: vec![CancelOrderRef {
-                id: "unreconciled".into(),
-                symbol: "BTCUSDT".into(),
-            }],
-        },
         Command::FetchStpMode { command: 1 },
         Command::SetStpMode {
             command: 1,
