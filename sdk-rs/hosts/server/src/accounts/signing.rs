@@ -775,6 +775,7 @@ mod tests {
                     Arc::new(|_| true),
                     Some(("token".into(), u64::MAX)),
                     "acct",
+                    crate::envelope::AccountSigningMode::Cosigned,
                 );
                 registry.park("old-session".into(), "alice", vec![(account.clone(), 1)]);
                 assert!(link.absent_for().is_some());
@@ -799,6 +800,7 @@ mod tests {
                     Arc::new(|_| true),
                     Some(("token".into(), u64::MAX)),
                     "acct",
+                    crate::envelope::AccountSigningMode::Cosigned,
                 );
                 assert!(Arc::ptr_eq(
                     &registry.held("alice", "acct", 2).unwrap(),
@@ -848,12 +850,14 @@ mod registration_tests {
                     a_registration.outbox(),
                     Some(("token".into(), u64::MAX)),
                     "alias-A",
+                    crate::envelope::AccountSigningMode::Cosigned,
                 );
                 account.hold_registration(
                     2,
                     b_registration.outbox(),
                     Some(("token".into(), u64::MAX)),
                     "alias-B",
+                    crate::envelope::AccountSigningMode::Cosigned,
                 );
                 account.confirm_signing_mode(
                     1,
@@ -876,6 +880,7 @@ mod registration_tests {
                     pending.account("pending").outbox(),
                     Some(("token".into(), u64::MAX)),
                     "pending",
+                    crate::envelope::AccountSigningMode::Cosigned,
                 );
                 account
                     .signing

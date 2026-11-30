@@ -2160,7 +2160,13 @@ async fn typed_twap_start_keeps_connection_labels_on_a_shared_identity() {
                         .account(label)
                         .with_account_label(label)
                         .with_instance_id(instance);
-                    account.hold_registration(session.socket, out.outbox(), None, label);
+                    account.hold_registration(
+                        session.socket,
+                        out.outbox(),
+                        None,
+                        label,
+                        crate::envelope::AccountSigningMode::Delegated,
+                    );
                     // Preserve this fixture's existing DELEGATED account admission.
                     session
                         .join(
@@ -2235,6 +2241,7 @@ async fn typed_algo_admission_keeps_the_initiating_socket_token_expiry() {
                         keeper.outbox(),
                         Some(("valid-keeper".into(), crate::accounts::now_ms() + 60_000)),
                         "synthetic-main",
+                        crate::envelope::AccountSigningMode::Delegated,
                     );
                     let expires = crate::accounts::now_ms() + if expired { 500 } else { 60_000 };
                     session.identity.token = Some(("initiating-token".into(), expires));
@@ -2319,7 +2326,7 @@ async fn typed_exec_continuations_keep_socket_expiry_without_expiring_accepted_j
                 let account = delegated_account_with_algos(&registry, "A", "bybit", tape.clone(), true);
                 let (mut session, mut sent) = joined(registry.clone(), "A", account.clone()).await;
                 let (keeper, _kept, _) = Out::channel(256);
-                account.hold_registration(9999, keeper.outbox(), Some(("valid-keeper".into(), crate::accounts::now_ms() + 60_000)), "synthetic-main");
+                account.hold_registration(9999, keeper.outbox(), Some(("valid-keeper".into(), crate::accounts::now_ms() + 60_000)), "synthetic-main", crate::envelope::AccountSigningMode::Delegated);
                 session.identity.token = Some(("initiating-token".into(), crate::accounts::now_ms() + if control == "valid" { 60_000 } else { 500 }));
                 let delay = if control == "expired" { 800 } else { 50 };
                 let payload = json!({"kind":"algo","op":"exec","data":{"command":format!("sleep {delay}ms; {command}"),"symbol":"BTCUSDT"}});
