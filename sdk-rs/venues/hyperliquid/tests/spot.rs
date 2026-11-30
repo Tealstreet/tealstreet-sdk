@@ -660,26 +660,70 @@ fn placed() -> (Engine<Hyperliquid>, SocketId) {
     e.drain_plain().for_each(drop);
     (e, s)
 }
-#[test]
-fn an_order_the_store_has_lost_is_cancelled_by_its_id_and_symbol() {
-    let (mut e, _) = placed();
-    let symbol = e.store().order("101").unwrap().symbol.clone();
-    e.store_mut().remove_orders(&["101"]);
+fn cancel_named(e: &mut Engine<Hyperliquid>, id: &str, symbol: &str, own_orders: bool) {
     e.handle(
         5000.0,
         Event::Command(Command::CancelOrdersWithSymbols {
             command: 2,
             orders: vec![safe_cex_engine::model::CancelOrderRef {
-                id: "101".into(),
-                symbol,
+                id: id.into(),
+                symbol: symbol.into(),
             }],
-            own_orders: false,
+            own_orders,
         }),
     );
+}
+/// An algo's own order the store has lost is still cancelled by its id and symbol.
+#[test]
+fn an_order_the_store_has_lost_is_cancelled_by_its_id_and_symbol() {
+    let (mut e, _) = placed();
+    let symbol = e.store().order("101").unwrap().symbol.clone();
+    e.store_mut().remove_orders(&["101"]);
+    cancel_named(&mut e, "101", &symbol, true);
     let r = take_http(&mut e);
     let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
     assert_eq!(p["action"]["cancels"][0]["a"], 10001);
     assert_eq!(p["action"]["cancels"][0]["o"], 101);
+}
+/// Only an algo naming its own order proves the symbol (TEAL-25). Any other caller
+/// could name the wrong one, and "never placed" there reads as cancelled while the
+/// order rests on its real asset, so a rowless id is refused before sending.
+#[test]
+fn a_rowless_id_another_caller_names_is_refused_unsent() {
+    let (mut e, _) = placed();
+    let symbol = e.store().order("101").unwrap().symbol.clone();
+    e.store_mut().remove_orders(&["101"]);
+    cancel_named(&mut e, "101", &symbol, false);
+    let output: Vec<_> = e.drain_plain().collect();
+    assert!(
+        !output.iter().any(|a| matches!(a, Action::Http(_))),
+        "{output:?}"
+    );
+    let error = output
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 2, error }) => Some(error),
+            _ => None,
+        })
+        .expect("a refusal");
+    assert!(
+        error.message.contains("Order 101 not found"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+}
+/// A listed row's own asset routes its cancel, whoever names it.
+#[test]
+fn a_named_cancel_of_a_listed_row_goes_by_that_row() {
+    for own_orders in [true, false] {
+        let (mut e, _) = placed();
+        cancel_named(&mut e, "101", "BTC", own_orders);
+        let r = take_http(&mut e);
+        let p: serde_json::Value = serde_json::from_str(r.body.as_ref().unwrap()).unwrap();
+        assert_eq!(p["action"]["cancels"][0]["a"], 10001, "{own_orders}");
+        assert_eq!(p["action"]["cancels"][0]["o"], 101, "{own_orders}");
+    }
 }
 
 #[test]

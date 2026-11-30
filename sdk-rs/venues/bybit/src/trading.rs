@@ -507,19 +507,23 @@ impl BybitLinear {
                 })
                 .collect::<Result<Vec<Order>, String>>()
                 .map(|orders| self.plan_cancel(&orders)),
-            // An order the store has lost is still cancelled by its id and symbol.
-            Command::CancelOrdersWithSymbols { orders, .. } => {
-                let orders: Vec<Order> = orders
-                    .iter()
-                    .map(|order| {
-                        cx.store
-                            .order(&order.id)
-                            .cloned()
-                            .unwrap_or_else(|| order.limit_stand_in())
-                    })
-                    .collect();
-                Ok(self.plan_cancel(&orders))
-            }
+            // An algo's own lost order is still cancelled by its id and symbol. Any other
+            // caller's rowless id needs its row: 110001 on the wrong symbol would read as
+            // cancelled while the order rests on its real one (TEAL-25).
+            Command::CancelOrdersWithSymbols {
+                orders, own_orders, ..
+            } => orders
+                .iter()
+                .map(|named| match cx.store.order(&named.id) {
+                    Some(order) => Ok(order.clone()),
+                    None if *own_orders => Ok(named.limit_stand_in()),
+                    None => Err(format!(
+                        "Order {} not found; cancellation requires its row",
+                        named.id
+                    )),
+                })
+                .collect::<Result<Vec<Order>, String>>()
+                .map(|orders| self.plan_cancel(&orders)),
             Command::AmendOrder {
                 id, price, amount, ..
             } => self.plan_amend(cx, id, *price, *amount),

@@ -468,23 +468,34 @@ impl Hyperliquid {
                 };
                 (command, VecDeque::from([Step::Cancel(orders)]))
             }
-            // An order the store has lost is still cancelled by its id and symbol.
+            // An algo's own lost order is still cancelled by its id and symbol. Any other
+            // caller's rowless id needs its row: "never placed" on the wrong asset would
+            // read as cancelled while the order rests on its real one (TEAL-25).
             Command::CancelOrdersWithSymbols {
-                command, orders, ..
-            } => (
                 command,
-                VecDeque::from([Step::Cancel(
-                    orders
-                        .iter()
-                        .map(|order| {
-                            cx.store
-                                .order(&order.id)
-                                .cloned()
-                                .unwrap_or_else(|| order.limit_stand_in())
-                        })
-                        .collect(),
-                )]),
-            ),
+                orders,
+                own_orders,
+            } => {
+                let orders = orders
+                    .iter()
+                    .map(|named| match cx.store.order(&named.id) {
+                        Some(order) => Ok(order.clone()),
+                        None if own_orders => Ok(named.limit_stand_in()),
+                        None => Err(format!(
+                            "Order {} not found; cancellation requires its row",
+                            named.id
+                        )),
+                    })
+                    .collect::<Result<Vec<_>, String>>();
+                let orders = match orders {
+                    Ok(orders) => orders,
+                    Err(error) => {
+                        cx.refuse_command(Operation::Mutation, not_sent(error));
+                        return;
+                    }
+                };
+                (command, VecDeque::from([Step::Cancel(orders)]))
+            }
             Command::CancelSymbolOrders { command, symbol } => (
                 command,
                 VecDeque::from([Step::Cancel(
