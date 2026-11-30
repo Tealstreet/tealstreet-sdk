@@ -1123,6 +1123,86 @@ fn an_id_never_seen_is_refused_unsent() {
     assert!(done(&a).unwrap_err().contains("requires a cached order"));
 }
 
+fn cancel_named(e: &mut Engine<PhemexPerpetuals>, id: &str, symbol: &str) -> Vec<Action> {
+    command(
+        e,
+        Command::CancelOrdersWithSymbols {
+            command: 1,
+            orders: vec![CancelOrderRef {
+                id: id.into(),
+                symbol: symbol.into(),
+            }],
+        },
+    )
+}
+
+/// The algos cancel an order whose row and kept copy are gone with its symbol
+/// (AGT-394). In one-way mode that and its id are all Phemex needs.
+#[test]
+fn an_id_never_seen_is_cancelled_by_its_named_symbol() {
+    for (answer, status) in [
+        (
+            json!({"code":0,"data":{"orderID":"stranger","ordStatus":"Canceled","bizError":0}}),
+            "Canceled",
+        ),
+        // OM_ORDER_NOT_FOUND: nothing rests under that id, filled or cancelled alike.
+        (
+            json!({"code":10002,"msg":"OM_ORDER_NOT_FOUND","data":null}),
+            "gone",
+        ),
+    ] {
+        let mut e = engine();
+        let a = cancel_named(&mut e, "stranger", "BTCUSDT");
+        let r = &writes(&a)[0];
+        assert!(r.url.contains("/g-orders/cancel?"), "{}", r.url);
+        assert_eq!(p(r, "orderID").as_deref(), Some("stranger"));
+        assert_eq!(p(r, "symbol").as_deref(), Some("BTCUSDT"));
+        assert_eq!(p(r, "posSide").as_deref(), Some("Merged"));
+        let a = respond(&mut e, r, answer);
+        assert!(done(&a).is_ok(), "{status}: {:?}", done(&a));
+        assert!(e.store().order("stranger").is_none(), "{status}");
+    }
+}
+
+/// A hedge-mode order's position side lived on its row: without that, a guessed
+/// side could be answered "not found" for an order still resting on the other.
+#[test]
+fn a_hedged_id_never_seen_is_refused_unsent() {
+    let mut e = engine_mode("Hedged");
+    let a = cancel_named(&mut e, "stranger", "BTCUSDT");
+    assert!(writes(&a).is_empty());
+    assert!(
+        done(&a).unwrap_err().contains("position side"),
+        "{:?}",
+        done(&a)
+    );
+}
+
+/// Only a whole order, on a market the store lists, gets a stand-in: a leg's
+/// cancel would name its entry order.
+#[test]
+fn a_named_cancel_phemex_cannot_resolve_is_refused_unsent() {
+    for (id, symbol) in [("stranger__stop_loss", "BTCUSDT"), ("stranger", "ETHUSDT")] {
+        let mut e = engine();
+        let a = cancel_named(&mut e, id, symbol);
+        assert!(writes(&a).is_empty(), "{id} {symbol}");
+        assert!(done(&a).is_err(), "{id} {symbol}");
+    }
+}
+
+/// A listed row's own symbol routes its cancel, as by id.
+#[test]
+fn a_named_cancel_of_a_listed_row_goes_by_that_row() {
+    let mut e = engine_mode("Hedged");
+    let mut row = order("old");
+    row.side = OrderSide::Sell;
+    e.store_mut().upsert_order(row);
+    let a = cancel_named(&mut e, "old", "BTCUSDT");
+    let r = &writes(&a)[0];
+    assert_eq!(p(r, "orderID").as_deref(), Some("old"));
+    assert_eq!(p(r, "posSide").as_deref(), Some("Short"));
+}
+
 #[test]
 fn replacement_preserves_brackets_postonly_and_remaining() {
     let mut e = engine();
