@@ -112,6 +112,24 @@ const awayOutcome = ({ symbol, size, filled = 0 }: ChaseEnd) => {
   return `Chase on ${symbol} stopped while you were away, after filling ${filled}${size !== undefined ? ` of ${size}` : ''}.`;
 };
 
+/**
+ * A page caller that tells the user how its own chase start went (TEAL-49), passed beside the
+ * `chaser:start` data. The watch marks it `claimed`; an engine that leaves it unclaimed confirms
+ * nothing. A claimed start's 15 s silence is `onUnconfirmed` instead of the generic notice, and
+ * the watch keeps looking: a row after that is `onConfirmed` still, until `release`.
+ */
+export type ChaseStartClaim = {
+  claimed?: boolean;
+  onConfirmed: () => void;
+  onUnconfirmed: () => void;
+  /** Set by the watch: stops it. */
+  release?: () => void;
+};
+
+const isChaseStartClaim = (value: unknown): value is ChaseStartClaim =>
+  typeof (value as ChaseStartClaim | undefined)?.onConfirmed === 'function' &&
+  typeof (value as ChaseStartClaim | undefined)?.onUnconfirmed === 'function';
+
 type AlgoWatchHost = {
   rows: () => Rows;
   subscribe: (listener: () => void) => () => void;
@@ -182,7 +200,7 @@ export class AlgoControlWatch {
   }
 
   /** The op just went out; call for every chaser or TWAP control op. */
-  observe(op: string, data: unknown) {
+  observe(op: string, data: unknown, claim?: unknown) {
     if (this.resending) return;
     const id = typeof data === 'string' ? data : undefined;
     if (op === 'chaser:terminate' && id) this.stopSent.add(id);
@@ -212,12 +230,11 @@ export class AlgoControlWatch {
           this.watchOnce(`TWAP start for ${symbol}`, (next) => next.activeTWAPs.some((twap) => !before.has(twap.id)));
         } else {
           const before = new Set(rows.activeChasers.map((chaser) => chaser.id));
-          this.watchOnce(
-            `Chase start for ${symbol}`,
-            (next) =>
-              this.completedChaseSymbols.delete(symbol ?? '') ||
-              next.activeChasers.some((chaser) => !before.has(chaser.id) && chaser.symbol === symbol && chaser.side === side),
-          );
+          const started = (next: Rows) =>
+            this.completedChaseSymbols.delete(symbol ?? '') ||
+            next.activeChasers.some((chaser) => !before.has(chaser.id) && chaser.symbol === symbol && chaser.side === side);
+          if (isChaseStartClaim(claim)) this.watchClaimedStart(claim, started);
+          else this.watchOnce(`Chase start for ${symbol}`, started);
         }
         break;
       }
@@ -317,6 +334,38 @@ export class AlgoControlWatch {
     ]);
   }
 
+  /** Claimed starts still owed an outcome; a disposed watch owes each `onUnconfirmed`. */
+  private readonly unsettledClaims = new Set<ChaseStartClaim>();
+
+  private watchClaimedStart(claim: ChaseStartClaim, started: (rows: Rows) => boolean) {
+    claim.claimed = true;
+    this.unsettledClaims.add(claim);
+    const confirmed = (rows: Rows) => {
+      const done = started(rows);
+      if (done) {
+        this.unsettledClaims.delete(claim);
+        claim.onConfirmed();
+      }
+      return done;
+    };
+    let stop = this.watch(confirmed, [
+      [
+        NOT_CONFIRMED_MS,
+        () => {
+          stop();
+          this.unsettledClaims.delete(claim);
+          // The rows can still bring it: the caller's notice hears of it until released.
+          stop = this.watch(confirmed, []);
+          claim.onUnconfirmed();
+        },
+      ],
+    ]);
+    claim.release = () => {
+      this.unsettledClaims.delete(claim);
+      stop();
+    };
+  }
+
   private readonly stopping = new Set<string>();
 
   private watchStop(op: string, id: string, label: string, confirmed: (rows: Rows) => boolean) {
@@ -379,6 +428,10 @@ export class AlgoControlWatch {
     this.unended.forEach(clearTimeout);
     this.unended.clear();
     for (const stop of [...this.watches]) stop();
+    for (const claim of [...this.unsettledClaims]) {
+      this.unsettledClaims.delete(claim);
+      claim.onUnconfirmed();
+    }
     for (const id of [...this.owed.keys()]) this.settle(id);
     this.stopping.clear();
   }

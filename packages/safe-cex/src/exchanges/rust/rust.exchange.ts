@@ -1221,7 +1221,7 @@ export class RustEngineExchange extends BaseExchange {
       seen: tabSeenEnds(this.name, () => this.seenEndsAccount),
     });
     this.algoControlWatch = watch;
-    for (const op of ALGO_CONTROL_OPS) this.on(op, (data: unknown) => watch.observe(op, data));
+    for (const op of ALGO_CONTROL_OPS) this.on(op, (data: unknown, claim?: unknown) => watch.observe(op, data, claim));
     this.on('chaser:complete', (event?: ChaseEnd) => {
       if (event) watch.chaseCompleted(event);
     });

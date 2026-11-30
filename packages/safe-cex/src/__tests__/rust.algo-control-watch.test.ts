@@ -410,6 +410,83 @@ describe('a start, resume or pause', () => {
   });
 });
 
+describe('a chase start whose caller reports it (TEAL-49)', () => {
+  const claim = () => ({ claimed: undefined as boolean | undefined, onConfirmed: vi.fn(), onUnconfirmed: vi.fn() }) as {
+    claimed?: boolean;
+    onConfirmed: ReturnType<typeof vi.fn>;
+    onUnconfirmed: ReturnType<typeof vi.fn>;
+    release?: () => void;
+  };
+  const start = { symbol: 'BTCUSDT', side: OrderSide.Buy };
+
+  it('is claimed, and confirmed by its row with no notice of the watch’s own', () => {
+    const { told, watch, update } = setup();
+    const caller = claim();
+    watch.observe('chaser:start', start, caller);
+    expect(caller.claimed).toBe(true);
+    update({ activeChasers: [chaser('c1')] });
+    expect(caller.onConfirmed).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(60_000);
+    expect(caller.onUnconfirmed).not.toHaveBeenCalled();
+    expect(told).toEqual([]);
+  });
+
+  it('is confirmed by a chase that finished between two frames', () => {
+    const { watch } = setup();
+    const caller = claim();
+    watch.observe('chaser:start', start, caller);
+    watch.chaseCompleted({ symbol: 'BTCUSDT' });
+    expect(caller.onConfirmed).toHaveBeenCalledTimes(1);
+  });
+
+  it('tells the caller, not the user, at 15 s, then still hears a late row until released', () => {
+    const { told, watch, update, listeners } = setup();
+    const caller = claim();
+    watch.observe('chaser:start', start, caller);
+    vi.advanceTimersByTime(14_999);
+    expect(caller.onUnconfirmed).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(caller.onUnconfirmed).toHaveBeenCalledTimes(1);
+    expect(told).toEqual([]);
+
+    // Another side or symbol is not its row; a stopped new row is: that chase ran.
+    update({ activeChasers: [{ id: 'sell', symbol: 'BTCUSDT', side: OrderSide.Sell, isStopped: false } as never] });
+    expect(caller.onConfirmed).not.toHaveBeenCalled();
+    update({ activeChasers: [chaser('late', true)] });
+    expect(caller.onConfirmed).toHaveBeenCalledTimes(1);
+    expect(listeners.size).toBe(1);
+  });
+
+  it('hears nothing once released', () => {
+    const { watch, update, listeners } = setup();
+    const caller = claim();
+    watch.observe('chaser:start', start, caller);
+    vi.advanceTimersByTime(15_000);
+    caller.release?.();
+    update({ activeChasers: [chaser('late')] });
+    expect(caller.onConfirmed).not.toHaveBeenCalled();
+    expect(listeners.size).toBe(1);
+  });
+
+  it('never leaves its caller waiting when the watch is disposed', () => {
+    const { told, watch } = setup();
+    const caller = claim();
+    watch.observe('chaser:start', start, caller);
+    watch.dispose();
+    expect(caller.onUnconfirmed).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(60_000);
+    expect(caller.onUnconfirmed).toHaveBeenCalledTimes(1);
+    expect(told).toEqual([]);
+  });
+
+  it('leaves an unclaimed start to the generic notice', () => {
+    const { told, watch } = setup();
+    watch.observe('chaser:start', start, { something: 'else' });
+    vi.advanceTimersByTime(15_000);
+    expect(told).toHaveLength(1);
+  });
+});
+
 describe('chaser controls across an owner replacement', () => {
   it.each(['resend', 'start confirmation', 'missing completion', 'late outcome'] as const)(
     'retires A with a pending %s while B controls the same symbol and chase id',
