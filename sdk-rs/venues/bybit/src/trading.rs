@@ -28,6 +28,8 @@ const PLACE_BATCH_DELAY_MS: f64 = 1_200.0;
 const CANCEL_BATCH_DELAY_MS: f64 = 1_000.0;
 const CANCEL_BATCH_LIMIT: usize = 10;
 const AGREEMENT_CODES: [i64; 2] = [110_123, 110_125];
+/// "current position is zero, cannot fix reduce-only order qty".
+const REDUCE_ONLY_REFUSED_CODE: i64 = 110_017;
 const STOP_LOSS_SUFFIX: &str = "__stop_loss";
 const TAKE_PROFIT_SUFFIX: &str = "__take_profit";
 
@@ -384,8 +386,13 @@ fn take_profit_reference(trigger: Option<StopTriggerType>) -> &'static str {
     }
 }
 
-/// Bybit's message, with the Trading Terms refusal made actionable.
+/// Bybit's message, with the Trading Terms refusal made actionable. A reduce-only
+/// refusal reads as the engine's one text on every venue; Bybit's words stay the
+/// venue message.
 fn describe((code, message): (i64, String)) -> String {
+    if code == REDUCE_ONLY_REFUSED_CODE {
+        return safe_cex_engine::error::REDUCE_ONLY_REFUSED.into();
+    }
     if !AGREEMENT_CODES.contains(&code) {
         return message;
     }
