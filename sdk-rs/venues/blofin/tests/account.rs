@@ -2754,6 +2754,10 @@ fn reduce_only_event(id: &str, state: &str, created: u64, updated: u64) -> Strin
 }
 
 fn flat_harness() -> Harness {
+    flat_harness_with_pending(r#"{"code":"0","data":[]}"#)
+}
+
+fn flat_harness_with_pending(pending: &str) -> Harness {
     let mut h = Harness::new();
     h.open_private();
     h.modes();
@@ -2762,11 +2766,12 @@ fn flat_harness() -> Harness {
         "balances",
         r#"{"code":"0","data":[{"currency":"USDT","balance":"11012","available":"11012","frozen":"0"}]}"#,
     );
-    for path in [
-        "orders-pending",
-        "orders-tpsl-pending",
-        "orders-algo-pending",
-    ] {
+    h.reply("orders-pending", pending);
+    // A non-empty page asks for the next one; answer it empty.
+    if h.pending.iter().any(|r| r.url.contains("orders-pending")) {
+        h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    }
+    for path in ["orders-tpsl-pending", "orders-algo-pending"] {
         h.reply(path, r#"{"code":"0","data":[]}"#);
     }
     h.actions.clear();
@@ -2885,4 +2890,70 @@ fn a_reduce_only_order_opened_against_a_position_stays_quiet_when_it_closes() {
     assert!(h.e.store().positions().is_empty());
     h.ws(&reduce_only_event("607", "canceled", 1_000, 1_040));
     assert_quiet_cancel(&mut h, "607");
+    // A replayed terminal frame must not reclassify what the first one decided.
+    h.ws(&reduce_only_event("607", "canceled", 1_000, 1_060));
+    assert_quiet_cancel(&mut h, "607");
+}
+
+// An order the REST census saw first was never seen opening, so its cancel is unclassified.
+#[test]
+fn a_reduce_only_order_first_seen_in_the_pending_census_stays_quiet() {
+    let row = reduce_only_event("608", "live", 1_000, 1_000);
+    let data = &row[row.find(r#""data":"#).unwrap() + 7..row.len() - 1];
+    let mut h = flat_harness_with_pending(&format!(r#"{{"code":"0","data":{data}}}"#));
+    assert!(
+        h.e.store().order("608").is_some(),
+        "the census row is stored"
+    );
+    h.ws(&reduce_only_event("608", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("608", "canceled", 1_000, 1_040));
+    assert_quiet_cancel(&mut h, "608");
+}
+
+// Before positions load there is no evidence the account was flat.
+#[test]
+fn a_reduce_only_order_seen_before_positions_load_stays_quiet() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.modes();
+    assert!(!h.e.store().loaded().positions);
+    h.ws(&reduce_only_event("609", "live", 1_000, 1_000));
+    h.ws(&reduce_only_event("609", "canceled", 1_000, 1_040));
+    assert!(rejections(&mut h).is_empty());
+    assert_eq!(
+        h.e.store()
+            .order("609")
+            .and_then(|order| order.extra.as_ref().and_then(|extra| extra.reject_reason)),
+        None
+    );
+}
+
+// A cancel with no live sighting before it carries no evidence either.
+#[test]
+fn a_reduce_only_cancel_never_seen_live_stays_quiet() {
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("610", "canceled", 1_000, 1_040));
+    assert!(rejections(&mut h).is_empty());
+}
+
+// The open-while-flat record is bounded: an order pushed out of it is simply unclassified.
+#[test]
+fn the_flat_at_open_record_is_bounded() {
+    let mut h = flat_harness();
+    h.ws(&reduce_only_event("700", "live", 1_000, 1_000));
+    for n in 0..500 {
+        h.ws(&reduce_only_event(
+            &format!("{}", 701 + n),
+            "live",
+            1_000,
+            1_000,
+        ));
+    }
+    h.ws(&reduce_only_event("700", "canceled", 1_000, 1_040));
+    assert!(
+        rejections(&mut h).is_empty(),
+        "the evicted order is not classified"
+    );
+    h.ws(&reduce_only_event("1200", "canceled", 1_000, 1_040));
+    assert_eq!(rejections(&mut h).len(), 1, "a recorded order still is");
 }

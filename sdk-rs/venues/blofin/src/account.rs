@@ -151,9 +151,11 @@ pub(crate) struct Account {
     fill_order: VecDeque<String>,
     terminal: HashSet<String>,
     terminal_order: VecDeque<String>,
-    /// Reduce-only orders first seen live while their symbol held a position: their
-    /// cancel is housekeeping, never a refusal.
-    held_at_open: HashSet<String>,
+    /// Reduce-only orders seen live while positions were loaded and their symbol held
+    /// none: the only evidence a quick cancel was BloFin refusing it. Bounded; an evicted
+    /// or never-seen order is simply not classified.
+    flat_at_open: HashSet<String>,
+    flat_order: VecDeque<String>,
     tick: Option<TimerId>,
     debounce: Option<TimerId>,
     retry: Option<(TimerId, u32)>,
@@ -251,6 +253,23 @@ impl Account {
         Self::default()
     }
 
+    fn note_flat_at_open(&mut self, id: &str) {
+        if self.flat_at_open.insert(id.to_owned()) {
+            self.flat_order.push_back(id.to_owned());
+            if self.flat_order.len() > 500
+                && let Some(expired) = self.flat_order.pop_front()
+            {
+                self.flat_at_open.remove(&expired);
+            }
+        }
+    }
+    fn forget_flat_at_open(&mut self, id: &str) -> bool {
+        let was = self.flat_at_open.remove(id);
+        if was {
+            self.flat_order.retain(|other| other != id);
+        }
+        was
+    }
     fn remember_terminal(&mut self, id: &str) {
         if self.terminal.insert(id.to_owned()) {
             self.terminal_order.push_back(id.to_owned());
@@ -1006,13 +1025,8 @@ impl Blofin {
             extra: Some(OrderExtra {
                 remaining_native: Some(clean(o.size.0 - o.filled_size.0)),
                 filled_in_placement_units: Some(o.filled_size.0),
-                // The venue accepts a reduce-only with no position, then cancels it silently.
-                reject_reason: (o.state == "canceled"
-                    && o.cancel_source != "user_canceled"
-                    && o.reduce_only.0
-                    && o.filled_size.0 == 0.0
-                    && !cx.store.positions().iter().any(|p| p.symbol == m.symbol))
-                .then_some(safe_cex_engine::model::RejectReason::ReduceOnly),
+                // A reduce-only refusal is never read off one row: the orders stream
+                // decides it from what it saw when the order opened (`flat_at_open`).
                 ..OrderExtra::default()
             }),
         };
@@ -2149,23 +2163,27 @@ impl Blofin {
                                 let first_terminal = !self.account.terminal.contains(&order.id);
                                 self.account.remember_terminal(&order.id);
                                 self.account.sources.remove(&order.id);
-                                let held = self.account.held_at_open.remove(&order.id);
+                                let flat_at_open = self.account.forget_flat_at_open(&order.id);
                                 // BloFin accepts a reduce-only order with nothing to reduce and then
-                                // cancels it without a word. It is a refusal only on this evidence: not
-                                // the user's cancel, nothing held when it opened, and cancelled within
-                                // the window of valid, ordered timestamps (not a long-rested close).
-                                let reject = order
-                                    .extra
-                                    .as_ref()
-                                    .and_then(|extra| extra.reject_reason)
-                                    .filter(|&reason| {
-                                        reason != RejectReason::ReduceOnly
-                                            || (!held
-                                                && created.0 > 0.0
-                                                && updated.0 >= created.0
-                                                && updated.0 - created.0
-                                                    <= REDUCE_ONLY_REFUSAL_WINDOW_MS)
-                                    });
+                                // cancels it without a word. Only the first terminal frame decides, and
+                                // only on evidence: seen open while flat, still flat, not the user's
+                                // cancel, unfilled, and cancelled within the window of ordered times.
+                                let refused = first_terminal
+                                    && flat_at_open
+                                    && order.reduce_only
+                                    && row.state == "canceled"
+                                    && row.cancel_source != "user_canceled"
+                                    && row.filled_size.0 == 0.0
+                                    && cx.store.loaded().positions
+                                    && !cx
+                                        .store
+                                        .positions()
+                                        .iter()
+                                        .any(|p| p.symbol == order.symbol && p.contracts > 0.0)
+                                    && created.0 > 0.0
+                                    && updated.0 >= created.0
+                                    && updated.0 - created.0 <= REDUCE_ONLY_REFUSAL_WINDOW_MS;
+                                let reject = refused.then_some(RejectReason::ReduceOnly);
                                 if !cx
                                     .store
                                     .order(&order.id)
@@ -2181,7 +2199,7 @@ impl Blofin {
                                                 .reject_reason = Some(reason);
                                         }
                                     });
-                                    if first_terminal && reject == Some(RejectReason::ReduceOnly) {
+                                    if refused {
                                         cx.notice_error(
                                             Level::Error,
                                             code::ORDER_REJECTED,
@@ -2222,14 +2240,20 @@ impl Blofin {
                                 }
                                 self.account.observe_live_order(&order.id);
                             }
-                            if order.reduce_only
-                                && cx
+                            if order.reduce_only {
+                                // The first sighting decides; a REST census seeing it first leaves
+                                // it unclassified. Any later sighting of a position revokes it.
+                                let first_seen = !self.account.sources.contains_key(&order.id);
+                                let held = cx
                                     .store
                                     .positions()
                                     .iter()
-                                    .any(|p| p.symbol == order.symbol && p.contracts > 0.0)
-                            {
-                                self.account.held_at_open.insert(order.id.clone());
+                                    .any(|p| p.symbol == order.symbol && p.contracts > 0.0);
+                                if held {
+                                    self.account.forget_flat_at_open(&order.id);
+                                } else if first_seen && cx.store.loaded().positions {
+                                    self.account.note_flat_at_open(&order.id);
+                                }
                             }
                             self.account
                                 .sources
