@@ -2605,10 +2605,12 @@ fn execution_prefix(
         })
 }
 
-/// BloFin key refusals no retry can fix (docs "Error Codes", 1524xx); 152405,
-/// 152407, 152410 (timestamp/nonce) and every other code stay transient.
-/// A typed cause for a failing positions read: a refused key, or a rate limit.
+/// A typed cause for a failing positions read: a refused key, a stale
+/// signature, or a rate limit.
 pub(crate) fn read_refusal(response: &Response<'_>, message: &str) -> Option<VenueError> {
+    if let Some(error) = crate::wire::stale_timestamp(response.body) {
+        return Some(error);
+    }
     #[derive(Deserialize)]
     struct Code<'a> {
         #[serde(borrow)]
@@ -2622,6 +2624,8 @@ pub(crate) fn read_refusal(response: &Response<'_>, message: &str) -> Option<Ven
     Some(VenueError::new(message).kind(kind))
 }
 
+/// BloFin key refusals no retry can fix (docs "Error Codes", 1524xx); 152405,
+/// 152407, 152410 (timestamp/nonce) and every other code stay transient.
 fn key_rejection(code: &str) -> Option<ErrorKind> {
     match code {
         "152401" | "152408" | "152409" => Some(ErrorKind::AuthInvalid),

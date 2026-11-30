@@ -1042,9 +1042,14 @@ impl Venue for Blofin {
                 self.public_failure(cx, context, *pending, error);
             }
             other => {
-                let message = format!(
-                    "response did not contain the expected list: {}",
-                    response.body
+                let message = wire::stale_timestamp(response.body).map_or_else(
+                    || {
+                        format!(
+                            "response did not contain the expected list: {}",
+                            response.body
+                        )
+                    },
+                    |error| error.message,
                 );
                 self.account.read_error = account::read_refusal(&response, &message);
                 self.delivered_failure(cx, other, &message);
