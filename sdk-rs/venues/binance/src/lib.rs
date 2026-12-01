@@ -1939,6 +1939,10 @@ impl Venue for BinanceFutures {
                         Some(lot) => self.trading.lot_minimum.insert(market.symbol.clone(), lot),
                         None => self.trading.lot_minimum.remove(&market.symbol),
                     };
+                    match crate::trading::PriceBand::from_filters(&m.filters, self.is_spot()) {
+                        Some(band) => self.trading.price_band.insert(market.symbol.clone(), band),
+                        None => self.trading.price_band.remove(&market.symbol),
+                    };
                     markets.push(market);
                 }
             }

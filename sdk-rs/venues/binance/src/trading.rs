@@ -347,6 +347,8 @@ pub struct TradingState {
     /// Futures LOT_SIZE minQty by symbol: market limits merge it with MARKET_LOT_SIZE,
     /// which binds market orders only.
     pub(crate) lot_minimum: HashMap<String, f64>,
+    /// PERCENT_PRICE or PERCENT_PRICE_BY_SIDE by symbol, checked before a cancel-replace.
+    pub(crate) price_band: HashMap<String, PriceBand>,
     jobs: HashMap<CommandId, Job>,
     /// While an amendment plans its replacement: the original row's hedge side.
     amended_position_side: Option<&'static str>,
@@ -354,6 +356,51 @@ pub struct TradingState {
     restoring_trailing: Option<NativeTrailing>,
     #[cfg(test)]
     id_generator: Option<fn() -> Result<String, String>>,
+}
+
+/// Multipliers of the reference price that bound a limit, as (down, up) per side.
+/// A `None` leaves that side open: USD-M bounds a buy from above and a sell from below.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PriceBand {
+    buy: (Option<f64>, Option<f64>),
+    sell: (Option<f64>, Option<f64>),
+}
+
+impl PriceBand {
+    /// Spot prefers PERCENT_PRICE_BY_SIDE, the filter Binance now publishes on every symbol.
+    pub(crate) fn from_filters(filters: &[crate::wire::Filter<'_>], spot: bool) -> Option<Self> {
+        let multiplier = |text: &Option<Cow<'_, str>>| {
+            text.as_deref()
+                .map(num::parse)
+                .filter(|value| value.is_finite() && *value > 0.0)
+        };
+        let filter = |kind: &str| filters.iter().find(|f| f.filter_type == kind);
+        if spot && let Some(f) = filter("PERCENT_PRICE_BY_SIDE") {
+            return Some(Self {
+                buy: (
+                    multiplier(&f.bid_multiplier_down),
+                    multiplier(&f.bid_multiplier_up),
+                ),
+                sell: (
+                    multiplier(&f.ask_multiplier_down),
+                    multiplier(&f.ask_multiplier_up),
+                ),
+            });
+        }
+        let f = filter("PERCENT_PRICE")?;
+        let (down, up) = (multiplier(&f.multiplier_down), multiplier(&f.multiplier_up));
+        Some(if spot {
+            Self {
+                buy: (down, up),
+                sell: (down, up),
+            }
+        } else {
+            Self {
+                buy: (None, up),
+                sell: (down, None),
+            }
+        })
+    }
 }
 
 /// Request parameters in order, rendered as a query or as a batch JSON object, and
@@ -2738,6 +2785,9 @@ impl BinanceFutures {
                 "Replacement worth {value} is below the {minimum} minimum; the order is unchanged"
             ));
         }
+        if order.kind == OrderType::Limit {
+            self.check_price_band(cx, &order, replacement.price)?;
+        }
         // Validate before canceling; build the final payload after its cumulative fill is known.
         self.plan_place(cx, std::slice::from_ref(&replacement))?;
         let mut job = self.plan_cancel(std::slice::from_ref(&order));
@@ -2760,6 +2810,71 @@ impl BinanceFutures {
             trailing,
         });
         Ok(job)
+    }
+
+    /// Binance refuses a limit outside PERCENT_PRICE, and a cancel-replace learns that
+    /// only after the original is gone. The reference is the mark price, or on Spot the
+    /// last price standing in for its short average. Without one the amend proceeds.
+    fn check_price_band(
+        &self,
+        cx: &Cx<'_, Pending>,
+        order: &Order,
+        price: Option<f64>,
+    ) -> Result<(), String> {
+        let Some(band) = self.trading.price_band.get(&order.symbol) else {
+            return Ok(());
+        };
+        let Some(market) = cx.store.market(&order.symbol) else {
+            return Ok(());
+        };
+        let Ok(price) = positive_price(price, market.precision.price) else {
+            return Ok(());
+        };
+        let spot = self.is_spot();
+        let reference = cx
+            .store
+            .ticker(&order.symbol)
+            .map_or(0.0, |ticker| if spot { ticker.last } else { ticker.mark });
+        if !reference.is_finite() || reference <= 0.0 {
+            return Ok(());
+        }
+        let (side, (down, up)) = if order.side == OrderSide::Buy {
+            ("buy", band.buy)
+        } else {
+            ("sell", band.sell)
+        };
+        let breach = [("most", up), ("least", down)]
+            .into_iter()
+            .find_map(|(bound, multiplier)| {
+                let limit = reference * multiplier?;
+                let outside = if bound == "most" {
+                    price > limit * (1.0 + 1e-9)
+                } else {
+                    price < limit * (1.0 - 1e-9)
+                };
+                outside.then_some((bound, limit, multiplier?))
+            });
+        let Some((bound, limit, multiplier)) = breach else {
+            return Ok(());
+        };
+        // Name the furthest tick Binance still accepts, inside the band.
+        let tick = market.precision.price;
+        let ticks = limit / tick;
+        let ticks = if bound == "most" {
+            (ticks + 1e-9).floor()
+        } else {
+            (ticks - 1e-9).ceil()
+        };
+        let limit = num::adjust(ticks * tick, tick);
+        Err(format!(
+            "Your {} order was not changed: Binance accepts a {side} limit at {bound} {} right now (the {} price {} × {}), so its replacement at {} would be refused after the cancel",
+            order.symbol,
+            number(limit),
+            if spot { "last" } else { "mark" },
+            number(reference),
+            number(multiplier),
+            number(price),
+        ))
     }
 
     /// Only USD-M and COIN-M are routed to `PUT order`.

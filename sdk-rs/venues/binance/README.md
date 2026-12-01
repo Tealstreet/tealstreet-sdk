@@ -47,7 +47,7 @@ write with the engine's shared `stop_entry_legs_refusal` copy (AGT-115).
 | Maximum-quantity splitting | `binancespot.exchange.ts:535`, `binance.exchange.ts:1830`, `binanceinverse.exchange.ts:915`, `binancepm.exchange.ts:902` | TS-partial |
 | Batch chunks | `binance.exchange.ts:1970`, `binanceinverse.exchange.ts:928`, `binancespot.exchange.ts:576`, `binancepm.exchange.ts:1005` | TS-partial |
 | Separate TP/SL children | `binance.exchange.ts:1851`, `binanceinverse.exchange.ts:887`, `binancespot.exchange.ts:550`, `binancepm.exchange.ts:916` | TS-partial |
-| Cancel-replace | `binance.exchange.ts:1597`, `binanceinverse.exchange.ts:794`, `binancespot.exchange.ts:445`, `binancepm.exchange.ts:817` | TS-partial; USD-M/COIN-M limits now modify (see Limit amends) |
+| Cancel-replace | `binance.exchange.ts:1597`, `binanceinverse.exchange.ts:794`, `binancespot.exchange.ts:445`, `binancepm.exchange.ts:817` | TS-partial; USD-M/COIN-M limits now modify, PM/Spot limits check PERCENT_PRICE first (see Limit amends) |
 
 Reference files live under `packages/safe-cex/src/__tests__/reference/binance/`.
 The PM Algo Service migration at `274a20d5e` changes its conditional route while
@@ -163,8 +163,35 @@ did in Sentry TEALSTREET-NEXT-ENF.
 
 PM keeps cancel-replace for limits, although Binance publishes `PUT /papi/v1/um/order`.
 Spot and Options have no modify. Every stop, take-profit and trailing stop is an algo
-order, which the modify endpoint does not accept. None of these yet checks
-PERCENT_PRICE before its cancel.
+order, which the modify endpoint does not accept.
+
+### Price band before a cancel-replace
+
+A PM or Spot LIMIT amend checks the replacement's price against the symbol's
+PERCENT_PRICE band before the cancel. A replacement that would break it is refused
+NotSent with `Your <symbol> order was not changed: Binance accepts a <side> limit at
+most|least <limit> right now (the mark|last price <reference> × <multiplier>), so its
+replacement at <price> would be refused after the cancel`, where `<limit>` is the
+furthest tick inside the band. Nothing is sent, and the
+order keeps resting. The legacy TypeScript reference has no such check; it cancels and
+lets the replacement fail.
+
+- **PM (USD-M filter):** `PERCENT_PRICE`. A buy may be at most mark × `multiplierUp`, a
+  sell at least mark × `multiplierDown`. The other side is open, as Binance documents.
+  The reference is the store's mark price, which is also Binance's reference.
+- **Spot:** `PERCENT_PRICE_BY_SIDE` (every symbol carries it): a buy must fall within
+  `bidMultiplierDown`..`bidMultiplierUp`, a sell within `askMultiplierDown`..`askMultiplierUp`.
+  A plain `PERCENT_PRICE` bounds both sides, and is used only when BY_SIDE is absent.
+  Binance measures against a weighted average over `avgPriceMins` (5), which the store
+  doesn't hold, so the last price stands in. Near an edge, the check can differ from
+  Binance's in either direction.
+- **No check:** an amend proceeds unchanged when the symbol has no band or the reference
+  price is unknown. The check also never applies to Options (its exchangeInfo publishes
+  no PERCENT_PRICE), to stops, take-profits or trailing stops (a stop's trigger sits
+  outside the band by design), or to USD-M/COIN-M (the native modify keeps the order
+  when it is refused).
+- The size-only amend is checked too: its replacement carries the resting price, which
+  a moved mark can have left outside the band.
 
 ## Bounded fill and order history
 
