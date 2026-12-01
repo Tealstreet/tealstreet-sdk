@@ -2626,6 +2626,48 @@ closes.
 | hyperliquid | 2527795 | 2531328 | 2538496 |
 | kucoin | 2063389 | 2073600 | 2074624 |
 
+## 2026-12-01 — rule-17 reserve restored for phemex (from bot #3966)
+
+#3954's Phemex native replace leaves the phemex family within 10 KiB of its cap.
+The sealed `wasm-family-phemex` artifact measures 2332673 B on master `bba52d25`
+(Rust SDK run 46718426425, which the wasm-caps bot used for #3966) and again on master
+`6591e1fc` (run 46722124761). Rule 17 gives ceil((2332673 + 10 KiB) / 1 KiB) KiB =
+2343936. #3966's other values are already met by master after #3961, so this raise
+lands alone and #3966 closes.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| phemex | 2332673 | 2336768 | 2343936 |
+
+## 2026-12-01 — #3946 Binance PERCENT_PRICE pre-check raises the binance and combined caps
+
+#3946 refuses a PM or Spot limit amend that would break PERCENT_PRICE before its cancel
+(TEAL-30), including Spot's unsigned reference-price read. At PR head `11c0b55b`, Rust SDK
+run 46657936583 fails `wasm family (binance)` (job 142680812785) with
+`venue wasm 2515563 exceeds 2508800 bytes`, and `replay combined consumers`
+(job 142680812971) with `combined wasm 18320336 exceeds 18311168 bytes`. Rule 17 gives
+ceil((measured + 10 KiB) / 1 KiB) KiB for each; every other family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| binance | 2515563 | 2508800 | 2526208 |
+| combined | 18320336 | 18311168 | 18330624 |
+
+Merged with master after #3923, whose 18317312-byte combined cap is below this
+raise; the combined cap stays at 18330624 pending the merged tree's measurement.
+
+## 2026-12-01 — #3946 merged with master raises the combined cap
+
+At #3946 head `8ed51ce0` (master merged in at `ec87181c`, carrying #3923), Rust SDK run
+46668712263 fails `replay combined consumers` (job 142718858732):
+`combined wasm 18331316 exceeds 18330624 bytes`. `wasm family (binance)` passes under
+its cap. Rule 17 gives ceil((18331316 + 10 KiB) / 1 KiB) KiB = 18341888; every family
+keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18331316 | 18330624 | 18341888 |
+
 ## 2026-12-01 — #3953 raises the OKX family cap
 
 At #3953 head `5d8c7068`, Rust SDK run 46719604556 fails `wasm family (okx)`
@@ -2638,6 +2680,20 @@ logged size. Every other family and the combined cap keep theirs.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | okx | 2289555 | 2282496 | 2299904 |
+
+## 2026-12-02 — #3953 raises the combined cap
+
+At #3953 head `755df32a` (master `4344f57f` merged in at `919fa955`), Rust SDK run
+46765131128 fails `combined consumers` (job 143064926550) and `replay combined
+consumers` (job 143064926562) with `combined wasm 18391254 exceeds 18369536 bytes`;
+`required coverage` fails only because of them, and no family cap is exceeded. The
+growth is the TEAL-19 OKX entry-cancel TP/SL cascade and its fail-closed checks.
+Rule 17 gives ceil((18391254 + 10 KiB) / 1 KiB) KiB = 18402304. To be re-checked
+against #3974's 18373632 baseline if that lands first.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18391254 | 18369536 | 18402304 |
 
 ## 2026-12-02 — #3964 raises the BingX family and combined caps
 

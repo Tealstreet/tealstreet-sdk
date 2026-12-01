@@ -219,14 +219,30 @@ known, and each entry known only from its placement acknowledgement. The same
 command then:
 
 1. cancels the entry as before;
-2. reads the entry back (`GET /api/v5/trade/order`). An unlinked `clOrdId`
-   ends the cascade there;
+2. reads the entry back (`GET /api/v5/trade/order`). A fill above 0 ends the
+   cascade there. This entry is known linked, so a row whose `clOrdId` is missing
+   or doesn't read as a link, or differs from the `clOrdId` placed (held from the
+   store or the placement acknowledgement), names its legs as "may still be open";
 3. if that row says `canceled` (or `mmp_canceled`) with `accFillSz` 0, reads
    each leg the entry names, by its linked `algoClOrdId`
    (`GET /api/v5/trade/order-algo`);
-4. cancels a leg only if OKX reports it `live` or `partially_effective`, it
+4. cancels a leg only if OKX reports it active (`live`, `partially_effective`
+   or `pause`), it
    carries the exact linked ID, is reduce-only and is on the entry's opposite
    side, and this command doesn't already cancel it.
+
+The link is kept across incomplete updates: a stream or census row that omits
+`clOrdId` keeps the known one, and this client remembers each link it placed
+until that order is terminal. The placed link outranks the store's, and only a
+terminal stream row drops it, so a conflicting update or read-back can't
+redirect a later cancel.
+
+An unfilled entry whose row has no client ID may still be another client's
+bracket. When OKX accepts its cancel and the cancel row doesn't itself show a
+non-bracket `clOrdId`, the entry is read back once by `ordId`:
+- a read-back carrying a link cascades (or warns) as above;
+- no client ID (an OKX-UI order) or a plain one: not a bracket, no warning;
+- a failed read-back names its possible legs as "may still be open".
 
 Legs come from OKX, not the store, so a cancel sent before the private stream
 delivers the rows still finds them. It works the same from any client: web,
@@ -243,7 +259,9 @@ silently. Each of these ends the command naming what may stay open:
   the entry's own call. The 30 s is OKX's request-time tolerance, which bounds
   the cancelling client's clock error. On an older entry the leg was never
   placed;
-- a leg row that fails the checks above;
+- a leg row that fails the checks above, or in a state that is neither active
+  nor proven terminal (`effective`, `canceled`, `order_failed`,
+  `partially_failed`);
 - a lost leg cancel, or one the engine seals itself on a 408/5xx reply, which
   also keeps its Unknown outcome.
 

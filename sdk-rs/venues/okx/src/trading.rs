@@ -193,13 +193,34 @@ pub struct TradingState {
     jobs: HashMap<CommandId, Job>,
     pub acknowledged: HashMap<String, Acknowledged>,
     pub(crate) algo_orders: HashMap<String, ObservedAlgo>,
+    /// Bracket links this client placed, by native id: an order update drops the
+    /// acknowledgement, and may omit or change the client ID. Kept until the
+    /// order is terminal, so no later placement evicts a live entry's (TEAL-19).
+    links: HashMap<String, String>,
+}
+impl TradingState {
+    /// Takes only the links, so it can run while a job is borrowed.
+    fn remember_link(links: &mut HashMap<String, String>, id: &str, link: Option<&str>) {
+        if let Some(link) = link {
+            links.insert(id.to_owned(), link.to_owned());
+        }
+    }
+    fn link(&self, id: &str) -> Option<&str> {
+        self.links.get(id).map(String::as_str)
+    }
+    /// A terminal order needs no link: nothing can cancel it any more. Only a
+    /// terminal stream row drops it; a read-back may itself be the conflicting one.
+    pub(crate) fn forget_link(&mut self, id: &str) {
+        self.links.remove(id);
+    }
 }
 pub struct Acknowledged {
     pub(crate) symbol: String,
     inst_id: String,
     algo: bool,
-    /// Placed as a bracket-linked entry, so its cancel reads it back (TEAL-19).
-    linked: bool,
+    /// The full `clOrdId` of a bracket-linked entry, so its cancel reads it back
+    /// and holds the read-back to this exact link (TEAL-19).
+    link: Option<String>,
     pub version: u64,
 }
 struct Job {
@@ -230,6 +251,9 @@ struct Cascade {
     inst_id: String,
     /// Native algo ids this command cancels anyway.
     cancelling: Vec<String>,
+    /// The entry's full `clOrdId` as placed, from the store or the placement ack.
+    /// Empty when the row had no client ID: the read-back alone decides.
+    known: String,
     /// From the entry's read-back: its link stem and side, and whether it is
     /// past the window in which a leg placement could still be in flight.
     link: String,
@@ -248,15 +272,20 @@ enum CascadeStep {
     Cancel(usize, OrderType),
 }
 impl Cascade {
+    /// Known as a bracket: placed with a link, or an ID-less entry whose
+    /// read-back revealed one.
+    fn bracket(&self) -> bool {
+        !self.known.is_empty() || !self.link.is_empty()
+    }
     fn unconfirmed(&self, reason: &str) -> String {
         format!(
-            "OKX couldn’t confirm entry {} was cancelled unfilled ({reason}), so any stop-loss or take-profit attached to it stays open. Cancel them if you no longer want them",
+            "OKX couldn’t confirm entry {} was cancelled unfilled ({reason}), so any stop-loss or take-profit attached to it may still be open. Cancel them if you no longer want them",
             self.entry
         )
     }
     fn leg_unknown(&self, kind: OrderType, reason: &str) -> String {
         format!(
-            "OKX couldn’t confirm the {} of cancelled entry {} was cancelled ({reason}). Check your open orders and cancel it if it’s still there",
+            "OKX couldn’t confirm the {} of cancelled entry {} was cancelled ({reason}), so it may still be open. Check your open orders and cancel it if it’s still there",
             leg_name(kind),
             self.entry
         )
@@ -268,6 +297,7 @@ const NOTE_BUDGET: usize = 3_500;
 /// Without a cascade the detail is the plain cancel report, kept as before.
 fn bounded_notes(cascade: &[Cascade], notes: Vec<String>) -> String {
     let detailed = notes.join_with(". ");
+    let cascade: Vec<&Cascade> = cascade.iter().filter(|c| c.bracket()).collect();
     if detailed.len() <= NOTE_BUDGET || cascade.is_empty() {
         return detailed;
     }
@@ -276,7 +306,7 @@ fn bounded_notes(cascade: &[Cascade], notes: Vec<String>) -> String {
         including the stop-loss and take-profit of entries"
         .to_owned();
     let mut listed = 0;
-    for cascade in cascade {
+    for cascade in &cascade {
         if text.len() + cascade.entry.len() + 24 > NOTE_BUDGET {
             break;
         }
@@ -294,6 +324,13 @@ fn cascade_notes(job: &Job) -> Vec<String> {
     job.steps
         .iter()
         .filter_map(|step| step.cascade)
+        // An ID-less entry not yet read back is no known bracket: nothing to name.
+        .filter(|step| {
+            let (CascadeStep::Entry(index)
+            | CascadeStep::Leg(index, _)
+            | CascadeStep::Cancel(index, _)) = *step;
+            job.cascade[index].bracket()
+        })
         .map(|step| match step {
             CascadeStep::Entry(index) => job.cascade[index].unconfirmed("not checked"),
             CascadeStep::Leg(index, kind) | CascadeStep::Cancel(index, kind) => {
@@ -694,6 +731,9 @@ const SIMPLE_MODE_HEDGE: &str =
 struct Ack<'a> {
     #[serde(default)]
     ord_id: &'a str,
+    /// Present on a cancel row: an empty or plain one proves no bracket (TEAL-19).
+    #[serde(default)]
+    cl_ord_id: Option<&'a str>,
     #[serde(default)]
     algo_id: &'a str,
     #[serde(default)]
@@ -1446,20 +1486,53 @@ impl Okx {
             .collect();
         let mut cascade = Vec::new();
         for id in &ids {
-            let inst_id = match cx.store.order(id) {
+            // The link this client placed outranks the store's, which a later
+            // update may have dropped or changed; the read-back must then match it.
+            let stored_link = |entry: &Order| {
+                self.trading
+                    .link(id)
+                    .or_else(|| {
+                        entry
+                            .client_order_id
+                            .as_deref()
+                            .filter(|id| entry_link(Some(id)).is_some())
+                    })
+                    .map(str::to_owned)
+            };
+            let (inst_id, known) = match cx.store.order(id) {
                 Some(entry)
                     if !is_algo(entry.kind)
                         && entry.filled == 0.0
-                        && entry_link(entry.client_order_id.as_deref()).is_some() =>
+                        && stored_link(entry).is_some() =>
                 {
-                    cx.store
+                    let inst_id = cx
+                        .store
                         .market(&entry.symbol)
                         .ok_or_else(|| "unknown market".to_owned())?
                         .id
-                        .clone()
+                        .clone();
+                    (inst_id, stored_link(entry).unwrap_or_default())
+                }
+                // An unfilled entry whose row has no client ID may still be another
+                // client's bracket: one read-back by ordId decides (empty `known`).
+                Some(entry)
+                    if !is_algo(entry.kind)
+                        && entry.filled == 0.0
+                        && entry.client_order_id.as_deref().is_none_or(str::is_empty) =>
+                {
+                    let inst_id = cx
+                        .store
+                        .market(&entry.symbol)
+                        .ok_or_else(|| "unknown market".to_owned())?
+                        .id
+                        .clone();
+                    (inst_id, String::new())
                 }
                 None => match self.trading.acknowledged.get(id) {
-                    Some(order) if order.linked => order.inst_id.clone(),
+                    Some(order) if order.link.is_some() => (
+                        order.inst_id.clone(),
+                        order.link.clone().unwrap_or_default(),
+                    ),
                     _ => continue,
                 },
                 Some(_) => continue,
@@ -1479,6 +1552,7 @@ impl Okx {
                 entry: id.clone(),
                 inst_id,
                 cancelling: cancelling.clone(),
+                known,
                 link: String::new(),
                 side: String::new(),
                 pos_side: String::new(),
@@ -2028,15 +2102,35 @@ impl Okx {
                         return Err("foreign order row".into());
                     }
                     cancelled = matches!(row.state, "canceled" | "mmp_canceled");
-                    let Some((link, legs, window)) = entry_link(Some(row.cl_ord_id)) else {
+                    // An entry read back only because its row had no client ID: no
+                    // client ID (an OKX-UI order) or a plain one is not a bracket.
+                    let unidentified = cascade.known.is_empty();
+                    if unidentified
+                        && entry_link(Some(row.cl_ord_id)).is_none()
+                        && (row.cl_ord_id.is_empty() || !reserved_link_id(row.cl_ord_id))
+                    {
                         return Ok(None);
-                    };
+                    }
+                    // A negative or non-finite fill is unreadable, never "not zero".
                     let filled = row
                         .acc_fill_sz
                         .parse::<f64>()
                         .ok()
-                        .filter(|n| n.is_finite())
+                        .filter(|n| n.is_finite() && *n >= 0.0)
                         .ok_or("unreadable fill size")?;
+                    // A partly filled entry keeps its legs.
+                    if filled > 0.0 {
+                        return Ok(None);
+                    }
+                    // This entry is known linked: a row that can't name the link proves
+                    // nothing, so its legs are named as possibly open (ruling 6a).
+                    let Some((link, legs, window)) = entry_link(Some(row.cl_ord_id)) else {
+                        return Err("OKX didn’t report its link".to_owned());
+                    };
+                    // Another stem or leg mark would read the wrong legs, or too few.
+                    if !unidentified && row.cl_ord_id != cascade.known {
+                        return Err("its link doesn’t match the one placed".to_owned());
+                    }
                     match (row.state, filled == 0.0) {
                         ("canceled" | "mmp_canceled", true) => {
                             // An unreadable creation time is treated as recent.
@@ -2121,9 +2215,18 @@ impl Okx {
                             && !row.side.is_empty()
                             && row.side != cascade.side =>
                     {
-                        Ok(matches!(row.state, "live" | "partially_effective")
-                            .then(|| row.algo_id.to_owned())
-                            .filter(|algo| !cascade.cancelling.contains(algo)))
+                        // Only a proven terminal state resolves the leg; an active one
+                        // (including `pause`) is cancelled, and an unknown one is named.
+                        match row.state {
+                            "live" | "partially_effective" | "pause" => {
+                                Ok(Some(row.algo_id.to_owned())
+                                    .filter(|algo| !cascade.cancelling.contains(algo)))
+                            }
+                            "effective" | "canceled" | "order_failed" | "partially_failed" => {
+                                Ok(None)
+                            }
+                            state => Err(format!("its state is {state:?}")),
+                        }
                     }
                     _ => Err("its row doesn’t match the entry".to_owned()),
                 });
@@ -2543,13 +2646,18 @@ impl Okx {
                 if !self.account.order_final(id)
                     && let Some(market) = cx.store.market_by_id(&identity.inst_id)
                 {
+                    let link = identity
+                        .cl_ord_id
+                        .clone()
+                        .filter(|id| entry_link(Some(id)).is_some());
+                    TradingState::remember_link(&mut self.trading.links, id, link.as_deref());
                     self.trading.acknowledged.insert(
                         id.into(),
                         Acknowledged {
                             symbol: market.symbol.clone(),
                             inst_id: identity.inst_id,
                             algo: !ack.algo_id.is_empty(),
-                            linked: entry_link(identity.cl_ord_id.as_deref()).is_some(),
+                            link,
                             version: self.account.revision,
                         },
                     );
@@ -2836,6 +2944,26 @@ impl Okx {
                 &requested,
             );
             job.effective |= acks.iter().any(|a| matches!(a.s_code, "" | "0"));
+            // An ID-less entry is read back only once OKX accepted its cancel (a
+            // refused or already-gone row left nothing this client orphaned) and
+            // only if the cancel row itself didn't already show a non-bracket id.
+            let no_read: Vec<&str> = acks
+                .iter()
+                .zip(&requested)
+                .filter(|(ack, _)| {
+                    !matches!(ack.s_code, "" | "0")
+                        || ack.cl_ord_id.is_some_and(|id| {
+                            entry_link(Some(id)).is_none() && !reserved_link_id(id)
+                        })
+                })
+                .map(|(_, target)| target.id())
+                .collect();
+            let cascade = &job.cascade;
+            job.steps.retain(|step| {
+                !matches!(step.cascade, Some(CascadeStep::Entry(index))
+                    if cascade[index].known.is_empty()
+                        && no_read.contains(&native_id(&cascade[index].entry)))
+            });
         } else {
             job.effective = true;
         }

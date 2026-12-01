@@ -119,18 +119,20 @@ const buildRoutingTable = (WS: WsHosts): RoutingTable => {
   // okx (global entity only — okxeu/okxdemo terminate elsewhere) also carries the
   // athena passthrough as a direct-path fallback on every channel.
   const okxWs: WsGroup = {
-    public: { kind: 'direct', fallback: WS.okxJaPublic },
+    public: { kind: 'direct', fallback: WS.okxJaPublic, mainnetOnly: true },
     private: {
       kind: 'proxyConditional',
       host: WS.okxPrivate,
       fallback: WS.okxJaPrivate,
       relayUpstream: RELAY_UPSTREAM.okxPrivate,
+      mainnetOnly: true,
     },
     business: {
       kind: 'proxyConditional',
       host: WS.okxBusiness,
       fallback: WS.okxJaBusiness,
       relayUpstream: RELAY_UPSTREAM.okxBusiness,
+      mainnetOnly: true,
     },
   };
   // okxeu shares the OKX ws classes but must terminate on the EEA entity's hosts
@@ -171,6 +173,7 @@ const buildRoutingTable = (WS: WsHosts): RoutingTable => {
     host: WS.bybitBraPrivate,
     fallback: WS.bybitJaPrivate,
     relayUpstream: RELAY_UPSTREAM.bybitPrivate,
+    mainnetOnly: true,
   } as const;
 
   // Per-exchange WS overrides (everything not listed defaults to all-direct).
@@ -204,17 +207,21 @@ const buildRoutingTable = (WS: WsHosts): RoutingTable => {
       private: { kind: 'wsRouteCandidates', proxy: WS.lighterRh },
     },
     bybit: {
-      public: { kind: 'bybitBrazilConditional', host: WS.bybitBraPublicLinear, fallback: WS.bybitJaPublicLinear },
+      public: { kind: 'bybitBrazilConditional', host: WS.bybitBraPublicLinear, fallback: WS.bybitJaPublicLinear, mainnetOnly: true },
       private: bybitBrazilPrivateWs,
     },
     bybitinverse: {
-      public: { kind: 'bybitBrazilConditional', host: WS.bybitBraPublicInverse, fallback: WS.bybitJaPublicInverse },
+      public: { kind: 'bybitBrazilConditional', host: WS.bybitBraPublicInverse, fallback: WS.bybitJaPublicInverse, mainnetOnly: true },
       private: bybitBrazilPrivateWs,
     },
     bybitspot: {
-      public: { kind: 'bybitBrazilConditional', host: WS.bybitBraPublicSpot, fallback: WS.bybitJaPublicSpot },
+      public: { kind: 'bybitBrazilConditional', host: WS.bybitBraPublicSpot, fallback: WS.bybitJaPublicSpot, mainnetOnly: true },
       private: bybitBrazilPrivateWs,
     },
+    // Demo streams mainnet public data from stream.bybit.com, so it shares Bybit's public
+    // passthrough (TEALSTREET-NEXT-ECF: blocked regions never opened a feed). Its private
+    // socket is stream-demo, which no passthrough serves.
+    bybitdemo: { public: { kind: 'direct', fallback: WS.bybitJaPublicLinear, mainnetOnly: true } },
   };
 
   // The set of exchanges is enumerated exactly once, at the type level (ExchangeName)

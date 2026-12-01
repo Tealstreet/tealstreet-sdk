@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 mod support;
 
+// TEAL-19: OKX cancel rows carry `clOrdId` (empty for an order placed without one);
+// an ID-less entry whose cancel row omitted it is now read back by ordId.
 use safe_cex_engine::model::{Interval, Order, OrderSide, OrderStatus, OrderType, PlaceOrderOpts};
 use safe_cex_engine::request_context::{HttpAction, Preparation};
 use safe_cex_engine::{Action, Command, Engine, ErrorKind, Event, Notice, Response};
@@ -344,7 +346,7 @@ fn native_maximum_plain_split_returns_all_ten_thousand_accepted_ids() {
             serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
         assert_eq!(payload.len(), 20);
         let rows: Vec<_> = (batch * 20..batch * 20 + 20)
-            .map(|id| format!(r#"{{"ordId":"{id}","sCode":"0","sMsg":""}}"#))
+            .map(|id| format!(r#"{{"ordId":"{id}","clOrdId":"","sCode":"0","sMsg":""}}"#))
             .collect();
         let now = 6. + f64::from(batch);
         reply(
@@ -460,6 +462,7 @@ fn legacy_cancel_envelope_selects_continue_or_stop() {
                         .into_iter()
                         .map(|mut row| {
                             row["sCode"] = serde_json::json!("0");
+                            row["clOrdId"] = serde_json::json!("");
                             row
                         })
                         .collect();
@@ -632,7 +635,7 @@ fn native_code_one_all_refused_cancel_continues_and_restores_optimistic_status()
     reply(
         &mut engine,
         post(&second),
-        r#"{"code":"0","data":[{"ordId":"21","sCode":"0","sMsg":""}]}"#,
+        r#"{"code":"0","data":[{"ordId":"21","clOrdId":"","sCode":"0","sMsg":""}]}"#,
         7.,
     );
     let output = prepared(&mut engine, 7.);
@@ -910,7 +913,7 @@ fn a_managed_code_one_cancel_settles_rows_then_continues() {
     reply(
         &mut engine,
         post(&second),
-        r#"{"code":"0","data":[{"ordId":"21","sCode":"0","sMsg":""}]}"#,
+        r#"{"code":"0","data":[{"ordId":"21","clOrdId":"","sCode":"0","sMsg":""}]}"#,
         7.,
     );
     let (output, continued) = release(&mut engine, 7.);
@@ -1954,7 +1957,7 @@ fn empty_partial_cancel_retains_applied_and_refused_order_diagnostics() {
         &mut engine,
         post(&sent),
         r#"{"code":"2","msg":"","data":[
-        {"ordId":"101","sCode":"0","sMsg":""},
+        {"ordId":"101","clOrdId":"","sCode":"0","sMsg":""},
         {"ordId":"102","sCode":"51000","sMsg":"Parameter error"},
         {"ordId":"103","sCode":"51400","sMsg":"Order does not exist"}
     ]}"#,

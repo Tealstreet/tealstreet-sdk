@@ -311,13 +311,15 @@
           "public": {
             "kind": "bybitBrazilConditional",
             "host": "wss://fsjnpy143pbz-tyo.tealstreet.io/bybitbra/v5/public/linear",
-            "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+            "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear",
+            "mainnetOnly": true
           },
           "private": {
             "kind": "bybitBrazilConditional",
             "host": "wss://fsjnpy143pbz-tyo.tealstreet.io/bybitbra/v5/private",
             "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/private",
-            "relayUpstream": "wss://stream.bybit.com/v5/private"
+            "relayUpstream": "wss://stream.bybit.com/v5/private",
+            "mainnetOnly": true
           }
         }
       },
@@ -332,7 +334,14 @@
     "bybitdemo": {
       "routing": {
         "restPool": "asia",
-        "howEgress": "regionConditional"
+        "howEgress": "regionConditional",
+        "ws": {
+          "public": {
+            "kind": "direct",
+            "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear",
+            "mainnetOnly": true
+          }
+        }
       },
       "requiresCors": false,
       "enforceWsTunnel": true,
@@ -350,13 +359,15 @@
           "public": {
             "kind": "bybitBrazilConditional",
             "host": "wss://fsjnpy143pbz-tyo.tealstreet.io/bybitbra/v5/public/inverse",
-            "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/inverse"
+            "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/inverse",
+            "mainnetOnly": true
           },
           "private": {
             "kind": "bybitBrazilConditional",
             "host": "wss://fsjnpy143pbz-tyo.tealstreet.io/bybitbra/v5/private",
             "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/private",
-            "relayUpstream": "wss://stream.bybit.com/v5/private"
+            "relayUpstream": "wss://stream.bybit.com/v5/private",
+            "mainnetOnly": true
           }
         }
       },
@@ -376,13 +387,15 @@
           "public": {
             "kind": "bybitBrazilConditional",
             "host": "wss://fsjnpy143pbz-tyo.tealstreet.io/bybitbra/v5/public/spot",
-            "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/spot"
+            "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/spot",
+            "mainnetOnly": true
           },
           "private": {
             "kind": "bybitBrazilConditional",
             "host": "wss://fsjnpy143pbz-tyo.tealstreet.io/bybitbra/v5/private",
             "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/private",
-            "relayUpstream": "wss://stream.bybit.com/v5/private"
+            "relayUpstream": "wss://stream.bybit.com/v5/private",
+            "mainnetOnly": true
           }
         }
       },
@@ -604,19 +617,22 @@
         "ws": {
           "public": {
             "kind": "direct",
-            "fallback": "wss://okx-proxy-ja.tealstreet.io/ws/v5/public"
+            "fallback": "wss://okx-proxy-ja.tealstreet.io/ws/v5/public",
+            "mainnetOnly": true
           },
           "private": {
             "kind": "proxyConditional",
             "host": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Fws.okx.com%2Fws%2Fv5%2Fprivate",
             "fallback": "wss://okx-proxy-ja.tealstreet.io/ws/v5/private",
-            "relayUpstream": "wss://ws.okx.com/ws/v5/private"
+            "relayUpstream": "wss://ws.okx.com/ws/v5/private",
+            "mainnetOnly": true
           },
           "business": {
             "kind": "proxyConditional",
             "host": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel?ts-relay=wss%3A%2F%2Fws.okx.com%2Fws%2Fv5%2Fbusiness",
             "fallback": "wss://okx-proxy-ja.tealstreet.io/ws/v5/business",
-            "relayUpstream": "wss://ws.okx.com/ws/v5/business"
+            "relayUpstream": "wss://ws.okx.com/ws/v5/business",
+            "mainnetOnly": true
           }
         }
       },
