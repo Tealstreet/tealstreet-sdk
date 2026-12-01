@@ -1058,7 +1058,7 @@ impl Okx {
 
     /// Writes into each linked entry and its legs how many writes can follow the
     /// entry's batch before its last leg, so any client can bound how long a
-    /// leg OKX hasn't seen may still be in flight. Beyond one digit, it unlinks.
+    /// leg OKX hasn't seen may still be in flight. Beyond two digits, it unlinks.
     fn seal_bracket_links(
         &self,
         cx: &Cx<'_, Pending>,
@@ -1069,7 +1069,7 @@ impl Okx {
         let at = broker.len() + LINK_TAG.len();
         let batches = regular.len().div_ceil(20);
         for (row, entry) in regular.iter_mut().enumerate() {
-            // Still unsealed: the digit after the tag is the `0` placeholder.
+            // Still unsealed: the count after the tag is the `00` placeholder.
             let Some(stem) = entry
                 .cl_ord_id
                 .as_deref()
@@ -1078,7 +1078,7 @@ impl Okx {
                         && id
                             .strip_prefix(broker)
                             .and_then(|r| r.strip_prefix(LINK_TAG))
-                            .is_some_and(|r| r.starts_with('0'))
+                            .is_some_and(|r| r.starts_with("00"))
                 })
                 .map(|id| id[..31].to_owned())
             else {
@@ -1092,7 +1092,7 @@ impl Okx {
                 .iter()
                 .rposition(legs)
                 .map(|last| batches - row / 20 + last)
-                .and_then(|writes| COUNT_DIGITS.as_bytes().get(writes).copied());
+                .and_then(write_count);
             for write in algos.iter_mut() {
                 let AlgoWrite::Place(leg) = write else {
                     continue;
@@ -1104,14 +1104,14 @@ impl Okx {
                 else {
                     continue;
                 };
-                match digit {
-                    Some(digit) => id.replace_range(at..=at, &char::from(digit).to_string()),
+                match &digit {
+                    Some(digit) => id.replace_range(at..at + 2, digit),
                     None => *id = generated_order_id(cx, broker)?,
                 }
             }
             let id = entry.cl_ord_id.as_mut().expect("linked entry");
-            match digit {
-                Some(digit) => id.replace_range(at..=at, &char::from(digit).to_string()),
+            match &digit {
+                Some(digit) => id.replace_range(at..at + 2, digit),
                 None => *id = generated_order_id(cx, broker)?,
             }
         }
@@ -3563,7 +3563,7 @@ fn generated_order_id(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, Stri
 /// A bracket's client ID stem: the broker code and random characters, one short
 /// of OKX's 32 so each order appends its own mark.
 fn bracket_link(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
-    let wanted = (30 - LINK_TAG.len())
+    let wanted = (29 - LINK_TAG.len())
         .checked_sub(broker.len())
         .filter(|n| *n >= 8)
         .ok_or("OKX broker code leaves no room for a bracket link")?;
@@ -3574,15 +3574,24 @@ fn bracket_link(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
         })?);
     }
     stem.truncate(wanted);
-    // The write-count digit is sealed once the Plan's order is known.
-    Ok(format!("{broker}{LINK_TAG}0{stem}"))
+    // The write count is sealed once the Plan's order is known.
+    Ok(format!("{broker}{LINK_TAG}00{stem}"))
 }
 /// Follows the broker code in every bracket link. New plain IDs never start
 /// with `L`; an older one matches this two-character tag about once in 80,000.
 const LINK_TAG: &str = "LK";
-/// The link's write-count digit: how many writes can follow the entry's batch
-/// up to its last leg (1–61).
+/// The link's two-digit write count, in base 62: how many writes can follow
+/// the entry's batch up to its last leg (1–3,843).
 const COUNT_DIGITS: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+fn write_count(writes: usize) -> Option<String> {
+    let digits = COUNT_DIGITS.as_bytes();
+    (1..digits.len() * digits.len()).contains(&writes).then(|| {
+        [digits[writes / digits.len()], digits[writes % digits.len()]]
+            .iter()
+            .map(|d| char::from(*d))
+            .collect()
+    })
+}
 /// Each write takes at most two 20 s attempts; one more bounds the entry's own.
 const WRITE_BOUND_MS: f64 = 40_000.0;
 /// The entry's last character names the legs it was placed with.
@@ -3615,9 +3624,12 @@ fn entry_link<'a>(
 ) -> Option<(&'a str, &'static [OrderType], f64)> {
     let id = client.filter(|id| id.len() == 32 && id.is_ascii())?;
     let rest = id.strip_prefix(broker)?.strip_prefix(LINK_TAG)?;
-    let writes = COUNT_DIGITS
-        .find(rest.chars().next()?)
-        .filter(|writes| *writes > 0)?;
+    let mut count = rest.chars();
+    let writes = COUNT_DIGITS.find(count.next()?)? * COUNT_DIGITS.len()
+        + COUNT_DIGITS.find(count.next()?)?;
+    if writes == 0 {
+        return None;
+    }
     let legs: &'static [OrderType] = match id.as_bytes()[31] {
         b'S' => &[OrderType::StopLoss],
         b'T' => &[OrderType::TakeProfit],

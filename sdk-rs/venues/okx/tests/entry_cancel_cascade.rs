@@ -9,7 +9,7 @@ use safe_cex_venue_okx::Okx;
 use support::*;
 
 const OWNER: u32 = 19;
-const LINK: &str = "4415b2ef965e42BCLK2DeFgHiJkLmNo";
+const LINK: &str = "4415b2ef965e42BCLK02eFgHiJkLmNo";
 
 fn order(id: &str, kind: OrderType, client: Option<String>, filled: f64) -> Order {
     let leg = kind != OrderType::Limit;
@@ -580,8 +580,8 @@ fn each_bracket_in_a_ladder_carries_its_own_write_bound() {
         .map(|row| row["clOrdId"].as_str().unwrap().to_owned())
         .collect();
     // One entry batch, then SL1, SL2, TP1, TP2: the last legs are writes 3 and 4.
-    assert_eq!(&entries[0][16..19], "LK3", "{entries:?}");
-    assert_eq!(&entries[1][16..19], "LK4", "{entries:?}");
+    assert_eq!(&entries[0][16..20], "LK03", "{entries:?}");
+    assert_eq!(&entries[1][16..20], "LK04", "{entries:?}");
     let action = Action::Http(request(&out).clone());
     reply(
         &mut e,
@@ -640,4 +640,34 @@ fn an_unlinked_order_cancelled_before_its_row_is_not_read_back() {
     let out = cancel(&mut e, &["1"]);
     let out = ok_cancel(&mut e, &out, 6.);
     assert!(done(&out), "{out:?}");
+}
+
+#[test]
+fn a_long_ladder_links_every_bracket() {
+    let mut e = trading_engine();
+    e.handle(
+        5.,
+        Event::Command(Command::PlaceOrders {
+            command: OWNER,
+            orders: (0..40)
+                .map(|n| {
+                    serde_json::from_str(&format!(
+                        r#"{{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":{},"stopLoss":30000,"takeProfit":45000}}"#,
+                        38000 - n
+                    ))
+                    .unwrap()
+                })
+                .collect(),
+        }),
+    );
+    let out = prepared(&mut e, 5.);
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(request(&out).body.as_deref().unwrap()).unwrap();
+    // 40 entries in two batches; the first batch's last bracket ends on its TP,
+    // write 1 + 40 + 20 = 61, and nothing is left unlinked.
+    for row in &rows {
+        let id = row["clOrdId"].as_str().unwrap();
+        assert!(id.starts_with("4415b2ef965e42BCLK"), "{id}");
+    }
+    assert_eq!(&rows[19]["clOrdId"].as_str().unwrap()[18..20], "0z");
 }
