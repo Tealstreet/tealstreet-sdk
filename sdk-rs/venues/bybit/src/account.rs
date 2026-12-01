@@ -43,12 +43,30 @@ const HYRO_OVERTAKEN_READS: u8 = 2;
 /// A HyroTrader private-auth key denial: the key is wrong, or its challenge was disabled.
 const HYRO_KEY_REJECTED: &str = "HyroTrader rejected your API key. Its challenge may be inactive: check its status on HyroTrader or contact HyroTrader support";
 
+/// Which code fields a Hyro reply has, even as `null`: `OpFrame` reads a null as absent.
+#[derive(serde::Deserialize)]
+struct HyroCodeFields {
+    #[serde(default, deserialize_with = "field_present")]
+    ret_code: bool,
+    #[serde(default, rename = "retCode", deserialize_with = "field_present")]
+    camel_ret_code: bool,
+}
+
+fn field_present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    <serde::de::IgnoredAny as serde::Deserialize>::deserialize(value).map(|_| true)
+}
+
 /// Hyro's private-auth key denial: native 10003, or live (2026-12-01) no code field
-/// and exactly "invalid api key". A malformed or conflicting code, or any other
+/// and exactly "invalid api key". A null, malformed or conflicting code, or any other
 /// denial, stays an uncertain stream failure.
-fn hyro_key_refused(frame: &OpFrame<'_>) -> bool {
-    if frame.ret_code.is_some() || frame.camel_ret_code.is_some() {
-        return frame.venue_code().as_deref() == Some("10003");
+fn hyro_key_refused(frame: &OpFrame<'_>, text: &str) -> bool {
+    let Ok(fields) = serde_json::from_str::<HyroCodeFields>(text) else {
+        return false;
+    };
+    if fields.ret_code || fields.camel_ret_code {
+        let null = (fields.ret_code && frame.ret_code.is_none())
+            || (fields.camel_ret_code && frame.camel_ret_code.is_none());
+        return !null && frame.venue_code().as_deref() == Some("10003");
     }
     frame
         .ret_msg
@@ -1505,7 +1523,8 @@ impl BybitLinear {
             // An explicit key denial is HyroTrader refusing the user's key (or its
             // disabled challenge, TEALSTREET-NEXT-EC3): the account's auth failure, as
             // REST 10003 already is. Credentials are kept; Hyro may re-enable them.
-            if expected == "auth" && frame.success == Some(false) && hyro_key_refused(&frame) {
+            if expected == "auth" && frame.success == Some(false) && hyro_key_refused(&frame, text)
+            {
                 self.fail_hyro_error(
                     cx,
                     code::AUTH_REJECTED,
