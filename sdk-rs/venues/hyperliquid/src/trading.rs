@@ -1173,8 +1173,8 @@ impl Hyperliquid {
             }
         }
         if self.account.records.len() > 500 {
-            // Evict expired records, and those a stored order also holds, before a
-            // record that alone holds a possibly live order's client ID (TEAL-48).
+            // Evict expired, store-backed and acknowledged records before a pending one
+            // (no oid yet, or a trigger's cloid placeholder) that alone holds a client ID.
             let stored: HashSet<&str> = cx
                 .store
                 .orders()
@@ -1182,7 +1182,10 @@ impl Hyperliquid {
                 .filter_map(|o| o.client_order_id.as_deref())
                 .collect();
             let alone = |cloid: &str, record: &Placement| {
-                cx.now - record.at < crate::account::RECORD_TTL_MS && !stored.contains(cloid)
+                let pending = record.order.id.is_empty() || record.order.id == cloid;
+                pending
+                    && cx.now - record.at < crate::account::RECORD_TTL_MS
+                    && !stored.contains(cloid)
             };
             let mut order: Vec<_> = self
                 .account

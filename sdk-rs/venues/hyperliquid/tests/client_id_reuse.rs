@@ -408,6 +408,21 @@ fn a_repeated_terminal_frame_for_an_old_order_keeps_a_newer_placements_hold() {
 
 #[test]
 fn the_record_cap_never_evicts_a_cloid_only_its_record_holds() {
+    record_cap_keeps_the_trigger_hold(resting);
+}
+
+#[test]
+fn filled_placements_never_push_a_lone_client_id_hold_out_of_the_record_cap() {
+    // A filled answer keeps a record with no stored row, like the trigger's.
+    record_cap_keeps_the_trigger_hold(|oid, _| {
+        json!({"status":"ok","response":{"type":"order","data":{"statuses":[
+            {"filled":{"oid":oid,"totalSz":"1","avgPx":"50"}}
+        ]}}})
+        .to_string()
+    });
+}
+
+fn record_cap_keeps_the_trigger_hold(answer: impl Fn(u64, &str) -> String) {
     // An oid-less full-position stop is held only by its record; 500 later placements
     // that rest (and so are stored) must not push that record out of the cap.
     let (mut e, _) = ready("disabled");
@@ -428,7 +443,7 @@ fn the_record_cap_never_evicts_a_cloid_only_its_record_holds() {
         );
         let sent = writes(&fire_timers(&mut e));
         assert_eq!(sent.len(), 1, "placement {n}: {sent:?}");
-        reply(&mut e, &sent[0], 200, &resting(1000 + n, &cloid));
+        reply(&mut e, &sent[0], 200, &answer(1000 + n, &cloid));
         fire_timers(&mut e);
     }
     let now = safe_cex_engine::test_support::dispatch_now(&e);
