@@ -853,6 +853,33 @@ struct Pending {
     /// A placement's `OwnPlacements::joinable` at dispatch: own orders it may
     /// join, whose new leg is then its own.
     joinable: Vec<String>,
+    /// The leg kinds (`sl`, `tp`, `tsl`) a placement could create, by symbol;
+    /// `None` for an amend, which may add any.
+    leg_kinds: Option<LegKinds>,
+}
+
+type LegKinds = Vec<(String, &'static str)>;
+
+/// The leg rows (`{native}_{leg}`) a placement's orders could create.
+fn leg_kinds(orders: &[safe_cex_engine::model::PlaceOrderOpts]) -> LegKinds {
+    use safe_cex_engine::model::OrderType;
+    let mut kinds = Vec::new();
+    for order in orders {
+        let kind = match order.kind {
+            OrderType::StopLoss => Some("sl"),
+            OrderType::TakeProfit => Some("tp"),
+            OrderType::TrailingStopLoss => Some("tsl"),
+            _ => None,
+        };
+        let attached = [
+            order.stop_loss.map(|_| "sl"),
+            order.take_profit.map(|_| "tp"),
+        ];
+        for kind in std::iter::once(kind).chain(attached).flatten() {
+            kinds.push((order.symbol.clone(), kind));
+        }
+    }
+    kinds
 }
 
 struct StartupFailure {
@@ -1142,8 +1169,9 @@ impl<V: Venue, T: Transport> Account<V, T> {
         self.host
             .report_terminal(&mut |notice| notices.push(notice));
         // Before this turn's completions settle the commands in flight.
-        self.observe_legs(false);
+        self.observe_legs(false, &[]);
         let mut completed = false;
+        let mut ended: Vec<(Vec<String>, Option<LegKinds>)> = Vec::new();
         for notice in notices {
             match notice {
                 Notice::CommandDone { command, result } => {
@@ -1159,6 +1187,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                             &pending.held,
                         );
                         placements.settle(symbols, Some(&result), &pending.joinable);
+                        ended.push((symbols.clone(), pending.leg_kinds.clone()));
                         completed = true;
                     }
                     if let Some(pending) = pending
@@ -1187,6 +1216,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         }
                         if let Some(symbols) = &pending.own {
                             placements.settle(symbols, None, &[]);
+                            ended.push((symbols.clone(), pending.leg_kinds.clone()));
                         }
                         completed = true;
                     }
@@ -1415,7 +1445,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
             }
         }
         // Ids a completion just recorded get their first look at once.
-        self.observe_legs(completed);
+        self.observe_legs(completed, &ended);
         if let Some(error) = self.host.terminal.clone() {
             // A released command may have reached the venue, even when the
             // fatal callback's output was withheld. Settle every owned waiter
@@ -1439,8 +1469,9 @@ impl<V: Venue, T: Transport> Account<V, T> {
     }
 
     /// AGT-333: note new leg rows on this account's own orders when any order
-    /// row changed (`OwnPlacements::observe_legs`), or when `force`d.
-    fn observe_legs(&mut self, force: bool) {
+    /// row changed (`OwnPlacements::observe_legs`), or when `force`d after
+    /// own commands `ended` this turn.
+    fn observe_legs(&mut self, force: bool, ended: &[(Vec<String>, Option<LegKinds>)]) {
         let revision = self.host.engine.store().orders_revision();
         if !force && self.legs_revision == Some(revision) {
             return;
@@ -1452,10 +1483,35 @@ impl<V: Venue, T: Transport> Account<V, T> {
             .filter_map(|pending| pending.own.as_ref())
             .flatten()
             .collect();
-        crate::own_placements::lock(&self.placements)
-            .observe_legs(self.host.engine.store().orders(), |symbol| {
-                in_flight.iter().any(|own| *own == symbol)
-            });
+        let commands: Vec<(&Vec<String>, &Option<LegKinds>)> = self
+            .pending
+            .values()
+            .filter_map(|pending| Some((pending.own.as_ref()?, &pending.leg_kinds)))
+            .chain(ended.iter().map(|(own, kinds)| (own, kinds)))
+            .collect();
+        let sent = |symbol: &str| {
+            let mut sent = Vec::new();
+            let mut any = false;
+            for (own, kinds) in &commands {
+                if !own.iter().any(|own| own == symbol) {
+                    continue;
+                }
+                any = true;
+                sent.extend(
+                    kinds
+                        .as_ref()?
+                        .iter()
+                        .filter(|(s, _)| s == symbol)
+                        .map(|(_, kind)| *kind),
+                );
+            }
+            any.then_some(sent)
+        };
+        crate::own_placements::lock(&self.placements).observe_legs(
+            self.host.engine.store().orders(),
+            |symbol| in_flight.iter().any(|own| *own == symbol),
+            sent,
+        );
     }
 
     /// A Hosted account's start failure, one line per account per MIRROR_EVERY, also
@@ -1938,6 +1994,10 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 .collect(),
             _ => Vec::new(),
         };
+        let leg_kinds = match &command {
+            Command::PlaceOrders { orders, .. } => Some(leg_kinds(orders)),
+            _ => None,
+        };
         let (held, joinable) = match (&command, &own) {
             (Command::PlaceOrders { .. }, Some(symbols)) => {
                 let placements = crate::own_placements::lock(&self.placements);
@@ -1959,6 +2019,7 @@ impl<V: Venue, T: Transport> Account<V, T> {
                 sent: Vec::new(),
                 held,
                 joinable,
+                leg_kinds,
             },
         );
         self.handle(command);
