@@ -2680,3 +2680,17 @@ logged size. Every other family and the combined cap keep theirs.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | okx | 2289555 | 2282496 | 2299904 |
+
+## 2026-12-02 — #3953 raises the combined cap
+
+At #3953 head `755df32a` (master `4344f57f` merged in at `919fa955`), Rust SDK run
+46765131128 fails `combined consumers` (job 143064926550) and `replay combined
+consumers` (job 143064926562) with `combined wasm 18391254 exceeds 18369536 bytes`;
+`required coverage` fails only because of them, and no family cap is exceeded. The
+growth is the TEAL-19 OKX entry-cancel TP/SL cascade and its fail-closed checks.
+Rule 17 gives ceil((18391254 + 10 KiB) / 1 KiB) KiB = 18402304. To be re-checked
+against #3974's 18373632 baseline if that lands first.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18391254 | 18369536 | 18402304 |
