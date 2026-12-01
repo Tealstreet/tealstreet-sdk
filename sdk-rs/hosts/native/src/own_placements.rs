@@ -185,6 +185,8 @@ fn leg_kind(leg: &str) -> &str {
 /// during a reconnect) also succeeds, re-pricing that leg, and is claimed.
 /// Nor a join applied before this account's own in-flight delete of that
 /// leg kind whose delete is seen before the ack: the leg added next is its.
+/// Failing open instead: an own replacement of a full leg sent while its own
+/// delete is in flight, its ack before that delete's push, is joint.
 const OWN_JOIN_WINDOW: Duration = Duration::from_secs(60);
 
 /// A fill's native order id on a client-keyed venue (`OwnPlacements::resolve`).

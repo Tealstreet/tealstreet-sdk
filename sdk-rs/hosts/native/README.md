@@ -249,7 +249,10 @@ identities its own clients placed, read through `AccountHandle::placements`
     already holding both legs, or one that then loses a leg, expects none. Not
     detected: a join applied before this login's own in-flight delete of that
     leg kind, the delete seen before the ack; the next leg anyone adds within
-    a minute counts as this login's.
+    a minute counts as this login's. Failing open instead (own claims lost):
+    an own replacement of a full SL/TP leg sent while its own delete is in
+    flight, whose ack lands before that delete's push; and an ack-first own
+    join whose other leg is deleted before the new leg is seen.
 - **OKX TP/SL legs** placed with an order are their own `order-algo` writes,
   never `attachAlgoOrds`, so each leg's `algoId` is in its completion and the
   child its trigger creates links as above (`tests/own_placements_okx.rs`).
