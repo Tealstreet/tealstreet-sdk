@@ -43,16 +43,17 @@ const HYRO_OVERTAKEN_READS: u8 = 2;
 /// A HyroTrader private-auth key denial: the key is wrong, or its challenge was disabled.
 const HYRO_KEY_REJECTED: &str = "HyroTrader rejected your API key. Its challenge may be inactive: check its status on HyroTrader or contact HyroTrader support";
 
-/// Hyro's private-auth key denial: native 10003, or live (2026-12-01) no code and
-/// exactly "invalid api key". Any other denial stays an uncertain stream failure.
+/// Hyro's private-auth key denial: native 10003, or live (2026-12-01) no code field
+/// and exactly "invalid api key". A malformed or conflicting code, or any other
+/// denial, stays an uncertain stream failure.
 fn hyro_key_refused(frame: &OpFrame<'_>) -> bool {
-    match frame.venue_code() {
-        Some(code) => code == "10003",
-        None => frame
-            .ret_msg
-            .as_deref()
-            .is_some_and(|text| text.eq_ignore_ascii_case("invalid api key")),
+    if frame.ret_code.is_some() || frame.camel_ret_code.is_some() {
+        return frame.venue_code().as_deref() == Some("10003");
     }
+    frame
+        .ret_msg
+        .as_deref()
+        .is_some_and(|text| text.eq_ignore_ascii_case("invalid api key"))
 }
 const FILL_REPAIR_GRACE_MS: f64 = 8_000.0;
 /// A failed order snapshot is retried this often until one succeeds.

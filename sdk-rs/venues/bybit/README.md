@@ -216,9 +216,11 @@ do not change requests, deadlines, retry policy, pacing or writes.
 A current, correlated `auth` acknowledgement with explicit `success:false` that
 refuses the key is the account's key rejection: `auth.rejected`, kind
 `authInvalid`, "HyroTrader rejected your API key…", as a REST 10003 already is.
-Live Hyro (2026-12-01) sends no code for it, only
-`{"op":"auth","ret_msg":"invalid api key","success":false}`, so the key denial is
-native `10003` or exactly that text; `venueCode` is reported only when the frame
+Live Hyro (2026-12-01) sends no code for it:
+`{"conn_id":"…","op":"auth","req_id":"<the sent req_id>","ret_msg":"invalid api key","success":false}`,
+so the key denial is native `10003`, or no code field and exactly that text. A
+malformed or conflicting code keeps the denial uncertain, and the reply must
+still echo the current request ID. `venueCode` is reported only when the frame
 carried one. Until TEALSTREET-NEXT-EC3 only a coded 10003 was typed, so every
 live refusal was an untyped `stream.unavailable`: a network badge on the web and
 a Sentry error. `auth.rejected` gives the web's HyroTrader challenge-key message
