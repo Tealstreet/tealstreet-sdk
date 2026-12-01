@@ -245,9 +245,9 @@ fn json<T: Serialize>(value: &T) -> Result<String, String> {
 }
 
 impl MexcFutures {
-    /// MEXC's published limit-price band, checked before an amend's cancel (TEAL-29). MEXC
-    /// does not name the band's reference price, so only a tick-rounded price outside the band
-    /// for every fresh last, fair and index quote refuses; with no rate or fresh quote, nothing does.
+    /// MEXC's published limit-price band, checked before an amend's cancel (TEAL-29). The ticker's
+    /// `maxBidPrice`/`minAskPrice` put it on the index, so nothing refuses without a fresh index
+    /// quote; then a tick-rounded price must be past the band for every fresh last, fair and index.
     fn price_limit_refusal(
         &self,
         cx: &Cx<'_, Pending>,
@@ -261,6 +261,7 @@ impl MexcFutures {
         let price = num::adjust(price, cx.store.market(&order.symbol)?.precision.price);
         let quotes = self.references.get(&order.symbol)?;
         let (now, utc) = (cx.now, cx.protocol_now());
+        quotes.get(StopTriggerType::IndexPrice, now, utc)?;
         let references = [
             StopTriggerType::LastPrice,
             StopTriggerType::MarkPrice,
@@ -283,13 +284,14 @@ impl MexcFutures {
             ),
             _ => return None,
         };
+        // A price on the band edge stays valid despite f64 error in `limit`.
         let breached = match order.side {
-            OrderSide::Buy => price > limit,
-            OrderSide::Sell => price < limit,
+            OrderSide::Buy => price > limit * (1.0 + 1e-9),
+            OrderSide::Sell => price < limit * (1.0 - 1e-9),
         };
         breached.then(|| {
             format!(
-                "Your {} order was not changed: MEXC refuses a {side} limit {direction} {} ({}% {direction} the current price)",
+                "Your {} order was not changed: a {side} limit {direction} {} is outside MEXC's {}% price band",
                 order.symbol,
                 num::format(num::adjust(limit, 1e-8)),
                 num::format(num::adjust(ratio * 100.0, 1e-6)),
@@ -871,12 +873,16 @@ impl MexcFutures {
                     if o.status != OrderStatus::Open {
                         return Err("MEXC only amends open orders".into());
                     }
-                    // Plain and bracketed limits both cancel before re-placing.
-                    if leg.is_none()
+                    // Plain and bracketed limits cancel before re-placing, as does a resize through
+                    // a leg alias (at the parent's price); only a price-only leg edit modifies natively.
+                    let replaced_at = match leg {
+                        None => Some(price.unwrap_or(o.price)),
+                        Some(_) => amount.map(|_| o.price),
+                    };
+                    if let Some(replaced_at) = replaced_at
                         && !self.account.stop_ids.contains(native_id)
                         && !self.account.plan_ids.contains(native_id)
-                        && let Some(refusal) =
-                            self.price_limit_refusal(cx, o, price.unwrap_or(o.price))
+                        && let Some(refusal) = self.price_limit_refusal(cx, o, replaced_at)
                     {
                         return Err(refusal);
                     }

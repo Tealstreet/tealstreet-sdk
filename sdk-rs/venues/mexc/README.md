@@ -104,19 +104,25 @@ for the endpoint classes, legacy signer-window limit and native controls.
 ## Limit amends (TEAL-29)
 
 MEXC documents no modify for a regular limit, so an amend cancels and then submits a
-replacement. Before anything is sent (the cancel, or a bracketed limit's inspection read),
-the replacement price is checked against the catalogue's `bidLimitPriceRate`/`askLimitPriceRate`
+replacement. The same holds for a bracketed limit, and for a resize sent through a bracket leg
+alias, which re-places the parent at its own price; only a price-only leg edit is a native modify.
+Before anything is sent (the cancel, or a bracketed limit's inspection read), the replacement
+price is checked against the catalogue's `bidLimitPriceRate`/`askLimitPriceRate`
 ([contract detail](https://mexcdevelop.github.io/apidocs/contract_v1_en/#get-the-contract-information)),
 whose breach MEXC refuses with 2003 "Overpriced to pay" or 2004 "Low-price for selling".
+
 MEXC's docs do not name the band's reference price. Its public ticker does: on 2026-12-02
-`maxBidPrice` and `minAskPrice` were exactly index × (1 ± rate) on BTC_USDT and DOGE_USDT. The
-check still refuses a buy only above `(1 + bid rate)` times every fresh last, fair and index quote,
-and a sell only below `(1 - ask rate)` times every one, so it can never refuse an order MEXC would
-accept. A quote counts only within five seconds of its own source's receipt (the same `References`
-freshness the protective guard uses), and the checked price is the tick-rounded one that would be
-sent. The refusal is `NotSent`, with the order untouched. A resize is checked at the order's own
-price. Without a published rate or a fresh quote nothing is guessed. Stops and plan orders are not checked.
-No live order capture backs this yet: the only team key had expired.
+`maxBidPrice` and `minAskPrice` were exactly index × (1 ± rate) on BTC_USDT and DOGE_USDT. So the
+check runs only with a fresh index quote, and then refuses a buy only above `(1 + bid rate)` times
+every fresh last, fair and index quote, and a sell only below `(1 - ask rate)` times every one, with
+a 1e-9 relative allowance so a price on the edge is never refused for floating-point error. A
+quote is fresh within five seconds of its own source's receipt (the protective guard's
+`References`, cleared when the public socket closes). The checked price is the tick-rounded one
+that would be sent. This leans towards letting an amend through: an index that moved within those
+five seconds, or a band MEXC measures differently, can still refuse the replacement after the
+cancel, as before. The refusal is `NotSent`, with the order untouched. The band is checked once,
+when the amend starts. Without a published rate or a fresh index nothing is checked. Stops and plan
+orders are not checked. No live order capture backs this yet: the only team key had expired.
 
 ## Batch refusal fallback
 

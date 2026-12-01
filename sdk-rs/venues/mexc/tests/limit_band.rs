@@ -78,7 +78,7 @@ fn a_buy_above_the_band_for_every_reference_is_refused_before_the_cancel() {
     assert_eq!(error.outcome, Some(Outcome::NotSent));
     assert_eq!(
         error.message,
-        "Your BTCUSDT order was not changed: MEXC refuses a buy limit above 66001.1 (10% above the current price)"
+        "Your BTCUSDT order was not changed: a buy limit above 66001.1 is outside MEXC's 10% price band"
     );
     assert_eq!(e.store().order("buy").unwrap().price, 59000.0);
 }
@@ -102,7 +102,7 @@ fn a_sell_below_the_band_for_every_reference_is_refused_before_the_cancel() {
     assert_eq!(error.outcome, Some(Outcome::NotSent));
     assert_eq!(
         error.message,
-        "Your BTCUSDT order was not changed: MEXC refuses a sell limit below 53999.1 (10% below the current price)"
+        "Your BTCUSDT order was not changed: a sell limit below 53999.1 is outside MEXC's 10% price band"
     );
 }
 
@@ -176,4 +176,76 @@ fn stale_quotes_never_refuse() {
     let actions = amend_at(&mut e, 10_000.0, "buy", Some(70000.0), None);
     assert!(refusal(&actions).is_none(), "{actions:?}");
     assert!(sent(&actions)[0].url.ends_with("/order/cancel"));
+}
+
+#[test]
+fn a_price_exactly_on_the_band_edge_is_not_refused() {
+    // 1.13 × 1.1 is 1.2429999999999999 in f64; the tick-rounded 1.243 is on the edge.
+    let markets = banded(RATES).replace("\"priceUnit\":0.1", "\"priceUnit\":0.001");
+    let (mut e, socket, reads, _, _, public) = private_started_with_public(&markets);
+    for r in reads {
+        response(&mut e, &r, r#"{"success":true,"code":0,"data":[]}"#);
+    }
+    ws(&mut e, socket, BUY);
+    let public = public.expect("public socket");
+    e.handle(9_000.0, Event::WsOpened { socket: public });
+    e.handle(
+        9_000.0,
+        Event::WsMessage {
+            socket: public,
+            text: r#"{"channel":"push.tickers","data":[{"symbol":"BTC_USDT","lastPrice":1.13,"fairPrice":1.13,"indexPrice":1.13}]}"#,
+        },
+    );
+    e.drain_actions().for_each(drop);
+    let actions = amend_at(&mut e, 9_100.0, "buy", Some(1.243), None);
+    assert!(refusal(&actions).is_none(), "{actions:?}");
+    let actions_sell = {
+        let mut e = engine(&banded(RATES), SELL);
+        // 59999 × 0.9 = 53999.1: a sell on the floor is not refused either.
+        amend(&mut e, "sell", Some(53999.1), None)
+    };
+    assert!(refusal(&actions_sell).is_none(), "{actions_sell:?}");
+}
+
+#[test]
+fn without_a_fresh_index_nothing_is_refused() {
+    // Only `last` is fresh (50000): its band would refuse 60000, but the band is on the index.
+    let (mut e, socket, reads, _, _, public) = private_started_with_public(&banded(RATES));
+    for r in reads {
+        response(&mut e, &r, r#"{"success":true,"code":0,"data":[]}"#);
+    }
+    ws(&mut e, socket, BUY);
+    let public = public.expect("public socket");
+    e.handle(9_000.0, Event::WsOpened { socket: public });
+    e.handle(
+        9_000.0,
+        Event::WsMessage {
+            socket: public,
+            text: r#"{"channel":"push.tickers","data":[{"symbol":"BTC_USDT","lastPrice":50000}]}"#,
+        },
+    );
+    e.drain_actions().for_each(drop);
+    let actions = amend_at(&mut e, 9_100.0, "buy", Some(60000.0), None);
+    assert!(refusal(&actions).is_none(), "{actions:?}");
+    assert!(sent(&actions)[0].url.ends_with("/order/cancel"));
+}
+
+#[test]
+fn a_resize_through_a_bracket_leg_alias_is_checked_at_the_parents_price() {
+    // A leg resize cancels the parent and re-places it at its own price, here past the band.
+    let bracketed = BUY.replace("\"price\":59000", "\"price\":67000").replace(
+        "\"state\":2",
+        "\"state\":2,\"stopLossPrice\":55000,\"takeProfitPrice\":70000,\"lossTrend\":3,\"profitTrend\":2",
+    );
+    let mut e = engine(&banded(RATES), &bracketed);
+    let actions = amend(&mut e, "buy__sl", None, Some(40.0));
+    assert!(sent(&actions).is_empty(), "{actions:?}");
+    assert_eq!(
+        refusal(&actions).expect("refused").outcome,
+        Some(Outcome::NotSent)
+    );
+    // A price-only leg edit is MEXC's native modify and is not checked.
+    let mut e = engine(&banded(RATES), &bracketed);
+    let actions = amend(&mut e, "buy__sl", Some(56000.0), None);
+    assert!(refusal(&actions).is_none(), "{actions:?}");
 }
