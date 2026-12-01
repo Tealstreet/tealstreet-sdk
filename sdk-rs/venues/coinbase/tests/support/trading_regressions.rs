@@ -507,6 +507,50 @@ fn labels_beyond_the_window_still_refuse_reuse_of_a_live_or_recent_id() {
     assert_eq!(packet(&requests(&a)[0])["params"]["label"], "bot-1");
 }
 
+/// Review at 877d4f6c: a batch reserves every label before sending, and its
+/// `recovery` key only starts at send. While authentication is pending all jobs
+/// wait, so 42 batches push the first batch's labels out of the window; a resubmit
+/// of one must still be refused, or the queued original would later send it too.
+#[test]
+fn a_queued_label_evicted_from_the_window_still_refuses_reuse() {
+    let mut e = engine();
+    let submit = |e: &mut Engine<Coinbase>, command: u32, ids: Vec<String>| {
+        let orders = ids
+            .into_iter()
+            .map(|id| {
+                let mut o = opts();
+                o.client_order_id = Some(id);
+                o
+            })
+            .collect();
+        e.handle(
+            1000.,
+            Event::Command(Command::PlaceOrders { command, orders }),
+        );
+        prepared_now(e)
+    };
+    // Authentication is never answered: every job waits with its labels reserved.
+    submit(&mut e, 1, vec!["queued-0".into(), "queued-1".into()]);
+    for batch in 0..42u32 {
+        let ids = (0..100).map(|n| format!("fill-{batch}-{n}")).collect();
+        let a = submit(&mut e, 2 + batch, ids);
+        assert!(
+            !a.iter()
+                .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { .. }))),
+            "batch {batch} must queue: {a:?}"
+        );
+    }
+    assert!(!e.venue().trading_drb.used_labels.contains("queued-1"));
+    let a = submit(&mut e, 99, vec!["queued-1".into()]);
+    assert!(
+        requests(&a)
+            .iter()
+            .all(|r| packet(r)["method"] == "public/auth"),
+        "a queued caller ID must not be sent twice: {a:?}"
+    );
+    assert!(refused_as_reused(&a), "{a:?}");
+}
+
 #[test]
 fn protective_decoder_publishes_trigger_and_execution_separately() {
     let call = super::super::Call {

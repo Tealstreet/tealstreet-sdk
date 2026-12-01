@@ -9,7 +9,7 @@ use safe_cex_engine::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 const MAX_JOBS: usize = 64;
 /// Size of the recent-label window. It once was a lifetime cap that refused
@@ -142,6 +142,9 @@ pub(crate) struct Trading {
     /// In-flight RPC, its start and the HTTP attempt a venue Unknown reports.
     rpc: BTreeMap<u64, (drb::RpcId, f64, safe_cex_engine::RequestId)>,
     used_labels: Labels,
+    /// Labels of queued calls not yet sent, with their count. The window may evict
+    /// them and `recovery` only starts at send, so `drb_place` refuses these too.
+    unsent: HashMap<String, usize>,
     /// Retained until native read-back proves the result; never a resend queue.
     recovery: BTreeMap<String, Recovery>,
     recovering: HashSet<String>,
@@ -298,6 +301,7 @@ impl Coinbase {
         // A live order keeps its label even after it leaves the recent window:
         // two live orders with one label would make label read-back ambiguous.
         if self.trading_drb.used_labels.contains(&label)
+            || self.trading_drb.unsent.contains_key(&label)
             || cx.store.orders().iter().any(|order| {
                 order.client_order_id.as_deref() == Some(label.as_str())
                     && !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
@@ -655,6 +659,7 @@ impl Coinbase {
         for call in &job.calls {
             if let Some(label) = &call.label {
                 self.trading_drb.used_labels.reserve(label);
+                *self.trading_drb.unsent.entry(label.clone()).or_default() += 1;
             }
         }
         self.drb_ensure_http(cx);
@@ -663,6 +668,20 @@ impl Coinbase {
             self.drb_wait_deadline(cx);
         } else {
             self.drb_next(cx, job);
+        }
+    }
+    fn drb_release_unsent(&mut self, label: &str) {
+        if let Some(count) = self.trading_drb.unsent.get_mut(label) {
+            *count -= 1;
+            if *count == 0 {
+                self.trading_drb.unsent.remove(label);
+            }
+        }
+    }
+    /// A job that ends early never sends its remaining calls; their labels free.
+    fn drb_release_job(&mut self, job: &Job) {
+        for label in job.calls.iter().filter_map(|call| call.label.as_deref()) {
+            self.drb_release_unsent(label);
         }
     }
     pub(crate) fn drb_trading_auth_failed(&mut self, cx: &mut Cx<'_, Pending>, error: VenueError) {
@@ -687,6 +706,7 @@ impl Coinbase {
     }
     fn drb_next(&mut self, cx: &mut Cx<'_, Pending>, mut job: Job) {
         if cx.validate_http_context(&job.root).is_err() {
+            self.drb_release_job(&job);
             let _ = cx.fail_context(
                 &job.root,
                 VenueError::new("drb command deadline elapsed").kind(ErrorKind::Timeout),
@@ -699,7 +719,11 @@ impl Coinbase {
             self.drb_wait_deadline(cx);
             return;
         }
-        let Some(mut call) = job.calls.pop_front() else {
+        let popped = job.calls.pop_front();
+        if let Some(label) = popped.as_ref().and_then(|call| call.label.as_deref()) {
+            self.drb_release_unsent(label);
+        }
+        let Some(mut call) = popped else {
             let data = job.data.unwrap_or_else(|| {
                 if job.collect {
                     json!(job.ids).to_string()
@@ -715,6 +739,7 @@ impl Coinbase {
         if matches!(call.method, Method::Buy | Method::Sell | Method::Edit)
             && let Err(error) = self.drb_require_reconciled(&call.symbol)
         {
+            self.drb_release_job(&job);
             let _ = cx.fail_context(&job.root, error);
             return;
         }
@@ -730,6 +755,7 @@ impl Coinbase {
                     })
             })
         {
+            self.drb_release_job(&job);
             let _ = cx.fail_context(
                 &job.root,
                 invalid("drb queued edit is no longer an ordinary reconciled limit"),
@@ -739,6 +765,7 @@ impl Coinbase {
         if call.method == Method::Edit
             && let Err(error) = self.drb_refresh_edit(cx, &mut call)
         {
+            self.drb_release_job(&job);
             let _ = cx.fail_context(&job.root, error);
             return;
         }
@@ -747,6 +774,7 @@ impl Coinbase {
         if call.method.operation() == Operation::Mutation
             && self.trading_drb.recovery.contains_key(&call.key())
         {
+            self.drb_release_job(&job);
             let _ = cx.fail_context(
                 &job.root,
                 invalid("drb write already pending or awaiting native read-back"),
@@ -756,6 +784,7 @@ impl Coinbase {
         let context = match cx.http_leg_context(&job.root, policy(call.method.operation())) {
             Ok(c) => c,
             Err(e) => {
+                self.drb_release_job(&job);
                 let _ = cx.fail_context(&job.root, invalid(e.to_string()));
                 return;
             }
@@ -822,6 +851,7 @@ impl Coinbase {
             let waiting = std::mem::take(&mut self.trading_drb.waiting);
             for mut job in waiting {
                 if let Some(error) = job.auth_error.take() {
+                    self.drb_release_job(&job);
                     let _ = cx.fail_context(&job.root, error);
                 } else {
                     self.drb_next(cx, job);
@@ -835,6 +865,7 @@ impl Coinbase {
             let waiting = std::mem::take(&mut self.trading_drb.waiting);
             for job in waiting {
                 if cx.now >= job.root.deadline() {
+                    self.drb_release_job(&job);
                     let _ = cx.fail_context(
                         &job.root,
                         VenueError::new("drb authentication wait exceeded the command deadline")
@@ -903,6 +934,7 @@ impl Coinbase {
                 } else if let Some(recovery) = self.trading_drb.recovery.get_mut(&call.key()) {
                     recovery.uncertain = true;
                 }
+                self.drb_release_job(&job);
                 let _ = cx.fail_context(&job.root, error);
             }
             RequestKind::Recovery { key, .. } => {
@@ -978,6 +1010,7 @@ impl Coinbase {
                             if mutation {
                                 let _ = cx.http_write_unproven(&request.context, &e.message);
                             }
+                            self.drb_release_job(&job);
                             let _ = cx.fail_context(&job.root, e);
                             if mutation {
                                 drb_native_unknown(cx, &job, attempt, response.status);
@@ -1040,6 +1073,7 @@ impl Coinbase {
                                 uncertain("drb correlation is unavailable")
                             }
                         };
+                        self.drb_release_job(&job);
                         let _ = cx.fail_context(&job.root, error);
                         if unknown {
                             drb_native_unknown(cx, &job, attempt, response.status);
