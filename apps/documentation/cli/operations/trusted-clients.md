@@ -79,9 +79,10 @@ close codes — is documented in
 | `origin`     | The browser-supplied origin header at connect time.                         |
 | `approvedAt` | Unix ms timestamp of the operator approval.                                 |
 
-The file does not contain any credentials — losing it just forces every
-client through the approval prompt again. Restore from backup or delete
-freely.
+Keep the file private (the CLI writes it owner-only, 0600): a trusted
+`clientId` is welcomed without a prompt and receives whatever the CLI sends a
+trusted client. Losing it just forces every client through the approval
+prompt again.
 
 ---
 
