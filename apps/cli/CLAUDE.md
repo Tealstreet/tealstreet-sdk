@@ -19,7 +19,7 @@ Concrete pairings:
 | `cmd:exec` / `cmd:output` / `cmd:done` wire frames, `hello`/`welcome`, close codes, listener auth, `POST /hook/<id>` shape, kill-switch keys | [`cli/operations/listener.md`](../documentation/cli/operations/listener.md)                                                                                                                                                                    |
 | New / renamed / removed REPL command, new flag, new alias                                                                                    | [`cli/reference/commands.md`](../documentation/cli/reference/commands.md)                                                                                                                                                                      |
 | Logging behaviour — `console.*` routing, operational-noise suppression, severity taxonomy (`log-classify.ts`), `print`-above-prompt          | [`cli/reference/output.md`](../documentation/cli/reference/output.md) + the [Logging](#logging) section below                                                                                                                                  |
-| Output surfaces — top alert bar (`status-line.ts`), bottom footer (`footer.ts` / `footer-segments.ts`), scroll region (`scroll-region.ts`)   | [`cli/reference/output.md`](../documentation/cli/reference/output.md), [`commands.md#footer`](../documentation/cli/reference/commands.md#footer), [`config-files.md`](../documentation/cli/operations/config-files.md)                         |
+| Output surfaces — alert bar (`status-line.ts`), bottom footer (`footer.ts` / `footer-segments.ts`), scroll region (`scroll-region.ts`)       | [`cli/reference/output.md`](../documentation/cli/reference/output.md), [`commands.md#footer`](../documentation/cli/reference/commands.md#footer), [`config-files.md`](../documentation/cli/operations/config-files.md)                         |
 | Write-op audit log / command tracing — `audit` command, `runId` grouping, `[fill]` attribution, rotation                                     | [`commands.md#audit`](../documentation/cli/reference/commands.md#audit) + [`config-files.md`](../documentation/cli/operations/config-files.md)                                                                                                 |
 | Sizing / price grammar changes                                                                                                               | [`cli/reference/sizing-and-prices.md`](../documentation/cli/reference/sizing-and-prices.md)                                                                                                                                                    |
 | Chain operators / loops / repeat / if / wait / retry behavior                                                                                | [`cli/reference/workflow.md`](../documentation/cli/reference/workflow.md)                                                                                                                                                                      |
@@ -452,7 +452,7 @@ The storage inventory below is relative to the user directory described in
 
 ¹ Lines matching **operational** patterns (`[trackLastReceived]`, `[BaseReconnectingWebSocket]`, `[ReconnectingWebSocket]`, `RWS>`, `[HOWWebSocket]`, `[HOW] Latency`, ping/keepalive noise, balance dumps) are suppressed from the terminal (file only) — they were corrupting the readline prompt. The pattern list + the shared severity taxonomy (`operational`/`info`/`warn`/`error`/`critical`) live in `src/log-classify.ts` (`OPERATIONAL_PATTERNS`, `classifyLog`); `logger.ts:shouldSuppressLog` delegates to `isOperational()`. Add new noisy prefixes there, not in `logger.ts`. **Rust engine notices reach the CLI as `console.log(message, severity)`** (`BaseExchange.log`), so a venue `Level::Warn` notice is an INFO line here and its engine code is not visible; routine `ws.disconnected` reconnects and the optional `Bybit fee rates:` read are matched by text for that reason. Keep auth-failure and exhausted-route variants off the list.
 
-² Non-`print` terminal output goes through `writeAbovePrompt` (readline-aware redraw) so async lines don't shred the input buffer; `console.warn`/`console.error` (and lines the taxonomy classifies `critical`) additionally call `setStatus` to mirror the latest notable event on the pinned **top alert bar** (`src/status-line.ts`). The always-on **bottom footer** (`src/footer.ts`) is the other pinned surface — both over one shared scroll region (`src/scroll-region.ts`). See the "Output surfaces" row of the doc-sync table.
+² Non-`print` terminal output goes through `writeAbovePrompt` (readline-aware redraw) so async lines don't shred the input buffer; `console.warn`/`console.error` (and lines the taxonomy classifies `critical`) additionally call `setStatus` to mirror the latest notable event on the pinned **alert bar** (`src/status-line.ts`). The always-on **bottom footer** (`src/footer.ts`) is the other pinned surface — both over one shared scroll region (`src/scroll-region.ts`). See the "Output surfaces" row of the doc-sync table.
 
 **Glyphs: never print a raw `✗ ⚠ ✓ ℹ`, emoji or `Σ`.** `src/console-glyphs.ts` decides ASCII for a human terminal only: stdout must be a TTY, and then the legacy Windows console (no `WT_SESSION`, or a non-UTF-8 code page) or `TEALSTREET_ASCII=1` selects it. Terminal renderers (logger terminal lines, status bar, footer, spinner, watch screens, direct `console.log` UI) use `G`. Content that can reach capture or listener sinks (anything through the platform adapter, e.g. `record list`) uses the canonical `U`, and the terminal sinks (`platform-adapter.ts` terminal branch, the logger's terminal writes, `watch-mode.ts`) apply `terminalText`, a length-preserving transliteration that leaves user data alone. JSON (`emitJson`), redirected output and capture/listener payloads are never rewritten. `console-glyphs.test.ts` fails on any printed glyph outside `G`/`U` or the transliteration table; `console-glyphs.sinks.test.ts` pins JSON, redirect and capture-sink bytes. User doc: [Windows console glyphs](../documentation/cli/reference/output.md#windows-console-glyphs).
 
@@ -519,13 +519,23 @@ yarn logs          # Tail ~/.tealstreet/cli.log
 
 - Uses **Bun** runtime, not Node.js — `bun-types` in tsconfig
 - Watch mode terminal takeover: must recreate readline after raw mode (corrupts state)
-- **One scroll region, two surfaces.** A terminal has a single DECSTBM
-  scroll region. The top alert bar (`status-line.ts`) and the bottom
+- **One scroll region, two surfaces, both at the BOTTOM.** A terminal has a
+  single DECSTBM scroll region. The alert bar (`status-line.ts`) and the
   footer (`footer.ts`) MUST NOT each call `ESC[...r` directly — they'd
   clobber each other. Both go through `scroll-region.ts`
-  (`reserveTop`/`reserveBottom`), which computes the one combined region
-  `[topReserved+1, rows-bottomReserved]` and owns the single resize +
+  (`reserveAlert`/`reserveBottom`), which computes the one combined region
+  `[1, rows - footer - alert]` and owns the single resize +
   `process 'exit'` reset (a leaked region breaks the user's shell).
+  **The region's top must stay row 1** (TEAL-53): xterm, VTE, Konsole and
+  xterm.js save a scrolled-off line to scrollback only then, and the alert
+  bar's old rows 1-2 made every Linux REPL lose its scrollback and the top of
+  long output. tmux/screen save history only for a FULL-screen region, so
+  `pinnedSurfacesEnabled` applies no region there (override:
+  `TEALSTREET_PINNED_SURFACES`), and surfaces draw only while `regionActive()`.
+  readline's `_refreshLine` wipes both bottom surfaces; `hookFooterRepaint`
+  repaints both. `scrollback-guard.test.ts` fails if any other module emits a
+  scroll region or an alt-screen switch. Watch views scroll a frame taller than
+  the terminal (`viewportFrame`) and never use the alt screen on a non-TTY.
   Surfaces keep drawing their own CONTENT and register an
   `addResizeListener` callback (fired after the region is re-applied).
   Watch-mode alt-screen calls `suspend*`/`resume*` on BOTH surfaces; the

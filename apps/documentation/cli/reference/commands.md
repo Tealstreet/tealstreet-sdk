@@ -613,7 +613,9 @@ Controls the persistent **bottom status footer** — a pinned line at the
 bottom of the terminal, above which your prompt and output live, showing
 always-on live data (connection, account, symbol, balance, PnL, clock,
 …). It updates in place ~once a second and is a glanceable companion to
-the transient top alert bar. **On by default** — `footer off` opts out
+the transient alert bar directly above it. It is hidden inside tmux and GNU
+screen, where pinning would cost your scrollback (see
+[Scrollback](./output.md#scrollback)). **On by default** — `footer off` opts out
 (persisted). The setting + layout live in `~/.tealstreet/config.json`
 (`footer` block — see [config files](../operations/config-files.md)).
 
