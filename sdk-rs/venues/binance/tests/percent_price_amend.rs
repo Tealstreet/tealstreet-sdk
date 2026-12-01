@@ -1,5 +1,6 @@
 //! PM and Spot limits amend by cancel-then-replace, so a replacement past the price
-//! band would be refused after the original is gone (TEAL-30). The band is checked first.
+//! band would be refused after the original is gone (TEAL-30). The band is checked first:
+//! PM against the mark price, Spot against Binance's reference price, read before the cancel.
 //! https://developers.binance.com/docs/derivatives/usds-margined-futures/common-definition#filters
 //! https://developers.binance.com/docs/binance-spot-api-docs/filters#percent_price_by_side
 use support::Options;
@@ -162,33 +163,53 @@ fn pm_stop_trigger_outside_the_band_still_cancel_replaces() {
     assert_eq!(h.take("/papi/v1/um/algo/order").method, Method::Delete);
 }
 
+const BY_SIDE: &str = r#",{"filterType":"PERCENT_PRICE_BY_SIDE","bidMultiplierUp":"1.2","bidMultiplierDown":"0.5","askMultiplierUp":"2","askMultiplierDown":"0.8","avgPriceMins":5}"#;
+
+fn reference(price: &str) -> String {
+    format!(r#"{{"symbol":"BTCUSDT","referencePrice":{price},"timestamp":1796130597568}}"#)
+}
+
+/// Spot reads Binance's own reference before anything is cancelled; it is unsigned.
+fn answer_reference(h: &mut Harness, status: u16, body: &str) {
+    let read = h.take("/api/v3/referencePrice");
+    assert_eq!(read.method, Method::Get);
+    assert!(
+        read.url.ends_with("/api/v3/referencePrice?symbol=BTCUSDT"),
+        "{}",
+        read.url
+    );
+    assert!(h.requests.is_empty(), "the cancel waits for the reference");
+    h.reply(read.id, status, "", body);
+}
+
 #[test]
-fn spot_band_by_side_bounds_each_side_from_the_last_price() {
-    let by_side = r#",{"filterType":"PERCENT_PRICE_BY_SIDE","bidMultiplierUp":"1.2","bidMultiplierDown":"0.5","askMultiplierUp":"2","askMultiplierDown":"0.8","avgPriceMins":5}"#;
+fn spot_band_by_side_bounds_each_side_from_binances_reference_price() {
+    // The last price is 10000; Binance's reference is what the band follows.
     for (id, price, text) in [
         (
             "maker",
-            12000.1,
-            "a buy limit at most 12000 right now (the last price 10000 × 1.2)",
+            11880.1,
+            "a buy limit at most 11880 right now (the reference price 9900 × 1.2)",
         ),
         (
             "maker",
-            4999.9,
-            "a buy limit at least 5000 right now (the last price 10000 × 0.5)",
+            4949.9,
+            "a buy limit at least 4950 right now (the reference price 9900 × 0.5)",
         ),
         (
             "taker",
-            7999.9,
-            "a sell limit at least 8000 right now (the last price 10000 × 0.8)",
+            7919.9,
+            "a sell limit at least 7920 right now (the reference price 9900 × 0.8)",
         ),
         (
             "taker",
-            20000.1,
-            "a sell limit at most 20000 right now (the last price 10000 × 2)",
+            19800.1,
+            "a sell limit at most 19800 right now (the reference price 9900 × 2)",
         ),
     ] {
-        let mut h = spot(by_side);
+        let mut h = spot(BY_SIDE);
         amend(&mut h, 91, id, Some(price), None);
+        answer_reference(&mut h, 200, &reference(r#""9900""#));
         let resting = if id == "maker" { 9000.0 } else { 11000.0 };
         let error = refused(&h, 91, id, resting);
         assert_eq!(
@@ -199,14 +220,78 @@ fn spot_band_by_side_bounds_each_side_from_the_last_price() {
         );
     }
     for (id, price) in [
-        ("maker", 12000.0),
-        ("maker", 5000.0),
-        ("taker", 8000.0),
-        ("taker", 20000.0),
+        ("maker", 11880.0),
+        ("maker", 4950.0),
+        ("taker", 7920.0),
+        ("taker", 19800.0),
     ] {
-        let mut h = spot(by_side);
+        let mut h = spot(BY_SIDE);
         amend(&mut h, 91, id, Some(price), None);
+        answer_reference(&mut h, 200, &reference(r#""9900""#));
         cancels(&mut h, SPOT_ORDER);
+    }
+}
+
+#[test]
+fn spot_reference_above_the_last_price_does_not_refuse_what_binance_accepts() {
+    // 10100 × 1.2 = 12120: a buy at 12050 is inside Binance's band, though above last × 1.2.
+    let mut h = spot(BY_SIDE);
+    amend(&mut h, 91, "maker", Some(12050.0), None);
+    answer_reference(&mut h, 200, &reference(r#""10100""#));
+    cancels(&mut h, SPOT_ORDER);
+}
+
+#[test]
+fn spot_without_a_reference_price_uses_the_average_binance_falls_back_to() {
+    let mut h = spot(BY_SIDE);
+    amend(&mut h, 91, "maker", Some(11950.0), None);
+    answer_reference(&mut h, 200, &reference("null"));
+    let read = h.take("/api/v3/avgPrice");
+    assert!(
+        read.url.ends_with("/api/v3/avgPrice?symbol=BTCUSDT"),
+        "{}",
+        read.url
+    );
+    assert!(h.requests.is_empty());
+    h.reply(
+        read.id,
+        200,
+        "",
+        r#"{"mins":5,"price":"9900","closeTime":1796130594598}"#,
+    );
+    let error = refused(&h, 91, "maker", 9000.0);
+    assert!(
+        error.contains("at most 11880 right now (the 5-minute average price 9900 × 1.2)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn spot_refuses_before_the_cancel_when_the_reference_cannot_be_read() {
+    let unreadable = [
+        (500, String::new()),
+        (
+            429,
+            r#"{"code":-1003,"msg":"Too many requests"}"#.to_owned(),
+        ),
+        (200, r#"{"code":-1121,"msg":"Invalid symbol."}"#.to_owned()),
+        (200, reference(r#""0""#)),
+        (
+            200,
+            r#"{"symbol":"ETHUSDT","referencePrice":"9900","timestamp":1}"#.to_owned(),
+        ),
+        (200, "[]".to_owned()),
+    ];
+    for (status, body) in unreadable {
+        let mut h = spot(BY_SIDE);
+        amend(&mut h, 91, "maker", Some(9100.0), None);
+        answer_reference(&mut h, status, &body);
+        let error = refused(&h, 91, "maker", 9000.0);
+        assert_eq!(
+            error,
+            "Your BTCUSDT order was not changed: Binance's reference price for its price band could not be read, so the replacement could not be checked before the cancel. Try again shortly",
+            "{status} {body}"
+        );
     }
 }
 
@@ -215,19 +300,38 @@ fn spot_plain_percent_price_bounds_both_sides() {
     let plain = r#",{"filterType":"PERCENT_PRICE","multiplierUp":"1.1","multiplierDown":"0.9","avgPriceMins":5}"#;
     let mut h = spot(plain);
     amend(&mut h, 91, "maker", Some(8999.9), None);
+    answer_reference(&mut h, 200, &reference(r#""10000""#));
     let error = refused(&h, 91, "maker", 9000.0);
     assert!(error.contains("a buy limit at least 9000 "), "{error}");
     let mut h = spot(plain);
     amend(&mut h, 91, "taker", Some(11000.1), None);
+    answer_reference(&mut h, 200, &reference(r#""10000""#));
     let error = refused(&h, 91, "taker", 11000.0);
     assert!(error.contains("a sell limit at most 11000 "), "{error}");
 }
 
 #[test]
-fn spot_without_a_band_keeps_its_cancel_replace() {
+fn spot_without_a_band_keeps_its_cancel_replace_with_no_read() {
     let mut h = spot("");
     amend(&mut h, 91, "maker", Some(50000.0), None);
     cancels(&mut h, SPOT_ORDER);
+}
+
+#[test]
+fn pm_just_outside_the_exact_band_is_refused_in_both_directions() {
+    // 99.99999999 × 1.03 = 102.9999999897 and 100.00000001 × 0.97 = 97.0000000097.
+    let mut h = pm(
+        r#"[{"symbol":"BTCUSDT","markPrice":"99.99999999","indexPrice":"100","lastFundingRate":"0.0001","nextFundingTime":1700000000000}]"#,
+    );
+    amend(&mut h, 91, "maker", Some(103.0), None);
+    let error = refused(&h, 91, "maker", 100.0);
+    assert!(error.contains("at most 102.9 "), "{error}");
+    let mut h = pm(
+        r#"[{"symbol":"BTCUSDT","markPrice":"100.00000001","indexPrice":"100","lastFundingRate":"0.0001","nextFundingTime":1700000000000}]"#,
+    );
+    amend(&mut h, 91, "taker", Some(97.0), None);
+    let error = refused(&h, 91, "taker", 100.0);
+    assert!(error.contains("at least 97.1 "), "{error}");
 }
 
 #[test]

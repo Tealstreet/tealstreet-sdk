@@ -115,6 +115,8 @@ enum Call {
     VerifyPmAlgo {
         target: CancelTarget,
     },
+    /// Spot's PERCENT_PRICE reference, read unsigned before an amend's cancel.
+    BandReference(BandCheck),
     /// USD-M/COIN-M `PUT order`: a refusal leaves the original order resting.
     Modify {
         target: CancelTarget,
@@ -277,7 +279,7 @@ impl PlacementReport {
 fn reporting_count(call: &Call) -> usize {
     match call {
         Call::PlaceBatch { expected } => *expected,
-        Call::VerifyPmAlgo { .. } => 0,
+        Call::VerifyPmAlgo { .. } | Call::BandReference(_) => 0,
         _ => 1,
     }
 }
@@ -400,6 +402,61 @@ impl PriceBand {
                 sell: (down, None),
             }
         })
+    }
+}
+
+/// A replacement price to hold against a band once its reference is known.
+#[derive(Clone)]
+pub(crate) struct BandCheck {
+    symbol: String,
+    side: OrderSide,
+    price: f64,
+    tick: f64,
+    band: PriceBand,
+    /// Spot's reference price was null, so Binance falls back to this average.
+    average: bool,
+}
+
+impl BandCheck {
+    /// The refusal for a price outside the band, or None inside it.
+    fn breach(&self, reference: f64, reference_name: &str) -> Option<String> {
+        let (side, (down, up)) = if self.side == OrderSide::Buy {
+            ("buy", self.band.buy)
+        } else {
+            ("sell", self.band.sell)
+        };
+        // The furthest tick inside the band; the slack is far below any real tick.
+        let (tick, price) = (self.tick, self.price);
+        let inward = |limit: f64, most: bool| {
+            let ticks = limit / tick;
+            let ticks = if most {
+                (ticks + 1e-9).floor()
+            } else {
+                (ticks - 1e-9).ceil()
+            };
+            num::adjust(ticks * tick, tick)
+        };
+        let (bound, limit, multiplier) =
+            [("most", up), ("least", down)]
+                .into_iter()
+                .find_map(|(bound, multiplier)| {
+                    let multiplier = multiplier?;
+                    let limit = inward(reference * multiplier, bound == "most");
+                    let outside = if bound == "most" {
+                        price > limit
+                    } else {
+                        price < limit
+                    };
+                    outside.then_some((bound, limit, multiplier))
+                })?;
+        Some(format!(
+            "Your {} order was not changed: Binance accepts a {side} limit at {bound} {} right now ({reference_name} {} × {}), so its replacement at {} would be refused after the cancel",
+            self.symbol,
+            number(limit),
+            number(reference),
+            number(multiplier),
+            number(price),
+        ))
     }
 }
 
@@ -912,6 +969,10 @@ impl BinanceFutures {
         // amendment's cancel stays part of the amend.
         let amending = job.amendment.is_some();
         for planned in step {
+            if let Call::BandReference(check) = planned.call {
+                self.send_band_reference(cx, command, &root, check);
+                continue;
+            }
             let verifying_pm_cancel = matches!(planned.call, Call::VerifyPmAlgo { .. });
             if verifying_pm_cancel && root.deadline() <= cx.now + 20_000.0 {
                 let _ = cx.inherit_http_uncertainty(&root);
@@ -1179,6 +1240,9 @@ impl BinanceFutures {
     ) {
         if let Call::VerifyPmAlgo { target } = &request.call {
             return self.pm_cancel_readback(cx, &request, target.clone(), response);
+        }
+        if let Call::BandReference(check) = &request.call {
+            return self.band_readback(cx, request.command, check.clone(), response);
         }
         let Request {
             command,
@@ -1519,7 +1583,9 @@ impl BinanceFutures {
                 self.schedule_orders_refresh(cx);
                 None
             }
-            (Call::VerifyPmAlgo { .. }, _) => unreachable!("read handled before write facts"),
+            (Call::VerifyPmAlgo { .. } | Call::BandReference(_), _) => {
+                unreachable!("read handled before write facts")
+            }
             (_, Err(error)) => Some(error),
         };
         let mut native_fact = None;
@@ -1741,6 +1807,139 @@ impl BinanceFutures {
         }
         job.ids.extend(modified);
         job.ids.extend(ids);
+        job.outstanding = job.outstanding.saturating_sub(1);
+        if job.outstanding == 0 {
+            self.advance(cx, command);
+        }
+    }
+
+    /// An unsigned public read under the amend's root: Spot refuses signed parameters here.
+    fn send_band_reference(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        root: &Context,
+        check: BandCheck,
+    ) {
+        let path = if check.average {
+            "/api/v3/avgPrice"
+        } else {
+            "/api/v3/referencePrice"
+        };
+        let url = format!("{}{path}?symbol={}", self.urls.rest, check.symbol);
+        let context = cx.http_leg_context(
+            root,
+            Policy {
+                operation: Operation::Read,
+                credential: None,
+                timeout_ms: 10_000,
+                pacing: None,
+                retry: RetryPolicy::Never,
+            },
+        );
+        let pending = |context: Context| {
+            Pending::Trade(Request {
+                command,
+                context,
+                call: Call::BandReference(check.clone()),
+                resend: Resend {
+                    method: Method::Get,
+                    url: url.clone(),
+                    query: Query::new(),
+                    elements: 0..0,
+                },
+            })
+        };
+        let sent = context.and_then(|context| {
+            cx.request_managed(
+                context.clone(),
+                None,
+                Method::Get,
+                url.clone(),
+                None,
+                pending(context),
+            )
+            .map_err(|(_, error)| error)
+        });
+        if sent.is_err() {
+            self.band_readback(cx, command, check, Err("not sent"));
+        }
+    }
+
+    /// Hold the replacement to the band, or refuse the amend before its cancel.
+    /// A missing or unreadable reference refuses too: the cancel would be blind.
+    fn band_readback(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        check: BandCheck,
+        response: Result<Response<'_>, &str>,
+    ) {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Reference {
+            symbol: String,
+            reference_price: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Average {
+            price: String,
+        }
+        let body = response
+            .ok()
+            .filter(|r| (200..300).contains(&r.status) && venue_error(r).is_none())
+            .map(|r| r.body);
+        let positive = |text: &str| Some(num::parse(text)).filter(|v| v.is_finite() && *v > 0.0);
+        // Ok(Some): a reference. Ok(None): Spot publishes none, so the average applies.
+        let reference: Result<Option<f64>, ()> = match body {
+            Some(body) if check.average => serde_json::from_str::<Average>(body)
+                .ok()
+                .and_then(|a| positive(&a.price))
+                .map(Some)
+                .ok_or(()),
+            Some(body) => match serde_json::from_str::<Reference>(body) {
+                Ok(r) if r.symbol == check.symbol => match r.reference_price.as_deref() {
+                    None => Ok(None),
+                    Some(text) => positive(text).map(Some).ok_or(()),
+                },
+                _ => Err(()),
+            },
+            None => Err(()),
+        };
+        let Some(job) = self.trading.jobs.get_mut(&command) else {
+            return;
+        };
+        match reference {
+            Ok(Some(reference)) => {
+                let name = if check.average {
+                    "the 5-minute average price"
+                } else {
+                    "the reference price"
+                };
+                if let Some(message) = check.breach(reference, name) {
+                    job.stop = true;
+                    job.planning_error = Some(not_sent(message));
+                }
+            }
+            Ok(None) => job.steps.push_front(vec![Planned {
+                receipts: Vec::new(),
+                method: Method::Get,
+                path: "/api/v3/avgPrice",
+                query: Query::new(),
+                call: Call::BandReference(BandCheck {
+                    average: true,
+                    ..check
+                }),
+                roles: Vec::new(),
+            }]),
+            Err(()) => {
+                job.stop = true;
+                job.planning_error = Some(not_sent(format!(
+                    "Your {} order was not changed: Binance's reference price for its price band could not be read, so the replacement could not be checked before the cancel. Try again shortly",
+                    check.symbol
+                )));
+            }
+        }
         job.outstanding = job.outstanding.saturating_sub(1);
         if job.outstanding == 0 {
             self.advance(cx, command);
@@ -2785,12 +2984,34 @@ impl BinanceFutures {
                 "Replacement worth {value} is below the {minimum} minimum; the order is unchanged"
             ));
         }
-        if order.kind == OrderType::Limit {
-            self.check_price_band(cx, &order, replacement.price)?;
+        let band = (order.kind == OrderType::Limit)
+            .then(|| self.band_check(cx, &order, replacement.price))
+            .flatten();
+        if let Some(check) = &band
+            && !self.is_spot()
+        {
+            let mark = cx.store.ticker(&order.symbol).map_or(0.0, |t| t.mark);
+            if mark.is_finite()
+                && mark > 0.0
+                && let Some(message) = check.breach(mark, "the mark price")
+            {
+                return Err(message);
+            }
         }
         // Validate before canceling; build the final payload after its cumulative fill is known.
         self.plan_place(cx, std::slice::from_ref(&replacement))?;
         let mut job = self.plan_cancel(std::slice::from_ref(&order));
+        // Spot's band moves with a reference only Binance holds: read it before the cancel.
+        if let Some(check) = band.filter(|_| self.is_spot()) {
+            job.steps.push_front(vec![Planned {
+                receipts: Vec::new(),
+                method: Method::Get,
+                path: "/api/v3/referencePrice",
+                query: Query::new(),
+                call: Call::BandReference(check),
+                roles: Vec::new(),
+            }]);
+        }
         let step = cx
             .store
             .market(&order.symbol)
@@ -2813,68 +3034,25 @@ impl BinanceFutures {
     }
 
     /// Binance refuses a limit outside PERCENT_PRICE, and a cancel-replace learns that
-    /// only after the original is gone. The reference is the mark price, or on Spot the
-    /// last price standing in for its short average. Without one the amend proceeds.
-    fn check_price_band(
+    /// only after the original is gone. PM holds it to the mark price; Spot reads its
+    /// reference first. No band, market or positive price leaves the amend unchecked.
+    fn band_check(
         &self,
         cx: &Cx<'_, Pending>,
         order: &Order,
         price: Option<f64>,
-    ) -> Result<(), String> {
-        let Some(band) = self.trading.price_band.get(&order.symbol) else {
-            return Ok(());
-        };
-        let Some(market) = cx.store.market(&order.symbol) else {
-            return Ok(());
-        };
-        let Ok(price) = positive_price(price, market.precision.price) else {
-            return Ok(());
-        };
-        let spot = self.is_spot();
-        let reference = cx
-            .store
-            .ticker(&order.symbol)
-            .map_or(0.0, |ticker| if spot { ticker.last } else { ticker.mark });
-        if !reference.is_finite() || reference <= 0.0 {
-            return Ok(());
-        }
-        let (side, (down, up)) = if order.side == OrderSide::Buy {
-            ("buy", band.buy)
-        } else {
-            ("sell", band.sell)
-        };
-        let breach = [("most", up), ("least", down)]
-            .into_iter()
-            .find_map(|(bound, multiplier)| {
-                let limit = reference * multiplier?;
-                let outside = if bound == "most" {
-                    price > limit * (1.0 + 1e-9)
-                } else {
-                    price < limit * (1.0 - 1e-9)
-                };
-                outside.then_some((bound, limit, multiplier?))
-            });
-        let Some((bound, limit, multiplier)) = breach else {
-            return Ok(());
-        };
-        // Name the furthest tick Binance still accepts, inside the band.
-        let tick = market.precision.price;
-        let ticks = limit / tick;
-        let ticks = if bound == "most" {
-            (ticks + 1e-9).floor()
-        } else {
-            (ticks - 1e-9).ceil()
-        };
-        let limit = num::adjust(ticks * tick, tick);
-        Err(format!(
-            "Your {} order was not changed: Binance accepts a {side} limit at {bound} {} right now (the {} price {} × {}), so its replacement at {} would be refused after the cancel",
-            order.symbol,
-            number(limit),
-            if spot { "last" } else { "mark" },
-            number(reference),
-            number(multiplier),
-            number(price),
-        ))
+    ) -> Option<BandCheck> {
+        let band = *self.trading.price_band.get(&order.symbol)?;
+        let tick = cx.store.market(&order.symbol)?.precision.price;
+        let price = positive_price(price, tick).ok()?;
+        Some(BandCheck {
+            symbol: order.symbol.clone(),
+            side: order.side,
+            price,
+            tick,
+            band,
+            average: false,
+        })
     }
 
     /// Only USD-M and COIN-M are routed to `PUT order`.
