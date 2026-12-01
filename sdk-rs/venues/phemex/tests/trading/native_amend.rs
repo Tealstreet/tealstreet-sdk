@@ -132,3 +132,73 @@ fn a_partly_filled_resize_keeps_the_replacement_path() {
     let w = writes(&a);
     assert!(!w[0].url.contains("/g-orders/replace"), "{}", w[0].url);
 }
+
+/// Only a full acknowledgement proves the edit: a same-id answer missing
+/// bizError or ordStatus, or one that contradicts itself, stays Unknown.
+#[test]
+fn an_incomplete_or_contradictory_replace_answer_is_unknown() {
+    let full = replaced("67900", "0.1");
+    let mut cases = Vec::new();
+    for field in ["bizError", "ordStatus"] {
+        let mut body = full.clone();
+        body["data"].as_object_mut().unwrap().remove(field);
+        cases.push(body);
+    }
+    for (field, value) in [
+        ("bizError", json!(11001)),
+        ("code", json!(11001)),
+        ("ordStatus", json!("Rejected")),
+        ("ordStatus", json!("Canceled")),
+        ("symbol", json!("ETHUSDT")),
+    ] {
+        let mut body = full.clone();
+        body["data"][field] = value;
+        cases.push(body);
+    }
+    for body in cases {
+        let mut e = engine();
+        plain(&mut e);
+        let a = amend(&mut e, Some(67900.), None);
+        let w = writes(&a);
+        let a = respond(&mut e, &w[0], body.clone());
+        assert!(writes(&a).is_empty(), "{body}");
+        assert_eq!(
+            failure(&a).outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{body}"
+        );
+    }
+}
+
+/// An unknown replace may have moved the order: once its signature has expired,
+/// its symbol's open orders are read.
+#[test]
+fn an_unknown_replace_rereads_its_open_orders() {
+    let mut e = rejection_engine(vec![]);
+    plain(&mut e);
+    let a = amend(&mut e, Some(67900.), None);
+    let w = writes(&a);
+    assert!(w[0].url.contains("/g-orders/replace?"), "{}", w[0].url);
+    let mut other = replaced("67900", "0.1");
+    other["data"]["orderID"] = json!("someone-else");
+    let mut seen = respond(&mut e, &w[0], other);
+    assert_eq!(
+        failure(&seen).outcome,
+        Some(safe_cex_engine::Outcome::Unknown)
+    );
+    for _ in 0..4 {
+        let Some((timer, at)) = latest_timer(&seen) else {
+            break;
+        };
+        e.handle(at, Event::TimerFired { timer });
+        seen = e.drain_actions().collect();
+        if !open_order_reads(&seen).is_empty() {
+            break;
+        }
+    }
+    let reads = open_order_reads(&seen);
+    assert!(
+        reads.iter().any(|r| r.url.contains("symbol=BTCUSDT")),
+        "{seen:?}"
+    );
+}

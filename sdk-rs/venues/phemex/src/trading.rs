@@ -405,6 +405,20 @@ pub(crate) fn unproven_diagnostics(
         }
     }
 }
+/// A replace answer proves the edit only with every field present: bizError and
+/// ordStatus are required, unlike a create's `Identity` (live: bizError 0, New).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplaceAck {
+    #[serde(rename = "orderID")]
+    order_id: String,
+    biz_error: i64,
+    ord_status: String,
+    #[serde(default)]
+    code: i64,
+    #[serde(default)]
+    symbol: Option<String>,
+}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Identity {
@@ -2681,10 +2695,18 @@ impl PhemexPerpetuals {
                         .data
                         .filter(|raw| raw.get() != "null")
                         .ok_or("Phemex missing replace acknowledgement")?;
-                    let identity: Identity = serde_json::from_str(raw.get())
+                    let ack: ReplaceAck = serde_json::from_str(raw.get())
                         .map_err(|_| "Phemex’s replace reply couldn’t be read")?;
-                    if identity.order_id != before.id || identity.biz_error != 0 {
-                        return Err("Phemex replace acknowledgement names another order".into());
+                    if ack.order_id != before.id
+                        || ack.biz_error != 0
+                        || ack.code != 0
+                        || !matches!(ack.ord_status.as_str(), "New" | "PartiallyFilled")
+                        || ack
+                            .symbol
+                            .as_deref()
+                            .is_some_and(|symbol| !symbol.eq_ignore_ascii_case(&before.symbol))
+                    {
+                        return Err("Phemex replace acknowledgement does not prove the edit".into());
                     }
                     // The socket's Replace/ReAdded frame carries the new price and size.
                     known_effects = true;
@@ -3287,12 +3309,14 @@ impl PhemexPerpetuals {
             } else {
                 expiry + CLOCK_SKEW_MS
             };
-            self.orders_uncertain(
-                cx,
-                job.map(|job| job.placing).unwrap_or_default(),
-                lost,
-                read_at,
-            );
+            let mut symbols = job.map(|job| job.placing).unwrap_or_default();
+            // A replace that may have landed is read back like a placement.
+            if let Call::Amend { before } = &request.call
+                && !symbols.contains(&before.symbol)
+            {
+                symbols.push(before.symbol.clone());
+            }
+            self.orders_uncertain(cx, symbols, lost, read_at);
         } else {
             self.orders_uncertain(cx, vec![], None, cx.now);
         }
