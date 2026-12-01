@@ -41,7 +41,7 @@ fn place(h: &mut Harness, ledger: &mut OwnPlacements, command: u32, order: serde
         orders: vec![order],
     }));
     for (_, receipts) in h.progress.iter().filter(|(id, _)| *id == command) {
-        ledger.record_receipts(&[SYMBOL.into()], &legs, receipts);
+        ledger.record_receipts(&[SYMBOL.into()], &legs, receipts, None);
     }
 }
 
@@ -53,7 +53,13 @@ fn complete(h: &Harness, ledger: &mut OwnPlacements, command: u32) {
         .and_then(|(_, result)| result.clone().ok())
         .expect("the placement completed");
     // These placements carry no caller id: Binance's are engine-generated.
-    ledger.record_completion(&[SYMBOL.into()], &[(SYMBOL.into(), None)], &result);
+    ledger.record_completion(
+        &[SYMBOL.into()],
+        &[(SYMBOL.into(), None)],
+        &result,
+        &[],
+        None,
+    );
 }
 
 fn query(url: &str, name: &str) -> String {
@@ -234,7 +240,7 @@ fn record_caller_ack(
     for (_, receipts) in h.progress.iter().filter(|(id, _)| *id == command) {
         assert!(
             ledger
-                .record_receipts(&[SYMBOL.into()], legs, receipts)
+                .record_receipts(&[SYMBOL.into()], legs, receipts, None)
                 .is_empty(),
             "a caller id is never claimed from its receipt"
         );
@@ -244,14 +250,14 @@ fn record_caller_ack(
         .iter()
         .filter(|(id, ..)| *id == command)
     {
-        ledger.record_placement_native_id(legs, symbol, client, native);
+        ledger.record_placement_native_id(legs, symbol, client, native, None);
     }
     let result = h
         .result(command)
         .cloned()
         .expect("completed")
         .expect("placed");
-    ledger.record_completion(&[SYMBOL.into()], legs, &result);
+    ledger.record_completion(&[SYMBOL.into()], legs, &result, &[], None);
 }
 
 /// Review A and B (b515532bfa) through real Binance portfolio-margin frame

@@ -116,10 +116,30 @@ so a later frame for the unchanged order never adopts the refused price or ALO.
 **Client IDs.** `orderStatus` by cloid answered with the *cancelled* original after an
 accepted modify, while the new oid held the cloid. So nothing after a modify is read
 by cloid. Every check is keyed by oid, and a client-ID lookup is answered from the
-held successor. HL also accepts a cloid already on a live order. A placement whose
-caller client ID is already on an open order is therefore refused `notSent` before
-any write. Only a modify carries a cloid forward; a cancel-then-replace replacement
-always mints a fresh one.
+held successor. HL also accepts a cloid already on a live order, which would leave
+two live orders sharing it. So a caller client ID is held, account-wide, by a stored
+order or by the record of a sent placement, and a placement carrying a held or
+queued cloid is refused `notSent` (TEAL-48). The check runs when the placement is
+admitted and again when its write is prepared, because an earlier placement or
+another session may take the cloid while it waits.
+
+A placement's record holds its cloid from the moment it is sent, so an order that
+may be live without a stored row still holds it: an Unknown outcome, or a
+full-position trigger HL acknowledges with no oid. The uncertain-placement fence
+alone would not cover these, because it is per symbol and lets enforced
+reduce-only closes through. A terminal frame releases the cloid (one for an order
+whose oid was suppressed before this placement was recorded does not, so a stale
+frame cannot free a newer placement that reused it; our own cancel ack does not
+count as earlier), and so does a proven refusal (a refused row, a top-level refusal, or a
+failure before release), so a rejected placement can be retried with the same
+cloid. The 500-record cap evicts expired, store-backed and acknowledged records
+before a pending one (no oid yet, or an oid-less trigger) that alone holds a cloid. Otherwise the record
+expires after 30 minutes (`RECORD_TTL_MS`); until then, an order that ended without
+a terminal frame still holds its cloid. Standalone spot reads no order frames, so
+there only a proven refusal or that expiry releases it.
+
+Only a modify carries a cloid forward; a cancel-then-replace replacement always
+mints a fresh one.
 
 Modify is used only where the new price cannot take liquidity. HL rests the new
 order as ALO, and an ALO that would cross fails after the cancel, losing the
