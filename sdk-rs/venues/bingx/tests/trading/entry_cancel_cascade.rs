@@ -522,6 +522,27 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
         failure(&h)
     );
 
+    // Codex FINDINGS on 122f49eb: a field of an unexpected type, here a numeric
+    // reduceOnly, or an unreadable fill no longer drops the row or the check.
+    for (from, to) in [
+        ("\"workingType\"", "\"reduceOnly\":0,\"workingType\""),
+        ("\"executedQty\":\"0.0000\",", ""),
+    ] {
+        let mut h = harness(vec![id_less()]);
+        cancel(&mut h, &[ENTRY]);
+        h.reply(&order_reply(
+            &entry_row("CANCELLED", "0.0000", SETTLED)
+                .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), "")
+                .replace(from, to),
+        ));
+        assert!(h.requests.is_empty());
+        assert!(
+            failure(&h).contains("may still be open"),
+            "{to}: {}",
+            failure(&h)
+        );
+    }
+
     // A plain client ID in the reply rules the link out.
     let mut h = harness(vec![id_less()]);
     cancel(&mut h, &[ENTRY]);

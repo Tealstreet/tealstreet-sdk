@@ -213,58 +213,68 @@ pub(super) fn attach(cx: &Cx<'_, Pending>, links: &Links, job: &mut Job, ids: &[
     }
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Flag<'a> {
-    Bool(bool),
-    Text(#[serde(borrow)] Cow<'a, str>),
+/// One order row, read field by field: a field of an unexpected type or null
+/// reads as absent, so an unverified reply shape never drops the whole row and
+/// with it a check that fails closed. Only a missing order id does.
+struct Row {
+    order_id: String,
+    symbol: String,
+    side: String,
+    position_side: String,
+    kind: String,
+    status: String,
+    executed_qty: Option<f64>,
+    client_order_id: String,
+    reduce_only: bool,
 }
-/// A null text field reads as absent: an unverified reply shape must never
-/// drop the whole row and with it a check that fails closed.
-fn text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Cow<'de, str>, D::Error> {
-    Ok(Option::<String>::deserialize(deserializer)?.map_or(Cow::Borrowed(""), Cow::Owned))
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Row<'a> {
-    #[serde(default, borrow)]
-    order_id: Option<Id<'a>>,
-    #[serde(default, deserialize_with = "text")]
-    symbol: Cow<'a, str>,
-    #[serde(default, deserialize_with = "text")]
-    side: Cow<'a, str>,
-    #[serde(default, deserialize_with = "text")]
-    position_side: Cow<'a, str>,
-    #[serde(default, rename = "type", deserialize_with = "text")]
-    kind: Cow<'a, str>,
-    #[serde(default, deserialize_with = "text")]
-    status: Cow<'a, str>,
-    #[serde(default, borrow)]
-    executed_qty: Option<Number<'a>>,
-    #[serde(default, deserialize_with = "text")]
-    client_order_id: Cow<'a, str>,
-    #[serde(default, borrow)]
-    reduce_only: Option<Flag<'a>>,
-}
-impl Row<'_> {
+impl Row {
+    fn read(value: &serde_json::Value) -> Option<Self> {
+        let text = |key: &str| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let order_id = match value.get("orderId")? {
+            serde_json::Value::String(id) if !id.is_empty() => id.clone(),
+            serde_json::Value::Number(id) if id.is_u64() => id.to_string(),
+            _ => return None,
+        };
+        let executed_qty = match value.get("executedQty") {
+            Some(serde_json::Value::String(n)) => n.parse().ok(),
+            Some(serde_json::Value::Number(n)) => n.as_f64(),
+            _ => None,
+        };
+        let reduce_only = match value.get("reduceOnly") {
+            Some(serde_json::Value::Bool(flag)) => *flag,
+            Some(serde_json::Value::String(flag)) => flag.eq_ignore_ascii_case("true"),
+            Some(serde_json::Value::Number(flag)) => flag.as_f64() == Some(1.0),
+            _ => false,
+        };
+        Some(Self {
+            order_id,
+            symbol: text("symbol"),
+            side: text("side"),
+            position_side: text("positionSide"),
+            kind: text("type"),
+            status: text("status"),
+            executed_qty,
+            client_order_id: text("clientOrderId"),
+            reduce_only,
+        })
+    }
     fn id(&self) -> String {
-        self.order_id.as_ref().map(Id::text).unwrap_or_default()
+        self.order_id.clone()
     }
     fn filled(&self) -> Option<f64> {
-        self.executed_qty
-            .as_ref()
-            .map(Number::value)
-            .filter(|n| n.is_finite() && *n >= 0.0)
+        self.executed_qty.filter(|n| n.is_finite() && *n >= 0.0)
     }
     fn cancelled(&self) -> bool {
-        matches!(self.status.as_ref(), "CANCELED" | "CANCELLED" | "EXPIRED")
+        matches!(self.status.as_str(), "CANCELED" | "CANCELLED" | "EXPIRED")
     }
     fn reduce_only(&self) -> bool {
-        match &self.reduce_only {
-            Some(Flag::Bool(value)) => *value,
-            Some(Flag::Text(text)) => text.eq_ignore_ascii_case("true"),
-            None => false,
-        }
+        self.reduce_only
     }
 }
 #[derive(Deserialize)]
@@ -275,19 +285,13 @@ struct Reply<'a> {
     #[serde(default, borrow)]
     data: Option<&'a serde_json::value::RawValue>,
 }
-#[derive(Deserialize)]
-struct Nested<'a> {
-    #[serde(borrow)]
-    order: Row<'a>,
-}
 /// The order row of a cancel or query reply: `data.order`, or `data` itself.
-fn row(data: Option<&serde_json::value::RawValue>) -> Option<Row<'_>> {
-    let data = data?.get();
-    serde_json::from_str::<Nested<'_>>(data)
-        .map(|nested| nested.order)
-        .or_else(|_| serde_json::from_str::<Row<'_>>(data))
-        .ok()
-        .filter(|row| row.order_id.is_some())
+fn row(data: Option<&serde_json::value::RawValue>) -> Option<Row> {
+    let data: serde_json::Value = serde_json::from_str(data?.get()).ok()?;
+    data.get("order")
+        .filter(|order| order.is_object())
+        .and_then(Row::read)
+        .or_else(|| Row::read(&data))
 }
 fn reply(status: u16, body: &str) -> Result<Reply<'_>, String> {
     if !(200..300).contains(&status) {
@@ -340,7 +344,7 @@ impl Cascade {
     }
 
     /// Decides from the entry's proven row: only a cancel with zero fill reads its legs.
-    fn decide(&mut self, index: usize, row: &Row<'_>, steps: &mut Vec<Step>) -> Result<(), String> {
+    fn decide(&mut self, index: usize, row: &Row, steps: &mut Vec<Step>) -> Result<(), String> {
         let entry = &mut self.entries[index];
         entry.state = State::Settled;
         if row.id() != entry.id {
@@ -482,7 +486,7 @@ impl Cascade {
                     {
                         return Err("its row doesn’t match the entry".to_owned());
                     }
-                    match row.status.as_ref() {
+                    match row.status.as_str() {
                         "NEW" | "PENDING" | "WORKING" | "PARTIALLY_FILLED" => Ok(Some(row.id())),
                         "FILLED" | "CANCELED" | "CANCELLED" | "EXPIRED" | "FAILED" => Ok(None),
                         status => Err(format!("its status is {status}")),
@@ -630,7 +634,8 @@ pub(super) fn missed_link(
     let reply = serde_json::from_str::<Reply<'_>>(body).ok()?;
     let row = row(reply.data)?;
     let [id] = ids else { return None };
-    if row.id() != *id || !row.cancelled() || row.filled() != Some(0.0) {
+    // A fill keeps the legs; an unreadable one can't rule a link out.
+    if row.id() != *id || !row.cancelled() || row.filled().is_some_and(|filled| filled > 0.0) {
         return None;
     }
     let reason = if entry_link(Some(&row.client_order_id)).is_some() {
