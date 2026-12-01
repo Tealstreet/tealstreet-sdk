@@ -1347,7 +1347,14 @@ fn hyro_v1_optional_position_fields_still_reject_supplied_nonfinite_numbers() {
 // TEALSTREET-NEXT-EC3: a stream outage was a Sentry error and a "network" badge.
 fn hyro_explicit_handshake_refusal_is_the_accounts_key_rejection() {
     use safe_cex_engine::{Notice, log::Value};
-    for code in [serde_json::json!(10003), serde_json::json!("10003")] {
+    // Live Hyro (2026-12-01) answers a refused key with no code at all:
+    // {"op":"auth","ret_msg":"invalid api key","success":false}; REST says 10003.
+    for (code, ret_msg) in [
+        (Some(serde_json::json!(10003)), ""),
+        (Some(serde_json::json!("10003")), ""),
+        (None, "invalid api key"),
+        (None, "Invalid API key"),
+    ] {
         let op = "auth";
         let mut h = startup(Variant::Hyrotrader);
         let socket = h.socket("/v5/private").unwrap();
@@ -1362,10 +1369,15 @@ fn hyro_explicit_handshake_refusal_is_the_accounts_key_rejection() {
         .unwrap();
         h.message(
             "/v5/private",
-            &serde_json::json!({
-                "op":op, "req_id":sent["req_id"], "success":false,
-                "ret_code":code, "ret_msg":""
-            })
+            &{
+                let mut frame = serde_json::json!({
+                    "op":op, "req_id":sent["req_id"], "success":false, "ret_msg":ret_msg
+                });
+                if let Some(code) = &code {
+                    frame["ret_code"] = code.clone();
+                }
+                frame
+            }
             .to_string(),
         );
         let errors: Vec<_> = h
@@ -1393,12 +1405,14 @@ fn hyro_explicit_handshake_refusal_is_the_accounts_key_rejection() {
                 && matches!(value, Value::Str(text) if text == "authInvalid")),
             "an explicit handshake refusal must settle the admission: {errors:?}"
         );
-        assert!(
+        // The code is reported only when the frame carried it; none is invented.
+        assert_eq!(
             errors[0]
                 .fields
                 .iter()
                 .any(|(name, value)| *name == "venueCode"
-                    && matches!(value, Value::Str(text) if text == "10003"))
+                    && matches!(value, Value::Str(text) if text == "10003")),
+            code.is_some()
         );
         assert!(!h.deactivated, "a refusal does not diagnose the key or IP");
         assert!(h.closed.contains(&socket));
@@ -1406,6 +1420,39 @@ fn hyro_explicit_handshake_refusal_is_the_accounts_key_rejection() {
         assert!(!h.engine.store().loaded().balance);
         assert!(!h.engine.store().loaded().orders);
         assert!(!h.engine.store().loaded().positions);
+    }
+}
+
+#[test]
+fn hyro_other_uncoded_auth_denials_stay_stream_failures() {
+    use safe_cex_engine::Notice;
+    for ret_msg in ["", "request expired", "invalid api key, retry later"] {
+        let mut h = startup(Variant::Hyrotrader);
+        let socket = h.socket("/v5/private").unwrap();
+        h.event(Event::WsOpened { socket });
+        let sent: serde_json::Value = serde_json::from_str(
+            h.sent_on("/v5/private")
+                .iter()
+                .rev()
+                .find(|text| text.contains("\"op\":\"auth\""))
+                .unwrap(),
+        )
+        .unwrap();
+        h.message(
+            "/v5/private",
+            &serde_json::json!({
+                "op":"auth", "req_id":sent["req_id"], "success":false, "ret_msg":ret_msg
+            })
+            .to_string(),
+        );
+        assert!(
+            h.notices.iter().any(|notice| matches!(notice,
+                Notice::Event(event) if event.code == "stream.unavailable")),
+            "{ret_msg:?}"
+        );
+        assert!(!h.notices.iter().any(|notice| matches!(notice,
+            Notice::Event(event) if event.code == "auth.rejected")));
+        assert!(!h.deactivated);
     }
 }
 
