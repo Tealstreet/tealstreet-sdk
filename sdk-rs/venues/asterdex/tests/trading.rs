@@ -1890,3 +1890,6 @@ fn v3_place_404_keeps_its_existing_classification() {
         error.message
     );
 }
+
+#[path = "trading/entry_cancel_cascade.rs"]
+mod entry_cancel_cascade;
