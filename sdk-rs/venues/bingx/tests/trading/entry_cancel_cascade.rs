@@ -5,7 +5,7 @@ use super::*;
 
 const STEM: &str = "tslk0123456789abcdef0123456789abcdef";
 const ENTRY: &str = "9223372036854775806";
-/// Long after any leg placement of an entry created at 1 000 could still land.
+/// An entry created at 1 000 and cancelled long after.
 const SETTLED: u64 = 900_000;
 
 fn linked(mark: char) -> Order {
@@ -259,41 +259,26 @@ fn a_lost_leg_cancel_stays_unknown_and_names_that_leg() {
     );
 }
 
+/// Lead, after e2c76997: with no live check, BingX's not-found for a leg the
+/// entry names never proves it gone, at any entry age: the leg is named.
 #[test]
-fn a_missing_leg_on_a_recent_entry_may_still_be_in_flight() {
-    let mut h = harness(vec![linked('s')]);
-    cancel(&mut h, &[ENTRY]);
-    h.reply(&order_reply(
-        &entry_row("CANCELLED", "0.0000", 20_000).replace("eb\"", "es\""),
-    ));
-    h.reply(r#"{"code":109421,"msg":"order not exist"}"#);
-    assert!(h.requests.is_empty());
-    let message = failure(&h);
-    assert!(
-        message.contains(&format!("stop-loss of cancelled entry {ENTRY}")),
-        "{message}"
-    );
-    assert!(message.contains("may still be open"), "{message}");
-
-    // Claude FINDINGS on 9453540b: the entry's own call counts, so 70 s is still
-    // inside an SL-only entry's 75 s bound.
-    let mut h = harness(vec![linked('s')]);
-    cancel(&mut h, &[ENTRY]);
-    h.reply(&order_reply(
-        &entry_row("CANCELLED", "0.0000", 71_000).replace("eb\"", "es\""),
-    ));
-    h.reply(r#"{"code":109421,"msg":"order not exist"}"#);
-    assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
-
-    // An old entry's missing leg was never placed.
-    let mut h = harness(vec![linked('s')]);
-    cancel(&mut h, &[ENTRY]);
-    h.reply(&order_reply(
-        &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
-    ));
-    h.reply(r#"{"code":109421,"msg":"order not exist"}"#);
-    assert!(h.requests.is_empty());
-    assert!(h.done[0].is_ok(), "{:?}", h.done);
+fn a_named_leg_bingx_cannot_find_may_still_be_open_at_any_age() {
+    for (update, code) in [(20_000, 109421), (SETTLED, 109421), (SETTLED, 80016)] {
+        let mut h = harness(vec![linked('s')]);
+        cancel(&mut h, &[ENTRY]);
+        h.reply(&order_reply(
+            &entry_row("CANCELLED", "0.0000", update).replace("eb\"", "es\""),
+        ));
+        h.reply(&format!(r#"{{"code":{code},"msg":"order not exist"}}"#));
+        assert!(h.requests.is_empty());
+        let message = failure(&h);
+        assert!(
+            message.contains(&format!(
+                "stop-loss of cancelled entry {ENTRY} may still be open"
+            )),
+            "{update} {code}: {message}"
+        );
+    }
 }
 
 #[test]
@@ -496,4 +481,45 @@ fn an_engine_sealed_leg_cancel_still_names_every_leg_and_skipped_cancel() {
         "{}",
         error.message
     );
+}
+
+/// Lead, after e2c76997: a cancel reply without `clientOrderId`, for an entry
+/// the store never knew an ID for, can't rule out a link: its legs are named.
+#[test]
+fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
+    let id_less = || Order {
+        client_order_id: None,
+        ..order()
+    };
+    let mut h = harness(vec![id_less()]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED)
+            .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), ""),
+    ));
+    assert!(h.requests.is_empty());
+    let message = failure(&h);
+    assert!(
+        message.contains(&format!("Entry {ENTRY} was cancelled"))
+            && message.contains("may still be open")
+            && message.contains("didn’t report its client ID"),
+        "{message}"
+    );
+
+    // A plain client ID in the reply rules the link out.
+    let mut h = harness(vec![id_less()]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace(&format!("{STEM}eb"), "plain"),
+    ));
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+
+    // So does a client ID the store already holds.
+    let mut h = harness(vec![order()]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED)
+            .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), ""),
+    ));
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
 }

@@ -1412,7 +1412,7 @@ impl Trading {
             },
             Ok(_),
         ) = (&request.call, &result)
-            && let Some(note) = cascade::missed_link(response.body, ids)
+            && let Some(note) = cascade::missed_link(cx.store, &self.links, response.body, ids)
         {
             run.job.missed.push(note);
         }

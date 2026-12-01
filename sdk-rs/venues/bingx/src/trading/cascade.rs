@@ -8,13 +8,6 @@ use super::*;
 pub(super) const LINK_PREFIX: &str = "tslk";
 /// `tslk` and 32 lowercase hex digits.
 const STEM_LEN: usize = 36;
-/// Each write has one 20 s call bound, and a leg follows its entry directly
-/// (`format`). The entry's own call counts too: its reply may take the whole bound.
-const WRITE_MS: f64 = 20_000.0;
-/// BingX refuses a request signed more than 5 s before it arrives.
-const RECV_WINDOW_MS: f64 = 5_000.0;
-/// Margin for the signing clock's offset from BingX's.
-const CLOCK_MARGIN_MS: f64 = 30_000.0;
 /// Terminal text is budgeted (about 4 KB); past this the entries are listed instead.
 const NOTE_BUDGET: usize = 3_500;
 
@@ -140,8 +133,6 @@ struct Linked {
     side: &'static str,
     sent: bool,
     state: State,
-    /// Past the window in which a leg placement could still land.
-    settled: bool,
     /// Legs whose read or cancel is outstanding, with their native ID once read.
     owed: Vec<(OrderType, Option<String>)>,
 }
@@ -212,7 +203,6 @@ pub(super) fn attach(cx: &Cx<'_, Pending>, links: &Links, job: &mut Job, ids: &[
             side: side(order.side),
             sent: false,
             state: State::Cancelling,
-            settled: false,
             owed: Vec::new(),
         });
     }
@@ -250,10 +240,6 @@ struct Row<'a> {
     client_order_id: Cow<'a, str>,
     #[serde(default, borrow)]
     reduce_only: Option<Flag<'a>>,
-    #[serde(default, borrow)]
-    time: Option<Number<'a>>,
-    #[serde(default, borrow)]
-    update_time: Option<Number<'a>>,
 }
 impl Row<'_> {
     fn id(&self) -> String {
@@ -273,14 +259,6 @@ impl Row<'_> {
             Some(Flag::Bool(value)) => *value,
             Some(Flag::Text(text)) => text.eq_ignore_ascii_case("true"),
             None => false,
-        }
-    }
-    /// Both times are BingX's own clock, so no client clock enters the age.
-    fn settled(&self, legs: usize) -> bool {
-        let window = (legs as f64 + 1.0) * WRITE_MS + RECV_WINDOW_MS + CLOCK_MARGIN_MS;
-        match (&self.time, &self.update_time) {
-            (Some(created), Some(updated)) => updated.value() - created.value() > window,
-            _ => false,
         }
     }
 }
@@ -376,7 +354,6 @@ impl Cascade {
         if !row.cancelled() {
             return Err(format!("its status is {}", row.status));
         }
-        entry.settled = row.settled(entry.legs.len());
         for &kind in entry.legs {
             entry.owed.push((kind, None));
             steps.push(read_step(entry, Link::Leg(index, kind)));
@@ -481,13 +458,9 @@ impl Cascade {
                 let expected = leg_id(&entry.stem, kind);
                 let live = parsed.and_then(|reply| {
                     if absent(&reply) {
-                        // The entry names this leg: on a recent entry its placement
-                        // may still be in flight; on an older one it was never placed.
-                        return if entry.settled {
-                            Ok(None)
-                        } else {
-                            Err("BingX has no record of it yet".to_owned())
-                        };
+                        // The entry names this leg, so it was placed or may still be in
+                        // flight. Unconfirmed live, an absence never proves it gone.
+                        return Err("BingX has no record of it".to_owned());
                     }
                     if reply.code != 0 {
                         return Err(format!("BingX {}: {}", reply.code, reply.msg));
@@ -641,19 +614,36 @@ fn skipped_note(steps: &[&Step], cause: &str) -> Option<String> {
 }
 /// A cancelled entry the store never knew was linked: its reply names the link,
 /// but the command can't follow it, so the legs are named as possibly open.
-pub(super) fn missed_link(body: &str, ids: &[String]) -> Option<String> {
+/// A reply without the client ID can't rule out a link either: an entry the
+/// store never knew an ID for fails closed, as before this cascade existed.
+pub(super) fn missed_link(
+    store: &safe_cex_engine::Store,
+    links: &Links,
+    body: &str,
+    ids: &[String],
+) -> Option<String> {
     let reply = serde_json::from_str::<Reply<'_>>(body).ok()?;
     let row = row(reply.data)?;
     let [id] = ids else { return None };
-    (row.id() == *id
-        && entry_link(Some(&row.client_order_id)).is_some()
-        && row.cancelled()
-        && row.filled() == Some(0.0))
-    .then(|| {
-        format!(
-            "Entry {id} was cancelled, but any stop-loss or take-profit placed with it may still be open: BingX hadn’t reported its link yet. Check your open orders and cancel them if you no longer want them"
-        )
-    })
+    if row.id() != *id || !row.cancelled() || row.filled() != Some(0.0) {
+        return None;
+    }
+    let reason = if entry_link(Some(&row.client_order_id)).is_some() {
+        "BingX hadn’t reported its link yet"
+    } else if row.client_order_id.is_empty()
+        && store.order(id).is_some_and(|order| {
+            matches!(order.kind, OrderType::Limit | OrderType::Market)
+                && order.client_order_id.is_none()
+                && links.get(id).is_none()
+        })
+    {
+        "BingX didn’t report its client ID"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "Entry {id} was cancelled, but any stop-loss or take-profit placed with it may still be open: {reason}. Check your open orders and cancel them if you no longer want them"
+    ))
 }
 
 /// The engine seals a 408/5xx itself, with no later venue callback.

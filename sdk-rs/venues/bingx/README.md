@@ -139,8 +139,9 @@ so an order update or snapshot row that omits the optional field keeps the
 known one, and this client also remembers the links it placed (the last 256),
 so a row that arrived without its client ID still cascades. A row that has never
 carried its ID can't be followed: when its cancel reply then shows a linked
-entry cancelled unfilled, the command fails naming that entry's legs as "may
-still be open".
+entry cancelled unfilled, or carries no client ID at all, the command fails
+naming that entry's legs as "may still be open". Only a client ID that rules the
+link out lets it succeed.
 
 Legs come from BingX, not the store, so a cancel from any client (web,
 mobile/hosted, CLI) finds them, including before the stream delivers their rows.
@@ -151,15 +152,11 @@ Nothing is left open silently. Each of these ends the command naming the entry
 or leg that "may still be open":
 - a refused leg cancel, naming the leg's order ID and BingX's reply;
 - an entry not proven cancelled unfilled, or a failed read-back;
-- a named leg BingX has no record of on an entry younger than its bound, since its
-  placement may still be in flight. The bound is `20 s × (legs + 1) + 5 s + 30 s`:
-  the entry's reply and each leg write take at most one 20 s call (a held request
-  may be re-signed up to that deadline), each leg follows its entry directly, BingX
-  refuses a request signed more than 5 s earlier, and 30 s covers the signing
-  clock's offset. As on OKX, a leg write that already timed out and lands later was
-  reported Unknown by its placement.
-  The age is the entry row's `updateTime − time`, both BingX's clock. On an older
-  entry the leg was never placed;
+- a named leg BingX has no record of (80016, 109421), at any entry age: the
+  entry names it, so it was placed or its placement may still be in flight, and
+  until a live check confirms that Query Order by `clientOrderId` finds an
+  untriggered TRIGGER_MARKET order, an absence never proves it gone. A leg whose
+  placement was refused is therefore also named, once more, on its entry's cancel;
 - a leg row that fails the checks above, or in an unknown state;
 - a lost read, or a lost or engine-sealed leg cancel, which keeps its Unknown
   outcome.
@@ -189,10 +186,6 @@ gets 80016/109421 with no row to read the link from, so the command succeeds and
 does not name the legs. The other client's cancel left them open, as it would
 without this change. Warning on every already-gone ID-less cancel, or reading
 each one back serially, was tried and dropped: both change ordinary cancels.
-
-Absence on an older entry is read as "never placed". That rests on BingX's
-Query Order by `clientOrderId` finding an untriggered TRIGGER_MARKET order,
-which the live rerun must confirm.
 
 **Live check: not yet run.** No team BingX key is available (KYB pending), so this
 ships on fixture tests built from BingX's published Cancel Order and Query Order
