@@ -311,12 +311,17 @@ impl CancelReport {
     }
     /// Diagnostics a terminal failure must still carry, drained once.
     fn notes(&mut self) -> Vec<String> {
+        let notes = self.pending_notes();
+        self.left.clear();
+        self.unconfirmed.clear();
+        notes
+    }
+    fn pending_notes(&self) -> Vec<String> {
         let mut notes = Vec::new();
         if !self.left.is_empty() {
             notes.push(format!("OKX left open: {}", self.left.join_with("; ")));
         }
-        notes.append(&mut self.unconfirmed);
-        self.left.clear();
+        notes.extend(self.unconfirmed.iter().cloned());
         notes
     }
     /// The terminal refusal when any target was definitively refused.
@@ -3182,13 +3187,22 @@ impl Okx {
         request: &Request,
         evidence: &mut safe_cex_engine::request_context::UnprovenEvidence,
     ) {
-        if let Some(writes) = self
-            .trading
-            .jobs
-            .get(&request.command)
-            .and_then(|job| job.writes.as_ref())
-        {
+        let Some(job) = self.trading.jobs.get(&request.command) else {
+            return;
+        };
+        if let Some(writes) = job.writes.as_ref() {
             evidence.write_plan(writes);
+        }
+        // The engine seals this terminal itself: it still names every leg the
+        // cascade left unresolved or unchecked (TEAL-19).
+        let notes: Vec<_> = job
+            .cancel_report
+            .pending_notes()
+            .into_iter()
+            .chain(cascade_notes(job))
+            .collect();
+        if !notes.is_empty() {
+            evidence.note(&notes.join_with(". "));
         }
     }
 
@@ -3583,6 +3597,9 @@ fn write_count(writes: usize) -> Option<String> {
 const TOO_MANY_BRACKETS: &str = "Too many orders with a stop-loss or take-profit in one placement on OKX. Place them in smaller groups.";
 /// Each write takes at most two 20 s attempts; one more bounds the entry's own.
 const WRITE_BOUND_MS: f64 = 40_000.0;
+/// OKX refuses a request timestamp more than 30 s from its own clock, so a
+/// cancelling client's age reading of an entry is off by no more than this.
+const CLOCK_TOLERANCE_MS: f64 = 30_000.0;
 /// The entry's last character names the legs it was placed with.
 fn entry_mark(legs: &[OrderType]) -> char {
     match legs {
@@ -3626,7 +3643,11 @@ fn entry_link(client: Option<&str>) -> Option<(&str, &'static [OrderType], f64)>
         b'B' => &[OrderType::StopLoss, OrderType::TakeProfit],
         _ => return None,
     };
-    Some((&id[..31], legs, (writes as f64 + 1.0) * WRITE_BOUND_MS))
+    Some((
+        &id[..31],
+        legs,
+        (writes as f64 + 1.0) * WRITE_BOUND_MS + CLOCK_TOLERANCE_MS,
+    ))
 }
 fn trailing_step(symbol: &str, payload: &TrailingOrder) -> Result<Step, String> {
     let mut write = step("/api/v5/trade/order-algo", payload, 1, true)?;

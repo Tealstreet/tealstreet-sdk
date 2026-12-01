@@ -746,3 +746,31 @@ fn a_bracket_placed_under_another_broker_code_still_cascades() {
         request(&out).url
     );
 }
+
+#[test]
+fn an_engine_sealed_leg_cancel_still_names_every_leg() {
+    let mut e = bracket(0.);
+    let out = cancel(&mut e, &["1"]);
+    let out = ok_cancel(&mut e, &out, 6.);
+    let out = entry_state(&mut e, &out, "canceled", "0");
+    let out = leg_read(&mut e, &out, 's', Some("2"), 6.);
+    let write = request(&out).clone();
+    e.handle(
+        7.,
+        Event::HttpResponse {
+            request: write.id,
+            response: safe_cex_engine::Response {
+                status: 503,
+                headers: "",
+                body: "Service Unavailable",
+            },
+        },
+    );
+    let out = prepared(&mut e, 7.);
+    let message = failed(&out).expect("a visible failure");
+    assert!(
+        message.contains("stop-loss of cancelled entry 1")
+            && message.contains("take-profit of cancelled entry 1"),
+        "{message}"
+    );
+}

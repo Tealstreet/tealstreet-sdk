@@ -238,12 +238,14 @@ silently. Each of these ends the command naming what may stay open:
 - a refused leg cancel;
 - an entry not confirmed cancelled, or a failed read;
 - a named leg OKX has no record of (`51603`) on an entry younger than its own
-  bound, `(count + 1) × 40 s`, since its placement may still be in flight.
-  Each write takes at most two 20 s attempts, and the extra write covers the
-  entry's own call and clock error inside OKX's request-time tolerance. On an
-  older entry the leg was never placed;
+  bound, `(count + 1) × 40 s + 30 s`, since its placement may still be in
+  flight. Each write takes at most two 20 s attempts and the extra write covers
+  the entry's own call. The 30 s is OKX's request-time tolerance, which bounds
+  the cancelling client's clock error. On an older entry the leg was never
+  placed;
 - a leg row that fails the checks above;
-- a lost leg cancel, which also keeps its Unknown outcome.
+- a lost leg cancel, or one the engine seals itself on a 408/5xx reply, which
+  also keeps its Unknown outcome.
 
 Every terminal path also carries the earlier unresolved legs and every cascade
 call left unsent.
