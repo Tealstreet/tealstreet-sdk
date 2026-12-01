@@ -208,6 +208,27 @@ describe('MarginModeCommand', () => {
       expect(ex.changeMarginType).not.toHaveBeenCalled();
     });
 
+    it('refuses cross on a cross-only venue while the position is still isolated', async () => {
+      const ex = makeExchange({ name: 'woo', positions: [pos({ marginType: MarginType.Isolated })] });
+      const r = await cmd.execute(ctx(['marginmode', 'cross'], ex));
+      expect(r.success).toBe(false);
+      expect(r.error).toBe(
+        'BTCUSDT is on isolated margin, and WOO X cannot switch it through the API. Nothing was changed.',
+      );
+      expect(ex.changeMarginType).not.toHaveBeenCalled();
+    });
+
+    it('says there is nothing to switch on a single-mode venue already in that mode', async () => {
+      const adapter = makeAdapter();
+      const ex = makeExchange({ name: 'woo', positions: [pos({ marginType: MarginType.Cross })] });
+      const r = await cmd.execute(ctx(['marginmode', 'cross'], ex, adapter));
+      expect(r.success).toBe(true);
+      expect(adapter.printInfo).toHaveBeenCalledWith(
+        'BTCUSDT: WOO X supports only cross margin, so there is nothing to switch.',
+      );
+      expect(ex.changeMarginType).not.toHaveBeenCalled();
+    });
+
     it('refuses when the exchange has no margin-mode setter', async () => {
       const ex = makeExchange();
       delete (ex as { changeMarginType?: unknown }).changeMarginType;

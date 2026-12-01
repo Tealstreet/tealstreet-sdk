@@ -68,6 +68,21 @@ export class MarginModeCommand extends TradingBaseCommand {
         `${metadata.prettyName} does not support ${mode} margin (supported: ${metadata.marginTypes.join(', ')}). Nothing was changed.`,
       );
     }
+    // A single-mode venue's engine settles the switch locally with no request (WOO
+    // cross), which would report success over a position still held in the other mode.
+    if (metadata?.marginTypes.length === 1) {
+      const current = this.knownMarginType(exchange, symbol);
+      if (current && current !== mode) {
+        return this.error(
+          `${symbol} is on ${current} margin, and ${metadata.prettyName} cannot switch it through the API. Nothing was changed.`,
+        );
+      }
+      this.printInfo(
+        ctx,
+        `${symbol}: ${metadata.prettyName} supports only ${mode} margin, so there is nothing to switch.`,
+      );
+      return this.success();
+    }
     if (!exchange.changeMarginType) {
       return this.error(`${exchange.name} does not support switching margin mode. Nothing was changed.`);
     }
@@ -98,8 +113,7 @@ export class MarginModeCommand extends TradingBaseCommand {
     exchange: NonNullable<CommandContext['exchange']>,
     symbol: string,
   ): Promise<CommandResult> {
-    const position = (exchange.store?.positions ?? []).find((p) => p.symbol === symbol && p.contracts !== 0);
-    let marginType = position?.marginType ?? exchange.store?.fetchedLeverage?.[symbol]?.marginType;
+    let marginType = this.knownMarginType(exchange, symbol);
     if (!marginType && exchange.fetchLeverageForSymbol) {
       try {
         marginType = (await exchange.fetchLeverageForSymbol(symbol))?.marginType;
@@ -113,5 +127,10 @@ export class MarginModeCommand extends TradingBaseCommand {
     }
     this.printInfo(ctx, `${symbol}: ${marginType}`);
     return this.success();
+  }
+
+  private knownMarginType(exchange: NonNullable<CommandContext['exchange']>, symbol: string): MarginType | undefined {
+    const position = (exchange.store?.positions ?? []).find((p) => p.symbol === symbol && p.contracts !== 0);
+    return position?.marginType ?? exchange.store?.fetchedLeverage?.[symbol]?.marginType;
   }
 }

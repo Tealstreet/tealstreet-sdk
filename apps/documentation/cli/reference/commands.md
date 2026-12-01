@@ -414,7 +414,10 @@ rather than guessing.
 A switch is a write, so it is skipped in simulation mode and recorded by
 `audit`. It is refused before anything is sent when the venue does not offer
 that mode (for example `isolated` on Paradex or OKX), or when the symbol is a
-spot market, which has no margin mode. Otherwise the venue
+spot market, which has no margin mode. On a venue that offers only one mode
+(OKX, WOO X, Paradex), asking for that mode sends nothing: the CLI says there
+is nothing to switch, or refuses if the symbol is still reported in the other
+mode. Otherwise the venue
 decides, and a refusal is printed with the venue's reason. Common reasons:
 
 - **An open position or order on the symbol.** Binance, Bybit and Lighter,
