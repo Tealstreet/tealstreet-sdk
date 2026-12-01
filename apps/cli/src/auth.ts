@@ -43,6 +43,16 @@ function generateState(): string {
   return crypto.randomBytes(16).toString('hex');
 }
 
+/** The callback page shows the `error` query parameter, which anyone can set. */
+export function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+}
+
+/** The same `error` is printed to the terminal, so control characters must not reach it. */
+export function stripControlChars(text: string): string {
+  return text.replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
+}
+
 /**
  * Start local HTTP server to receive OAuth callback from web app
  */
@@ -73,13 +83,13 @@ function startCallbackServer(expectedState: string): Promise<CallbackResult> {
             <html>
               <body style="font-family: system-ui; padding: 40px; text-align: center;">
                 <h1 style="color: #ef4444;">Authentication Failed</h1>
-                <p>${error}</p>
+                <p>${escapeHtml(error)}</p>
                 <p>You can close this window.</p>
               </body>
             </html>
           `);
           server.close();
-          settle(() => reject(new Error(error)));
+          settle(() => reject(new Error(stripControlChars(error))));
           return;
         }
 

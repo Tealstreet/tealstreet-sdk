@@ -68,6 +68,11 @@ captured validation refusals leave the order unchanged. A GTC price that may exe
 cancel-then-replace; a post-only one, or an ALO row of unknown intent after a reload, is
 refused `notSent`, never switched to GTC. See `sdk-rs/venues/hyperliquid/README.md` "Native limit amends".
 
+BingX swap LIMIT price moves use `cancelReplace`, which has no mode that keeps the original
+when the new order is refused. Quantity bounds and `tradeMinUSDT` are refused `notSent` first;
+a reply that cancelled without a replacement says so, and other backend refusals say the order
+may have been cancelled and end Unknown, so the orders are re-read (TEAL-32). See `sdk-rs/venues/bingx/README.md`.
+
 A refused Bitget Classic `modify-order` falls back to cancel-then-place only on 40922 (not a
 `live` limit) over a fill the store already holds; every other refusal leaves the order untouched. Every limit amend first checks
 the published `buy/sellLimitPriceRatio` band (TEAL-31). See `sdk-rs/venues/bitget/README.md`.

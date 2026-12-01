@@ -1745,6 +1745,8 @@ impl Venue for BinanceFutures {
                             state.book.clear();
                             state.sync = Sync::Idle;
                         }
+                        // A new socket may restart the venue's update-id sequence.
+                        self.quote_update_ids.clear();
                     }
                     Channel::Private => self.on_private_open(cx),
                     Channel::Market | Channel::SpotTicker(_) => {}

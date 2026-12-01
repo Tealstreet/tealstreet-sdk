@@ -460,10 +460,18 @@ impl Hyperliquid {
             return Some(error);
         }
         if p.grouping.is_none() {
-            error.message = format!(
-                "Your {} stop was removed and its replacement was declined: {}. Add a new stop.",
-                p.before.symbol, error.message
-            );
+            // A terminal-miss cancel cannot say whether the stop triggered (TEAL-58).
+            error.message = if job.cancel_missed {
+                format!(
+                    "Your {} stop was already closed (filled or cancelled) and its replacement was declined: {}. Check your position and add a new stop if it is still open.",
+                    p.before.symbol, error.message
+                )
+            } else {
+                format!(
+                    "Your {} stop was removed and its replacement was declined: {}. Add a new stop.",
+                    p.before.symbol, error.message
+                )
+            };
             error.protection = Some(Protection::Unprotected);
             return Some(error);
         }

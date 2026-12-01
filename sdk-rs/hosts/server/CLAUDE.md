@@ -475,7 +475,8 @@ before the venue. A numeric WOO ID needs NX router and SDK outbox outcome checks
 to accept it before the box emits one. The router UUID/fingerprint ledger
 remains primary dedupe in every case. Backpack and GRVT also omit the caller ID: their numeric fields cannot carry
 the UUID losslessly. HyroTrader omits it because the native codec supports no
-caller IDs. Those native validators are unchanged; explicit unsupported caller
+caller IDs. Bitrue omits it because its adapter caps caller IDs at 31 characters,
+below both lossless forms. Those native validators are unchanged; explicit unsupported caller
 IDs still refuse. Bybit protection also omits its unsupported caller ID and
 reports null, as do orders whose adapter refuses a caller ID by shape
 (`trigger_refuses_caller_id`: BloFin, Phemex, OKX, Bitget, KuCoin, Bitunix, ApeX Omni,
@@ -610,7 +611,13 @@ record per device, marked held every 60 s while it holds), until that device
 proves it; one device's proof never cancels another's. Only a Pong echoing a
 keepalive Ping written after the frame proves it (`out::Delivery`); no other
 inbound frame does. `Joined` carries the joining socket's own outbox and queue, so
-a replay reaches the joiner, not whoever signs. Debts not held by a named device are
+a replay reaches the joiner, not whoever signs. A same-socket re-init under
+another `instanceId` (each NX reload, or a bare COSIGNED resume named by its init)
+sends `Joined` with `replaces`, moving the socket out of only that record: another
+label joining the same socket moves nothing. A record left with no socket was
+replaced, not gone, so it is dropped with no bare departure or cap overflow, and
+later ends are not owed to it. Its debts and earlier sends, proved through the
+socket's own `Delivery`, are unchanged (#3864). Debts not held by a named device are
 kept apart (the invariant is spelled out at `algos::Unheard`). Nobody holding the
 account, with no bare client gone recently, leaves one any joiner may take and
 then settle by its own proof. Bare clients (no `instanceId`) cannot be told apart,

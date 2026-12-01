@@ -7,7 +7,7 @@ use safe_cex_engine::book::Book;
 use safe_cex_engine::model::{InstrumentClassification, Limits, Market, MinMax, Precision, Ticker};
 use safe_cex_engine::{Command, Cx, HttpRequest, Response, SocketId, TimerId, Venue};
 use safe_cex_exchange_server::accounts::PlacedSymbols;
-use safe_cex_exchange_server::algos::{self, AlgoInput};
+use safe_cex_exchange_server::algos::{self, AlgoInput, Reinit};
 use safe_cex_exchange_server::audit::Who;
 use safe_cex_exchange_server::out::{Delivery, Out};
 use safe_cex_native::{Events, Host, HostEvent, ServerConfig, Transport};
@@ -339,7 +339,20 @@ impl Algos {
         self.join_as(socket, None);
     }
 
+    /// `socket` re-inits the account as `device`, replacing registration `from`
+    /// (`None`: it was bare), as an NX reload or a named COSIGNED resume does.
+    fn reinit(&self, socket: u64, from: Option<&str>, device: &str) {
+        let replaces = Some(Reinit {
+            previous: from.map(Arc::from),
+        });
+        self.send_joined(socket, Some(device.into()), replaces);
+    }
+
     fn join_as(&self, socket: u64, device: Option<Arc<str>>) {
+        self.send_joined(socket, device, None);
+    }
+
+    fn send_joined(&self, socket: u64, device: Option<Arc<str>>, replaces: Option<Reinit>) {
         {
             let mut live = self.live.lock().unwrap();
             live.retain(|held| *held != socket);
@@ -369,6 +382,7 @@ impl Algos {
             .send(AlgoInput::Joined {
                 socket,
                 device,
+                replaces,
                 outbox,
                 delivery,
             })
@@ -1774,6 +1788,139 @@ async fn a_bare_rejoin_does_not_consume_another_bare_clients_departure() {
                 "{:?}",
                 algos.sockets.sent
             );
+        })
+        .await;
+}
+
+/// Review B @ed54d3ec probe (loss): an end the tab heard live as tab1 just before an
+/// NX reload re-inits its socket as tab2 still reaches tab2 and the sleeping phone.
+#[tokio::test]
+async fn review_b_an_end_heard_just_before_a_reload_still_reaches_tab2_and_the_phone() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (phone, _) = algos.socket();
+            algos.join(phone, "phone");
+            algos.leave(phone);
+            let (shared, shared_delivery) = algos.socket();
+            algos.join(shared, "tab1");
+            algos.chase_ended(|_| {}).await;
+            assert_eq!(algos.sockets.ends(shared), 1, "heard live as tab1");
+            algos.reinit(shared, Some("tab1"), "tab2"); // the reload, before any Pong
+            algos.settle().await;
+            assert_eq!(
+                algos.sockets.ends(shared),
+                2,
+                "replayed to tab2 on the same socket"
+            );
+            pong(&shared_delivery);
+            let (woken, _) = algos.socket();
+            algos.join(woken, "phone");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(woken), 1, "{:?}", algos.sockets.sent);
+        })
+        .await;
+}
+
+/// Review B @ed54d3ec probe (loss): after a reload moves the socket to tab2, tab2's
+/// Pong never settles the sleeping phone's debt.
+#[tokio::test]
+async fn review_b_after_a_reload_tab2s_proof_leaves_the_phone_owed() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (phone, _) = algos.socket();
+            algos.join(phone, "phone");
+            algos.leave(phone);
+            let (shared, shared_delivery) = algos.socket();
+            algos.join(shared, "tab1");
+            algos.reinit(shared, Some("tab1"), "tab2");
+            algos.chase_ended(|_| {}).await;
+            assert_eq!(algos.sockets.ends(shared), 1);
+            pong(&shared_delivery);
+            let (woken, _) = algos.socket();
+            algos.join(woken, "phone");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(woken), 1, "{:?}", algos.sockets.sent);
+        })
+        .await;
+}
+
+/// Review B @ed54d3ec probe (COSIGNED resume): the resumed socket joins bare, then
+/// its identical re-init names the phone. Its Pong proves the phone, so the phone's
+/// next socket is not replayed the end again.
+#[tokio::test]
+async fn review_b_a_cosigned_resume_named_by_its_reinit_is_proved_by_its_pong() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (tab, tab_delivery) = algos.socket();
+            algos.join(tab, "tab");
+            let (asleep, _) = algos.socket();
+            algos.join(asleep, "phone");
+            algos.chase_ended(|algos| algos.leave(asleep)).await;
+            pong(&tab_delivery);
+            let (resumed, resumed_delivery) = algos.socket();
+            algos.join_bare(resumed);
+            algos.reinit(resumed, None, "phone");
+            algos.settle().await;
+            assert!(algos.sockets.ends(resumed) >= 1, "{:?}", algos.sockets.sent);
+            pong(&resumed_delivery);
+            algos.leave(resumed);
+            let (again, _) = algos.socket();
+            algos.join(again, "phone");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(again), 0, "{:?}", algos.sockets.sent);
+        })
+        .await;
+}
+
+/// Review B @ed54d3ec (duplicate): a COSIGNED resume's bare record, emptied when its
+/// re-init names the phone, is counted as a bare client leaving. Every end in the next
+/// 30 min is then held to expiry, so a fresh tab is replayed one every device proved.
+#[tokio::test]
+async fn review_b_a_named_cosigned_resume_is_not_a_bare_departure() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (resumed, resumed_delivery) = algos.socket();
+            algos.join_bare(resumed);
+            algos.reinit(resumed, None, "phone");
+            algos.settle().await;
+            algos.chase_ended(|_| {}).await;
+            assert_eq!(algos.sockets.ends(resumed), 1, "the phone heard it live");
+            pong(&resumed_delivery);
+            let (fresh, _) = algos.socket();
+            algos.join(fresh, "fresh-tab");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(fresh), 0, "{:?}", algos.sockets.sent);
+        })
+        .await;
+}
+
+/// Review B @ed54d3ec (duplicate): after an NX reload the retired tab1 keeps a
+/// socketless record for 30 min, owed every end it can never prove, so an end tab2
+/// proved is replayed to a fresh tab. Before #3868 tab1's own proof settled it.
+#[tokio::test]
+async fn review_b_a_reloaded_registration_is_not_owed_ends_after_its_socket_moved() {
+    LocalSet::new()
+        .run_until(async {
+            let mut algos = Algos::start().await;
+            algos.leave(1);
+            let (shared, shared_delivery) = algos.socket();
+            algos.join(shared, "tab1");
+            algos.reinit(shared, Some("tab1"), "tab2");
+            algos.chase_ended(|_| {}).await;
+            assert_eq!(algos.sockets.ends(shared), 1);
+            pong(&shared_delivery);
+            let (fresh, _) = algos.socket();
+            algos.join(fresh, "fresh-tab");
+            algos.settle().await;
+            assert_eq!(algos.sockets.ends(fresh), 0, "{:?}", algos.sockets.sent);
         })
         .await;
 }
