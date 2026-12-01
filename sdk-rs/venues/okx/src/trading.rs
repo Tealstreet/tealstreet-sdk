@@ -1,6 +1,7 @@
 //! Each command is one Preflight and one streamed serial Plan: ordered,
 //! non-retried writes, each call bounded on its own.
 use crate::{Okx, Pending, sign, wire};
+use safe_cex_engine::bracket_link::{self, Layout, entry_mark, leg_mark, leg_name};
 use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Released, Row, SatisfiedIntent, Verdict,
     WriteFact,
@@ -264,30 +265,9 @@ impl Cascade {
 }
 /// Terminal text is budgeted (about 4 KB): past that, every linked entry this
 /// cancel covered is named compactly instead, so none drops off the end.
-const NOTE_BUDGET: usize = 3_500;
-/// Without a cascade the detail is the plain cancel report, kept as before.
 fn bounded_notes(cascade: &[Cascade], notes: Vec<String>) -> String {
-    let detailed = notes.join_with(". ");
-    if detailed.len() <= NOTE_BUDGET || cascade.is_empty() {
-        return detailed;
-    }
-    let mut text = "OKX couldn’t confirm every order this cancel covered was cancelled, \
-        including the stop-loss and take-profit of its entries. Check your open orders, \
-        including the stop-loss and take-profit of entries"
-        .to_owned();
-    let mut listed = 0;
-    for cascade in cascade {
-        if text.len() + cascade.entry.len() + 24 > NOTE_BUDGET {
-            break;
-        }
-        text.push_str(if listed == 0 { " " } else { ", " });
-        text.push_str(&cascade.entry);
-        listed += 1;
-    }
-    if listed < cascade.len() {
-        text.push_str(&format!(" and {} more", cascade.len() - listed));
-    }
-    text
+    let entries: Vec<&str> = cascade.iter().map(|c| c.entry.as_str()).collect();
+    bracket_link::bounded_notes("OKX", &entries, notes)
 }
 /// What every cascade call this job still owes leaves unknown, by name.
 fn cascade_notes(job: &Job) -> Vec<String> {
@@ -949,7 +929,7 @@ impl Okx {
                 if id.is_empty()
                     || id.len() > 32
                     || !id.bytes().all(|c| c.is_ascii_alphanumeric())
-                    || reserved_link_id(id)
+                    || LINK.reserved(id)
                     || !seen.insert(id)
                 {
                     return Err(format!("Invalid or duplicated OKX client order ID {id}"));
@@ -1014,7 +994,7 @@ impl Okx {
             // A single-lot entry shares its client ID stem with its legs, so its
             // cancel can find them from any client (TEAL-19).
             let link = (bracket && count == 1)
-                .then(|| bracket_link(cx, self.broker_tag()))
+                .then(|| link_stem(cx, self.broker_tag()))
                 .transpose()?;
             if let (Some(link), Some(entry)) = (&link, regular.last_mut()) {
                 let legs: Vec<_> = [
@@ -1097,17 +1077,14 @@ impl Okx {
         regular: &mut [OrderPayload],
         algos: &mut [AlgoWrite],
     ) -> Result<(), String> {
-        let at = LINK_COUNT_AT;
         let batches = regular.len().div_ceil(20);
         for (row, entry) in regular.iter_mut().enumerate() {
             // Still unsealed: the count after the tag is the `00` placeholder.
             let Some(stem) = entry
                 .cl_ord_id
                 .as_deref()
-                .filter(|id| {
-                    id.len() == 32 && id.get(LINK_TAG_AT..LINK_COUNT_AT + 2) == Some("LK00")
-                })
-                .map(|id| id[..31].to_owned())
+                .filter(|id| id.len() == LINK.len && LINK.unsealed(id))
+                .map(|id| id[..LINK.len - 1].to_owned())
             else {
                 continue;
             };
@@ -1115,11 +1092,10 @@ impl Okx {
                 matches!(write, AlgoWrite::Place(leg)
                     if leg.algo_cl_ord_id.as_deref().is_some_and(|id| id.starts_with(&stem)))
             };
-            let digit = algos
+            let writes = algos
                 .iter()
                 .rposition(legs)
                 .map(|last| batches - row / 20 + last)
-                .and_then(write_count)
                 .ok_or(TOO_MANY_BRACKETS)?;
             for write in algos.iter_mut() {
                 let AlgoWrite::Place(leg) = write else {
@@ -1132,10 +1108,10 @@ impl Okx {
                 else {
                     continue;
                 };
-                id.replace_range(at..at + 2, &digit);
+                LINK.seal(id, writes).ok_or(TOO_MANY_BRACKETS)?;
             }
             let id = entry.cl_ord_id.as_mut().expect("linked entry");
-            id.replace_range(at..at + 2, &digit);
+            LINK.seal(id, writes).ok_or(TOO_MANY_BRACKETS)?;
         }
         Ok(())
     }
@@ -3579,8 +3555,8 @@ fn lookup_job(
 fn generated_order_id(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
     safe_cex_crypto::uuid::uuid_with_entropy(|bytes| cx.fill_entropy(bytes)).map(|id| {
         let mut id: String = format!("{broker}{id}").chars().take(32).collect();
-        if reserved_link_id(&id) {
-            id.replace_range(LINK_TAG_AT..=LINK_TAG_AT, "x");
+        if LINK.reserved(&id) {
+            id.replace_range(LINK.tag_at()..=LINK.tag_at(), "x");
         }
         id
     })
@@ -3588,93 +3564,33 @@ fn generated_order_id(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, Stri
 /// A bracket's client ID stem: the broker code, random characters, `LK` and the
 /// write count, one short of OKX's 32 so each order appends its own mark. The
 /// tag sits at a fixed offset, so any broker code reads the same link.
-fn bracket_link(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
-    let wanted = LINK_TAG_AT
-        .checked_sub(broker.len())
-        .filter(|n| *n >= 8)
-        .ok_or("OKX broker code leaves no room for a bracket link")?;
-    let mut stem = String::new();
-    while stem.len() < wanted {
-        stem.push_str(&safe_cex_crypto::uuid::uuid_with_entropy(|bytes| {
+fn link_stem(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
+    let mut random = String::new();
+    while random.len() < LINK.len {
+        random.push_str(&safe_cex_crypto::uuid::uuid_with_entropy(|bytes| {
             cx.fill_entropy(bytes)
         })?);
     }
-    stem.truncate(wanted);
     // The write count is sealed once the Plan's order is known.
-    Ok(format!("{broker}{stem}{LINK_TAG}00"))
+    LINK.unsealed_stem(broker, &random)
+        .ok_or_else(|| "OKX broker code leaves no room for a bracket link".to_owned())
 }
 /// Marks every bracket link at a fixed offset of a 32-character ID, whatever its
 /// broker code. New plain IDs never carry it; an older one matches it, with a
 /// valid count and mark, about once in 80,000.
-const LINK_TAG: &str = "LK";
-const LINK_TAG_AT: usize = 27;
-const LINK_COUNT_AT: usize = LINK_TAG_AT + LINK_TAG.len();
-/// The link's two-digit write count, in base 62: how many writes can follow
-/// the entry's batch up to its last leg (1–3,843).
-const COUNT_DIGITS: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-fn write_count(writes: usize) -> Option<String> {
-    let digits = COUNT_DIGITS.as_bytes();
-    (1..digits.len() * digits.len()).contains(&writes).then(|| {
-        [digits[writes / digits.len()], digits[writes % digits.len()]]
-            .iter()
-            .map(|d| char::from(*d))
-            .collect()
-    })
-}
+const LINK: Layout = Layout { len: 32 };
 const TOO_MANY_BRACKETS: &str = "Too many orders with a stop-loss or take-profit in one placement on OKX. Place them in smaller groups.";
 /// Each write takes at most two 20 s attempts; one more bounds the entry's own.
 const WRITE_BOUND_MS: f64 = 40_000.0;
 /// OKX refuses a request timestamp more than 30 s from its own clock, so a
 /// cancelling client's age reading of an entry is off by no more than this.
 const CLOCK_TOLERANCE_MS: f64 = 30_000.0;
-/// The entry's last character names the legs it was placed with.
-fn entry_mark(legs: &[OrderType]) -> char {
-    match legs {
-        [OrderType::StopLoss] => 'S',
-        [OrderType::TakeProfit] => 'T',
-        _ => 'B',
-    }
-}
-fn leg_name(kind: OrderType) -> &'static str {
-    if kind == OrderType::StopLoss {
-        "stop-loss"
-    } else {
-        "take-profit"
-    }
-}
-fn leg_mark(kind: OrderType) -> char {
-    if kind == OrderType::StopLoss {
-        's'
-    } else {
-        't'
-    }
-}
-/// Every 32-character ID with the tag at its offset belongs to bracket links,
-/// sealed or not.
-fn reserved_link_id(id: &str) -> bool {
-    id.len() == 32 && id.get(LINK_TAG_AT..LINK_COUNT_AT) == Some(LINK_TAG)
-}
 /// A linked entry's client ID stem, the legs it was placed with, and how long
 /// after its creation one of them may still be in flight.
 fn entry_link(client: Option<&str>) -> Option<(&str, &'static [OrderType], f64)> {
-    let id = client.filter(|id| id.is_ascii() && reserved_link_id(id))?;
-    let mut count = id[LINK_COUNT_AT..].chars();
-    let writes = COUNT_DIGITS.find(count.next()?)? * COUNT_DIGITS.len()
-        + COUNT_DIGITS.find(count.next()?)?;
-    if writes == 0 {
-        return None;
-    }
-    let legs: &'static [OrderType] = match id.as_bytes()[31] {
-        b'S' => &[OrderType::StopLoss],
-        b'T' => &[OrderType::TakeProfit],
-        b'B' => &[OrderType::StopLoss, OrderType::TakeProfit],
-        _ => return None,
-    };
-    Some((
-        &id[..31],
-        legs,
-        (writes as f64 + 1.0) * WRITE_BOUND_MS + CLOCK_TOLERANCE_MS,
-    ))
+    let link = LINK.entry(client)?;
+    let window = bracket_link::in_flight_ms(link.writes, WRITE_BOUND_MS, CLOCK_TOLERANCE_MS);
+    Some((link.stem, link.legs, window))
 }
 fn trailing_step(symbol: &str, payload: &TrailingOrder) -> Result<Step, String> {
     let mut write = step("/api/v5/trade/order-algo", payload, 1, true)?;
