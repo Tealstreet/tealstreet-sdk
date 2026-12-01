@@ -12,7 +12,41 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 const MAX_JOBS: usize = 64;
+/// Size of the recent-label window. It once was a lifetime cap that refused
+/// every placement after 4096 orders, until the engine was rebuilt.
 const MAX_LABELS: usize = 4096;
+
+/// The most recent `MAX_LABELS` placement labels, generated or caller-chosen,
+/// oldest first. A full window evicts its oldest label instead of refusing.
+/// Eviction is safe because two other guards outlive it: an in-flight or
+/// uncertain label keeps its `recovery` key, which `drb_next` refuses, and
+/// `drb_place` refuses any label still on a live order in the store. An
+/// evicted label whose order is terminal may be reused; if that reuse then
+/// ends Unknown, label read-back sees two rows and keeps the fence (no resend).
+#[derive(Default)]
+struct Labels {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+impl Labels {
+    fn contains(&self, label: &str) -> bool {
+        self.set.contains(label)
+    }
+    fn reserve(&mut self, label: &str) {
+        if self.set.insert(label.to_owned()) {
+            self.order.push_back(label.to_owned());
+        }
+        while self.order.len() > MAX_LABELS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+}
 
 /// Closed command vocabulary; each wire name is classified by S0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,7 +141,7 @@ pub(crate) struct Trading {
     waiting: VecDeque<Job>,
     /// In-flight RPC, its start and the HTTP attempt a venue Unknown reports.
     rpc: BTreeMap<u64, (drb::RpcId, f64, safe_cex_engine::RequestId)>,
-    used_labels: HashSet<String>,
+    used_labels: Labels,
     /// Retained until native read-back proves the result; never a resend queue.
     recovery: BTreeMap<String, Recovery>,
     recovering: HashSet<String>,
@@ -261,7 +295,14 @@ impl Coinbase {
                     .map_err(invalid)?
             ),
         };
-        if self.trading_drb.used_labels.contains(&label) {
+        // A live order keeps its label even after it leaves the recent window:
+        // two live orders with one label would make label read-back ambiguous.
+        if self.trading_drb.used_labels.contains(&label)
+            || cx.store.orders().iter().any(|order| {
+                order.client_order_id.as_deref() == Some(label.as_str())
+                    && !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+            })
+        {
             return Err(invalid(
                 "drb client order ID was already used; reconcile the original order instead",
             ));
@@ -602,26 +643,18 @@ impl Coinbase {
             || self.options.testnet
             || self.trading_drb.recovery.len() >= 256
             || self.trading_drb.waiting.len() + self.trading_drb.rpc.len() >= MAX_JOBS
-            || self.trading_drb.used_labels.len()
-                + job
-                    .calls
-                    .iter()
-                    .filter_map(|call| call.label.as_ref())
-                    .filter(|label| !self.trading_drb.used_labels.contains(*label))
-                    .collect::<HashSet<_>>()
-                    .len()
-                > MAX_LABELS
         {
             let _ = cx.fail_context(
                 &job.root,
-                invalid("drb trading credentials, capacity or client-ID reservation unavailable"),
+                invalid("drb trading credentials or capacity unavailable"),
             );
             return;
         }
-        // Reserve the whole batch before any I/O. Labels never become reusable on rejection or loss.
+        // Reserve the whole batch before any I/O. Rejection or loss does not
+        // release a label; only the window's eviction of its oldest does.
         for call in &job.calls {
             if let Some(label) = &call.label {
-                self.trading_drb.used_labels.insert(label.clone());
+                self.trading_drb.used_labels.reserve(label);
             }
         }
         self.drb_ensure_http(cx);
