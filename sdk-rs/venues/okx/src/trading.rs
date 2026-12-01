@@ -228,9 +228,11 @@ struct Cascade {
     inst_id: String,
     /// Native algo ids this command cancels anyway.
     cancelling: Vec<String>,
-    /// From the entry's read-back: its link stem and side.
+    /// From the entry's read-back: its link stem and side, and whether it is
+    /// past the window in which a leg placement could still be in flight.
     link: String,
     side: String,
+    settled: bool,
 }
 /// Each cascade call, resolved from OKX itself so a lagging store never hides a leg.
 #[derive(Clone, Copy)]
@@ -1392,6 +1394,7 @@ impl Okx {
                 cancelling: cancelling.clone(),
                 link: String::new(),
                 side: String::new(),
+                settled: false,
             });
         }
         let mut result = job(steps, Finish::Empty);
@@ -1902,6 +1905,7 @@ impl Okx {
         at: CascadeStep,
     ) {
         let broker = self.broker_tag().to_owned();
+        let protocol_now = cx.protocol_now();
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
@@ -1948,7 +1952,11 @@ impl Okx {
                         .ok_or("unreadable fill size")?;
                     match (row.state, filled == 0.0) {
                         ("canceled" | "mmp_canceled", true) => {
-                            Ok(Some((link.to_owned(), legs, row.side.to_owned())))
+                            // An unreadable creation time is treated as recent.
+                            let settled = row.c_time.parse::<f64>().is_ok_and(|created| {
+                                protocol_now - created > LEG_PLACEMENT_WINDOW_MS
+                            });
+                            Ok(Some((link.to_owned(), legs, row.side.to_owned(), settled)))
                         }
                         (_, false) => Ok(None),
                         (state, true) => Err(format!("its state is {state}")),
@@ -1960,9 +1968,10 @@ impl Okx {
                     job.optimistic.retain(|(id, _)| *id != entry);
                 }
                 match decided {
-                    Ok(Some((link, legs, side))) => {
+                    Ok(Some((link, legs, side, settled))) => {
                         job.cascade[index].link = link.clone();
                         job.cascade[index].side = side;
+                        job.cascade[index].settled = settled;
                         let cascade = &job.cascade[index];
                         for &kind in legs {
                             let expected = format!("{}{}", cascade.link, leg_mark(kind));
@@ -2003,7 +2012,9 @@ impl Okx {
                 let cascade = &job.cascade[index];
                 let expected = format!("{}{}", cascade.link, leg_mark(kind));
                 let live = rows.and_then(|rows| match rows.as_slice() {
-                    // The entry names this leg, so absence may be a placement still in flight.
+                    // The entry names this leg, so absence on a recent entry may be a
+                    // placement still in flight; on an older one it was never placed.
+                    [] if cascade.settled => Ok(None),
                     [] => Err("OKX has no record of it yet".to_owned()),
                     [row]
                         if row.inst_id == cascade.inst_id
@@ -3458,7 +3469,7 @@ fn lookup_job(
 /// A plain generated ID never starts the bracket link namespace (TEAL-19).
 fn generated_order_id(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
     safe_cex_crypto::uuid::uuid_with_entropy(|bytes| cx.fill_entropy(bytes)).map(|id| {
-        format!("{broker}{}", id.trim_start_matches(LINK_TAG))
+        format!("{broker}{}", id.trim_start_matches('L'))
             .chars()
             .take(32)
             .collect::<String>()
@@ -3467,7 +3478,7 @@ fn generated_order_id(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, Stri
 /// A bracket's client ID stem: the broker code and random characters, one short
 /// of OKX's 32 so each order appends its own mark.
 fn bracket_link(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
-    let wanted = 30usize
+    let wanted = (31 - LINK_TAG.len())
         .checked_sub(broker.len())
         .filter(|n| *n >= 8)
         .ok_or("OKX broker code leaves no room for a bracket link")?;
@@ -3480,9 +3491,12 @@ fn bracket_link(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
     stem.truncate(wanted);
     Ok(format!("{broker}{LINK_TAG}{stem}"))
 }
-/// Follows the broker code in every bracket link, so no plain generated or
-/// caller ID reads as one.
-const LINK_TAG: char = 'L';
+/// Follows the broker code in every bracket link. New plain IDs never start
+/// with `L`; an older one matches this two-character tag about once in 80,000.
+const LINK_TAG: &str = "LK";
+/// Every leg write leaves within its placement's 20 s calls: a named leg OKX
+/// has never seen, on an entry older than this, was never placed.
+const LEG_PLACEMENT_WINDOW_MS: f64 = 60_000.0;
 /// The entry's last character names the legs it was placed with.
 fn entry_mark(legs: &[OrderType]) -> char {
     match legs {

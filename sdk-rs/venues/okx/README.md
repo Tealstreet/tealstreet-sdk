@@ -199,12 +199,15 @@ OKX keeps attached TP/SL as standalone `order-algo` writes, so cancelling only
 the entry used to leave its legs live.
 
 **The link.** A single-lot bracket shares one client ID stem: the broker code,
-`L`, then random characters, 31 in all.
+`LK`, then random characters, 31 in all.
 - The entry's `clOrdId` adds one character naming the legs it was placed with:
   `B` (both), `S` (stop-loss) or `T` (take-profit).
 - Each leg's `algoClOrdId` adds `s` or `t`.
-- A caller-supplied client ID in that shape is refused, so nothing else can read
-  as a link.
+- A caller-supplied client ID in that shape is refused, and new plain
+  generated IDs never start with `L`.
+- A plain ID placed before this change matches the shape about once in 80,000.
+  For such an ID, the leg checks below find no leg, so nothing extra is
+  cancelled and the cancel still succeeds.
 
 **The cascade.** A cancel reads back each entry that is linked with no fill
 known, and each entry known only from its placement acknowledgement. The same
@@ -229,8 +232,9 @@ already in the store or only shows up in the read-back. Nothing is left open
 silently. Each of these ends the command naming what may stay open:
 - a refused leg cancel;
 - an entry not confirmed cancelled, or a failed read;
-- a named leg OKX has no record of yet (`51603`), since its placement may still
-  be in flight;
+- a named leg OKX has no record of (`51603`) on an entry created within the last
+  60 s, since its placement may still be in flight. On an older entry the leg
+  was never placed: each leg write leaves within its placement's 20 s calls;
 - a leg row that fails the checks above;
 - a lost leg cancel, which also keeps its Unknown outcome.
 

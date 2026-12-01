@@ -9,7 +9,7 @@ use safe_cex_venue_okx::Okx;
 use support::*;
 
 const OWNER: u32 = 19;
-const LINK: &str = "4415b2ef965e42BCLbCdEfGhIjKlMnO";
+const LINK: &str = "4415b2ef965e42BCLKcDeFgHiJkLmNo";
 
 fn order(id: &str, kind: OrderType, client: Option<String>, filled: f64) -> Order {
     let leg = kind != OrderType::Limit;
@@ -161,7 +161,7 @@ fn a_bracket_entry_and_its_legs_share_one_link() {
     let entry_id = entry[0]["clOrdId"].as_str().unwrap().to_owned();
     assert_eq!(entry_id.len(), 32);
     let link = entry_id.strip_suffix('B').expect("entry names both legs");
-    assert!(link.starts_with("4415b2ef965e42BCL"), "{link}");
+    assert!(link.starts_with("4415b2ef965e42BCLK"), "{link}");
     let action = Action::Http(request(&out).clone());
     reply(
         &mut e,
@@ -535,4 +535,21 @@ fn a_caller_id_shaped_as_a_link_is_refused() {
     let out = prepared(&mut e, 5.);
     assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
     assert!(failed(&out).is_some());
+}
+
+#[test]
+fn a_named_leg_never_placed_on_an_old_entry_is_absent_not_unknown() {
+    let mut e = bracket(0.);
+    let out = cancel(&mut e, &["1"]);
+    let out = ok_cancel(&mut e, &out, 6.);
+    // The entry was created long before this cancel (engine time is in ms).
+    let r = request(&out).clone();
+    let row = format!(
+        r#"{{"instId":"BTC-USDT-SWAP","ordId":"1","clOrdId":"{LINK}B","state":"canceled","accFillSz":"0","side":"buy","cTime":"-100000"}}"#
+    );
+    reply(&mut e, &Action::Http(r), &envelope(&row), 6.);
+    let out = prepared(&mut e, 6.);
+    let out = leg_read(&mut e, &out, 's', None, 6.);
+    let out = leg_read(&mut e, &out, 't', None, 6.);
+    assert!(done(&out), "{out:?}");
 }
