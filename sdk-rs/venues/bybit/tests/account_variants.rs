@@ -1347,8 +1347,9 @@ fn hyro_v1_optional_position_fields_still_reject_supplied_nonfinite_numbers() {
 // TEALSTREET-NEXT-EC3: a stream outage was a Sentry error and a "network" badge.
 fn hyro_explicit_handshake_refusal_is_the_accounts_key_rejection() {
     use safe_cex_engine::{Notice, log::Value};
-    // Live Hyro (2026-12-01) answers a refused key with no code at all:
-    // {"op":"auth","ret_msg":"invalid api key","success":false}; REST says 10003.
+    // Live Hyro (2026-12-01) answers a refused key with no code at all, echoing req_id:
+    // {"conn_id":"…","op":"auth","req_id":"<sent>","ret_msg":"invalid api key","success":false};
+    // REST says 10003 for the same key.
     for (code, ret_msg) in [
         (Some(serde_json::json!(10003)), ""),
         (Some(serde_json::json!("10003")), ""),
@@ -1426,7 +1427,21 @@ fn hyro_explicit_handshake_refusal_is_the_accounts_key_rejection() {
 #[test]
 fn hyro_other_uncoded_auth_denials_stay_stream_failures() {
     use safe_cex_engine::Notice;
-    for ret_msg in ["", "request expired", "invalid api key, retry later"] {
+    // The text counts only with no code at all: a malformed or conflicting code is uncertain.
+    for (ret_msg, codes) in [
+        ("", serde_json::json!({})),
+        ("request expired", serde_json::json!({})),
+        ("invalid api key, retry later", serde_json::json!({})),
+        (
+            "invalid api key",
+            serde_json::json!({"ret_code":"10003junk"}),
+        ),
+        (
+            "invalid api key",
+            serde_json::json!({"ret_code":10003,"retCode":10006}),
+        ),
+        ("invalid api key", serde_json::json!({"ret_code":10006})),
+    ] {
         let mut h = startup(Variant::Hyrotrader);
         let socket = h.socket("/v5/private").unwrap();
         h.event(Event::WsOpened { socket });
@@ -1440,15 +1455,21 @@ fn hyro_other_uncoded_auth_denials_stay_stream_failures() {
         .unwrap();
         h.message(
             "/v5/private",
-            &serde_json::json!({
-                "op":"auth", "req_id":sent["req_id"], "success":false, "ret_msg":ret_msg
-            })
+            &{
+                let mut frame = serde_json::json!({
+                    "op":"auth", "req_id":sent["req_id"], "success":false, "ret_msg":ret_msg
+                });
+                for (key, value) in codes.as_object().unwrap() {
+                    frame[key] = value.clone();
+                }
+                frame
+            }
             .to_string(),
         );
         assert!(
             h.notices.iter().any(|notice| matches!(notice,
                 Notice::Event(event) if event.code == "stream.unavailable")),
-            "{ret_msg:?}"
+            "{ret_msg:?} {codes}"
         );
         assert!(!h.notices.iter().any(|notice| matches!(notice,
             Notice::Event(event) if event.code == "auth.rejected")));
