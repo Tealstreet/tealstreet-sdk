@@ -65,8 +65,6 @@ pub enum Request {
         refusal: Option<String>,
         /// A window with no limit: a full native page cannot prove coverage.
         open_window: bool,
-        /// Every native row, skipped ones included, so a full page stays detectable.
-        native_rows: usize,
         skipped: usize,
         skipped_type: Option<String>,
     },
@@ -102,14 +100,12 @@ impl Request {
             Self::Orders {
                 rows,
                 refusal,
-                native_rows,
                 skipped,
                 skipped_type,
                 ..
             } => {
                 rows.clear();
                 *refusal = None;
-                *native_rows = 0;
                 *skipped = 0;
                 *skipped_type = None
             }
@@ -682,7 +678,6 @@ impl AsterDex {
                     rows: Vec::new(),
                     refusal: None,
                     open_window: from_ms.is_some() && limit.is_none(),
-                    native_rows: 0,
                     skipped: 0,
                     skipped_type: None,
                 },
@@ -800,12 +795,10 @@ impl AsterDex {
             Request::Orders {
                 rows,
                 refusal,
-                native_rows,
                 skipped,
                 skipped_type,
                 ..
             } if refusal.is_none() => {
-                *native_rows += 1;
                 let Ok(row) = serde_json::from_str::<OrderRow>(item) else {
                     *refusal = Some(decode_cause(item, ORDER_FIELDS));
                     return;
@@ -971,7 +964,6 @@ impl AsterDex {
                 mut rows,
                 refusal,
                 open_window,
-                native_rows,
                 skipped,
                 skipped_type,
             } => {
@@ -985,7 +977,7 @@ impl AsterDex {
                         format!("history is INCOMPLETE: {text}"),
                     ));
                     skipped_notice = Some(text);
-                } else if open_window && native_rows >= 1000 {
+                } else if open_window && rows.len() >= 1000 {
                     incomplete = Some((
                         IncompleteReason::PageFull,
                         "history is INCOMPLETE: Aster orders read one page and it was full".into(),

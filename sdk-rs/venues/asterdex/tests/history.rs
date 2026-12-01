@@ -17,6 +17,8 @@ struct Harness {
     timers: Vec<(TimerId, f64)>,
     done: Vec<(u32, Result<String, String>)>,
     events: Vec<(&'static str, String)>,
+    /// Command-scoped HISTORY_INCOMPLETE events as (command, reason).
+    incomplete: Vec<(f64, String)>,
 }
 
 impl Harness {
@@ -45,6 +47,7 @@ impl Harness {
             timers: Vec::new(),
             done: Vec::new(),
             events: Vec::new(),
+            incomplete: Vec::new(),
         }
     }
     fn collect(&mut self) {
@@ -60,6 +63,15 @@ impl Harness {
                     self.done.push((command, Err(error.legacy_text())))
                 }
                 Action::Notice(Notice::Event(event)) => {
+                    if event.code == code::HISTORY_INCOMPLETE
+                        && let [
+                            ("command", safe_cex_engine::Value::Num(command)),
+                            ("reason", safe_cex_engine::Value::Str(reason)),
+                            ..,
+                        ] = event.fields.as_slice()
+                    {
+                        self.incomplete.push((*command, reason.to_string()));
+                    }
                     self.events.push((event.code, event.message))
                 }
                 _ => {}
@@ -894,6 +906,7 @@ fn a_full_account_wide_order_window_is_incomplete_never_malformed() {
     });
     let rows = h.result(1).expect("a full page is a partial success");
     assert_eq!(rows.as_array().unwrap().len(), 1000);
+    assert_eq!(h.incomplete, [(1.0, "pageFull".to_owned())]);
 }
 
 fn order_history() -> Query {
@@ -991,8 +1004,8 @@ fn an_order_type_newer_than_the_parser_is_skipped_and_the_read_is_incomplete() {
         codes(&h, code::ROW_SKIPPED),
         ["Aster skipped 2 order history rows of unknown type AUTO_CLOSE"]
     );
+    assert_eq!(h.incomplete, [(1.0, "coverageGap".to_owned())]);
     let incomplete = codes(&h, code::HISTORY_INCOMPLETE);
-    assert_eq!(incomplete.len(), 1);
     assert!(
         incomplete[0].contains("skipped 2 order history rows of unknown type AUTO_CLOSE"),
         "{incomplete:?}"
@@ -1006,25 +1019,28 @@ fn a_page_of_only_skipped_rows_is_an_incomplete_empty_read() {
     let request = h.take("/allOrders");
     h.reply(request, 200, &json!([unknown_type_row(2)]).to_string());
     assert_eq!(h.result(1).unwrap(), json!([]));
-    assert_eq!(codes(&h, code::HISTORY_INCOMPLETE).len(), 1);
+    assert_eq!(h.incomplete, [(1.0, "coverageGap".to_owned())]);
 }
 
 #[test]
 fn a_read_that_fails_after_a_skipped_row_reports_no_skip() {
-    let refused = refusal(
-        order_history(),
-        "/allOrders",
-        vec![
-            unknown_type_row(2),
-            edited(order_row(3, 1_699_000_003_000), |r| {
-                r.insert("executedQty".into(), json!("1e"));
-            }),
-        ],
+    let mut h = Harness::new();
+    h.query(1, order_history());
+    let request = h.take("/allOrders");
+    let malformed = edited(order_row(3, 1_699_000_003_000), |r| {
+        r.insert("executedQty".into(), json!("1e"));
+    });
+    h.reply(
+        request,
+        200,
+        &json!([unknown_type_row(2), malformed]).to_string(),
     );
     assert_eq!(
-        refused,
+        h.result(1).unwrap_err(),
         "Malformed Aster order history response: executedQty is not a decimal"
     );
+    assert!(codes(&h, code::ROW_SKIPPED).is_empty());
+    assert!(h.incomplete.is_empty());
 
     let mut h = Harness::new();
     h.query(1, order_history());
@@ -1060,11 +1076,11 @@ fn a_read_that_fails_after_a_skipped_row_reports_no_skip() {
     );
     assert_eq!(h.result(1).unwrap().as_array().unwrap().len(), 1);
     assert!(codes(&h, code::ROW_SKIPPED).is_empty());
-    assert!(codes(&h, code::HISTORY_INCOMPLETE).is_empty());
+    assert!(h.incomplete.is_empty());
 }
 
 #[test]
-fn a_skipped_row_still_counts_toward_a_full_order_window() {
+fn a_full_window_with_a_skipped_row_reports_the_coverage_gap() {
     let mut h = Harness::v3();
     let from = 1_699_000_000_000.0;
     h.query(
@@ -1087,11 +1103,8 @@ fn a_skipped_row_still_counts_toward_a_full_order_window() {
     h.reply(request, 200, &Value::from(rows).to_string());
     let rows = h.result(1).expect("a full page is a partial success");
     assert_eq!(rows.as_array().unwrap().len(), 999);
-    assert!(
-        h.events
-            .iter()
-            .any(|(code, _)| *code == code::HISTORY_INCOMPLETE)
-    );
+    // One reason per read: the definite gap outranks "more rows may exist".
+    assert_eq!(h.incomplete, [(1.0, "coverageGap".to_owned())]);
 }
 
 fn edited(mut row: Value, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Value {
