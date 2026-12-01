@@ -569,8 +569,8 @@ exchange server. A runtime without Web Locks gets a no-op lock.
 The Rust TWAP persists a slice as `state.inFlight` (its size and, for market and
 limit slices, the `clientOrderId` sent on the order) before its order goes out,
 and clears it when it is counted. A restore settles it before resuming: found by
-client id counts it; a definitive miss (a found refusal; "does not exist" never
-is) puts the size back; anything else (an
+client id counts it; a definitive miss (no venue gives one since TEAL-43) puts
+the size back; anything else (an
 uncertain lookup, a chaser slice, a venue without client ids) counts it with an
 error toast, because placing it again could double it.
 

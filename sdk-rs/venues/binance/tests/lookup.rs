@@ -254,8 +254,12 @@ fn lookup_routes_signed_primary_usdm_and_pm_and_keeps_native_identity() {
         assert_unchanged_account(&before, h.engine.snapshot_frame(42.0), [1, 0, 0, 0, 0]);
     }
 }
+// Binance keeps a client ID "unique among open orders" only (newClientOrderId,
+// https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Order)
+// and does not say which row a reused ID returns, so a refused row may be another
+// send's and is never proof the lost one was not placed (TEAL-43).
 #[test]
-fn a_refused_or_unfilled_expired_order_is_definitively_not_placed() {
+fn a_refused_or_unfilled_expired_order_is_only_a_nondefinitive_miss() {
     for native in ["REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"] {
         let mut h = ready(false);
         query(&mut h, "BTCUSDT", "caller:/1");
@@ -266,7 +270,7 @@ fn a_refused_or_unfilled_expired_order_is_definitively_not_placed() {
         h.reply(r.id, 200, "", &row);
         let lookup = result(&mut h).unwrap();
         assert!(!lookup.found, "{native}");
-        assert_eq!(lookup.definitive, Some(true), "{native}");
+        assert_eq!(lookup.definitive, Some(false), "{native}");
     }
 }
 #[test]

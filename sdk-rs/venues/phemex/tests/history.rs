@@ -1554,11 +1554,15 @@ mod owned_bounded {
         );
     }
 }
+// Phemex documents neither the scope of clOrdID uniqueness (11085 TE_CL_ORD_ID_DUPLICATE)
+// nor the order of the list by-order-id returns
+// (https://phemex-docs.github.io/#query-orders-by-ids), so a refused row may be another
+// send's and is never proof the lost one was not placed (TEAL-43).
 #[test]
 fn client_id_lookup_says_placed_only_for_an_order_the_venue_took() {
     for (native, expected) in [
-        ("Rejected", r#"{"found":false,"definitive":true}"#),
-        ("Expired", r#"{"found":false,"definitive":true}"#),
+        ("Rejected", r#"{"found":false,"definitive":false}"#),
+        ("Expired", r#"{"found":false,"definitive":false}"#),
         ("Canceled", r#"{"found":false,"definitive":false}"#),
         ("Deactivated", r#"{"found":false,"definitive":false}"#),
     ] {
