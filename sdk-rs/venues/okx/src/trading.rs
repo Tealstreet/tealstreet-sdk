@@ -2028,11 +2028,12 @@ impl Okx {
                         return Err("foreign order row".into());
                     }
                     cancelled = matches!(row.state, "canceled" | "mmp_canceled");
+                    // A negative or non-finite fill is unreadable, never "not zero".
                     let filled = row
                         .acc_fill_sz
                         .parse::<f64>()
                         .ok()
-                        .filter(|n| n.is_finite())
+                        .filter(|n| n.is_finite() && *n >= 0.0)
                         .ok_or("unreadable fill size")?;
                     // A partly filled entry keeps its legs.
                     if filled > 0.0 {

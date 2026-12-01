@@ -934,3 +934,18 @@ fn only_a_terminal_leg_state_resolves_it() {
         );
     }
 }
+
+/// Codex FINDINGS at 919fa955 (ruling 6a): a negative fill is unreadable, so the
+/// entry names its legs instead of reading as "not zero" and succeeding.
+#[test]
+fn a_negative_fill_names_the_legs() {
+    let mut e = bracket(0.);
+    let out = cancel(&mut e, &["1"]);
+    let out = ok_cancel(&mut e, &out, 6.);
+    let out = entry_state(&mut e, &out, "canceled", "-1");
+    let message = failed(&out).unwrap_or_else(|| panic!("{out:?}"));
+    assert!(
+        message.contains("entry 1") && message.contains("may still be open"),
+        "{message}"
+    );
+}
