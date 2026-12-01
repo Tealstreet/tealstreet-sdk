@@ -715,3 +715,65 @@ fn an_entry_with_no_known_client_id_needs_its_reply_to_rule_a_link_out() {
         assert!(h.result(2).is_ok(), "{body}: {:?}", h.result(2));
     }
 }
+
+#[test]
+fn an_entry_absent_from_the_store_needs_its_reply_to_rule_a_link_out() {
+    for body in ["{}".to_owned(), r#"{"orderId":100,"status":"CANCELED","executedQty":"0"}"#.to_owned()] {
+        let mut h = Harness::new();
+        h.command(Command::CancelOrdersWithSymbols {
+            command: 2,
+            orders: vec![CancelOrderRef {
+                id: "100".into(),
+                symbol: "BTCUSDT".into(),
+            }],
+            own_orders: false,
+        });
+        let cancel = h.take(Method::Delete);
+        h.reply(cancel, &body);
+        let message = h.failure(2);
+        assert!(message.contains("Entry 100 was cancelled"), "{body}: {message}");
+        assert!(message.contains("may still be open"), "{body}: {message}");
+    }
+    // A plain order this client placed is known plain before the store sees it.
+    let mut h = Harness::new();
+    h.place(limit());
+    let placed = h.take(Method::Post);
+    h.reply(placed, r#"{"orderId":100}"#);
+    h.cancel(&["100"]);
+    let cancel = h.take(Method::Delete);
+    h.reply(cancel, "{}");
+    assert!(h.result(2).is_ok(), "{:?}", h.result(2));
+}
+
+#[test]
+fn a_leg_the_caller_also_cancels_must_prove_it_ended() {
+    for body in ["{}".to_owned(), leg_row("101", 's', "NEW"), leg_row("999", 's', "CANCELED")] {
+        let mut h = Harness::linked('s', 0.0);
+        h.cancel(&["100", "101"]);
+        let cancel = h.take(Method::Delete);
+        h.reply(cancel, &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"));
+        let read = h.expect_read();
+        h.reply(read, &leg_row("101", 's', "NEW"));
+        let own = h.take(Method::Delete);
+        assert_eq!(query(&own, "orderId").as_deref(), Some("101"));
+        h.reply(own, &body);
+        h.no_order_calls();
+        let message = h.failure(2);
+        assert!(
+            message.contains("stop-loss 101 of cancelled entry 100 may still be open"),
+            "{body}: {message}"
+        );
+    }
+
+    // Cancelled by the caller before the leg read: the cascade cancels what is still live.
+    let mut h = Harness::linked('s', 0.0);
+    h.cancel(&["101", "100"]);
+    let own = h.take(Method::Delete);
+    assert_eq!(query(&own, "orderId").as_deref(), Some("101"));
+    h.reply(own, "{}");
+    let cancel = h.take(Method::Delete);
+    h.reply(cancel, &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"));
+    h.cancels_leg('s', "101");
+    h.no_order_calls();
+    assert!(h.result(2).is_ok(), "{:?}", h.result(2));
+}
