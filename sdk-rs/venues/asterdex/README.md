@@ -181,7 +181,10 @@ so the command succeeds without naming its legs, as BingX's ruling 5 accepts.
 Aster's order rows always carry `clientOrderId`, so this needs a row that lost
 it. Software outside this SDK that places a reduce-only conditional order on
 the opposite side with the exact linked leg ID would have that order cancelled;
-this SDK never gives orders caller IDs on Aster.
+this SDK never gives orders caller IDs on Aster. A leg replaced outside this
+SDK (the Aster UI, or a client from before this change) takes a fresh client ID,
+so a later entry cancel finds the original leg ended and leaves the replacement,
+in the same class as these residuals.
 
 **Live check** (team V3 key, 2026-12-02, XRPUSDT, this branch's WASM):
 - a full bracket (twice) and an SL-only bracket each lost every leg when only

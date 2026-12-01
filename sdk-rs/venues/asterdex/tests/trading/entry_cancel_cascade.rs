@@ -803,3 +803,24 @@ fn a_leg_the_caller_also_cancels_must_prove_it_ended() {
     h.no_order_calls();
     assert!(h.result(2).is_ok(), "{:?}", h.result(2));
 }
+
+#[test]
+fn cancel_all_by_symbol_needs_no_cascade_and_raises_no_false_warning() {
+    let mut h = Harness::linked('b', 0.0);
+    h.command(Command::CancelSymbolOrders {
+        command: 2,
+        symbol: "BTCUSDT".into(),
+    });
+    for (id, body) in [
+        ("100", entry_row("CANCELED", "0")),
+        ("101", leg_row("101", 's', "CANCELED")),
+        ("102", leg_row("102", 't', "CANCELED")),
+    ] {
+        let cancel = h.take(Method::Delete);
+        assert_eq!(query(&cancel, "orderId").as_deref(), Some(id));
+        h.reply(cancel, &body);
+    }
+    h.sweep("BTCUSDT");
+    h.no_order_calls();
+    assert!(h.result(2).is_ok(), "{:?}", h.result(2));
+}

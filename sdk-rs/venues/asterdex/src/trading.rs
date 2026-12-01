@@ -375,6 +375,8 @@ struct Job {
     missed: Vec<String>,
     /// Unfilled entries with no known client ID: their reply must rule a link out.
     unidentified: Vec<String>,
+    /// Cancel-all by symbol: it cancels every order there, legs included.
+    cancel_all: bool,
 }
 impl Job {
     /// What the terminal must still name: unresolved legs of linked entries, and
@@ -730,6 +732,9 @@ impl AsterDex {
                         }),
                 );
                 let mut job = self.plan_cancel_refs(&orders);
+                if let Ok(job) = &mut job {
+                    job.cancel_all = true;
+                }
                 if let Ok(job) = &mut job
                     && !symbol.is_empty()
                 {
@@ -1669,10 +1674,14 @@ impl AsterDex {
                     );
                 }
                 _ => {
-                    if let (None, Some(id), Ok(()), Some(body)) =
-                        (cancel_link, &cancel_id, &outcome, reply_body)
-                        && let Some(note) =
-                            cascade::missed_link(id, body, job.unidentified.contains(id))
+                    if let (None, Some(id), Ok(()), Some(body), false) = (
+                        cancel_link,
+                        &cancel_id,
+                        &outcome,
+                        reply_body,
+                        job.cancel_all,
+                    ) && let Some(note) =
+                        cascade::missed_link(id, body, job.unidentified.contains(id))
                     {
                         job.missed.push(note);
                     }
