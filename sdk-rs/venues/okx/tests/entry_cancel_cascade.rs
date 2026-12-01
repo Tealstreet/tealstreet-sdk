@@ -671,3 +671,27 @@ fn a_long_ladder_links_every_bracket() {
     }
     assert_eq!(&rows[19]["clOrdId"].as_str().unwrap()[18..20], "0z");
 }
+
+#[test]
+fn a_ladder_too_long_to_count_is_refused_before_any_write() {
+    let mut e = trading_engine();
+    e.handle(
+        5.,
+        Event::Command(Command::PlaceOrders {
+            command: OWNER,
+            orders: (0..1922)
+                .map(|n| {
+                    serde_json::from_str(&format!(
+                        r#"{{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":{},"stopLoss":30000,"takeProfit":45000}}"#,
+                        38000 - n
+                    ))
+                    .unwrap()
+                })
+                .collect(),
+        }),
+    );
+    let out = prepared(&mut e, 5.);
+    assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
+    let message = failed(&out).expect("refused");
+    assert!(message.contains("smaller groups"), "{message}");
+}

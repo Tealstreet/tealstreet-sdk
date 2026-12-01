@@ -201,7 +201,8 @@ the entry used to leave its legs live.
 **The link.** A single-lot bracket shares one client ID stem: the broker code,
 `LK`, a two-digit write count, then random characters, 31 in all. The count
 (base 62, 1–3,843) is how many writes can follow the entry's batch up to its
-last leg. A command with more than that leaves the bracket unlinked.
+last leg. A command with more than that is refused before any write, so no
+bracket loses its link.
 - The entry's `clOrdId` adds one character naming the legs it was placed with:
   `B` (both), `S` (stop-loss) or `T` (take-profit).
 - Each leg's `algoClOrdId` adds `s` or `t`.

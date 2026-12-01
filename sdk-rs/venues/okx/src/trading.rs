@@ -1035,7 +1035,7 @@ impl Okx {
             })
             .collect::<Result<Vec<_>, String>>()?;
         let mut algos = self.full_position_algos(cx, algos)?;
-        self.seal_bracket_links(cx, &mut regular, &mut algos)?;
+        self.seal_bracket_links(&mut regular, &mut algos)?;
         let mut steps = Vec::new();
         for batch in regular.chunks(20) {
             steps.push(placement_step(
@@ -1058,10 +1058,10 @@ impl Okx {
 
     /// Writes into each linked entry and its legs how many writes can follow the
     /// entry's batch before its last leg, so any client can bound how long a
-    /// leg OKX hasn't seen may still be in flight. Beyond two digits, it unlinks.
+    /// leg OKX hasn't seen may still be in flight. A command too long to count is
+    /// refused before any write, so no bracket loses its link silently.
     fn seal_bracket_links(
         &self,
-        cx: &Cx<'_, Pending>,
         regular: &mut [OrderPayload],
         algos: &mut [AlgoWrite],
     ) -> Result<(), String> {
@@ -1092,7 +1092,8 @@ impl Okx {
                 .iter()
                 .rposition(legs)
                 .map(|last| batches - row / 20 + last)
-                .and_then(write_count);
+                .and_then(write_count)
+                .ok_or(TOO_MANY_BRACKETS)?;
             for write in algos.iter_mut() {
                 let AlgoWrite::Place(leg) = write else {
                     continue;
@@ -1104,16 +1105,10 @@ impl Okx {
                 else {
                     continue;
                 };
-                match &digit {
-                    Some(digit) => id.replace_range(at..at + 2, digit),
-                    None => *id = generated_order_id(cx, broker)?,
-                }
+                id.replace_range(at..at + 2, &digit);
             }
             let id = entry.cl_ord_id.as_mut().expect("linked entry");
-            match &digit {
-                Some(digit) => id.replace_range(at..at + 2, digit),
-                None => *id = generated_order_id(cx, broker)?,
-            }
+            id.replace_range(at..at + 2, &digit);
         }
         Ok(())
     }
@@ -3592,6 +3587,7 @@ fn write_count(writes: usize) -> Option<String> {
             .collect()
     })
 }
+const TOO_MANY_BRACKETS: &str = "Too many orders with a stop-loss or take-profit in one placement on OKX. Place them in smaller groups.";
 /// Each write takes at most two 20 s attempts; one more bounds the entry's own.
 const WRITE_BOUND_MS: f64 = 40_000.0;
 /// The entry's last character names the legs it was placed with.
