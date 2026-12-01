@@ -61,3 +61,15 @@ it.skipIf(process.platform === 'win32')(
     expect(mode('trusted-clients.json')).toBe(0o600);
   },
 );
+
+// Re-check @753127e6 on NX #10710: a client id from an older, readable trusted-clients.json
+// replayed in hello must not be welcomed (and handed the pairing id) without a prompt.
+it('asks again for a client trusted before trusted clients were owner-only', async () => {
+  const legacy = { clientId: 'legacy-client', label: 'old', origin: 'https://preview.tealstreet.io', approvedAt: 1 };
+  writeFileSync(join(dir, 'trusted-clients.json'), JSON.stringify({ clients: [legacy] }), { mode: 0o644 });
+  const state = await import('./state');
+  expect(state.isTrusted('legacy-client')).toBeUndefined();
+  expect(state.isTrusted('unknown-client')).toBeUndefined();
+  state.addTrustedClient({ clientId: 'legacy-client', label: 'old', origin: legacy.origin });
+  expect(state.isTrusted('legacy-client')).toMatchObject({ clientId: 'legacy-client', ownerOnly: true });
+});

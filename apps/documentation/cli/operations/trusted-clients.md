@@ -66,7 +66,8 @@ close codes — is documented in
       "clientId": "4f3a1c8e-…",
       "label": "Work laptop — Chrome",
       "origin": "https://app.tealstreet.io",
-      "approvedAt": 1716045000000
+      "approvedAt": 1716045000000,
+      "ownerOnly": true
     }
   ]
 }
@@ -78,10 +79,11 @@ close codes — is documented in
 | `label`      | Optional human string from the `hello` frame. Shown in the approval prompt. |
 | `origin`     | The browser-supplied origin header at connect time.                         |
 | `approvedAt` | Unix ms timestamp of the operator approval.                                 |
+| `ownerOnly`  | Set by CLIs that write this file owner-only (0600). An entry without it came from an older, readable file and is asked about once more before it is trusted again. |
 
-The file does not contain any credentials — losing it just forces every
-client through the approval prompt again. Restore from backup or delete
-freely.
+Keep the file private (the CLI writes it 0600): a trusted `clientId` is
+welcomed without a prompt and is sent this CLI's pairing id. Losing it just
+forces every client through the approval prompt again.
 
 ---
 

@@ -49,11 +49,13 @@ When the web app's CLI tab targets `listener`, it opens
    per browser-tab namespace; max 64 chars. `label` is an optional human
    string for the trust prompt.
 3. **Trust check.** The CLI looks up `clientId` in
-   `~/.tealstreet/trusted-clients.json`. Known clients pass through silently.
+   `~/.tealstreet/trusted-clients.json`. Known clients pass through silently,
+   except ones approved by a CLI older than the owner-only pairing id, which are
+   asked about once more.
    Unknown clients pause the WS handshake and trigger a REPL prompt asking
    the operator to approve or deny.
 4. **Accept or reject.** On approval the CLI replies
-   `{ t: 'welcome', listenerId, user: { email } }`. On rejection it replies
+   `{ t: 'welcome', listenerId, pairingId, user: { email } }`. On rejection it replies
    `{ t: 'rejected' }` then closes the socket with code **4001**.
 5. **Topic subscribe.** Welcomed clients receive snapshots for the topics
    they care about: `accounts`, `tasks`, `hook-output`.
@@ -72,7 +74,7 @@ runtime order.
 | --------------------------- | ------------ | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `hello`                     | client → CLI | `{ clientId, label?, webCrossTradeActive? }`                              | First frame after socket open. Identifies the web client. `webCrossTradeActive` defaults `false` and signals that this tab is the cross-trade leader with enabled configs — drives the CLI dual-engine warning.          |
 | `client:state`              | client → CLI | `{ webCrossTradeActive }`                                                 | Post-hello update to the per-session feature flags carried in `hello`. Fired when the web tab's leader/lock state changes mid-session.                                                                                   |
-| `welcome`                   | CLI → client | `{ listenerId, user: { email } }`                                         | Acceptance. `listenerId` is the CLI's persistent UUID — the web app pins it to detect "different CLI" on the next connect. Email is display-only.                                                                        |
+| `welcome`                   | CLI → client | `{ listenerId, pairingId, user: { email } }`                              | Acceptance. `listenerId` is the CLI's persistent UUID — the web app pins it to detect "different CLI" on the next connect. `pairingId` is checked on a browser's first pairing. Email is display-only.                  |
 | `rejected`                  | CLI → client | (empty body)                                                              | Trust denied. Always followed by close code `4001`.                                                                                                                                                                      |
 | `cmd:exec`                  | client → CLI | `{ id, command, account?, symbol? }`                                      | Execute `command` as if typed at the REPL prompt. Optional `account` / `symbol` scope the run.                                                                                                                           |
 | `cmd:output`                | CLI → client | `{ id, kind, text }` — `kind ∈ print \| success \| warn \| error \| info` | Streamed output. Same `PrintKind` values as the REPL renders (see [Output](../reference/output.md#output-kinds)). Webhook fires also stream on the `hook-output` topic.                                                  |
@@ -89,12 +91,13 @@ runtime order.
 
 ## Auth model
 
-Two opaque identifiers cooperate to gate the WS.
+Three opaque identifiers cooperate to gate the WS.
 
 | Identifier   | Lives where                                            | Used for                                                                                                              |
 | ------------ | ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
 | `clientId`   | Web app (browser-tab namespace UUID; max 64)           | Sent in `hello`. Looked up in `trusted-clients.json` for double-consent.                                              |
 | `listenerId` | `~/.tealstreet/listener.json` (generated on first run) | Sent in `welcome`. Web pins it on first approval and surfaces a warning if a later `welcome` returns a different one. |
+| `pairingId`  | `~/.tealstreet/pairing.json` (owner-only)              | Registered with your account by the startup check-in and sent in `welcome`. A browser pairs for the first time only when they match. |
 
 Layers on top:
 
@@ -142,7 +145,8 @@ All under `~/.tealstreet/`. Override the directory with the
 | File                   | Contents                                                          | Sensitive?                        |
 | ---------------------- | ----------------------------------------------------------------- | --------------------------------- |
 | `listener.json`        | `{ listenerId, createdAt }`                                       | no                                |
-| `trusted-clients.json` | `{ clients: [{ clientId, label, origin, approvedAt }] }`          | no                                |
+| `pairing.json`         | `{ pairingId, createdAt }`                                        | **yes — owner-only (0600)**       |
+| `trusted-clients.json` | `{ clients: [{ clientId, label, origin, approvedAt, ownerOnly }] }` | **yes — owner-only (0600)**       |
 | `hooks.json`           | `{ hooks: [{ id, name, secret, command, account?, createdAt }] }` | **yes — contains shared secrets** |
 
 See [Config files](./config-files.md) for the full per-file map.

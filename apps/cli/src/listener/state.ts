@@ -15,6 +15,8 @@ export interface TrustedClient {
   label: string;
   origin: string;
   approvedAt: number;
+  /** Approved by a CLI that writes this file 0600. Absent on entries from older, world-readable files. */
+  ownerOnly?: true;
 }
 
 interface TrustedFile {
@@ -128,8 +130,14 @@ function isValidClientId(id: unknown): id is string {
   return typeof id === 'string' && id.length > 0 && id.length <= CLIENT_ID_MAX;
 }
 
+/**
+ * A trusted client is welcomed without a prompt, and `welcome` carries the
+ * pairing id. Entries from before this file was owner-only may have been read
+ * (a legacy copy also survives profile migration), so a replayed id would get
+ * the pairing id unprompted; they need one fresh approval, which re-adds them.
+ */
 export function isTrusted(clientId: string): TrustedClient | undefined {
-  return loadTrustedClients().clients.find((c) => c.clientId === clientId);
+  return loadTrustedClients().clients.find((c) => c.clientId === clientId && c.ownerOnly === true);
 }
 
 export function addTrustedClient(entry: { clientId: string; label: string; origin: string }): void {
@@ -143,6 +151,7 @@ export function addTrustedClient(entry: { clientId: string; label: string; origi
     label: entry.label.slice(0, 200),
     origin: entry.origin,
     approvedAt: Date.now(),
+    ownerOnly: true,
   };
   if (existing >= 0) {
     state.clients[existing] = record;
