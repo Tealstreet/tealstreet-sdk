@@ -141,8 +141,8 @@ fn complete_ack_alone_never_replaces_then_exact_never_triggered_proof_does() {
 }
 #[test]
 fn incomplete_or_foreign_cancel_proof_is_unknown_and_never_creates() {
+    // A still-NEW proof is read again while PM settles: see the TEAL-187 tests below.
     for mutation in [
-        "pending",
         "native",
         "client",
         "symbol",
@@ -161,7 +161,6 @@ fn incomplete_or_foreign_cancel_proof_is_unknown_and_never_creates() {
         let query = h.take("/papi/v1/um/algo/algoOrder");
         let mut p = proof("CANCELED");
         match mutation {
-            "pending" => p["algoStatus"] = serde_json::json!("NEW"),
             "native" => p["algoId"] = serde_json::json!(124),
             "client" => p["clientAlgoId"] = serde_json::json!("foreign"),
             "symbol" => p["symbol"] = serde_json::json!("ETHUSDT"),
@@ -191,6 +190,67 @@ fn incomplete_or_foreign_cancel_proof_is_unknown_and_never_creates() {
             "{mutation}"
         );
     }
+}
+/// PM acknowledges an algo cancel and applies it about 1.1 s later (TEAL-187).
+fn cancel_then_read_back(h: &mut Harness) {
+    h.event(Event::Command(Command::CancelOrders {
+        command: 7,
+        ids: vec!["stop".into()],
+    }));
+    let request = cancel(h);
+    h.reply(request.id, 200, "", r#"{"complete":true}"#);
+}
+#[test]
+fn a_settling_pm_algo_cancel_is_read_again_until_binance_applies_it() {
+    let mut h = ready();
+    cancel_then_read_back(&mut h);
+    for status in ["NEW", "NEW", "CANCELED"] {
+        let query = h.take("/papi/v1/um/algo/algoOrder");
+        assert!(query.url.contains("algoId=123"));
+        h.reply(query.id, 200, "", &proof(status).to_string());
+        assert!(h.result(7).is_none() || status == "CANCELED", "{status}");
+        h.advance(500.);
+    }
+    assert!(h.result(7).unwrap().is_ok(), "{:?}", h.result(7));
+    assert!(h.failures.is_empty());
+    assert!(!h.requests.iter().any(|r| r.method == Method::Delete));
+}
+#[test]
+fn a_pm_algo_cancel_still_new_after_the_bounded_reads_is_unknown_and_never_resent() {
+    let mut h = ready();
+    cancel_then_read_back(&mut h);
+    let mut reads = 0;
+    while h.result(7).is_none() {
+        let query = h.take("/papi/v1/um/algo/algoOrder");
+        reads += 1;
+        h.reply(query.id, 200, "", &proof("NEW").to_string());
+        h.advance(500.);
+    }
+    assert_eq!(reads, 9, "one read, then eight more 500 ms apart");
+    assert!(h.now <= 5_000., "settled within about 4 s");
+    assert_unknown_no_create(&h, "still new");
+    assert!(
+        h.result(7)
+            .unwrap()
+            .as_ref()
+            .unwrap_err()
+            .contains("could not be confirmed")
+    );
+    assert!(!h.requests.iter().any(|r| r.method == Method::Delete));
+    assert_eq!(h.engine.store().order("stop").unwrap().id, "stop");
+}
+#[test]
+fn a_pm_algo_cancel_read_error_while_settling_is_unknown_at_once() {
+    let mut h = ready();
+    cancel_then_read_back(&mut h);
+    let query = h.take("/papi/v1/um/algo/algoOrder");
+    h.reply(query.id, 200, "", &proof("NEW").to_string());
+    h.advance(500.);
+    let query = h.take("/papi/v1/um/algo/algoOrder");
+    h.reply(query.id, 400, "", r#"{"code":-2013,"msg":"Order does not exist."}"#);
+    assert_unknown_no_create(&h, "read error");
+    assert!(!h.has_request("/papi/v1/um/algo/algoOrder"));
+    assert!(!h.requests.iter().any(|r| r.method == Method::Delete));
 }
 #[test]
 fn ordinary_pm_limit_and_market_wire_match_master() {
