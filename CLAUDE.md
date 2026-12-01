@@ -64,6 +64,10 @@ captured validation refusals leave the order unchanged. A GTC price that may exe
 cancel-then-replace; a post-only one, or an ALO row of unknown intent after a reload, is
 refused `notSent`, never switched to GTC. See `sdk-rs/venues/hyperliquid/README.md` "Native limit amends".
 
+A refused Bitget Classic `modify-order` falls back to cancel-then-place only on 40922 (not a
+`live` limit) over a fill the store already holds; every other refusal leaves the order untouched. Every limit amend first checks
+the published `buy/sellLimitPriceRatio` band (TEAL-31). See `sdk-rs/venues/bitget/README.md`.
+
 Lighter placements complete only on venue proof (an `accountOrders` row or a
 failed `tx`), never on the `sendTx` ACK alone; plain limit amends are one native
 modify, completed only by its executed `tx`. A failed or unproven transaction
