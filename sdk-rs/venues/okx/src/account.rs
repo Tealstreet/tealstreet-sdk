@@ -1265,6 +1265,9 @@ impl Okx {
                         })
                         .cloned(),
                 );
+                for row in &mut rows {
+                    keep_client_order_id(cx.store, row);
+                }
                 // What this census may replace, decided before any per-order state
                 // moves (docs/plans/RUST_FRAME_FED_READ_COVER.md §4.1).
                 let scope = safe_cex_engine::order_read_cover::OrderReadScope::Account {
@@ -2267,7 +2270,8 @@ impl Okx {
                     {
                         self.drop_deleted_legs(cx, row.algo_id, &orders);
                     }
-                    for order in orders {
+                    for mut order in orders {
+                        keep_client_order_id(cx.store, &mut order);
                         if terminal || triggered {
                             self.trading.algo_orders.remove(&order.id);
                         } else if matches!(
@@ -2794,6 +2798,17 @@ fn mark_pending(cx: &Cx<'_, Pending>, p: &PositionRow<'_>) -> bool {
             .store
             .ticker(&m.symbol)
             .is_some_and(|t| priced(t.mark) || priced(t.last))
+}
+
+/// An OKX order's client ID never changes, so a row that omits it keeps the one
+/// already known; a bracket entry's link lives there (TEAL-19).
+fn keep_client_order_id(store: &safe_cex_engine::Store, order: &mut Order) {
+    if order.client_order_id.as_deref().is_none_or(str::is_empty) {
+        order.client_order_id = store
+            .order(&order.id)
+            .and_then(|known| known.client_order_id.clone())
+            .filter(|id| !id.is_empty());
+    }
 }
 
 fn valid_order(o: &OrderRow<'_>) -> bool {

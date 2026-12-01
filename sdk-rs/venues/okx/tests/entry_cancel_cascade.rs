@@ -993,3 +993,58 @@ fn a_negative_fill_names_the_legs() {
         "{message}"
     );
 }
+
+/// Codex FINDINGS at 0376c0e9 (ruling 6a): an order update can drop both the
+/// placement acknowledgement and the client ID; the link this client placed
+/// still drives the cascade.
+#[test]
+fn an_entry_whose_row_lost_its_client_id_still_cascades() {
+    let mut e = trading_engine();
+    e.handle(
+        5.,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: vec![
+                serde_json::from_str(
+                    r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":38000,"stopLoss":30000,"takeProfit":45000}"#,
+                )
+                .unwrap(),
+            ],
+        }),
+    );
+    let out = prepared(&mut e, 5.);
+    let placed = request(&out).clone();
+    let body: serde_json::Value = serde_json::from_str(placed.body.as_deref().unwrap()).unwrap();
+    let entry = body[0]["clOrdId"].as_str().unwrap().to_owned();
+    reply(
+        &mut e,
+        &Action::Http(placed),
+        &envelope(r#"{"ordId":"1","sCode":"0","sMsg":""}"#),
+        5.5,
+    );
+    prepared(&mut e, 5.5);
+    // The row arrives without its client ID. With a store row present, the
+    // acknowledgement is not consulted, so only the remembered link can apply.
+    e.store_mut()
+        .set_orders(vec![order("1", OrderType::Limit, None, 0.)]);
+    let out = cancel(&mut e, &["1"]);
+    let out = ok_cancel(&mut e, &out, 6.);
+    let r = request(&out).clone();
+    assert!(
+        r.url.contains("/api/v5/trade/order?") && r.url.contains("ordId=1"),
+        "{}",
+        r.url
+    );
+    let row = format!(
+        r#"{{"instId":"BTC-USDT-SWAP","ordId":"1","clOrdId":"{entry}","state":"canceled","accFillSz":"0","sz":"1","side":"buy","ordType":"limit"}}"#
+    );
+    reply(&mut e, &Action::Http(r), &envelope(&row), 6.);
+    let out = prepared(&mut e, 6.);
+    assert!(
+        request(&out)
+            .url
+            .ends_with(&format!("algoClOrdId={}s", &entry[..31])),
+        "{}",
+        request(&out).url
+    );
+}

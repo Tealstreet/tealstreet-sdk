@@ -193,6 +193,31 @@ pub struct TradingState {
     jobs: HashMap<CommandId, Job>,
     pub acknowledged: HashMap<String, Acknowledged>,
     pub(crate) algo_orders: HashMap<String, ObservedAlgo>,
+    /// Bracket links this client placed, by native id: an order update drops the
+    /// acknowledgement, and may omit the client ID too. Bounded (TEAL-19).
+    links: std::collections::VecDeque<(String, String)>,
+}
+impl TradingState {
+    const LINKS: usize = 256;
+    /// Takes only the links, so it can run while a job is borrowed.
+    fn remember_link(
+        links: &mut std::collections::VecDeque<(String, String)>,
+        id: &str,
+        link: Option<&str>,
+    ) {
+        let Some(link) = link else { return };
+        links.retain(|(known, _)| known != id);
+        if links.len() == Self::LINKS {
+            links.pop_front();
+        }
+        links.push_back((id.to_owned(), link.to_owned()));
+    }
+    fn link(&self, id: &str) -> Option<&str> {
+        self.links
+            .iter()
+            .find(|(known, _)| known == id)
+            .map(|(_, link)| link.as_str())
+    }
 }
 pub struct Acknowledged {
     pub(crate) symbol: String,
@@ -1449,11 +1474,21 @@ impl Okx {
             .collect();
         let mut cascade = Vec::new();
         for id in &ids {
+            // The store's link, or the one this client placed if a later update
+            // left the row without its client ID.
+            let stored_link = |entry: &Order| {
+                entry
+                    .client_order_id
+                    .as_deref()
+                    .filter(|id| entry_link(Some(id)).is_some())
+                    .or_else(|| self.trading.link(id))
+                    .map(str::to_owned)
+            };
             let (inst_id, known) = match cx.store.order(id) {
                 Some(entry)
                     if !is_algo(entry.kind)
                         && entry.filled == 0.0
-                        && entry_link(entry.client_order_id.as_deref()).is_some() =>
+                        && stored_link(entry).is_some() =>
                 {
                     let inst_id = cx
                         .store
@@ -1461,7 +1496,7 @@ impl Okx {
                         .ok_or_else(|| "unknown market".to_owned())?
                         .id
                         .clone();
-                    (inst_id, entry.client_order_id.clone().unwrap_or_default())
+                    (inst_id, stored_link(entry).unwrap_or_default())
                 }
                 None => match self.trading.acknowledged.get(id) {
                     Some(order) if order.link.is_some() => (
@@ -2572,16 +2607,18 @@ impl Okx {
                 if !self.account.order_final(id)
                     && let Some(market) = cx.store.market_by_id(&identity.inst_id)
                 {
+                    let link = identity
+                        .cl_ord_id
+                        .clone()
+                        .filter(|id| entry_link(Some(id)).is_some());
+                    TradingState::remember_link(&mut self.trading.links, id, link.as_deref());
                     self.trading.acknowledged.insert(
                         id.into(),
                         Acknowledged {
                             symbol: market.symbol.clone(),
                             inst_id: identity.inst_id,
                             algo: !ack.algo_id.is_empty(),
-                            link: identity
-                                .cl_ord_id
-                                .clone()
-                                .filter(|id| entry_link(Some(id)).is_some()),
+                            link,
                             version: self.account.revision,
                         },
                     );
