@@ -60,6 +60,8 @@ export function classifyFailure(child, diagnosis) {
   return 'unclassified (no failing test, package, type error or known infra signature found)';
 }
 
+// The runner parses `::cmd` at a line start and legacy `##[cmd]` anywhere in a line.
+export const publicLine = (value) => String(value).replace(/##\[/g, '# #[').replace(/^::/, ': :');
 const code = (value) => `\`${value.replace(/`/g, "'")}\``;
 export function reportFailure(label, kind, diagnosis, summary = process.env.GITHUB_STEP_SUMMARY) {
   const rows = [
@@ -68,8 +70,8 @@ export function reportFailure(label, kind, diagnosis, summary = process.env.GITH
     ...diagnosis.lint.map((value) => ['lint error', value]),
     ...diagnosis.tests.map((value) => ['failing', value]),
   ];
-  console.error(`NX ${label} diagnosis: ${kind}`);
-  for (const [name, value] of rows) console.error(`NX ${label} ${name}: ${value}`);
+  console.error(publicLine(`NX ${label} diagnosis: ${kind}`));
+  for (const [name, value] of rows) console.error(publicLine(`NX ${label} ${name}: ${value}`));
   if (summary) {
     appendFileSync(summary, `### NX \`${label}\` failed: ${kind}\n\n${rows.map(([name, value]) => `- ${name} ${code(value)}\n`).join('')}\n`);
   }

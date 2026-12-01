@@ -592,6 +592,33 @@ test('a conflicted path cannot start a workflow command or inject Markdown', asy
   assert.equal(conflictLines(conflict, markdownCode).at(-1), 'conflicted file `"sdk-rs/a\\n::warning::x\'[y](z).txt"`');
 });
 
+test('no public line can carry a legacy ##[ or line-start :: workflow command', async () => {
+  const { publicLine } = await import(commandModulePath);
+  assert.equal(publicLine('conflicted file sdk-rs/##[warning]x.txt ##[group]y'), 'conflicted file sdk-rs/# #[warning]x.txt # #[group]y');
+  assert.equal(publicLine('::error::x'), ': :error::x');
+  for (const script of ['nx-command.mjs', 'nx-overlay.mjs', 'nx-base.mjs']) {
+    const source = readFileSync(join(__dirname, '../scripts', script), 'utf8');
+    for (const [call] of source.matchAll(/console\.error\([^\n]*/g)) {
+      assert.ok(/publicLine\(|console\.error\(error\.message\)/.test(call), `${script}: ${call}`);
+    }
+  }
+});
+
+test('Git refusal records name C-quoted paths; with no named path the files are only patch candidates', async (t) => {
+  const { describeConflict, conflictLines } = await import(modulePath);
+  const f = lagFixture(t);
+  const odd = 'sdk-rs/a\nb.txt';
+  const args = { sdk: f.sdk, nx: f.nx, nxSha: git(f.nx, 'rev-parse', 'HEAD'), ancestor: f.base, head: f.head, prefix: '',
+    files: ['sdk-rs/value.txt', odd] };
+  const named = describeConflict({ ...args, stderr: 'error: patch failed: "sdk-rs/a\\nb.txt":3\nerror: "sdk-rs/a\\nb.txt": patch does not apply\n' });
+  assert.deepEqual([named.identified, named.files.map((file) => file.path)], [true, [odd]]);
+  const unnamed = describeConflict({ ...args, stderr: 'error: something unrecognised\n' });
+  assert.deepEqual([unnamed.identified, unnamed.files.length], [false, 2]);
+  const lines = conflictLines(unnamed);
+  assert.match(lines[0], /^NX overlay conflict: Git named no path; 2 file\(s\) were in the refused patch/);
+  assert.ok(lines.slice(-2).every((line) => line.startsWith('patch file ')));
+});
+
 test('an infra signature outranks a bare failed Turbo task, and ESLint files are tracked per task', async () => {
   const { diagnoseOutput, classifyFailure } = await import(commandModulePath);
   const oom = diagnoseOutput('web:build: FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\nFailed:    web#build');
