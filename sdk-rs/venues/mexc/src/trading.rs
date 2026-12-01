@@ -82,6 +82,7 @@ pub enum Call {
         symbol: String,
         side: OrderSide,
         price: f64,
+        tick: f64,
     },
 }
 #[derive(Clone)]
@@ -277,6 +278,7 @@ impl MexcFutures {
                 symbol: order.symbol.clone(),
                 side: order.side,
                 price: num::adjust(price, market.precision.price),
+                tick: market.precision.price,
             },
         })
     }
@@ -293,6 +295,7 @@ impl MexcFutures {
             symbol,
             side,
             price,
+            tick,
         } = &request.call
         else {
             return;
@@ -317,14 +320,12 @@ impl MexcFutures {
             OrderSide::Sell => band.min_ask_price,
         });
         let refusal = match limit.filter(|limit| limit.is_finite() && *limit > 0.0) {
-            None => Some(format!(
-                "Your {symbol} order was not changed: MEXC's price limits couldn't be read. Try again."
-            )),
+            None => Some(band_unreadable(symbol)),
             Some(limit) => {
-                // Both are tick prices; the allowance only absorbs f64 error.
+                // Both are tick prices: half a tick absorbs f64 error and nothing else.
                 let breached = match side {
-                    OrderSide::Buy => *price > limit * (1.0 + 1e-9),
-                    OrderSide::Sell => *price < limit * (1.0 - 1e-9),
+                    OrderSide::Buy => *price - limit > tick / 2.0,
+                    OrderSide::Sell => limit - *price > tick / 2.0,
                 };
                 breached.then(|| {
                     let (kind, edge) = match side {
@@ -2203,6 +2204,10 @@ impl MexcFutures {
 }
 
 /// Refused before any request was sent.
+/// A band read that failed refuses the amend; the order was never touched.
+pub(crate) fn band_unreadable(symbol: &str) -> String {
+    format!("Your {symbol} order was not changed: MEXC's price limits couldn't be read. Try again.")
+}
 fn not_sent(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(Outcome::NotSent)
 }

@@ -112,6 +112,8 @@ alias, which re-places the parent at its own price; only a price-only leg edit i
 tick-rounded replacement price past it is refused `NotSent` with the order untouched; so is a band
 that cannot be read (a failed request, `success:false`, or a missing field), with "Try again".
 Contracts whose catalogue publishes no `bidLimitPriceRate`/`askLimitPriceRate` skip the read.
+Price and edge are compared within half a tick, so an on-edge price passes and the next tick does
+not. The band can still move in the moment between the read and the replacement.
 
 Why a read, not a computed band: live on 2026-12-02 (team row 68, XRP_USDC), MEXC refused a
 replacement at 1.2 with `2003 Exceeded the maximum buying price 1.1515USDC`, which is

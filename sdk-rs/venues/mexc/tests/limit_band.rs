@@ -184,9 +184,11 @@ fn a_band_read_lost_in_transit_sends_no_cancel() {
     );
     let actions: Vec<_> = e.drain_actions().collect();
     assert!(sent(&actions).is_empty(), "{actions:?}");
+    let error = refusal(&actions).expect("refused");
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
     assert_eq!(
-        refusal(&actions).expect("refused").outcome,
-        Some(Outcome::NotSent)
+        error.message,
+        "Your BTCUSDT order was not changed: MEXC's price limits couldn't be read. Try again."
     );
 }
 
@@ -259,4 +261,25 @@ fn a_price_only_leg_edit_is_the_native_modify_and_reads_no_band() {
             .all(|r| !r.url.contains("contract/ticker")),
         "{next:?}"
     );
+}
+
+#[test]
+fn one_tick_past_the_edge_is_refused_on_a_fine_tick() {
+    // A 1e-8 tick on a 100 edge: a relative allowance would let 100.00000001 through.
+    let markets = banded(RATES).replace("\"priceUnit\":0.1", "\"priceUnit\":0.00000001");
+    let fine = BUY.replace("\"price\":59000", "\"price\":90");
+    let edge = r#"{"success":true,"code":0,"data":{"maxBidPrice":100,"minAskPrice":80}}"#;
+    let mut e = engine(&markets, &fine);
+    let read = band_read(&amend(&mut e, "buy", Some(100.00000001), None));
+    assert!(refusal(&reply(&mut e, &read, 200, edge)).is_some());
+    let mut e = engine(&markets, &fine);
+    let read = band_read(&amend(&mut e, "buy", Some(100.0), None));
+    assert!(refusal(&reply(&mut e, &read, 200, edge)).is_none());
+    let fine = SELL.replace("\"price\":61000", "\"price\":90");
+    let mut e = engine(&markets, &fine);
+    let read = band_read(&amend(&mut e, "sell", Some(79.99999999), None));
+    assert!(refusal(&reply(&mut e, &read, 200, edge)).is_some());
+    let mut e = engine(&markets, &fine);
+    let read = band_read(&amend(&mut e, "sell", Some(80.0), None));
+    assert!(refusal(&reply(&mut e, &read, 200, edge)).is_none());
 }
