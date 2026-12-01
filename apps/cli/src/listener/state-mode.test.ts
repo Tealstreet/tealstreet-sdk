@@ -61,3 +61,18 @@ it.skipIf(process.platform === 'win32')(
     expect(mode('trusted-clients.json')).toBe(0o600);
   },
 );
+
+// Review on #3941 at 0ebf311d: trusted clients are tightened even when the listener file is gone.
+it.skipIf(process.platform === 'win32')('tightens trusted clients when no listener id is on disk', async () => {
+  writeFileSync(join(dir, 'trusted-clients.json'), JSON.stringify({ clients: [] }), { mode: 0o644 });
+  (await import('./state')).getListenerId();
+  expect(mode('trusted-clients.json')).toBe(0o600);
+});
+
+// Review on #3941 at 0ebf311d: a leftover temp file under this pid keeps its own mode if
+// reopened, so the secret must go to a fresh, exclusively created one.
+it.skipIf(process.platform === 'win32')('never writes the pairing secret through a loose leftover temp file', async () => {
+  writeFileSync(join(dir, `pairing.json.tmp.${process.pid}`), '', { mode: 0o644 });
+  (await import('./state')).getPairingSecret();
+  expect(mode('pairing.json')).toBe(0o600);
+});

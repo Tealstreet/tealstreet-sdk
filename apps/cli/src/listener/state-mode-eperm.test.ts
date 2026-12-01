@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -35,4 +35,15 @@ it.skipIf(process.platform === 'win32')('keeps the listener id when the file can
   const state = await import('./state');
   expect(state.getListenerId()).toBe(id);
   expect(warn).toHaveBeenCalledWith(expect.stringContaining('Could not restrict'));
+});
+
+// Review on #3941 at 0ebf311d: a pairing secret others could read is replaced, never registered.
+it.skipIf(process.platform === 'win32')('replaces a pairing secret it cannot restrict to its owner', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const exposed = 'a'.repeat(64);
+  writeFileSync(join(dir, 'pairing.json'), JSON.stringify({ pairingSecret: exposed }), { mode: 0o644 });
+  const secret = (await import('./state')).getPairingSecret();
+  expect(secret).toMatch(/^[0-9a-f]{64}$/);
+  expect(secret).not.toBe(exposed);
+  expect(statSync(join(dir, 'pairing.json')).mode & 0o777).toBe(0o600);
 });
