@@ -4566,6 +4566,17 @@ fn an_update_without_a_client_id_keeps_the_known_one() {
             .as_deref(),
         Some("client")
     );
+    // Claude FINDINGS on 122f49eb: an empty client ID doesn't overwrite it either.
+    h.message(r#"{"e":"ORDER_TRADE_UPDATE","E":1002,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","c":""}}"#);
+    assert_eq!(
+        h.engine
+            .store()
+            .order(ORDER_ID)
+            .unwrap()
+            .client_order_id
+            .as_deref(),
+        Some("client")
+    );
     h.poll_late(26000.0);
     h.respond(
         ORDERS,

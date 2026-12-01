@@ -2240,10 +2240,15 @@ fn original_protection(native: &NativeOrder<'_>) -> Option<crate::trading::prote
 }
 
 /// A BingX order's client ID never changes, so a row that omits the optional
-/// field keeps the one already known; a bracket entry's link lives there (TEAL-179).
+/// field, or sends it empty, keeps the one already known; a bracket entry's
+/// link lives there (TEAL-179).
 fn keep_client_order_id(order: &mut Order, known: Option<&Order>) {
-    if order.client_order_id.is_none() {
-        order.client_order_id = known.and_then(|o| o.client_order_id.clone());
+    if order.client_order_id.as_deref().is_none_or(str::is_empty)
+        && let Some(known) = known
+            .and_then(|o| o.client_order_id.as_deref())
+            .filter(|id| !id.is_empty())
+    {
+        order.client_order_id = Some(known.to_owned());
     }
 }
 

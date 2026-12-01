@@ -643,7 +643,7 @@ pub(super) fn missed_link(
     } else if row.client_order_id.is_empty()
         && store.order(id).is_some_and(|order| {
             matches!(order.kind, OrderType::Limit | OrderType::Market)
-                && order.client_order_id.is_none()
+                && order.client_order_id.as_deref().is_none_or(str::is_empty)
                 && links.get(id).is_none()
         })
     {

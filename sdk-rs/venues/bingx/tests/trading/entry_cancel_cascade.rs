@@ -543,6 +543,18 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
         );
     }
 
+    // Claude FINDINGS on 122f49eb: an empty client ID in the store is no more
+    // known than an absent one.
+    let mut h = harness(vec![Order {
+        client_order_id: Some(String::new()),
+        ..order()
+    }]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace(&format!("{STEM}eb"), ""),
+    ));
+    assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
+
     // A plain client ID in the reply rules the link out.
     let mut h = harness(vec![id_less()]);
     cancel(&mut h, &[ENTRY]);
