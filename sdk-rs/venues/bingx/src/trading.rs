@@ -917,6 +917,7 @@ impl Trading {
                 "BingX’s follow-up check after the cancel failed: {}",
                 error.message
             ));
+            run.abandon(&error);
             let error = run.failure(error);
             let _ = cx.fail_plan(&request.plan, error);
             return;
@@ -956,7 +957,10 @@ impl Trading {
                 .is_ok()
         {
             self.advance(cx, credentials, request.command);
-        } else if let Some(note) = note {
+            return;
+        }
+        run.abandon(&error);
+        if let Some(note) = note {
             let error = run.failure(error);
             let _ = cx.fail_plan_noted(&request.plan, error, &note);
         } else {
@@ -1428,6 +1432,9 @@ impl Trading {
                 } else {
                     error
                 };
+                if uncertain {
+                    run.abandon(&error);
+                }
                 if guarded || uncertain || run.error.is_none() {
                     run.error = Some(error);
                 }

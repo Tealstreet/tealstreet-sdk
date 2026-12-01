@@ -153,6 +153,9 @@ or leg that "may still be open":
 - a lost read, or a lost or engine-sealed leg cancel, which keeps its Unknown
   outcome.
 
+Running serially, a call that fails before it is sent (for example, signing) or
+ends Unknown stops the command. Every cancel it never attempted then reports not
+cancelled, with that cause, in its `elements` row and in the terminal text.
 Every terminal also names earlier unresolved legs and every cascade call left
 unsent. Past about 3.5 KB of detail it lists the linked entries instead, ending
 in "and N more". The cascade's reads and leg cancels add no `elements` rows.

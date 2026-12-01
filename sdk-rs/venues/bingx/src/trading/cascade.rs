@@ -574,6 +574,41 @@ impl Cascade {
     }
 }
 
+impl Run {
+    /// A cascade's serial Plan ending early: every cancel it never attempted is
+    /// reported not cancelled, with the cause, in its row and in the terminal text.
+    pub(super) fn abandon(&mut self, cause: &VenueError) {
+        if self.job.cascade.is_none() {
+            return;
+        }
+        let mut skipped = Vec::new();
+        for step in std::mem::take(&mut self.job.steps) {
+            let Call::Cancel {
+                ids,
+                link: None | Some(Link::Entry(_)),
+                ..
+            } = &step.call
+            else {
+                continue;
+            };
+            let write = self.writes.begin(&step);
+            let error = not_sent(format!(
+                "Not attempted after an earlier cancel failed: {}",
+                cause.message
+            ));
+            self.writes.record_failure(write, &step.call, error);
+            skipped.extend(ids.iter().cloned());
+        }
+        if let (false, Some(cascade)) = (skipped.is_empty(), self.job.cascade.as_mut()) {
+            cascade.notes.push(format!(
+                "Not cancelled, because an earlier cancel failed ({}): {}",
+                cause.message,
+                skipped.join(", ")
+            ));
+        }
+    }
+}
+
 impl Job {
     /// A cascade read is a Read call; a cascade's cancels keep their proven-refusal
     /// resend, as when they ran as independent calls.
