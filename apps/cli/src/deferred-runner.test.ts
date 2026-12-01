@@ -159,6 +159,22 @@ it('leaves no failure arm in processSingleCommand that prints and returns', () =
   expect(source).not.toMatch(/adapter\.printError\([^;]*\);\s*return;/);
   expect(source).toContain('throw stepFailure(`Unknown command: ${cmdName}');
   expect(source).toContain('throw stepFailure(`Failed to start TWAP');
+  // Review at 836b2ed9: arms that printed and carried on, outside the print-then-return shape.
+  expect(source).toContain("throw stepFailure('Usage: audit");
+  expect(source).toContain('throw stepFailure(usage)');
+  expect(source).toContain('throw stepFailure(`Failed to reload scripts');
+  expect(source).toMatch(/if \(accountFailed\) throw /);
+  expect(source).toMatch(/if \(unknownTwap\) throw /);
+  // Every remaining direct print is inside a loop that throws once after it.
+  const direct = source.match(/adapter\.printError\(/g) ?? [];
+  expect(direct).toHaveLength(4);
+});
+
+it('a TWAP start failure that already reported is not wrapped and printed again', () => {
+  const source = sourceFunction('repl.ts', 'processSingleCommand');
+  const start = source.indexOf('throw stepFailure(`Failed to start TWAP');
+  const guard = source.lastIndexOf('alreadyReported) throw error;', start);
+  expect(guard).toBeGreaterThan(source.lastIndexOf('} catch (error) {', start));
 });
 
 it.each(switches)('drops an updater immediate created before a login change: %s', async (change) => {

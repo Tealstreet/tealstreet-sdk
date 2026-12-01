@@ -1275,7 +1275,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
         }
       }
     } else {
-      adapter.printError('Usage: audit [on|off|status|tail [N]]');
+      throw stepFailure('Usage: audit [on|off|status|tail [N]]');
     }
     return;
   }
@@ -1378,7 +1378,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
       apply();
       adapter.printSuccess(`Removed '${removed.type}'`);
     } else {
-      adapter.printError(usage);
+      throw stepFailure(usage);
     }
     return;
   }
@@ -1404,7 +1404,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
         adapter.printInfo(`  - ${s.name}`);
       }
     } catch (err) {
-      adapter.printError(`Failed to reload scripts: ${err instanceof Error ? err.message : String(err)}`);
+      throw stepFailure(`Failed to reload scripts: ${err instanceof Error ? err.message : String(err)}`);
     }
     return;
   }
@@ -1767,11 +1767,14 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     // Support both single accountName and multiple accountNames
     const names = accountNames || (accountName ? [accountName] : []);
 
+    // Every named account is tried; any failure then fails the step once.
+    let accountFailed = false;
     for (const name of names) {
       const accountConfig = adapter.getAccount(name);
 
       if (!accountConfig) {
         adapter.printError(`Account "${name}" not found`);
+        accountFailed = true;
         continue;
       }
 
@@ -1789,6 +1792,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
             adapter.printError(
               `Failed to enable account "${name}": ${error instanceof Error ? error.message : String(error)}`,
             );
+            accountFailed = true;
           }
         }
       } else if (action === 'disable') {
@@ -1808,10 +1812,12 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
             adapter.printError(
               `Failed to disable account "${name}": ${error instanceof Error ? error.message : String(error)}`,
             );
+            accountFailed = true;
           }
         }
       }
     }
+    if (accountFailed) throw Object.assign(new Error('account command failed'), { alreadyReported: true });
   }
 
   // Handle task actions (TWAP, chaser, DCA)
@@ -1888,12 +1894,14 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
             adapter.printSuccess(`TWAP started [${twapInstance.id.slice(0, 8)}]`);
           }
         } catch (error) {
+          if ((error as Error & { alreadyReported?: boolean }).alreadyReported) throw error;
           throw stepFailure(`Failed to start TWAP: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
     } else if (action === 'stop' && type === 'twap') {
       // Stop TWAP(s)
       const idsToStop = taskIds || (taskId ? [taskId] : []);
+      let unknownTwap = false;
       for (const id of idsToStop) {
         const twap = twapManager.getById(id);
         if (twap) {
@@ -1901,8 +1909,10 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
           adapter.printSuccess(`TWAP [${id.slice(0, 8)}] stopped`);
         } else {
           adapter.printError(`TWAP [${id.slice(0, 8)}] not found`);
+          unknownTwap = true;
         }
       }
+      if (unknownTwap) throw Object.assign(new Error('TWAP not found'), { alreadyReported: true });
     }
   }
 
@@ -2139,7 +2149,10 @@ async function runStep(step: import('@tealstreet/cli-core').PreprocessedStep): P
 function reportStepError(step: import('@tealstreet/cli-core').PreprocessedStep, err: Error): void {
   if (!isStorageSessionCurrent()) return;
   if (step.errorMode === 'continue') {
-    adapter.printWarning(`(continue-on-error) ${err.message}`);
+    // A failure that printed itself is not printed again as a warning.
+    if (!(err as Error & { alreadyReported?: boolean }).alreadyReported) {
+      adapter.printWarning(`(continue-on-error) ${err.message}`);
+    }
     return;
   }
   failedSteps.add(step);
