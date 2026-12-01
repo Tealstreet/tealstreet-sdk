@@ -241,7 +241,7 @@ fn a_reply_without_proof_is_read_back_from_order_history() {
                 &leg_row("101", STOP, "130", "TriggerPending"),
             );
             let r = next(&mut e);
-            reply(&mut e, &r, 200, "{}");
+            reply(&mut e, &r, 200, &leg_row("101", STOP, "130", "Cancelled"));
             let r = next(&mut e);
             assert!(is_leg_read(&r, TAKE));
             reply(
@@ -251,7 +251,7 @@ fn a_reply_without_proof_is_read_back_from_order_history() {
                 &leg_row("102", TAKE, "150", "TriggerPending"),
             );
             let r = next(&mut e);
-            reply(&mut e, &r, 200, "{}");
+            reply(&mut e, &r, 200, &leg_row("102", TAKE, "150", "Cancelled"));
         }
         assert!(finished(&idle(&mut e)).is_ok());
     }
@@ -286,7 +286,7 @@ fn a_named_leg_backpack_has_no_record_of_is_named_as_possibly_open() {
     );
     let r = next(&mut e);
     assert!(is_cancel(&r, "102"));
-    reply(&mut e, &r, 200, "{}");
+    reply(&mut e, &r, 200, &leg_row("102", TAKE, "150", "Cancelled"));
     let error = finished(&idle(&mut e)).unwrap_err();
     assert!(
         error
@@ -342,7 +342,7 @@ fn a_leg_row_that_isnt_the_entrys_protection_is_never_cancelled() {
         );
         let r = next(&mut e);
         assert!(is_cancel(&r, "102"));
-        reply(&mut e, &r, 200, "{}");
+        reply(&mut e, &r, 200, &leg_row("102", TAKE, "150", "Cancelled"));
         let error = finished(&idle(&mut e)).unwrap_err();
         assert!(
             error
@@ -446,7 +446,7 @@ fn a_leg_this_command_already_cancels_is_not_cancelled_twice() {
     );
     let r = next(&mut e);
     assert!(is_cancel(&r, "102"));
-    reply(&mut e, &r, 200, "{}");
+    reply(&mut e, &r, 200, &leg_row("102", TAKE, "150", "Cancelled"));
     let r = next(&mut e);
     assert!(is_cancel(&r, "101"));
     reply(&mut e, &r, 200, "{}");
@@ -484,9 +484,101 @@ fn an_unlinked_entry_cancels_as_before_with_no_reads() {
         &mut e,
         &r,
         200,
-        &cancel_reply("100", 0, "Cancelled", "0").replace(r#""clientId":0,"#, ""),
+        &cancel_reply("100", 0, "Cancelled", "0").replace(r#""clientId":0"#, r#""clientId":null"#),
     );
     assert!(finished(&idle(&mut e)).is_ok());
+}
+
+#[test]
+fn a_reply_that_never_reports_a_client_id_fails_closed_for_an_unidentified_entry() {
+    for body in [
+        cancel_reply("100", 0, "Cancelled", "0").replace(r#""clientId":0,"#, ""),
+        "{}".to_owned(),
+    ] {
+        let (mut e, _) = ready_orders(&format!("[{}]", entry_row(None, "0")));
+        cancel(&mut e, &["100"]);
+        let r = next(&mut e);
+        reply(&mut e, &r, 200, &body);
+        let error = finished(&idle(&mut e)).unwrap_err();
+        assert!(
+            error.message.contains("Entry 100 was cancelled")
+                && error.message.contains("didn’t report its client ID"),
+            "{}",
+            error.message
+        );
+    }
+    // A plain client ID the store knows rules a link out with no reply evidence.
+    let (mut e, _) = ready_orders(&format!("[{}]", entry_row(Some(42), "0")));
+    cancel(&mut e, &["100"]);
+    let r = next(&mut e);
+    reply(&mut e, &r, 200, "{}");
+    assert!(finished(&idle(&mut e)).is_ok());
+}
+
+#[test]
+fn a_leg_cancel_reply_that_doesnt_prove_the_leg_cancelled_names_it() {
+    for body in [
+        leg_row("101", STOP, "130", "TriggerPending"),
+        leg_row("999", STOP, "130", "Cancelled"),
+        "{}".to_owned(),
+    ] {
+        let mut e = bracket("0");
+        cancel(&mut e, &["100"]);
+        let r = next(&mut e);
+        reply(
+            &mut e,
+            &r,
+            200,
+            &cancel_reply("100", ENTRY, "Cancelled", "0"),
+        );
+        let r = next(&mut e);
+        reply(
+            &mut e,
+            &r,
+            200,
+            &leg_row("101", STOP, "130", "TriggerPending"),
+        );
+        let r = next(&mut e);
+        assert!(is_cancel(&r, "101"));
+        reply(&mut e, &r, 200, &body);
+        let r = next(&mut e);
+        reply(
+            &mut e,
+            &r,
+            200,
+            &leg_row("102", TAKE, "150", "TriggerPending"),
+        );
+        let r = next(&mut e);
+        reply(&mut e, &r, 200, &leg_row("102", TAKE, "150", "Cancelled"));
+        let error = finished(&idle(&mut e)).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("stop-loss 101 of cancelled entry 100 may still be open"),
+            "{}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn brackets_in_one_command_never_share_a_stem() {
+    let (mut e, _) = ready();
+    let bracket = r#"{"symbol":"SOL_USDC_PERP","type":"limit","side":"buy","amount":1,"price":140,"stopLoss":130}"#;
+    place(&mut e, &format!("[{}]", vec![bracket; 40].join(",")));
+    let mut stems = std::collections::HashSet::new();
+    for _ in 0..80 {
+        let Some(r) = requests(&mut e).pop() else {
+            break;
+        };
+        let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+        let client = body["clientId"].as_u64().unwrap() as u32;
+        if client & 7 == 2 {
+            assert!(stems.insert(client >> 3), "a stem was reused");
+        }
+        reply(&mut e, &r, 200, r#"{"id":"1"}"#);
+    }
+    assert_eq!(stems.len(), 40);
 }
 
 #[test]
@@ -541,7 +633,7 @@ fn an_engine_sealed_leg_cancel_names_the_legs_and_the_unattempted_cancels_once()
     for name in [
         "stop-loss 101 of cancelled entry 100",
         "take-profit of cancelled entry 100",
-        "Not cancelled, because an earlier cancel failed",
+        "Not cancelled, because Backpack didn’t confirm an earlier call",
     ] {
         assert_eq!(error.message.matches(name).count(), 1, "{}", error.message);
     }

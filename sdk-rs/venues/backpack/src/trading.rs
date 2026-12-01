@@ -190,6 +190,10 @@ impl Step {
         )
     }
 
+    fn cascade_read(&self) -> bool {
+        matches!(self, Self::Read { .. })
+    }
+
     /// One of the user's own cancels, not a cascade's leg cancel.
     fn user_cancel(&self) -> bool {
         matches!(
@@ -296,12 +300,12 @@ struct Job {
     watch_links: bool,
     /// Cancelled entries whose link only the venue's reply revealed.
     missed: Vec<String>,
+    /// Entries this cancel covers whose client ID the store never knew.
+    unidentified: Vec<String>,
 }
 
 /// The engine seals a 408/5xx itself, with no later venue callback.
-const SEALED_CAUSE: &str = "Backpack didn’t confirm it";
-/// Room the skipped list always keeps to name its cause and count.
-const SKIPPED_FLOOR: usize = 240;
+const SEALED_CAUSE: &str = "Backpack didn’t confirm an earlier call";
 
 /// `error` with the terminal detail a cascade must still name.
 fn with_note(mut error: VenueError, note: Option<&str>) -> VenueError {
@@ -345,20 +349,19 @@ impl Job {
             .collect()
     }
 
-    /// What an engine-sealed failure of the call now in flight must name. One
-    /// budget for both parts: the skipped list takes what the leg report leaves.
+    /// What an engine-sealed failure of the call now in flight must name: the
+    /// legs, compacted to leave the unattempted list its share of the budget.
     fn sealed_detail(&self) -> Option<String> {
-        let legs = self.cascade_detail();
-        let room = cascade::SKIPPED_BUDGET
-            .saturating_sub(legs.as_ref().map_or(0, String::len))
-            .max(SKIPPED_FLOOR);
-        let detail: Vec<String> = legs
+        let skipped =
+            cascade::skipped_note(&self.unattempted(), SEALED_CAUSE, cascade::SKIPPED_BUDGET);
+        let room = cascade::NOTE_BUDGET - skipped.as_ref().map_or(0, String::len);
+        let detail: Vec<String> = self
+            .cascade
+            .as_ref()
+            .and_then(|cascade| cascade.legs_detail(room))
             .into_iter()
-            .chain(cascade::skipped_note(
-                &self.unattempted(),
-                SEALED_CAUSE,
-                room,
-            ))
+            .chain(self.missed.iter().cloned())
+            .chain(skipped)
             .collect();
         (!detail.is_empty()).then(|| detail.join(". "))
     }
@@ -386,7 +389,7 @@ impl Job {
             cascade::skipped_note(&ids, cause, cascade::SKIPPED_BUDGET),
             self.cascade.as_mut(),
         ) {
-            cascade.note(note);
+            cascade.skipped(note);
         }
     }
 }
@@ -440,6 +443,8 @@ pub struct Trading {
     cancels: HashMap<String, (usize, OrderStatus)>,
     /// Bracket entries this client placed, by native ID (TEAL-180).
     links: cascade::Links,
+    /// Bracket stems this client minted lately (TEAL-180).
+    stems: std::cell::RefCell<cascade::Stems>,
 }
 
 /// A trigger amend's write: one attempt, as every Backpack write.
@@ -654,7 +659,7 @@ impl Backpack {
             .filter_map(|(kind, trigger)| trigger.map(|_| kind))
             .collect();
             let stem = (!legs.is_empty())
-                .then(|| cascade::bracket_stem(cx))
+                .then(|| self.trading.stems.borrow_mut().mint(cx))
                 .transpose()?;
             if let (Some(stem), Step::Place { order, .. }) = (stem, &mut steps[0]) {
                 order.client_id = Some(cascade::entry_id(stem, &legs));
@@ -860,6 +865,10 @@ impl Backpack {
         let mut protect = None;
         let mut linked = None;
         let watch_links = matches!(&command, Command::CancelOrders { .. });
+        let cancel_ids = match &command {
+            Command::CancelOrders { ids, .. } => ids.clone(),
+            _ => vec![],
+        };
         let (id, plan) = match command {
             Command::PlaceOrders { command, orders } => {
                 (command, self.prepare_place(cx, orders).map(|s| (s, true)))
@@ -1050,6 +1059,11 @@ impl Backpack {
                         refused: None,
                         restoring: false,
                         cascade: linked,
+                        unidentified: if watch_links {
+                            cascade::unidentified(cx.store, &self.trading.links, &cancel_ids)
+                        } else {
+                            vec![]
+                        },
                         watch_links,
                         missed: vec![],
                     },
@@ -1682,7 +1696,7 @@ impl Backpack {
                                 insert_steps(job, at, follow);
                             }
                             (Some(cascade::Link::Leg(index, kind)), Some(cascade)) => {
-                                cascade.after_leg_cancel(index, kind, None);
+                                cascade.after_leg_reply(index, kind, response.body);
                             }
                             (None, _) if job.watch_links => {
                                 if let Some(note) = cascade::missed_link(
@@ -1690,6 +1704,7 @@ impl Backpack {
                                     &self.trading.links,
                                     id,
                                     response.body,
+                                    &job.unidentified,
                                 ) {
                                     job.missed.push(note);
                                 }
@@ -2316,7 +2331,10 @@ impl Backpack {
         };
         if let Err(reason) = settled {
             let cause = reason.venue_error();
-            job.abandon(&cause.message);
+            job.abandon(&format!(
+                "the command couldn’t continue ({})",
+                cause.message
+            ));
             let error = with_note(cause, job.cascade_detail().as_deref());
             let error = job.write_plan.attach(error);
             let _ = cx.override_plan_failure_message(&managed.plan, &error.message);
@@ -2384,13 +2402,17 @@ impl Backpack {
                 _ => {}
             }
         }
-        if refused && !matches!(request.step, Step::Read { .. }) {
+        if refused && !request.step.cascade_read() {
             if request.step.user_cancel() && job.failure.is_none() {
                 job.failure = Some(error);
             }
             return self.advance_serial(cx, &request);
         }
-        job.abandon(&error.message);
+        job.abandon(&if not_sent {
+            format!("an earlier call wasn’t sent ({})", error.message)
+        } else {
+            "Backpack didn’t confirm an earlier call".to_owned()
+        });
         let detail = job.cascade_detail();
         let reporter = if data {
             UnknownReporter::Venue

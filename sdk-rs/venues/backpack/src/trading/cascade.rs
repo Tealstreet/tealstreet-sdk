@@ -11,7 +11,7 @@ const LINK_TAG: u32 = 0xF5;
 /// Below the tag, a 21-bit stem and a 3-bit mark naming the order's part.
 const STEM_MASK: u32 = (1 << 21) - 1;
 /// Terminal text is budgeted (about 4 KB); past this the entries are listed instead.
-const NOTE_BUDGET: usize = 3_500;
+pub(super) const NOTE_BUDGET: usize = 3_500;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Link {
@@ -46,25 +46,68 @@ pub(super) fn entry_id(stem: u32, legs: &[OrderType]) -> u32 {
 pub(super) fn leg_id(stem: u32, kind: OrderType) -> u32 {
     compose(stem, leg_mark(kind))
 }
-/// A new bracket's stem, sharing no linked ID with an order the store knows.
-pub(super) fn bracket_stem(cx: &Cx<'_, Pending>) -> Result<u32, String> {
-    let taken: HashSet<u32> = cx
-        .store
-        .orders()
-        .iter()
-        .filter_map(|o| o.client_order_id.as_deref()?.parse::<u32>().ok())
-        .filter(|id| reserved(*id))
-        .map(|id| (id >> 3) & STEM_MASK)
-        .collect();
-    for _ in 0..64 {
-        let mut bytes = [0u8; 4];
-        cx.fill_entropy(&mut bytes)?;
-        let stem = u32::from_le_bytes(bytes) & STEM_MASK;
-        if !taken.contains(&stem) {
-            return Ok(stem);
-        }
+/// Stems this client minted lately: a bracket prepared in the same command, or
+/// still in flight, never shares one even before its rows reach the store.
+#[derive(Default)]
+pub(super) struct Stems(VecDeque<u32>);
+impl Stems {
+    const CAP: usize = 4096;
+    /// A new bracket's stem, sharing no linked ID with an order the store knows
+    /// or a bracket this client minted lately.
+    pub(super) fn mint(&mut self, cx: &Cx<'_, Pending>) -> Result<u32, String> {
+        let stored = cx
+            .store
+            .orders()
+            .iter()
+            .filter_map(|o| o.client_order_id.as_deref()?.parse::<u32>().ok())
+            .collect::<Vec<_>>();
+        self.mint_from(&stored, |bytes| cx.fill_entropy(bytes))
     }
-    Err("Backpack cannot mint a bracket link".into())
+    fn mint_from(
+        &mut self,
+        stored: &[u32],
+        mut fill: impl FnMut(&mut [u8]) -> Result<(), String>,
+    ) -> Result<u32, String> {
+        let taken: HashSet<u32> = stored
+            .iter()
+            .filter(|id| reserved(**id))
+            .map(|id| (id >> 3) & STEM_MASK)
+            .chain(self.0.iter().copied())
+            .collect();
+        for _ in 0..64 {
+            let mut bytes = [0u8; 4];
+            fill(&mut bytes)?;
+            let stem = u32::from_le_bytes(bytes) & STEM_MASK;
+            if !taken.contains(&stem) {
+                if self.0.len() == Self::CAP {
+                    self.0.pop_front();
+                }
+                self.0.push_back(stem);
+                return Ok(stem);
+            }
+        }
+        Err("Backpack cannot mint a bracket link".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_repeated_draw_never_reuses_a_stem_minted_or_stored() {
+        let draws = [7u32, 7, 7, 9, 9, 11];
+        let mut next = draws.iter();
+        let mut fill = |bytes: &mut [u8]| {
+            bytes.copy_from_slice(&next.next().unwrap().to_le_bytes());
+            Ok(())
+        };
+        let mut stems = Stems::default();
+        let stored = [leg_id(9, OrderType::StopLoss), 9 << 3];
+        assert_eq!(stems.mint_from(&stored, &mut fill), Ok(7));
+        // 7 was minted and 9 is stored as a link: both are skipped.
+        assert_eq!(stems.mint_from(&stored, &mut fill), Ok(11));
+    }
 }
 fn leg_name(kind: OrderType) -> &'static str {
     if kind == OrderType::StopLoss {
@@ -123,6 +166,25 @@ fn linked_entry(order: &Order, links: &Links) -> Option<(u32, u32, &'static [Ord
     .into_iter()
     .flatten()
     .find_map(|client| entry_link(client).map(|(stem, legs)| (client, stem, legs)))
+}
+/// Unfilled limit entries whose client ID the store never knew, decided at
+/// admission so a snapshot dropping the row mid-cancel can't hide one.
+pub(super) fn unidentified(
+    store: &safe_cex_engine::Store,
+    links: &Links,
+    ids: &[String],
+) -> Vec<String> {
+    ids.iter()
+        .filter(|id| {
+            store.order(id).is_some_and(|order| {
+                order.kind == OrderType::Limit
+                    && order.filled == 0.0
+                    && parse_client(order.client_order_id.as_deref()).is_none()
+                    && links.get(id).is_none()
+            })
+        })
+        .cloned()
+        .collect()
 }
 /// Decided before admission: a cascade's reads need the preflight's read role.
 pub(super) fn any_linked(store: &safe_cex_engine::Store, links: &Links, ids: &[String]) -> bool {
@@ -192,6 +254,8 @@ pub(super) struct Cascade {
     /// Native IDs this command cancels anyway.
     cancelling: Vec<String>,
     notes: Vec<String>,
+    /// The user's cancels an early stop left unattempted; kept through compaction.
+    skipped: Option<String>,
 }
 
 /// Links each unfilled linked entry's cancel to its legs. The command then runs
@@ -242,12 +306,58 @@ pub(super) fn attach(
     (!cascade.entries.is_empty()).then_some(cascade)
 }
 
-/// One order row, read field by field: a field of an unexpected type or null
-/// reads as absent, so an unverified reply shape never drops the whole row and
-/// with it a check that fails closed. Only a missing order ID does.
+/// One reply field of whatever JSON type Backpack sent; an unexpected type
+/// reads as absent, so an unverified shape never drops a row and with it a
+/// check that fails closed.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Field {
+    Text(String),
+    Whole(u64),
+    Number(f64),
+    Flag(bool),
+    Other(serde::de::IgnoredAny),
+}
+impl Field {
+    fn text(&self) -> Option<String> {
+        match self {
+            Self::Text(text) => Some(text.clone()),
+            Self::Whole(n) => Some(n.to_string()),
+            _ => None,
+        }
+    }
+    fn number(&self) -> Option<f64> {
+        match self {
+            Self::Text(text) => text.trim().parse().ok(),
+            Self::Whole(n) => Some(*n as f64),
+            Self::Number(n) => Some(*n),
+            _ => None,
+        }
+    }
+}
+/// `Some(None)` for an explicit `null`, `None` for a missing key.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<Field>>, D::Error> {
+    Option::<Field>::deserialize(d).map(Some)
+}
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct Wire {
+    id: Option<Field>,
+    #[serde(deserialize_with = "present")]
+    client_id: Option<Option<Field>>,
+    symbol: Option<Field>,
+    side: Option<Field>,
+    status: Option<Field>,
+    executed_quantity: Option<Field>,
+    trigger_price: Option<Field>,
+    reduce_only: Option<Field>,
+}
+/// One order row. Only a missing order ID drops it.
 struct Row {
     id: String,
     client: Option<u32>,
+    /// The reply carried `clientId`, even as `null`: it says whether one exists.
+    client_reported: bool,
     symbol: String,
     side: String,
     status: String,
@@ -256,43 +366,36 @@ struct Row {
     reduce_only: bool,
 }
 impl Row {
-    fn read(value: &serde_json::Value) -> Option<Self> {
-        let text = |key: &str| {
-            value
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_owned()
-        };
-        let id = match value.get("id")? {
-            serde_json::Value::String(id) if !id.trim().is_empty() => id.clone(),
-            serde_json::Value::Number(id) if id.is_u64() => id.to_string(),
-            _ => return None,
-        };
-        let client = match value.get("clientId") {
-            Some(serde_json::Value::Number(n)) => n.as_u64().and_then(|n| u32::try_from(n).ok()),
-            Some(serde_json::Value::String(n)) => n.trim().parse().ok(),
-            _ => None,
-        };
-        let executed = match value.get("executedQuantity") {
-            Some(serde_json::Value::String(n)) => n.parse().ok(),
-            Some(serde_json::Value::Number(n)) => n.as_f64(),
-            _ => None,
-        };
-        let trigger = match value.get("triggerPrice") {
-            Some(serde_json::Value::String(n)) => n.parse::<f64>().is_ok_and(|n| n > 0.0),
-            Some(serde_json::Value::Number(n)) => n.as_f64().is_some_and(|n| n > 0.0),
-            _ => false,
+    fn read(wire: Wire) -> Option<Self> {
+        let text = |field: &Option<Field>| field.as_ref().and_then(Field::text).unwrap_or_default();
+        let id = wire
+            .id
+            .as_ref()
+            .and_then(Field::text)
+            .filter(|id| !id.trim().is_empty())?;
+        let client = wire
+            .client_id
+            .as_ref()
+            .and_then(|field| field.as_ref()?.text()?.trim().parse::<u32>().ok());
+        let client_reported = match &wire.client_id {
+            Some(None) => true,
+            Some(Some(field)) => field.text().is_some(),
+            None => false,
         };
         Some(Self {
             id,
             client,
-            symbol: text("symbol"),
-            side: text("side"),
-            status: text("status"),
-            executed,
-            trigger,
-            reduce_only: value.get("reduceOnly") == Some(&serde_json::Value::Bool(true)),
+            client_reported,
+            symbol: text(&wire.symbol),
+            side: text(&wire.side),
+            status: text(&wire.status),
+            executed: wire.executed_quantity.as_ref().and_then(Field::number),
+            trigger: wire
+                .trigger_price
+                .as_ref()
+                .and_then(Field::number)
+                .is_some_and(|n| n > 0.0),
+            reduce_only: matches!(wire.reduce_only, Some(Field::Flag(true))),
         })
     }
     fn filled(&self) -> Option<f64> {
@@ -303,7 +406,7 @@ impl Row {
     }
 }
 fn object(body: &str) -> Option<Row> {
-    Row::read(&serde_json::from_str(body).ok()?)
+    Row::read(serde_json::from_str(body).ok()?)
 }
 fn read_step(link: Link) -> Step {
     Step::Read { link }
@@ -412,7 +515,25 @@ impl Cascade {
         self.entries[index].state = State::Settled;
     }
 
-    /// After a leg's cancel. A refusal names the leg; an unknown one stays owed.
+    /// After a leg's accepted cancel: only its own terminal row settles it.
+    pub(super) fn after_leg_reply(&mut self, index: usize, kind: OrderType, body: &str) {
+        let entry = &mut self.entries[index];
+        let id = entry.owed_id(kind);
+        let proven = object(body).is_some_and(|row| {
+            Some(&row.id) == id.as_ref()
+                && matches!(
+                    row.status.as_str(),
+                    "Cancelled" | "Expired" | "Filled" | "TriggerFailed"
+                )
+        });
+        if !proven {
+            let note = entry.leg_unknown(kind, id.as_deref(), "Backpack didn’t confirm its cancel");
+            self.notes.push(note);
+        }
+        self.entries[index].settle_leg(kind);
+    }
+
+    /// After a leg's failed cancel. A refusal names the leg; an unknown one stays owed.
     pub(super) fn after_leg_cancel(
         &mut self,
         index: usize,
@@ -441,10 +562,10 @@ impl Cascade {
         match link {
             Link::Entry(index) => {
                 let decided = if (200..300).contains(&status) {
-                    serde_json::from_str::<Vec<serde_json::Value>>(body)
+                    serde_json::from_str::<Vec<Wire>>(body)
                         .ok()
                         .and_then(|rows| {
-                            rows.iter()
+                            rows.into_iter()
                                 .filter_map(Row::read)
                                 .find(|row| row.id == self.entries[index].id)
                         })
@@ -532,8 +653,8 @@ impl Cascade {
         }
     }
 
-    pub(super) fn note(&mut self, note: String) {
-        self.notes.push(note);
+    pub(super) fn skipped(&mut self, note: String) {
+        self.skipped = Some(note);
     }
 
     /// Every unresolved leg, and every cascade call left unsent or unproven, by name.
@@ -554,12 +675,18 @@ impl Cascade {
 
     /// The terminal detail, compacted to the entries when it would overflow.
     pub(super) fn detail(&self) -> Option<String> {
+        let legs = self.legs_detail(NOTE_BUDGET - self.skipped.as_ref().map_or(0, String::len));
+        let detail: Vec<String> = legs.into_iter().chain(self.skipped.clone()).collect();
+        (!detail.is_empty()).then(|| detail.join(". "))
+    }
+
+    pub(super) fn legs_detail(&self, budget: usize) -> Option<String> {
         let notes = self.pending();
         if notes.is_empty() {
             return None;
         }
         let detailed = notes.join(". ");
-        if detailed.len() <= NOTE_BUDGET {
+        if detailed.len() <= budget {
             return Some(detailed);
         }
         let mut text = "Backpack couldn’t confirm every order this cancel covered was cancelled; \
@@ -568,7 +695,7 @@ impl Cascade {
             .to_owned();
         let mut listed = 0;
         for entry in &self.entries {
-            if text.len() + entry.id.len() + 24 > NOTE_BUDGET {
+            if text.len() + entry.id.len() + 24 > budget {
                 break;
             }
             text.push_str(if listed == 0 { " " } else { ", " });
@@ -582,13 +709,15 @@ impl Cascade {
     }
 }
 
-/// A cancelled entry whose link only its reply revealed: the store never knew
-/// it, so its legs were not followed. A fill rules it out.
+/// A cancelled entry the command can't follow: its reply reveals a link the
+/// store never knew, or the store never knew its client ID and the reply
+/// doesn't report one either. A fill, or a reported plain client ID, rules it out.
 pub(super) fn missed_link(
     store: &safe_cex_engine::Store,
     links: &Links,
     id: &str,
     body: &str,
+    unidentified: &[String],
 ) -> Option<String> {
     let own = object(body).filter(|row| row.id == id);
     if own
@@ -604,22 +733,28 @@ pub(super) fn missed_link(
         || store
             .order(id)
             .is_some_and(|order| linked_entry(order, links).is_some());
-    revealed.then(|| format!(
-        "Entry {id} was cancelled, but any stop-loss or take-profit placed with it may still be open: Backpack hadn’t reported its link yet. Check your open orders and cancel them if you no longer want them"
+    let unreported = unidentified.iter().any(|known| known == id)
+        && !own.as_ref().is_some_and(|row| row.client_reported);
+    let reason = if revealed {
+        "Backpack hadn’t reported its link yet"
+    } else if unreported {
+        "Backpack didn’t report its client ID"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "Entry {id} was cancelled, but any stop-loss or take-profit placed with it may still be open: {reason}. Check your open orders and cancel them if you no longer want them"
     ))
 }
 
 pub(super) fn not_attempted(cause: &str) -> VenueError {
-    VenueError::new(format!(
-        "Not attempted after an earlier cancel failed: {cause}"
-    ))
-    .outcome(Outcome::NotSent)
+    VenueError::new(format!("Not attempted, because {cause}")).outcome(Outcome::NotSent)
 }
 pub(super) fn skipped_note(ids: &[&str], cause: &str, budget: usize) -> Option<String> {
     if ids.is_empty() {
         return None;
     }
-    let mut text = format!("Not cancelled, because an earlier cancel failed ({cause}):");
+    let mut text = format!("Not cancelled, because {cause}:");
     let mut listed = 0;
     for id in ids {
         if text.len() + id.len() + 24 > budget {
@@ -634,4 +769,5 @@ pub(super) fn skipped_note(ids: &[&str], cause: &str, budget: usize) -> Option<S
     }
     Some(text)
 }
-pub(super) const SKIPPED_BUDGET: usize = NOTE_BUDGET;
+/// The unattempted list's share of the terminal budget; the rest names legs.
+pub(super) const SKIPPED_BUDGET: usize = 1_000;
