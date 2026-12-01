@@ -8,7 +8,10 @@ import { Blob as NodeBlob } from 'node:buffer';
 import { createHash, createHmac } from 'node:crypto';
 import { deflateSync, gzipSync } from 'node:zlib';
 
-import { TradeTunnelTimeoutError } from '@tealstreet/http-over-websocket/src/axiosHttpOverWebsocketAdapter';
+import {
+  TradeTunnelReadinessError,
+  TradeTunnelTimeoutError,
+} from '@tealstreet/http-over-websocket/src/axiosHttpOverWebsocketAdapter';
 import { isRelayUrl } from '@tealstreet/http-over-websocket/src/tunnelEndpoints';
 import { createEngineObject } from '@tealstreet/safe-cex-wasm/workers';
 
@@ -230,6 +233,51 @@ describe('engine HTTP routing at the raw transport boundary', () => {
       await expect(routed.request(request(url))).rejects.toBe(onTime);
       expect(reports).toHaveLength(1);
       expect(reports[0]).toContain('The connection to the Tealstreet relay failed');
+    } finally { warn.mockRestore(); routed.dispose!(); }
+  });
+
+  // TEAL-64 / TEALSTREET-NEXT-E46: the connect audit retires any dial older than 6 s while JS runs and a
+  // throttled tab wakes about once a minute, so a dial connecting for 119 s means the tab was frozen.
+  const readinessExpiry = (late: number, readiness: ConstructorParameters<typeof TradeTunnelReadinessError>[2]) =>
+    new TradeTunnelReadinessError('HTTP tunnel was not ready within 30 s', {
+      config: {}, method: 'GET', url: 'https://api.bybit.com/v5/market/tickers', requestClass: 'read',
+      budgetMs: 200_000, elapsedMs: 30_000 + late, route: { selectedRegion: 'JA', tunnelHost: 'tokyo' },
+    }, readiness);
+  it.each([
+    ['frozen tab: one dial connecting for 119 s on lane 8443', readinessExpiry(88_567, {
+      stage: 'connect', socketPhase: 'connecting', socketPhaseSeconds: 119, lanePort: '8443', tunnelOutage: false,
+    }), 'warning'],
+    ['live tab: on-time expiry while the dial retries', readinessExpiry(500, {
+      stage: 'connect', socketPhase: 'retry-scheduled', socketPhaseSeconds: 2, lanePort: '8443', tunnelOutage: false,
+    }), 'notice'],
+    ['live tab: on-time expiry with a dial connecting for 5 s', readinessExpiry(500, {
+      stage: 'connect', socketPhase: 'connecting', socketPhaseSeconds: 5, lanePort: '8443', tunnelOutage: false,
+    }), 'notice'],
+    ['throttled live tab: one dial connecting for 66 s across a minute-long wake', readinessExpiry(36_000, {
+      stage: 'connect', socketPhase: 'connecting', socketPhaseSeconds: 66, lanePort: '8443', tunnelOutage: false,
+    }), 'notice'],
+    ['live tab: lane 443 with the tunnel unreachable', readinessExpiry(500, {
+      stage: 'connect', socketPhase: 'connecting', socketPhaseSeconds: 119, lanePort: '443', tunnelOutage: true,
+    }), 'notice'],
+    ['live tab: request deadline after the socket opened', new TradeTunnelTimeoutError('WSoverHTTP request timed out', {
+      config: {}, method: 'GET', url: 'https://api.bybit.com/v5/market/tickers', requestClass: 'read',
+      budgetMs: 20_000, elapsedMs: 20_400, route: { selectedRegion: 'JA', tunnelHost: 'tokyo' },
+    }), 'notice'],
+  ] as const)('reports a tunnel readiness expiry by socket phase age: %s', async (_, failure, expected) => {
+    const url = 'https://api.bybit.com/v5/market/tickers';
+    mocks.adapter.mockRejectedValueOnce(failure);
+    const reports: string[] = [];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const routed = createEngineTransport('bybit', options({ tealstreetTunnel: true }), makeRaw(), undefined, (message) => reports.push(message));
+    try {
+      await expect(routed.request(request(url))).rejects.toBe(failure);
+      if (expected === 'warning') {
+        expect(reports).toEqual([]);
+        expect(String(warn.mock.lastCall?.[0])).toContain('not a relay outage');
+      } else {
+        expect(reports).toHaveLength(1);
+        expect(reports[0]).toContain('The connection to the Tealstreet relay failed');
+      }
     } finally { warn.mockRestore(); routed.dispose!(); }
   });
 
