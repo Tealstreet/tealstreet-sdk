@@ -198,6 +198,8 @@ pub struct Acknowledged {
     pub(crate) symbol: String,
     inst_id: String,
     algo: bool,
+    /// Placed as a bracket-linked entry, so its cancel reads it back (TEAL-19).
+    linked: bool,
     pub version: u64,
 }
 struct Job {
@@ -885,7 +887,6 @@ impl Okx {
     }
 
     fn plan_place(&self, cx: &Cx<'_, Pending>, orders: Vec<PlaceOrderOpts>) -> Result<Job, String> {
-        let sole_order = orders.len() == 1;
         if orders.iter().any(|order| {
             order.bybit_bbo.is_some() || order.bybit_slippage_tolerance_ticks.is_some()
         }) {
@@ -979,9 +980,8 @@ impl Okx {
                 );
             }
             // A single-lot entry shares its client ID stem with its legs, so its
-            // cancel can find them from any client (TEAL-19). Only a sole order is
-            // linked: its legs are the next writes, inside LEG_PLACEMENT_WINDOW_MS.
-            let link = (bracket && count == 1 && sole_order)
+            // cancel can find them from any client (TEAL-19).
+            let link = (bracket && count == 1)
                 .then(|| bracket_link(cx, self.broker_tag()))
                 .transpose()?;
             if let (Some(link), Some(entry)) = (&link, regular.last_mut()) {
@@ -1034,7 +1034,8 @@ impl Okx {
                 Ok(payload)
             })
             .collect::<Result<Vec<_>, String>>()?;
-        let algos = self.full_position_algos(cx, algos)?;
+        let mut algos = self.full_position_algos(cx, algos)?;
+        self.seal_bracket_links(cx, &mut regular, &mut algos)?;
         let mut steps = Vec::new();
         for batch in regular.chunks(20) {
             steps.push(placement_step(
@@ -1053,6 +1054,68 @@ impl Okx {
             });
         }
         Ok(job(steps, Finish::Ids))
+    }
+
+    /// Writes into each linked entry and its legs how many writes can follow the
+    /// entry's batch before its last leg, so any client can bound how long a
+    /// leg OKX hasn't seen may still be in flight. Beyond one digit, it unlinks.
+    fn seal_bracket_links(
+        &self,
+        cx: &Cx<'_, Pending>,
+        regular: &mut [OrderPayload],
+        algos: &mut [AlgoWrite],
+    ) -> Result<(), String> {
+        let broker = self.broker_tag();
+        let at = broker.len() + LINK_TAG.len();
+        let batches = regular.len().div_ceil(20);
+        for (row, entry) in regular.iter_mut().enumerate() {
+            // Still unsealed: the digit after the tag is the `0` placeholder.
+            let Some(stem) = entry
+                .cl_ord_id
+                .as_deref()
+                .filter(|id| {
+                    id.len() == 32
+                        && id
+                            .strip_prefix(broker)
+                            .and_then(|r| r.strip_prefix(LINK_TAG))
+                            .is_some_and(|r| r.starts_with('0'))
+                })
+                .map(|id| id[..31].to_owned())
+            else {
+                continue;
+            };
+            let legs = |write: &AlgoWrite| {
+                matches!(write, AlgoWrite::Place(leg)
+                    if leg.algo_cl_ord_id.as_deref().is_some_and(|id| id.starts_with(&stem)))
+            };
+            let digit = algos
+                .iter()
+                .rposition(legs)
+                .map(|last| batches - row / 20 + last)
+                .and_then(|writes| COUNT_DIGITS.as_bytes().get(writes).copied());
+            for write in algos.iter_mut() {
+                let AlgoWrite::Place(leg) = write else {
+                    continue;
+                };
+                let Some(id) = leg
+                    .algo_cl_ord_id
+                    .as_mut()
+                    .filter(|id| id.starts_with(&stem))
+                else {
+                    continue;
+                };
+                match digit {
+                    Some(digit) => id.replace_range(at..=at, &char::from(digit).to_string()),
+                    None => *id = generated_order_id(cx, broker)?,
+                }
+            }
+            let id = entry.cl_ord_id.as_mut().expect("linked entry");
+            match digit {
+                Some(digit) => id.replace_range(at..=at, &char::from(digit).to_string()),
+                None => *id = generated_order_id(cx, broker)?,
+            }
+        }
+        Ok(())
     }
 
     /// OKX keeps ONE entire-position TP/SL algo per position and refuses a
@@ -1375,7 +1438,7 @@ impl Okx {
                         .clone()
                 }
                 None => match self.trading.acknowledged.get(id) {
-                    Some(order) if !order.algo => order.inst_id.clone(),
+                    Some(order) if order.linked => order.inst_id.clone(),
                     _ => continue,
                 },
                 Some(_) => continue,
@@ -1945,7 +2008,8 @@ impl Okx {
                         return Err("foreign order row".into());
                     }
                     cancelled = matches!(row.state, "canceled" | "mmp_canceled");
-                    let Some((link, legs)) = entry_link(&broker, Some(row.cl_ord_id)) else {
+                    let Some((link, legs, window)) = entry_link(&broker, Some(row.cl_ord_id))
+                    else {
                         return Ok(None);
                     };
                     let filled = row
@@ -1957,9 +2021,10 @@ impl Okx {
                     match (row.state, filled == 0.0) {
                         ("canceled" | "mmp_canceled", true) => {
                             // An unreadable creation time is treated as recent.
-                            let settled = row.c_time.parse::<f64>().is_ok_and(|created| {
-                                protocol_now - created > LEG_PLACEMENT_WINDOW_MS
-                            });
+                            let settled = row
+                                .c_time
+                                .parse::<f64>()
+                                .is_ok_and(|created| protocol_now - created > window);
                             Ok(Some((
                                 link.to_owned(),
                                 legs,
@@ -2425,6 +2490,8 @@ impl Okx {
             #[serde(rename_all = "camelCase")]
             struct Identity {
                 inst_id: String,
+                #[serde(default)]
+                cl_ord_id: Option<String>,
             }
             let identities = if step.path == "/api/v5/trade/batch-orders" {
                 serde_json::from_str::<Vec<Identity>>(&step.body)
@@ -2463,6 +2530,11 @@ impl Okx {
                             symbol: market.symbol.clone(),
                             inst_id: identity.inst_id,
                             algo: !ack.algo_id.is_empty(),
+                            linked: entry_link(
+                                self.options.broker_id.as_deref().unwrap_or(BROKER),
+                                identity.cl_ord_id.as_deref(),
+                            )
+                            .is_some(),
                             version: self.account.revision,
                         },
                     );
@@ -3491,7 +3563,7 @@ fn generated_order_id(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, Stri
 /// A bracket's client ID stem: the broker code and random characters, one short
 /// of OKX's 32 so each order appends its own mark.
 fn bracket_link(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
-    let wanted = (31 - LINK_TAG.len())
+    let wanted = (30 - LINK_TAG.len())
         .checked_sub(broker.len())
         .filter(|n| *n >= 8)
         .ok_or("OKX broker code leaves no room for a bracket link")?;
@@ -3502,15 +3574,17 @@ fn bracket_link(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
         })?);
     }
     stem.truncate(wanted);
-    Ok(format!("{broker}{LINK_TAG}{stem}"))
+    // The write-count digit is sealed once the Plan's order is known.
+    Ok(format!("{broker}{LINK_TAG}0{stem}"))
 }
 /// Follows the broker code in every bracket link. New plain IDs never start
 /// with `L`; an older one matches this two-character tag about once in 80,000.
 const LINK_TAG: &str = "LK";
-/// A linked entry is its command's sole order, so at most two leg writes follow
-/// it, each within two 20 s attempts: a named leg OKX has never seen, on an
-/// entry older than this, was never placed.
-const LEG_PLACEMENT_WINDOW_MS: f64 = 120_000.0;
+/// The link's write-count digit: how many writes can follow the entry's batch
+/// up to its last leg (1–61).
+const COUNT_DIGITS: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+/// Each write takes at most two 20 s attempts; one more bounds the entry's own.
+const WRITE_BOUND_MS: f64 = 40_000.0;
 /// The entry's last character names the legs it was placed with.
 fn entry_mark(legs: &[OrderType]) -> char {
     match legs {
@@ -3533,25 +3607,24 @@ fn leg_mark(kind: OrderType) -> char {
         't'
     }
 }
-/// A linked entry's client ID stem and the legs it was placed with.
+/// A linked entry's client ID stem, the legs it was placed with, and how long
+/// after its creation one of them may still be in flight.
 fn entry_link<'a>(
     broker: &str,
     client: Option<&'a str>,
-) -> Option<(&'a str, &'static [OrderType])> {
+) -> Option<(&'a str, &'static [OrderType], f64)> {
     let id = client.filter(|id| id.len() == 32 && id.is_ascii())?;
-    if !id
-        .strip_prefix(broker)
-        .is_some_and(|rest| rest.starts_with(LINK_TAG))
-    {
-        return None;
-    }
+    let rest = id.strip_prefix(broker)?.strip_prefix(LINK_TAG)?;
+    let writes = COUNT_DIGITS
+        .find(rest.chars().next()?)
+        .filter(|writes| *writes > 0)?;
     let legs: &'static [OrderType] = match id.as_bytes()[31] {
         b'S' => &[OrderType::StopLoss],
         b'T' => &[OrderType::TakeProfit],
         b'B' => &[OrderType::StopLoss, OrderType::TakeProfit],
         _ => return None,
     };
-    Some((&id[..31], legs))
+    Some((&id[..31], legs, (writes as f64 + 1.0) * WRITE_BOUND_MS))
 }
 fn trailing_step(symbol: &str, payload: &TrailingOrder) -> Result<Step, String> {
     let mut write = step("/api/v5/trade/order-algo", payload, 1, true)?;

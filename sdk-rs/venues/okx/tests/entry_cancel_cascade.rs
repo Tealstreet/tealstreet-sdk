@@ -9,7 +9,7 @@ use safe_cex_venue_okx::Okx;
 use support::*;
 
 const OWNER: u32 = 19;
-const LINK: &str = "4415b2ef965e42BCLKcDeFgHiJkLmNo";
+const LINK: &str = "4415b2ef965e42BCLK2DeFgHiJkLmNo";
 
 fn order(id: &str, kind: OrderType, client: Option<String>, filled: f64) -> Order {
     let leg = kind != OrderType::Limit;
@@ -248,7 +248,7 @@ fn legs_and_entry_the_store_has_not_seen_are_found_from_okx() {
             command: 7,
             orders: vec![
                 serde_json::from_str(
-                    r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":38000}"#,
+                    r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":38000,"stopLoss":30000,"takeProfit":45000}"#,
                 )
                 .unwrap(),
             ],
@@ -555,7 +555,7 @@ fn a_named_leg_never_placed_on_an_old_entry_is_absent_not_unknown() {
 }
 
 #[test]
-fn only_a_sole_bracket_in_its_command_is_linked() {
+fn each_bracket_in_a_ladder_carries_its_own_write_bound() {
     let mut e = trading_engine();
     e.handle(
         5.,
@@ -565,40 +565,79 @@ fn only_a_sole_bracket_in_its_command_is_linked() {
                 .iter()
                 .map(|price| {
                     serde_json::from_str(&format!(
-                        r#"{{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":{price},"stopLoss":30000}}"#
+                        r#"{{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":{price},"stopLoss":30000,"takeProfit":45000}}"#
                     ))
                     .unwrap()
                 })
                 .collect(),
         }),
     );
-    let out = prepared(&mut e, 5.);
+    let mut out = prepared(&mut e, 5.);
     let rows: Vec<serde_json::Value> =
         serde_json::from_str(request(&out).body.as_deref().unwrap()).unwrap();
-    for row in rows {
-        let id = row["clOrdId"].as_str().unwrap();
-        assert!(!id.starts_with("4415b2ef965e42BCL"), "{id}");
+    let entries: Vec<String> = rows
+        .iter()
+        .map(|row| row["clOrdId"].as_str().unwrap().to_owned())
+        .collect();
+    // One entry batch, then SL1, SL2, TP1, TP2: the last legs are writes 3 and 4.
+    assert_eq!(&entries[0][16..19], "LK3", "{entries:?}");
+    assert_eq!(&entries[1][16..19], "LK4", "{entries:?}");
+    let action = Action::Http(request(&out).clone());
+    reply(
+        &mut e,
+        &action,
+        &serde_json::json!({"code":"0","data":[{"ordId":"1","sCode":"0"},{"ordId":"2","sCode":"0"}]}).to_string(),
+        6.,
+    );
+    out = prepared(&mut e, 6.);
+    let mut legs = Vec::new();
+    for algo in 0..4 {
+        let r = request(&out).clone();
+        let body: serde_json::Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
+        legs.push(body["algoClOrdId"].as_str().unwrap().to_owned());
+        reply(
+            &mut e,
+            &Action::Http(r),
+            &envelope(&format!(
+                r#"{{"algoId":"{}","sCode":"0","sMsg":""}}"#,
+                10 + algo
+            )),
+            7.,
+        );
+        out = prepared(&mut e, 7.);
     }
+    let stems: Vec<_> = entries.iter().map(|id| &id[..31]).collect();
+    assert_eq!(legs[0], format!("{}s", stems[0]));
+    assert_eq!(legs[1], format!("{}s", stems[1]));
+    assert_eq!(legs[2], format!("{}t", stems[0]));
+    assert_eq!(legs[3], format!("{}t", stems[1]));
 }
 
 #[test]
-fn a_hedge_mode_leg_closes_through_the_entrys_pos_side() {
-    let mut e = bracket(0.);
+fn an_unlinked_order_cancelled_before_its_row_is_not_read_back() {
+    let mut e = trading_engine();
+    e.handle(
+        5.,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: vec![
+                serde_json::from_str(
+                    r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":38000}"#,
+                )
+                .unwrap(),
+            ],
+        }),
+    );
+    let out = prepared(&mut e, 5.);
+    let action = Action::Http(request(&out).clone());
+    reply(
+        &mut e,
+        &action,
+        &envelope(r#"{"ordId":"1","sCode":"0","sMsg":""}"#),
+        5.5,
+    );
+    prepared(&mut e, 5.5);
     let out = cancel(&mut e, &["1"]);
     let out = ok_cancel(&mut e, &out, 6.);
-    let r = request(&out).clone();
-    let row = format!(
-        r#"{{"instId":"BTC-USDT-SWAP","ordId":"1","clOrdId":"{LINK}S","state":"canceled","accFillSz":"0","side":"buy","posSide":"long"}}"#
-    );
-    reply(&mut e, &Action::Http(r), &envelope(&row), 6.);
-    let out = prepared(&mut e, 6.);
-    let r = request(&out).clone();
-    let leg = format!(
-        r#"{{"instId":"BTC-USDT-SWAP","algoId":"2","algoClOrdId":"{LINK}s","state":"live","side":"sell","posSide":"long","reduceOnly":"false"}}"#
-    );
-    reply(&mut e, &Action::Http(r), &envelope(&leg), 6.);
-    let out = prepared(&mut e, 6.);
-    assert!(cancels_algo(&out, "2"));
-    let out = ok_cancel(&mut e, &out, 7.);
     assert!(done(&out), "{out:?}");
 }

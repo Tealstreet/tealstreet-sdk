@@ -198,8 +198,10 @@ and nothing is retried. Pins: `tests/cancel_partial.rs`.
 OKX keeps attached TP/SL as standalone `order-algo` writes, so cancelling only
 the entry used to leave its legs live.
 
-**The link.** A single-lot bracket placed as its command's sole order shares one client ID stem: the broker code,
-`LK`, then random characters, 31 in all.
+**The link.** A single-lot bracket shares one client ID stem: the broker code,
+`LK`, one write-count digit, then random characters, 31 in all. The digit
+(base 62, 1–61) counts how many writes can follow the entry's batch up to its
+last leg. A command with more than that leaves the bracket unlinked.
 - The entry's `clOrdId` adds one character naming the legs it was placed with:
   `B` (both), `S` (stop-loss) or `T` (take-profit).
 - Each leg's `algoClOrdId` adds `s` or `t`.
@@ -232,25 +234,27 @@ already in the store or only shows up in the read-back. Nothing is left open
 silently. Each of these ends the command naming what may stay open:
 - a refused leg cancel;
 - an entry not confirmed cancelled, or a failed read;
-- a named leg OKX has no record of (`51603`) on an entry created within the last
-  120 s, since its placement may still be in flight. On an older entry the leg
-  was never placed: a sole bracket's at most two leg writes follow its entry,
-  each within two 20 s attempts;
+- a named leg OKX has no record of (`51603`) on an entry younger than its own
+  bound, `(digit + 1) × 40 s`, since its placement may still be in flight.
+  Each write takes at most two 20 s attempts, and the extra write covers the
+  entry's own call and clock error inside OKX's request-time tolerance. On an
+  older entry the leg was never placed;
 - a leg row that fails the checks above;
 - a lost leg cancel, which also keeps its Unknown outcome.
 
 Every terminal path also carries the earlier unresolved legs and every cascade
 call left unsent.
 
-Entries placed before this change, entries split into several lots, and
-brackets placed alongside other orders in one command have no link.
+Entries placed before this change, and entries split into several lots
+(larger than OKX's maximum order size), have no link. They keep the old
+behaviour: their legs stay open after the entry is cancelled.
 
 **Residual.** A plain order with a 32-character caller ID crafted as
-`<broker>LK…S|T|B`, placed before this change, reads as linked. Cancelling it
-within 120 s of placing it reports its phantom leg as unconfirmed. An algo
-carrying the exact linked `algoClOrdId` could only come from software outside
-this SDK, which never gives algos caller IDs. They keep the old behaviour: their legs stay open after the entry is
-cancelled.
+`<broker>LK<digit>…S|T|B`, placed before this change, reads as linked.
+Cancelling it within its bound reports its phantom leg as unconfirmed. If
+software outside this SDK also placed a reduce-only algo on the opposite side
+with the exact linked `algoClOrdId`, that algo would be cancelled. This SDK
+never gives algos caller IDs.
 
 **Live check** (team key, 2026-12-01, DOGE-USDT-SWAP):
 - a full bracket and an SL-only bracket each lost every leg when only the entry
