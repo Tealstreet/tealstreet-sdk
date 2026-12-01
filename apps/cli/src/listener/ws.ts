@@ -9,7 +9,8 @@ import type { ServerWebSocket, WebSocketHandler } from 'bun';
 import type { StandalonePlatformAdapter } from '../platform-adapter';
 import { logger } from '../logger';
 import { isOriginAllowed, getUserEmail } from './auth';
-import { isTrusted, isRetiredClientId, addTrustedClient, getPairingId } from './state';
+import { isTrusted, addTrustedClient, getPairingSecret } from './state';
+import { computePairingProof, PAIRING_CHALLENGE } from './pairing';
 import { promptApproval } from './prompt';
 import { handleCmdExec, type ProcessCommandFn } from './handlers/cmd';
 import { handleMutateAccount } from './handlers/account';
@@ -40,6 +41,8 @@ interface HelloFrame {
   clientId: string;
   label?: string;
   webCrossTradeActive?: boolean;
+  /** A browser's first-contact challenge; answered in welcome's `pairingProof`. */
+  challenge?: string;
 }
 
 function isHello(msg: unknown): msg is HelloFrame {
@@ -52,14 +55,17 @@ function isHello(msg: unknown): msg is HelloFrame {
     typeof msg.clientId === 'string' &&
     msg.clientId.length > 0 &&
     (!('label' in msg) || typeof msg.label === 'string') &&
-    (!('webCrossTradeActive' in msg) || typeof msg.webCrossTradeActive === 'boolean')
+    (!('webCrossTradeActive' in msg) || typeof msg.webCrossTradeActive === 'boolean') &&
+    (!('challenge' in msg) || typeof msg.challenge === 'string')
   );
 }
 
-function sendWelcome(ws: ServerWebSocket<WsSessionData>, listenerId: string): void {
+function sendWelcome(ws: ServerWebSocket<WsSessionData>, listenerId: string, challenge: string | undefined): void {
   const email = getUserEmail();
-  // Sent only after this client is trusted; the web checks it on a first pairing.
-  ws.send(JSON.stringify({ t: 'welcome', listenerId, pairingId: getPairingId(), user: { email } }));
+  // Sent only to a trusted client, and only the HMAC: the secret never leaves this process.
+  const pairingProof =
+    challenge && PAIRING_CHALLENGE.test(challenge) ? computePairingProof(getPairingSecret(), challenge) : undefined;
+  ws.send(JSON.stringify({ t: 'welcome', listenerId, ...(pairingProof ? { pairingProof } : {}), user: { email } }));
 }
 
 function sendRejected(ws: ServerWebSocket<WsSessionData>): void {
@@ -173,19 +179,10 @@ export function buildWebSocketHandler({
         ws.data.webCrossTradeActive = parsed.webCrossTradeActive === true;
         maybeWarnCrossTradeBoth(adapter, ws);
 
-        if (isRetiredClientId(parsed.clientId)) {
-          logger.warn(
-            `listener: refused retired client id ${parsed.clientId.slice(0, 8)} (reload the web app to pair again)`,
-          );
-          sendRejected(ws);
-          ws.close(4001, 'client-id-retired');
-          return;
-        }
-
         const known = isTrusted(parsed.clientId);
         if (known) {
           ws.data.trusted = true;
-          sendWelcome(ws, listenerId);
+          sendWelcome(ws, listenerId, parsed.challenge);
           onTrusted(ws);
           logger.info(`listener: welcomed known client ${parsed.clientId.slice(0, 8)}`);
           return;
@@ -215,7 +212,7 @@ export function buildWebSocketHandler({
             return;
           }
           ws.data.trusted = true;
-          sendWelcome(ws, listenerId);
+          sendWelcome(ws, listenerId, parsed.challenge);
           onTrusted(ws);
           adapter.printSuccess(`Approved client ${parsed.clientId.slice(0, 8)}…`);
           return;

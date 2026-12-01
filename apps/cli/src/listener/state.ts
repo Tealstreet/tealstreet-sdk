@@ -15,8 +15,6 @@ export interface TrustedClient {
   label: string;
   origin: string;
   approvedAt: number;
-  /** Approved by a CLI that writes this file 0600. Absent on entries from older, world-readable files. */
-  ownerOnly?: true;
 }
 
 interface TrustedFile {
@@ -24,7 +22,7 @@ interface TrustedFile {
 }
 
 let cachedListenerId: string | null = null;
-let cachedPairingId: string | null = null;
+let cachedPairingSecret: string | null = null;
 
 function ensureDir(): void {
   if (!existsSync(DIR())) mkdirSync(DIR(), { recursive: true });
@@ -81,31 +79,32 @@ export function getListenerId(): string {
 }
 
 /**
- * What a browser's FIRST pairing checks: the check-in registers it under the
- * user's login and `welcome` carries it. It is not the listener id, which sat in
- * a world-readable file before these were owner-only (and a legacy copy survives
- * profile migration) and which webhook claims route by, so it can be neither
- * trusted nor rotated. `pairing.json` is new, so it was only ever written 0600.
+ * The secret a browser's FIRST pairing is checked against: the startup check-in
+ * registers it under the user's login, and the listener answers each browser's
+ * challenge with `computePairingProof` (`./pairing`). It never goes over the
+ * socket, so nothing an older CLI left readable (its 0644 listener.json and
+ * trusted-clients.json, and the legacy copies profile migration keeps) can answer
+ * a fresh challenge. `pairing.json` is new, so it was only ever written 0600.
  */
-export function getPairingId(): string {
+export function getPairingSecret(): string {
   assertStorageSession();
-  if (cachedPairingId) return cachedPairingId;
+  if (cachedPairingSecret) return cachedPairingSecret;
   if (existsSync(PAIRING_FILE())) {
     restrictToOwner(PAIRING_FILE());
     try {
       const parsed: unknown = JSON.parse(readFileSync(PAIRING_FILE(), 'utf-8'));
-      if (isRecord(parsed) && typeof parsed.pairingId === 'string' && parsed.pairingId.length > 0) {
-        cachedPairingId = parsed.pairingId;
-        return cachedPairingId;
+      if (isRecord(parsed) && typeof parsed.pairingSecret === 'string' && /^[0-9a-f]{64}$/.test(parsed.pairingSecret)) {
+        cachedPairingSecret = parsed.pairingSecret;
+        return cachedPairingSecret;
       }
     } catch {
       /* fall through, regenerate */
     }
   }
-  const id = crypto.randomUUID();
-  atomicWrite(PAIRING_FILE(), JSON.stringify({ pairingId: id, createdAt: Date.now() }, null, 2));
-  cachedPairingId = id;
-  return id;
+  const secret = crypto.randomBytes(32).toString('hex');
+  atomicWrite(PAIRING_FILE(), JSON.stringify({ pairingSecret: secret, createdAt: Date.now() }, null, 2));
+  cachedPairingSecret = secret;
+  return secret;
 }
 
 export function loadTrustedClients(): TrustedFile {
@@ -135,22 +134,8 @@ function isValidClientId(id: unknown): id is string {
   return typeof id === 'string' && id.length > 0 && id.length <= CLIENT_ID_MAX;
 }
 
-/**
- * A trusted client is welcomed without a prompt, and `welcome` carries the
- * pairing id. Entries from before this file was owner-only may have been read
- * (a legacy copy also survives profile migration), so they are not trusted.
- */
 export function isTrusted(clientId: string): TrustedClient | undefined {
-  return loadTrustedClients().clients.find((c) => c.clientId === clientId && c.ownerOnly === true);
-}
-
-/**
- * A client id from such an entry is refused outright rather than re-approved:
- * approving it again would leave the disclosed copy usable. Current web builds
- * present a fresh id instead (NX `tealstreet:cli:pairingClientId`).
- */
-export function isRetiredClientId(clientId: string): boolean {
-  return loadTrustedClients().clients.some((c) => c.clientId === clientId && c.ownerOnly !== true);
+  return loadTrustedClients().clients.find((c) => c.clientId === clientId);
 }
 
 export function addTrustedClient(entry: { clientId: string; label: string; origin: string }): void {
@@ -164,7 +149,6 @@ export function addTrustedClient(entry: { clientId: string; label: string; origi
     label: entry.label.slice(0, 200),
     origin: entry.origin,
     approvedAt: Date.now(),
-    ownerOnly: true,
   };
   if (existing >= 0) {
     state.clients[existing] = record;
@@ -198,5 +182,5 @@ export function removeAllTrustedClients(): number {
 
 onStorageOwnerChange(() => {
   cachedListenerId = null;
-  cachedPairingId = null;
+  cachedPairingSecret = null;
 });

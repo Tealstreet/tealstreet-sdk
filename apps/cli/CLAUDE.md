@@ -253,7 +253,7 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
 - `cli-export.json` — Default target for the `export` / `import` REPL
   commands (vars + aliases + reserved `binds`).
 - `listener.json` — Persistent `listenerId` UUID (web clients pin it; webhook claims route by it)
-- `pairing.json` — Owner-only `pairingId` UUID the startup checkin registers and `welcome` carries; a browser's first pairing checks it
+- `pairing.json` — Owner-only `pairingSecret` the startup checkin registers; `welcome` answers a browser's challenge with an HMAC under it, never the secret itself
 - `trusted-clients.json` — Approved web `clientId` → `{label, origin, approvedAt}`
 - `hooks.json` — Webhook registry (id + secret + command). **Contains shared secrets.**
 - `scripts/` — User-authored custom scripts (one `.ts` file per script) plus three seeded files: `tsconfig.json` (only-if-missing), `types.d.ts` (regenerated on every CLI launch so ambient types stay in sync with the running binary's script-API surface — content comes from `@tealstreet/script-authoring`'s `script-types-bundle.ts`, see Phase 6 gotcha below), `hello.ts` (only-if-missing example). Loaded via dynamic `import()` by `src/scripts-store.ts`; the directory IS the registry (no JSON manifest). Invoked via the `script:<name>` REPL prefix — see SPEC §6.1 + `apps/documentation/cli/reference/commands.md#scripts`. REPL `script reload` re-scans. Phase 5's dispatcher arm in `repl.ts:runStep` awaits `awaitScriptsLoaded()` so a cold-REPL `script:foo` doesn't race the fire-and-forget initial load.
@@ -371,15 +371,17 @@ Contract:
   counterpart via `apps/web/src/app/api/utils/verifyProxyToken.ts`
   (NOT Auth0 `/userinfo` — the CLI's token is RS256-signed by us,
   not an Auth0 access token).
-- **The body carries `pairingId` (`listener/state.ts:getPairingId()`) as
-  well as `platform`, and `welcome` carries it too.** The web pins a
-  first-contact listener only when its welcome `pairingId` matches one the
-  user's CLI registered this way, so a process without the user's login
-  cannot be paired after one click and then receive their API secrets. It is
-  deliberately NOT the listener id: that sat in a world-readable
-  `listener.json` before 0600 (a legacy copy also survives profile
-  migration), and webhook claims route by it, so it can be neither trusted
-  nor rotated. `pairing.json` is new and only ever written 0600.
+- **The body carries `pairingSecret` (`listener/state.ts:getPairingSecret()`)
+  as well as `platform`.** On first contact the browser puts a random
+  `challenge` in `hello`, and `welcome` answers with `pairingProof`
+  (`listener/pairing.ts:computePairingProof`, HMAC-SHA256 under the secret).
+  NX's `/api/cli/pairing/verify` checks it, and the web pins the listener only
+  if it passes. The secret never goes over the socket. Older CLIs wrote
+  `listener.json` and `trusted-clients.json` world-readable (and profile
+  migration keeps legacy copies), so anything sent to a "trusted" client
+  could be fetched by replaying a copied client id. An HMAC answer to one
+  challenge is useless for the next. The proof formula is pinned by a shared
+  test vector on both sides; change both or neither.
 
 If you rename either side: update both `apps/cli/src/checkin.ts` and
 `apps/web/src/app/api/cli/checkin/route.ts` and

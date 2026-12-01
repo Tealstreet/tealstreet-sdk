@@ -44,19 +44,17 @@ When the web app's CLI tab targets `listener`, it opens
 
 1. **Origin allowlist.** The Sec-WebSocket-Origin header is checked against
    the configured allowlist before the socket is accepted.
-2. **`hello` frame.** Client must send `{ t: 'hello', clientId, label? }` as
+2. **`hello` frame.** Client must send `{ t: 'hello', clientId, label?, challenge? }` as
    its first frame. `clientId` is a UUID the web app generates and persists
    per browser-tab namespace; max 64 chars. `label` is an optional human
    string for the trust prompt.
 3. **Trust check.** The CLI looks up `clientId` in
    `~/.tealstreet/trusted-clients.json`. Known clients pass through silently.
-   A client id approved by a CLI older than the owner-only pairing id is
-   refused (`rejected`, close `4001`); current web builds present a new id,
-   which you approve once.
    Unknown clients pause the WS handshake and trigger a REPL prompt asking
    the operator to approve or deny.
 4. **Accept or reject.** On approval the CLI replies
-   `{ t: 'welcome', listenerId, pairingId, user: { email } }`. On rejection it replies
+   `{ t: 'welcome', listenerId, pairingProof?, user: { email } }`. `pairingProof`
+   answers the hello's `challenge` (a browser's first pairing sends one). On rejection it replies
    `{ t: 'rejected' }` then closes the socket with code **4001**.
 5. **Topic subscribe.** Welcomed clients receive snapshots for the topics
    they care about: `accounts`, `tasks`, `hook-output`.
@@ -73,9 +71,9 @@ runtime order.
 
 | `t`                         | Direction    | Payload                                                                   | Purpose                                                                                                                                                                                                                  |
 | --------------------------- | ------------ | ------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `hello`                     | client → CLI | `{ clientId, label?, webCrossTradeActive? }`                              | First frame after socket open. Identifies the web client. `webCrossTradeActive` defaults `false` and signals that this tab is the cross-trade leader with enabled configs — drives the CLI dual-engine warning.          |
+| `hello`                     | client → CLI | `{ clientId, label?, webCrossTradeActive?, challenge? }`                  | First frame after socket open. Identifies the web client. `webCrossTradeActive` defaults `false` and signals that this tab is the cross-trade leader with enabled configs — drives the CLI dual-engine warning.          |
 | `client:state`              | client → CLI | `{ webCrossTradeActive }`                                                 | Post-hello update to the per-session feature flags carried in `hello`. Fired when the web tab's leader/lock state changes mid-session.                                                                                   |
-| `welcome`                   | CLI → client | `{ listenerId, pairingId, user: { email } }`                              | Acceptance. `listenerId` is the CLI's persistent UUID — the web app pins it to detect "different CLI" on the next connect. `pairingId` is checked on a browser's first pairing. Email is display-only.                  |
+| `welcome`                   | CLI → client | `{ listenerId, pairingProof?, user: { email } }`                          | Acceptance. `listenerId` is the CLI's persistent UUID — the web app pins it to detect "different CLI" on the next connect. `pairingProof` answers the hello `challenge`; the web has the server verify it before a first pairing. Email is display-only. |
 | `rejected`                  | CLI → client | (empty body)                                                              | Trust denied. Always followed by close code `4001`.                                                                                                                                                                      |
 | `cmd:exec`                  | client → CLI | `{ id, command, account?, symbol? }`                                      | Execute `command` as if typed at the REPL prompt. Optional `account` / `symbol` scope the run.                                                                                                                           |
 | `cmd:output`                | CLI → client | `{ id, kind, text }` — `kind ∈ print \| success \| warn \| error \| info` | Streamed output. Same `PrintKind` values as the REPL renders (see [Output](../reference/output.md#output-kinds)). Webhook fires also stream on the `hook-output` topic.                                                  |
@@ -98,7 +96,7 @@ Three opaque identifiers cooperate to gate the WS.
 | ------------ | ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
 | `clientId`   | Web app (browser-tab namespace UUID; max 64)           | Sent in `hello`. Looked up in `trusted-clients.json` for double-consent.                                              |
 | `listenerId` | `~/.tealstreet/listener.json` (generated on first run) | Sent in `welcome`. Web pins it on first approval and surfaces a warning if a later `welcome` returns a different one. |
-| `pairingId`  | `~/.tealstreet/pairing.json` (owner-only)              | Registered with your account by the startup check-in and sent in `welcome`. A browser pairs for the first time only when they match. |
+| `pairingSecret` | `~/.tealstreet/pairing.json` (owner-only)           | Registered with your account by the startup check-in. Never sent over the socket: `welcome` carries only an HMAC answer to the browser's challenge, which the server checks before a first pairing. |
 
 Layers on top:
 
@@ -146,8 +144,8 @@ All under `~/.tealstreet/`. Override the directory with the
 | File                   | Contents                                                          | Sensitive?                        |
 | ---------------------- | ----------------------------------------------------------------- | --------------------------------- |
 | `listener.json`        | `{ listenerId, createdAt }`                                       | no                                |
-| `pairing.json`         | `{ pairingId, createdAt }`                                        | **yes — owner-only (0600)**       |
-| `trusted-clients.json` | `{ clients: [{ clientId, label, origin, approvedAt, ownerOnly }] }` | **yes — owner-only (0600)**       |
+| `pairing.json`         | `{ pairingSecret, createdAt }`                                    | **yes — owner-only (0600)**       |
+| `trusted-clients.json` | `{ clients: [{ clientId, label, origin, approvedAt }] }`          | owner-only (0600)                 |
 | `hooks.json`           | `{ hooks: [{ id, name, secret, command, account?, createdAt }] }` | **yes — contains shared secrets** |
 
 See [Config files](./config-files.md) for the full per-file map.
@@ -186,9 +184,9 @@ its `process.platform`. The web mounts its loopback worker if
 Mobile browsers and the iPad desktop-mode UA are hard-skipped — they
 can't reach loopback anyway.
 
-The check-in also registers a private pairing id for this CLI with your account. On a
-first pairing the web connects only to a listener whose pairing id your
-logged-in CLI registered, so another program listening on the same port can't
+The check-in also registers a private pairing secret for this CLI with your account. On
+a first pairing the web connects only to a listener that proves it holds the
+secret your logged-in CLI registered, so another program listening on the same port can't
 receive your accounts. If you run the CLI on two computers with the same
 operating system, the one that started most recently is the one a new
 browser pairs with. If a browser says the CLI isn't registered to your

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('./listener/state', () => ({
-  getPairingId: vi.fn(() => '0f8b3c4e-6a1d-4b2f-9e7a-5c3d2b1a0f9e'),
+  getPairingSecret: vi.fn(() => 'a'.repeat(64)),
 }));
 
 vi.mock('./auth', () => ({
@@ -71,7 +71,7 @@ describe('fireCheckin', () => {
     expect((init.headers as Record<string, string>)['content-type']).toBe('application/json');
     expect(JSON.parse(init.body as string)).toEqual({
       platform: 'darwin',
-      pairingId: '0f8b3c4e-6a1d-4b2f-9e7a-5c3d2b1a0f9e',
+      pairingSecret: 'a'.repeat(64),
     });
   });
 
