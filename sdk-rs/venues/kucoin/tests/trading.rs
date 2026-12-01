@@ -1639,6 +1639,88 @@ fn write_failures_preserve_definitive_refusals_and_explain_ambiguity() {
     assert_eq!(h.failures[0].outcome, Some(Outcome::NotSent));
 }
 
+/// KuCoin's answer to a reduce-only order on a flat symbol, captured live (TEAL-42).
+fn reduce_only_capture() -> (u16, String) {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/reduce-only-refusal.json")).unwrap();
+    (
+        fixture["response"]["status"].as_u64().unwrap() as u16,
+        fixture["response"]["body"].as_str().unwrap().to_owned(),
+    )
+}
+fn reduce_only_failure(status: u16, body: &str) -> (safe_cex_engine::VenueError, Harness) {
+    let mut h = Harness::new();
+    let mut reducing = order();
+    reducing.reduce_only = Some(true);
+    place(&mut h, vec![reducing]);
+    h.metadata(false, "CROSS");
+    let request = h.take("/api/v1/orders");
+    assert!(
+        request
+            .body
+            .as_deref()
+            .unwrap()
+            .contains(r#""reduceOnly":true"#)
+    );
+    h.response(&request, status, body);
+    h.pace();
+    let [error] = std::mem::take(&mut h.failures).try_into().unwrap();
+    (error, h)
+}
+
+#[test]
+fn a_reduce_only_order_with_nothing_to_reduce_is_the_engine_refusal() {
+    use safe_cex_engine::{ErrorKind, Outcome, error::REDUCE_ONLY_REFUSED};
+    let (status, body) = reduce_only_capture();
+    let (error, h) = reduce_only_failure(status, &body);
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(error.kind, Some(ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("300009"));
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("No open positions to close.")
+    );
+    // A proven refusal is never resent.
+    assert!(!h.has("/api/v1/orders"));
+    // Without the exact captured pair (HTTP 200, string code 300009, this message)
+    // the answer keeps master's verdict and text.
+    for (status, body, outcome) in [
+        (
+            200,
+            body.replace("No open positions to close.", "Some other 300009 refusal"),
+            Outcome::Rejected,
+        ),
+        (200, body.replace("300009", "300010"), Outcome::Rejected),
+        (200, body.replace("\"300009\"", "300009"), Outcome::Unknown),
+        (400, body.clone(), Outcome::Rejected),
+        (503, body.clone(), Outcome::Unknown),
+    ] {
+        let (error, _) = reduce_only_failure(status, &body);
+        assert_eq!(error.outcome, Some(outcome), "{status} {body}");
+        assert_ne!(error.message, REDUCE_ONLY_REFUSED, "{status} {body}");
+    }
+}
+
+#[test]
+fn the_reduce_only_body_on_a_cancel_keeps_the_ordinary_verdict() {
+    use safe_cex_engine::{Outcome, error::REDUCE_ONLY_REFUSED};
+    let (status, body) = reduce_only_capture();
+    let mut h = Harness::new();
+    h.set_order("old", OrderType::Limit, 6.0);
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: vec!["old".into()],
+    });
+    let cancel = h.take("/api/v1/orders/old");
+    assert_eq!(cancel.method, Method::Delete);
+    h.response(&cancel, status, &body);
+    h.pace();
+    let [error] = std::mem::take(&mut h.failures).try_into().unwrap();
+    assert_ne!(error.message, REDUCE_ONLY_REFUSED, "{error:?}");
+    assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+}
+
 #[test]
 fn a_refusal_after_an_accepted_placement_is_never_rejected() {
     let mut h = Harness::new();

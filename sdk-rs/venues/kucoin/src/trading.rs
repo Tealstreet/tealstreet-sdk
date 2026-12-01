@@ -235,6 +235,24 @@ struct Placement {
     trigger_stop_down_price: Option<String>,
 }
 
+/// "No open positions to close.": KuCoin Futures' answer to a reduce-only order on a
+/// flat symbol, captured from a team test account (tests/fixtures/reduce-only-refusal.json).
+const REDUCE_ONLY_CODE: &str = "300009";
+const REDUCE_ONLY_MESSAGE: &str = "No open positions to close.";
+
+/// Only the exact captured pair: HTTP 200 with string `code` 300009 and exactly this
+/// `msg`. Anything else, including another message under 300009, keeps its classification.
+fn reduce_only_refusal(status: u16, body: &str) -> Option<VenueError> {
+    #[derive(Deserialize)]
+    struct Refusal {
+        code: String,
+        msg: String,
+    }
+    let refusal = serde_json::from_str::<Refusal>(body).ok()?;
+    (status == 200 && refusal.code == REDUCE_ONLY_CODE && refusal.msg == REDUCE_ONLY_MESSAGE)
+        .then(|| VenueError::reduce_only_refused(refusal.msg).venue_code(REDUCE_ONLY_CODE))
+}
+
 fn advanced(kind: OrderType) -> bool {
     matches!(kind, OrderType::StopLoss | OrderType::TakeProfit)
 }
@@ -1406,6 +1424,10 @@ impl Kucoin {
                 _ => None,
             };
             let confirming = request.step.call.confirms_cancel();
+            let placing = matches!(
+                request.step.call,
+                Call::Place | Call::PlaceAfterCancel { .. }
+            );
             if let Call::ConfirmCancel(mut replacement) = request.step.call
                 && replacement.read_retries < 2
             {
@@ -1424,6 +1446,8 @@ impl Kucoin {
             }
             let mut error = if read {
                 write_failure(status, body, error)
+            } else if placing && let Some(refusal) = reduce_only_refusal(status, body) {
+                refusal
             } else {
                 dispatched_write_failure(status, body, error, FUTURES_RATE_CODES)
             };
