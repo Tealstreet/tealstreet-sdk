@@ -2244,6 +2244,12 @@ impl Registry {
                             )? {
                                 return Ok(account);
                             }
+                        } else if init.release_in_place_only == Some(true) {
+                            // The page promised these algos keep running (TEAL-26); a resident
+                            // that would stop them is not the one it confirmed.
+                            return Err(crate::envelope::ModeTransitionRefusal::Changed
+                                .reason()
+                                .into());
                         } else if self.release_delegated(&account, holder, outbox.clone())? {
                             break 'existing;
                         }

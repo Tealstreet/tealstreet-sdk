@@ -28,6 +28,10 @@ pub struct InitPayload {
     /// stopped and its key erased instead of being joined. Connection-local, like `resume`.
     #[serde(default, skip_serializing)]
     pub release_delegated: Option<bool>,
+    /// With `release_delegated`: the user was told this account's algos keep running, so a
+    /// resident that would be released and stopped instead refuses (`mode_transition_changed`).
+    #[serde(default, skip_serializing)]
+    pub release_in_place_only: Option<bool>,
     /// An explicit DELEGATED choice: the only init that may lift the bar a release left on
     /// this account. Connection-local, like `release_delegated`.
     #[serde(default, skip_serializing)]
@@ -499,6 +503,8 @@ pub fn account_signing_mode(
 pub enum ModeTransitionRefusal {
     Busy,
     Unavailable,
+    /// An in-place-only release met a resident that would be stopped instead (TEAL-26).
+    Changed,
 }
 
 impl ModeTransitionRefusal {
@@ -506,11 +512,12 @@ impl ModeTransitionRefusal {
         match self {
             Self::Busy => "mode_transition_busy",
             Self::Unavailable => "mode_transition_unavailable",
+            Self::Changed => "mode_transition_changed",
         }
     }
 
     pub fn transient(self) -> bool {
-        self == Self::Busy
+        self != Self::Unavailable
     }
 }
 
@@ -549,6 +556,9 @@ pub fn init_mode_transition_refused(
         }
         ModeTransitionRefusal::Unavailable => {
             "Delegated handover cannot safely change this account's signer; account not attached. Existing orders and algos are unchanged."
+        }
+        ModeTransitionRefusal::Changed => {
+            "This account's Delegated session changed after Cosigned was chosen, so its algos would stop; account not attached. Existing orders and algos are unchanged."
         }
     };
     msg(
@@ -1121,6 +1131,7 @@ mod mode_state_tests {
         for refusal in [
             ModeTransitionRefusal::Busy,
             ModeTransitionRefusal::Unavailable,
+            ModeTransitionRefusal::Changed,
         ] {
             let frame: Value = serde_json::from_str(&init_mode_transition_refused(
                 "candidate",
@@ -1132,7 +1143,10 @@ mod mode_state_tests {
             let fields = &frame["d"]["data"][1];
             assert_eq!(fields["kind"], "admission");
             assert_eq!(fields["reason"], refusal.reason());
-            assert_eq!(fields["transient"], refusal == ModeTransitionRefusal::Busy);
+            assert_eq!(
+                fields["transient"],
+                refusal != ModeTransitionRefusal::Unavailable
+            );
             assert_eq!(fields["attached"], false);
             assert_eq!(fields["initRefused"], true);
             assert_eq!(fields["requestedMode"], "delegated");

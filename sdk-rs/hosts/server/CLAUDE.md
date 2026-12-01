@@ -237,6 +237,8 @@ An actualMode `delegated` confirmation also carries boolean `returnsInPlace`
 (`Account.link.is_some()`): true means a Cosigned choice returns the account in place
 with its algos running (AGT-383); false means it is released and rebuilt. Cosigned
 confirmations omit it; clients treat absence (older boxes) as false.
+A `releaseInPlaceOnly` init (the page promised the algos keep running) refuses a
+resident with no link with transient `mode_transition_changed` and changes nothing.
 Socket handover and possession verification precede any transition. A verified
 resident public-key join uses the local key proof, not an unsigned startup read.
 Coinbase COSIGNED proves its opaque CDP key through native JWT/private startup,

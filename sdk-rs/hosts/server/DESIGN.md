@@ -781,6 +781,9 @@ when the account kept its browser signer link (built COSIGNED, upgraded), so a
 `releaseDelegated` join returns it in place and its algos keep running; false when
 it was built DELEGATED and a release stops and rebuilds it. It is read-only metadata
 for the client's confirm; it grants nothing and changes no dispatch.
+A client that relied on it sends `releaseInPlaceOnly: true` with the release; the
+join then refuses a resident with no link (transient `mode_transition_changed`,
+residentMode `delegated`) instead of stopping its algos, and nothing changes.
 An upgrade broadcasts to all confirmed live registrations with their own labels
 and instance IDs. Pending proofs and retired registrations get no confirmation.
 A refused handover uses the existing error envelope with initRefused=true,

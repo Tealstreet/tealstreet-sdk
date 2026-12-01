@@ -1265,3 +1265,89 @@ async fn an_account_built_delegated_says_a_cosigned_choice_does_not_return_it_in
         })
         .await;
 }
+
+fn in_place_only() -> InitPayload {
+    InitPayload {
+        release_in_place_only: Some(true),
+        ..init(true)
+    }
+}
+
+/// TEAL-26: the page told the user these algos keep running. If the resident it meets would be
+/// released and stopped instead (it was replaced by one built DELEGATED), nothing changes.
+#[tokio::test]
+async fn an_in_place_only_release_refuses_a_resident_that_would_stop_its_algos() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let request = init(false);
+            let running = Arc::new(crate::algos::Running::new(registry.algos_ended.clone()));
+            let (mut account, mut inbox) = testing::account_on(
+                testing::HeldLoad {
+                    placed: Arc::default(),
+                    load_after_ms: Some(0.),
+                    ticker: true,
+                },
+                ("A", &request.account_name, &request.exchange_name),
+                None,
+                crate::delegated::fingerprint(&request),
+                running,
+            );
+            let inner = Arc::get_mut(&mut account).unwrap();
+            inner.public_only = false;
+            inner
+                .signing
+                .set_test_resident(resident_key(Arc::new(AtomicUsize::new(0))));
+            testing::bind_identity(&mut account, &request);
+            testing::register(&registry, &account);
+            account.hold(
+                7,
+                Live {
+                    outbox: Arc::new(|_| true),
+                    token: None,
+                },
+            );
+            let resident = account.delegated().unwrap().provider();
+            let key = KeyRef("resident/signing".into());
+
+            let (refused, _) = cosigned_join(&registry, &in_place_only(), 9).await;
+            let refused = refused.map(|account| account.delegated().is_some());
+            assert!(
+                matches!(
+                    refused,
+                    Err(crate::delegated::probe::ProbeRefusal {
+                        transient: true,
+                        transition: Some(crate::envelope::ModeTransitionRefusal::Changed),
+                        ..
+                    })
+                ),
+                "an in-place-only release never stops a DELEGATED-built resident: {refused:?}"
+            );
+            assert!(account.delegated().is_some());
+            assert_eq!(
+                resident.can_sign(&key, Algorithm::HmacSha256),
+                Capability::Supported
+            );
+            assert!(!registry.delegated_barred("A", &delegated_reinit("phone")));
+            assert!(registry.holds(&account, 7));
+            assert!(inbox.try_recv().is_err(), "its algos are not disposed");
+            registry.dispose(&account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn an_in_place_only_release_still_returns_an_upgraded_account_in_place() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let mut f = upgraded(&registry);
+            let (joined, _) = cosigned_join(&registry, &in_place_only(), 9).await;
+            let joined = joined.unwrap();
+            assert!(Arc::ptr_eq(&joined, &f.account));
+            assert!(joined.delegated().is_none());
+            assert!(f.inbox.try_recv().is_err(), "its algos keep running");
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}

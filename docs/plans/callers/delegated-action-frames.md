@@ -445,6 +445,11 @@ Two optional init booleans carry an explicit mode choice; neither is a frame of 
   stay) and rebuilt as COSIGNED for this socket. A Delegated `account-signing-mode`
   confirmation tells the two apart before the choice: `returnsInPlace: true` for the
   in-place kind, `false` for the released kind; an older box omits it (treat as false).
+  A page that told the user the algos keep running adds **`releaseInPlaceOnly: true`**.
+  If the resident it then meets is the released kind (replaced since the confirmation), the
+  init is refused with transient `mode_transition_changed` (`residentMode: "delegated"`) and
+  nothing changes; as for `Busy`, the flag is not resent and the user chooses again. An older
+  box ignores the field.
 - **`claimDelegated: true`** on a DELEGATED init: the user just chose Delegated. It is
   the only init that may lift that bar, and only the bar present when the init arrived.
 
