@@ -294,14 +294,21 @@ impl Trading {
         request: &Request,
         release: &HttpRelease,
     ) -> Result<(), VenueError> {
-        if !request.protective && !request.replacement {
-            return Ok(());
-        }
-        let guard = self
+        let job = self
             .jobs
             .get(&request.command)
             .filter(|r| r.plan.owner() == request.plan.owner())
-            .and_then(|r| r.job.guard.as_ref())
+            .map(|r| &r.job);
+        if request.banded {
+            job.and_then(|job| job.band.as_ref())
+                .ok_or_else(|| not_sent("Limit price band proof is no longer available"))?
+                .check(self, store, release.time.raw_ms)?;
+        }
+        if !request.protective && !request.replacement {
+            return Ok(());
+        }
+        let guard = job
+            .and_then(|job| job.guard.as_ref())
             .ok_or_else(|| not_sent("Protective edit guard is no longer available"))?;
         if request.replacement {
             return guard.check_replacement(store);

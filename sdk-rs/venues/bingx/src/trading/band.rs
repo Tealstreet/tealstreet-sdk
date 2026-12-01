@@ -95,18 +95,18 @@ impl BandCheck {
         }
     }
 
-    /// Judged now when every receipt is fresh; otherwise returned for admission to read.
+    /// Judged now when every receipt is fresh; admission reads what is missing,
+    /// and the first destructive write's final Claim judges it again.
     pub(super) fn gate(
         self,
         trading: &Trading,
         store: &safe_cex_engine::Store,
         now: f64,
-    ) -> Result<Option<Self>, String> {
-        if self.need(trading, now).is_some() {
-            return Ok(Some(self));
+    ) -> Result<Self, String> {
+        if self.need(trading, now).is_none() {
+            self.check(trading, store, now).map_err(|e| e.message)?;
         }
-        self.check(trading, store, now).map_err(|e| e.message)?;
-        Ok(None)
+        Ok(self)
     }
 
     pub(super) fn check(

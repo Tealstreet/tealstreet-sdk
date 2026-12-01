@@ -67,6 +67,8 @@ pub struct Request {
     protective: bool,
     /// The guarded placement after a proven cancel: its final Claim re-checks the original.
     replacement: bool,
+    /// A LIMIT price move's first destructive write: its final Claim re-checks the band.
+    banded: bool,
 }
 impl Request {
     pub fn settings_scope(&self) -> Option<Option<&str>> {
@@ -148,7 +150,7 @@ struct Job {
     // A limit's cancelReplace may cancel and then refuse the placement.
     replaces_order: Option<String>,
     guard: Option<protection::Guard>,
-    // A LIMIT price move whose band proof still needs a public read.
+    // A LIMIT price move, judged against the band at admission and final Claim.
     band: Option<band::BandCheck>,
     cancelled: bool,
     // A failed bracket leaves the placed entry without the protection the user asked for.
@@ -771,6 +773,8 @@ impl Trading {
             let protective = run.job.guard.is_some() && matches!(step.call, Call::Cancel { .. });
             let replacement =
                 run.job.guard.is_some() && run.job.cancelled && matches!(step.call, Call::Place);
+            let banded = run.job.band.is_some()
+                && matches!(step.call, Call::Cancel { .. } | Call::Replace { .. });
             let shape = diagnostics::capture(
                 cx,
                 &step,
@@ -795,6 +799,7 @@ impl Trading {
                     params: step.params,
                     protective,
                     replacement,
+                    banded,
                 },
             );
         } else {
@@ -1949,7 +1954,7 @@ impl Trading {
             let band = band.gate(self, cx.store, cx.now)?;
             let mut job = self.cancel(cx, &[id.into()])?;
             job.guard = Some(guard);
-            job.band = band;
+            job.band = Some(band);
             job.continue_on_error = false;
             if let Some(Step {
                 call: Call::Cancel { absent_ok, .. },
@@ -2005,7 +2010,7 @@ impl Trading {
         );
         job.steps.front_mut().unwrap().receipts = receipts;
         job.replaces_order = Some(o.symbol.clone());
-        job.band = band;
+        job.band = Some(band);
         Ok(job)
     }
     fn leverage(

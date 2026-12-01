@@ -71,7 +71,10 @@ whichever of them it uses. It needs a band cached in the last ten minutes and
 receipts of all three references from the last 5 s. Any that is missing is read
 once (unsigned `tradingRules?symbol&timestamp`, `premiumIndex?symbol`,
 `ticker?symbol`) under the command's preflight. A failed or unusable read refuses
-the move `notSent`.
+the move `notSent`. The final Claim of the first destructive write (the
+`cancelReplace`, or the closing limit's cancel) judges the band again, including
+on any re-sign. It uses the release time and current receipts, with no I/O, so a
+reference that moved or aged after admission still refuses `notSent`.
 
 A reply with a successful `cancelResult` and no accepted replacement says the
 order was cancelled, and is Unknown. Every other non-gateway refusal of the whole

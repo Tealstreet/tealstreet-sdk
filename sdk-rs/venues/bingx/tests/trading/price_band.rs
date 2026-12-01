@@ -199,3 +199,35 @@ fn a_closing_limit_reads_stale_references_then_rejudges_its_position() {
         }
     }
 }
+
+/// Review B on #3947: the band admitted the move, then the references fell (or aged)
+/// before the destructive write was claimed; its final Claim must refuse it.
+#[test]
+fn the_first_destructive_write_rejudges_the_band_at_release() {
+    for closing in [false, true] {
+        for aged in [false, true] {
+            let mut o = order();
+            o.reduce_only = closing;
+            let mut h = Harness::new(Some((o, "LIMIT")));
+            let mut p = position();
+            p.side = PositionSide::Short;
+            h.engine.store_mut().set_positions(vec![p]);
+            h.engine.handle(
+                h.now,
+                Event::Command(Command::AmendOrder {
+                    command: 1,
+                    id: order().id,
+                    price: Some(105.0),
+                    amount: None,
+                }),
+            );
+            if aged {
+                h.now += 5_001.0;
+            } else {
+                h.quote_all(Some(90.0), Some(90.0), Some(90.0));
+            }
+            h.collect();
+            assert_refused_unchanged(&h, if aged { "reference stale" } else { "outside" });
+        }
+    }
+}
