@@ -40,8 +40,20 @@ const POSITION_READ_TAIL_MS: f64 = 30_000.0;
 const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
 /// Consecutive Hyro reads the private stream may overtake before one is admitted.
 const HYRO_OVERTAKEN_READS: u8 = 2;
-/// A HyroTrader private-auth 10003: the key is wrong, or its challenge was disabled.
-const HYRO_KEY_REJECTED: &str = "HyroTrader rejected your API key (10003). Its challenge may be inactive: check its status on HyroTrader or contact HyroTrader support";
+/// A HyroTrader private-auth key denial: the key is wrong, or its challenge was disabled.
+const HYRO_KEY_REJECTED: &str = "HyroTrader rejected your API key. Its challenge may be inactive: check its status on HyroTrader or contact HyroTrader support";
+
+/// Hyro's private-auth key denial: native 10003, or live (2026-12-01) no code and
+/// exactly "invalid api key". Any other denial stays an uncertain stream failure.
+fn hyro_key_refused(frame: &OpFrame<'_>) -> bool {
+    match frame.venue_code() {
+        Some(code) => code == "10003",
+        None => frame
+            .ret_msg
+            .as_deref()
+            .is_some_and(|text| text.eq_ignore_ascii_case("invalid api key")),
+    }
+}
 const FILL_REPAIR_GRACE_MS: f64 = 8_000.0;
 /// A failed order snapshot is retried this often until one succeeds.
 const ORDERS_RETRY_MS: f64 = 15_000.0;
@@ -1489,19 +1501,18 @@ impl BybitLinear {
             cx.clear_timer(timer);
         }
         if frame.success != Some(true) {
-            // An explicit 10003 auth denial is HyroTrader refusing the user's key (or
-            // its disabled challenge, TEALSTREET-NEXT-EC3): the account's auth failure,
-            // as REST 10003 already is. Credentials are kept; Hyro may re-enable them.
-            if expected == "auth"
-                && frame.success == Some(false)
-                && frame.venue_code().as_deref() == Some("10003")
-            {
+            // An explicit key denial is HyroTrader refusing the user's key (or its
+            // disabled challenge, TEALSTREET-NEXT-EC3): the account's auth failure, as
+            // REST 10003 already is. Credentials are kept; Hyro may re-enable them.
+            if expected == "auth" && frame.success == Some(false) && hyro_key_refused(&frame) {
                 self.fail_hyro_error(
                     cx,
                     code::AUTH_REJECTED,
-                    VenueError::new(HYRO_KEY_REJECTED)
-                        .kind(ErrorKind::AuthInvalid)
-                        .venue_code("10003"),
+                    match frame.venue_code() {
+                        Some(code) => VenueError::new(HYRO_KEY_REJECTED).venue_code(code),
+                        None => VenueError::new(HYRO_KEY_REJECTED),
+                    }
+                    .kind(ErrorKind::AuthInvalid),
                 );
             } else {
                 self.fail_hyro(cx, "private handshake rejected");

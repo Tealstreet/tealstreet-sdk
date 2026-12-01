@@ -213,19 +213,23 @@ do not change requests, deadlines, retry policy, pacing or writes.
 
 ## HyroTrader auth refusal during admission
 
-A current, correlated `auth` acknowledgement with explicit `success:false` and
-native `10003` is the account's key rejection: `auth.rejected`, kind
-`authInvalid`, venue code `10003`, "HyroTrader rejected your API key (10003)…",
-as a REST 10003 already is. It was a `stream.unavailable` until
-TEALSTREET-NEXT-EC3, which the web showed as a network failure and Sentry
-captured as an error; `auth.rejected` gives the web's HyroTrader challenge-key
-badge and a warning. Hyro also answers 10003 for a disabled challenge with an
-unchanged valid key, so the text points at the challenge, credentials are not
-deactivated, and the hosted `reason_class` stays `unknown` (`envelope.rs`).
+A current, correlated `auth` acknowledgement with explicit `success:false` that
+refuses the key is the account's key rejection: `auth.rejected`, kind
+`authInvalid`, "HyroTrader rejected your API key…", as a REST 10003 already is.
+Live Hyro (2026-12-01) sends no code for it, only
+`{"op":"auth","ret_msg":"invalid api key","success":false}`, so the key denial is
+native `10003` or exactly that text; `venueCode` is reported only when the frame
+carried one. Until TEALSTREET-NEXT-EC3 only a coded 10003 was typed, so every
+live refusal was an untyped `stream.unavailable`: a network badge on the web and
+a Sentry error. `auth.rejected` gives the web's HyroTrader challenge-key message
+and a warning. Hyro also refuses an unchanged valid key whose challenge was
+disabled, so the text points at the challenge, credentials are not deactivated,
+and the hosted `reason_class` for Hyro 10003 stays `unknown` (`envelope.rs`).
 Hosted admission refuses that attempt promptly without changing resident
 ownership or authorizing any write. Raw reply text is not copied.
-Missing/null success, other codes, subscription responses, stale request IDs and
-transport/handshake timeouts retain their existing uncertainty and retry behavior.
+Other denial texts, missing/null success, other codes, subscription responses,
+stale request IDs and transport/handshake timeouts retain their existing
+uncertainty and retry behavior.
 
 ## Execution-history fees
 

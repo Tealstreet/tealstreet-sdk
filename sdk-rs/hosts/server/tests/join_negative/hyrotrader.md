@@ -26,8 +26,8 @@ fail with an unproved socket attached. No helper, production, catalog, origin or
 signing-codec changes or live venue certification are implied.
 
 The native auth-refusal companion types only a correlated explicit auth denial
-with native 10003, as `auth.rejected`/`authInvalid` (generic `rejected` before
-TEALSTREET-NEXT-EC3). This settles the sealed wrong-secret
+refusing the key (native 10003, or live Hyro's uncoded "invalid api key"), as
+`auth.rejected`/`authInvalid` (generic `rejected` before TEALSTREET-NEXT-EC3). This settles the sealed wrong-secret
 admission without diagnosing its cause or changing the shared permanent-refusal,
 resident/provider, registration or zero-write assertions. The full Session
 fixture requires Linux protected storage; macOS refuses its valid-resident setup
