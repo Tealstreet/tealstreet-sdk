@@ -28,6 +28,10 @@ pub struct InitPayload {
     /// stopped and its key erased instead of being joined. Connection-local, like `resume`.
     #[serde(default, skip_serializing)]
     pub release_delegated: Option<bool>,
+    /// With `release_delegated`: the user was told this account's algos keep running, so a
+    /// resident that would be released and stopped instead refuses (`mode_transition_changed`).
+    #[serde(default, skip_serializing)]
+    pub release_in_place_only: Option<bool>,
     /// An explicit DELEGATED choice: the only init that may lift the bar a release left on
     /// this account. Connection-local, like `release_delegated`.
     #[serde(default, skip_serializing)]
@@ -474,28 +478,33 @@ impl AccountSigningMode {
 }
 
 /// An attachment acknowledgement, never a requested-mode or pending-proof hint.
+/// A Delegated one also says whether a Cosigned choice would return the account in
+/// place with its algos running (`returnsInPlace`, AGT-383) or release and rebuild it.
 pub fn account_signing_mode(
     account_name: &str,
     requested: AccountSigningMode,
     actual: AccountSigningMode,
+    returns_in_place: bool,
 ) -> String {
-    msg(
-        account_name,
-        "account-signing-mode",
-        json!({
-            "version": 1,
-            "requestedMode": requested,
-            "actualMode": actual,
-            "attached": true,
-            "reason": if requested == actual { "requested" } else { "delegated-enabled-elsewhere" },
-        }),
-    )
+    let mut data = json!({
+        "version": 1,
+        "requestedMode": requested,
+        "actualMode": actual,
+        "attached": true,
+        "reason": if requested == actual { "requested" } else { "delegated-enabled-elsewhere" },
+    });
+    if actual == AccountSigningMode::Delegated {
+        data["returnsInPlace"] = returns_in_place.into();
+    }
+    msg(account_name, "account-signing-mode", data)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModeTransitionRefusal {
     Busy,
     Unavailable,
+    /// An in-place-only release met a resident that would be stopped instead (TEAL-26).
+    Changed,
 }
 
 impl ModeTransitionRefusal {
@@ -503,11 +512,12 @@ impl ModeTransitionRefusal {
         match self {
             Self::Busy => "mode_transition_busy",
             Self::Unavailable => "mode_transition_unavailable",
+            Self::Changed => "mode_transition_changed",
         }
     }
 
     pub fn transient(self) -> bool {
-        self == Self::Busy
+        self != Self::Unavailable
     }
 }
 
@@ -546,6 +556,9 @@ pub fn init_mode_transition_refused(
         }
         ModeTransitionRefusal::Unavailable => {
             "Delegated handover cannot safely change this account's signer; account not attached. Existing orders and algos are unchanged."
+        }
+        ModeTransitionRefusal::Changed => {
+            "This account's Delegated session changed after Cosigned was chosen, so its algos would stop; account not attached. Existing orders and algos are unchanged."
         }
     };
     msg(
@@ -1110,7 +1123,7 @@ mod mode_state_tests {
     fn a_mode_confirmation_is_bound_to_the_attached_registration() {
         for requested in [AccountSigningMode::Cosigned, AccountSigningMode::Delegated] {
             let frame: Value = serde_json::from_str(&with_instance_id(
-                account_signing_mode("alias", requested, AccountSigningMode::Delegated),
+                account_signing_mode("alias", requested, AccountSigningMode::Delegated, false),
                 "current-registration",
             ))
             .unwrap();
@@ -1120,7 +1133,7 @@ mod mode_state_tests {
             assert_eq!(frame["d"]["instanceId"], "current-registration");
             assert_eq!(
                 frame["d"]["data"],
-                json!({"version":1,"requestedMode":requested,"actualMode":"delegated","attached":true,"reason":if requested == AccountSigningMode::Delegated {"requested"} else {"delegated-enabled-elsewhere"}})
+                json!({"version":1,"requestedMode":requested,"actualMode":"delegated","attached":true,"reason":if requested == AccountSigningMode::Delegated {"requested"} else {"delegated-enabled-elsewhere"},"returnsInPlace":false})
             );
         }
     }
@@ -1130,6 +1143,7 @@ mod mode_state_tests {
         for refusal in [
             ModeTransitionRefusal::Busy,
             ModeTransitionRefusal::Unavailable,
+            ModeTransitionRefusal::Changed,
         ] {
             let frame: Value = serde_json::from_str(&init_mode_transition_refused(
                 "candidate",
@@ -1141,7 +1155,10 @@ mod mode_state_tests {
             let fields = &frame["d"]["data"][1];
             assert_eq!(fields["kind"], "admission");
             assert_eq!(fields["reason"], refusal.reason());
-            assert_eq!(fields["transient"], refusal == ModeTransitionRefusal::Busy);
+            assert_eq!(
+                fields["transient"],
+                refusal != ModeTransitionRefusal::Unavailable
+            );
             assert_eq!(fields["attached"], false);
             assert_eq!(fields["initRefused"], true);
             assert_eq!(fields["requestedMode"], "delegated");

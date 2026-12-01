@@ -325,6 +325,28 @@ test('private command output is withheld while a nonzero child stays a failure',
   assert.equal(require('node:fs').statSync(join(directory, 'nx-test.log')).mode & 0o777, 0o600);
 });
 
+test('a failing NX run names its failing tests and withholds their messages', async (t) => {
+  const { runNxCommand } = await import(pathToFileURL(join(__dirname, '../scripts/nx-command.mjs')).href);
+  const directory = mkdtempSync(join(tmpdir(), 'nx-command-ids-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const output = [
+    'web:test-ci:  \x1b[31mFAIL\x1b[39m  src/a.test.ts > suite > keeps order 12ms',
+    'web:test-ci: AssertionError: PRIVATE_EXPECTED',
+    'web:test-ci:  FAIL  src/b.test.ts [ src/b.test.ts ]',
+    'web:test-ci:  FAIL  src/a.test.ts > suite > keeps order',
+    'not ok 2 - pin refuses tampering',
+  ].join('\n');
+  const errors = [];
+  t.mock.method(console, 'error', (line) => errors.push(line));
+  assert.throws(() => runNxCommand(directory, 'test', process.execPath,
+    ['-e', `console.log(${JSON.stringify(output)});process.exit(1)`], directory), /test failed \(1\)/);
+  assert.deepEqual(errors, [
+    'NX test failing: src/a.test.ts > suite > keeps order',
+    'NX test failing: src/b.test.ts',
+    'NX test failing: pin refuses tampering',
+  ]);
+});
+
 test('gate scripts run from the workflow merge ref, not the PR head checkout', () => {
   // A PR branch cut before these scripts existed has no .github/scripts at its head.
   assert.match(workflow, /ref: \$\{\{ github\.sha \}\}\n          path: gate\n          sparse-checkout: \.github\/scripts\n          persist-credentials: false/);
