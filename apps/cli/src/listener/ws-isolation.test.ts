@@ -110,3 +110,24 @@ it('does not save a pending A approval or send its snapshot after switching to B
   expect(ws.data.trusted).toBe(false);
   expect(frames).toEqual([]);
 });
+
+// NX #10710: welcome answers the browser's challenge with an HMAC under the pairing
+// secret; the secret itself never goes over the socket.
+it('answers a hello challenge with the pairing proof, and only with the proof', async () => {
+  const f = await fixture();
+  const { computePairingProof } = await import('./pairing');
+  f.state.addTrustedClient({ clientId: 'browser', label: 'A browser', origin: 'https://v3.tealstreet.io' });
+  const handler = f.buildWebSocketHandler(f.options());
+  const challenge = 'c'.repeat(64);
+  const withChallenge = socket();
+  handler.open?.(withChallenge.ws);
+  await handler.message?.(withChallenge.ws, JSON.stringify({ t: 'hello', clientId: 'browser', challenge }));
+  const welcome = withChallenge.frames.find((frame) => (frame as { t?: string }).t === 'welcome');
+  expect(welcome).toMatchObject({ pairingProof: computePairingProof(f.state.getPairingSecret(), challenge) });
+  expect(JSON.stringify(withChallenge.frames)).not.toContain(f.state.getPairingSecret());
+
+  const noChallenge = socket();
+  handler.open?.(noChallenge.ws);
+  await handler.message?.(noChallenge.ws, JSON.stringify({ t: 'hello', clientId: 'browser', challenge: 'not-hex' }));
+  expect(noChallenge.frames.find((frame) => (frame as { t?: string }).t === 'welcome')).not.toHaveProperty('pairingProof');
+});
