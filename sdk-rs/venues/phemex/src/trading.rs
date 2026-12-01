@@ -368,6 +368,8 @@ enum Call {
         before: Vec<Order>,
         ids: Vec<String>,
     },
+    /// A plain limit's native edit; the order keeps its id.
+    Amend { before: Box<Order> },
     /// A nuke's venue cancel-all; it names no order, so no row or repair state follows it.
     CancelAccount,
     Settings {
@@ -1215,6 +1217,14 @@ impl PhemexPerpetuals {
             }
             None => parent.reduce_only,
         };
+        if !child_amend
+            && parent.kind == OrderType::Limit
+            && tp.is_none()
+            && sl.is_none()
+            && (amount.is_none() || parent.filled == 0.)
+        {
+            return self.native_replace(cx, parent, position_side, price, amount);
+        }
         let opts = PlaceOrderOpts {
             symbol: parent.symbol.clone(),
             kind: parent.kind,
@@ -1285,6 +1295,57 @@ impl PhemexPerpetuals {
         let mut cancel = self.cancel_plan(cx, vec![base])?;
         cancel.extend(replacement);
         Ok(cancel)
+    }
+
+    /// A plain limit's edit in place: Phemex answers a refusal with data null and
+    /// keeps the order resting (live, 2026-12-01). Whether `orderQtyRq` counts
+    /// fills is undocumented, so only an unfilled order is resized here.
+    fn native_replace(
+        &self,
+        cx: &Cx<'_, Pending>,
+        parent: &Order,
+        position_side: Option<&str>,
+        price: Option<f64>,
+        amount: Option<f64>,
+    ) -> Result<VecDeque<Step>, String> {
+        let m = cx
+            .store
+            .market(&parent.symbol)
+            .ok_or("Phemex amendment market not found")?;
+        let pos_side = match position_side {
+            Some(side) => side.to_owned(),
+            None if self.account.mode(&parent.symbol) == Some(PositionMode::Oneway) => {
+                "Merged".into()
+            }
+            None => return Err("Phemex amendment position side is unknown".into()),
+        };
+        if !matches!(pos_side.as_str(), "Merged" | "Long" | "Short") {
+            return Err("Phemex amendment position side is invalid".into());
+        }
+        let price = price.map(|p| positive(p, m.precision.price)).transpose()?;
+        let qty = amount
+            .map(|q| positive(q, m.precision.amount))
+            .transpose()?;
+        let mut params = vec![
+            ("symbol", self.native_symbol(&m.symbol).to_owned()),
+            ("orderID", parent.id.clone()),
+            ("posSide", pos_side),
+        ];
+        if let Some(price) = price {
+            params.push(("priceRp", num::format(price)));
+        }
+        if let Some(qty) = qty {
+            params.push(("orderQtyRq", num::format(qty)));
+        }
+        Ok(VecDeque::from([Step {
+            method: Method::Put,
+            path: "/g-orders/replace",
+            query: query(params),
+            call: Call::Amend {
+                before: Box::new(parent.clone()),
+            },
+            replacement: None,
+        }]))
     }
 
     /// For a stop, take-profit or trigger edit: the final pre-cancel check and
@@ -2464,6 +2525,18 @@ impl PhemexPerpetuals {
                         | 20004
                         | 39999
                 );
+                if let Call::Amend { before } = call
+                    && env.data.as_ref().is_none_or(|data| data.get() == "null")
+                    && listed
+                {
+                    // The order rests untouched: nothing was cancelled first.
+                    resolved = true;
+                    refusal_code = Some(NativeCode::Int(code));
+                    return Err(format!(
+                        "Your {} limit order was not changed: Phemex {} {}",
+                        before.symbol, code, env.msg
+                    ));
+                }
                 if matches!(call, Call::Place { .. })
                     && env.data.as_ref().is_none_or(|data| data.get() == "null")
                     && listed
@@ -2602,6 +2675,20 @@ impl PhemexPerpetuals {
                     if let Some(error) = ack.problem {
                         return Err(error);
                     }
+                }
+                Call::Amend { before } => {
+                    let raw = env
+                        .data
+                        .filter(|raw| raw.get() != "null")
+                        .ok_or("Phemex missing replace acknowledgement")?;
+                    let identity: Identity = serde_json::from_str(raw.get())
+                        .map_err(|_| "Phemex’s replace reply couldn’t be read")?;
+                    if identity.order_id != before.id || identity.biz_error != 0 {
+                        return Err("Phemex replace acknowledgement names another order".into());
+                    }
+                    // The socket's Replace/ReAdded frame carries the new price and size.
+                    known_effects = true;
+                    cx.store.invalidate_order_snapshots();
                 }
                 // Documented `"data":0`: a bare number that names no order.
                 // Code 0 is the acknowledgement; data is not a count (shown live).
