@@ -757,8 +757,11 @@ impl MexcFutures {
             Pending::Trade(request) => {
                 let error = VenueError::new(error).kind(ErrorKind::Network);
                 // The amend read precedes the replacement, which was never sent.
-                let before_write = matches!(request.call, trading::Call::AmendRead { .. })
-                    || if let trading::Call::ProtectiveRead { after_cancel, .. } = &request.call {
+                let before_write =
+                    matches!(
+                        request.call,
+                        trading::Call::AmendRead { .. } | trading::Call::BandRead { .. }
+                    ) || if let trading::Call::ProtectiveRead { after_cancel, .. } = &request.call {
                         !*after_cancel
                     } else {
                         false

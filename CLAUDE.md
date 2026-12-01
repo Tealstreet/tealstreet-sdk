@@ -77,9 +77,9 @@ A refused Bitget Classic `modify-order` falls back to cancel-then-place only on 
 `live` limit) over a fill the store already holds; every other refusal leaves the order untouched. Every limit amend first checks
 the published `buy/sellLimitPriceRatio` band (TEAL-31). See `sdk-rs/venues/bitget/README.md`.
 
-MEXC has no regular-limit modify. A limit amend that would cancel first checks the published
-`bid/askLimitPriceRate` band against a fresh index (live-confirmed reference), read from the store's
-seen-times so a shared public feed counts (TEAL-29).
+MEXC has no regular-limit modify. A limit amend that would cancel first reads the live band
+(`maxBidPrice`/`minAskPrice` from the contract ticker) and refuses `NotSent` past it or when it
+cannot be read; computing it from cached quotes failed live (TEAL-29).
 See `sdk-rs/venues/mexc/README.md` "Limit amends".
 
 Lighter placements complete only on venue proof (an `accountOrders` row or a
