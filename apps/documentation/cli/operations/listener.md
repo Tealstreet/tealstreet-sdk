@@ -49,9 +49,10 @@ When the web app's CLI tab targets `listener`, it opens
    per browser-tab namespace; max 64 chars. `label` is an optional human
    string for the trust prompt.
 3. **Trust check.** The CLI looks up `clientId` in
-   `~/.tealstreet/trusted-clients.json`. Known clients pass through silently.
-   Unknown clients pause the WS handshake and trigger a REPL prompt asking
-   the operator to approve or deny.
+   `~/.tealstreet/trusted-clients.json`. Paired clients pass through
+   silently. Unknown clients, and entries approved before pairing, pause the
+   WS handshake and trigger a REPL prompt asking the operator to approve or
+   deny.
 4. **Accept or reject.** On approval the CLI replies
    `{ t: 'welcome', listenerId, pairingProof?, user: { email } }`. `pairingProof`
    answers the hello's `challenge` (current browsers send one in every hello). On rejection it replies
