@@ -565,6 +565,14 @@ impl OwnPlacements {
             if seen.is_none() && self.unsent_leg(&key, &aliases, &legs, &full, now) {
                 self.mark_joint(&key, &aliases, now);
             }
+            // An own join only adds a leg: one lost while provisional was
+            // swapped by another client before this command settled (Review O).
+            let lost = seen
+                .as_ref()
+                .is_some_and(|seen| seen.iter().any(|leg| !legs.contains(leg)));
+            if lost && self.provisional.remove(&key).is_some() {
+                self.mark_joint(&key, &aliases, now);
+            }
             let grew = seen.is_some_and(|seen| legs.iter().any(|leg| !seen.contains(leg)));
             let own_join = grew
                 && self
@@ -1177,6 +1185,27 @@ mod tests {
     const SIZED_TP: &str = r#"{"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":1,"price":45000}"#;
     const TRIGGER: &str = r#"{"symbol":"BTCUSDT","type":"conditional","side":"sell","amount":1,"price":36000,"triggerPrice":36000,"reduceOnly":true}"#;
     const BRACKET: &str = r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":40000,"stopLoss":36000,"takeProfit":45000}"#;
+
+    /// Review O (ab6be53e): A's own join is provisional (its row came before
+    /// its ack) when B deletes that leg and joins its own; A's completion still
+    /// names the order, but the lost leg makes it joint.
+    #[test]
+    fn a_leg_swapped_while_an_own_join_is_provisional_is_joint() {
+        let symbols = [BTC.to_owned()];
+        let mut placements = OwnPlacements::default();
+        placements.record(BTC, "77");
+        placements.observe_legs(&[leg("77_sl")], |_| false);
+        let joinable = placements.joinable(&symbols);
+        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| true);
+        placements.observe_legs(&[leg("77_sl")], |_| true);
+        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| true);
+        placements.settle(&symbols, Some(r#"["77"]"#), &joinable);
+        placements.link(BTC, "b-child", &["77".into()]);
+        assert!(
+            !placements.placed(BTC, "b-child"),
+            "A claimed B's swapped leg"
+        );
+    }
 
     /// Review B's and C's first-look variants: B's TP joins A's new full SL
     /// algo before A first sees it, in A's completion turn or a later census,

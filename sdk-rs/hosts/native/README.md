@@ -225,7 +225,7 @@ identities its own clients placed, read through `AccountHandle::placements`
     the order, and the order must have been joinable at dispatch; one the
     command created that grew in flight is joint). Each id a placement records
     keeps what each native order that placement sent on its symbol could carry
-    (`leg_kinds`: one order's stop/take-profit kind and its non-zero attached
+    (`leg_kinds`: one order's stop/take-profit/trailing kind and its non-zero attached
     SL/TP, or a full-position (`amount: 0`) SL and TP on one side, which OKX
     merges into one `oco`).
     An order's first look, whenever it comes, is joint unless all its legs fit
@@ -244,7 +244,8 @@ identities its own clients placed, read through `AccountHandle::placements`
     later joiner, whose ack expects the leg, claims its children. Nor a leg
     another login swaps for one of the same kind (deleting this login's TP,
     then joining its own) while this login's view lags both steps: the rows
-    look unchanged, so the order stays this login's.
+    look unchanged, so the order stays this login's. A leg lost while an own
+    join is still provisional makes the order joint.
 - **OKX TP/SL legs** placed with an order are their own `order-algo` writes,
   never `attachAlgoOrds`, so each leg's `algoId` is in its completion and the
   child its trigger creates links as above (`tests/own_placements_okx.rs`).
