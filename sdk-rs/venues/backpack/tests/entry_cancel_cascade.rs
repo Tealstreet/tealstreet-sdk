@@ -295,7 +295,11 @@ fn a_named_leg_backpack_has_no_record_of_is_named_as_possibly_open() {
         "{}",
         error.message
     );
-    assert!(!error.message.contains("take-profit"), "{}", error.message);
+    assert!(
+        !error.message.contains("take-profit of"),
+        "{}",
+        error.message
+    );
 }
 
 #[test]
@@ -502,5 +506,53 @@ fn a_reply_revealing_a_link_the_store_never_knew_fails_naming_the_entry() {
             && error.message.contains("may still be open"),
         "{}",
         error.message
+    );
+}
+
+#[test]
+fn an_engine_sealed_leg_cancel_names_the_legs_and_the_unattempted_cancels_once() {
+    let (mut e, _) = ready_orders(&format!(
+        "[{},{},{},{}]",
+        entry_row(Some(ENTRY), "0"),
+        leg_row("101", STOP, "130", "TriggerPending"),
+        leg_row("102", TAKE, "150", "TriggerPending"),
+        entry_row(None, "0").replace(r#""id":"100""#, r#""id":"300""#),
+    ));
+    cancel(&mut e, &["100", "300"]);
+    let r = next(&mut e);
+    reply(
+        &mut e,
+        &r,
+        200,
+        &cancel_reply("100", ENTRY, "Cancelled", "0"),
+    );
+    let r = next(&mut e);
+    reply(
+        &mut e,
+        &r,
+        200,
+        &leg_row("101", STOP, "130", "TriggerPending"),
+    );
+    let r = next(&mut e);
+    assert!(is_cancel(&r, "101"));
+    reply(&mut e, &r, 503, "unavailable");
+    let error = finished(&idle(&mut e)).unwrap_err();
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    for name in [
+        "stop-loss 101 of cancelled entry 100",
+        "take-profit of cancelled entry 100",
+        "Not cancelled, because an earlier cancel failed",
+    ] {
+        assert_eq!(error.message.matches(name).count(), 1, "{}", error.message);
+    }
+    assert!(error.message.contains(": 300"), "{}", error.message);
+    let rows = error.elements.as_ref().expect("journaled rows");
+    assert!(
+        rows.iter().any(|row| matches!(
+            &row.result,
+            safe_cex_engine::write_plan::ElementResult::NotSent { error: Some(cause) }
+                if cause.message.contains("Not attempted")
+        )),
+        "{rows:?}"
     );
 }
