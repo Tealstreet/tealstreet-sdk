@@ -789,6 +789,9 @@ pub enum Command {
     CancelOrdersWithSymbols {
         command: CommandId,
         orders: Vec<CancelOrderRef>,
+        /// Set only by an algo naming orders it placed, so each symbol is proven: a venue
+        /// may cancel an id it holds no row for on that symbol. The wire never sets it (TEAL-23).
+        own_orders: bool,
     },
     /// Change an open order's price or amount.
     AmendOrder {
@@ -1978,6 +1981,10 @@ struct IoCore {
     websocket_write_issuer: u64,
     write_failure_text: Option<fn(&VenueError) -> String>,
     unknown_outcome_telemetry: Option<crate::UnknownOutcomeTelemetry>,
+    /// Journal-only Unknowns, published at drain unless their venue reported.
+    journal_unknowns: Vec<(CommandId, LogEvent)>,
+    /// Commands whose venue emitted `order.outcome_unknown`, pruned at drain.
+    venue_unknown_reports: Vec<CommandId>,
     command_failure_summary: fn(&VenueError) -> Option<String>,
     startup_causes: crate::startup_causes::Causes,
     startup_delivery: crate::startup_causes::Delivery,
@@ -2287,6 +2294,8 @@ impl Default for IoCore {
             websocket_write_issuer: 0,
             write_failure_text: None,
             unknown_outcome_telemetry: None,
+            journal_unknowns: Vec::new(),
+            venue_unknown_reports: Vec::new(),
             command_failure_summary: |_| None,
             #[cfg(feature = "address-nonce")]
             address_setup: Default::default(),
@@ -3962,6 +3971,18 @@ impl crate::engine::CoreCx<'_> {
         if code == log_code::AUTH_REJECTED {
             count_auth_failure(self.io.core, None);
         }
+        if code == unknown_outcome::OUTCOME_UNKNOWN
+            && let Some(command) =
+                unknown_outcome::reported_command(&fields).or_else(|| {
+                    match self.io.core.http_delivery.as_ref()?.context.owner() {
+                        crate::request_context::Owner::Command { id, .. } => Some(id),
+                        _ => None,
+                    }
+                })
+            && !self.io.core.venue_unknown_reports.contains(&command)
+        {
+            self.io.core.venue_unknown_reports.push(command);
+        }
         push_event(
             &mut self.io.core.actions,
             &mut self.io.core.health,
@@ -4187,16 +4208,25 @@ impl crate::engine::CoreCx<'_> {
             engine_unknown,
             self.io.core.unknown_outcome_telemetry,
         ) {
-            (Notice::CommandFailed { error, .. }, Some(source), Some(telemetry))
-                if error.outcome == Some(crate::Outcome::Unknown) =>
+            (Notice::CommandFailed { error, .. }, Some(source), telemetry)
+                if error.outcome == Some(crate::Outcome::Unknown)
+                    && (source.journal || telemetry.is_some()) =>
             {
-                Some(telemetry(&crate::EngineUnknownOutcome {
+                let facts = crate::EngineUnknownOutcome {
                     now: self.now,
                     command,
                     request: source.request,
                     status: source.status,
                     error,
-                }))
+                };
+                let event = telemetry.unwrap_or(unknown_outcome::closed_event)(&facts);
+                if source.journal {
+                    // The venue saw a definite terminal and may report it itself.
+                    self.io.core.journal_unknowns.push((command, event));
+                    None
+                } else {
+                    Some(event)
+                }
             }
             _ => None,
         };
@@ -4261,6 +4291,7 @@ struct PublicFeedWatch {
     serial: u64,
     seen_serial: u64,
     last_attempt: f64,
+    last_check: Option<f64>,
     deadline: Option<f64>,
     noticed: bool,
 }
@@ -4268,6 +4299,10 @@ impl PublicFeedWatch {
     const WAIT_MS: f64 = 20_000.;
     /// Longer than any public feed's backoff, so a feed retired on purpose stays quiet.
     const STILL_TRYING_MS: f64 = 17_000.;
+    /// A silence this long is a suspension. A failing feed's own events can be 45 s apart
+    /// (Kraken's public connect timeout; 30 s backoff caps) and a hidden tab's timers run once
+    /// a minute, so anything shorter mistook a real outage for a wake and re-armed forever.
+    const SUSPENDED_MS: f64 = 120_000.;
 
     fn attempted(&mut self, socket: SocketId) {
         self.attempts.insert(socket);
@@ -4285,6 +4320,15 @@ impl PublicFeedWatch {
     fn is_due(&mut self, now: f64) -> bool {
         if !now.is_finite() {
             return false;
+        }
+        // A silence longer than any failing feed's own event spacing means the engine was
+        // suspended (a sleeping laptop): the feed has had no time to recover.
+        let suspended = self
+            .last_check
+            .is_some_and(|last| now - last > Self::SUSPENDED_MS);
+        self.last_check = Some(now);
+        if suspended && self.deadline.is_some() {
+            self.deadline = Some(now + Self::WAIT_MS);
         }
         if self.serial != self.seen_serial {
             self.seen_serial = self.serial;
@@ -4345,6 +4389,56 @@ mod public_feed_watch_tests {
             watch.is_due(70000.),
             "a fresh outage after recovery is noticed again"
         );
+    }
+
+    /// TEALSTREET-NEXT-ECK/EDX: a laptop asleep past the wait woke and noticed the feed in
+    /// the same second, before its reconnect had run. A silence longer than the wait means
+    /// the engine was not running, so the feed gets the full wait after it resumes.
+    #[test]
+    fn a_wait_that_elapsed_while_the_engine_was_suspended_starts_again() {
+        let mut watch = PublicFeedWatch::default();
+        watch.attempted(SocketId(1));
+        assert!(!watch.is_due(0.));
+        assert!(!watch.is_due(8_000.));
+        let woke = 8_000. + 8. * 3_600_000.;
+        assert!(!watch.is_due(woke), "the wait ran out while suspended");
+        assert!(!watch.is_due(woke + 19_900.));
+        assert!(
+            watch.is_due(woke + 20_000.),
+            "still failing a full wait after waking"
+        );
+
+        let mut recovered = PublicFeedWatch::default();
+        recovered.attempted(SocketId(1));
+        assert!(!recovered.is_due(0.));
+        assert!(!recovered.is_due(woke));
+        recovered.opened(SocketId(1));
+        assert!(
+            !recovered.is_due(woke + 20_000.),
+            "reconnected after waking"
+        );
+    }
+
+    /// A blackholed feed's only events are its own timers. Review of #3922: when they are
+    /// further apart than the wait (Kraken's 45 s public connect timeout, a 22.5-30 s capped
+    /// backoff, a hidden tab's once-a-minute timers) each one looked like a wake.
+    #[test]
+    fn a_feed_whose_own_events_are_slower_than_the_wait_is_still_noticed() {
+        for spacing in [45_000., 25_000., 60_000.] {
+            let mut watch = PublicFeedWatch::default();
+            let mut now = 0.;
+            let mut noticed = false;
+            for socket in 1..=10 {
+                watch.attempted(SocketId(socket));
+                noticed |= watch.is_due(now);
+                now += spacing;
+                noticed |= watch.is_due(now);
+                now += 10.;
+                watch.closed(SocketId(socket));
+                noticed |= watch.is_due(now);
+            }
+            assert!(noticed, "events {spacing} ms apart were never noticed");
+        }
     }
 }
 
@@ -4775,6 +4869,21 @@ pub trait Venue {
     /// a position, so such a close passes the uncertain-placement fence.
     fn enforces_reduce_only(&self, _store: &Store, _symbol: &str) -> bool {
         false
+    }
+
+    /// The venue's name in refusals the engine words for it ("below Bybit's minimum").
+    fn display_name(&self) -> Option<&str> {
+        None
+    }
+
+    /// The smallest order on `market`, in this venue's order-amount units. The
+    /// engine refuses a placement or amend whose rounded size is below it.
+    fn order_minimum(
+        &self,
+        market: &crate::model::Market,
+        _kind: crate::model::OrderType,
+    ) -> crate::order_minimum::OrderMinimum {
+        crate::order_minimum::OrderMinimum::of_market(market)
     }
 
     /// What this venue answers beyond the common commands; the engine gates
@@ -6245,21 +6354,22 @@ impl<V: Venue> Engine<V> {
         let delivery = request
             .and_then(|request| self.io.core.managed_http.get(&request))
             .map(|managed| managed.delivery());
-        let released_unknown = (V::unknown_outcome_telemetry().is_some()
-            && matches!(event, Event::HttpFailed { .. }))
-        .then_some(delivery.as_ref())
-        .flatten()
-        .filter(|delivery| {
-            delivery.context.operation() == crate::request_context::Operation::Mutation
-                && request.is_some_and(|request| {
-                    self.io
-                        .core
-                        .managed_http
-                        .get(&request)
-                        .is_some_and(|managed| managed.released_delivery(delivery))
-                })
-        })
-        .is_some();
+        // Recorded with or without a venue hook: it is the engine-owned
+        // source, and only its publication needs the hook.
+        let released_unknown = matches!(event, Event::HttpFailed { .. })
+            .then_some(delivery.as_ref())
+            .flatten()
+            .filter(|delivery| {
+                delivery.context.operation() == crate::request_context::Operation::Mutation
+                    && request.is_some_and(|request| {
+                        self.io
+                            .core
+                            .managed_http
+                            .get(&request)
+                            .is_some_and(|managed| managed.released_delivery(delivery))
+                    })
+            })
+            .is_some();
         if let Event::HttpFailed { error, .. } = &event
             && let Some(delivery) = delivery.as_ref()
             && delivery.context.operation() == crate::request_context::Operation::Mutation
@@ -6722,6 +6832,53 @@ impl<V: Venue> Engine<V> {
                     );
                     return;
                 }
+                let minimum =
+                    |market: &crate::model::Market, kind| self.venue.order_minimum(market, kind);
+                let below_minimum = match &command {
+                    Command::PlaceOrders { command, orders } => {
+                        crate::order_minimum::placement_refusal(
+                            cx.store,
+                            orders,
+                            minimum,
+                            self.venue.display_name(),
+                        )
+                        .map(|reason| (*command, reason))
+                    }
+                    Command::AmendOrder {
+                        command,
+                        id,
+                        amount,
+                        ..
+                    } => crate::order_minimum::amend_refusal(
+                        cx.store,
+                        id,
+                        None,
+                        *amount,
+                        minimum,
+                        self.venue.display_name(),
+                    )
+                    .map(|reason| (*command, reason)),
+                    Command::AmendOrderWithSymbol {
+                        command,
+                        id,
+                        symbol,
+                        amount,
+                        ..
+                    } => crate::order_minimum::amend_refusal(
+                        cx.store,
+                        id,
+                        Some(symbol),
+                        *amount,
+                        minimum,
+                        self.venue.display_name(),
+                    )
+                    .map(|reason| (*command, reason)),
+                    _ => None,
+                };
+                if let Some((command, reason)) = below_minimum {
+                    cx.refuse_before_entry(command, crate::order_minimum::refused(reason));
+                    return;
+                }
                 #[cfg(feature = "order-locks")]
                 let guarded = self.venue.guard_order_mutations()
                     || self.venue.guards_order_mutation(cx.store, &command);
@@ -6779,7 +6936,11 @@ impl<V: Venue> Engine<V> {
                                     cx.io.core.fence_hold.as_deref(),
                                 )
                             }
-                            _ => "Order amendment or cancellation is already in flight".into(),
+                            // Refused before entry, so nothing went out (EKT).
+                            _ => VenueError::new(
+                                "Order amendment or cancellation is already in flight",
+                            )
+                            .outcome(crate::Outcome::NotSent),
                         };
                         let (crate::order_locks::Refusal::Conflict(id)
                         | crate::order_locks::Refusal::Capacity(id)
@@ -8140,7 +8301,21 @@ impl<V: Venue> Engine<V> {
             self.arm_socket_continuations(self.io.core.dispatch_now);
             self.io.assert_actions_safe();
         }
+        self.flush_journal_unknowns();
         self.io.core.actions.drain(..)
+    }
+
+    /// Publish each journal-only Unknown its venue did not report, exactly once.
+    fn flush_journal_unknowns(&mut self) {
+        let core = &mut self.io.core;
+        for (command, event) in std::mem::take(&mut core.journal_unknowns) {
+            if !core.venue_unknown_reports.contains(&command) {
+                push_event(&mut core.actions, &mut core.health, core.min_level, event);
+            }
+        }
+        let contexts = &core.request_contexts;
+        core.venue_unknown_reports
+            .retain(|command| contexts.owns_command(*command));
     }
 
     pub fn has_actions(&self) -> bool {
@@ -9437,6 +9612,7 @@ mod streaming_tests {
                         id: "x".into(),
                         symbol: symbol.into(),
                     }],
+                    own_orders: false,
                 }),
             );
         }

@@ -1,4 +1,4 @@
-import type { Frame } from '@tealstreet/safe-cex-wasm/wire';
+import type { Frame, OrdersRead } from '@tealstreet/safe-cex-wasm/wire';
 import type { StoreData } from '../generated/StoreData';
 import type { MessageHandlerStatsType, OrderFillEvent, Writable } from '../types';
 import type { FrameBook } from './bookFrames';
@@ -41,6 +41,9 @@ function indexRows<T extends { symbol: string; id: string }>(
   }
   return [bySymbol, byId];
 }
+
+// Recent frame stamps estimate the source clock's offset from this realm's.
+const SOURCE_CLOCK_SAMPLES = 20;
 
 export class FrameApplyError extends Error {
   constructor(
@@ -207,6 +210,26 @@ export class FrameStore {
   private appliedSections = 0;
   private statusLoaded = initialStoreData.loaded;
   private managedOrders: NonNullable<ReturnType<Frame['managedOrders']>> = {};
+  /** The source's ORDERS_READ covers, committed with the ORDERS rows beside them. */
+  private ordersRead: OrdersRead | undefined;
+  /** (frame stamp - arrival) per frame: transit only delays, so the largest is closest. */
+  private readonly sourceClockSamples = new Float64Array(SOURCE_CLOCK_SAMPLES).fill(Number.NaN);
+  private sourceClockNext = 0;
+
+  /**
+   * When the source last sent an orders read that spoke for `symbol` (`''`: the whole account),
+   * on this realm's `Date.now()`, late by at most the fastest recent frame's transit. Undefined
+   * until a source advertising `orderReadCovers` has proven one beside the current orders.
+   */
+  ordersReadCover(symbol: string): number | undefined {
+    const covers = this.ordersRead;
+    let offset = Number.NEGATIVE_INFINITY;
+    for (const sample of this.sourceClockSamples) if (sample > offset) offset = sample;
+    if (!covers || offset === Number.NEGATIVE_INFINITY) return undefined;
+    const own = symbol ? covers.symbols.get(symbol) : undefined;
+    const sent = own === undefined ? covers.account : Math.max(own, covers.account ?? own);
+    return sent === undefined ? undefined : sent - offset;
+  }
 
   /** STATUS flags cannot prove that a section survived frame decoding. */
   get hasMarketIdentity(): boolean {
@@ -405,6 +428,8 @@ export class FrameStore {
   }
 
   reset(): void {
+    this.ordersRead = undefined;
+    this.sourceClockSamples.fill(Number.NaN);
     this.sequence = undefined;
     this.needsSnapshot = false;
     this.appliedSections = 0;
@@ -477,6 +502,13 @@ export class FrameStore {
   /** Forwarding workers skip book reconstruction before transferring the frame. */
   apply(frame: Frame, applyBooks = true, snapshot = false): void {
     if (this.needsSnapshot) throw new FrameApplyError('Frame sequence gap requires snapshot');
+    const clockSample = frame.time - Date.now();
+    if (frame.time > 0 && Number.isFinite(clockSample)) {
+      this.sourceClockSamples[this.sourceClockNext] = clockSample;
+      this.sourceClockNext = (this.sourceClockNext + 1) % SOURCE_CLOCK_SAMPLES;
+    }
+    // A writer with covers sends them beside every ORDERS; ORDERS without them clears.
+    let ordersRead = snapshot ? undefined : this.ordersRead;
     const update: { -readonly [K in keyof StoreData]?: StoreData[K] } = snapshot
       ? { ...initialStoreData, positionSettings: this.positionSettings }
       : {};
@@ -580,7 +612,10 @@ export class FrameStore {
         const owners = ownership ?? this.managedOrders;
         update.orders = readManagedOrderFrame(rows ?? this.orders, owners);
         if (ownership !== undefined) this.managedOrders = ownership;
-        if (rows) accepted |= LOADED_FLAG.ORDERS;
+        if (rows) {
+          accepted |= LOADED_FLAG.ORDERS;
+          ordersRead = frame.ordersRead?.();
+        }
       }
     }, LOADED_FLAG.ORDERS);
 
@@ -677,6 +712,7 @@ export class FrameStore {
 
     this.marketSymbols = symbols;
     this.marketIds = ids;
+    this.ordersRead = ordersRead;
     // Install proof before notifying startup waiters. Empty validated tables
     // count; rejected sections leave independent accepted peers usable.
     if (accepted & LOADED_FLAG.MARKETS) this.recovery.acceptMarketSnapshot();

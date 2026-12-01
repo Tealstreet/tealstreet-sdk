@@ -51,9 +51,14 @@ pub(super) fn capture(
         }
     };
     let (id_class, id_digits) = match id {
-        Some(id) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => {
-            (IdClass::Numeric, id.len())
-        }
+        Some(id) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => (
+            if id.parse::<i64>().is_ok() {
+                IdClass::Numeric
+            } else {
+                IdClass::NumericOverInt64
+            },
+            id.len(),
+        ),
         Some(_) => (IdClass::Other, 0),
         None => (IdClass::Missing, 0),
     };

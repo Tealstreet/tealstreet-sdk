@@ -113,8 +113,8 @@ export const decodeWorkerOrderIds = (result: unknown): ReplacementOrderIds => {
 };
 
 /**
- * `definitive` is true only when the venue was asked about closed orders too
- * and said no order carries the ID; an open-orders scan can never say that.
+ * No venue sets `definitive` true (TEAL-43): no venue bounds when an accepted order
+ * shows up, and a refusal row may be another send's that reused the client ID.
  */
 export type ClientOrderLookup = { found: true; order: Order } | { found: false; definitive: boolean };
 

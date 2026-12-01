@@ -167,6 +167,8 @@ const fn refused(code: i64, kind: ErrorKind) -> Row {
 pub struct Trading {
     /// minTradeUSDT by symbol. Market limits carry no value minimum.
     pub(crate) min_order_value: HashMap<String, f64>,
+    /// Published `buyLimitPriceRatio`/`sellLimitPriceRatio` by symbol; zero is unpublished.
+    pub(crate) price_limits: HashMap<String, (f64, f64)>,
     acknowledged: HashMap<String, (String, Planned)>,
     /// Commands behind the active job, each a Preflight parked with no I/O.
     queue: VecDeque<Queued>,
@@ -326,6 +328,8 @@ enum Effect {
         price: f64,
         amount: f64,
         client: String,
+        /// The fill the fallback replacement was sized from.
+        filled: f64,
     },
     Leverage {
         symbol: String,
@@ -1425,7 +1429,9 @@ impl BitgetFutures {
                             .into(),
                     );
                 }
-                job.calls = self.place_calls(cx, orders)?.into();
+                let (calls, below_lot) = self.place_calls(cx, orders)?;
+                job.calls = calls.into();
+                job.batch_error = below_lot;
             }
             Command::CancelOrders { ids, .. } => {
                 let native = ids
@@ -1468,17 +1474,23 @@ impl BitgetFutures {
                     job.calls.push_back(call.clone());
                 }
             }
-            // An order the store has lost is still cancelled by its id and symbol.
-            Command::CancelOrdersWithSymbols { orders, .. } => {
-                let orders: Vec<_> = orders
+            // An algo's own lost order is still cancelled by its id and symbol. Any other
+            // caller's rowless id needs its row: 24056 on the wrong symbol would read as
+            // cancelled while the order rests on its real one (TEAL-25).
+            Command::CancelOrdersWithSymbols {
+                orders, own_orders, ..
+            } => {
+                let orders = orders
                     .iter()
-                    .map(|order| {
-                        cx.store
-                            .order(&order.id)
-                            .cloned()
-                            .unwrap_or_else(|| order.limit_stand_in())
+                    .map(|named| match cx.store.order(&named.id) {
+                        Some(order) => Ok(order.clone()),
+                        None if *own_orders => Ok(named.limit_stand_in()),
+                        None => Err(format!(
+                            "Order {} not found; cancellation requires its row",
+                            named.id
+                        )),
                     })
-                    .collect();
+                    .collect::<Result<Vec<_>, String>>()?;
                 job.calls = self.cancel_calls(cx, &orders, true)?.into();
             }
             Command::CancelSymbolOrders { symbol, .. } => {
@@ -1884,23 +1896,36 @@ impl BitgetFutures {
         Ok(())
     }
 
+    /// The calls for `orders`, and the refusal of any row that rounds below one lot.
     fn place_calls(
         &self,
         cx: &Cx<'_, Pending>,
         orders: &[PlaceOrderOpts],
-    ) -> Result<Vec<Planned>, String> {
+    ) -> Result<(Vec<Planned>, Option<VenueError>), String> {
         // Recheck the detected route after queued work or an account-mode change.
         for order in orders {
             self.tpsl_trigger_selection(order)?;
         }
         let mut calls = vec![];
         let mut groups: Vec<(String, Vec<Payload>)> = vec![];
+        let mut below_lot = None;
         for o in orders.iter().filter(|o| !is_algo(o.kind)) {
             let m = cx.store.market(&o.symbol).ok_or("unknown market")?;
             let total = num::adjust(o.amount, m.precision.amount);
-            // TS drops an order that rounds below one lot. Explicit caller ids
-            // were rejected in preflight because dropping cannot honor them.
+            // TS silently dropped an order that rounds below one lot; it is now
+            // refused visibly while the rest of the batch is sent. Explicit caller
+            // ids were rejected in preflight because a dropped row cannot honor them.
             if total <= 0.0 {
+                below_lot.get_or_insert_with(|| {
+                    VenueError::new(format!(
+                        "Order size {} {base} is below Bitget's smallest order step of {} {base}.",
+                        num::format(o.amount),
+                        num::format(m.precision.amount),
+                        base = m.base,
+                    ))
+                    .kind(ErrorKind::InvalidInput)
+                    .outcome(Outcome::NotSent)
+                });
                 continue;
             }
             let cap = self
@@ -1990,7 +2015,7 @@ impl BitgetFutures {
                 effect: Effect::Place { expected: 1 },
             });
         }
-        Ok(calls)
+        Ok((calls, below_lot))
     }
 
     fn normal_payload(
@@ -2725,10 +2750,19 @@ impl BitgetFutures {
                 "Bitget amendment would leave {replacement_value} USDT, below the {min_value} USDT minimum; the order is unchanged"
             ));
         }
+        if !standalone
+            && opts.kind == OrderType::Limit
+            && let Some(refusal) = self.price_limit_refusal(cx, &opts)
+        {
+            return Err(refusal);
+        }
         let mut replacement = if standalone && self.account.uta {
             vec![]
         } else {
-            self.place_calls(cx, &[opts.clone()])?
+            match self.place_calls(cx, &[opts.clone()])? {
+                (_, Some(below_lot)) => return Err(below_lot.message),
+                (calls, None) => calls,
+            }
         };
         if standalone && self.account.uta {
             let retained = if order.kind == OrderType::TrailingStopLoss {
@@ -2852,6 +2886,7 @@ impl BitgetFutures {
                     price: next_price,
                     amount: next_amount,
                     client,
+                    filled: order.filled,
                 },
             });
             job.fallback = Some(fallback);
@@ -2859,6 +2894,58 @@ impl BitgetFutures {
             job.calls = fallback;
         }
         Ok(())
+    }
+
+    /// Bitget's published limit-price band, checked before an amend sends anything (TEAL-31).
+    /// Bitget does not name the band's reference price, so a breach of any live mark, last or
+    /// index price refuses; without a published ratio or a live price nothing is guessed.
+    fn price_limit_refusal(&self, cx: &Cx<'_, Pending>, opts: &PlaceOrderOpts) -> Option<String> {
+        let price = opts.price?;
+        let (buy, sell) = self.trading.price_limits.get(&opts.symbol).copied()?;
+        let ticker = cx.store.ticker(&opts.symbol)?;
+        let references = [ticker.mark, ticker.last, ticker.index]
+            .into_iter()
+            .filter(|reference| reference.is_finite() && *reference > 0.0);
+        let (direction, ratio, limit) = match opts.side {
+            OrderSide::Buy if buy > 0.0 => (
+                "above",
+                buy,
+                references.map(|r| r * (1.0 + buy)).reduce(f64::min)?,
+            ),
+            OrderSide::Sell if sell > 0.0 && sell < 1.0 => (
+                "below",
+                sell,
+                references.map(|r| r * (1.0 - sell)).reduce(f64::max)?,
+            ),
+            _ => return None,
+        };
+        let breached = match opts.side {
+            OrderSide::Buy => price > limit,
+            OrderSide::Sell => price < limit,
+        };
+        breached.then(|| {
+            format!(
+                "Your {} order was not changed: Bitget refuses a {} limit {direction} {} ({}% from the current price)",
+                opts.symbol,
+                if opts.side == OrderSide::Buy { "buy" } else { "sell" },
+                num::format(num::adjust(limit, 1e-8)),
+                num::format(num::adjust(ratio * 100.0, 1e-6)),
+            )
+        })
+    }
+
+    /// A 40922 replacement is sized from the store's fill. It is placed only when the store
+    /// already holds a fill and it is the one the replacement was sized from; otherwise the fill
+    /// that caused the 40922 is unseen and the replacement would add it again (TEAL-31).
+    fn fallback_fill_is_known(&self, cx: &Cx<'_, Pending>, effect: &Effect) -> bool {
+        let Effect::Amend { id, filled, .. } = effect else {
+            return false;
+        };
+        *filled > 0.0
+            && cx
+                .store
+                .order(id)
+                .is_some_and(|order| order.filled == *filled)
     }
 
     /// One call's DATA, validated as this Plan's exact delivery before decode.
@@ -3157,6 +3244,10 @@ impl BitgetFutures {
         if error.is_some()
             && request.call.is_amend()
             && explicit_rejection
+            && parsed
+                .as_ref()
+                .is_ok_and(|reply| reply.code.0.is_some_and(modify_refusal_allows_replacement))
+            && self.fallback_fill_is_known(cx, &request.call.effect)
             && let Some(fallback) = job.fallback.take()
         {
             let message = error.clone().unwrap_or_default();
@@ -3531,9 +3622,18 @@ impl BitgetFutures {
             }
             let native_unchanged = !uncertain
                 && explicit_rejection
-                && matches!(request.call.effect, Effect::ProtectiveAmend { .. });
+                && matches!(
+                    request.call.effect,
+                    Effect::ProtectiveAmend { .. } | Effect::Amend { .. }
+                );
             if native_unchanged {
-                message.push_str("; your stop is unchanged");
+                let symbol = request.call.payload.symbol.as_deref().unwrap_or_default();
+                message = match &request.call.effect {
+                    Effect::Amend { .. } => {
+                        format!("Your {symbol} order was not changed: {message}")
+                    }
+                    _ => format!("{message}; your stop is unchanged"),
+                };
             }
             let (_, _, native_unknown) =
                 self.record_once(cx, &request, native, answer, &message, &mut recorded);
@@ -3696,6 +3796,7 @@ impl BitgetFutures {
                 price,
                 amount,
                 client,
+                ..
             } => {
                 let next = parsed
                     .as_ref()
@@ -4587,6 +4688,13 @@ impl Payload {
 
 fn leverage_limit(value: f64, fallback: f64) -> f64 {
     if value == 0.0 { fallback } else { value }
+}
+
+/// Only 40922 ("Only work order modifications are allowed": not a `live` limit) says nothing
+/// against a fresh placement; any other refusal would refuse the replacement too, means the
+/// order is gone, or is unknown, so the order stays untouched (TEAL-31, README).
+fn modify_refusal_allows_replacement(code: f64) -> bool {
+    code == 40922.0
 }
 
 /// Refused before any request was sent.

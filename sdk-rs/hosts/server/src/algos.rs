@@ -160,6 +160,9 @@ pub struct Running {
     lease: OnceLock<crate::router_lease::Permit>,
     lease_parked: AtomicBool,
     restores: OnceLock<crate::interruption::RestoreGuard>,
+    released: OnceLock<crate::accounts::ReleasedTwapGuard>,
+    /// Set by an explicit Cosigned choice, with its deadline, before it queues `Dispose`.
+    release_marked: Mutex<Option<tokio::time::Instant>>,
     unheard_budget: &'static UnheardBudget,
     #[cfg(all(test, feature = "delegated-order-frames"))]
     nuke_read_pause: Mutex<Option<NukeReadPause>>,
@@ -176,6 +179,8 @@ impl Running {
             lease: OnceLock::new(),
             lease_parked: AtomicBool::new(false),
             restores: OnceLock::new(),
+            released: OnceLock::new(),
+            release_marked: Mutex::new(None),
             unheard_budget: &UNHEARD,
             #[cfg(all(test, feature = "delegated-order-frames"))]
             nuke_read_pause: Mutex::default(),
@@ -207,6 +212,34 @@ impl Running {
 
     pub(crate) fn attach_restores(&self, guard: crate::interruption::RestoreGuard) {
         let _ = self.restores.set(guard);
+    }
+    pub(crate) fn attach_released(&self, guard: crate::accounts::ReleasedTwapGuard) {
+        let _ = self.released.set(guard);
+    }
+    pub(crate) fn mark_released(&self, until: tokio::time::Instant) {
+        *self.release_marked.lock().unwrap() = Some(until);
+    }
+    /// The TWAPs a release's `Dispose` or fence stops, from the host's last list before it
+    /// stops them.
+    fn record_released_twaps(&self, twaps: &[Value]) {
+        let Some(until) = *self.release_marked.lock().unwrap() else {
+            return;
+        };
+        if let Some(guard) = self.released.get() {
+            guard.record(
+                twaps
+                    .iter()
+                    .filter_map(|row| row.get("id").and_then(Value::as_str))
+                    .map(str::to_owned),
+                until,
+            );
+        }
+    }
+    /// A TWAP an explicit Cosigned choice stopped on this account; no saved copy restores it.
+    pub(crate) fn released_twap(&self, twap: &str) -> bool {
+        self.released
+            .get()
+            .is_some_and(|guard| guard.contains(twap))
     }
     fn restore_epoch(&self) -> crate::interruption::RestoreEpoch {
         let lease = self
@@ -959,6 +992,19 @@ impl AccountPort for Port {
     }
 }
 
+/// Removes restore rows the release stopped; returns their ids.
+fn drop_released_restores(rows: &mut Vec<Value>, released: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut dropped = Vec::new();
+    rows.retain(|row| match row.get("id").and_then(Value::as_str) {
+        Some(id) if released(id) => {
+            dropped.push(id.to_owned());
+            false
+        }
+        _ => true,
+    });
+    dropped
+}
+
 /// An algo's reply as the worker posted it: `{op, data}` with `data` verbatim.
 /// The web spreads an array `data` into listener arguments and wraps a lone
 /// value, so wrapping here nested arrays and turned `twap:stateUpdate`'s
@@ -1669,6 +1715,7 @@ pub(crate) async fn run_with_identity(
                         }
                     }
                     let paused = twap.active_twaps(&name);
+                    running.record_released_twaps(&paused);
                     // No cancellation cleanup: already-dispatched orders may still rest or fill.
                     scope.dispose();
                     let mut kept: Kept = "The server connection expired: chases stopped and TWAPs paused without cancelling existing orders. Check your open orders before restarting them.".into();
@@ -1729,6 +1776,11 @@ pub(crate) async fn run_with_identity(
                     }
                     let epoch = running.restore_epoch();
                     if op == "twap:state" && let Ok(mut rows) = serde_json::from_str::<Vec<Value>>(&data) {
+                        // A client's saved copy of a TWAP the release stopped ends here, so
+                        // every device forgets it rather than restarting it under Cosigned.
+                        for id in drop_released_restores(&mut rows, |id| running.released_twap(id)) {
+                            port.emit("twap:complete", serde_json::json!({"id": id, "end": "stopped"}).to_string());
+                        }
                         for row in &mut rows {
                             let pause = row.get("id").and_then(Value::as_str).is_some_and(|id|
                                 running.restores.get().is_some_and(|guard| guard.must_pause(id, epoch)));
@@ -1979,6 +2031,7 @@ pub(crate) async fn run_with_identity(
     };
     let reason = reason.as_str();
     let (chasers, twaps) = (book.active_chasers(), twap.active_twaps(&name));
+    running.record_released_twaps(&twaps);
     if let Some(queued) = server_stopped {
         if let Some(tap) = &tap {
             tap.server_stopped(&chasers, &twaps);
@@ -2237,6 +2290,37 @@ mod tests {
         .unwrap();
         drop_superseded(&mut unheard, "error", &failed);
         assert_eq!(unheard.len(), 1, "the chase's end stays");
+    }
+
+    // Review B on #3844 (round 3): a TWAP started before the host reads a release's Dispose is
+    // missing from the release's snapshot, so the host records its final list too.
+    #[tokio::test]
+    async fn only_a_release_records_the_twaps_its_dispose_stops() {
+        let key = ("alice".to_owned(), "acct".to_owned());
+        let released: crate::accounts::ReleasedTwaps = Default::default();
+        let until = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+
+        let running = Running::new(Arc::new(tokio::sync::watch::channel(0).0));
+        running.attach_released(crate::accounts::ReleasedTwapGuard::for_test(released, key));
+        running.record_released_twaps(&[serde_json::json!({"id": "plain-dispose"})]);
+        assert!(
+            !running.released_twap("plain-dispose"),
+            "only a release records"
+        );
+        running.mark_released(until);
+        running.record_released_twaps(&[serde_json::json!({"id": "started-late"})]);
+        assert!(running.released_twap("started-late"));
+    }
+    #[test]
+    fn a_released_twap_is_dropped_from_a_restore_and_reported() {
+        let mut rows = vec![
+            serde_json::json!({"id": "released", "state": {"status": "running"}}),
+            serde_json::json!({"id": "kept", "state": {"status": "running"}}),
+        ];
+        let dropped = drop_released_restores(&mut rows, |id| id == "released");
+        assert_eq!(dropped, ["released"]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "kept");
     }
 
     fn kept_in(budget: &'static UnheardBudget, age: Duration, frame: &str) -> Unheard {

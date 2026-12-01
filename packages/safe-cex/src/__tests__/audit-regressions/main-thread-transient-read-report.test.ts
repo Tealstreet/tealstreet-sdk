@@ -106,3 +106,93 @@ describe('RustEngineExchange command reports', () => {
     expect(exchangeErrorLogged()).toBe(true);
   });
 });
+
+// Sentry TEALSTREET-NEXT-ECD: a venue's kline rate limit is paced by the chart's shared history
+// backoff, which owns its visibility. The command boundary leaves a warning breadcrumb only.
+describe('RustEngineExchange rate-limited candle reads', () => {
+  const rateLimited = (fields: Record<string, unknown> = {}) => {
+    const message = 'Bybit klines: Too many visits. Exceeded the API Rate Limit.';
+    return new ExchangeError(message, {
+      message,
+      kind: 'rateLimited',
+      outcome: 'notSent',
+      venueCode: '10006',
+      ...fields,
+    });
+  };
+  const rust = (reject: unknown) => {
+    setWasmEngineLoader(() => new Promise(() => {}));
+    const value = new RustEngineExchange('bybit', { key: '', secret: '', publicDataOnly: true }, new FrameStore());
+    exchanges.push(value);
+    Object.assign(value as unknown as Record<string, unknown>, {
+      capabilityRecord: JSON.parse(engineCapabilities('bybit')),
+      host: { command: () => Promise.reject(reject), dispose: () => {}, flush: () => {} },
+    });
+    const errors = vi.fn();
+    value.on('error', errors);
+    return { exchange: value as unknown as { command: (command: { op: string }) => Promise<unknown> }, errors };
+  };
+
+  it('rejects to its caller with no error event or report, leaving a warning', async () => {
+    const error = rateLimited();
+    const { exchange, errors } = rust(error);
+    await expect(exchange.command({ op: 'fetchCandles' })).rejects.toBe(error);
+    expect(errors).not.toHaveBeenCalled();
+    expect(captureException).not.toHaveBeenCalled();
+    expect(exchangeErrorLogged()).toBe(false);
+    expect(vi.mocked(console.warn).mock.calls.flat().join(' ')).toContain('candle read rate limited');
+  });
+
+  it.each([
+    ['another read', 'fetchOrderBook', {}],
+    ['a candle read failing for another kind', 'fetchCandles', { kind: 'rejected', outcome: 'rejected' }],
+  ])('still reports %s', async (_name, op, fields) => {
+    const error = rateLimited(fields);
+    const { exchange, errors } = rust(error);
+    await expect(exchange.command({ op })).rejects.toBe(error);
+    expect(errors).toHaveBeenCalledOnce();
+    expect(captureException).toHaveBeenCalledOnce();
+  });
+});
+
+// Sentry TEALSTREET-NEXT-EM8: a symbol the venue does not list (another venue's id, a delisting)
+// has no klines. The chart that asked owns the visible no-data state; nothing is a Sentry event.
+describe('RustEngineExchange unsupported candle reads', () => {
+  const unlisted = (fields: Record<string, unknown> = {}) => {
+    const message = 'Bybit klines: ENA-PERP is not a listed Bybit market';
+    return new ExchangeError(message, { message, kind: 'unsupported', outcome: 'notSent', ...fields });
+  };
+  const rust = (reject: unknown) => {
+    setWasmEngineLoader(() => new Promise(() => {}));
+    const value = new RustEngineExchange('bybit', { key: '', secret: '', publicDataOnly: true }, new FrameStore());
+    exchanges.push(value);
+    Object.assign(value as unknown as Record<string, unknown>, {
+      capabilityRecord: JSON.parse(engineCapabilities('bybit')),
+      host: { command: () => Promise.reject(reject), dispose: () => {}, flush: () => {} },
+    });
+    const errors = vi.fn();
+    value.on('error', errors);
+    return { exchange: value as unknown as { command: (command: { op: string }) => Promise<unknown> }, errors };
+  };
+
+  it.each([
+    ['refused before sending', {}],
+    ['refused natively after a delisting', { outcome: undefined, venueCode: '10001' }],
+  ])('rejects to its caller with no error event or report when %s', async (_name, fields) => {
+    const error = unlisted(fields);
+    const { exchange, errors } = rust(error);
+    await expect(exchange.command({ op: 'fetchCandles' })).rejects.toBe(error);
+    expect(errors).not.toHaveBeenCalled();
+    expect(captureException).not.toHaveBeenCalled();
+    expect(exchangeErrorLogged()).toBe(false);
+    expect(vi.mocked(console.warn).mock.calls.flat().join(' ')).toContain('candle read unavailable');
+  });
+
+  it('still reports an unsupported failure of another op', async () => {
+    const error = unlisted();
+    const { exchange, errors } = rust(error);
+    await expect(exchange.command({ op: 'fetchOrderBook' })).rejects.toBe(error);
+    expect(errors).toHaveBeenCalledOnce();
+    expect(captureException).toHaveBeenCalledOnce();
+  });
+});

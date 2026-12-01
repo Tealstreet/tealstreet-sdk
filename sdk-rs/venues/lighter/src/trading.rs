@@ -90,12 +90,12 @@ struct Job {
     proof: Option<placement::Proof>,
     /// The settled placement call a released proof continues from.
     handoff: Option<Context>,
+    /// The latest submission, which a venue-owned Unknown reports.
+    submission_request: Option<safe_cex_engine::RequestId>,
+    /// A decoded reply already reported this job's Unknown.
+    unknown_reported: bool,
 }
-// Field order preserves the sorted-key JSON used by the original journal.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct UnknownJournal {
-    not_sent: Vec<String>,
     placed: Vec<String>,
     unknown: Vec<String>,
 }
@@ -116,17 +116,14 @@ impl Job {
             .collect();
         unknown.extend(self.proof.iter().flat_map(placement::Proof::unresolved));
         // While a proof owns the acknowledged step, the queue head was never sent.
-        let skip = if self.settled || self.proof.is_some() || self.steps.is_empty() {
-            0
-        } else {
+        if !self.settled && self.proof.is_none() {
             unknown.extend(
                 self.steps
                     .front()
                     .map(Step::placement_ids)
                     .unwrap_or_default(),
             );
-            1
-        };
+        }
         let placed: Vec<_> = self
             .ids
             .iter()
@@ -134,17 +131,7 @@ impl Job {
             .chain(self.proof.iter().flat_map(placement::Proof::live))
             .filter(|id| !unknown.contains(id))
             .collect();
-        let not_sent: Vec<_> = self
-            .steps
-            .iter()
-            .skip(skip)
-            .flat_map(Step::placement_ids)
-            .collect();
-        UnknownJournal {
-            not_sent,
-            placed,
-            unknown,
-        }
+        UnknownJournal { placed, unknown }
     }
 }
 enum Step {
@@ -861,6 +848,8 @@ impl Lighter {
             settled: false,
             proof: None,
             handoff: None,
+            submission_request: None,
+            unknown_reported: false,
         });
         if !queued {
             self.trade_kick(cx);
@@ -1053,10 +1042,7 @@ impl Lighter {
             } else if *requested || cx.frame_fed() || job.handoff.is_some() {
                 // Frame-fed positions are the data source's; there is no read to wait for.
                 // A released proof has no call left to park a fresh read on either.
-                self.trade_finish(
-                    cx,
-                    not_sent("No open position available for this Lighter reduce-only order"),
-                );
+                self.trade_finish(cx, not_sent(safe_cex_engine::error::REDUCE_ONLY_REFUSED));
             } else {
                 if let Some(Step::Position { requested, .. }) =
                     self.trading.active.as_mut().unwrap().steps.front_mut()
@@ -1302,7 +1288,7 @@ impl Lighter {
         }
         self.trading.active.as_mut().unwrap().effect = Some(effect.clone());
         self.trading.inflight = true;
-        if let Err((_, error)) = cx.request_signed_managed(
+        match cx.request_signed_managed(
             context,
             None,
             Method::Post,
@@ -1315,8 +1301,15 @@ impl Lighter {
                 grouped,
             })),
         ) {
-            self.trading.inflight = false;
-            self.trade_finish(cx, error.venue_error());
+            Ok(request) => {
+                if let Some(job) = self.trading.active.as_mut() {
+                    job.submission_request = Some(request);
+                }
+            }
+            Err((_, error)) => {
+                self.trading.inflight = false;
+                self.trade_finish(cx, error.venue_error());
+            }
         }
     }
 
@@ -1619,6 +1612,7 @@ impl Lighter {
                             uncertain(UNCERTAIN_RESULT)
                         };
                         error.presents = true;
+                        self.decoded_unknown_telemetry(cx, response.status, &error);
                         self.trade_finish(cx, error);
                         return;
                     }
@@ -1757,6 +1751,9 @@ impl Lighter {
                         });
                     } else if !self.trade_refusal(cx, &context, code.unwrap(), &error.message) {
                         return;
+                    }
+                    if error.outcome == Some(Outcome::Unknown) {
+                        self.decoded_unknown_telemetry(cx, response.status, &error);
                     }
                     self.trade_finish(cx, error);
                     return;
@@ -2126,6 +2123,24 @@ impl Lighter {
         error
     }
 
+    fn decoded_unknown_telemetry(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        status: u16,
+        error: &VenueError,
+    ) {
+        // Engine-sealed HTTP/transport failures never enter the submission decoder.
+        if let Some(job) = self.trading.active.as_mut()
+            && let Some(request) = job.submission_request
+        {
+            job.unknown_reported = true;
+            let placed = job.unknown_journal().placed;
+            let event =
+                crate::telemetry::unknown(job.command, request, Some(status), error, &placed);
+            cx.event(event.level, event.code, event.message, event.fields);
+        }
+    }
+
     fn trade_finish(&mut self, cx: &mut Cx<'_, Pending>, error: impl Into<VenueError>) {
         let mut error = error.into();
         if self.protective_finish(cx, &mut error) {
@@ -2161,16 +2176,18 @@ impl Lighter {
                         error.message,
                         serde_json::to_string(&journal.unknown).unwrap()
                     );
-                    cx.event(
-                        safe_cex_engine::Level::Error,
-                        "order.outcome_unknown",
-                        error.message.clone(),
-                        vec![
-                            ("command", job.command.into()),
-                            ("outcome", "unknown".into()),
-                            ("journal", serde_json::to_string(journal).unwrap().into()),
-                        ],
-                    );
+                    if !job.unknown_reported
+                        && let Some(request) = job.submission_request
+                    {
+                        let event = crate::telemetry::unknown(
+                            job.command,
+                            request,
+                            None,
+                            &error,
+                            &journal.placed,
+                        );
+                        cx.event(event.level, event.code, event.message, event.fields);
+                    }
                 }
             }
 

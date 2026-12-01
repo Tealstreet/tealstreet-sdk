@@ -25,7 +25,11 @@ impl Harness {
     pub fn with_policy(options: Options, policy: PublicFeedPolicy) -> Self {
         Self::start(options, policy, INSTRUMENTS)
     }
-    fn options() -> Options {
+    /// The direct-feed startup over a caller-built engine, such as one with a wrapped signer.
+    pub fn with_engine(engine: Engine<Cryptocom>) -> Self {
+        Self::start_engine(engine, PublicFeedPolicy::Direct, INSTRUMENTS)
+    }
+    pub fn options() -> Options {
         Options {
             key: Some("replay-key".into()),
             secret: Some("replay-secret".into()),
@@ -33,8 +37,15 @@ impl Harness {
         }
     }
     fn start(options: Options, policy: PublicFeedPolicy, instruments: &str) -> Self {
+        Self::start_engine(fixture::engine(options), policy, instruments)
+    }
+    fn start_engine(
+        engine: Engine<Cryptocom>,
+        policy: PublicFeedPolicy,
+        instruments: &str,
+    ) -> Self {
         let mut h = Self {
-            engine: fixture::engine(options),
+            engine,
             actions: vec![],
             failures: vec![],
             now: 1_610_000_000_000.0,

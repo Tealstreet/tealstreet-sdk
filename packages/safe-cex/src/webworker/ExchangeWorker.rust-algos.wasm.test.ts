@@ -191,8 +191,9 @@ it.skipIf(!algos)('a started Rust TWAP holds its cross-tab lock until it complet
   expect(heldLocks.size).toBe(0);
 });
 
+// Binance's -2013 is never proof the slice was not placed (TEAL-43), so it is counted, not resent.
 it.skipIf(!algos)(
-  'a restored Rust TWAP re-places an in-flight slice the venue never received, under its lock',
+  'a restored Rust TWAP counts an in-flight slice Binance does not show and warns, never resending it',
   async () => {
     heldLocks.clear();
     setTwapLockManager(locksFor('this-tab'));
@@ -201,11 +202,18 @@ it.skipIf(!algos)(
     worker.handlePayload({ op: 'twap:state', data: [restoredRow({ size: 0.002, clientOrderId })] });
     await vi.advanceTimersByTimeAsync(300);
     expect(venue.lookups).toEqual([clientOrderId]);
-    expect(venue.placements.map((order: { origQty: string }) => order.origQty)).toEqual(['0.002']);
-    expect(heldLocks.get('tealstreet-twap:acct:restored-twap')).toBe('this-tab');
-    expect(lastPersisted(messages)['restored-twap'].state).toMatchObject({ ordersSizes: [0.002], ordersExecuted: 1 });
+    expect(errorsIn(messages).some((error) => error.includes('could not be confirmed; it is not placed again'))).toBe(
+      true,
+    );
+    // Only the remaining slice goes out, under its own client id.
+    const placed = () => venue.placements.map((order: { origQty: string; clientOrderId: string }) => order);
+    expect(placed().map((order) => order.origQty)).toEqual(['0.002']);
+    expect(placed()[0].clientOrderId).not.toBe(clientOrderId);
     await vi.advanceTimersByTimeAsync(31_000);
-    expect(venue.placements).toHaveLength(2);
+    expect(venue.placements).toHaveLength(1);
+    // That was its last slice: the TWAP completed and released its lock.
+    expect(lastPersisted(messages)).toEqual({});
+    expect(heldLocks.size).toBe(0);
   },
 );
 

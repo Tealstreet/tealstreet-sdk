@@ -175,6 +175,19 @@ test('failed/aborted captures cannot gate as completed live lifecycle proof', ()
   assert.doesNotThrow(() => assertLiveSmokeComplete([{ type: 'meta', private: true }]));
 });
 
+test('a lifecycle split per implementation must be complete for each one', () => {
+  const ops = ['placeOrders', 'amendOrder', 'cancelOrders', 'cancelSymbolOrders', 'setLeverage', 'setLeverage'];
+  const tape = (cancels) => [{ type: 'meta', liveSmoke: true },
+    { type: 'live-smoke-result', ok: true, cleanupComplete: true, authoritative: true, stage: 'complete', symbol: 'BTCUSDT', commands: ops },
+    { type: 'live-smoke-verification', ok: true },
+    ...ops.slice(0, 2).map((op) => ({ type: 'command', op })),
+    ...cancels.map((impl) => ({ type: 'command', op: 'cancelOrders', impl })),
+    ...ops.slice(3).map((op) => ({ type: 'command', op }))];
+  assert.equal(assertLiveSmokeComplete(tape(['ts', 'rust'])).symbol, 'BTCUSDT');
+  assert.throws(() => assertLiveSmokeComplete(tape(['rust'])), /missing/);
+  assert.throws(() => assertLiveSmokeComplete(tape(['ts', 'rust', 'rust'])), /missing/);
+});
+
 
 test('fixed live notional cap rejects rounded minimums, inverse face value and contract scales', () => {
   assert.equal(LIVE_SMOKE_MAX_NOTIONAL, 100);

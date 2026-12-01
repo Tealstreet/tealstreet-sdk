@@ -39,7 +39,7 @@ impl ClientIdMinter {
             "binance" | "binancespot" => format!("x-s3vFFRQp{hex}")[..36].to_string(),
             "binancepm" => format!("x-s3vFFRQp{hex}")[..32].to_string(),
             "okx" | "okxdemo" | "okxeu" | "okxeudemo" => {
-                format!("e847386590ce4dBC{hex}")[..32].to_string()
+                format!("4415b2ef965e42BC{hex}")[..32].to_string()
             }
             // The engine refuses a caller id over 40 characters.
             "phemex" => format!("Tealstreet_{hex}")[..40].to_string(),
@@ -79,6 +79,16 @@ mod tests {
         ] {
             let id = minter.mint(venue).unwrap();
             assert!(id.len() <= max, "{venue}: {id} is {} long", id.len());
+        }
+    }
+
+    // OKX attributes the order to Tealstreet's API broker code.
+    #[test]
+    fn okx_minted_ids_carry_the_broker_code() {
+        let minter = ClientIdMinter::default();
+        for venue in ["okx", "okxdemo", "okxeu", "okxeudemo"] {
+            let id = minter.mint(venue).unwrap();
+            assert!(id.starts_with("4415b2ef965e42BC"), "{venue}: {id}");
         }
     }
 }

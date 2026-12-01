@@ -156,6 +156,10 @@ fn private_startup_signs_reads_and_loads_the_account() {
     assert_eq!(position.margin_type, Some(MarginType::Cross));
     assert_eq!(position.liquidation_price, 80000.5);
     assert_eq!(position.margin_size, Some(48.0));
+    // AGT-391 control: linear PnL is already quote-valued, so it is published unchanged with no native coin PnL.
+    assert_eq!(position.unrealized_pnl, 10.0);
+    assert_eq!(store.public_unrealized_pnl(0), Some(10.0));
+    assert_eq!(store.position_output_extras(0).unwrap()[1], None);
     assert_eq!(store.setting("BTCUSDT").unwrap().leverage, 20.0);
 
     let balance = store.balance();
@@ -561,7 +565,7 @@ fn cancel_all_reports_a_partial_failure_and_only_marks_what_succeeded() {
 }
 
 #[test]
-fn amend_cancels_then_places_the_replacement() {
+fn a_limit_amend_modifies_the_order_in_place() {
     let mut h = ready();
     h.event(Event::Command(Command::AmendOrder {
         command: 12,
@@ -569,21 +573,16 @@ fn amend_cancels_then_places_the_replacement() {
         price: Some(91000.0),
         amount: None,
     }));
-    let cancel = h.take("/fapi/v1/order");
-    assert_eq!(cancel.method, Method::Delete);
-    h.reply(
-        cancel.id,
-        200,
-        "",
-        r#"{"symbol":"BTCUSDT","orderId":8389765519993909000,"status":"CANCELED","origQty":"0.004","executedQty":"0.001"}"#,
-    );
-    let replacement = h.take("/fapi/v1/order");
-    assert_eq!(replacement.method, Method::Post);
-    assert_eq!(param(&replacement.url, "price").as_deref(), Some("91000"));
+    let modify = h.take("/fapi/v1/order");
+    assert_eq!(modify.method, Method::Put);
     assert_eq!(
-        param(&replacement.url, "quantity").as_deref(),
-        Some("0.003")
+        param(&modify.url, "orderId").as_deref(),
+        Some("8389765519993909000")
     );
+    assert_eq!(param(&modify.url, "price").as_deref(), Some("91000"));
+    // The whole size, fills included.
+    assert_eq!(param(&modify.url, "quantity").as_deref(), Some("0.004"));
+    assert!(!h.has_request("/fapi/v1/order"));
 }
 
 /// The stop drag: the cancel lands, the replacement is refused, the stop is gone.
@@ -642,9 +641,9 @@ fn a_stop_whose_replacement_is_refused_says_the_stop_is_gone() {
     assert!(error.message.contains("Order would immediately trigger"));
 }
 
-/// The limit drag: the cancel lands, the replacement is refused, the order is gone.
+/// The limit drag: the venue refuses the move and the order stays where it was.
 #[test]
-fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
+fn a_limit_whose_modify_is_refused_says_the_order_was_not_changed() {
     let mut h = ready();
     let id = "8389765519993909000";
     h.event(Event::Command(Command::AmendOrder {
@@ -653,35 +652,26 @@ fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
         price: Some(91000.0),
         amount: None,
     }));
-    let cancel = h.take("/fapi/v1/order");
-    assert_eq!(cancel.method, Method::Delete);
+    let modify = h.take("/fapi/v1/order");
+    assert_eq!(modify.method, Method::Put);
     h.reply(
-        cancel.id,
-        200,
-        "",
-        r#"{"symbol":"BTCUSDT","orderId":8389765519993909000,"status":"CANCELED","origQty":"0.004","executedQty":"0.001"}"#,
-    );
-    let replacement = h.take("/fapi/v1/order");
-    assert_eq!(replacement.method, Method::Post);
-    h.reply(
-        replacement.id,
+        modify.id,
         400,
         "",
         r#"{"code":-2019,"msg":"Margin is insufficient."}"#,
     );
-    let (_, error) = h
-        .failures
-        .iter()
-        .find(|(id, _)| *id == 12)
-        .expect("a failure");
-    assert!(
-        error
-            .message
-            .contains("Your BTCUSDT order was cancelled and its replacement was declined"),
-        "{}",
-        error.message
+    assert!(!h.has_request("/fapi/v1/order"));
+    let [(12, error)] = h.failures.as_slice() else {
+        panic!("{:?}", h.failures);
+    };
+    assert_eq!(
+        error.message,
+        "Your BTCUSDT order was not changed: Margin is insufficient."
     );
-    assert!(error.message.contains("Margin is insufficient"));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    let order = h.engine.store().order(id).unwrap();
+    assert_eq!(order.status, OrderStatus::Open);
+    assert_eq!(order.price, 90000.0);
 }
 
 #[test]
@@ -1448,39 +1438,6 @@ fn trading_failures_carry_the_binance_code_kind_and_outcome() {
         error: "connection reset",
     });
     assert_eq!(h.failures[0].1.outcome, Some(Outcome::Unknown));
-}
-
-#[test]
-fn a_rejected_replacement_after_a_confirmed_cancel_is_not_reported_as_rejected() {
-    let mut h = ready();
-    h.event(Event::Command(Command::AmendOrder {
-        command: 12,
-        id: "8389765519993909000".into(),
-        price: Some(91000.0),
-        amount: None,
-    }));
-    let cancel = h.take("/fapi/v1/order");
-    h.reply(
-        cancel.id,
-        200,
-        "",
-        r#"{"symbol":"BTCUSDT","orderId":8389765519993909000,"status":"CANCELED","origQty":"0.004","executedQty":"0.001"}"#,
-    );
-    let replacement = h.take("/fapi/v1/order");
-    h.reply(
-        replacement.id,
-        400,
-        "",
-        r#"{"code":-2019,"msg":"Margin is insufficient."}"#,
-    );
-    let [(12, error)] = h.failures.as_slice() else {
-        panic!("{:?}", h.failures);
-    };
-    assert_eq!(
-        error.message,
-        "Your BTCUSDT order was cancelled and its replacement was declined: Margin is insufficient."
-    );
-    assert_eq!(error.outcome, None, "the cancel already took effect");
 }
 
 // Keep unrelated balance polls responsive while the position/order fixture
@@ -2496,4 +2453,70 @@ fn review_b_d_a_partly_filled_lost_rows_cancel_answered_unknown_order_forgets_it
         kept.is_none(),
         "-2011 answered, yet the copy stays cancellable: {kept:?}"
     );
+}
+
+/// A released -1022 grants one resend; when its signature is then refused, the
+/// engine journal alone seals the placement Unknown and reports it exactly once.
+#[test]
+fn a_refused_resend_signature_after_a_signature_rejection_reports_unknown_once() {
+    let (venue, inner) = credentials().build();
+    let refuse = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut engine = safe_cex_engine::test_support::seeded_engine(venue);
+    engine
+        .set_signer(Some(std::sync::Arc::new(
+            safe_cex_engine::test_support::RefusingSigner {
+                inner,
+                refuse: refuse.clone(),
+            },
+        )))
+        .unwrap();
+    engine
+        .set_public_feed_policy(safe_cex_engine::PublicFeedPolicy::Direct)
+        .unwrap();
+    let mut h = Harness::from_engine(engine);
+    h.respond("/fapi/v1/exchangeInfo", 200, support::EXCHANGE_INFO);
+    h.respond("/fapi/v1/leverageBracket", 200, r#"[{"symbol":"BTCUSDT","brackets":[{"bracket":1,"initialLeverage":125,"notionalCap":50000}]}]"#);
+    let mut h = ready_from(h);
+    place(&mut h, 92, vec![limit(OrderSide::Buy, 1., 100.)]);
+    let write = h.take("/fapi/v1/order");
+    let before = h.events.len();
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.reply(
+        write.id,
+        400,
+        "",
+        r#"{"code":-1022,"msg":"Signature for this request is not valid."}"#,
+    );
+    assert!(
+        !h.has_request("/fapi/v1/order"),
+        "the resend was refused unsigned"
+    );
+    let error = &h
+        .failures
+        .iter()
+        .find(|(command, _)| *command == 92)
+        .expect("one terminal")
+        .1;
+    assert_eq!(
+        error.outcome,
+        Some(safe_cex_engine::Outcome::Unknown),
+        "{error:?}"
+    );
+    let events: Vec<_> = h.events[before..]
+        .iter()
+        .filter(|event| event.code == "order.outcome_unknown")
+        .collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let fields = &events[0].fields;
+    assert!(
+        fields.contains(&("request", write.id.0.to_string().into())),
+        "{fields:?}"
+    );
+    assert!(fields.contains(&("status", 400u16.into())), "{fields:?}");
+    h.advance(1_000.);
+    let later = h.events[before..]
+        .iter()
+        .filter(|event| event.code == "order.outcome_unknown")
+        .count();
+    assert_eq!(later, 1, "reported exactly once");
 }

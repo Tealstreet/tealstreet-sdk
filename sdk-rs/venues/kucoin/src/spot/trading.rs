@@ -315,7 +315,9 @@ impl KucoinSpot {
                     .collect::<Result<VecDeque<_>, String>>();
                 (command, out.map(|r| (r, false)))
             }
-            Command::CancelOrdersWithSymbols { command, orders } => {
+            Command::CancelOrdersWithSymbols {
+                command, orders, ..
+            } => {
                 let out = orders
                     .into_iter()
                     .map(|o| Write {

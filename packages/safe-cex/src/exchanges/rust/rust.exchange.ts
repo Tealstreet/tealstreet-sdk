@@ -76,7 +76,7 @@ import {
   markErrorReported,
 } from '../../commandOutcome';
 import { exchangeMetadata, getExchangeMetadata } from '../../exchangeMetadata';
-import { copyHistoryCompleteness, withHistoryCompleteness } from '../../historyCompleteness';
+import { copyHistoryCompleteness, historyCompletenessOf, withHistoryCompleteness } from '../../historyCompleteness';
 import { mapBitunixPositionHistory } from '../../journal/bitunix.position-adapter';
 import { mapBlofinPositionHistory } from '../../journal/blofin.position-adapter';
 import { aggregateBybitClosedPnl } from '../../journal/bybit.position-adapter';
@@ -174,9 +174,14 @@ export const RUST_VENUES: ReadonlySet<ExchangeName> = new Set(BETA_VENUES);
 export const isRustVenue = (name: ExchangeName) => isBetaVenue(name);
 export const runsOnRustEngine = (name: ExchangeName, _options?: Partial<ExchangeOptions>) => isBetaVenue(name);
 
-const okxClientOrderIdRule = patternClientOrderIdRule('OKX', /^[A-Za-z0-9]{1,32}$/, {
-  mint: () => `${OKX_BROKER_ID}${uuid()}`.slice(0, 32),
-});
+/** OKX takes `tag` as up to 16 alphanumerics; a broker code outside that is never sent. */
+export const isValidOkxBrokerCode = (id: unknown): id is string =>
+  typeof id === 'string' && /^[A-Za-z0-9]{1,16}$/.test(id);
+const okxClientOrderIdRuleFor = (brokerCode: string) =>
+  patternClientOrderIdRule('OKX', /^[A-Za-z0-9]{1,32}$/, {
+    mint: () => `${brokerCode}${uuid()}`.slice(0, 32),
+  });
+const okxClientOrderIdRule = okxClientOrderIdRuleFor(OKX_BROKER_ID);
 const bybitClientOrderIdRule = patternClientOrderIdRule('Bybit', /^[A-Za-z0-9_-]{1,36}$/);
 const LIGHTER_TIER_SYNC_MS = 15_000;
 /** Past a hold's `liftAfterMs`, so the source's read goes out after the write it must cover. */
@@ -404,6 +409,21 @@ const withWarning = (error: unknown, warning: string | undefined): unknown => {
 };
 /** A stop's own result, plus the placements the stopping engine attempted. */
 type AlgoStopWithPlacements = NukeResult & { placedSymbols?: string[] };
+/**
+ * How far, each side of a Bybit journal window, the order axis is searched for a closing
+ * order the window's own read did not return (TEALSTREET-NEXT-EK8). A resting TP/SL or
+ * limit close is created long before the close it causes, and later fills move it past the
+ * window; V5 documents neither which time its range filters on, so the search reaches both
+ * ways, widening only while an order is still unjoined. 7 days is V5's widest single range.
+ */
+const BYBIT_LEG_SEARCH_SPANS_MS = [60 * 60_000, 24 * 60 * 60_000, 7 * 24 * 60 * 60_000] as const;
+/**
+ * A window's search that came up empty, with every read complete, is not repeated on its
+ * retries for a day: an order older than seven days never turns up. It expires because an
+ * order still resting when searched is absent from history until it ends. Oldest evicted first.
+ */
+const BYBIT_EMPTY_LEG_SEARCH_TTL_MS = 24 * 60 * 60_000;
+const BYBIT_EMPTY_LEG_SEARCHES_KEPT = 256;
 const errorMessage = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 const NATIVE_ACCOUNT_READS = ['fetchOrders', 'fetchPositions', 'fetchBalance', 'fetchPositionMode'] as const;
 /**
@@ -577,7 +597,11 @@ export class RustEngineExchange extends BaseExchange {
     this.workerOwnerSource = source;
   };
 
-  protected readonly clientOrderIdRule = clientOrderIdRules[this.name];
+  // A per-account OKX sub-broker code prefixes minted IDs as the engine's `tag` does.
+  protected readonly clientOrderIdRule =
+    clientOrderIdRules[this.name] === okxClientOrderIdRule && isValidOkxBrokerCode(this.options.extra?.okxBrokerId)
+      ? okxClientOrderIdRuleFor(this.options.extra.okxBrokerId)
+      : clientOrderIdRules[this.name];
   private readonly defaultHistoricalPositions = (this as BaseExchange).fetchHistoricalPositions;
   private host?: EngineHostType;
   private readReconnectDiagnostics?: ReturnType<typeof createEngineTransport>['reconnectDiagnostics'];
@@ -1197,7 +1221,7 @@ export class RustEngineExchange extends BaseExchange {
       seen: tabSeenEnds(this.name, () => this.seenEndsAccount),
     });
     this.algoControlWatch = watch;
-    for (const op of ALGO_CONTROL_OPS) this.on(op, (data: unknown) => watch.observe(op, data));
+    for (const op of ALGO_CONTROL_OPS) this.on(op, (data: unknown, claim?: unknown) => watch.observe(op, data, claim));
     this.on('chaser:complete', (event?: ChaseEnd) => {
       if (event) watch.chaseCompleted(event);
     });
@@ -1887,7 +1911,7 @@ export class RustEngineExchange extends BaseExchange {
           apiKeyIndexPresent: Boolean(options.apiKeyIndex),
         },
         remoteSigning: this.delegatedIntent !== undefined || Boolean(options.remoteSigner || options.payloadSigner),
-        extra: { kucoinBroker: options.extra?.kucoinBroker },
+        extra: { kucoinBroker: options.extra?.kucoinBroker, okxBrokerId: options.extra?.okxBrokerId },
         hyrotrader: {
           mode: options.extra?.hyrotraderMode,
           production: {
@@ -3130,7 +3154,14 @@ export class RustEngineExchange extends BaseExchange {
       // A history the venue cannot give (MEXC income other than funding) is no failure to show.
       const unsupportedHistory =
         PRIVATE_HISTORY_OPS.has(command.op) && error instanceof ExchangeError && error.kind === 'unsupported';
-      if (report && !callerReports && !unsupportedHistory) this.reportCommandError(error, command.op);
+      // A venue's kline rate limit is paced by the caller's history backoff (ECD): a breadcrumb, not an error.
+      const candleKind = command.op === 'fetchCandles' ? classifiedError(error)?.kind : undefined;
+      // A market the venue does not list (another venue's id, a delisting): the chart shows no data.
+      if (candleKind === 'rateLimited' || candleKind === 'unsupported') {
+        markErrorReported(error);
+        const label = candleKind === 'rateLimited' ? 'candle read rate limited' : 'candle read unavailable';
+        diagnosticConsole.warn(label, error);
+      } else if (report && !callerReports && !unsupportedHistory) this.reportCommandError(error, command.op);
       throw error;
     }
   };
@@ -3975,8 +4006,14 @@ export class RustEngineExchange extends BaseExchange {
     try {
       const candles = await source.fetchOHLCV(opts);
       // A soft-shape venue (OKX) answers a timed-out read with []: that read was not answered.
-      if ((candles as { commandError?: { kind?: string } }).commandError?.kind === 'timeout') {
+      const unansweredKind = (candles as { commandError?: { kind?: string } }).commandError?.kind;
+      if (unansweredKind === 'timeout') {
         source.candleReadTimeouts += 1;
+        lease.failed(source, source.candleSourceBroken);
+        return candles;
+      }
+      // A network failure is not the engine wedging, but the read still went unanswered.
+      if (unansweredKind === 'network') {
         lease.failed(source, source.candleSourceBroken);
         return candles;
       }
@@ -4127,13 +4164,16 @@ export class RustEngineExchange extends BaseExchange {
         ),
       );
     }
-    return this.command<HistoricalOrder[]>({
+    const command = {
       op: 'fetchOrderHistory',
       symbol: opts?.symbol,
       from: opts?.from,
       to: opts?.to,
       limit: opts?.limit,
-    });
+    };
+    return opts?.reportFailure === false
+      ? this.command<HistoricalOrder[]>(command, { report: false })
+      : this.command<HistoricalOrder[]>(command);
   };
 
   fetchIncomeHistory = (opts?: IncomeHistoryOptions) =>
@@ -4181,12 +4221,90 @@ export class RustEngineExchange extends BaseExchange {
     } catch {
       throw new Error('bybit: could not read the order axis to resolve hedge legs');
     }
+    await this.searchBybitClosingOrders(rows, legs, from, to);
     const records = aggregateBybitClosedPnl(rows, {
       account: opts.account,
       resolveSettleCurrency: (symbol: string) => this.store.marketsBySymbol[symbol]?.quote || 'USDT',
       resolveLeg: (orderId: string) => legs.get(orderId),
     });
     return copyHistoryCompleteness(orders, copyHistoryCompleteness(rows, records));
+  };
+
+  /** `${from}:${to}:${orderId}` of each recent empty search, to its expiry (see `BYBIT_EMPTY_LEG_SEARCH_TTL_MS`). */
+  private emptyBybitLegSearches = new Map<string, number>();
+
+  /**
+   * Join closing orders the window's order read missed, by symbol, over widening spans
+   * before and after it. Only the window read's completeness is reported: these reads look
+   * up named orders, and one still missing leaves the fold `unresolvedHedgeLeg` as before.
+   */
+  private searchBybitClosingOrders = async (
+    rows: Array<Record<string, unknown>>,
+    legs: Map<string, PositionSide | 'both'>,
+    from: number,
+    to: number,
+  ) => {
+    const searchedAt = this.utcNow();
+    const keyOf = (row: Record<string, unknown>) => `${from}:${to}:${String(row.orderId)}`;
+    const searchedEmpty = (row: Record<string, unknown>) => {
+      const expiresAt = this.emptyBybitLegSearches.get(keyOf(row));
+      if (expiresAt === undefined || expiresAt > searchedAt) return expiresAt !== undefined;
+      this.emptyBybitLegSearches.delete(keyOf(row));
+      return false;
+    };
+    const unjoined = () =>
+      rows.filter((row) => row.orderId && row.symbol && !legs.has(String(row.orderId)) && !searchedEmpty(row));
+    let symbols = new Set(unjoined().map((row) => String(row.symbol)));
+    // A symbol with a failed or partial read: its missing orders may yet turn up, so they are not remembered.
+    const unsettled = new Set<string>();
+    const failures: unknown[] = [];
+    let inner = 0;
+    for (const outer of BYBIT_LEG_SEARCH_SPANS_MS) {
+      if (symbols.size === 0) break;
+      const now = this.utcNow();
+      const spans = [
+        [from - outer, from - inner],
+        [to + inner, Math.min(to + outer, now)],
+      ].filter(([start, end]) => start < end);
+      for (const symbol of symbols) {
+        for (const [start, end] of spans) {
+          try {
+            // Unreported: a failure only leaves the window `unresolvedHedgeLeg`, which is already reported.
+            const found = await this.fetchHistoricalOrders({ symbol, from: start, to: end, reportFailure: false });
+            if (historyCompletenessOf(found)) unsettled.add(symbol);
+            for (const order of found) {
+              if (order?.id && order.positionSide) legs.set(String(order.id), order.positionSide);
+            }
+          } catch (error) {
+            // The order stays unjoined, so the window stays incomplete and is retried.
+            unsettled.add(symbol);
+            failures.push(error);
+          }
+        }
+      }
+      symbols = new Set(unjoined().map((row) => String(row.symbol)));
+      inner = outer;
+    }
+    for (const row of unjoined()) {
+      if (unsettled.has(String(row.symbol))) continue;
+      const key = keyOf(row);
+      this.emptyBybitLegSearches.delete(key);
+      this.emptyBybitLegSearches.set(key, searchedAt + BYBIT_EMPTY_LEG_SEARCH_TTL_MS);
+      if (this.emptyBybitLegSearches.size > BYBIT_EMPTY_LEG_SEARCHES_KEPT)
+        this.emptyBybitLegSearches.delete(this.emptyBybitLegSearches.keys().next().value as string);
+    }
+    if (failures.length > 0) {
+      const kind = classifiedError(failures[0])?.kind ?? 'unknown';
+      const message =
+        `Bybit hedge-leg search failed (${kind}, ${failures.length} reads); ` +
+        'the positions window stays unresolvedHedgeLeg and is retried';
+      this.log(message, LogSeverity.Info, {
+        level: 'info',
+        code: 'bybit.hedge_leg.search_failed',
+        message,
+        fields: { kind, failureCount: failures.length },
+      });
+    }
   };
 
   private okxJournal = async (opts: { account: string; from?: number; to?: number }) => {

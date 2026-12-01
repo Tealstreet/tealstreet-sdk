@@ -83,6 +83,12 @@ impl AccountSigner {
     pub(crate) fn set_test_resident(&self, resident: Arc<ResidentCopy>) {
         *self.resident.lock().unwrap() = Some(resident);
     }
+    /// An in-flight signature, held until the returned guard drops.
+    #[cfg(test)]
+    pub(crate) fn hold_signing_for_test(&self) -> Box<dyn std::any::Any> {
+        self.state.lock().unwrap().active += 1;
+        Box::new(Lease(self.state.clone()))
+    }
 
     pub(super) fn public_binding(
         &self,
@@ -227,6 +233,36 @@ impl AccountSigner {
         state.aliases = Some(aliases);
         *owner = Some(resident);
         Ok(true)
+    }
+
+    /// The reverse of `upgrade_proven` (AGT-383): browser signing resumes on `socket` and
+    /// the resident key is erased, in one step under the state lock, so no signature
+    /// acquired afterwards reaches it. A signature in flight refuses transiently instead.
+    pub(super) fn return_to_browser(
+        &self,
+        socket: u64,
+        out: Outbox,
+    ) -> Result<(), ModeTransitionRefusal> {
+        use ModeTransitionRefusal::{Busy, Unavailable};
+        let mut state = self.state.lock().unwrap();
+        let mut owner = self.resident.lock().unwrap();
+        if owner.is_none() {
+            return Err(Unavailable);
+        }
+        if state.active != 0 {
+            return Err(Busy);
+        }
+        let original = self.original.clone().ok_or(Unavailable)?;
+        let link = self.link.as_ref().ok_or(Unavailable)?;
+        if !link.return_to_browser(socket, out) {
+            return Err(Unavailable);
+        }
+        state.provider = Some(original);
+        state.aliases = None;
+        if let Some(resident) = owner.take() {
+            resident.revoke();
+        }
+        Ok(())
     }
 }
 impl EngineSigner {
@@ -739,6 +775,7 @@ mod tests {
                     Arc::new(|_| true),
                     Some(("token".into(), u64::MAX)),
                     "acct",
+                    crate::envelope::AccountSigningMode::Cosigned,
                 );
                 registry.park("old-session".into(), "alice", vec![(account.clone(), 1)]);
                 assert!(link.absent_for().is_some());
@@ -763,6 +800,7 @@ mod tests {
                     Arc::new(|_| true),
                     Some(("token".into(), u64::MAX)),
                     "acct",
+                    crate::envelope::AccountSigningMode::Cosigned,
                 );
                 assert!(Arc::ptr_eq(
                     &registry.held("alice", "acct", 2).unwrap(),
@@ -812,12 +850,14 @@ mod registration_tests {
                     a_registration.outbox(),
                     Some(("token".into(), u64::MAX)),
                     "alias-A",
+                    crate::envelope::AccountSigningMode::Cosigned,
                 );
                 account.hold_registration(
                     2,
                     b_registration.outbox(),
                     Some(("token".into(), u64::MAX)),
                     "alias-B",
+                    crate::envelope::AccountSigningMode::Cosigned,
                 );
                 account.confirm_signing_mode(
                     1,
@@ -840,6 +880,7 @@ mod registration_tests {
                     pending.account("pending").outbox(),
                     Some(("token".into(), u64::MAX)),
                     "pending",
+                    crate::envelope::AccountSigningMode::Cosigned,
                 );
                 account
                     .signing

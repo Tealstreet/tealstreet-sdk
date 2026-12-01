@@ -22,9 +22,14 @@ permitted CORS egress or a transport on a server/Worker; API allowlists must
 include that host's direct egress IP. The internal public host is not BingX's
 documented public protocol and remains a deployment dependency for TS parity.
 
-REST non-POST requests use `application/json; charset=utf-8`; POST retains
-`application/json`. The same valid media type applies to Spot and API-key-only
-listen-key renewal; header normalization does not change signing or query/body bytes.
+Only a POST, the one request with a body, declares `Content-Type: application/json`.
+GET, PUT and DELETE (Spot and listen-key renewal included) send no Content-Type, as
+BingX's reference client and the legacy TS wire did. BingX binds a DELETE that declares
+JSON from its empty body and answers 109400 "does not meet the requirements", whatever
+the query holds: every single cancel, and from #3828 every guarded TP/SL edit, failed
+that way (TEALSTREET-NEXT-EK1/E3F, TEAL-34). The old invalid `application/json,
+charset=utf-8` escaped this only because BingX did not read it as JSON. Header
+selection does not change signing or query/body bytes.
 
 Time-range fields (`startTime`/`endTime`, `startTs`/`endTs`) go out through
 `Params::time`, which floors to integer milliseconds. BingX answers 109400 ("The
@@ -43,10 +48,30 @@ update both hedge sides sequentially, matching the engine's symbol-level API.
 Legacy TS formats all placement rows before sending them, but does not validate
 every lot or TP/SL child for notional, require a MARKET last-price reference,
 or impose a combined native-write count limit. Ordinary quantity amendment
-checks normalized quantity bounds; atomic price replacement leaves its new
-notional and quantity rules to the venue. These known partial-placement cases
+checks normalized quantity bounds. These known partial-placement cases
 retain the pre-existing behavior rather than adding a new validation gate.
+
+An unguarded LIMIT price move uses native `cancelReplace`. BingX documents only
+`STOP_ON_FAILURE` (stop if the cancel fails) and `ALLOW_FAILURE` (place even if
+it fails); no mode keeps the original when the new order is refused
+([Cancel and Replace Order](https://github.com/BingX-API/api-ai-skills/blob/main/skills/swap-trade/api-reference.md)).
+So, unlike legacy TS, the replacement's quantity bounds and `tradeMinUSDT` value
+are checked first and a breach is refused `notSent` (TEAL-32). BingX publishes
+limit-price ratios in `tradingRules` but not the price they apply to, so no band
+is guessed (TEAL-51). A hedge-mode close carries no `reduceOnly`, so it also
+takes this path and its check: such a close below `tradeMinUSDT` cannot be
+price-moved, and the original stays open.
+
+A reply with a successful `cancelResult` and no accepted replacement says the
+order was cancelled, and is Unknown. Every other non-gateway refusal of the whole
+request says the order may have been cancelled. It is also Unknown, so the orders
+are re-read, even when the code table lists the code as a definite refusal.
+Gateway codes (100xxx), stale timestamps and missing-order replies precede the
+cancel: they claim neither and keep their outcome. None is ever resent.
 Protective edits are cancel, confirm, place, with no automatic put-back (#3828).
+The cancel reply alone must prove the id, terminal status and zero fill. A local
+row that changed or filled contradicts it; a row an orders snapshot dropped after
+the cancel was sent does not (TEALSTREET-NEXT-EM6).
 
 Only STOP_MARKET, TAKE_PROFIT_MARKET and TRIGGER_MARKET stops move. The limit
 triggers STOP, TAKE_PROFIT and TRIGGER_LIMIT (placed on BingX itself; they map to
@@ -85,14 +110,25 @@ parameter and timestamp refusals keep their existing classifications.
 
 Invalid-input diagnostics for a sent cancel/amend retain a closed
 `bingxWriteShape`: endpoint family, method, allowlisted parameter names (including
-only the *names* `timestamp`/`signature`), numeric/other/missing target-ID class
-and digit count, closed target kind, symbol-format class and replacement origin.
+only the *names* `timestamp`/`signature`), numeric/numericOverInt64/other/missing
+target-ID class and digit count, closed target kind, symbol-format class and replacement origin.
 No parameter values, native identities, symbols, keys, prices or signatures enter
 this record. Unknown parameter names are omitted and set `hasOtherParameters`.
-Digit count64 means64 or more; nonnumeric/missing IDs use zero. Request shape is
+Digit count64 means64 or more; nonnumeric/missing IDs use zero.
+`numericOverInt64` is all digits above 9223372036854775807: BingX's int64 `orderId`
+binder answers 109400 "does not meet the requirements" to it, as it does to a
+fractional or exponent number. A precision-rounded id would still parse, so it
+cannot produce that text (TEALSTREET-NEXT-EK1). Request shape is
 captured before dispatch and survives authoritative row removal and journal
 sealing. Success, ordinary auth/network errors and unsent local validation gain
 no shape. A final109400 refusal is included even when its kind is not invalidInput.
+A code-0 reply that still fails to prove its change ends Unknown and carries the
+shape too, with a closed `unconfirmed` reason: `cancelUnproven` (a guarded edit's
+cancel ACK did not prove CANCELLED, same id and zero fill), `cancelAck`, `amendAck`,
+`replaceAck`, `placeAck` (that call's ACK did not match) or `placementUnproven` (a
+guarded replacement proved no new order). Every other shape says `notApplicable`.
+It stands in for the free-text `venueMessage`, which can echo venue text and is
+never sent to Sentry (TEALSTREET-NEXT-EM6, DZG).
 
 Replacement `observed` means this engine accepted that replacement ID;
 `unobserved` makes no claim about earlier sessions or evicted evidence. The passive

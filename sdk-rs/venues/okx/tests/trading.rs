@@ -3316,6 +3316,7 @@ fn an_unplanned_by_symbol_cancel_is_refused_and_leaves_cancel_all_working() {
                 id: "lost".into(),
                 symbol: "BTCUSDT".into(),
             }],
+            own_orders: false,
         }),
     );
     let out = prepared(&mut e, 1.0);

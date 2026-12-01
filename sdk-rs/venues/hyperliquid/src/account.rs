@@ -1544,8 +1544,18 @@ impl Hyperliquid {
                     #[serde(default, borrow)]
                     order: Option<crate::wire::OrderUpdate<'a>>,
                 }
-                let read = serde_json::from_str::<Lookup>(raw)
-                    .ok()
+                let lookup = serde_json::from_str::<Lookup>(raw).ok();
+                // Hyperliquid's clear "no such order" answer, as `history.rs` reads it.
+                if lookup.as_ref().is_some_and(|l| l.status == "unknownOid") {
+                    self.amend_source_read(
+                        cx,
+                        &id,
+                        amend,
+                        Ok((crate::trading::UNKNOWN_OID, 0., 0.)),
+                    );
+                    return;
+                }
+                let read = lookup
                     .filter(|lookup| lookup.status == "order")
                     .and_then(|lookup| lookup.order)
                     .ok_or_else(|| "the order read was unreadable".to_owned());

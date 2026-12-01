@@ -66,6 +66,13 @@ omit the captured fee. Standalone placements retain their existing approval wait
 `transport.http.timing` distinguishes identity, builder approval, order status,
 cancel and place using closed labels derived from the final bound packet; ordinary info reads remain aggregated.
 
+A passive plain limit amends with one native `batchModify` (TEAL-33). HL cancels
+the original and rests the new order under a new oid as ALO, carrying the same
+cloid. A GTC price that may execute, or one with no reference, keeps cancel/place;
+a post-only one (including an ALO row of unknown intent after a reload) is refused.
+Refusal classification and the live captures are in `sdk-rs/venues/hyperliquid/README.md`
+under "Native limit amends".
+
 Rust SL/TP edits use guarded cancel/place. Hyperliquid's modify contract excludes
 trigger replacements without `always_place`; that flag can place after failed
 cancellation, so it is never used. The owner-bound sizing read verifies source
@@ -1719,7 +1726,10 @@ replacement's freshly minted cloid as `clientOrderId`. Callers reading
 
 **Lookup** (`findOrderByClientOrderId`) asks `orderStatus` with the cloid as
 `oid`, which also answers for filled and cancelled orders and, unlike
-`fetchOrders` here, never writes the store. A miss is still never definitive.
+`fetchOrders` here, never writes the store. A miss is still never definitive,
+and neither is a found `*Rejected` row: Hyperliquid keeps no cloid unique, even
+among open orders, and `orderStatus` answers with the latest order under it
+(live capture 2026-12-01, TEAL-43), so a rejected row can hide a live one.
 
 **The WS handler reads the record first.** `handleOrderUpdates` looks the
 frame's `cloid` up (`getPlacementRecord`) before any inference. On a hit it

@@ -51,6 +51,20 @@ displayedPositions, displayedMargin and balance.info. Absence preserves state;
 explicit empty values clear it. Unknown displayed-margin values remain null.
 Native subscription diagnostics retain their existing table protocol. Section 33 joins Rust-authored managed-order ownership by exact order ID; TypeScript only copies those facts and clears previous tags on empty replacement.
 
+## Orders read covers
+
+`ordersReadCover(symbol)` answers "has an orders read sent after time T landed?" (AGT-426).
+It reads SCXF `ORDERS_READ` (section 23, docs/plans/RUST_FRAME_FED_READ_COVER.md §4.2):
+the send time of the source's last orders read that spoke for `symbol` (the newer of its
+own and the account's; `''` is the account alone), on this realm's `Date.now()`. Covers
+commit only with the ORDERS rows beside them; ORDERS or a snapshot without the section, or
+`reset()`, clears them, so undefined means "unproven", never "no orders". Section 23 is read
+leniently: a malformed or unknown revision withholds covers and never fails the frame.
+The source clock offset is the largest recent `frame.time - Date.now()`, so a cover can be
+late by the fastest recent frame's transit; callers keep a margin (NX asks ≥ 3 s after the
+uncertain write). To judge absence after an ask at T: wait until the cover is ≥ T, then read
+`orders` in the same tick; on timeout say nothing. Covers prove absence, streams only presence.
+
 ## Baselines and recovery
 
 `ingest(frame, { snapshot, seq })` accepts optional transport sequence metadata.

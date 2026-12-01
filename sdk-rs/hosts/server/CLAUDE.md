@@ -141,7 +141,80 @@ construction also retains original typed identity facts bound to the same provid
 venue and serialized refs; JSON must never restore ScalarOnly credential absence.
 Public mode is recorded explicitly. Unproved/trusted construction still refuses cross-mode
 attachment. Socket joins first prove their own credentials: COSIGNED can attach
-to a DELEGATED resident without downgrading it; a proved DELEGATED join upgrades
+to a DELEGATED resident without downgrading it, unless its init carries
+`releaseDelegated: true` (an explicit Cosigned choice; the newest explicit mode
+choice wins, Sam 2026-11-15). Only after that join's possession proof does
+`release_delegated` revoke the resident key, stop its algos with the audited
+reason "Cosigned was selected" (`Disposal::ModeReleased`) and rebuild the account
+as COSIGNED for the joining socket; resting venue orders stay. A release from a
+stale account is refused, and `stop` never revokes a resident a successor shares.
+Every live holder hears the algo finals; every other confirmed DELEGATED
+registration (never a COSIGNED one) gets a permanent `mode_released` refusal tagged
+with its own instanceId.
+The release also bars the account itself (`delegated_bars`, keyed by `(user,
+registry_name)`, so owner + venue scope + key id, never a client instanceId) for
+`DELEGATED_RETENTION`: parked, retained and offline devices are refused with
+`mode_released` when they return, and no new client instance slips past. The bar is
+inserted under the `accounts` lock in the same step as the currency check and the
+release's own is-it-DELEGATED decision. Every DELEGATED publish checks it under that
+lock, and an in-place upgrade runs `upgrade_proven` itself under it (after checking the
+account is still the current map entry, so a claim cannot lift its bar by upgrading a
+just-replaced account), so a racing
+Delegated join either makes the release stale or is refused. Only an init carrying
+`claimDelegated` (an explicit Delegated choice) lifts it, and only the bar its
+`ProbePermit` saw when the init ARRIVED (snapshotted in `probe_permit`, before the
+proof's awaits): a release during the proof is the newer choice and wins. The bar is
+removed only once the DELEGATED mode is established; a claim whose upgrade fails
+(`Busy`) leaves it. A bar met after the proof is answered `mode_released`
+(`ProbeRefusal::RELEASED`), never a generic transient refusal. The release removes the
+account from `accounts` in the same locked step, so no join attaches to it unnoticed,
+and records the TWAP ids it stopped (`ReleasedTwaps`): the algo host drops a restore of
+one and answers `twap:complete`, so no device restarts it under Cosigned. The release's
+snapshot misses a TWAP queued ahead of its `Dispose`, so it also marks `Running` and the
+host records its final `active_twaps` when it reads that `Dispose` (or the
+`RouterFence` a lease-fenced account gets instead). Each id lapses on its own release's
+deadline and `ReleasedTwapRecord` is capped per account, per id length and per box, so
+an account cycling Delegated/Cosigned cannot grow it. **The bar and this
+record are memory-only and have gaps** (after one, a saved copy of a released TWAP
+restores as running): a box restart, a user move to another box, the 48 h
+lapse, and a Cosigned choice made while this box holds no DELEGATED resident for the
+account all let a Delegated device that missed `mode_released` hand its key over again
+(accepted by the lead as a limitation, 2026-11-28; `DELEGATED_RETENTION.md`). The caller contract is in
+`docs/plans/callers/delegated-action-frames.md` -> "Mode release and claim".
+**AGT-383 slice 1, in-place return:** an account built COSIGNED and later upgraded still
+has its browser signer, so its release does not stop or rebuild it. `return_delegated`
+runs instead, in one step under the `accounts`, holders and signer locks:
+`AccountSigner::return_to_browser` (the reverse of `upgrade_proven`) reinstalls the
+original remote provider, drops the alias map, revokes the resident key and returns the
+link from server-owned to the joining socket (`SignerLink::return_to_browser`); the bar
+is set as for a release; parked holders and every other socket's DELEGATED hold are
+detached (told `mode_released`), since a DELEGATED device cannot sign; the joining
+socket takes the hold. A DELEGATED hold is found by the mode it was admitted with
+(`Holders::delegated_holds`), not only by its later confirmation: the session confirms
+after `join().await`, and a hold still unconfirmed at the switch once survived it,
+then confirmed, parked, resumed and took the link (Review B, #3906). Any DELEGATED hold
+or confirmation after the switch (a probed DELEGATED join past its mode check,
+`resume_delegated` past `release_parked_label`, a late `confirm_signing_mode`) rechecks
+the account's mode under the holders lock and is refused with `mode_released`. The actor, its chases and TWAPs are never told anything; COSIGNED
+tabs stay attached and hear `actualMode: cosigned`. A signature in flight (an algo mid-sign)
+refuses the switch with transient `mode_transition_busy`: that work finishes under the
+resident alone and the bar is not set. `park` and `resume` skip a holder the switch
+detached (`Holders::detached_sockets`), so a DELEGATED device can never take signing on
+the COSIGNED account; a detached socket that holds again (a COSIGNED rejoin with its own
+proof) is an ordinary holder and parks normally, and its one close consumes the entry.
+The joiner's own other DELEGATED labels are detached too, and a label detached from a
+socket that keeps another alias loses `holds_label` (`Holders::detached_labels`). An
+AGT-79 dispose decided before the switch rechecks the mode under the accounts lock
+(`dispose_departed_delegated`): a returned account that is still held is kept. Holds
+report the locked decision (`HoldOutcome`). Every path that drops a join releases its
+hold too (`Session::drop_unconfirmed_join`, like a closed socket): a DELEGATED confirm that
+did not commit (released, or its token expired during the join) and a refused or released
+post-join hold (`commit_join_hold`). A last DELEGATED holder leaving then arms retention, or
+evicts an already stopped account, instead of pinning the key past its bound. A resume never passes the bar, even with
+`claimDelegated` (`delegated_bar_set`). From
+then on the ordinary COSIGNED lifecycle applies (60 s resume window, 15 s signature
+timeout). An account built DELEGATED (no link) is still released and rebuilt as above
+until slice 2. A proved DELEGATED join upgrades
 a supported COSIGNED resident without replacing its actor, orders or algo jobs.
 Public-key handovers locally match the candidate to the original provider's
 completed Ethereum/Stark binding or canonical Ed25519 public identity. Schnorr
@@ -183,9 +256,9 @@ mappings reject `signingKey` and empty signing secrets. The canonical registry
 setup validates the material before the unchanged private-startup proof. There
 is no fallback to the old scalar-in-init layout.
 
-The existing Bybit identity-sharing namespace and remote `keyId` scheme remain
-unchanged in both modes. Other hosted venues retain their current account-label
-identity; that distinction does not gate DELEGATED or COSIGNED admission.
+Bybit keeps its published identity digest and remote `keyId` in both modes.
+Other hosted venues key private accounts by canonical public identity (see Hosted
+private identity); identity does not gate DELEGATED or COSIGNED admission.
 
 Private COSIGNED admissions require possession proof independently of
 DELEGATED hosted eligibility. The COSIGNED proof-ready catalog does not restrict
@@ -665,7 +738,9 @@ Only the socket whose resume consumed the id may claim, one label at a time, and
 owner, label, venue, identity digest and `same_handover_settings` must match.
 The claim cancels retention like any admitted hold and never revives a disposed,
 replaced or retention-expired account. Every refusal is the transient
-`resume_unavailable` init error; the client falls back to the ordinary handover.
+`resume_unavailable` init error, and the client falls back to the ordinary handover,
+except on an account a Cosigned choice barred (a release or an AGT-383 in-place
+return): that refusal is the permanent `mode_released`.
 Clients send `resume` only for advertised labels, so an older box never sees it.
 
 ## DELEGATED intent clock skew
@@ -706,3 +781,19 @@ drain refusals settle notSent (a drained start still keeps its pre-existing
 interrupted receipt); accepted edits keep the existing unknown algo receipt and
 reconcile through account events/state. Exact units/limits and mobile event
 names live in docs/plans/callers/delegated-action-frames.md.
+
+## Hosted private identity
+
+Private hosted registry keys use the verified user and canonical public credential
+within its venue/network/site namespace and native product; account names remain
+per-connection labels. Sibling products share credential scope, but have separate
+actors and TWAP owners. GRVT login-key and provider-captured API passphrase changes
+use explicit settings replacement, compared through process-salted digests.
+Wallet public fields bind that credential; Lighter keeps its label identity because
+its registered-key admission owns that read. Paradex keys on `subkeyAddress`.
+DELEGATED construction derives the signer or Stark key from the sealed secret and
+refuses a differing claim (`identity::check_sealed_signer`). This does not enable a venue or replace its
+possession proof. See `docs/plans/callers/hosted-account-identity.md` for the host
+fields and NEEDS-NX requirements. Existing public-only identities remain unchanged.
+The non-Bybit TWAP owner moved from uid to actor digest; roll that release only
+through the pre-roll check in `DESIGN.md` under "Drain and roll".

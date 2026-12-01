@@ -6929,7 +6929,7 @@ codex-uufub4's reviewed #1954 source is adopted and its native controls are kept
 
 - **Ordered writes stream.** PlaceOrders (split lots and protection legs), AmendOrder, CancelSymbolOrders, SetLeverage, SetMarginType and SetPositionMode run on one streamed serial Plan behind a WriteAfterReads Preflight. Each next call is admitted from the previous call's accepted DATA (`continue_serial_plan`), so native `split()`'s 10,000-lot maximum is no longer refused for request capacity. Each call keeps its native 20 s bound. A parsed numeric 100001 still permits one fresh-signature resend, with the same client order ID.
 - **Independent cancels stay complete.** CancelOrders, the only native `continue_on_error` job, keeps #1954's complete Plan with `independent_calls`. A sibling continues past any failure, Unknown included, with no retry.
-- **cancelReplace refusal is outcome None.** Under STOP_ON_FAILURE the cancel may already have taken effect, so a refused `/trade/cancelReplace` is recorded with known effects. It projects outcome None, keeps its kind, grants no resend (100001 included) and makes no further call. The original order stays until a read proves otherwise.
+- **cancelReplace refusal is outcome None.** Superseded by TEAL-32 for backend refusals, which may follow the cancel and are now Unknown with a re-read; only gateway (100xxx), stale-timestamp and missing-order refusals keep this. Under STOP_ON_FAILURE the cancel may already have taken effect, so a refused `/trade/cancelReplace` is recorded with known effects. It projects outcome None, keeps its kind, grants no resend (100001 included) and makes no further call. The original order stays until a read proves otherwise.
 - **Unchanged from #1954:**
   - 80016 is absence, not cancellation. It is satisfied only for a plain Cancel leg.
   - The symbol stays fenced until `orders_reconciled`. An older snapshot can neither clear the fence nor overwrite a newer read.
@@ -8521,10 +8521,13 @@ Before, it reported "Order amendment or cancellation is already in flight"
 with no outcome. Placements take a scope only where `guard_pending_placements`
 is set: AsterDEX, Bitget, Bitrue, BloFin, BreakoutProp, OKX and Phemex at this
 base. Native queues have no such cap, so the 65th concurrent order command is a
-disclosed difference. Genuine conflicts are unchanged: an amend or cancel
+disclosed difference. Genuine conflicts keep their text: an amend or cancel
 behind an in-flight command on the same order, or a placement behind an
 in-flight cancel-all, still report "Order amendment or cancellation is already
-in flight" with no outcome, and the uncertain cancel-all refusal is unchanged.
+in flight", and the uncertain cancel-all refusal is unchanged. Since
+TEALSTREET-NEXT-EKT that conflict refusal carries `outcome: NotSent` (no kind),
+like the uncertain-fence refusals: nothing was sent, so callers can show it
+calmly and branch on the outcome rather than the text.
 
 
 ## Orderly unsigned startup seed custody

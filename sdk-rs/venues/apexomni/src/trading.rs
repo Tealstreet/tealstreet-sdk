@@ -39,12 +39,26 @@ const APEX: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::RateLimited),
             only: None,
         },
+        // Read from the envelope's `key` (`reduce_only_refusal`): code 3 is shared.
+        Row {
+            key: Key::Text(REDUCE_ONLY_KEY),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
     ],
     success: &[Key::Int(0)],
     unlisted: Verdict::Unknown(None),
     status: &[],
 };
 use std::collections::{HashSet, VecDeque};
+
+/// A reduce-only order with nothing to reduce, captured from a flat account
+/// (tests/fixtures/reduce-only-refusal.json): code 3 under this key.
+const REDUCE_ONLY_CODE: i64 = 3;
+const REDUCE_ONLY_KEY: &str = "ORDER_WITH_THIS_PRICE_CANNOT_REDUCE_POSITION_ONLY";
+fn reduce_only_refusal(code: Option<i64>, envelope: &crate::Envelope<'_>) -> bool {
+    code == Some(REDUCE_ONLY_CODE) && envelope.key() == Some(REDUCE_ONLY_KEY)
+}
 
 #[derive(Clone)]
 enum Accepted {
@@ -81,6 +95,7 @@ struct Job {
     protect: Option<Box<StopProtect>>,
     /// The put-back of a refused stop replacement is in flight.
     restoring: bool,
+    telemetry: Option<crate::unknown_outcome::NativeSource>,
 }
 pub struct Request {
     command: CommandId,
@@ -996,6 +1011,7 @@ impl ApexOmni {
                 replaces: None,
                 protect: None,
                 restoring: false,
+                telemetry: None,
             });
         } else {
             self.trading.active = Some(Job {
@@ -1009,6 +1025,7 @@ impl ApexOmni {
                 replaces: None,
                 protect: None,
                 restoring: false,
+                telemetry: None,
             });
             self.drive_trading(cx);
         }
@@ -1318,7 +1335,17 @@ impl ApexOmni {
             delivery.contracts.clone(),
         );
         self.trading.waiting = true;
-        if let Err((Pending::Trade(delivery), error)) = cx.request_signed_managed(
+        let command = delivery.command;
+        if let Some(source) = self
+            .trading
+            .active
+            .as_mut()
+            .filter(|job| job.command == command)
+            .and_then(|job| job.telemetry.as_mut())
+        {
+            source.status = None;
+        }
+        match cx.request_signed_managed(
             delivery.context.clone(),
             None,
             delivery.unsigned.method,
@@ -1327,7 +1354,23 @@ impl ApexOmni {
             Box::new(recipe),
             Pending::Trade(delivery),
         ) {
-            self.trading_failed(cx, delivery, error.venue_error());
+            Ok(request_id) => {
+                if let Some(job) = self
+                    .trading
+                    .active
+                    .as_mut()
+                    .filter(|job| job.command == command)
+                {
+                    job.telemetry = Some(crate::unknown_outcome::NativeSource {
+                        request_id,
+                        status: None,
+                    });
+                }
+            }
+            Err((Pending::Trade(delivery), error)) => {
+                self.trading_failed(cx, delivery, error.venue_error());
+            }
+            Err(_) => {}
         }
     }
 
@@ -1337,6 +1380,15 @@ impl ApexOmni {
         delivery: Request,
         error: VenueError,
     ) {
+        if let Some(source) = self
+            .trading
+            .active
+            .as_mut()
+            .filter(|job| job.command == delivery.command)
+            .and_then(|job| job.telemetry.as_mut())
+        {
+            source.status = None;
+        }
         if matches!(delivery.accepted, Accepted::ConfirmCancel) {
             return self.confirm_failed(cx, &delivery, false);
         }
@@ -1402,9 +1454,41 @@ impl ApexOmni {
                 gone = None;
             }
         }
+        if unknown {
+            self.emit_native_unknown(cx, delivery, &error, false);
+        }
         match gone {
             Some(gone) => cx.fail_plan_noted(&delivery.plan, error, &gone),
             None => cx.fail_plan(&delivery.plan, error),
+        }
+    }
+
+    fn emit_native_unknown(
+        &self,
+        cx: &mut Cx<'_, Pending>,
+        delivery: &Request,
+        error: &VenueError,
+        proof_failure: bool,
+    ) {
+        let Some(job) = self.trading.active.as_ref().filter(|job| {
+            job.command == delivery.command
+                && job
+                    .plan
+                    .as_ref()
+                    .is_some_and(|plan| plan.owner() == delivery.plan.owner())
+        }) else {
+            return;
+        };
+        if let Some(source) = job
+            .telemetry
+            .filter(|source| proof_failure || source.status.is_some())
+        {
+            source.emit(
+                cx,
+                delivery.command,
+                error,
+                job.ids.iter().map(String::as_str),
+            );
         }
     }
 
@@ -1681,6 +1765,7 @@ impl ApexOmni {
         if data {
             let _ = cx.finish_plan_call(&delivery.plan, &delivery.slot, &delivery.context);
         }
+        self.emit_native_unknown(cx, delivery, &error, true);
         let _ = cx.fail_plan(&delivery.plan, error);
     }
 
@@ -1811,6 +1896,14 @@ impl ApexOmni {
         {
             return;
         }
+        if let Some(source) = self
+            .trading
+            .active
+            .as_mut()
+            .and_then(|job| job.telemetry.as_mut())
+        {
+            source.status = Some(response.status);
+        }
         if matches!(delivery.accepted, Accepted::ConfirmCancel) {
             return self.confirm_response(cx, delivery, response);
         }
@@ -1826,14 +1919,25 @@ impl ApexOmni {
                 .as_ref()
                 .is_some_and(|e| e.code.is_none() || code == Some(0));
         if !succeeded || !(200..300).contains(&response.status) {
+            let reduce_only = envelope
+                .as_ref()
+                .is_some_and(|e| reduce_only_refusal(code, e));
             let native = envelope.as_ref().map(|e| Native {
-                code: code.map_or(NativeCode::None, NativeCode::Int),
+                code: match code {
+                    _ if reduce_only => NativeCode::Text(REDUCE_ONLY_KEY),
+                    Some(code) => NativeCode::Int(code),
+                    None => NativeCode::None,
+                },
                 message: e.msg.as_ref(),
             });
             let message = envelope
                 .as_ref()
                 .map_or("ApeX Omni’s reply couldn’t be read", |e| e.msg.as_ref());
-            let message = crate::failure_text(code.unwrap_or(i64::from(response.status)), message);
+            let message = if reduce_only {
+                safe_cex_engine::error::REDUCE_ONLY_REFUSED.to_owned()
+            } else {
+                crate::failure_text(code.unwrap_or(i64::from(response.status)), message)
+            };
             let Ok(fact) = cx.classify_write(&delivery.context, &APEX, native.as_ref(), message)
             else {
                 return;

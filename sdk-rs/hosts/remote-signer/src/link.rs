@@ -192,6 +192,27 @@ impl SignerLink {
         true
     }
 
+    /// Undo `promote_to_server_owned`: browser signing resumes on `socket`. Nothing can be
+    /// pending, since promotion required that and a server-owned link refuses requests.
+    pub fn return_to_browser(&self, socket: SocketId, out: Outbox) -> bool {
+        let mut state = self.state();
+        if !state.available || !state.server_owned || !state.pending.is_empty() {
+            return false;
+        }
+        if state.socket != socket {
+            state.attached_at = Instant::now();
+        }
+        state.server_owned = false;
+        state.suspended = false;
+        state.unavailable_since = None;
+        state.socket = socket;
+        state.out = out;
+        state.heard_at = Instant::now();
+        drop(state);
+        self.reattached.notify_waiters();
+        true
+    }
+
     pub fn is_available(&self) -> bool {
         let state = self.state();
         state.available && !state.suspended
@@ -589,6 +610,54 @@ mod server_owned_tests {
         link.mark_unavailable();
         assert!(!link.is_available());
         assert!(!link.promote_to_server_owned());
+    }
+
+    #[tokio::test]
+    async fn a_returned_link_signs_through_the_new_browser_only() {
+        let (old, mut old_frames) = tokio::sync::mpsc::unbounded_channel();
+        let link = SignerLink::new(1, Arc::new(move |frame| old.send(frame).is_ok()));
+        let (new, mut new_frames) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let returned: Outbox = Arc::new(move |frame| new.send(frame).is_ok());
+        assert!(
+            !link.return_to_browser(2, returned.clone()),
+            "only a server-owned link returns"
+        );
+        assert!(link.promote_to_server_owned());
+        link.suspend();
+        assert!(link.return_to_browser(2, returned.clone()));
+        assert_eq!(link.socket(), 2);
+        assert!(link.is_available());
+        assert!(link.absent_for().is_none());
+        let request = serde_json::json!({"id":"after"});
+        let work = link.round_trip("after", &request);
+        tokio::pin!(work);
+        assert!(
+            std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+        assert!(
+            new_frames
+                .try_recv()
+                .unwrap()
+                .starts_with(r#"{"t":"sign-req""#)
+        );
+        assert!(old_frames.try_recv().is_err());
+        assert!(!link.resolve(1, serde_json::json!({"id":"after"})));
+        assert!(link.resolve(2, serde_json::json!({"id":"after"})));
+        assert!(work.await.is_ok());
+        assert!(!link.return_to_browser(3, returned.clone()));
+        link.suspend();
+        assert!(
+            link.absent_for().is_some(),
+            "a returned link parks like any COSIGNED link"
+        );
+        assert!(link.promote_to_server_owned());
+        link.mark_unavailable();
+        assert!(
+            !link.return_to_browser(3, returned),
+            "an ended session never returns"
+        );
     }
 }
 

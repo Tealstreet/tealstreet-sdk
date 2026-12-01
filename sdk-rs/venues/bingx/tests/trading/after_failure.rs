@@ -191,7 +191,8 @@ fn amend(amount: bool, unknown: bool) {
         command: 1,
         id: order().id,
         amount: amount.then_some(0.01),
-        price: (!amount).then_some(1.04),
+        // Above tradeMinUSDT: a replacement below it is refused before sending (TEAL-32).
+        price: (!amount).then_some(96.),
     });
     assert_eq!(h.sent.len(), 1);
     assert!(h.sent[0].1.ends_with(if amount {

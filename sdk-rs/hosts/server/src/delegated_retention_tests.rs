@@ -1261,7 +1261,8 @@ async fn successor_publication_control(published: bool) {
             outbox: Arc::new(|_| true),
             token: None
         },
-        &successor.name
+        &successor.name,
+        Delegated,
     ));
     if published {
         assert!(
@@ -1656,6 +1657,689 @@ async fn without_a_notifier_retention_arms_no_warning_and_queues_nothing() {
                 inbox.try_recv(),
                 Ok(crate::algos::AlgoInput::Dispose { .. })
             ));
+        })
+        .await;
+}
+
+fn cosigned_join(release: bool) -> InitPayload {
+    InitPayload {
+        account_name: "synthetic-main".into(),
+        exchange_name: "bybit".into(),
+        key: "synthetic-key".into(),
+        signing_mode: Some("cosigned".into()),
+        release_delegated: release.then_some(true),
+        ..Default::default()
+    }
+}
+
+async fn verified_cosigned_join(
+    registry: &Arc<Registry>,
+    init: &InitPayload,
+) -> Result<Arc<Account>, crate::delegated::probe::ProbeRefusal> {
+    joined_as(registry, "A", init, 9, 9).await
+}
+
+/// Joins as socket `holder` with a possession proof verified on socket `verified`.
+async fn joined_as(
+    registry: &Arc<Registry>,
+    user: &str,
+    init: &InitPayload,
+    verified: u64,
+    holder: u64,
+) -> Result<Arc<Account>, crate::delegated::probe::ProbeRefusal> {
+    let permit = registry
+        .probe_permit(user, init)?
+        .verified_fixture(verified);
+    registry
+        .obtain_probed_join(
+            user,
+            init,
+            holder,
+            Some(("synthetic-valid-token".into(), u64::MAX)),
+            Arc::new(|_| true),
+            None,
+            permit,
+        )
+        .await
+}
+
+// Sam 2026-11-15, "picking one switches at once": the newest explicit choice wins.
+#[tokio::test]
+async fn an_explicit_cosigned_join_erases_the_delegated_key_and_audits_the_algo_stop() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            crate::audit::CAPTURED.with(|lines| *lines.borrow_mut() = Some(Vec::new()));
+            let registry = tests::registry();
+            let (resident_account, inbox) = resident(&registry, "A");
+            let resident_account = testing::run_algos(
+                resident_account,
+                safe_cex_remote_signer::SignerLink::new(0, Arc::new(|_| false)),
+                inbox,
+            );
+            let provider = resident_account.delegated().as_ref().unwrap().provider();
+            let key = KeyRef("primary.signing".into());
+            assert_eq!(
+                provider.can_sign(&key, Algorithm::HmacSha256),
+                Capability::Supported
+            );
+
+            let joined = verified_cosigned_join(&registry, &cosigned_join(true))
+                .await
+                .unwrap();
+            assert!(!Arc::ptr_eq(&joined, &resident_account));
+            assert!(
+                joined.delegated().is_none(),
+                "the rebuilt account signs through the browser"
+            );
+            assert_eq!(
+                provider.can_sign(&key, Algorithm::HmacSha256),
+                Capability::Unsupported,
+                "the resident key is erased, not parked"
+            );
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            let lines = crate::audit::CAPTURED.with(|lines| lines.borrow_mut().take().unwrap());
+            let stop = lines
+                .iter()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .find(|line| line["op"] == "terminateAll")
+                .expect("the resident's algo stop is audited");
+            assert_eq!(stop["origin"], "Cosigned was selected");
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_cosigned_join_without_release_still_attaches_to_the_delegated_resident() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (resident_account, mut inbox) = resident(&registry, "A");
+            let provider = resident_account.delegated().as_ref().unwrap().provider();
+            let key = KeyRef("primary.signing".into());
+            let joined = verified_cosigned_join(&registry, &cosigned_join(false))
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(&joined, &resident_account));
+            assert_eq!(
+                provider.can_sign(&key, Algorithm::HmacSha256),
+                Capability::Supported
+            );
+            assert!(inbox.try_recv().is_err());
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_release_from_a_stale_account_never_revokes_a_successor_sharing_the_resident() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (stale, _inbox) = resident(&registry, "A");
+            let shared = stale.delegated().unwrap();
+            let (successor, _successor_inbox) =
+                resident_from(&registry, "A", Some("synthetic-key"), false, |_| {
+                    shared.clone()
+                });
+            assert!(!Arc::ptr_eq(&stale, &successor));
+            let (phone, frames) = capture();
+            successor.hold(
+                8,
+                Live {
+                    outbox: phone.clone(),
+                    token: None,
+                },
+            );
+            successor.confirm_signing_mode(8, &successor.name, Delegated, phone, Some("phone"));
+            frames.lock().unwrap().clear();
+            let provider = successor.delegated().unwrap().provider();
+            let key = KeyRef("primary.signing".into());
+            assert!(
+                registry
+                    .release_delegated(&stale, 0, Arc::new(|_| true))
+                    .is_err()
+            );
+            assert_eq!(
+                provider.can_sign(&key, Algorithm::HmacSha256),
+                Capability::Supported
+            );
+            // Review B (round 4): a stale release must not bar, or tell, the live successor.
+            assert!(!registry.delegated_barred("A", &delegated_reinit("phone")));
+            assert!(
+                !frames
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|frame| frame["d"]["data"][1]["reason"] == "mode_released"),
+                "the successor's device is never told Cosigned was chosen"
+            );
+            registry.dispose(&successor, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+fn capture() -> (Outbox, Arc<Mutex<Vec<Value>>>) {
+    let frames = Arc::new(Mutex::new(Vec::new()));
+    let sink = frames.clone();
+    (
+        Arc::new(move |frame: String| {
+            sink.lock()
+                .unwrap()
+                .push(serde_json::from_str(&frame).unwrap());
+            true
+        }),
+        frames,
+    )
+}
+
+fn delegated_reinit(instance: &str) -> InitPayload {
+    InitPayload {
+        account_name: "synthetic-main".into(),
+        exchange_name: "bybit".into(),
+        key: "synthetic-key".into(),
+        signing_mode: Some("delegated".into()),
+        instance_id: Some(instance.into()),
+        ..Default::default()
+    }
+}
+
+fn delegated_claim(instance: &str) -> InitPayload {
+    InitPayload {
+        claim_delegated: Some(true),
+        ..delegated_reinit(instance)
+    }
+}
+
+/// Joins as socket `holder` with DELEGATED setup and a possession proof for it.
+async fn delegated_joined_as(
+    registry: &Arc<Registry>,
+    init: &InitPayload,
+    holder: u64,
+) -> Result<Arc<Account>, crate::delegated::probe::ProbeRefusal> {
+    let permit = registry.probe_permit("A", init)?.verified_fixture(holder);
+    registry
+        .obtain_probed_join(
+            "A",
+            init,
+            holder,
+            Some(("synthetic-valid-token".into(), u64::MAX)),
+            Arc::new(|_| true),
+            Some(DelegatedPair::new(
+                init.key.clone(),
+                "synthetic-secret".into(),
+                None,
+            )),
+            permit,
+        )
+        .await
+}
+
+// Review B on #3844: a backgrounded phone is parked, so its confirmation is gone; the
+// bar must still refuse it, and lapse with the retention window it could return within.
+#[tokio::test(start_paused = true)]
+async fn a_release_bars_a_parked_device_until_the_retention_window_lapses() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (resident_account, _inbox) = resident(&registry, "A");
+            registry.park(
+                "phone-resume".into(),
+                "A",
+                vec![(resident_account.clone(), 7)],
+            );
+            let joined = verified_cosigned_join(&registry, &cosigned_join(true))
+                .await
+                .unwrap();
+            assert!(registry.delegated_barred("A", &delegated_reinit("registration-7")));
+            advance(retention::DELEGATED_RETENTION + Duration::from_secs(1)).await;
+            assert!(
+                !registry.delegated_barred("A", &delegated_reinit("registration-7")),
+                "the bar lapses after the retention window; a device returning later may hand its key over again"
+            );
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// Review B on #3844: a stale device's ordinary handover must not quietly put the key back
+// on the account the user just moved to Cosigned.
+#[tokio::test]
+async fn a_released_account_is_not_quietly_upgraded_back_to_delegated() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (_resident_account, _inbox) = resident(&registry, "A");
+            let joined = verified_cosigned_join(&registry, &cosigned_join(true))
+                .await
+                .unwrap();
+            assert!(joined.delegated().is_none());
+            let quiet = delegated_joined_as(&registry, &delegated_reinit("registration-7"), 11)
+                .await
+                .map(|account| account.delegated().is_some());
+            assert!(!matches!(quiet, Ok(true)), "no quiet re-upgrade: {quiet:?}");
+            assert!(joined.delegated().is_none(), "the account stays Cosigned");
+            assert!(
+                registry.delegated_barred("A", &delegated_reinit("registration-7")),
+                "a quiet join leaves the bar in place"
+            );
+            // An in-flight signature keeps the in-place upgrade transiently Busy: a claim
+            // that set up no Delegated mode.
+            let in_flight = joined.signing.hold_signing_for_test();
+            let chosen = delegated_joined_as(&registry, &delegated_claim("registration-7"), 12)
+                .await
+                .map(|account| account.delegated().is_some());
+            drop(in_flight);
+            assert!(
+                matches!(
+                    chosen,
+                    Err(crate::delegated::probe::ProbeRefusal {
+                        transient: true,
+                        ..
+                    })
+                ),
+                "the explicit choice passes the bar but the upgrade is busy: {chosen:?}"
+            );
+            assert!(
+                registry.delegated_barred("A", &delegated_reinit("phone")),
+                "a claim whose upgrade failed leaves the bar for every other device"
+            );
+            registry.dispose(&joined, Disposal::PageDisposed);
+            let chosen = delegated_joined_as(&registry, &delegated_claim("registration-7"), 13)
+                .await
+                .unwrap();
+            assert!(
+                chosen.delegated().is_some(),
+                "the explicit choice is Delegated"
+            );
+            assert!(
+                !registry.delegated_barred("A", &delegated_reinit("phone")),
+                "an established Delegated choice lifts the bar for every device"
+            );
+            registry.dispose(&chosen, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// Review B on #3844 (round 3): the proof can take seconds, and a Cosigned pick made
+// meanwhile is the newer choice, so the claim may lift only the bar it saw on arrival.
+#[tokio::test]
+async fn a_release_during_a_claims_proof_is_the_newer_choice_and_keeps_its_bar() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let claim = delegated_claim("phone");
+            let permit = registry
+                .probe_permit("A", &claim)
+                .unwrap()
+                .verified_fixture(12);
+            registry.bar_for_test("A", &claim);
+            let joined = registry
+                .obtain_probed_join(
+                    "A",
+                    &claim,
+                    12,
+                    Some(("synthetic-valid-token".into(), u64::MAX)),
+                    Arc::new(|_| true),
+                    Some(DelegatedPair::new(
+                        claim.key.clone(),
+                        "synthetic-secret".into(),
+                        None,
+                    )),
+                    permit,
+                )
+                .await;
+            assert!(joined.is_err(), "no Delegated account over a newer release");
+            assert!(
+                registry.delegated_barred("A", &delegated_reinit("phone")),
+                "the newer release's bar stays"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_release_tells_every_other_delegated_registration_and_bars_its_silent_reupgrade() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (resident_account, _inbox) = resident(&registry, "A");
+            let (phone, frames) = capture();
+            resident_account.hold(
+                8,
+                Live {
+                    outbox: phone.clone(),
+                    token: None,
+                },
+            );
+            resident_account.confirm_signing_mode(
+                8,
+                &resident_account.name,
+                Delegated,
+                phone,
+                Some("phone"),
+            );
+            let (tab, tab_frames) = capture();
+            resident_account.hold(
+                10,
+                Live {
+                    outbox: tab.clone(),
+                    token: None,
+                },
+            );
+            resident_account.confirm_signing_mode(
+                10,
+                &resident_account.name,
+                Cosigned,
+                tab,
+                Some("cosigned-tab"),
+            );
+            frames.lock().unwrap().clear();
+            tab_frames.lock().unwrap().clear();
+            let joined = verified_cosigned_join(&registry, &cosigned_join(true))
+                .await
+                .unwrap();
+            assert!(
+                !tab_frames
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|frame| frame["d"]["data"][1]["reason"] == "mode_released"),
+                "a Cosigned registration is never refused as a released Delegated one"
+            );
+            let released: Vec<_> = frames
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|frame| frame["d"]["data"][1]["reason"] == "mode_released")
+                .cloned()
+                .collect();
+            assert_eq!(
+                released.len(),
+                1,
+                "the other device hears that Delegated stopped"
+            );
+            assert_eq!(released[0]["d"]["data"][1]["transient"], false);
+            assert_eq!(
+                released[0]["d"]["instanceId"], "phone",
+                "tagged with the released registration, which awaits no reply"
+            );
+            for instance in ["phone", "registration-7", "a-fresh-exchange"] {
+                assert!(
+                    registry.delegated_barred("A", &delegated_reinit(instance)),
+                    "{instance} is barred: the bar keys on the account, not the instance"
+                );
+            }
+            assert!(
+                !registry.delegated_barred("A", &delegated_claim("phone")),
+                "an explicit Delegated choice may upgrade again"
+            );
+            assert!(!registry.delegated_barred("B", &delegated_reinit("phone")));
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_release_without_this_sockets_proof_is_refused_and_keeps_the_key() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (resident_account, mut inbox) = resident(&registry, "A");
+            let provider = resident_account.delegated().unwrap().provider();
+            let key = KeyRef("primary.signing".into());
+            assert!(
+                joined_as(&registry, "A", &cosigned_join(true), 8, 9)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                provider.can_sign(&key, Algorithm::HmacSha256),
+                Capability::Supported
+            );
+            assert!(inbox.try_recv().is_err());
+            registry.dispose(&resident_account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn another_users_release_never_touches_the_resident() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (resident_account, mut inbox) = resident(&registry, "A");
+            let provider = resident_account.delegated().unwrap().provider();
+            let key = KeyRef("primary.signing".into());
+            if let Ok(other) = joined_as(&registry, "B", &cosigned_join(true), 9, 9).await {
+                assert!(!Arc::ptr_eq(&other, &resident_account));
+                registry.dispose(&other, Disposal::PageDisposed);
+            }
+            assert_eq!(
+                provider.can_sign(&key, Algorithm::HmacSha256),
+                Capability::Supported
+            );
+            assert!(inbox.try_recv().is_err());
+            registry.dispose(&resident_account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_racing_release_and_plain_join_never_leave_a_delegated_key() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (resident_account, _inbox) = resident(&registry, "A");
+            let provider = resident_account.delegated().unwrap().provider();
+            let key = KeyRef("primary.signing".into());
+            let (release, plain) = (cosigned_join(true), cosigned_join(false));
+            let quiet = delegated_reinit("registration-7");
+            let (released, attached, rejoined) = tokio::join!(
+                joined_as(&registry, "A", &release, 9, 9),
+                joined_as(&registry, "A", &plain, 10, 10),
+                delegated_joined_as(&registry, &quiet, 11),
+            );
+            if registry.delegated_barred("A", &quiet) {
+                assert!(
+                    !rejoined
+                        .as_ref()
+                        .is_ok_and(|account| account.delegated().is_some()),
+                    "a barred account never runs Delegated"
+                );
+            }
+            assert_eq!(
+                provider.can_sign(&key, Algorithm::HmacSha256),
+                Capability::Unsupported
+            );
+            for account in registry.accounts.lock().unwrap().values() {
+                assert!(
+                    account.delegated().is_none(),
+                    "no DELEGATED account survives the release"
+                );
+            }
+            for account in [released.ok(), attached.ok(), rejoined.ok()]
+                .into_iter()
+                .flatten()
+            {
+                registry.dispose(&account, Disposal::PageDisposed);
+            }
+        })
+        .await;
+}
+
+// Review B on #10541: the release stops TWAPs with no twap:complete, and the owner binding
+// survives the rebuild, so a device's saved copy would restart under Cosigned.
+#[tokio::test]
+async fn a_twap_the_release_stopped_is_never_restored_on_the_rebuilt_account() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (resident_account, _inbox) = resident(&registry, "A");
+            resident_account.running.refresh(
+                &[],
+                &[serde_json::json!({"id": "released-twap", "status": "running"})],
+                0,
+            );
+            let joined = verified_cosigned_join(&registry, &cosigned_join(true))
+                .await
+                .unwrap();
+            assert!(joined.running.released_twap("released-twap"));
+            assert!(!joined.running.released_twap("started-under-cosigned"));
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+const TWAP_MARKET: &str = r#"{"id":"BTCUSDT","symbol":"BTCUSDT","base":"BTC","quote":"USDT","active":true,"precision":{"amount":0.001,"price":0.1},"limits":{"amount":{"min":0.001,"max":1000},"leverage":{"min":1,"max":100}},"isPerpetual":true}"#;
+
+fn start_twap(account: &Account) {
+    testing::algo_op(
+        account,
+        "twap:start",
+        &format!(
+            r#"{{"accountName":"{}","activeMarket":{TWAP_MARKET},"size":0.1,"duration":600,"ordersCount":10,"side":"buy","chaserDelay":500,"reduceOnly":false,"randomnessPercentage":0,"useLimitOrders":false,"useChaserOrders":false,"origin":"web"}}"#,
+            account.name
+        ),
+    );
+}
+
+fn started_twap(account: &Account) -> String {
+    let (jobs, _) = account.running.jobs();
+    jobs.iter()
+        .find(|job| job.kind == "twap")
+        .expect("the TWAP started")
+        .id
+        .clone()
+}
+
+// Review B on #3844 @d401b068: a release on a lease-fenced account hands the host
+// `RouterFence`, not `Dispose`, and that branch returned before it recorded its final list.
+#[tokio::test]
+async fn a_fenced_release_records_the_twaps_its_fence_stops() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
+            let account = tests::held_account_counted(&registry, link, String::new(), None);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            start_twap(&account);
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let twap = started_twap(&account);
+            // The release's snapshot missed it (started after), as in the queued-start race.
+            account
+                .running
+                .mark_released(tokio::time::Instant::now() + RETAIN);
+            account
+                .algos
+                .as_ref()
+                .unwrap()
+                .send(crate::algos::AlgoInput::RouterFence {
+                    stopped: Box::new(|_| {}),
+                })
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(
+                account.running.released_twap(&twap),
+                "a TWAP the fenced release stopped must not restore"
+            );
+        })
+        .await;
+}
+
+// Review B on #3844 @d401b068: each release reset its account's single deadline, so an
+// account that keeps cycling never lapsed and its id set only grew.
+#[tokio::test]
+async fn an_earlier_releases_twaps_lapse_on_their_own_deadline() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (resident_account, _inbox) = resident(&registry, "A");
+            let key = (
+                resident_account.user.clone(),
+                resident_account.registry_name().to_owned(),
+            );
+            registry.released_twaps.lock().unwrap().record(
+                &key,
+                ["earlier-twap".to_owned()],
+                tokio::time::Instant::now() + Duration::from_millis(300),
+            );
+            resident_account.running.refresh(
+                &[],
+                &[serde_json::json!({"id": "released-twap", "status": "running"})],
+                0,
+            );
+            let joined = verified_cosigned_join(&registry, &cosigned_join(true))
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert!(joined.running.released_twap("released-twap"));
+            assert!(
+                !joined.running.released_twap("earlier-twap"),
+                "an earlier release's record outlived its own 48 h"
+            );
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// Review B on #3844 @d401b068: the record is bounded per account, per id and per box.
+#[test]
+fn the_released_twap_record_is_bounded() {
+    let mut record = ReleasedTwapRecord::default();
+    let until = tokio::time::Instant::now() + RETAIN;
+    let key = ("A".to_owned(), "acct".to_owned());
+    for cycle in 0..10 {
+        record.record(&key, (0..20).map(|n| format!("{cycle}-{n}")), until);
+    }
+    record.record(&key, ["x".repeat(129)], until);
+    assert_eq!(record.len(), (1, 64), "ids per account are capped");
+    assert!(
+        !record.contains(&key, &"x".repeat(129)),
+        "an oversized id is not kept"
+    );
+    for user in 0..5000 {
+        record.record(
+            &(user.to_string(), "acct".to_owned()),
+            ["t".to_owned()],
+            until,
+        );
+    }
+    assert_eq!(record.len().0, 4096, "accounts per box are capped");
+}
+
+// Review B on #3844 @d401b068: nothing failed if the release stopped marking `Running`.
+// The release's snapshot is stale here, so only the host's final list can record the TWAP.
+#[tokio::test]
+async fn a_release_records_a_twap_its_snapshot_missed() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let (resident_account, inbox) = resident(&registry, "A");
+            let resident_account = testing::run_algos(
+                resident_account,
+                safe_cex_remote_signer::SignerLink::new(0, Arc::new(|_| false)),
+                inbox,
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            start_twap(&resident_account);
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let twap = started_twap(&resident_account);
+            resident_account.running.refresh(&[], &[], 0);
+            let joined = verified_cosigned_join(&registry, &cosigned_join(true))
+                .await
+                .unwrap();
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(
+                joined.running.released_twap(&twap),
+                "the host records the TWAP its Dispose stops"
+            );
+            registry.dispose(&joined, Disposal::PageDisposed);
         })
         .await;
 }

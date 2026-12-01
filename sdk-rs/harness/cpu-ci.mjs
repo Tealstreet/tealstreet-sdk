@@ -19,7 +19,7 @@ import { cacheEntriesDigest, runtimeFingerprint } from './cpu-runtime.mjs';
 import { loadGateLedger } from './verify-gates.mjs';
 import { readBitgetPairedEvidence } from './bitget-paired-artifacts.mjs';
 import { selectBitgetPair } from './bitget-paired-ci.mjs';
-import { physicalCandidateRows, relistPhysicalJob } from './physical-job.mjs';
+import { RERUN_CANNOT_PASS, laggedRunnerMessage, physicalCandidateRows, relistPhysicalJob } from './physical-job.mjs';
 import { pairedSteadyAssessment, readBitgetSteadyCertificate, assessBitgetPairedSteady, bitgetAnchorAuthority, bitgetSteadyWarning, revalidateBitgetCpuRejection } from './bitget-paired-steady.mjs';
 import { readBitgetOracleRefusal, isBitgetOracleRefusal } from './bitget-oracle-refusal.mjs';
 
@@ -87,7 +87,8 @@ function jsonMember(entries, name) {
 }
 
 function makeContext(env = process.env) {
-  insist(env.GITHUB_ACTIONS === 'true' && /^[1-9]\d*$/.test(env.GITHUB_RUN_ID ?? '') && env.GITHUB_RUN_ATTEMPT === '1', 'requires original Actions attempt1');
+  insist(env.GITHUB_ACTIONS === 'true' && /^[1-9]\d*$/.test(env.GITHUB_RUN_ID ?? ''), 'requires original Actions attempt1');
+  insist(env.GITHUB_RUN_ATTEMPT === '1', `requires original Actions attempt1, not attempt ${env.GITHUB_RUN_ATTEMPT || 'missing'}; ${RERUN_CANNOT_PASS}`);
   insist(env.GITHUB_TOKEN && env.GITHUB_REPOSITORY, 'missing read-only Actions identity');
   const checkout = spawnSync('git', ['rev-parse', '--verify', 'HEAD'], { encoding: 'utf8' });
   insist(checkout.status === 0 && /^[a-f0-9]{40}\n?$/.test(checkout.stdout), 'missing local tested checkout');
@@ -173,7 +174,7 @@ export async function currentPhysical(context, name) {
   const { run, selected } = await relistPhysicalJob(async refresh => context.inventory ? evidenceInventory(context, refresh) :
     { run: await context.reader.getRun(context.runId), jobs: await context.reader.listJobs(context.runId) }, name, { sleep: context.sleep });
   insist(run.run_attempt === 1 && selected.length === 1 && selected[0].run_attempt === 1 && selected[0].runner_id > 0,
-    `missing unique original physical job; candidates ${physicalCandidateRows(selected)}`);
+    `${laggedRunnerMessage(selected)}missing unique original physical job; candidates ${physicalCandidateRows(selected)}`);
   return { run, job: selected[0] };
 }
 
