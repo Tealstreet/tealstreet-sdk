@@ -193,6 +193,36 @@ With no refused rows the command completes. Rows that are
 unproven, identity-mismatched or timed out (`51412`, etc.) still stop as Unknown,
 and nothing is retried. Pins: `tests/cancel_partial.rs`.
 
+## Entry-cancel TP/SL cascade (TEAL-19)
+
+OKX keeps attached TP/SL as standalone `order-algo` writes, so cancelling only
+the entry used to leave its legs live. A single-lot bracket now shares one
+client ID stem: the entry `clOrdId` is `<broker><random>e` and its legs'
+`algoClOrdId` end `s` (stop-loss) and `t` (take-profit), 32 characters in all.
+Any client that cancels the entry finds the legs from the store, so the cascade
+survives restarts and works across web, mobile, CLI and hosted.
+
+When a cancel names a linked entry with no fill known, the same command:
+
+1. cancels the entry as before;
+2. reads the entry back (`GET /api/v5/trade/order`);
+3. cancels the legs with `cancel-algos` only if that row says `canceled` (or
+   `mmp_canceled`) with `accFillSz` 0.
+
+A partly filled entry keeps its legs for the filled part, whether the fill was
+already in the store or only shows up in the read-back. A leg OKX refuses to
+cancel ends the command naming it (`take-profit leg <id> of cancelled entry
+<id>`). If the read-back fails, or the entry isn't confirmed cancelled, the
+command names the legs left open. It never cancels them on a guess.
+
+Entries placed before this change and entries split into several lots have no
+link. They keep the old behaviour: their legs stay open after the entry is
+cancelled.
+
+Live check (team key, 2026-12-01, DOGE-USDT-SWAP): cancelling only the entry
+removed both legs, confirmed in a fresh process. A control run on the unchanged
+build left both `_sl` and `_tp` open.
+
 ## EEA private startup
 
 Private EEA startup authenticates the existing signed account-config read before

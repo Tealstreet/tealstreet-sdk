@@ -40,9 +40,24 @@ fn order(id: &str, kind: OrderType, client: Option<String>, filled: f64) -> Orde
 fn bracket(filled: f64) -> Engine<Okx> {
     let mut e = trading_engine();
     let store = e.store_mut();
-    store.upsert_order(order("1", OrderType::Limit, Some(format!("{LINK}e")), filled));
-    store.upsert_order(order("2_sl", OrderType::StopLoss, Some(format!("{LINK}s")), 0.));
-    store.upsert_order(order("3_tp", OrderType::TakeProfit, Some(format!("{LINK}t")), 0.));
+    store.upsert_order(order(
+        "1",
+        OrderType::Limit,
+        Some(format!("{LINK}e")),
+        filled,
+    ));
+    store.upsert_order(order(
+        "2_sl",
+        OrderType::StopLoss,
+        Some(format!("{LINK}s")),
+        0.,
+    ));
+    store.upsert_order(order(
+        "3_tp",
+        OrderType::TakeProfit,
+        Some(format!("{LINK}t")),
+        0.,
+    ));
     e
 }
 
@@ -77,14 +92,27 @@ fn ok_cancel(e: &mut Engine<Okx>, out: &[Action], now: f64) -> Vec<Action> {
         row["sMsg"] = "".into();
     }
     let action = Action::Http(r.clone());
-    reply(e, &action, &serde_json::json!({"code":"0","data":rows}).to_string(), now);
+    reply(
+        e,
+        &action,
+        &serde_json::json!({"code":"0","data":rows}).to_string(),
+        now,
+    );
     prepared(e, now)
 }
 
 fn entry_state(e: &mut Engine<Okx>, out: &[Action], state: &str, filled: &str) -> Vec<Action> {
     let r = request(out);
-    assert_eq!(r.method, Method::Get, "the fill is read after the entry cancel");
-    assert!(r.url.contains("/api/v5/trade/order?") && r.url.contains("ordId=1"), "{}", r.url);
+    assert_eq!(
+        r.method,
+        Method::Get,
+        "the fill is read after the entry cancel"
+    );
+    assert!(
+        r.url.contains("/api/v5/trade/order?") && r.url.contains("ordId=1"),
+        "{}",
+        r.url
+    );
     let row = format!(
         r#"{{"instId":"BTC-USDT-SWAP","ordId":"1","clOrdId":"{LINK}e","state":"{state}","accFillSz":"{filled}","sz":"1","side":"buy","ordType":"limit"}}"#
     );
@@ -94,8 +122,12 @@ fn entry_state(e: &mut Engine<Okx>, out: &[Action], state: &str, filled: &str) -
 }
 
 fn done(out: &[Action]) -> bool {
-    out.iter()
-        .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: OWNER, .. })))
+    out.iter().any(|a| {
+        matches!(
+            a,
+            Action::Notice(Notice::CommandDone { command: OWNER, .. })
+        )
+    })
 }
 
 fn failed(out: &[Action]) -> Option<String> {
@@ -130,13 +162,23 @@ fn a_bracket_entry_and_its_legs_share_one_link() {
     assert_eq!(entry_id.len(), 32);
     let link = entry_id.strip_suffix('e').expect("entry marker");
     let action = Action::Http(request(&out).clone());
-    reply(&mut e, &action, &envelope(r#"{"ordId":"1","sCode":"0","sMsg":""}"#), 6.);
+    reply(
+        &mut e,
+        &action,
+        &envelope(r#"{"ordId":"1","sCode":"0","sMsg":""}"#),
+        6.,
+    );
     let out = prepared(&mut e, 6.);
     let stop: serde_json::Value =
         serde_json::from_str(request(&out).body.as_deref().unwrap()).unwrap();
     assert_eq!(stop["algoClOrdId"], format!("{link}s"));
     let action = Action::Http(request(&out).clone());
-    reply(&mut e, &action, &envelope(r#"{"algoId":"2","sCode":"0","sMsg":""}"#), 7.);
+    reply(
+        &mut e,
+        &action,
+        &envelope(r#"{"algoId":"2","sCode":"0","sMsg":""}"#),
+        7.,
+    );
     let out = prepared(&mut e, 7.);
     let take: serde_json::Value =
         serde_json::from_str(request(&out).body.as_deref().unwrap()).unwrap();
@@ -152,8 +194,7 @@ fn cancelling_an_unfilled_entry_cancels_its_legs() {
     let out = entry_state(&mut e, &out, "canceled", "0");
     let legs = request(&out);
     assert!(legs.url.ends_with("/cancel-algos"), "{}", legs.url);
-    let rows: Vec<serde_json::Value> =
-        serde_json::from_str(legs.body.as_deref().unwrap()).unwrap();
+    let rows: Vec<serde_json::Value> = serde_json::from_str(legs.body.as_deref().unwrap()).unwrap();
     let ids: Vec<_> = rows.iter().map(|r| r["algoId"].as_str().unwrap()).collect();
     assert_eq!(ids, ["2", "3"]);
     let out = ok_cancel(&mut e, &out, 7.);
@@ -167,7 +208,8 @@ fn a_fill_the_store_has_not_seen_keeps_the_legs() {
     let out = ok_cancel(&mut e, &out, 6.);
     let out = entry_state(&mut e, &out, "canceled", "0.4");
     assert!(
-        !out.iter().any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/cancel-algos"))),
+        !out.iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/cancel-algos"))),
         "a partly filled entry keeps its legs"
     );
     assert!(done(&out), "{out:?}");
@@ -193,7 +235,10 @@ fn a_leg_that_stays_open_is_named() {
     reply(&mut e, &Action::Http(r), body, 7.);
     let out = prepared(&mut e, 7.);
     let message = failed(&out).expect("a visible failure");
-    assert!(message.contains("take-profit") && message.contains("3_tp"), "{message}");
+    assert!(
+        message.contains("take-profit") && message.contains("3_tp"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -208,11 +253,62 @@ fn legs_cancelled_in_the_same_command_are_not_cancelled_twice() {
 #[test]
 fn an_unlinked_entry_cancel_is_unchanged() {
     let mut e = trading_engine();
-    e.store_mut()
-        .upsert_order(order("1", OrderType::Limit, Some("4415b2ef965e42BCrandomrandom1234".into()), 0.));
-    e.store_mut()
-        .upsert_order(order("2_sl", OrderType::StopLoss, Some("4415b2ef965e42BCrandomrandom123s".into()), 0.));
+    e.store_mut().upsert_order(order(
+        "1",
+        OrderType::Limit,
+        Some("4415b2ef965e42BCrandomrandom1234".into()),
+        0.,
+    ));
+    e.store_mut().upsert_order(order(
+        "2_sl",
+        OrderType::StopLoss,
+        Some("4415b2ef965e42BCrandomrandom123s".into()),
+        0.,
+    ));
     let out = cancel(&mut e, &["1"]);
     let out = ok_cancel(&mut e, &out, 6.);
     assert!(done(&out), "{out:?}");
+}
+
+#[test]
+fn a_live_entry_after_its_cancel_names_the_legs_it_keeps() {
+    let mut e = bracket(0.);
+    let out = cancel(&mut e, &["1"]);
+    let out = ok_cancel(&mut e, &out, 6.);
+    let out = entry_state(&mut e, &out, "live", "0");
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/cancel-algos")))
+    );
+    let message = failed(&out).expect("a visible failure");
+    assert!(
+        message.contains("stop-loss 2_sl") && message.contains("take-profit 3_tp"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_lost_fill_read_names_the_legs_it_keeps() {
+    let mut e = bracket(0.);
+    let out = cancel(&mut e, &["1"]);
+    let out = ok_cancel(&mut e, &out, 6.);
+    let read = request(&out).clone();
+    assert_eq!(read.method, Method::Get);
+    e.handle(
+        6.,
+        Event::HttpFailed {
+            request: read.id,
+            error: "connection reset",
+        },
+    );
+    let out = prepared(&mut e, 6.);
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/cancel-algos")))
+    );
+    let message = failed(&out).expect("a visible failure");
+    assert!(
+        message.contains("stop-loss 2_sl") && message.contains("take-profit 3_tp"),
+        "{message}"
+    );
 }
