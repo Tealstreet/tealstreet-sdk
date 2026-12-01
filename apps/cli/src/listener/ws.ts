@@ -60,12 +60,31 @@ function isHello(msg: unknown): msg is HelloFrame {
   );
 }
 
-function sendWelcome(ws: ServerWebSocket<WsSessionData>, listenerId: string, challenge: string | undefined): void {
-  const email = getUserEmail();
-  // Sent only to a trusted client, and only the HMAC: the secret never leaves this process.
-  const pairingProof =
-    challenge && PAIRING_CHALLENGE.test(challenge) ? computePairingProof(getPairingSecret(), challenge) : undefined;
-  ws.send(JSON.stringify({ t: 'welcome', listenerId, ...(pairingProof ? { pairingProof } : {}), user: { email } }));
+/**
+ * Trust the socket and welcome it. The frame is built first: if the pairing
+ * secret cannot be read or replaced, the socket is closed, never left trusted
+ * without a welcome. False when it was closed.
+ */
+function welcomeTrusted(ws: ServerWebSocket<WsSessionData>, listenerId: string, challenge: string | undefined): boolean {
+  let frame: string;
+  try {
+    // Sent only to a trusted client, and only the HMAC: the secret never leaves this process.
+    const pairingProof =
+      challenge && PAIRING_CHALLENGE.test(challenge) ? computePairingProof(getPairingSecret(), challenge) : undefined;
+    frame = JSON.stringify({
+      t: 'welcome',
+      listenerId,
+      ...(pairingProof ? { pairingProof } : {}),
+      user: { email: getUserEmail() },
+    });
+  } catch (err) {
+    logger.error(`listener: could not welcome client: ${err instanceof Error ? err.message : String(err)}`);
+    ws.close(4001, 'welcome-failed');
+    return false;
+  }
+  ws.data.trusted = true;
+  ws.send(frame);
+  return true;
 }
 
 function sendRejected(ws: ServerWebSocket<WsSessionData>): void {
@@ -181,8 +200,7 @@ export function buildWebSocketHandler({
 
         const known = isTrusted(parsed.clientId);
         if (known) {
-          ws.data.trusted = true;
-          sendWelcome(ws, listenerId, parsed.challenge);
+          if (!welcomeTrusted(ws, listenerId, parsed.challenge)) return;
           onTrusted(ws);
           logger.info(`listener: welcomed known client ${parsed.clientId.slice(0, 8)}`);
           return;
@@ -211,8 +229,7 @@ export function buildWebSocketHandler({
             ws.close(4001, 'persist-failed');
             return;
           }
-          ws.data.trusted = true;
-          sendWelcome(ws, listenerId, parsed.challenge);
+          if (!welcomeTrusted(ws, listenerId, parsed.challenge)) return;
           onTrusted(ws);
           adapter.printSuccess(`Approved client ${parsed.clientId.slice(0, 8)}…`);
           return;
