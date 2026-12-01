@@ -1404,6 +1404,72 @@ fn only_the_exact_reduce_only_key_under_code_3_is_the_refusal() {
     }
 }
 
+/// ApeX's answer to an order the account lacks the margin for, captured live (TEAL-29).
+fn captured_margin_refusal() -> String {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/margin-refusal.json")).unwrap();
+    assert_eq!(fixture["response"]["status"], 200);
+    fixture["response"]["body"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn an_order_without_the_margin_is_the_engine_refusal() {
+    let mut e = ready();
+    let first = http(place(&mut e, vec![order(serde_json::json!({}))])).remove(0);
+    response(&mut e, &first, NOW + 11.0, &captured_margin_refusal());
+    let actions = actions(&mut e);
+    let error = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandFailed { command: 42, error }) => Some(error.clone()),
+            _ => None,
+        })
+        .expect("a failure");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(
+        error.kind,
+        Some(safe_cex_engine::ErrorKind::InsufficientBalance)
+    );
+    assert_eq!(
+        error.venue_code.as_deref(),
+        Some("ORDER_THERE_IS_NOT_ENOUGH_MARGIN_TO_OPEN_POSITION")
+    );
+    // A proven refusal owes no reconciliation read and is never resent.
+    assert!(http(actions).is_empty());
+}
+
+#[test]
+fn a_limit_whose_replacement_lacks_the_margin_says_it_was_declined() {
+    let (mut e, socket) = ready_with_socket();
+    parent_update(&mut e, socket, NOW + 5.0, 6.0, "OPEN", true);
+    e.drain_actions().for_each(drop);
+    let cancel = amend(&mut e, "parent", None).remove(0);
+    response(&mut e, &cancel, NOW + 15.0, REAL_CANCEL);
+    prove_cancel(&mut e);
+    let replacement = requests(&mut e).remove(0);
+    response(&mut e, &replacement, NOW + 16.0, &captured_margin_refusal());
+    let error = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 99, error }) => Some(error),
+            _ => None,
+        })
+        .expect("a failure");
+    // The cancel landed, so the amend as a whole is not Rejected; the replacement's refusal is proven.
+    assert!(
+        !error.message.contains("wasn’t confirmed"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error
+            .message
+            .contains("Your BTCUSDT order was cancelled and its replacement was declined"),
+        "{}",
+        error.message
+    );
+}
+
 fn hmac_write_failure_is_unknown(command: Command, status: u16, body: &str, code: &str) {
     let mut e = ready();
     e.handle(NOW + 10.0, Event::Command(command));
