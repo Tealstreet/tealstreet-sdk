@@ -246,30 +246,19 @@ fn an_unknown_replace_rereads_its_open_orders() {
     );
 }
 
-/// An accepted replace leaves the stored order at its old price until a Replace
-/// frame lands, so the symbol's open orders are re-read straight away.
+/// Review on #3954: a REST read keeps a stored row as it is, so the proven replace
+/// ack itself must move the stored price, not a later socket frame.
 #[test]
-fn an_accepted_replace_rereads_its_open_orders() {
-    let mut e = rejection_engine(vec![]);
+fn an_accepted_replace_moves_the_stored_price() {
+    let mut e = engine();
     plain(&mut e);
+    let old = e.store().order("old").unwrap().price;
+    assert_ne!(old, 67900.);
     let a = amend(&mut e, Some(67900.), None);
     let w = writes(&a);
-    assert!(w[0].url.contains("/g-orders/replace?"), "{}", w[0].url);
-    let mut seen = respond(&mut e, &w[0], replaced("67900", "0.1"));
-    assert!(done(&seen).is_ok(), "{:?}", done(&seen));
-    for _ in 0..4 {
-        if !open_order_reads(&seen).is_empty() {
-            break;
-        }
-        let Some((timer, at)) = latest_timer(&seen) else {
-            break;
-        };
-        e.handle(at, Event::TimerFired { timer });
-        seen = e.drain_actions().collect();
-    }
-    let reads = open_order_reads(&seen);
-    assert!(
-        reads.iter().any(|r| r.url.contains("symbol=BTCUSDT")),
-        "{seen:?}"
-    );
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    assert!(done(&a).is_ok(), "{:?}", done(&a));
+    let stored = e.store().order("old").unwrap();
+    assert_eq!(stored.price, 67900.);
+    assert_eq!(stored.status, OrderStatus::Open);
 }
