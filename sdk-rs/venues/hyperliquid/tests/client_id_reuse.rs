@@ -108,23 +108,85 @@ fn a_placement_whose_client_id_went_live_while_it_waited_is_not_sent() {
     assert!(writes(&actions).is_empty(), "{actions:?}");
 }
 
-#[test]
-fn a_placement_reusing_the_client_id_of_an_unknown_placement_is_not_sent() {
-    let (mut e, _) = ready("disabled");
-    place(&mut e, 7, vec![limit(CLOID, 80.0)]);
-    let first = writes(&fire_timers(&mut e));
+/// Sends a BTC-PERP limit with `CLOID` whose answer is lost, so it may be live unstored.
+fn unknown_placement(e: &mut Engine<Hyperliquid>) {
+    place(e, 7, vec![limit(CLOID, 80.0)]);
+    let first = writes(&fire_timers(e));
     assert_eq!(first.len(), 1, "{first:?}");
-    // A lost answer: the first order may be live on HL without a stored row.
-    reply(&mut e, &first[0], 503, "unavailable");
-    let actions = fire_timers(&mut e);
+    reply(e, &first[0], 503, "unavailable");
+    let actions = fire_timers(e);
     let error = failed(&actions, 7).expect("reported");
     assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
-    // The uncertain-placement fence refuses it until a fresh read; that read then stores
-    // a live order under the cloid, which the client-ID check refuses.
+}
+
+#[test]
+fn an_unknown_placement_holds_its_client_id_on_another_symbol() {
+    // The uncertain-placement fence is per symbol; a cloid is account-wide on HL.
+    let (mut e, _) = ready("disabled");
+    unknown_placement(&mut e);
+    let eth: PlaceOrderOpts = serde_json::from_value(json!({
+        "symbol":"ETH-PERP","type":"limit","side":"buy","price":1,"amount":1,"clientOrderId":CLOID
+    }))
+    .unwrap();
+    place(&mut e, 8, vec![eth]);
+    let actions = fire_timers(&mut e);
+    refused_unsent(&actions, 8);
+    assert!(writes(&actions).is_empty(), "{actions:?}");
+}
+
+#[test]
+fn an_unknown_placement_holds_its_client_id_against_an_enforced_close() {
+    // An enforced reduce-only close passes the uncertain-placement fence.
+    let (mut e, _) = ready("disabled");
+    unknown_placement(&mut e);
+    let close: PlaceOrderOpts = serde_json::from_value(json!({
+        "symbol":"BTC-PERP","type":"limit","side":"sell","price":120,"amount":1,
+        "reduceOnly":true,"clientOrderId":CLOID
+    }))
+    .unwrap();
+    place(&mut e, 8, vec![close]);
+    let actions = fire_timers(&mut e);
+    refused_unsent(&actions, 8);
+    assert!(writes(&actions).is_empty(), "{actions:?}");
+}
+
+fn full_position_stop(cloid: &str) -> PlaceOrderOpts {
+    serde_json::from_value(json!({
+        "symbol":"BTC-PERP","type":"stop_market","side":"sell","price":80,"amount":0,
+        "reduceOnly":true,"clientOrderId":cloid
+    }))
+    .unwrap()
+}
+const WAITING: &str =
+    r#"{"status":"ok","response":{"type":"order","data":{"statuses":["waitingForTrigger"]}}}"#;
+
+#[test]
+fn a_placement_after_an_accepted_full_position_stop_of_its_client_id_is_not_sent() {
+    // HL acknowledges a full-position trigger with no oid, so no row is stored yet.
+    let (mut e, _) = ready("disabled");
+    place(&mut e, 7, vec![full_position_stop(CLOID)]);
+    let first = writes(&fire_timers(&mut e));
+    assert_eq!(first.len(), 1, "{first:?}");
+    reply(&mut e, &first[0], 200, WAITING);
+    let actions = fire_timers(&mut e);
+    assert!(failed(&actions, 7).is_none(), "{actions:?}");
     place(&mut e, 8, vec![limit(CLOID, 81.0)]);
     let actions = fire_timers(&mut e);
-    let error = failed(&actions, 8).unwrap_or_else(|| panic!("{actions:?}"));
-    assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+    refused_unsent(&actions, 8);
+    assert!(writes(&actions).is_empty(), "{actions:?}");
+}
+
+#[test]
+fn a_placement_queued_behind_a_full_position_stop_of_its_client_id_is_not_sent() {
+    let (mut e, _) = ready("disabled");
+    place(&mut e, 7, vec![full_position_stop(CLOID)]);
+    let first = writes(&fire_timers(&mut e));
+    assert_eq!(first.len(), 1, "{first:?}");
+    place(&mut e, 8, vec![limit(CLOID, 81.0)]);
+    let mut actions = fire_timers(&mut e);
+    reply(&mut e, &first[0], 200, WAITING);
+    actions.extend(fire_timers(&mut e));
+    refused_unsent(&actions, 8);
     assert!(writes(&actions).is_empty(), "{actions:?}");
 }
 
@@ -167,4 +229,124 @@ fn a_second_placement_of_a_queued_client_id_is_refused_at_once() {
     refused_unsent(&actions, 8);
     assert!(failed(&actions, 7).is_none(), "{actions:?}");
     assert!(writes(&actions).is_empty(), "{actions:?}");
+}
+
+#[test]
+fn a_placement_of_a_client_id_in_a_queued_batch_is_refused_at_once() {
+    let (mut e, _) = ready("disabled");
+    place(&mut e, 6, vec![limit(OTHER, 80.0)]);
+    assert_eq!(writes(&fire_timers(&mut e)).len(), 1);
+    let third = "0x0000000000000000000000000000000e";
+    place(&mut e, 7, vec![limit(third, 79.0), limit(CLOID, 81.0)]);
+    place(&mut e, 8, vec![limit(CLOID, 82.0)]);
+    let actions = fire_timers(&mut e);
+    refused_unsent(&actions, 8);
+    assert!(failed(&actions, 7).is_none(), "{actions:?}");
+    assert!(writes(&actions).is_empty(), "{actions:?}");
+}
+
+#[test]
+fn a_placement_of_a_stored_client_id_is_refused_at_once_behind_another_write() {
+    let (mut e, socket) = ready("disabled");
+    let frame = json!({"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":50,
+        "cloid":CLOID,"side":"B","limitPx":"70","origSz":"1","sz":"1","reduceOnly":false,
+        "orderType":"Limit","tif":"Gtc"},"status":"open"}]});
+    message(&mut e, socket, 1900.0, &frame.to_string());
+    place(&mut e, 6, vec![limit(OTHER, 80.0)]);
+    assert_eq!(writes(&fire_timers(&mut e)).len(), 1);
+    // Refused on admission, not after the write ahead of it is answered.
+    place(&mut e, 8, vec![limit(CLOID, 82.0)]);
+    let actions = fire_timers(&mut e);
+    refused_unsent(&actions, 8);
+    assert!(writes(&actions).is_empty(), "{actions:?}");
+}
+
+#[test]
+fn a_placement_hl_refused_outright_frees_its_client_id() {
+    let (mut e, _) = ready("disabled");
+    place(&mut e, 7, vec![limit(CLOID, 80.0)]);
+    let first = writes(&fire_timers(&mut e));
+    reply(
+        &mut e,
+        &first[0],
+        200,
+        r#"{"status":"err","response":"User or API Wallet 0x0000000000000000000000000000000000000001 does not exist."}"#,
+    );
+    let actions = fire_timers(&mut e);
+    assert_eq!(
+        failed(&actions, 7).expect("refused").outcome,
+        Some(Outcome::Rejected)
+    );
+    place(&mut e, 8, vec![limit(CLOID, 79.0)]);
+    let actions = fire_timers(&mut e);
+    assert!(failed(&actions, 8).is_none(), "{actions:?}");
+    assert_eq!(writes(&actions).len(), 1, "{actions:?}");
+}
+
+#[test]
+fn an_order_that_ended_frees_its_client_id() {
+    let (mut e, socket) = ready("disabled");
+    place(&mut e, 7, vec![limit(CLOID, 80.0)]);
+    let first = writes(&fire_timers(&mut e));
+    reply(&mut e, &first[0], 200, &resting(12, CLOID));
+    fire_timers(&mut e);
+    let frame = json!({"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":12,
+        "cloid":CLOID,"side":"B","limitPx":"80","origSz":"1","sz":"1","reduceOnly":false,
+        "orderType":"Limit","tif":"Gtc"},"status":"canceled"}]});
+    message(&mut e, socket, 2200.0, &frame.to_string());
+    place(&mut e, 8, vec![limit(CLOID, 79.0)]);
+    let actions = fire_timers(&mut e);
+    assert!(failed(&actions, 8).is_none(), "{actions:?}");
+    assert_eq!(writes(&actions).len(), 1, "{actions:?}");
+}
+
+#[test]
+fn a_placement_refused_before_release_frees_its_client_id() {
+    use safe_cex_engine::request_context::HttpAction;
+    let (mut e, _) = ready("disabled");
+    place(&mut e, 7, vec![limit(CLOID, 80.0)]);
+    let mut timers = Vec::new();
+    let preparation = (0..8)
+        .find_map(|_| {
+            let now = safe_cex_engine::test_support::dispatch_now(&e);
+            e.prepare_dispatch(now);
+            let actions: Vec<_> = e.drain_actions().collect();
+            let found = actions.iter().find_map(|a| match a {
+                Action::ManagedHttp(a) => match a.as_ref() {
+                    HttpAction::Prepare {
+                        preparation,
+                        request,
+                        ..
+                    } if request.url.ends_with("/exchange") => Some(*preparation),
+                    _ => None,
+                },
+                _ => None,
+            });
+            timers.extend(actions.into_iter().filter_map(|a| match a {
+                Action::SetTimer { timer, at_ms } => Some((timer, at_ms)),
+                _ => None,
+            }));
+            if found.is_none()
+                && let Some((timer, at)) = timers.pop()
+            {
+                e.handle(at.max(now), Event::TimerFired { timer });
+            }
+            found
+        })
+        .expect("the placement's preparation");
+    e.http_preparation_failed(
+        safe_cex_engine::test_support::dispatch_now(&e),
+        preparation,
+        safe_cex_engine::request_context::Error::State,
+        VenueError::new("fixture signing refused"),
+    );
+    let actions = fire_timers(&mut e);
+    assert_eq!(
+        failed(&actions, 7).expect("refused").outcome,
+        Some(Outcome::NotSent)
+    );
+    place(&mut e, 8, vec![limit(CLOID, 79.0)]);
+    let actions = fire_timers(&mut e);
+    assert!(failed(&actions, 8).is_none(), "{actions:?}");
+    assert_eq!(writes(&actions).len(), 1, "{actions:?}");
 }

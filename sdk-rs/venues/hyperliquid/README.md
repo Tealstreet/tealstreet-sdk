@@ -102,12 +102,22 @@ so a later frame for the unchanged order never adopts the refused price or ALO.
 accepted modify, while the new oid held the cloid. So nothing after a modify is read
 by cloid. Every check is keyed by oid, and a client-ID lookup is answered from the
 held successor. HL also accepts a cloid already on a live order, which would leave
-two live orders sharing it. A placement whose caller client ID is on a stored order,
-or on a placement still queued, is therefore refused `notSent` when admitted; the
-stored-order check runs again when its write is prepared, because an earlier
-placement or another session may have taken the cloid while it waited (TEAL-48). A
-placement whose outcome is Unknown fences new placements until a fresh order read,
-which then stores the order if it is live. A rejected placement frees its cloid.
+two live orders sharing it. So a caller client ID is held, account-wide, by a stored
+order or by the record of a sent placement, and a placement carrying a held or
+queued cloid is refused `notSent` (TEAL-48). The check runs when the placement is
+admitted and again when its write is prepared, because an earlier placement or
+another session may take the cloid while it waits.
+
+A placement's record holds its cloid from the moment it is sent, so an order that
+may be live without a stored row still holds it: an Unknown outcome, or a
+full-position trigger HL acknowledges with no oid. The uncertain-placement fence
+alone would not cover these, because it is per symbol and lets enforced
+reduce-only closes through. A terminal frame releases the cloid, and so does a
+proven refusal (a refused row, a top-level refusal, or a failure before release),
+so a rejected placement can be retried with the same cloid. Otherwise the record
+expires after 30 minutes; until then, an order that ended without a terminal frame
+still holds its cloid.
+
 Only a modify carries a cloid forward; a cancel-then-replace replacement always
 mints a fresh one.
 

@@ -489,7 +489,7 @@ impl Hyperliquid {
                     .iter()
                     .filter_map(|o| o.client_order_id.as_deref())
                     .find(|id| {
-                        client_id_stored(cx, id)
+                        self.client_id_held(cx, id)
                             || self
                                 .trading
                                 .active
@@ -1228,7 +1228,7 @@ impl Hyperliquid {
                 if let Some(id) = opts
                     .client_order_id
                     .as_deref()
-                    .filter(|id| client_id_stored(cx, id))
+                    .filter(|id| self.client_id_held(cx, id))
                 {
                     return Err(client_id_taken(id));
                 }
@@ -1255,7 +1255,7 @@ impl Hyperliquid {
                 if let Some(id) = orders
                     .iter()
                     .filter_map(|o| o.client_order_id.as_deref())
-                    .find(|id| client_id_stored(cx, id))
+                    .find(|id| self.client_id_held(cx, id))
                 {
                     return Err(client_id_taken(id));
                 }
@@ -1501,6 +1501,9 @@ impl Hyperliquid {
                         Some(400..=407 | 409..=499) => rejected(error, ErrorKind::Rejected),
                         _ => error.outcome(Outcome::Unknown),
                     };
+                    if error.outcome == Some(Outcome::Rejected) {
+                        self.release_client_ids(&request.effect, |_| true);
+                    }
                     self.finish_trade(cx, Err(error));
                     return;
                 }
@@ -1815,6 +1818,30 @@ impl Hyperliquid {
     }
     pub(crate) fn settings_uncertain(&self, symbol: &str) -> bool {
         self.trading.uncertain_settings.contains(symbol)
+    }
+    /// A caller client ID is held by a stored order, or by the record of a placement that
+    /// may be live unstored (Unknown, or an oid-less full-position trigger) until a terminal
+    /// frame, a proven refusal or the record's expiry releases it (TEAL-48).
+    fn client_id_held(&self, cx: &Cx<'_, Pending>, id: &str) -> bool {
+        self.account.records.contains_key(id)
+            || cx
+                .store
+                .orders()
+                .iter()
+                .any(|o| o.client_order_id.as_deref() == Some(id))
+    }
+    /// A refused placement never rested, so its record no longer holds its cloid.
+    fn release_client_ids(&mut self, effect: &Effect, refused: impl Fn(usize) -> bool) {
+        let Effect::Place(records) = effect else {
+            return;
+        };
+        for (row, record) in records.iter().enumerate() {
+            if let Some(cloid) = &record.order.client_order_id
+                && refused(row)
+            {
+                self.account.records.remove(cloid);
+            }
+        }
     }
     fn restore_cancel(&mut self, cx: &mut Cx<'_, Pending>, effect: &Effect) {
         // A frame for the unchanged order must not adopt the modify's price or tif.
@@ -2237,13 +2264,6 @@ fn modifiable(cx: &Cx<'_, Pending>, old: &Order, opts: &PlaceOrderOpts) -> bool 
         OrderSide::Buy => price < mid,
         OrderSide::Sell => price > mid,
     })
-}
-
-fn client_id_stored(cx: &Cx<'_, Pending>, id: &str) -> bool {
-    cx.store
-        .orders()
-        .iter()
-        .any(|o| o.client_order_id.as_deref() == Some(id))
 }
 
 fn client_id_taken(id: &str) -> String {
