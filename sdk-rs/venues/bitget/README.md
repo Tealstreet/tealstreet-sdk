@@ -149,6 +149,15 @@ Unknown or malformed execution evidence stays refused; it never borrows a live
 price. Version-1 frames still lack this evidence and require re-placing the stop.
 See [Classic modify TPSL](https://www.bitget.com/docs/catalog/classic-contract-plan/classic-contract-plan).
 
+## Planned maintenance reconnect
+
+Bitget announces deployments on a live socket with "Service upgrade in progress.
+Connection reset imminent. Please reconnect." (no documented code). Either socket
+treats it as a planned reconnect: an Info `ws.disconnected` notice, then the socket
+is retired and redialled under the supervisor's backoff. It is never a
+subscription or login rejection; only a reconnect that then fails reports an error
+(`ws.public_unavailable` or the private stream's own failures).
+
 ## Account and close diagnostics
 
 `bitget.account.mode` is an Info engine event emitted once after the first loaded

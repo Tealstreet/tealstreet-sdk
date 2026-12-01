@@ -1124,22 +1124,38 @@ impl Trading {
             if let Some(note) = &partial_note {
                 message = format!("{note}: {message}");
             }
-            if canceled
-                && let Some(symbol) = self
-                    .jobs
-                    .get(&request.command)
-                    .and_then(|run| run.job.replaces_order.as_ref())
-            {
-                let refused = envelope.as_ref().is_ok_and(|e| e.code != 0)
-                    || data.is_some_and(|data| {
-                        !data.new_order_result.is_empty()
-                            && !matches!(
-                                data.new_order_result.as_ref(),
-                                "SUCCESS" | "true" | "TRUE"
-                            )
-                    });
-                let lost = safe_cex_engine::error::order_gone_text(symbol, !refused);
-                message = safe_cex_engine::error::with_detail(&lost, &message);
+            // Gateway codes (100xxx) and stale timestamps precede the backend's cancel;
+            // any other refusal may follow it under STOP_ON_FAILURE (TEAL-32).
+            let replace_may_have_cancelled = matches!(call, Call::Replace { .. })
+                && !canceled
+                && envelope.as_ref().is_ok_and(|e| {
+                    e.code != 0 && !(100_000..101_000).contains(&e.code) && !missing_order
+                })
+                && !crate::sign::timestamp::refused(response.body);
+            let replace_note = self
+                .jobs
+                .get(&request.command)
+                .and_then(|run| run.job.replaces_order.as_ref())
+                .filter(|_| matches!(call, Call::Replace { .. }))
+                .and_then(|symbol| {
+                    if canceled {
+                        let declined = |s: &str| !s.is_empty() && !matches!(s, "SUCCESS" | "true" | "TRUE");
+                        let refused = envelope.as_ref().is_ok_and(|e| e.code != 0)
+                            || data.is_some_and(|data| {
+                                declined(&data.new_order_result)
+                                    || (data.new_order_result.is_empty()
+                                        && declined(&data.replace_result))
+                            });
+                        return Some(safe_cex_engine::error::order_gone_text(symbol, !refused));
+                    }
+                    replace_may_have_cancelled.then(|| {
+                        format!(
+                            "Your {symbol} order may have been cancelled without a replacement. Check your open orders before trying again."
+                        )
+                    })
+                });
+            if let Some(note) = &replace_note {
+                message = safe_cex_engine::error::with_detail(note, &message);
             }
             let native = envelope.as_ref().ok().map(|e| Native {
                 code: NativeCode::Int(e.code),
@@ -1172,10 +1188,12 @@ impl Trading {
                     return;
                 }
             };
+            // A refusal that may follow the cancel is Unknown, so the orders are re-read.
             let fact = if rate_limited
                 || missing_cancel_proof
                 || data.is_some_and(Data::has_order_claim)
                 || canceled
+                || replace_may_have_cancelled
                 || envelope.as_ref().is_ok_and(|e| e.code == 0)
                 || (matches!(fact.verdict(), Verdict::Satisfied(_))
                     && (!absent || decoded.is_err()))
@@ -1261,6 +1279,10 @@ impl Trading {
                         .get(&request.command)
                         .and_then(|run| partial_failure_note(run, &request, true));
                     error = present_unknown(error, note.as_deref());
+                    // What the venue reported about the original outranks the generic text.
+                    if let Some(note) = replace_note {
+                        error.message = note;
+                    }
                 }
                 Err(error)
             }
@@ -1932,6 +1954,17 @@ impl Trading {
                 role: None,
             });
             return Ok(job);
+        }
+        // BingX documents no mode that keeps the original when the new order fails
+        // (STOP_ON_FAILURE stops only on a failed cancel), so refuse what it would refuse.
+        if o.amount < market.limits.amount.min || o.amount > market.limits.amount.max {
+            return Err("Order quantity is outside the market limits; order not changed".into());
+        }
+        let min_value = self.min_order_value.get(&market.id).copied().unwrap_or(0.0);
+        if o.amount * price < min_value {
+            return Err(format!(
+                "Order value is below the BingX minimum of {min_value} USDT; order not changed"
+            ));
         }
         let mut params = order.str("cancelReplaceMode", "STOP_ON_FAILURE");
         // As legacy: a WORKING or OPEN order may still be PENDING at the venue.

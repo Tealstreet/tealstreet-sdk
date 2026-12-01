@@ -1425,11 +1425,10 @@ SDK.
   IDs only — except where the venue's canonical ID already is the client ID
   (GRVT, Binance PM).
 - **`findOrderByClientOrderId(symbol, id)` finds an order whose placement
-  response was lost.** A miss carries `definitive`, which is true only when the
-  venue returned the order as refused (rejected, or expired or cancelled with
-  nothing filled where the venue says why). A "does not exist" answer is never
-  definitive, on any venue (TEAL-43); never treat a non-definitive miss as "not
-  placed". See [`CLIENT_ORDER_IDS.md`](CLIENT_ORDER_IDS.md) → Lookup.
+  response was lost.** A miss carries `definitive`, which no venue sets true
+  (TEAL-43): a "does not exist" answer has no visibility bound, and a found
+  refusal row may belong to another send that reused the client ID. Never treat
+  a non-definitive miss as "not placed". See [`CLIENT_ORDER_IDS.md`](CLIENT_ORDER_IDS.md) → Lookup.
 - **A cancel+replace `updateOrder` may resolve to `ReplacementOrderIds`** —
   still a `string[]`, plus `clientOrderId`, the generated ID the replacement
   went out with (`replacementClientOrderIdOf`). Hyperliquid does this, because
