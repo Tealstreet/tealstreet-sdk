@@ -1121,12 +1121,25 @@ pub fn join_note(message: &str, note: &str) -> String {
 
 /// What a non-stop order's edit cost: its cancel landed and nothing replaced it.
 pub fn order_gone_text(symbol: &str, unknown: bool) -> String {
+    order_ended_text(symbol, CANCELLED, unknown)
+}
+
+/// The same when the cancel found the order already terminal: the venue cannot
+/// say whether it filled or was cancelled, so neither is claimed.
+pub fn order_closed_text(symbol: &str, unknown: bool) -> String {
+    order_ended_text(symbol, ALREADY_CLOSED, unknown)
+}
+
+const CANCELLED: &str = "was cancelled";
+const ALREADY_CLOSED: &str = "was already closed (filled or cancelled)";
+
+fn order_ended_text(symbol: &str, ended: &str, unknown: bool) -> String {
     if unknown {
         format!(
-            "Your {symbol} order was cancelled, but its replacement wasn’t confirmed. Check your open orders before trying again."
+            "Your {symbol} order {ended}, but its replacement wasn’t confirmed. Check your open orders before trying again."
         )
     } else {
-        format!("Your {symbol} order was cancelled and its replacement was declined")
+        format!("Your {symbol} order {ended} and its replacement was declined")
     }
 }
 
@@ -1136,6 +1149,26 @@ pub fn stop_gone_text(
     symbol: &str,
     side: crate::model::OrderSide,
     kind: crate::model::OrderType,
+    unknown: bool,
+) -> String {
+    stop_ended_text(symbol, side, kind, CANCELLED, unknown)
+}
+
+/// The same when the cancel found the stop already terminal (see `order_closed_text`).
+pub fn stop_closed_text(
+    symbol: &str,
+    side: crate::model::OrderSide,
+    kind: crate::model::OrderType,
+    unknown: bool,
+) -> String {
+    stop_ended_text(symbol, side, kind, ALREADY_CLOSED, unknown)
+}
+
+fn stop_ended_text(
+    symbol: &str,
+    side: crate::model::OrderSide,
+    kind: crate::model::OrderType,
+    ended: &str,
     unknown: bool,
 ) -> String {
     use crate::model::{OrderSide, OrderType};
@@ -1150,11 +1183,11 @@ pub fn stop_gone_text(
     };
     if unknown {
         format!(
-            "Your {symbol} {position} position’s {order} was cancelled, but its replacement wasn’t confirmed. Check your open orders before adding protection."
+            "Your {symbol} {position} position’s {order} {ended}, but its replacement wasn’t confirmed. Check your open orders before adding protection."
         )
     } else {
         format!(
-            "Your {symbol} {position} position has no {order}: the previous {order} was cancelled and its replacement was declined"
+            "Your {symbol} {position} position has no {order}: the previous {order} {ended} and its replacement was declined"
         )
     }
 }
@@ -1439,6 +1472,23 @@ mod tests {
     }
 
     #[test]
+    fn an_already_closed_order_or_stop_claims_neither_fill_nor_cancel() {
+        use crate::model::{OrderSide, OrderType};
+        assert_eq!(
+            super::order_closed_text("BTCUSDT", false),
+            "Your BTCUSDT order was already closed (filled or cancelled) and its replacement was declined"
+        );
+        assert_eq!(
+            super::stop_closed_text("BTCUSDT", OrderSide::Sell, OrderType::StopLoss, false),
+            "Your BTCUSDT long position has no stop: the previous stop was already closed (filled or cancelled) and its replacement was declined"
+        );
+        assert!(
+            super::stop_closed_text("ETHUSDT", OrderSide::Buy, OrderType::TakeProfit, true)
+                .starts_with("Your ETHUSDT short position’s take profit was already closed (filled or cancelled), but its replacement wasn’t confirmed")
+        );
+    }
+
+    #[test]
     fn a_vanished_stop_names_its_symbol_and_position() {
         use crate::model::{OrderSide, OrderType};
         assert_eq!(
@@ -1501,8 +1551,10 @@ mod gone_detail_tests {
         ];
         for unknown in [true, false] {
             texts.push(order_gone_text("BTCUSDT", unknown));
+            texts.push(order_closed_text("BTCUSDT", unknown));
             for kind in [OrderType::StopLoss, OrderType::TakeProfit] {
                 texts.push(stop_gone_text("BTCUSDT", OrderSide::Sell, kind, unknown));
+                texts.push(stop_closed_text("BTCUSDT", OrderSide::Sell, kind, unknown));
             }
         }
         for a in &texts {

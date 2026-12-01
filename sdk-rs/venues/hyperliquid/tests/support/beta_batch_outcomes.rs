@@ -115,6 +115,20 @@ fn beta_mixed_cancel_removes_only_successful_legs_in_either_row_order() {
             } else {
                 ("10", "9")
             };
+            // The published batch journal keeps a plain cancel's terminal miss `applied`, which
+            // TWAP and the chaser read as gone (TEAL-58).
+            let row = failed(&actions)
+                .elements
+                .as_ref()
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|row| row.element.index == usize::from(!success_first))
+                })
+                .map(|row| &row.result);
+            assert!(
+                matches!(row, Some(safe_cex_engine::write_plan::ElementResult::Applied { target_order_id: Some(id), .. }) if id == cancelled),
+                "{row:?}"
+            );
             assert!(e.store().order(cancelled).is_none());
             assert_eq!(
                 e.store().order(refused).unwrap().status,

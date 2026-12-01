@@ -110,3 +110,42 @@ it('does not save a pending A approval or send its snapshot after switching to B
   expect(ws.data.trusted).toBe(false);
   expect(frames).toEqual([]);
 });
+
+// NX #10710: welcome answers the browser's challenge with an HMAC under the pairing
+// secret; the secret itself never goes over the socket.
+it('answers a hello challenge with the pairing proof, and only with the proof', async () => {
+  const f = await fixture();
+  const { computePairingProof } = await import('./pairing');
+  f.state.addTrustedClient({ clientId: 'browser', label: 'A browser', origin: 'https://v3.tealstreet.io' });
+  const handler = f.buildWebSocketHandler(f.options());
+  const challenge = 'c'.repeat(64);
+  const withChallenge = socket();
+  handler.open?.(withChallenge.ws);
+  await handler.message?.(withChallenge.ws, JSON.stringify({ t: 'hello', clientId: 'browser', challenge }));
+  const welcome = withChallenge.frames.find((frame) => (frame as { t?: string }).t === 'welcome');
+  expect(welcome).toMatchObject({ pairingProof: computePairingProof(f.state.getPairingSecret(), challenge) });
+  expect(JSON.stringify(withChallenge.frames)).not.toContain(f.state.getPairingSecret());
+
+  const noChallenge = socket();
+  handler.open?.(noChallenge.ws);
+  await handler.message?.(noChallenge.ws, JSON.stringify({ t: 'hello', clientId: 'browser', challenge: 'not-hex' }));
+  expect(noChallenge.frames.find((frame) => (frame as { t?: string }).t === 'welcome')).not.toHaveProperty('pairingProof');
+});
+
+// Review on #3941 at 48eafe35: a pairing secret that cannot be read or replaced closes the
+// socket instead of leaving it trusted with no welcome.
+it('closes, never trusts, a known client it cannot welcome', async () => {
+  const f = await fixture();
+  const { mkdirSync, rmSync } = await import('node:fs');
+  const { getStoragePath } = await import('../storage-context');
+  rmSync(getStoragePath('pairing.json'), { force: true });
+  mkdirSync(getStoragePath('pairing.json'));
+  f.state.addTrustedClient({ clientId: 'browser', label: 'A browser', origin: 'https://v3.tealstreet.io' });
+  const handler = f.buildWebSocketHandler(f.options());
+  const { ws, frames } = socket();
+  handler.open?.(ws);
+  await handler.message?.(ws, JSON.stringify({ t: 'hello', clientId: 'browser', challenge: 'c'.repeat(64) }));
+  expect(ws.data.trusted).toBe(false);
+  expect(frames).toEqual([]);
+  expect(ws.close).toHaveBeenCalledWith(4001, 'welcome-failed');
+});

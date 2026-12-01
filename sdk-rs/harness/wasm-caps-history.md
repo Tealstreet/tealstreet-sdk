@@ -2500,8 +2500,9 @@ fails `wasm family (hyperliquid)` (job 142117474039) and both Hyperliquid replay
 measurements: `venue wasm 2519353 exceeds 2516992 bytes`. `combined consumers`
 (job 142117473766) fails with `combined wasm 18275160 exceeds 18271232 bytes`.
 The hyperliquid family itself grew, so its cap rises; every other family keeps
-its cap. A package over its cap is not uploaded, so this rule-17 raise applies
-the `nextWasmCap` rule to the logged sizes. The follow-up `992837bc` adds one
+its cap. On a PR, an over-cap `wasm-family-*` artifact is still uploaded after a
+byte-ceiling failure, while an over-cap combined package is not; this rule-17
+raise applies the `nextWasmCap` rule to the logged sizes of both. The follow-up `992837bc` adds one
 post-only refusal and is covered by the reserve.
 
 | module | measured B | cap before | cap after |
@@ -2537,6 +2538,38 @@ Rule 17 gives ceil((18300251 + 10 KiB) / 1 KiB) KiB = 18311168.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18300251 | 18299904 | 18311168 |
+
+## 2026-12-01 — #3923 Hyperliquid client-ID hold raises the combined cap
+
+#3923 holds a Hyperliquid caller client ID from send until a terminal frame, a
+proven refusal or the record's expiry (TEAL-48). At PR head `1843d613`, Rust SDK
+run 46558650430 fails `replay combined consumers` (job 142341138735):
+`combined wasm 18286479 exceeds 18285568 bytes`. `wasm family (hyperliquid)`
+passed under its cap, so every family keeps its cap. An over-cap combined
+package is not uploaded, so this rule-17 raise applies the `nextWasmCap` rule
+to the logged size.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18286479 | 18285568 | 18296832 |
+
+Merged with master after #3914, whose 18299904-byte combined cap already
+exceeds this raise; the combined cap stays at master's value.
+
+## 2026-12-01 — #3923 merged with master raises the combined cap
+
+At #3923 head `b465fa8d` (master merged in, with #3906 also on master at run
+time), Rust SDK run 46612104090 fails `replay combined consumers` (job
+142520623189): `combined wasm 18306056 exceeds 18299904 bytes`. This rule-17
+raise applies the `nextWasmCap` rule to that logged size. Every family keeps
+its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18306056 | 18299904 | 18317312 |
+
+Merged again with master after #3926, whose 18311168-byte combined cap is below
+this raise; the combined cap stays at 18317312.
 
 ## 2026-12-01 — #3947 BingX limit price band raises the bingx cap
 
