@@ -38,7 +38,7 @@ The gate's own scripts run from a sparse `gate/` checkout of the merge ref
 (`github.sha`), the same revision as this workflow file; the PR head is only
 the overlay's source, so a branch cut before the scripts existed still runs.
 Private NX command output stays in mode-600 runner-temporary logs and is never
-uploaded; public logs report the gate and its result. A failed gate prints a
+uploaded; public logs report the gate and its result (throwaway TEAL-189 proof). A failed gate prints a
 diagnosis to its log and the job summary (TEAL-189): a consumer break, an infra
 failure (killed, unable to start, or a network, memory, disk or registry
 signature) or unclassified. It names up to 20 each of failing Turbo tasks,
