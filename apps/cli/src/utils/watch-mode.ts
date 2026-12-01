@@ -43,6 +43,10 @@ const SCROLL_KEYS: Record<string, 'up' | 'down' | 'pageUp' | 'pageDown' | 'home'
 
 const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
 
+// One key per token: a CSI/SS3 escape sequence or a single byte. A mouse-wheel
+// notch, or auto-repeat while a frame renders, arrives as several keys in one chunk.
+const KEY_TOKEN_RE = /\x1b\[[0-9;]*[A-Za-z~]|\x1bO[A-Za-z]|[\s\S]/g;
+
 /** Terminal rows a logical line occupies once wrapped at `cols` (at least 1). */
 const visualRows = (line: string, cols: number): number =>
   Math.max(1, Math.ceil(line.replace(ANSI_RE, '').length / Math.max(1, cols)));
@@ -212,16 +216,24 @@ export class WatchMode {
     this.lastContent = null;
 
     // Set up raw key handler. Arrow and paging keys arrive as escape sequences
-    // starting with the ESC byte, so only a lone ESC byte counts as Escape.
+    // starting with the ESC byte, so only a chunk that is exactly ESC counts as
+    // Escape. Every scroll key in a batched chunk is applied.
     this.onRawKey = (data: Buffer) => {
-      const scroll = SCROLL_KEYS[data.toString('latin1')];
-      if (scroll) {
-        this.scroll(scroll);
+      const chunk = data.toString('latin1');
+      if (chunk === '\x1b') {
+        if (this.isExitKey(KEY_ESCAPE)) this.exit();
         return;
       }
-      if (data.length === 1 && this.isExitKey(data[0])) {
-        this.exit();
+      const scrolls: Array<(typeof SCROLL_KEYS)[string]> = [];
+      for (const token of chunk.match(KEY_TOKEN_RE) ?? []) {
+        const scroll = SCROLL_KEYS[token];
+        if (scroll) scrolls.push(scroll);
+        else if (token.length === 1 && token !== '\x1b' && this.isExitKey(token.charCodeAt(0))) {
+          this.exit();
+          return;
+        }
       }
+      if (scrolls.length > 0) this.scroll(scrolls);
     };
 
     // Enter raw mode and start listening
@@ -259,7 +271,7 @@ export class WatchMode {
     // Exit alternate screen buffer
     if (this.config.useAltScreen) {
       process.stdout.write(EXIT_ALT_SCREEN);
-      // Re-pin the top bar + bottom footer after returning to the main buffer.
+      // Re-pin the alert bar + footer after returning to the main buffer.
       resumeStatusLine();
       resumeFooter();
     }
@@ -308,13 +320,22 @@ export class WatchMode {
     }
   }
 
-  /** Scroll the last rendered frame and redraw it at once. */
-  private scroll(direction: 'up' | 'down' | 'pageUp' | 'pageDown' | 'home' | 'end'): void {
+  /** Apply scroll keys in order to the last rendered frame, then redraw it once. */
+  private scroll(directions: Array<'up' | 'down' | 'pageUp' | 'pageDown' | 'home' | 'end'>): void {
     if (!this._isActive || this.lastContent === null || !this.config.useAltScreen) return;
     const page = Math.max(1, (process.stdout.rows || 24) - 2);
-    const step = { up: -1, down: 1, pageUp: -page, pageDown: page, home: -Infinity, end: Infinity }[direction];
-    const next = this.scrollOffset + step;
-    this.scrollOffset = Number.isFinite(next) ? next : next < 0 ? 0 : Number.MAX_SAFE_INTEGER;
+    for (const direction of directions) {
+      if (direction === 'home') this.scrollOffset = 0;
+      else if (direction === 'end') this.scrollOffset = Number.MAX_SAFE_INTEGER;
+      else this.scrollOffset += { up: -1, down: 1, pageUp: -page, pageDown: page }[direction];
+      // Clamp as we go so Up after End moves from the last line, not from MAX_SAFE_INTEGER.
+      this.scrollOffset = viewportFrame(
+        this.lastContent,
+        process.stdout.rows || 24,
+        process.stdout.columns || 80,
+        this.scrollOffset,
+      ).offset;
+    }
     this.render(this.lastContent);
   }
 

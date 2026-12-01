@@ -153,7 +153,8 @@ with the mouse wheel or your terminal's keys (Shift+PgUp in most Linux
 terminals) to read earlier output, including the top of anything taller than
 the window. The scroll region always starts at the top row, which is what
 xterm, gnome-terminal and other VTE terminals, Konsole and iTerm2 need to keep
-scrolled-off lines.
+scrolled-off lines. This holds when the CLI starts on a screen that is already
+full, too.
 
 **Inside tmux or GNU screen the alert bar and footer are hidden.** Those
 multiplexers keep history only for a full-screen region, so pinning anything
@@ -258,8 +259,8 @@ The alternate screen has no scrollback, so a view taller than the window shows
 a scrollable window onto it with a `-- lines 1-20 of 57 --` hint on the last
 row. Scroll with `Up`/`Down`, `PgUp`/`PgDn` and `Home`/`End`; most Linux
 terminals also send `Up`/`Down` for the mouse wheel here. The position is kept
-while the view refreshes. Arrow keys used to exit a watch view; now only a lone
-`Escape` does.
+while the view refreshes. Arrow keys used to exit a watch view; now they only
+scroll, and the [exit keys](#exit-keys) are unchanged.
 
 ### Terminal recovery
 

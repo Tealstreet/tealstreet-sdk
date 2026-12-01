@@ -96,6 +96,23 @@ describe('applied region', () => {
     ]);
   });
 
+  // A REPL launched from a full screen starts on the last row, below the region
+  // about to be set. Without room made first, the cursor is restored there and
+  // line feeds overwrite that row instead of scrolling into scrollback.
+  it('moves the cursor up into the region before setting or shrinking it', () => {
+    reserveAlert(1);
+    reserveBottom(2);
+    expect(written).toBe('\x1bD\x1b[1A' + '\x1b7\x1b[1;23r\x1b8' + '\x1bD\x1bD\x1b[2A' + '\x1b7\x1b[1;21r\x1b8');
+  });
+
+  it('makes no room when a reservation is released', () => {
+    reserveAlert(1);
+    reserveBottom(2);
+    written = '';
+    reserveBottom(0);
+    expect(written).toBe('\x1b7\x1b[1;23r\x1b8');
+  });
+
   it('applies no region at all inside tmux', () => {
     vi.stubEnv('TMUX', '/tmp/tmux-1000/default,1,0');
     reserveAlert(1);

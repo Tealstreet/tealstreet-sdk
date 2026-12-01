@@ -85,6 +85,27 @@ describe('WatchMode keys and scrolling (TEAL-53)', () => {
     watch.exit();
   });
 
+  // A wheel notch, or auto-repeat while a frame renders, sends several keys in one chunk.
+  it('applies every scroll key in a batched chunk', () => {
+    const watch = new WatchMode({ mode: 'repl' });
+    watch.enter();
+    watch.render(lines(30));
+    press('\x1b[B\x1b[B\x1b[B');
+    expect(watch.offset).toBe(3);
+    press('\x1b[F\x1b[A');
+    expect(watch.offset).toBe(20);
+    expect(watch.isActive).toBe(true);
+    watch.exit();
+  });
+
+  it('exits on Ctrl+X even inside a batched chunk', () => {
+    const watch = new WatchMode({ mode: 'repl' });
+    watch.enter();
+    watch.render(lines(30));
+    press('\x1b[B\x18');
+    expect(watch.isActive).toBe(false);
+  });
+
   it('keeps the scroll position across the live view re-rendering', () => {
     const watch = new WatchMode({ mode: 'repl' });
     watch.enter();

@@ -2303,8 +2303,9 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     await queued;
   };
 
-  // Pin the top status-line region BEFORE any banner/connect output so that
-  // output flows into rows 2..N below it (no after-the-fact cursor fight).
+  // Reserve the alert bar's row above the footer BEFORE any banner/connect output
+  // so that output flows into the region from row 1 (no after-the-fact cursor
+  // fight, and scrolled-off lines reach the scrollback — TEAL-53).
   // No-op on non-TTY; torn down via process 'exit' (see status-line.ts).
   enableStatusLine();
 

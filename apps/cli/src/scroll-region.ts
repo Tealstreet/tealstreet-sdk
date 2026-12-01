@@ -88,6 +88,24 @@ export function regionActive(): boolean {
   return applied;
 }
 
+/** Bottom row of the region currently applied (the full screen when none is). */
+let appliedBottom: number | null = null;
+
+/**
+ * Make room before a region is set or shrunk. DECSTBM is wrapped in cursor
+ * save/restore, so a cursor already on a row the new region excludes (a REPL
+ * launched from a full screen sits on the last row) would be restored BELOW the
+ * region. Line feeds there never scroll, so every line overwrote that one row
+ * and nothing reached scrollback. IND (`ESC D`) moves down, scrolling at the
+ * current margin into scrollback, without resetting the column; the cursor then
+ * steps back up by the same count and lands inside the new region.
+ */
+function makeRoom(newBottom: number): void {
+  const currentBottom = appliedBottom ?? rows();
+  const shrink = currentBottom - newBottom;
+  if (shrink > 0) process.stdout.write(`${ESC}D`.repeat(shrink) + `${ESC}[${shrink}A`);
+}
+
 function applyRegion(): void {
   if (!isTty() || suspended || !pinnedSurfacesEnabled()) return;
   const region = computeRegion(rows(), footerReserved + alertReserved);
@@ -95,13 +113,16 @@ function applyRegion(): void {
     if (applied) {
       process.stdout.write(RESET_REGION);
       applied = false;
+      appliedBottom = null;
     }
     return;
   }
+  makeRoom(region[1]);
   // Wrap in save/restore so applying the region (DECSTBM homes the cursor as a
   // side effect) doesn't yank a live prompt's cursor around on resize.
   process.stdout.write(SAVE_CURSOR + setRegionSeq(region[0], region[1]) + RESTORE_CURSOR);
   applied = true;
+  appliedBottom = region[1];
 }
 
 function notifyListeners(): void {
@@ -123,6 +144,7 @@ function onExit(): void {
   if (applied) {
     process.stdout.write(RESET_REGION);
     applied = false;
+    appliedBottom = null;
   }
 }
 
@@ -172,6 +194,7 @@ export function suspendRegion(): void {
   if (applied) {
     process.stdout.write(RESET_REGION);
     applied = false;
+    appliedBottom = null;
   }
 }
 
@@ -189,6 +212,7 @@ export function resetRegion(): void {
   if (applied) {
     process.stdout.write(RESET_REGION);
     applied = false;
+    appliedBottom = null;
   }
 }
 
@@ -204,6 +228,7 @@ export function __resetScrollRegionForTest(): void {
   footerReserved = 0;
   alertReserved = 0;
   applied = false;
+  appliedBottom = null;
   suspended = false;
   resizeListeners.clear();
 }
