@@ -27,10 +27,12 @@ fn engine_with_labels(labels: usize) -> Engine<Coinbase> {
     })
     .unwrap();
     venue.account.kind = Some(crate::ProductKind::Intx);
-    venue
-        .trading_drb
-        .used_labels
-        .extend((0..labels).map(|i| format!("reserved-{i}")));
+    for i in 0..labels {
+        venue
+            .trading_drb
+            .used_labels
+            .reserve(&format!("reserved-{i}"));
+    }
     let mut e = safe_cex_engine::test_support::seeded_engine(venue);
     e.store_mut().set_markets(vec![Market {
         id: "BTC_USDC-PERPETUAL".into(),
