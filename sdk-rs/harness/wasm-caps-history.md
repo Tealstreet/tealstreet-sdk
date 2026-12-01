@@ -2527,6 +2527,18 @@ its cap rises; every other family keeps its cap. This rule-17 raise applies the
 | binance | 2497281 | 2496512 | 2507776 |
 | combined | 18288944 | 18285568 | 18299904 |
 
+## 2026-12-01 — #3926 BingX cancelReplace reporting raises the combined cap
+
+#3926 keeps a BingX swap limit that `cancelReplace` cancelled without a replacement
+from being reported as moved (TEAL-32). After its master merge `a0063dd0`, Rust SDK
+run 46604833949 fails `combined consumers` (job 142496112070) with
+`combined wasm 18300251 exceeds 18299904 bytes`; the bingx family fits its cap.
+Rule 17 gives ceil((18300251 + 10 KiB) / 1 KiB) KiB = 18311168.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18300251 | 18299904 | 18311168 |
+
 ## 2026-12-01 — #3923 Hyperliquid client-ID hold raises the combined cap
 
 #3923 holds a Hyperliquid caller client ID from send until a terminal frame, a
@@ -2555,3 +2567,6 @@ its cap.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18306056 | 18299904 | 18317312 |
+
+Merged again with master after #3926, whose 18311168-byte combined cap is below
+this raise; the combined cap stays at 18317312.

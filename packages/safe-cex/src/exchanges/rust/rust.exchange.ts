@@ -3155,10 +3155,12 @@ export class RustEngineExchange extends BaseExchange {
       const unsupportedHistory =
         PRIVATE_HISTORY_OPS.has(command.op) && error instanceof ExchangeError && error.kind === 'unsupported';
       // A venue's kline rate limit is paced by the caller's history backoff (ECD): a breadcrumb, not an error.
-      const rateLimitedCandles = command.op === 'fetchCandles' && classifiedError(error)?.kind === 'rateLimited';
-      if (rateLimitedCandles) {
+      const candleKind = command.op === 'fetchCandles' ? classifiedError(error)?.kind : undefined;
+      // A market the venue does not list (another venue's id, a delisting): the chart shows no data.
+      if (candleKind === 'rateLimited' || candleKind === 'unsupported') {
         markErrorReported(error);
-        diagnosticConsole.warn('candle read rate limited', error);
+        const label = candleKind === 'rateLimited' ? 'candle read rate limited' : 'candle read unavailable';
+        diagnosticConsole.warn(label, error);
       } else if (report && !callerReports && !unsupportedHistory) this.reportCommandError(error, command.op);
       throw error;
     }

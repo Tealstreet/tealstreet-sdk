@@ -1425,11 +1425,10 @@ SDK.
   IDs only — except where the venue's canonical ID already is the client ID
   (GRVT, Binance PM).
 - **`findOrderByClientOrderId(symbol, id)` finds an order whose placement
-  response was lost.** A miss carries `definitive`, which is true only when the
-  venue returned the order as refused (rejected, or expired or cancelled with
-  nothing filled where the venue says why). A "does not exist" answer is never
-  definitive, on any venue (TEAL-43); never treat a non-definitive miss as "not
-  placed". See [`CLIENT_ORDER_IDS.md`](CLIENT_ORDER_IDS.md) → Lookup.
+  response was lost.** A miss carries `definitive`, which no venue sets true
+  (TEAL-43): a "does not exist" answer has no visibility bound, and a found
+  refusal row may belong to another send that reused the client ID. Never treat
+  a non-definitive miss as "not placed". See [`CLIENT_ORDER_IDS.md`](CLIENT_ORDER_IDS.md) → Lookup.
 - **A cancel+replace `updateOrder` may resolve to `ReplacementOrderIds`** —
   still a `string[]`, plus `clientOrderId`, the generated ID the replacement
   went out with (`replacementClientOrderIdOf`). Hyperliquid does this, because
@@ -1950,6 +1949,10 @@ the startup write wait are timeout/notSent refusals with no command and stay unt
 failure classified `rateLimited` rejects to its caller, is marked reported and leaves one
 `candle read rate limited` warning breadcrumb. The caller owns the pacing (the venue's local
 kline pause, the web chart's shared `historyRateLimitGate`) and any visible failure.
+**An unsupported candle read is not reported either** (TEALSTREET-NEXT-EM8): a symbol the venue
+does not list — another venue's id leaking into its chart, or a market delisted mid-session —
+rejects to its caller with one `candle read unavailable` warning breadcrumb. Bybit refuses it
+before sending once its catalogue has loaded, and types its native `Symbol Is Invalid` the same way.
 Other candle failures, and rate limits on every other op, keep their normal report.
 
 ## Proxy & Tunnel Architecture

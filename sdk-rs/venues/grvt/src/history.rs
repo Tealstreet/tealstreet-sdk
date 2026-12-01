@@ -833,7 +833,6 @@ impl Grvt {
                 {
                     return Err("GRVT lookup identity mismatch".into());
                 }
-                // A rejection was never placed; an unfilled cancel may be a post-only reject.
                 #[derive(serde::Deserialize)]
                 struct Native<'a> {
                     #[serde(borrow, rename = "s1", alias = "state")]
@@ -846,10 +845,11 @@ impl Grvt {
                 }
                 let native: Native<'_> =
                     serde_json::from_str(raw.get()).map_err(|_| "Malformed GRVT lookup state")?;
-                if native.state.status == "REJECTED" {
-                    return Ok("{\"found\":false,\"definitive\":true}".into());
-                }
-                if native.state.status == "CANCELLED" && decoded.order.filled == 0.0 {
+                // Neither row is proof against placement: client IDs are unique only among
+                // active orders, so either may be another send's (TEAL-43).
+                if native.state.status == "REJECTED"
+                    || (native.state.status == "CANCELLED" && decoded.order.filled == 0.0)
+                {
                     return Ok("{\"found\":false,\"definitive\":false}".into());
                 }
                 serde_json::to_string(&Found {

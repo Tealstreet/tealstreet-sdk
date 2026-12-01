@@ -435,9 +435,14 @@ precedence. LOCAL/COSIGNED method forwarding is unchanged.
 Two optional init booleans carry an explicit mode choice; neither is a frame of its own.
 
 - **`releaseDelegated: true`** on a COSIGNED init: the user just chose Cosigned. After
-  this socket's own possession proof the box erases the account's DELEGATED key, stops
-  its algos ("Cosigned was selected"; resting orders stay), rebuilds it as COSIGNED for
-  this socket and bars the account from DELEGATED for 48 hours.
+  this socket's own possession proof the box erases the account's DELEGATED key and bars
+  the account from DELEGATED for 48 hours. An account the box first built as COSIGNED
+  (upgraded to DELEGATED later) returns to Cosigned in place: its chases and TWAPs keep
+  running, now signed by this socket's browser (AGT-383). If a signature is in flight at
+  that moment the init is refused with transient `mode_transition_busy` and nothing
+  changes; as for a `Busy` claim, the flag is not resent and the user chooses again. An account
+  the box built as DELEGATED is still stopped ("Cosigned was selected"; resting orders
+  stay) and rebuilt as COSIGNED for this socket.
 - **`claimDelegated: true`** on a DELEGATED init: the user just chose Delegated. It is
   the only init that may lift that bar, and only the bar present when the init arrived.
 
