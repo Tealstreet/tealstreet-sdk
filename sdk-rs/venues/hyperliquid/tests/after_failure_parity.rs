@@ -101,7 +101,13 @@ fn amend_trace_failure(
                     } else {
                         replacement_status.clone()
                     };
-                    reply(&mut engine, request, 200, &json!({"status":"ok","response":{"type":kind,"data":{"statuses":[status]}}}).to_string());
+                    // A top-level `status: "err"` reply is sent as the whole body.
+                    let body = if status["status"] == "err" {
+                        status
+                    } else {
+                        json!({"status":"ok","response":{"type":kind,"data":{"statuses":[status]}}})
+                    };
+                    reply(&mut engine, request, 200, &body.to_string());
                 }
                 Action::Http(request) if support::kind(request) == "orderStatus" => {
                     reply(
@@ -270,5 +276,39 @@ fn unknown_replacement_reply_stops_without_retry_or_protective_put_back() {
             &["cancel", "order"],
             true,
         );
+    }
+}
+
+#[test]
+fn terminal_cancel_miss_then_failed_replacement_never_says_cancelled() {
+    // TEAL-58: HL's terminal-miss text cannot tell filled from cancelled, so neither
+    // the wording nor the journal may claim a confirmed cancel. Routing is unchanged.
+    let miss = "Order was never placed, already canceled, or filled. asset=0";
+    for cancel in [
+        json!({"error": miss}),
+        json!({"status":"err","response": miss}),
+    ] {
+        let (failure, events, _) = amend_trace_failure(
+            false,
+            cancel,
+            json!({"error":"Order has invalid price. asset=0"}),
+            &["cancel", "order"],
+            false,
+        );
+        let failure = failure.expect("terminal failure");
+        let message = failure["message"].as_str().expect("message");
+        assert!(
+            message.contains(
+                "Your BTC-PERP order was already closed (filled or cancelled) and its replacement was declined"
+            ),
+            "{failure}"
+        );
+        assert!(!message.contains("was cancelled"), "{failure}");
+        assert_ne!(failure["outcome"], "unknown", "{failure}");
+        assert!(!events.iter().any(|e| e.code == "order.outcome_unknown"));
+        let cancel = &failure["elements"][0];
+        assert_eq!(cancel["status"], "notSent", "{failure}");
+        assert_eq!(cancel["error"]["outcome"], "rejected", "{failure}");
+        assert_eq!(cancel["error"]["message"], miss, "{failure}");
     }
 }
