@@ -2584,6 +2584,48 @@ no family cap is exceeded. Rule 17 gives ceil((18325701 + 10 KiB) / 1 KiB) KiB =
 | --- | ---: | ---: | ---: |
 | combined | 18325701 | 18317312 | 18336768 |
 
+## 2026-12-01 — #3947 BingX limit price band raises the bingx cap
+
+#3947 refuses a BingX swap LIMIT price move outside the `tradingRules` band before
+anything is cancelled (TEAL-51): a cached band, one-shot unsigned public reads and
+a final-Claim re-check. At `9e05b1e5`, Rust SDK run 46655614197 fails
+`wasm family (bingx)` (job 142671972129) and `replay measurement (bingx)` at
+2390533 B over the 2383872 B cap. The release re-check added at `832ef6b9` measures
+2392276 B locally (pinned build.sh, binaryen 132, web = node). Rule 17 gives
+ceil((2392276 + 10 KiB) / 1 KiB) KiB = 2403328.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bingx | 2392276 | 2383872 | 2403328 |
+
+## 2026-12-01 — #3946 Binance PERCENT_PRICE pre-check, merged with master, raises the combined cap
+
+At #3946's master merge `efa6ced4`, which carries master `bba52d25` with #3947 BingX,
+#3952 BloFin and #3954 Phemex, Rust SDK run 46718918930 fails `replay combined
+consumers` (job 142900013651) with `combined wasm 18358875 exceeds 18341888 bytes`;
+no family cap is exceeded. Rule 17 gives ceil((18358875 + 10 KiB) / 1 KiB) KiB =
+18369536.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18358875 | 18336768 | 18369536 |
+
+## 2026-12-01 — rule-17 reserve restored for four families (folded from bot #3950)
+
+The wasm-caps bot (#3950) measured these families on master `d92e9d7e`, Rust SDK
+run 46703910070 (WASM caps run 46709914938), from the sealed family artifacts
+(largest of web and Node module). Each module now sits within 10 KiB of its cap,
+so rule 17 raises it to ceil((measured + 10 KiB) / 1 KiB) KiB. The bot PR could not
+go green (each rebuild starts at attempt 2), so the raises land here and #3950
+closes.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| asterdex | 2467876 | 2478080 | 2479104 |
+| bybit | 2804493 | 2812928 | 2814976 |
+| hyperliquid | 2527795 | 2531328 | 2538496 |
+| kucoin | 2063389 | 2073600 | 2074624 |
+
 ## 2026-12-01 — #3959 MEXC limit amend band read raises the combined cap
 
 #3959 reads MEXC's live limit-price band before an amend's cancel and refuses a

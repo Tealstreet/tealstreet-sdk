@@ -40,7 +40,7 @@ export class TradeTunnelTimeoutError extends Error {
   readonly requestClass?: RequestClass;
   readonly budgetMs?: number;
   readonly elapsedMs?: number;
-  /** Set when the expiry ran this late: the page was frozen, so the relay had no chance to answer. */
+  /** How long the page was frozen (expiry lateness, or a readiness dial's age), so the relay had no chance to answer. */
   readonly frozenMs?: number;
   readonly config: any;
   readonly method: string;
@@ -89,6 +89,19 @@ const READINESS_WAITING_FOR: Record<TradeTunnelReadiness['stage'], string> = {
   authReply: 'the tunnel to accept the proxy token',
 };
 
+// The connect audit retires a dial older than 6 s whenever JS runs, and a throttled tab still wakes
+// about once a minute; a dial connecting longer than both means the page was frozen (TEAL-64).
+export const FROZEN_DIAL_PHASE_SECONDS = 90;
+
+const frozenDialMs = (readiness: TradeTunnelReadiness | undefined) =>
+  readiness?.stage === 'connect' &&
+  readiness.socketPhase === 'connecting' &&
+  !readiness.tunnelOutage &&
+  readiness.socketPhaseSeconds !== undefined &&
+  readiness.socketPhaseSeconds >= FROZEN_DIAL_PHASE_SECONDS
+    ? readiness.socketPhaseSeconds * 1000
+    : undefined;
+
 /** Readiness exhausted its cap; timeout callers retain their existing retry classification. */
 export class TradeTunnelReadinessError extends TradeTunnelTimeoutError {
   readonly readiness?: TradeTunnelReadiness;
@@ -115,7 +128,7 @@ export class TradeTunnelReadinessError extends TradeTunnelTimeoutError {
       readiness
         ? `${message} (waiting for ${READINESS_WAITING_FOR[readiness.stage]}${socket}, lane ${readiness.lanePort}${readiness.tunnelOutage ? ', tunnel unreachable' : ''})`
         : message,
-      context,
+      { ...context, frozenMs: context.frozenMs ?? frozenDialMs(readiness) },
     );
     this.name = 'TradeTunnelReadinessError';
     if (readiness) this.readiness = readiness;

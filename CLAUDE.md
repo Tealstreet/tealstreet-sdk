@@ -82,6 +82,10 @@ MEXC has no regular-limit modify. A limit amend that would cancel first reads th
 cannot be read; computing it from cached quotes failed live (TEAL-29).
 See `sdk-rs/venues/mexc/README.md` "Limit amends".
 
+ApeX Omni has no order modify and enforces no limit-price band (live, TEAL-29), so amends keep
+cancel-then-replace with no band check. A code 3 replacement refusal is proven only by its exact
+margin or reduce-only key. See `sdk-rs/venues/apexomni/README.md` "Limit amends".
+
 Lighter placements complete only on venue proof (an `accountOrders` row or a
 failed `tx`), never on the `sendTx` ACK alone; plain limit amends are one native
 modify, completed only by its executed `tx`. A failed or unproven transaction

@@ -162,7 +162,10 @@ yarn test           # Vitest
   `TradeTunnelReadinessError`, a timeout subclass; readiness never resets the deadline.
   It carries `readiness` (`stage`: connect / timeSync / authReply, the reconnect
   loop's phase and seconds in it, lane port, tunnel outage), also spelled out in
-  its message. A deadline spent waiting on the proxy token, mid-fetch or between
+  its message. A readiness error whose one dial is still `connecting` after
+  `FROZEN_DIAL_PHASE_SECONDS` (90 s, past the 6 s connect audit plus a minute-long
+  throttle wake) with no tunnel outage also carries `frozenMs`, the dial's age, however
+  late its expiry ran (TEAL-64, TEALSTREET-NEXT-E46). A deadline spent waiting on the proxy token, mid-fetch or between
   polls, is `ProxyTokenUnavailableError` instead. A request waiting on a socket
   whose loop is `retry-scheduled` redials it at once, once per wait and at most
   every 5 s per socket (`redialIfBackingOff`), instead of sitting out a backoff
