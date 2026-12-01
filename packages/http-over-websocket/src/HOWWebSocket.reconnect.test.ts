@@ -549,6 +549,18 @@ describe('HOWWebSocket reconnect recovery (real socket stack, fake tunnel)', () 
     expect(String(frozen.error().message)).toContain('was not ready within 30 s');
   });
 
+  // Review of #3922: intensive hidden-tab throttling fires timers about a minute late, and a real
+  // relay expiry in a long-hidden tab must still raise its notice rather than read as frozen.
+  it('a readiness wait that expired about a minute late in a throttled tab is not frozen', async () => {
+    FakeTunnelSocket.defaultMode = { neverOpen: true };
+    const throttled = track(adapter(instrumentsInfo(200_000)));
+    await advance(100);
+    vi.setSystemTime(Date.now() + 100_000);
+    await advance(30_000);
+    expect(throttled.error()).toMatchObject({ name: 'TradeTunnelReadinessError' });
+    expect(throttled.error().frozenMs).toBeUndefined();
+  });
+
   it('a readiness failure names what it was waiting for and the socket loop state', async () => {
     FakeTunnelSocket.defaultMode = { neverOpen: true };
     const neverOpened = track(adapter(instrumentsInfo(90_000)));

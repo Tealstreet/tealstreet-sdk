@@ -133,8 +133,9 @@ const proxyTokenMissingBeforeDeadline = (config: any, detail: string, facts: obj
 /** The most of a request's deadline spent waiting for the socket to open and authorize. */
 export const READINESS_CAP_MS = 30_000;
 
-// Hidden-tab timer throttling delays a timer by up to a minute; later than this, the page was frozen.
-export const FROZEN_EXPIRY_MS = 60_000;
+// Intensive hidden-tab throttling can fire a timer about a minute late; twice that margin means the
+// page was frozen (a sleeping laptop, a discarded tab), never just throttled.
+export const FROZEN_EXPIRY_MS = 120_000;
 
 export class TradeTunnelDisposedError extends Error {
   constructor(

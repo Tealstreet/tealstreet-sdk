@@ -1326,11 +1326,21 @@ chart. Its self-rescheduling timeout keeps one handle and stops on disposal.
 Regression: `rust.socket-health.test.ts`.
 
 The engine's one-per-outage `ws.public_unavailable` notice (`PublicFeedWatch`, 20 s on the
-engine clock) re-arms instead of firing when the engine saw no event for longer than that
-wait: a failing feed always delivers a connect timeout or backoff timer inside it, so a
-longer silence means the host was suspended and the feed had no time to reconnect
-(TEALSTREET-NEXT-ECK/EDX noticed it in the same second as the wake). A feed still failing a
-full wait after resuming is noticed, at error level, as before.
+engine clock) re-arms instead of firing when the engine saw no event for more than
+`SUSPENDED_MS` (120 s): the host was suspended and the feed had no time to reconnect
+(TEALSTREET-NEXT-ECK/EDX noticed it in the same second as the wake). **Keep that threshold
+well above a failing feed's own event spacing**: a blackholed feed's only events are its
+timers, up to 45 s apart (Kraken's public connect timeout, 30 s backoff caps), and a hidden
+tab's timers run once a minute. At 20 s each of those gaps read as a wake and the notice
+never fired. A sleep under 120 s can still notice on wake. A feed still failing a full wait
+after resuming is noticed, at error level, as before.
+
+A soft-shape read (`[]` plus `commandError`) is downgraded to a warning tagged
+`kind: 'network'` only for the transport causes that mean no answer arrived:
+`disconnect`, `direct-fetch` and `timeout`. `response-decode`, `tunnel`, `unknown`,
+`aborted` and `disposed` keep their error report. The page candle source counts a
+`network` read as unanswered (no `succeeded()`, no reset of its timeout run) but not
+as a wedged engine; only `timeout` counts toward the rebuild.
 
 `store.latency` is nullable: null means no measurement, including on reset.
 STATUS keeps its fixed layout and uses `LATENCY_MEASURED` to distinguish an
@@ -2627,7 +2637,10 @@ page routing, replacement replies, the bound and zero write replay.
 Relay-failure notices strip URL queries from upstream error messages before
 reporting reconnect state. A tunnel expiry carrying `frozenMs` (the page was frozen past
 its deadline, TEALSTREET-NEXT-E48) raises no notice and logs one warning instead: the relay
-never had a chance to answer. The request still fails, and the next on-time expiry reports. Request configs and signed dispatch bytes are retained
+never had a chance to answer. The request still fails, and the next on-time expiry reports.
+All three relay-failure sites (managed `beforeRelease`, legacy/opaque dispatch and prepare
+failure) go through `reportRelayFailure`, and each has its own test. Lateness is wall
+clock, so a forward clock step of `FROZEN_EXPIRY_MS` or more also reads as frozen. Request configs and signed dispatch bytes are retained
 unchanged; the web Sentry hooks provide independent diagnostic redaction.
 
 Unsigned Bybit mainnet market responses with HTTP 429 or native `retCode`
