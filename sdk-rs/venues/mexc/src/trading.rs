@@ -12,7 +12,7 @@ use safe_cex_engine::{
     num,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 pub(crate) mod managed;
 pub(crate) mod protection;
@@ -114,6 +114,8 @@ pub struct Trading {
     batch_denied: bool,
     read_retry: Option<(TimerId, Request)>,
     retired_managed: bool,
+    /// Each symbol's published `(bidLimitPriceRate, askLimitPriceRate)` limit-price band.
+    pub(crate) price_limits: HashMap<String, (f64, f64)>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -243,6 +245,52 @@ fn json<T: Serialize>(value: &T) -> Result<String, String> {
 }
 
 impl MexcFutures {
+    /// MEXC's published limit-price band, checked before an amend's cancel (TEAL-29). MEXC
+    /// does not name the band's reference price, so only a price outside the band for every
+    /// live last, fair and index price refuses; without a rate or a live price nothing is guessed.
+    fn price_limit_refusal(
+        &self,
+        cx: &Cx<'_, Pending>,
+        order: &Order,
+        price: f64,
+    ) -> Option<String> {
+        if order.kind != OrderType::Limit {
+            return None;
+        }
+        let (bid, ask) = self.trading.price_limits.get(&order.symbol).copied()?;
+        let ticker = cx.store.ticker(&order.symbol)?;
+        let references = [ticker.last, ticker.mark, ticker.index]
+            .into_iter()
+            .filter(|reference| reference.is_finite() && *reference > 0.0);
+        let (side, direction, ratio, limit) = match order.side {
+            OrderSide::Buy if bid > 0.0 => (
+                "buy",
+                "above",
+                bid,
+                references.map(|r| r * (1.0 + bid)).reduce(f64::max)?,
+            ),
+            OrderSide::Sell if ask > 0.0 && ask < 1.0 => (
+                "sell",
+                "below",
+                ask,
+                references.map(|r| r * (1.0 - ask)).reduce(f64::min)?,
+            ),
+            _ => return None,
+        };
+        let breached = match order.side {
+            OrderSide::Buy => price > limit,
+            OrderSide::Sell => price < limit,
+        };
+        breached.then(|| {
+            format!(
+                "Your {} order was not changed: MEXC refuses a {side} limit {direction} {} ({}% {direction} the current price)",
+                order.symbol,
+                num::format(num::adjust(limit, 1e-8)),
+                num::format(num::adjust(ratio * 100.0, 1e-6)),
+            )
+        })
+    }
+
     fn order_rails(&self, symbol: &str) -> Rails {
         self.account.rails.get(symbol).copied().unwrap_or(Rails {
             long: 20.0,
@@ -816,6 +864,15 @@ impl MexcFutures {
                         .ok_or_else(|| format!("MEXC order {id} not found"))?;
                     if o.status != OrderStatus::Open {
                         return Err("MEXC only amends open orders".into());
+                    }
+                    // Plain and bracketed limits both cancel before re-placing.
+                    if leg.is_none()
+                        && !self.account.stop_ids.contains(native_id)
+                        && !self.account.plan_ids.contains(native_id)
+                        && let Some(refusal) =
+                            self.price_limit_refusal(cx, o, price.unwrap_or(o.price))
+                    {
+                        return Err(refusal);
                     }
                     if protection::protected(o) || leg.is_some() {
                         if o.filled != 0. {

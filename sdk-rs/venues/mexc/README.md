@@ -101,6 +101,20 @@ definitive refusal; unknown outcomes never restore or resend. See
 [`mexc-protective-edits.md`](../../../../docs/plans/callers/mexc-protective-edits.md)
 for the endpoint classes, legacy signer-window limit and native controls.
 
+## Limit amends (TEAL-29)
+
+MEXC documents no modify for a regular limit, so an amend cancels and then submits a
+replacement. Before anything is sent (the cancel, or a bracketed limit's inspection read),
+the replacement price is checked against the catalogue's `bidLimitPriceRate`/`askLimitPriceRate`
+([contract detail](https://mexcdevelop.github.io/apidocs/contract_v1_en/#get-the-contract-information)),
+whose breach MEXC refuses with 2003 "Overpriced to pay" or 2004 "Low-price for selling".
+MEXC does not name the band's reference price, so a buy is refused only above `(1 + bid rate)`
+times every live last, fair and index price, and a sell only below `(1 - ask rate)` times every
+one. The refusal is `NotSent`, with the order untouched. This applies to resizes too, because an
+order the market has moved away from would be refused when it is re-placed. Without a
+published rate or a live price nothing is guessed. Stops and plan orders are not checked.
+No live order capture backs this yet: the only team key had expired.
+
 ## Batch refusal fallback
 
 An explicit batch-access refusal can switch ordinary orders to individual

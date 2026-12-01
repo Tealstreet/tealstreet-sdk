@@ -1009,10 +1009,12 @@ impl Venue for MexcFutures {
             } => match serde_json::from_str::<Contract<'_>>(item) {
                 Ok(raw) => {
                     let unit = raw.vol_unit;
+                    let band = (raw.bid_limit_price_rate, raw.ask_limit_price_rate);
                     let symbol = compact(&raw.symbol);
                     match Self::market(raw) {
                         Ok(Some(m)) => {
                             self.volume_units.insert(m.symbol.clone(), unit);
+                            self.trading.price_limits.insert(m.symbol.clone(), band);
                             rows.push(m);
                         }
                         Ok(None) => {}
