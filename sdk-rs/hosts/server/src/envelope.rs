@@ -586,9 +586,12 @@ impl InitRefusalReasonClass {
         use safe_cex_engine::ErrorKind;
         match error_kind {
             Some(ErrorKind::AuthPermission) => Self::KeyRejectedIpOrPermissions,
-            // HyroTrader can return 10003 for a disabled challenge with unchanged
-            // valid credentials; its Bybit CLAUDE contract forbids that inference.
-            Some(ErrorKind::AuthInvalid) if venue == "hyrotrader" && venue_code == Some(10003) => {
+            // HyroTrader can return 10003 (or, on its private socket, no code) for a
+            // disabled challenge with unchanged valid credentials; its Bybit CLAUDE
+            // contract forbids that inference.
+            Some(ErrorKind::AuthInvalid)
+                if venue == "hyrotrader" && matches!(venue_code, Some(10003) | None) =>
+            {
                 Self::Unknown
             }
             Some(ErrorKind::AuthInvalid | ErrorKind::AuthExpired) => {
