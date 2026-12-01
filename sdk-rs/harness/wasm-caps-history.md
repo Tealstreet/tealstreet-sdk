@@ -2696,3 +2696,18 @@ their own growth.
 | --- | ---: | ---: | ---: |
 | combined | 18362094 | 18369536 | 18372608 |
 | binance | 2520520 | 2526208 | 2531328 |
+
+## 2026-12-01 — rule-17 reserve restored for combined and asterdex (from bot #3984)
+
+#3972's AsterDEX liquidation order type grows the asterdex family and the
+combined package on master `8557778a` (Rust SDK run 46756725008, which the
+wasm-caps bot used for #3984). The combined consumers job measures 18363173 B,
+and the sealed `wasm-family-asterdex` artifact measures 2469232 B. Rule 17 gives
+ceil((18363173 + 10 KiB) / 1 KiB) KiB = 18373632 and
+ceil((2469232 + 10 KiB) / 1 KiB) KiB = 2480128. Binance (2520520 B) and coinbase
+(2546659 B) measure the same as before, so their caps stay put.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18363173 | 18372608 | 18373632 |
+| asterdex | 2469232 | 2479104 | 2480128 |
