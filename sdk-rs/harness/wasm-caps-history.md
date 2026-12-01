@@ -2638,3 +2638,32 @@ lands alone and #3966 closes.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | phemex | 2332673 | 2336768 | 2343936 |
+
+## 2026-12-01 — #3946 Binance PERCENT_PRICE pre-check raises the binance and combined caps
+
+#3946 refuses a PM or Spot limit amend that would break PERCENT_PRICE before its cancel
+(TEAL-30), including Spot's unsigned reference-price read. At PR head `11c0b55b`, Rust SDK
+run 46657936583 fails `wasm family (binance)` (job 142680812785) with
+`venue wasm 2515563 exceeds 2508800 bytes`, and `replay combined consumers`
+(job 142680812971) with `combined wasm 18320336 exceeds 18311168 bytes`. Rule 17 gives
+ceil((measured + 10 KiB) / 1 KiB) KiB for each; every other family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| binance | 2515563 | 2508800 | 2526208 |
+| combined | 18320336 | 18311168 | 18330624 |
+
+Merged with master after #3923, whose 18317312-byte combined cap is below this
+raise; the combined cap stays at 18330624 pending the merged tree's measurement.
+
+## 2026-12-01 — #3946 merged with master raises the combined cap
+
+At #3946 head `8ed51ce0` (master merged in at `ec87181c`, carrying #3923), Rust SDK run
+46668712263 fails `replay combined consumers` (job 142718858732):
+`combined wasm 18331316 exceeds 18330624 bytes`. `wasm family (binance)` passes under
+its cap. Rule 17 gives ceil((18331316 + 10 KiB) / 1 KiB) KiB = 18341888; every family
+keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18331316 | 18330624 | 18341888 |
