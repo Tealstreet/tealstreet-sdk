@@ -3,6 +3,7 @@
 //! shares one client ID stem and cancelling its unfilled entry cancels them in the
 //! same command. The design follows OKX's and BingX's.
 use super::*;
+use std::collections::HashSet;
 
 /// Every link starts here. This venue refuses caller client IDs and sends none of
 /// its own otherwise, and Aster's generated IDs are 22 characters.
@@ -168,8 +169,10 @@ impl Linked {
 #[derive(Default)]
 pub(super) struct Cascade {
     entries: Vec<Linked>,
-    /// Native IDs this command cancels anyway.
+    /// Native IDs this command still has to cancel as the caller's own cancels.
     cancelling: Vec<String>,
+    /// Live legs whose proof is the caller's own queued cancel of them.
+    awaiting: Vec<(String, usize, OrderType)>,
     notes: Vec<String>,
 }
 
@@ -324,6 +327,17 @@ impl Cascade {
             self.entries[index].sent = true;
         }
     }
+    /// The caller's own cancel of `id` is issued: a leg read after this cancels
+    /// a still-live leg itself rather than waiting for it.
+    pub(super) fn sent_plain(&mut self, id: &str) {
+        self.cancelling.retain(|known| known != id);
+    }
+    /// The leg whose proof is the caller's own cancel of `id`, if any.
+    pub(super) fn awaited(&mut self, id: &str) -> Option<(usize, OrderType)> {
+        let index = self.awaiting.iter().position(|(known, ..)| known == id)?;
+        let (_, entry, kind) = self.awaiting.remove(index);
+        Some((entry, kind))
+    }
 
     /// Decides from the entry's proven row: only a cancel with zero fill reads its legs.
     fn decide(&mut self, index: usize, row: &Row, steps: &mut Vec<Planned>) -> Result<(), String> {
@@ -458,11 +472,17 @@ impl Cascade {
                     })(),
                 };
                 let entry = &mut self.entries[index];
+                if let Ok(Some(id)) = &live
+                    && let Some(owed) = entry.owed.iter_mut().find(|(owed, _)| *owed == kind)
+                {
+                    owed.1 = Some(id.clone());
+                }
                 match live {
-                    Ok(Some(id)) if !self.cancelling.contains(&id) => {
-                        if let Some(owed) = entry.owed.iter_mut().find(|(owed, _)| *owed == kind) {
-                            owed.1 = Some(id.clone());
-                        }
+                    // The caller's own queued cancel of it must prove it ended.
+                    Ok(Some(id)) if self.cancelling.contains(&id) => {
+                        self.awaiting.push((id, index, kind));
+                    }
+                    Ok(Some(id)) => {
                         steps.push(Planned {
                             method: Method::Delete,
                             endpoint: "order",
@@ -477,8 +497,7 @@ impl Cascade {
                             role: None,
                         });
                     }
-                    // Gone, or this command's own cancel of it reports it.
-                    Ok(_) => entry.settle_leg(kind),
+                    Ok(None) => entry.settle_leg(kind),
                     Err(reason) => {
                         let note = entry.leg_unknown(kind, None, &reason);
                         entry.settle_leg(kind);
@@ -565,7 +584,12 @@ pub(super) fn leg_ended(id: &str, body: &str) -> bool {
 }
 /// Unfilled entries whose client ID neither the store nor this client's memory
 /// knows, decided at admission: only their cancel reply can rule a link out.
-pub(super) fn unidentified(cx: &Cx<'_, Pending>, links: &Links, job: &Job) -> Vec<String> {
+pub(super) fn unidentified(
+    cx: &Cx<'_, Pending>,
+    links: &Links,
+    plain: &HashSet<String>,
+    job: &Job,
+) -> Vec<String> {
     job.steps
         .iter()
         .filter_map(|step| match &step.call {
@@ -577,12 +601,16 @@ pub(super) fn unidentified(cx: &Cx<'_, Pending>, links: &Links, job: &Job) -> Ve
             _ => None,
         })
         .filter(|id| {
-            cx.store.order(id).is_some_and(|order| {
-                matches!(order.kind, OrderType::Limit | OrderType::Market)
-                    && order.filled == 0.0
-                    && order.client_order_id.as_deref().is_none_or(str::is_empty)
-                    && links.get(id).is_none()
-            })
+            links.get(id).is_none()
+                && match cx.store.order(id) {
+                    Some(order) => {
+                        matches!(order.kind, OrderType::Limit | OrderType::Market)
+                            && order.filled == 0.0
+                            && order.client_order_id.as_deref().is_none_or(str::is_empty)
+                    }
+                    // Not in the store: unknown unless this client placed it plain.
+                    None => !plain.contains(*id),
+                }
         })
         .cloned()
         .collect()

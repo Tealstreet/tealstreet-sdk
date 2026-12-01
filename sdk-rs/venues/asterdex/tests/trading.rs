@@ -883,7 +883,12 @@ fn cancel_with_caller_symbol_works_before_reconciliation_and_for_external_orders
                 .url
                 .contains(&format!("symbol=BTCUSDT&orderId={id}&"))
         );
-        h.reply(cancel, r#"{"status":"CANCELED","executedQty":"0"}"#);
+        // Live Aster cancel replies carry the order's row with its clientOrderId; a reply
+        // that can't rule out a bracket link names possible legs (TEAL-181).
+        h.reply(
+            cancel,
+            &format!(r#"{{"orderId":{id},"status":"CANCELED","executedQty":"0","clientOrderId":"nY8xKfiVBYYj8btuDRYRQj"}}"#),
+        );
         assert!(h.result(command).is_ok());
         assert!(h.engine.store().order(id).is_none());
     }

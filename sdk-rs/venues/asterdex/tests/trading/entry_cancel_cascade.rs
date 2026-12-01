@@ -718,7 +718,10 @@ fn an_entry_with_no_known_client_id_needs_its_reply_to_rule_a_link_out() {
 
 #[test]
 fn an_entry_absent_from_the_store_needs_its_reply_to_rule_a_link_out() {
-    for body in ["{}".to_owned(), r#"{"orderId":100,"status":"CANCELED","executedQty":"0"}"#.to_owned()] {
+    for body in [
+        "{}".to_owned(),
+        r#"{"orderId":100,"status":"CANCELED","executedQty":"0"}"#.to_owned(),
+    ] {
         let mut h = Harness::new();
         h.command(Command::CancelOrdersWithSymbols {
             command: 2,
@@ -731,7 +734,10 @@ fn an_entry_absent_from_the_store_needs_its_reply_to_rule_a_link_out() {
         let cancel = h.take(Method::Delete);
         h.reply(cancel, &body);
         let message = h.failure(2);
-        assert!(message.contains("Entry 100 was cancelled"), "{body}: {message}");
+        assert!(
+            message.contains("Entry 100 was cancelled"),
+            "{body}: {message}"
+        );
         assert!(message.contains("may still be open"), "{body}: {message}");
     }
     // A plain order this client placed is known plain before the store sees it.
@@ -747,11 +753,18 @@ fn an_entry_absent_from_the_store_needs_its_reply_to_rule_a_link_out() {
 
 #[test]
 fn a_leg_the_caller_also_cancels_must_prove_it_ended() {
-    for body in ["{}".to_owned(), leg_row("101", 's', "NEW"), leg_row("999", 's', "CANCELED")] {
+    for body in [
+        "{}".to_owned(),
+        leg_row("101", 's', "NEW"),
+        leg_row("999", 's', "CANCELED"),
+    ] {
         let mut h = Harness::linked('s', 0.0);
         h.cancel(&["100", "101"]);
         let cancel = h.take(Method::Delete);
-        h.reply(cancel, &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"));
+        h.reply(
+            cancel,
+            &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+        );
         let read = h.expect_read();
         h.reply(read, &leg_row("101", 's', "NEW"));
         let own = h.take(Method::Delete);
@@ -772,7 +785,10 @@ fn a_leg_the_caller_also_cancels_must_prove_it_ended() {
     assert_eq!(query(&own, "orderId").as_deref(), Some("101"));
     h.reply(own, "{}");
     let cancel = h.take(Method::Delete);
-    h.reply(cancel, &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"));
+    h.reply(
+        cancel,
+        &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+    );
     h.cancels_leg('s', "101");
     h.no_order_calls();
     assert!(h.result(2).is_ok(), "{:?}", h.result(2));

@@ -137,8 +137,9 @@ each linked entry with no fill in the store the same command then:
 3. reads each leg the entry names by its linked `origClientOrderId` and cancels
    it only if Aster reports it `NEW` or `PARTIALLY_FILLED`, with the exact
    linked ID, the entry's symbol, the leg's order type, the opposite side, and
-   either `reduceOnly` or the entry's hedge position side, and this command
-   does not already cancel it. A leg Aster reports `FILLED`, `CANCELED`,
+   either `reduceOnly` or the entry's hedge position side. A leg this command
+   still has to cancel as one of the caller's own cancels is left to that
+   cancel, whose reply must then prove the leg ended. A leg Aster reports `FILLED`, `CANCELED`,
    `EXPIRED` or `REJECTED` is no longer open.
 
 The link comes from the entry's store row, or from this client's memory of the
@@ -160,7 +161,8 @@ or leg that "may still be open":
 - a lost read, or a lost or engine-sealed cancel, which keeps its Unknown
   outcome;
 - a cancel reply that reveals a link the store and memory never knew, or, for
-  an unfilled entry whose client ID neither knew, a successful reply that
+  an unfilled entry whose client ID neither knew (including an order absent
+  from the store that this client didn't place unlinked), a successful reply that
   doesn't rule a link out with the entry's own row carrying a plain client ID
   or a fill. Aster's rows always carry `clientOrderId`, so ordinary cancels are
   unaffected.

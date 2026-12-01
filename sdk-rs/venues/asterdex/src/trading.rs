@@ -21,7 +21,7 @@ use safe_cex_engine::{
     Command, CommandId, Cx, ErrorKind, Method, Outcome, Response, VenueError, num,
 };
 use serde::Deserialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 mod cascade;
 
@@ -417,6 +417,8 @@ pub struct TradingState {
     acknowledged: HashMap<String, String>,
     pub(crate) protections: HashMap<String, NativeProtection>,
     links: cascade::Links,
+    /// Acknowledged placements this client made unlinked, until the store sees them.
+    plain: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -689,7 +691,7 @@ impl AsterDex {
                     self.plan_cancel_refs(&orders).map(|mut job| {
                         job.error = error.map(not_sent);
                         cascade::attach(cx, &self.trading.links, &mut job);
-                        job.unidentified = cascade::unidentified(cx, &self.trading.links, &job);
+                        job.unidentified = cascade::unidentified(cx, &self.trading.links, &self.trading.plain, &job);
                         job
                     }),
                 )
@@ -698,7 +700,7 @@ impl AsterDex {
                 command,
                 self.plan_cancel_refs(&orders).map(|mut job| {
                     cascade::attach(cx, &self.trading.links, &mut job);
-                    job.unidentified = cascade::unidentified(cx, &self.trading.links, &job);
+                    job.unidentified = cascade::unidentified(cx, &self.trading.links, &self.trading.plain, &job);
                     job
                 }),
             ),
@@ -1051,6 +1053,10 @@ impl AsterDex {
         self.trading.acknowledged.retain(|id, _| {
             cx.store.order(id).is_none() && !self.account.terminal.contains_key(id)
         });
+        let acknowledged = &self.trading.acknowledged;
+        self.trading
+            .plain
+            .retain(|id| acknowledged.contains_key(id));
     }
     fn advance_trade(&mut self, cx: &mut Cx<'_, Pending>, id: CommandId) {
         let Some(job) = self.trading.jobs.get_mut(&id) else {
@@ -1081,14 +1087,22 @@ impl AsterDex {
                 );
                 let _ = cx.present_plan_failure(&plan, words);
             }
-            if let (
-                Call::Cancel {
-                    link: Some(link), ..
-                },
-                Some(cascade),
-            ) = (&step.call, &mut job.cascade)
-            {
-                cascade.sent(*link);
+            match (&step.call, &mut job.cascade) {
+                (
+                    Call::Cancel {
+                        link: Some(link), ..
+                    },
+                    Some(cascade),
+                ) => cascade.sent(*link),
+                (
+                    Call::Cancel {
+                        id,
+                        filled_at_amend: None,
+                        link: None,
+                    },
+                    Some(cascade),
+                ) => cascade.sent_plain(id),
+                _ => {}
             }
             // A cascade's reads and leg cancels add no `elements` rows.
             let cascade_step = matches!(
@@ -1308,8 +1322,11 @@ impl AsterDex {
                     if let Some(side) = position_side {
                         self.record_order_position_side(&id, side);
                     }
-                    if let Some((client, side)) = &entry_link {
-                        self.trading.links.remember(&id, client, *side);
+                    match &entry_link {
+                        Some((client, side)) => self.trading.links.remember(&id, client, *side),
+                        None => {
+                            self.trading.plain.insert(id.clone());
+                        }
                     }
                     placed = Some(id);
                     self.account.order_revision = self.account.order_revision.wrapping_add(1);
@@ -1617,6 +1634,12 @@ impl AsterDex {
                 .is_some_and(|e| e.outcome != Some(Outcome::NotSent));
         if let Some(job) = self.trading.jobs.get_mut(&command) {
             let mut follow = Vec::new();
+            // A cascade leg's cancel, or the caller's own cancel of a leg the cascade found live.
+            let leg = match (cancel_link, job.cascade.as_mut()) {
+                (Some(cascade::Link::Leg(index, kind)), _) => Some((index, kind)),
+                (None, Some(cascade)) => cancel_id.as_deref().and_then(|id| cascade.awaited(id)),
+                _ => None,
+            };
             match (cancel_link, job.cascade.as_mut()) {
                 (Some(cascade::Link::Entry(index)), Some(cascade)) => match &outcome {
                     Ok(()) => follow = cascade.after_entry_cancel(index, reply_body),
@@ -1626,7 +1649,7 @@ impl AsterDex {
                     // An unproven cancel stays unconfirmed and is named at the end.
                     Err(_) => {}
                 },
-                (Some(cascade::Link::Leg(index, kind)), Some(cascade)) => {
+                (_, Some(cascade)) if let Some((index, kind)) = leg => {
                     let ended = cancel_id
                         .as_deref()
                         .zip(reply_body)
