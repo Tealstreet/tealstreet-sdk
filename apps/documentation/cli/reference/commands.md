@@ -427,6 +427,10 @@ On **Bybit and BloFin** the mode applies to the whole account, and the
 confirmation says so. BloFin accepts the switch while positions are open, but
 a symbol with an open position keeps its old mode until that position closes.
 The CLI warns when that can happen. Check a symbol with `marginmode SYMBOL`.
+Lighter's switch applies to one market.
+
+`marginmode` is standalone-only for now. In the web CLI, switch margin mode
+with the position's margin selector instead.
 
 Source: `MarginModeCommand.ts`.
 

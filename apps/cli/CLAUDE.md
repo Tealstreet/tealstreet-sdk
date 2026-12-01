@@ -553,7 +553,9 @@ yarn logs          # Tail ~/.tealstreet/cli.log
   `marginTypes` is checked locally. Whether an open position or order blocks the switch
   is the venue's rule, surfaced from the engine error, so don't restate per-venue lists in
   cli-core. BloFin is the exception that accepts and then leaves open-position symbols on
-  their old mode, which is why account-wide venues get a warning.
+  their old mode, so it alone gets a warning. The account-wide label is a local set
+  (Bybit, BloFin), because metadata `marginTypeIsGlobal` is also true for per-market Lighter.
+  There is no Rust `exec` handler, so the web CLI cannot run it yet (`web-cli.md`).
 - **One scroll region, two surfaces, both at the BOTTOM.** A terminal has a
   single DECSTBM scroll region. The alert bar (`status-line.ts`) and the
   footer (`footer.ts`) MUST NOT each call `ESC[...r` directly — they'd

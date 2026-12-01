@@ -27,7 +27,7 @@ Every command in the web CLI runs in one of three places:
 | Tier                   | Where                  | Commands                                                                                                                                                                                                                                                                                                                                                               |
 | ---------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Local registry         | Main thread            | `set`, `sets`, `track`, `untrack`, `unset`, `print`, `vars`, `alias`, `unalias`, `whitelist`, `unwhitelist`, `fatfinger`, `unfatfinger`, `simulation`, `sim`, `dry-run`, `history`, `wait`                                                                                                                                                                             |
-| Worker (`safe-cex`)    | WebWorker              | Every trading command: `buy`, `sell`, `close`, `cancel`, `chase`, `twap`, `scale`, `swarm`, `nuke`, `stop`, `bump`, `move`, `chasers`, `tasks`, `kill`, `chart`, `position`, `positions`, `orders`, `margin`, `balance`, `bal`, `spot`, `last-price`, `mark-price`, `index-price`, `leverage`, `marginmode`, `max`, `markets`, `echo`, `say`, `clear`, `cls`, `status`, `connection` |
+| Worker (`safe-cex`)    | WebWorker              | Every trading command: `buy`, `sell`, `close`, `cancel`, `chase`, `twap`, `scale`, `swarm`, `nuke`, `stop`, `bump`, `move`, `chasers`, `tasks`, `kill`, `chart`, `position`, `positions`, `orders`, `margin`, `balance`, `bal`, `spot`, `last-price`, `mark-price`, `index-price`, `leverage`, `max`, `markets`, `echo`, `say`, `clear`, `cls`, `status`, `connection` |
 | Listener (when paired) | Standalone CLI process | Anything you forward via the `listener` target (see [Pairing](../operations/pairing.md))                                                                                                                                                                                                                                                                               |
 
 Source: `LOCAL_REGISTRY_COMMANDS` in `apps/web/src/components/cli/CLI.tsx`.
@@ -56,6 +56,7 @@ that exist only in the standalone binary.
 | `logs` / `clearlogs`        | Filesystem-backed log file                          |
 | `record *`                  | SQLite-backed market data recorder                  |
 | `when`                      | Needs a session that stays open to fire later       |
+| `marginmode` / `mmode`      | No web-worker command yet; use the margin selector  |
 
 Top-level binary subcommands (`tealstreet account add`, `tealstreet exec`,
 `tealstreet record`, `tealstreet tasks`, etc.) are by definition

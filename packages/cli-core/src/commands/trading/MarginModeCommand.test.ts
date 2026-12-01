@@ -166,6 +166,22 @@ describe('MarginModeCommand', () => {
       expect(adapter.printWarning).toHaveBeenCalledWith(expect.stringMatching(/may keep their previous margin mode/));
     });
 
+    it('does not call Lighter account-wide: its switch is per-market', async () => {
+      const adapter = makeAdapter();
+      await cmd.execute(ctx(['marginmode', 'isolated'], makeExchange({ name: 'lighter' }), adapter));
+      expect(adapter.printSuccess).toHaveBeenCalledWith('BTCUSDT margin mode set to isolated');
+    });
+
+    it('names Bybit account-wide without the BloFin open-position warning', async () => {
+      const adapter = makeAdapter();
+      const ex = makeExchange({ name: 'bybit', positions: [pos({ symbol: 'ETHUSDT' })] });
+      await cmd.execute(ctx(['marginmode', 'cross'], ex, adapter));
+      expect(adapter.printSuccess).toHaveBeenCalledWith(
+        'BTCUSDT margin mode set to cross (Bybit applies it account-wide)',
+      );
+      expect(adapter.printWarning).not.toHaveBeenCalled();
+    });
+
     it('does not warn on a per-symbol venue', async () => {
       const adapter = makeAdapter();
       await cmd.execute(

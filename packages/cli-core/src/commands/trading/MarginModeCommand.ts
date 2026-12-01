@@ -5,6 +5,11 @@ import { CommandCategory, type CommandContext, type CommandResult } from '../Com
 
 const MODES: Record<string, MarginType> = { cross: MarginType.Cross, isolated: MarginType.Isolated };
 
+// Engines whose SetMarginType changes the whole account (bybit `apply_margin_mode`,
+// blofin `account_margin_type`). Metadata `marginTypeIsGlobal` also covers Lighter,
+// whose switch is per-market, so it cannot answer this.
+const ACCOUNT_WIDE_MARGIN_VENUES = new Set(['bybit', 'bybitdemo', 'bybitinverse', 'blofin']);
+
 // An unknown venue id has no metadata; the venue itself is then the authority.
 const metadataFor = (name: string) => {
   try {
@@ -73,13 +78,13 @@ export class MarginModeCommand extends TradingBaseCommand {
     } catch (e) {
       return this.error(`Failed to switch ${symbol} to ${mode} margin: ${(e as Error).message}`);
     }
-    const accountWide = metadata?.marginTypeIsGlobal === true;
-    const scope = accountWide ? ` (${metadata.prettyName} applies it account-wide)` : '';
+    const venue = metadata?.prettyName ?? exchange.name;
+    const scope = ACCOUNT_WIDE_MARGIN_VENUES.has(exchange.name) ? ` (${venue} applies it account-wide)` : '';
     this.printSuccess(ctx, `${symbol} margin mode set to ${mode}${scope}`);
     // BloFin accepts the switch but leaves symbols with open positions on their old mode.
     const store = exchange.store;
     const busy = (store?.positions ?? []).some((p) => p.contracts !== 0) || (store?.orders ?? []).length > 0;
-    if (accountWide && busy) {
+    if (exchange.name === 'blofin' && busy) {
       this.printWarning(
         ctx,
         'Open positions or orders: symbols with an open position may keep their previous margin mode until it is closed. Check with marginmode SYMBOL.',
