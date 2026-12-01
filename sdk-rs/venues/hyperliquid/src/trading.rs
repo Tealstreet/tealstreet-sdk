@@ -111,6 +111,9 @@ struct Job {
     replacement: Option<String>,
     amend_source: Option<String>,
     amend_filled: bool,
+    /// The amend's cancel found its order already terminal: filled or cancelled, HL
+    /// cannot say which, so a failed replacement must claim neither.
+    cancel_missed: bool,
     /// The total the caller asked for, which the fresh read turns into what is left.
     amend_total: Option<f64>,
     /// The read that sizes this amend has been issued.
@@ -734,6 +737,7 @@ impl Hyperliquid {
                 amend_read: false,
                 amend_mark_read: false,
                 amend_filled: false,
+                cancel_missed: false,
                 builder_checked: false,
                 amend_builder: None,
                 effective: false,
@@ -1455,7 +1459,11 @@ impl Hyperliquid {
                     };
                     (
                         "cancel".into(),
-                        (0..count).map(|_| Status::Text("success".into())).collect(),
+                        (0..count)
+                            .map(|_| Status::Error {
+                                error: e.message.clone(),
+                            })
+                            .collect(),
                     )
                 } else {
                     if let Err(error) = self.report_trade_failure(cx, &request, &e, None) {
@@ -1694,8 +1702,8 @@ impl Hyperliquid {
             }
             Effect::Cancel(orders) => {
                 for (o, status) in orders.into_iter().zip(statuses) {
-                    if let Status::Error { error } = status
-                        && !(idempotent_cancel && only_terminal_cancel(&error))
+                    if let Status::Error { error } = &status
+                        && !(idempotent_cancel && only_terminal_cancel(error))
                     {
                         cx.store.update_order(&o.id, |live| {
                             if live.status == OrderStatus::Canceling {
@@ -1703,6 +1711,11 @@ impl Hyperliquid {
                             }
                         });
                         continue;
+                    }
+                    if matches!(status, Status::Error { .. })
+                        && let Some(job) = self.trading.active.as_mut()
+                    {
+                        job.cancel_missed = true;
                     }
                     self.acknowledge_order_write(cx, &o.symbol);
                     self.account.suppressed.insert(o.id.clone(), cx.now);
@@ -1871,16 +1884,24 @@ impl Hyperliquid {
                     && job.ids.is_empty()
                     && let Some((symbol, side, kind)) = &job.replacing_stop
                 {
-                    job.stop_note = Some(safe_cex_engine::error::stop_gone_text(
-                        symbol, *side, *kind, unknown,
-                    ));
+                    let text = if job.cancel_missed {
+                        safe_cex_engine::error::stop_closed_text
+                    } else {
+                        safe_cex_engine::error::stop_gone_text
+                    };
+                    job.stop_note = Some(text(symbol, *side, *kind, unknown));
                 }
                 if job.effective
                     && job.ids.is_empty()
                     && !job.amend_filled
                     && let Some(symbol) = &job.replacing_order
                 {
-                    job.stop_note = Some(safe_cex_engine::error::order_gone_text(symbol, unknown));
+                    let text = if job.cancel_missed {
+                        safe_cex_engine::error::order_closed_text
+                    } else {
+                        safe_cex_engine::error::order_gone_text
+                    };
+                    job.stop_note = Some(text(symbol, unknown));
                 }
                 if (job.effective || !job.ids.is_empty())
                     && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))

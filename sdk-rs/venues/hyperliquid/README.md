@@ -20,6 +20,13 @@ native modify (TEALSTREET-NEXT-EKA). The failure then has no top-level outcome:
 its journal holds the applied cancel and the `notSent` replacement, and nothing
 is fenced. A native modify's lost order reports Unknown instead.
 
+A cancel answered "Order was never placed, already canceled, or filled" still
+continues to the replacement unfenced (TEAL-58), but HL cannot say whether the
+order filled. The amend's cancel row is `notSent` (rejected, HL's text), never an
+applied cancel; a plain cancel's row stays `applied`, which TWAP and the chaser read
+as gone. A failed replacement says the original "was already closed (filled or
+cancelled)", not "was cancelled" (or, for a sized stop, "was removed").
+
 Protective put-back kept per Sam's decision, SPLIT_PLAN_INVARIANT.md exception 2
 (doc #3355). After a definite full-position replacement refusal, master's existing
 policy attempts the captured original protection once with a fresh identity.
