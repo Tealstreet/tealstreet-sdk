@@ -1014,18 +1014,41 @@ async fn a_debounced_burst_carries_one_push_token_per_fill() {
     assert_eq!(tokens_of(&sent[0]), expected);
 }
 
-/// Two equal partials of one order are two fills: the token appears twice.
+/// A fill without its own execution id can share its token with another partial of
+/// the same order, so any such fill in a burst withholds every token (Codex review).
 #[tokio::test(start_paused = true)]
-async fn equal_partials_list_their_token_twice() {
+async fn a_fill_without_an_execution_id_withholds_the_bursts_tokens() {
+    for id in [None, Some("order-2".to_string())] {
+        let (tap, notifier) = tap(true, false);
+        let loose = Fill {
+            id,
+            ..fill("order-2", 0.5)
+        };
+        tap.record_fills(&[fill("order-2", 0.1), loose], &store(Vec::new()));
+        tap.flush_fills(&store(Vec::new()), true);
+        let queued = sent(&notifier);
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].get("fillTokens").is_none(), "{}", queued[0]);
+    }
+}
+
+/// Two partials with distinct execution ids but equal size and price are two tokens.
+#[tokio::test(start_paused = true)]
+async fn equal_partials_with_execution_ids_list_two_tokens() {
     let (tap, notifier) = tap(true, false);
-    let partial = Fill {
-        id: None,
+    let first = Fill {
+        id: Some("exec-a".into()),
         ..fill("order-2", 0.5)
     };
-    tap.record_fills(&[partial.clone(), partial.clone()], &store(Vec::new()));
+    let second = Fill {
+        id: Some("exec-b".into()),
+        ..first.clone()
+    };
+    tap.record_fills(&[first.clone(), second.clone()], &store(Vec::new()));
     tap.flush_fills(&store(Vec::new()), true);
-    let token = crate::host_notify::fill_push_token("auth0|u1", &partial);
-    assert_eq!(tokens_of(&sent(&notifier)[0]), vec![token.clone(), token]);
+    let tokens = tokens_of(&sent(&notifier)[0]);
+    assert_eq!(tokens.len(), 2);
+    assert_ne!(tokens[0], tokens[1]);
 }
 
 /// Past the cap a push lists no tokens, so the phone always shows it.

@@ -110,7 +110,8 @@ struct PendingFill {
     /// The row's identities (client order id, parent), kept for the placement
     /// claim after the venue may have removed a filled row.
     identities: Identities,
-    /// TEAL-160: each merged fill's push token, in order; `None` once past the cap.
+    /// TEAL-160: each merged fill's push token, in order; `None` once past the cap
+    /// or once a fill without its own execution id merged in.
     tokens: Option<Vec<String>>,
     due: Instant,
 }
@@ -308,8 +309,11 @@ impl Tap {
                     tokens: Some(Vec::new()),
                     due,
                 });
+            // Without its own execution id a fill's token can repeat (equal partials of one
+            // order), so a burst holding one sends none and its push always shows.
+            let executed = fill.id.as_deref().is_some_and(|id| id != fill.order_id);
             if let Some(tokens) = &mut entry.tokens {
-                if tokens.len() < crate::host_notify::MAX_FILL_TOKENS {
+                if executed && tokens.len() < crate::host_notify::MAX_FILL_TOKENS {
                     tokens.push(crate::host_notify::fill_push_token(
                         &self.notify.scope.user,
                         fill,

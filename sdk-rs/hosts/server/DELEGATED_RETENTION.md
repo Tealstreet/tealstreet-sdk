@@ -152,8 +152,9 @@ never from a snapshot or a rejoin replay:
   opaque hash; order ids, prices and sizes stay on the box.
   **Each fill lists its push tokens (TEAL-160).** `fillTokens` holds one
   `host_notify::fill_push_token` per fill the debounced notification covers, in
-  order, duplicates kept, at most `MAX_FILL_TOKENS` (16; a longer burst sends
-  none). A token is the first 16 bytes of a domain-separated SHA-256 of the
+  order, at most `MAX_FILL_TOKENS` (16; a longer burst sends none). A burst
+  holding a fill without its own execution id (none, or the order id) sends
+  none either: equal partials of one order would share a token. A token is the first 16 bytes of a domain-separated SHA-256 of the
   Auth0 subject and the fill exactly as its flush frame carries it (symbol,
   order id, event id, side, f64 price and amount bits), so the user's phone
   derives the same token from the fill it decoded and hides the push only when
