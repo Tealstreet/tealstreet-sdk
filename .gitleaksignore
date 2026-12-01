@@ -173,3 +173,7 @@ e58c09fb7eb25c7fe1fee848d0ece2bdef59e52c:sdk-rs/hosts/server/tests/coinbase_jwt_
 9fa19b50805eebdd818be12b825ab957fd1135b0:sdk-rs/hosts/server/tests/fixtures/delegated-wallet-handover.json:generic-api-key:9
 9fa19b50805eebdd818be12b825ab957fd1135b0:sdk-rs/hosts/server/tests/fixtures/delegated-wallet-handover.json:generic-api-key:19
 9fa19b50805eebdd818be12b825ab957fd1135b0:sdk-rs/hosts/server/tests/fixtures/delegated-wallet-handover.json:generic-api-key:21
+
+# AGT-321 CLI key-display test: a synthetic repeated-hex private key, never an account.
+# The current fixture assembles it at runtime; exact historical hit only.
+c44e61aed8c8bda84ea78e03d9356e9dc5562b2d:apps/cli/src/account-key-display.test.ts:generic-api-key:8

@@ -117,7 +117,9 @@ describe('BinanceInverseExchange', () => {
         positionMode: PositionMode.OneWay,
         notional: 10_000,
         contracts: 0.2,
-        unrealizedPnl: 0.004,
+        // AGT-391: 0.004 BTC valued at the row's sizing price, 10_000 USD / 0.2 BTC.
+        unrealizedPnl: 200,
+        extra: { unrealizedPnlNative: 0.004 },
         marginType: MarginType.Cross,
       }),
     );
@@ -246,7 +248,8 @@ describe('BinanceInverseExchange', () => {
         id: 'BTCUSD_PERP',
         contracts: 0.2,
         notional: 10_000,
-        unrealizedPnl: 0.002,
+        unrealizedPnl: 100,
+        extra: expect.objectContaining({ unrealizedPnlNative: 0.002 }),
         info: expect.objectContaining({ contractsNative: 100 }),
       }),
     );

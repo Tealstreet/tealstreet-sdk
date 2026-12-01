@@ -235,3 +235,45 @@ test('history kind, native code and closed cause survive the command promise', a
     return true;
   });
 });
+
+// TEALSTREET-NEXT-E95: OKX answers a timed-out candle read with [] after an attributed
+// "Request timed out"; the host re-reported it at error level and callers saw an answered read.
+test('a soft-shape read timeout settles [] tagged as a timeout and logs only its warning', async () => {
+  const r = rig(({ command }) => [diagnostic(command, 'Request timed out'), done(command, { result: '[]' })]);
+  const result = await r.host.command({ op: 'fetchCandles' });
+  assert.deepEqual(result, []);
+  assert.deepEqual(result.commandError, { message: 'Request timed out', kind: 'timeout' });
+  assert.deepEqual(r.logs, [{ level: 'warning', message: 'Request timed out' }]);
+});
+
+// TEALSTREET-NEXT-ECC/EK6: binance and bitget candle reads answer [] after a request that never
+// reached the venue (a tunnel drop, an offline device); that is the same transient as a timeout.
+test('a soft-shape read transport failure settles [] tagged as a network failure and logs only its warning', async () => {
+  for (const cause of ['disconnect', 'direct-fetch', 'timeout']) {
+    const message = `HTTP transport request failed (cause: ${cause})`;
+    const r = rig(({ command }) => [diagnostic(command, message), done(command, { result: '[]' })]);
+    const result = await r.host.command({ op: 'fetchCandles' });
+    assert.deepEqual(result, []);
+    assert.deepEqual(result.commandError, { message, kind: 'network' });
+    assert.deepEqual(r.logs, [{ level: 'warning', message }]);
+  }
+});
+
+// Review of #3922: only a request that never got an answer is transient. A response that failed
+// to decode, a tunnel-reported error, an unclassified throw or a cancelled request keeps its error.
+test('a soft-shape read transport failure that was answered or unclassified keeps its error report', async () => {
+  for (const cause of ['response-decode', 'tunnel', 'unknown', 'aborted', 'disposed']) {
+    const message = `HTTP transport request failed (cause: ${cause})`;
+    const r = rig(({ command }) => [diagnostic(command, message), done(command, { result: '[]' })]);
+    const result = await r.host.command({ op: 'fetchCandles' });
+    assert.deepEqual(result.commandError, { message }, cause);
+    assert.deepEqual(r.logs, [{ level: 'warning', message }, { level: 'error', message }], cause);
+  }
+});
+
+test('a soft-shape read that failed for another reason keeps its error report, untagged as a timeout', async () => {
+  const r = rig(({ command }) => [diagnostic(command, 'HTTP 502'), done(command, { result: '[]' })]);
+  const result = await r.host.command({ op: 'fetchCandles' });
+  assert.deepEqual(result.commandError, { message: 'HTTP 502' });
+  assert.deepEqual(r.logs, [{ level: 'warning', message: 'HTTP 502' }, { level: 'error', message: 'HTTP 502' }]);
+});

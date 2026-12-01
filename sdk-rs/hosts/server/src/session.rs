@@ -22,6 +22,7 @@ mod order_actions;
 mod order_frames;
 mod settings;
 use history_completeness::HistoryCompleteness;
+pub(crate) use order_frames::strip_roles;
 
 #[cfg(test)]
 mod history_completeness_tests;
@@ -635,6 +636,8 @@ impl Session {
                         )
                     } else if refusal.unavailable {
                         envelope::init_proof_unavailable(&completed.account_name)
+                    } else if refusal.released {
+                        envelope::delegated_released(&completed.account_name)
                     } else {
                         match refusal.transition {
                             Some(reason) => envelope::init_mode_transition_refused(
@@ -694,6 +697,13 @@ impl Session {
             self.handovers
                 .refusal_context(&init.account_name, &init.exchange_name)
         });
+        if delegated && self.registry.delegated_barred(self.user(), &init) {
+            self.handovers.forget(&init.account_name);
+            self.drop_early(&init.account_name, "delegated registration was released");
+            self.handover_out(&init.account_name)
+                .send(envelope::delegated_released(&init.account_name));
+            return;
+        }
         let mut signing_mode_reason = None;
         // An unready COSIGNED venue keeps its typed proof-unavailable refusal below,
         // even when its init also lacks canonical identity facts.
@@ -1639,7 +1649,9 @@ impl Session {
         // #3535: passphrase normalization is safe only because this snapshot path
         // reuses the proved account/provider and never installs or forwards init credentials.
         let snapshot_only = self.joined.get(&init.account_name).is_some_and(|joined| {
-            joined.admitted_mode == requested_mode
+            // An explicit release must prove possession and reach `release_delegated`.
+            !(init.release_delegated == Some(true) && joined.account.delegated().is_some())
+                && joined.admitted_mode == requested_mode
                 && joined.account.matches_init(self.user(), &init)
                 && (joined.account.fingerprint == fingerprint
                     || joined.account.delegated().is_some()
@@ -1804,7 +1816,12 @@ impl Session {
         match self.client(&account, out.clone(), interval).await {
             Ok(client) => {
                 if let Some(algos) = &account.algos {
-                    let _ = algos.send(crate::algos::AlgoInput::Joined);
+                    let _ = algos.send(crate::algos::AlgoInput::Joined {
+                        socket: self.socket,
+                        device: out.instance_id().map(Arc::from),
+                        outbox: out.outbox(),
+                        delivery: out.delivery(),
+                    });
                 }
                 self.joined.insert(
                     name.clone(),
@@ -3846,6 +3863,7 @@ pub fn unauthenticated_init_refusal(init: &InitPayload) -> Option<&'static str> 
         init.enable_spot_markets.is_some(),
         init.enable_inverse_markets.is_some(),
         init.enable_option_markets.is_some(),
+        init.okx_broker_id.is_some(),
     ];
     present
         .contains(&true)
@@ -5323,10 +5341,26 @@ mod tests {
                 );
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
-                // Delivered and answered by a later frame: nothing to replay.
+                // Socket 7 as `http.rs` serves it: a numbered queue, proved by its Pongs.
+                let (tab, mut tab_sent, _) = Out::channel(64);
+                crate::accounts::tests::hold_live(&account, 7, tab.outbox());
+                account
+                    .algos
+                    .as_ref()
+                    .unwrap()
+                    .send(crate::algos::AlgoInput::Joined {
+                        socket: 7,
+                        device: None,
+                        outbox: tab.outbox(),
+                        delivery: tab.delivery(),
+                    })
+                    .unwrap();
+                let pong = |delivery: &crate::out::Delivery| delivery.ponged(&delivery.ping());
+                // Delivered and answered by a Pong to a later Ping: nothing to replay.
                 refuse(&account);
                 settle().await;
-                link.heard(7);
+                while tab_sent.try_recv().is_ok() {}
+                pong(&tab.delivery());
                 // Into a dead socket that still looks live, then parked: both unheard.
                 refuse(&account);
                 settle().await;
@@ -5370,14 +5404,43 @@ mod tests {
                     "shown even with the reconnect still settling: {errors:?}"
                 );
 
-                // Once a frame shows this socket got them, a re-join has nothing to say.
-                session.heard();
+                // Once a Pong shows this socket got them, a same-socket re-join has nothing
+                // to say. Socket 7 left with no instanceId, so another bare socket still
+                // gets a duplicate: bare clients cannot be told apart.
+                pong(&session.out.delivery());
+                let other = Arc::new(Mutex::new(Vec::<String>::new()));
+                let record = other.clone();
+                account
+                    .algos
+                    .as_ref()
+                    .unwrap()
+                    .send(crate::algos::AlgoInput::Joined {
+                        socket: 99,
+                        device: None,
+                        outbox: Arc::new(move |frame| {
+                            record.lock().unwrap().push(frame);
+                            true
+                        }),
+                        delivery: Default::default(),
+                    })
+                    .unwrap();
+                settle().await;
+                assert_eq!(
+                    other.lock().unwrap().len(),
+                    2,
+                    "the two kept errors, again: {other:?}"
+                );
                 let joined = || {
                     account
                         .algos
                         .as_ref()
                         .unwrap()
-                        .send(crate::algos::AlgoInput::Joined)
+                        .send(crate::algos::AlgoInput::Joined {
+                            socket: session.socket,
+                            device: None,
+                            outbox: session.out.outbox(),
+                            delivery: session.out.delivery(),
+                        })
                         .unwrap();
                 };
                 joined();
@@ -5388,8 +5451,8 @@ mod tests {
                 // An error answered on this socket stays answered on a same-socket re-join.
                 refuse(&account);
                 settle().await;
-                session.heard();
                 while sent.try_recv().is_ok() {}
+                pong(&session.out.delivery());
                 joined();
                 settle().await;
                 while let Ok(frame) = sent.try_recv() {
@@ -5686,7 +5749,14 @@ mod tests {
                         .count()
                 };
                 assert_eq!(errors(), 1, "the new error went straight to the new socket");
-                algos.send(crate::algos::AlgoInput::Joined).unwrap();
+                algos
+                    .send(crate::algos::AlgoInput::Joined {
+                        socket: 8,
+                        device: None,
+                        outbox: outbox.clone(),
+                        delivery: Default::default(),
+                    })
+                    .unwrap();
                 settle().await;
                 assert_eq!(
                     errors(),
@@ -6777,6 +6847,10 @@ mod tests {
             },
             InitPayload {
                 enable_option_markets: Some(true),
+                ..public_init()
+            },
+            InitPayload {
+                okx_broker_id: Some("9ab882ede824SUDE".into()),
                 ..public_init()
             },
         ] {

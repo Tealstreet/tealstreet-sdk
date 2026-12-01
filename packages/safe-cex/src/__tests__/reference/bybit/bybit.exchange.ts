@@ -88,6 +88,7 @@ import { isUnknownOutcome } from '../../../utils/unknownSendOutcome';
 import { virtualClock } from '../../../utils/virtualClock';
 import { applyReferenceFixture } from '../../cutover/referenceFixture';
 import { compareClosedPnlTimes } from '../closed-pnl-sort';
+import { inverseUnrealizedPnlInQuote } from '../inverseUnrealizedPnl';
 import {
   REDUCE_ONLY_LEGS_REFUSAL,
   refusesReduceOnlyLegs,
@@ -3752,18 +3753,20 @@ export class BybitExchange extends BaseExchange {
           ? PositionSide.Short
           : POSITION_SIDE[p.side] || PositionSide.Long;
 
-    let unrealizedPnl = parseFloat(v(p, 'unrealisedPnl') || 0);
+    const reportedUnrealizedPnl = parseFloat(v(p, 'unrealisedPnl') || 0);
+    let unrealizedPnl = reportedUnrealizedPnl;
     const market = this.store.marketsBySymbol[p.symbol];
     const contractsNative = contracts;
     let notional = parseFloat(v(p, 'positionValue') || 0);
     const inverse = isBybitInverseSymbol(p.symbol);
     if (inverse) {
-      // `size` is USD contracts. `contracts` is the coin amount at the mark, and `unrealizedPnl` stays in the coin,
-      // both as on `bybitinverse`.
+      // `size` is USD contracts. `contracts` is the coin amount at the mark, and the coin PnL is published at its
+      // quote value with the coin amount native, both as on `bybitinverse`.
       const ticker = this.store.tickersBySymbol[p.symbol];
       const referencePrice = ticker?.mark || parseFloat(v(p, 'markPrice') || 0) || ticker?.last || entryPrice;
       if (referencePrice > 0) contracts = Math.round((contractsNative / referencePrice) * 1e8) / 1e8;
       notional = contractsNative;
+      unrealizedPnl = inverseUnrealizedPnlInQuote(reportedUnrealizedPnl, notional, contracts, ticker?.mark);
     } else if (!p.symbol.endsWith('USDT')) {
       const ticker = this.store.tickersBySymbol[p.symbol];
       if (market && market.quote === 'USDC' && ticker) {
@@ -3799,7 +3802,7 @@ export class BybitExchange extends BaseExchange {
       marginType,
       extra: {
         contractsNative,
-        ...(inverse ? { unrealizedPnlNative: unrealizedPnl } : {}),
+        ...(inverse ? { unrealizedPnlNative: reportedUnrealizedPnl } : {}),
       },
       info: p,
       lastUpdate: virtualClock.getCurrentTimeMs(),

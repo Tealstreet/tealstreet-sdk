@@ -1073,3 +1073,48 @@ fn coin_m_zero_price_trailing_put_back_uses_its_native_parameters() {
         assert_eq!(param(&put_back.url, "activationPrice"), None);
     }
 }
+
+/// A placement acknowledged before its row arrives: a cancel by id waits for the row
+/// (`placement_acks`), while an algo's own cancel naming the symbol goes at once by a
+/// stand-in, planned exactly as the row would plan it (AGT-394).
+#[test]
+fn an_own_named_cancel_skips_the_placement_ack_hold() {
+    for named in [false, true] {
+        let mut h = ready(Variant::Spot);
+        place(
+            &mut h,
+            vec![order(Variant::Spot, r#""clientOrderId":"chase_1""#)],
+        );
+        let r = h.take("/api/v3/order");
+        h.reply(r.id, 200, "", r#"{"orderId":123}"#);
+        assert_eq!(h.result(77).unwrap().as_ref().unwrap(), r#"["chase_1"]"#);
+        assert!(h.engine.store().order("chase_1").is_none());
+        h.event(Event::Command(if named {
+            Command::CancelOrdersWithSymbols {
+                command: 78,
+                orders: vec![safe_cex_engine::model::CancelOrderRef {
+                    id: "chase_1".into(),
+                    symbol: "BTCUSDT".into(),
+                }],
+                own_orders: true,
+            }
+        } else {
+            Command::CancelOrders {
+                command: 78,
+                ids: vec!["chase_1".into()],
+            }
+        }));
+        assert_eq!(h.has_request("/api/v3/order"), named, "named={named}");
+        assert!(h.result(78).is_none(), "named={named}: {:?}", h.result(78));
+        if named {
+            let cancel = h.take("/api/v3/order");
+            assert!(
+                cancel.url.contains("origClientOrderId=chase_1"),
+                "{}",
+                cancel.url
+            );
+            h.reply(cancel.id, 200, "", r#"{"symbol":"BTCUSDT","orderId":123,"clientOrderId":"cancel-request","origClientOrderId":"chase_1","origQty":"2","executedQty":"0","status":"CANCELED"}"#);
+            assert!(h.result(78).unwrap().is_ok(), "{:?}", h.result(78));
+        }
+    }
+}

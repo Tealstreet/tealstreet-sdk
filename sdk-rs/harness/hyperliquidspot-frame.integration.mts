@@ -27,9 +27,21 @@ function rig({ nativePurr = false, mismatchedStatusCoin = false } = {}) {
     assert(new URL(request.url).pathname === '/exchange');
     if (body.action.type === 'cancel' && !rejectCancel) for (const { o } of body.action.cancels) open.delete(o);
     if (body.action.type === 'cancel') return spotResponse({ status: 'ok', response: { type: 'cancel', data: { statuses: rejectCancel ? [{ error: 'Order was never placed' }] : ['success'] } } });
+    // An accepted modify cancels the original and rests the new order under a new oid (TEAL-29).
+    if (body.action.type === 'batchModify') {
+      const statuses = body.action.modifies.map(({ oid: original, order }) => {
+        const row = open.get(original);
+        open.delete(original);
+        const moved = { ...row, oid: ++oid, limitPx: order.p, sz: order.s, origSz: order.s, tif: 'Alo', cloid: order.c ?? null };
+        open.set(moved.oid, moved);
+        return { resting: { oid: moved.oid, ...(order.c && { cloid: order.c }) } };
+      });
+      return spotResponse({ status: 'ok', response: { type: 'order', data: { statuses } } });
+    }
     assert.equal(body.action.type, 'order');
+    // HL lists each order with the cloid it was placed with, or null.
     const statuses = body.action.orders.map(() => ({ resting: { oid: ++oid } }));
-    for (const { resting } of statuses) open.set(resting.oid, { coin, side: 'B', limitPx: '90', sz: '0.25', origSz: '0.25', oid: resting.oid, timestamp: 1792454400000, orderType: 'Limit', tif: 'Gtc', reduceOnly: false, isTrigger: false, isPositionTpsl: false, triggerPx: '0', triggerCondition: 'N/A', children: [] });
+    statuses.forEach(({ resting }, index) => open.set(resting.oid, { coin, side: 'B', limitPx: '90', sz: '0.25', origSz: '0.25', oid: resting.oid, cloid: body.action.orders[index].c ?? null, timestamp: 1792454400000, orderType: 'Limit', tif: 'Gtc', reduceOnly: false, isTrigger: false, isPositionTpsl: false, triggerPx: '0', triggerCondition: 'N/A', children: [] }));
     return spotResponse({ status: 'ok', response: { type: 'order', data: { statuses } } });
   });
   return { ...r, rejectCancel() { rejectCancel = true; } };
@@ -47,18 +59,38 @@ test('compiled Hyperliquid Spot keeps accepted native IDs for cancel and validat
     assert.equal(writes[0].builder, undefined);
   } finally { r.dispose(); }
 });
+// Above the 100 mid an amend may execute, so it cancels then replaces.
 test('compiled Hyperliquid Spot failed cancel cannot authorize amend replacement', async () => {
   const r = rig();
   try {
     await r.start();
     await r.command({ op: 'placeOrders', orders: [{ symbol: 'PURR/USDC', type: 'limit', side: 'buy', amount: 0.25, price: 90 }] });
     r.rejectCancel();
-    await assert.rejects(r.command({ op: 'amendOrder', id: '901', price: 91 }), {
+    await assert.rejects(r.command({ op: 'amendOrder', id: '901', price: 101 }), {
       message: 'We couldn’t confirm this change. Check your open orders before trying again.',
       outcome: 'unknown',
     });
     const actions = r.requests.filter((request) => new URL(request.url).pathname === '/exchange').map((request) => JSON.parse(request.body).action.type);
     assert.deepEqual(actions, ['order', 'cancel']);
+  } finally { r.dispose(); }
+});
+test('compiled Hyperliquid Spot amends a passive limit with one batchModify and adopts the new oid', async () => {
+  const r = rig();
+  try {
+    await r.start();
+    await r.command({ op: 'placeOrders', orders: [{ symbol: 'PURR/USDC', type: 'limit', side: 'buy', amount: 0.25, price: 90 }] });
+    const result = await r.command({ op: 'amendOrder', id: '901', price: 91 });
+    const writes = r.requests.filter((request) => new URL(request.url).pathname === '/exchange').map((request) => JSON.parse(request.body).action);
+    assert.deepEqual(writes.map((action) => action.type), ['order', 'batchModify']);
+    const [modify] = writes[1].modifies;
+    assert.equal(modify.oid, 901);
+    assert.equal(modify.order.a, 10001);
+    assert.equal(modify.order.p, '91');
+    assert.equal(modify.order.r, false);
+    assert.equal(modify.order.c, writes[0].orders[0].c);
+    assert.equal('a' in writes[1], false);
+    assert.deepEqual(result.orderIds, ['902']);
+    assert.equal(result.clientOrderId, writes[0].orders[0].c);
   } finally { r.dispose(); }
 });
 test('compiled Hyperliquid Spot unsupported standalone protections reject before exchange writes', async () => {
@@ -78,7 +110,7 @@ test('compiled Hyperliquid Spot accepts the documented native PURR pair in amend
     await r.start();
     await r.command({ op: 'placeOrders', orders: [{ symbol: 'PURR/USDC', type: 'limit', side: 'buy', amount: 0.25, price: 90 }] });
     r.rejectCancel();
-    await assert.rejects(r.command({ op: 'amendOrder', id: '901', price: 91 }), {
+    await assert.rejects(r.command({ op: 'amendOrder', id: '901', price: 101 }), {
       message: 'We couldn’t confirm this change. Check your open orders before trying again.',
       outcome: 'unknown',
     });

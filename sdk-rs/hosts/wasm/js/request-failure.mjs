@@ -23,8 +23,10 @@ export function transportFailureMessage(error) {
         break;
       case 'TypeError': {
         const message = own('message');
-        if (message === 'Failed to fetch' || message === 'fetch failed' || message === 'Load failed'
-          || message === 'NetworkError when attempting to fetch resource.') cause = 'direct-fetch';
+        // Chromium appends the unreachable host: "Failed to fetch (api.example.com)".
+        if (typeof message === 'string' && (/^Failed to fetch(?: \([^()]*\))?$/.test(message)
+          || message === 'fetch failed' || message === 'Load failed'
+          || message === 'NetworkError when attempting to fetch resource.')) cause = 'direct-fetch';
       }
     }
   } catch { /* Hostile descriptors and foreign errors disclose no caller text. */ }

@@ -414,7 +414,9 @@ impl BingxSpot {
                     }
                     Ok((command, steps))
                 }
-                Command::CancelOrdersWithSymbols { command, orders } => {
+                Command::CancelOrdersWithSymbols {
+                    command, orders, ..
+                } => {
                     let steps = orders
                         .iter()
                         .map(|o| self.prepare_cancel(cx, &o.id, &o.symbol))
@@ -468,6 +470,7 @@ impl BingxSpot {
                         .map(|(index, step)| Element {
                             index,
                             client_order_id: step.receipt.as_ref().map(|r| r.identity.clone()),
+                            role: None,
                         })
                         .collect(),
                 );

@@ -1352,6 +1352,13 @@ impl PhemexPerpetuals {
         }
         let snapshot = message.kind == "snapshot";
         if snapshot && self.account.snapshot {
+            // A finished order is final even in an ignored frame: it must not stay lost.
+            if let Some(Ok(rows)) = message
+                .orders_p
+                .map(|r| serde_json::from_str::<Vec<OrderRow<'_>>>(r.get()))
+            {
+                forget_finished(cx, &rows);
+            }
             cx.notice(
                 Level::Warn,
                 code::SNAPSHOT_DISCARDED,
@@ -1687,6 +1694,8 @@ impl PhemexPerpetuals {
                 self.account.uncertain_fills.clear();
                 self.account.uncertainty_overflow = false;
             }
+            // An order the frame reports finished, a snapshot then dropping it, is not lost.
+            forget_finished(cx, &rows);
             self.account.order_revision += 1;
             self.wake_replacements(cx);
             if snapshot {
@@ -2527,5 +2536,21 @@ fn position_key(row: &PositionRow<'_>, context: Context) -> String {
                 "short"
             }
         )
+    }
+}
+
+/// Ends the kept lost copy of each order, and its legs, that `rows` report finished.
+fn forget_finished(cx: &mut Cx<'_, Pending>, rows: &[OrderRow<'_>]) {
+    let finished: Vec<String> = rows
+        .iter()
+        .filter(|row| !row.unrecognized() && row.terminal())
+        .flat_map(|row| {
+            let id = row.order_id.to_string();
+            [format!("{id}__stop_loss"), format!("{id}__take_profit"), id]
+        })
+        .collect();
+    if !finished.is_empty() {
+        let ids: Vec<&str> = finished.iter().map(String::as_str).collect();
+        cx.store.forget_lost_orders(&ids);
     }
 }

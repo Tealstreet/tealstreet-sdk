@@ -765,7 +765,7 @@ const okx = (name) => ({
   isWrite: (method) => method !== 'GET',
   // Caller IDs remain exact, even when the caller chooses a broker-prefixed ID.
   generatedBodyId: (key, value) =>
-    ['clOrdId', 'algoClOrdId'].includes(key) && typeof value === 'string' && value.startsWith('e847386590ce4dBC'),
+    ['clOrdId', 'algoClOrdId'].includes(key) && typeof value === 'string' && value.startsWith('4415b2ef965e42BC'),
   respondToPing: true,
   validateLogin: true,
   compareFillPrices: true,

@@ -355,6 +355,45 @@ fn failed_cancel_stops_batch_and_does_not_remove_store_orders() {
     assert!(!actions.iter().any(|a| matches!(a, Action::Http(_))));
     assert!(e.store().order("O-100").is_some());
 }
+/// TEAL-25: Kraken Spot cancels by txid alone and never sends the named pair, so a
+/// wrong symbol cannot misroute a rowless named cancel from any caller, and
+/// `EOrder:Unknown order` is a refusal, never a cancel.
+#[test]
+fn a_rowless_named_cancels_unknown_order_answer_is_refused_never_cancelled() {
+    for own_orders in [false, true] {
+        let (mut e, _, _) = ready(false);
+        assert!(e.store().order("O-777").is_none());
+        e.handle(
+            NOW,
+            Event::Command(Command::CancelOrdersWithSymbols {
+                command: 10,
+                orders: vec![safe_cex_engine::model::CancelOrderRef {
+                    id: "O-777".into(),
+                    symbol: "ETH/USD".into(),
+                }],
+                own_orders,
+            }),
+        );
+        let r = requests(&mut e).pop().unwrap();
+        assert!(r.url.ends_with("CancelOrder"), "{}", r.url);
+        let body = r.body.as_deref().unwrap_or_default();
+        assert!(
+            body.contains("O-777") && !body.contains("ETH") && !body.contains("pair"),
+            "{body}"
+        );
+        reply(
+            &mut e,
+            &r,
+            r#"{"error":["EOrder:Unknown order"],"result":{}}"#,
+        );
+        let [error] = failures(&mut e).try_into().unwrap();
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Rejected),
+            "{own_orders}"
+        );
+    }
+}
 #[test]
 fn inherited_history_lookup_and_settings_settle_explicitly() {
     let (mut e, _, _) = ready(false);

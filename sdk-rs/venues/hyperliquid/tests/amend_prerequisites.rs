@@ -297,8 +297,9 @@ fn review_sizing_receipt_deadline(delay: f64, may_cancel: bool) {
 
 #[test]
 fn review_3098_unknown_fee_does_not_wait_for_any_amend_kind_or_partial_fill() {
+    // A limit moved to where it may execute (below the 100 mid) keeps cancel-then-replace.
     for (kind, old_price, new_price, native) in [
-        (OrderType::Limit, 110., 115., "Limit"),
+        (OrderType::Limit, 110., 95., "Limit"),
         (OrderType::StopLoss, 80., 75., "Stop Market"),
         (OrderType::TakeProfit, 120., 125., "Take Profit Market"),
     ] {
@@ -565,6 +566,62 @@ fn a_retired_sizing_reply_after_timeout_alone_does_not_change_the_order() {
     assert_eq!(
         serde_json::to_value(e.store().order("9").unwrap()).unwrap(),
         before
+    );
+}
+
+/// The amend pre-read's answer, and the failure it settles the amend with.
+fn sizing_read_refusal(body: &str) -> safe_cex_engine::VenueError {
+    let (mut e, _, _) = boot(false);
+    let actions = begin_amend(&mut e);
+    let read = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Http(r) if kind(r) == "orderStatus" => Some(r.clone()),
+            _ => None,
+        })
+        .expect("sizing read");
+    reply(&mut e, &read, 200, body);
+    let actions = prepared_now(&mut e);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange"))),
+        "nothing is canceled or placed"
+    );
+    assert_eq!(e.store().order("9").unwrap().status, OrderStatus::Open);
+    actions
+        .into_iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed {
+                command: OWNER,
+                error,
+            }) => Some(error),
+            _ => None,
+        })
+        .expect("the amend settles")
+}
+
+// TEALSTREET-NEXT-EK9: `unknownOid` is Hyperliquid saying it does not know the order,
+// a clear answer that was reported as an unreadable read.
+#[test]
+fn an_unknown_oid_sizing_read_says_hyperliquid_does_not_know_the_order() {
+    let error = sizing_read_refusal(r#"{"status":"unknownOid"}"#);
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert_eq!(
+        error.message,
+        "Hyperliquid amendment not sent: Hyperliquid does not know this order (it may have filled or been cancelled)"
+    );
+}
+
+#[test]
+fn a_malformed_sizing_read_is_still_unreadable() {
+    let error = sizing_read_refusal(r#"{"status":"mystery"}"#);
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(error.kind, None);
+    assert_eq!(
+        error.message,
+        "Hyperliquid amendment not sent: the order read was unreadable"
     );
 }
 

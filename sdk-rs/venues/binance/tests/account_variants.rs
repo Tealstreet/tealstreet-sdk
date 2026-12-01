@@ -302,6 +302,12 @@ fn inverse_contracts_positions_coin_margin_and_usd_balance_are_distinct() {
         (p.contracts, p.notional, p.unrealized_pnl, p.margin_size),
         (0.02, 200.0, 0.001, Some(0.003))
     );
+    // AGT-391: published COIN-M PnL is quote-valued at the row's sizing price; the coin stays native.
+    assert_eq!(h.engine.store().public_unrealized_pnl(0), Some(10.0));
+    assert_eq!(
+        h.engine.store().position_output_extras(0).unwrap()[1],
+        Some(0.001)
+    );
     assert_eq!(p.margin_type, Some(MarginType::Isolated));
     assert_eq!(p.leverage, 20.0);
     let b = h.engine.store().balance();

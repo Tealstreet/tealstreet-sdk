@@ -388,7 +388,7 @@ fn a_read_only_order_lookup_replays_on_the_original_primary_identity() {
     );
     let result: serde_json::Value = serde_json::from_str(h.done[0].1.as_ref().unwrap()).unwrap();
     assert_eq!(result["found"], false);
-    assert_eq!(result["definitive"], true);
+    assert_eq!(result["definitive"], false);
     assert_eq!(h.done.len(), 1);
 }
 

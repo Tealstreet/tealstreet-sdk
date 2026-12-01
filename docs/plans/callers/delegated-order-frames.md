@@ -147,7 +147,14 @@ native failure, including a partially accepted split or multi-leg placement, is
 drops the list, never the outcome, when it would push the receipt past
 `OUTCOME_MAX`. It is display data only, never outcome evidence: the intent stays
 unknown and is never resent, a reader drops an unreadable list, and the outbox
-keeps it only while the row is unknown. The router must record and replay
+keeps it only while the row is unknown. A leg may also carry an optional `role`
+(`entry`, `takeProfit`, `stopLoss` or `other`, AGT-214) where the venue split an
+attached TP/SL into its own legs, only on that bracketed order's own rows; readers
+drop an unrecognised role, never the leg, and fall back to generic wording when it is
+absent. The box sends `role` (`DELEGATED_LEG_ROLES` is on, AGT-252) now that the live
+router keeps a known role and drops an unknown one (NX `65e67dc9f6`); a router older than
+that drops a whole list carrying an unknown key. The box sheds roles before it drops a
+list over 4 KiB or a receipt over `OUTCOME_MAX`. LOCAL/wasm carries roles too. Wire names: `sdk-rs/engine/tests/fixtures/leg-roles.json`. The router must record and replay
 `refused`/`rejected` like any other box outcome. Receipts echo the input
 `seq`. `outcomeSeq` is a positive JS-safe transport delivery counter, not part
 of a business result or its fingerprint. The box numbers its registration output;
@@ -384,3 +391,20 @@ loaded record. If compaction fails, memory retains the records and flush retries
 later. Enqueue returns its durable intent ID independently of unrelated retirement,
 including after a physical handoff. Hosts use one active outbox per scope and
 close it before replacing it.
+
+Caller-keyed rows (`enqueue(params, { intentId })`, the action intent as the outbox
+and router-ledger key) need the version-2 checkpoint: `load` returns
+`{version:2, sequence, retiredIntentBefore, intents}` and `compact` receives the same
+`retiredIntentBefore`, persisted with `max(previous, new)` in the same transaction.
+Version-1 storage cannot persist that replay fence, so it keeps every caller-keyed
+row reserved and caller-keyed traffic eventually fills the 1,056-row total. On
+version 2, settled caller rows retire like any other completed row once their
+UUIDv7 time is past the box key window (10 s old + 5 s ahead), raising the floor;
+a forgotten caller ID below it refuses as `intentRetired` / Unknown. Pending and
+unexpired Unknown rows never retire for capacity, and still join below the floor.
+Unexpired Unknown rows count against the 1,024 pending cap for 24 h, so a host that
+has reconciled one releases it with `retire(intentId)`. On version 2 that accepts a
+caller-keyed row once it is past the key window and raises the floor; on version 1
+it refuses every caller-keyed row.
+A host may upgrade a version-1 store by returning version 2 with floor 0; the next
+open retires the reserved rows that are past the window.

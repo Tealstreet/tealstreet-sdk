@@ -170,6 +170,95 @@ fn ack(id: &str) -> String {
 }
 
 #[test]
+fn unknown_hook_native_projection_is_once_and_nx_closed() {
+    for (status, body, count) in [
+        (200, "not json", 1),
+        (503, r#"{"error":"unavailable"}"#, 1),
+        (200, r#"{"success":false,"errorMsg":"refused"}"#, 0),
+    ] {
+        let mut h = H::new();
+        h.command(Command::PlaceOrders {
+            command: 93,
+            orders: vec![order()],
+        });
+        let request = h.take("/order");
+        h.respond(request.clone(), status, body);
+        let events: Vec<_> = h
+            .events
+            .iter()
+            .filter(|e| e.code == "order.outcome_unknown")
+            .collect();
+        assert_eq!(events.len(), count);
+        assert_eq!(h.failures.len(), 1);
+        if let Some(event) = events.first() {
+            assert!(
+                event
+                    .fields
+                    .contains(&("request", request.id.0.to_string().into()))
+            );
+            assert!(event.fields.contains(&("status", status.into())));
+            let keys: Vec<_> = event.fields.iter().map(|(key, _)| *key).collect();
+            assert_eq!(
+                keys,
+                [
+                    "command",
+                    "outcome",
+                    "placedOrderIds",
+                    "unknownIndices",
+                    "request",
+                    "status"
+                ]
+            );
+        }
+        assert_eq!(h.writes(), 0);
+        h.respond(request, status, body);
+        assert_eq!(
+            h.events
+                .iter()
+                .filter(|e| e.code == "order.outcome_unknown")
+                .count(),
+            count
+        );
+    }
+}
+
+#[test]
+fn unknown_hook_native_transport_omits_status_and_hex_ids_stay_in_the_journal() {
+    let mut h = H::new();
+    let native_id = format!("0x{}", "ab".repeat(32));
+    h.command(Command::PlaceOrders {
+        command: 94,
+        orders: vec![order(), order()],
+    });
+    h.response("/order", 200, &ack(&native_id));
+    let request = h.take("/order");
+    h.event(Event::HttpFailed {
+        request: request.id,
+        error: "SYNTHETIC transport loss",
+    });
+    assert_eq!(
+        h.failures[0].partial.as_ref().unwrap().order_ids,
+        [native_id]
+    );
+    let events: Vec<_> = h
+        .events
+        .iter()
+        .filter(|e| e.code == "order.outcome_unknown")
+        .collect();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].fields.len(), 5);
+    assert!(events[0].fields.contains(&("placedOrderIds", "".into())));
+    assert!(events[0].fields.contains(&("unknownIndices", "1".into())));
+    assert!(
+        events[0]
+            .fields
+            .contains(&("request", request.id.0.to_string().into()))
+    );
+    assert!(!events[0].fields.iter().any(|(key, _)| *key == "status"));
+    assert_eq!(h.writes(), 0);
+}
+
+#[test]
 fn legacy_ts_above_max_sends_one_payload_and_surfaces_native_refusal() {
     // TS packages/safe-cex/src/__tests__/reference/polymarket/polymarket.exchange.ts:660,680-698.
     // Decimal toFixed followed by one postOrder, with no maximum check.
@@ -367,26 +456,22 @@ fn oversized_native_unknown_has_one_report_and_indexed_outcomes_without_resend()
                 events[0]
                     .fields
                     .iter()
-                    .any(|(key, value)| *key == "placedCount" && *value == (index as f64).into())
+                    .any(|(key, value)| *key == "placedOrderIds" && value.as_str() == Some(""))
+            );
+            assert!(events[0].fields.iter().any(|(key, value)| *key == "request"
+                && value.as_str() == Some(request.id.0.to_string().as_str())));
+            assert!(
+                events[0]
+                    .fields
+                    .iter()
+                    .any(|(key, value)| *key == "command" && value.as_str() == Some("command.91"))
             );
             assert!(
                 events[0]
                     .fields
                     .iter()
-                    .any(|(key, value)| *key == "unknownRequest"
-                        && value.as_str() == Some("place election-Yes"))
-            );
-            assert!(
-                events[0]
-                    .fields
-                    .iter()
-                    .any(|(key, value)| *key == "command" && *value == 91u32.into())
-            );
-            assert!(
-                events[0]
-                    .fields
-                    .iter()
-                    .any(|(key, value)| *key == "elementIndex" && *value == (index as f64).into())
+                    .any(|(key, value)| *key == "unknownIndices"
+                        && value.as_str() == Some(index.to_string().as_str()))
             );
             assert_eq!(h.writes(), 0);
             let original = error.clone();
@@ -1567,12 +1652,42 @@ fn cancellation_with_symbol_uses_native_id_without_store_lookup() {
             id: "unseen".into(),
             symbol: "unknown".into(),
         }],
+        own_orders: false,
     });
     let request = h.take("/orders");
     assert_eq!(request.method, Method::Delete);
     assert_eq!(request.body.as_deref(), Some(r#"["unseen"]"#));
     h.respond(request, 200, r#"{"canceled":["unseen"],"not_canceled":{}}"#);
     assert!(matches!(&h.done[..], [(91, Ok(_))]));
+}
+/// TEAL-25: Polymarket cancels by order id alone and never sends the named market,
+/// so a wrong symbol cannot misroute a rowless named cancel from any caller, and a
+/// `not_canceled` answer fails the command (unconfirmed), never reports a cancel.
+#[test]
+fn a_rowless_named_cancels_not_found_answer_fails_never_cancelled() {
+    for own_orders in [false, true] {
+        let mut h = H::new();
+        h.command(Command::CancelOrdersWithSymbols {
+            command: 92,
+            orders: vec![CancelOrderRef {
+                id: "unseen".into(),
+                symbol: "wrong-market".into(),
+            }],
+            own_orders,
+        });
+        let request = h.take("/orders");
+        assert_eq!(request.body.as_deref(), Some(r#"["unseen"]"#));
+        h.respond(
+            request,
+            200,
+            r#"{"canceled":[],"not_canceled":{"unseen":"Order not found or already canceled"}}"#,
+        );
+        assert!(
+            matches!(&h.done[..], [(92, Err(_))]),
+            "{own_orders}: {:?}",
+            h.done
+        );
+    }
 }
 
 #[test]
@@ -1775,4 +1890,21 @@ fn aggregation_keeps_unknown_warning_and_stops_after_a_refusal() {
         assert!(!text.contains("refused"), "{text}");
         assert_eq!(h.writes(), 0, "no resend or third placement");
     }
+}
+
+#[test]
+fn review_a_size_that_rounds_to_the_minimum_at_two_decimals_is_sent() {
+    // precision.amount is a decimal count (2), not a 2-share step: 4.999 -> 5.00 shares.
+    let mut h = H::new();
+    let mut input = order();
+    input.amount = 4.999;
+    h.command(Command::PlaceOrders {
+        command: 1,
+        orders: vec![input],
+    });
+    assert!(h.done.is_empty(), "refused: {:?}", h.done);
+    assert_eq!(h.writes(), 1);
+    let request = h.take("/order");
+    let body: Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
+    assert_eq!(body["order"]["takerAmount"], "5000000");
 }

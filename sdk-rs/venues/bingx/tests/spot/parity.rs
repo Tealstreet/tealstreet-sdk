@@ -405,6 +405,7 @@ fn cancels(e: &mut Engine<BingxSpot>) -> Vec<Action> {
                 {"id":"1002","symbol":"BTCUSDT"}
             ]))
             .unwrap(),
+            own_orders: false,
         }),
     );
     collect(e)

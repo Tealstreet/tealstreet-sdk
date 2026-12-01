@@ -41,12 +41,15 @@ export interface BingxWriteShapeDetail {
     | 'priceProtect' | 'quantity' | 'reduceOnly' | 'side' | 'signature' | 'stopGuaranteed'
     | 'stopPrice' | 'symbol' | 'timeInForce' | 'timestamp' | 'type' | 'workingType'>;
   hasOtherParameters: boolean;
-  idClass: 'numeric' | 'other' | 'missing';
+  /** `numericOverInt64`: all digits but above BingX's signed int64 `orderId`. */
+  idClass: 'numeric' | 'other' | 'missing' | 'numericOverInt64';
   /** 64 means 64 or more digits; other/missing identities use zero. */
   idDigits: number;
   targetKind: 'limit' | 'takeProfit' | 'stopLoss' | 'trigger' | 'attached' | 'trailing' | 'other' | 'unavailable' | 'multiple';
   symbolFormat: 'hyphenated' | 'compact' | 'other' | 'missing';
   replacement: 'observed' | 'unobserved' | 'notApplicable';
+  /** Why a code-0 reply did not prove the change (venue code 0, outcome unknown). */
+  unconfirmed: 'notApplicable' | 'cancelUnproven' | 'cancelAck' | 'amendAck' | 'replaceAck' | 'placeAck' | 'placementUnproven';
 }
 export function bingxWriteShapeOf(value: unknown): BingxWriteShapeDetail | undefined;
 export function bingxWriteShapeFromError(value: unknown): BingxWriteShapeDetail | undefined;
@@ -66,6 +69,9 @@ export interface HttpResponse {
   headers?: string;
   body: Uint8Array | AsyncIterable<Uint8Array>;
 }
+
+/** Why the engine called a request off; hosts filter reporting on its exact message. */
+export const ENGINE_CANCEL_REASON: () => DOMException;
 
 export class HttpPreparationError extends Error {
   readonly code: string;
@@ -157,8 +163,8 @@ export interface VenueErrorDetail {
   /** A stop or take-profit edit refused after its cancel: the old order was put back, or nothing protects the position. */
   protection?: 'restored' | 'unprotected';
   partial?: { orderIds: string[]; total?: number; failedIndex?: number };
-  /** Complete logical outcomes of a validated multi-write plan, in dispatch order. */
-  elements?: ({ index: number; clientOrderId?: string } & (
+  /** Complete logical outcomes of a validated multi-write plan, in dispatch order; `role` names a split placement's leg when the venue knows it. */
+  elements?: ({ index: number; clientOrderId?: string; role?: 'entry' | 'takeProfit' | 'stopLoss' | 'other' } & (
     | { status: 'placed'; orderIds: string[] }
     | { status: 'applied'; effect: 'cancel' | 'amend' | 'tradingStop' | 'settings' | 'deferredChild' | 'positionTrigger'; targetOrderId?: string; positionKey?: string }
     | { status: 'notSent'; error?: VenueErrorDetail }

@@ -753,6 +753,8 @@ fn legacy_split_tail_below_native_minimum_is_not_newly_refused() {
 #[test]
 fn legacy_later_native_batch_row_is_not_prevalidated_against_minimum() {
     // TS okx.exchange.ts:2290-2315: pin released native writes, without a new gate.
+    // The engine's minimum gate refuses only a command whose every row is below it;
+    // OKX reports this row's own refusal after the valid rows.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: okx | trading.rs:723 later-row/20-row batch boundary
     let mut engine = ready(instrument());
     let mut rows = vec![limit(5.); 20];
@@ -780,6 +782,16 @@ fn legacy_later_native_batch_row_is_not_prevalidated_against_minimum() {
     let body: Value = serde_json::from_str(request.body.as_deref().expect("body")).expect("JSON");
     assert_eq!(body[0]["sz"], "1");
     assert_eq!(transport.write_count(), 2);
+}
+
+#[test]
+fn a_lone_order_below_the_minimum_is_refused_before_any_write() {
+    // OKX refuses a size below minSz; when every row is below it there is nothing to send.
+    not_sent(&mut ready(instrument()), vec![limit(1.)]);
+    assert_eq!(
+        refusal(&mut ready(instrument()), vec![limit(1.), limit(3.)]),
+        "Order size 1 contract is below OKX's minimum of 4 contracts."
+    );
 }
 
 #[test]
@@ -813,4 +825,193 @@ fn legacy_protective_child_native_bounds_are_not_a_new_gate() {
     );
     assert_eq!(seen[4].1["slTriggerPx"], "36000");
     assert_eq!(seen[5].1["tpTriggerPx"], "42000");
+}
+
+// AGT-214, okx-t (AGT-185): an entry with a stop-loss and a take-profit; OKX placed the
+// entry and the stop-loss and refused the take-profit (51279). Each element now names
+// its leg, so the app can say "Entry and stop-loss placed. Take-profit not sent".
+#[test]
+fn a_split_bracket_names_each_leg_when_its_take_profit_is_refused() {
+    use safe_cex_engine::write_plan::{ElementResult, LegRole};
+    let mut bracket = limit(4.);
+    bracket["stopLoss"] = json!(36000);
+    bracket["takeProfit"] = json!(42000);
+    let mut engine = ready(instrument());
+    let mut transport = ScriptedTransport::default();
+    let mut pending = transport.record(&submit(&mut engine, vec![bracket]));
+    let mut output = Vec::new();
+    for (at, ack) in [
+        (
+            6.,
+            json!({"code":"0","data":[{"ordId":"entry","sCode":"0"}]}),
+        ),
+        (7., json!({"code":"0","data":[{"algoId":"sl","sCode":"0"}]})),
+        (
+            8.,
+            json!({"code":"1","data":[{"algoId":"","sCode":"51279",
+            "sMsg":"TP trigger price cannot be lower than the last price"}]}),
+        ),
+    ] {
+        let [request] = pending.as_slice() else {
+            panic!("one native write at a time")
+        };
+        reply(
+            &mut engine,
+            &Action::Http(request.clone()),
+            &ack.to_string(),
+            at,
+        );
+        output = prepared(&mut engine, at);
+        pending = transport.record(&output);
+    }
+    assert_eq!(transport.write_count(), 3);
+    let results = terminals(&output, 17);
+    let [Err(error)] = results.as_slice() else {
+        panic!("one partial terminal")
+    };
+    let elements = error.elements.as_ref().expect("each leg's result");
+    let roles: Vec<_> = elements.iter().map(|row| row.element.role).collect();
+    assert_eq!(
+        roles,
+        [
+            Some(LegRole::Entry),
+            Some(LegRole::StopLoss),
+            Some(LegRole::TakeProfit)
+        ]
+    );
+    assert!(
+        matches!(&elements[0].result, ElementResult::Placed { order_ids } if order_ids == &["entry"])
+    );
+    assert!(
+        matches!(&elements[1].result, ElementResult::Placed { order_ids } if order_ids == &["sl"])
+    );
+    assert!(matches!(
+        &elements[2].result,
+        ElementResult::NotSent { error: Some(e) } if e.venue_code.as_deref() == Some("51279")
+    ));
+    let wire = serde_json::to_value(elements).unwrap();
+    assert_eq!(wire[2]["role"], "takeProfit");
+
+    // A split without attached legs reports no roles: nothing there is a bracket leg.
+    let mut engine = ready(instrument());
+    let first = submit(&mut engine, vec![limit(11.)]);
+    let request = first
+        .iter()
+        .find(|a| matches!(a, Action::Http(_)))
+        .expect("one batch");
+    reply(
+        &mut engine,
+        request,
+        &json!({"code":"1","data":[{"ordId":"a","sCode":"0"},{"ordId":"b","sCode":"0"},
+            {"ordId":"","sCode":"51008","sMsg":"refused"}]})
+        .to_string(),
+        6.,
+    );
+    let results = terminals(&prepared(&mut engine, 6.), 17);
+    let [Err(error)] = results.as_slice() else {
+        panic!("one partial terminal")
+    };
+    let elements = error.elements.as_ref().expect("each lot's result");
+    assert_eq!(elements.len(), 3);
+    assert!(elements.iter().all(|row| row.element.role.is_none()));
+}
+
+// AGT-214 review: a reduce-only order batched beside a bracket is not one of its legs,
+// so only the bracketed order's own entry and legs are named.
+#[test]
+fn only_the_bracketed_orders_rows_are_named_in_a_mixed_batch() {
+    use safe_cex_engine::write_plan::LegRole;
+    let mut bracket = limit(4.);
+    bracket["stopLoss"] = json!(36000);
+    bracket["takeProfit"] = json!(42000);
+    let mut close = limit(4.);
+    close["side"] = json!("sell");
+    close["reduceOnly"] = json!(true);
+    let mut engine = ready(instrument());
+    let mut transport = ScriptedTransport::default();
+    let mut pending = transport.record(&submit(&mut engine, vec![bracket, close]));
+    let mut output = Vec::new();
+    for (at, ack) in [
+        (
+            6.,
+            json!({"code":"0","data":[{"ordId":"entry","sCode":"0"},{"ordId":"close","sCode":"0"}]}),
+        ),
+        (7., json!({"code":"0","data":[{"algoId":"sl","sCode":"0"}]})),
+        (
+            8.,
+            json!({"code":"1","data":[{"algoId":"","sCode":"51279","sMsg":"refused"}]}),
+        ),
+    ] {
+        let [request] = pending.as_slice() else {
+            panic!("one native write at a time")
+        };
+        reply(
+            &mut engine,
+            &Action::Http(request.clone()),
+            &ack.to_string(),
+            at,
+        );
+        output = prepared(&mut engine, at);
+        pending = transport.record(&output);
+    }
+    let results = terminals(&output, 17);
+    let [Err(error)] = results.as_slice() else {
+        panic!("one partial terminal")
+    };
+    let roles: Vec<_> = error
+        .elements
+        .as_ref()
+        .expect("each row's result")
+        .iter()
+        .map(|row| row.element.role)
+        .collect();
+    assert_eq!(
+        roles,
+        [
+            Some(LegRole::Entry),
+            None,
+            Some(LegRole::StopLoss),
+            Some(LegRole::TakeProfit)
+        ]
+    );
+}
+
+/// OKX order amounts are contracts while `limits.amount.min` is `minSz * ctVal` in
+/// base units: with ctVal 1000 the minimum is 4 contracts, not 4000.
+fn thousand_per_contract() -> Value {
+    let mut row = instrument();
+    row["ctVal"] = json!("1000");
+    row
+}
+fn refusal(engine: &mut Engine<Okx>, rows: Vec<Value>) -> String {
+    let actions = submit(engine, rows);
+    let results = terminals(&actions, 17);
+    let [Err(error)] = results.as_slice() else {
+        panic!("one refusal: {results:?}")
+    };
+    assert_eq!(error.kind, Some(ErrorKind::InvalidInput));
+    error.message.clone()
+}
+#[test]
+fn an_order_below_the_contract_minimum_is_refused_before_any_request() {
+    for (amount, row) in [(3.0, limit(3.)), (0.4, limit(0.4))] {
+        let mut engine = ready(thousand_per_contract());
+        not_sent(&mut engine, vec![row.clone()]);
+        assert_eq!(
+            refusal(&mut ready(thousand_per_contract()), vec![row]),
+            format!(
+                "Order size {amount} contracts is below OKX's minimum of 4 contracts (4000 BTC)."
+            )
+        );
+    }
+    let mut conditional = limit(2.);
+    conditional["type"] = json!("conditional");
+    conditional["triggerPrice"] = json!(39000);
+    not_sent(&mut ready(thousand_per_contract()), vec![conditional]);
+}
+#[test]
+fn an_order_at_the_contract_minimum_is_sent_unchanged() {
+    let (seen, _) = finish(&mut ready(thousand_per_contract()), vec![limit(4.)]);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].1["sz"], "4");
 }

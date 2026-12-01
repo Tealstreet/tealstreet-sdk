@@ -98,8 +98,10 @@ recurring merge conflict.
   `action_required`**, and those empty suites shadow any dispatched run's
   checks in the PR rollup, so #3690 stayed BLOCKED with green dispatched `ci`
   and `Rust / required coverage` at 16b8c590. The job therefore skips the push
-  when the caps equal the bot branch's, and after a push approves that head's
-  queued runs (its only use of `actions: write`). Do not go back to dispatching.
+  when the bot head's tree equals current master plus the new caps (comparing
+  the caps file alone left #3737 on a stale base, conflicting), and after a push
+  approves that head's queued runs (its only use of `actions: write`). Do not go
+  back to dispatching.
 - **Ceilings that are decisions, not measurements** (a combined raise ahead of
   measurement, a new family) are hand edits to `wasm-caps.json` with a dated
   line in `wasm-caps-history.md`, which also holds every pre-cutover provenance
@@ -213,6 +215,16 @@ GitHub runner assignment metadata may lag started measurement steps: CI442484503
 returned runner_id=0 beyond the former 60-second window. Physical-job discovery
 now re-lists for at most five minutes; missing/duplicate identities, retries and
 nonpositive runner IDs still refuse, and replay/signing deadlines stay unchanged.
+
+**Re-running failed jobs never recovers "Seal approved CPU measurement inputs"
+(TEAL-47).** A re-run is attempt 2, and `cpu-ci.mjs` measures only attempt 1, so
+the step says so and names the recovery: push a fresh commit. A runner_id still
+0 after the window fails the same way, with "GitHub runner metadata lagged". Run
+46501060693 had 9 of 35 jobs at runner_id=0 for 6.5 minutes. A sample of 1,451
+passing seals from runs since 2026-11-20 all finished within 59s, so no seal has
+been seen recovering after a re-list. The 30-minute job has no room for one either.
+The sealed runner_id stays the API's value. `RUNNER_NAME` is the runner reporting
+on itself, and GitHub does not document how it maps to runner_id.
 
 The native workspace test row installs pinned Node and locked Yarn dependencies:
 store-frames' risk and ownership tests execute maintained TypeScript/FrameStore

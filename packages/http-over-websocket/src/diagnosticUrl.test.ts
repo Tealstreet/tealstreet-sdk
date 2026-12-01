@@ -122,6 +122,22 @@ describe('credentials after diagnostic labels', () => {
     }
   });
 
+  // TEALSTREET-NEXT-E48: an unquoted value used to erase the whole message.
+  it.each([
+    ['Exchange Error: token: expired', 'Exchange Error: token: [REDACTED]'],
+    ['request failed ["X-BAPI-SIGN", "x"]', 'request failed [REDACTED]'],
+  ])('keeps the text before an ambiguous value: %s', (input, expected) => {
+    expect(stripDiagnosticUrlQueries(input)).toBe(expected);
+  });
+
+  it.each(['token: ', 'apiKey=', 'refused apiKey9x7: '])('still removes an unquoted value after %s', (label) => {
+    const material = ['Zq7', 'Wm4', 'Xr9', 'Lp2'].join('');
+    const safe = stripDiagnosticUrlQueries(`Exchange Error: ${label}${material} retry`);
+    expect(safe).not.toContain(material);
+    expect(safe).not.toContain('9x7');
+    expect(safe.startsWith('Exchange Error: ')).toBe(true);
+  });
+
   it('retains nonsecret assignments after repeated labels', () => {
     const message = 'request failed: peer replied: status=503 symbol=BTCUSDT';
     expect(stripDiagnosticUrlQueries(message)).toBe(message);
@@ -138,7 +154,6 @@ it.each([
   expect(diagnosticUrl(input)).toBe(expected);
   expect(diagnosticUrl(diagnosticUrl(input))).toBe(expected);
 });
-
 
 describe('blob source admission', () => {
   it.each([
@@ -160,7 +175,10 @@ describe('blob source admission', () => {
   it.each([
     ['blob:https://v3.tealstreet.io/uuid:2:1', 'https://v3.tealstreet.io/uuid:2:1'],
     ['blob:https://review-user:review-password@v3.tealstreet.io/uuid?token=review-token#fragment', '[invalid URL]'],
-    ['https://review-user:review-password@venue.invalid/path?token=review-token#fragment', 'https://venue.invalid/path'],
+    [
+      'https://review-user:review-password@venue.invalid/path?token=review-token#fragment',
+      'https://venue.invalid/path',
+    ],
     ['blob:null/uuid?token=review-token', '[invalid URL]'],
     ['/relative?token=review-token#fragment', '/relative'],
     ['blob:http://venue.invalid/path?token=review-token#fragment', 'http://venue.invalid/path'],

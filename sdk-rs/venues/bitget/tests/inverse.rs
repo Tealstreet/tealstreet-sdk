@@ -135,6 +135,10 @@ fn inverse_positions_fetch_each_coin_atomically_and_preserve_native_pnl() {
     assert_eq!((rows[1].contracts, rows[1].notional), (0.1332, 333.0));
     assert_eq!(rows[0].unrealized_pnl, 0.01);
     assert_eq!(rows[0].realized_pnl, Some(0.17));
+    // AGT-391: published PnL is quote-valued at the row's sizing price; the coin stays native.
+    let store = h.engine.store();
+    assert_eq!(store.public_unrealized_pnl(0), Some(500.0));
+    assert_eq!(store.position_output_extras(0).unwrap()[1], Some(0.01));
 }
 
 #[test]
