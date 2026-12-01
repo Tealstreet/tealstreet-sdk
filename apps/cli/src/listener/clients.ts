@@ -10,7 +10,8 @@ export function cmdClientsList(adapter: StandalonePlatformAdapter): void {
   adapter.printInfo(`Trusted clients (${clients.length}):`);
   for (const c of clients) {
     const when = new Date(c.approvedAt).toISOString().slice(0, 19).replace('T', ' ');
-    adapter.print([`  ${c.clientId.slice(0, 8)}…  ${c.origin}  ${c.label}  (approved ${when})`]);
+    const reapprove = c.paired ? '' : ', asks again on next connect';
+    adapter.print([`  ${c.clientId.slice(0, 8)}…  ${c.origin}  ${c.label}  (approved ${when}${reapprove})`]);
   }
 }
 

@@ -241,8 +241,13 @@ on that operating system. Check, in order:
 2. **No check-in warning at startup.** `listener: could not tell
 Tealstreet this CLI is running (…)` means the check-in failed, with
    the reason in brackets. Restart the CLI to retry. `rejected this
-   CLI's login (HTTP 401)` means the saved login has expired: run
-   `login` again, then restart the CLI.
+   CLI's login (HTTP 401)` means the saved login has expired, and
+   `(HTTP 403)` means it was not made by the CLI's own `login` (for
+   example, one saved before pairing existed): either way, run `login`
+   again, then restart the CLI. `already pairs the most CLI installs it
+   allows on this platform in 30 days (HTTP 409)` means too many installs
+   checked in recently: use an install that has paired before, or wait
+   for an unused one to expire.
 3. **The CLI was started before you switch back to the tab.** The web
    app looks again whenever the tab regains focus, or reload it.
 4. **Same computer.** The web app reaches the CLI on `127.0.0.1`, so the

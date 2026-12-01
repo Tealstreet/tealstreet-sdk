@@ -404,7 +404,8 @@ Permission failures and the Binance -2015/-2014, Bybit 10003/10010 and OKX
 keys use `key_invalid`. Network, timeout, rate-limit and venue-unavailable errors
 use `venue_unavailable`; missing/unrelated evidence stays `unknown`. Numeric
 namespaces are scoped to exact venue families, not prefixes. HyroTrader's
-ambiguous 10003 stays `unknown`: a disabled challenge can reject an unchanged
+ambiguous 10003, and any uncoded Hyro `authInvalid` (its private-auth denial has
+no code), stay `unknown`: a disabled challenge can reject an unchanged
 valid key, as its Bybit CLAUDE contract documents. This is coarse
 recovery guidance, never proof of a specific IP or permission defect. Raw venue
 text never enters this frame; typed JS-safe venue codes may accompany the class. The fixed message, transient flag, registration

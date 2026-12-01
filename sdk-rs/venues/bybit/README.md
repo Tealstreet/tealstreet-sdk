@@ -213,13 +213,25 @@ do not change requests, deadlines, retry policy, pacing or writes.
 
 ## HyroTrader auth refusal during admission
 
-A current, correlated `auth` acknowledgement with explicit `success:false` and
-native `10003` reports a generic typed `rejected` event. Hosted admission can
-refuse that attempt promptly without guessing a key/IP cause, disabling the
-credential, changing resident ownership, or authorizing any write. The numeric
-code is retained without interpreting its cause; raw reply text is not copied.
-Missing/null success, other codes, subscription responses, stale request IDs and
-transport/handshake timeouts retain their existing uncertainty and retry behavior.
+A current, correlated `auth` acknowledgement with explicit `success:false` that
+refuses the key is the account's key rejection: `auth.rejected`, kind
+`authInvalid`, "HyroTrader rejected your API key…", as a REST 10003 already is.
+Live Hyro (2026-12-01) sends no code for it:
+`{"conn_id":"…","op":"auth","req_id":"<the sent req_id>","ret_msg":"invalid api key","success":false}`,
+so the key denial is native `10003`, or no code field and exactly that text. A
+null, malformed or conflicting code keeps the denial uncertain, and the reply must
+still echo the current request ID. `venueCode` is reported only when the frame
+carried one. Until TEALSTREET-NEXT-EC3 only a coded 10003 was typed, so every
+live refusal was an untyped `stream.unavailable`: a network badge on the web and
+a Sentry error. `auth.rejected` gives the web's HyroTrader challenge-key message
+and a warning. Hyro also refuses an unchanged valid key whose challenge was
+disabled, so the text points at the challenge, credentials are not deactivated,
+and the hosted `reason_class` for Hyro 10003 stays `unknown` (`envelope.rs`).
+Hosted admission refuses that attempt promptly without changing resident
+ownership or authorizing any write. Raw reply text is not copied.
+Other denial texts, missing/null success, other codes, subscription responses,
+stale request IDs and transport/handshake timeouts retain their existing
+uncertainty and retry behavior.
 
 ## Execution-history fees
 

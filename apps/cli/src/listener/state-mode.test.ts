@@ -19,7 +19,7 @@ afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 const mode = (file: string) => statSync(join(dir, file)).mode & 0o777;
 
-// Review on #3941: a browser's first pairing trusts this id, so another OS user must not read it.
+// Review on #3941: every listener state file is owner-only, the listener id included.
 it.skipIf(process.platform === 'win32')('writes a new listener id owner-only', async () => {
   const state = await import('./state');
   state.getListenerId();
@@ -75,4 +75,24 @@ it.skipIf(process.platform === 'win32')('never writes the pairing secret through
   writeFileSync(join(dir, `pairing.json.tmp.${process.pid}`), '', { mode: 0o644 });
   (await import('./state')).getPairingSecret();
   expect(mode('pairing.json')).toBe(0o600);
+});
+
+// NX #10710 review: an entry from before pairing may sit in a copy another user could read,
+// so that client is prompted once more; approving it again records it as paired.
+it('asks a pre-pairing trusted client to approve once more', async () => {
+  const legacy = { clientId: 'browser', label: 'Old tab', origin: 'https://v3.tealstreet.io', approvedAt: 1 };
+  writeFileSync(join(dir, 'trusted-clients.json'), JSON.stringify({ clients: [legacy] }), { mode: 0o600 });
+  const state = await import('./state');
+  expect(state.isTrusted('browser')).toBeUndefined();
+  expect(state.loadTrustedClients().clients).toHaveLength(1);
+  state.addTrustedClient({ clientId: 'browser', label: 'Old tab', origin: 'https://v3.tealstreet.io' });
+  expect(state.isTrusted('browser')).toMatchObject({ clientId: 'browser', paired: true });
+  expect(state.loadTrustedClients().clients).toHaveLength(1);
+});
+
+// Review on #3948 at bdf1eb7e: only a literal `paired: true` skips the prompt.
+it.each([['"true"', 'true'], ['false', false], ['1', 1]])('never trusts a client whose paired is %s', async (_, paired) => {
+  const entry = { clientId: 'browser', label: 'Tab', origin: 'https://v3.tealstreet.io', approvedAt: 1, paired };
+  writeFileSync(join(dir, 'trusted-clients.json'), JSON.stringify({ clients: [entry] }), { mode: 0o600 });
+  expect((await import('./state')).isTrusted('browser')).toBeUndefined();
 });
