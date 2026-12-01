@@ -5052,12 +5052,8 @@
         "headers": {}
       },
       "ws": {
-        "public": {
-          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
-        },
-        "private": {
-          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/private"
-        },
+        "public": {},
+        "private": {},
         "business": {}
       },
       "wsHeaders": {
@@ -5094,15 +5090,11 @@
       "publicWsRoutes": [
         {
           "contains": "/v5/public/inverse",
-          "route": {
-            "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/inverse"
-          }
+          "route": {}
         },
         {
           "contains": "/v5/public/spot",
-          "route": {
-            "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/spot"
-          }
+          "route": {}
         },
         {
           "contains": "/v5/public/option",
@@ -6134,12 +6126,8 @@
         "headers": {}
       },
       "ws": {
-        "public": {
-          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/inverse"
-        },
-        "private": {
-          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/private"
-        },
+        "public": {},
+        "private": {},
         "business": {}
       },
       "wsHeaders": {
@@ -7098,12 +7086,8 @@
         "headers": {}
       },
       "ws": {
-        "public": {
-          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/spot"
-        },
-        "private": {
-          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/private"
-        },
+        "public": {},
+        "private": {},
         "business": {}
       },
       "wsHeaders": {
@@ -7546,7 +7530,9 @@
         "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -7607,7 +7593,9 @@
         "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -7669,7 +7657,9 @@
         "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -7731,7 +7721,9 @@
         "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -7791,7 +7783,9 @@
         "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -7851,7 +7845,9 @@
         "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -7914,7 +7910,9 @@
         "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -7975,7 +7973,9 @@
         "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -8092,7 +8092,9 @@
         "headers": {}
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -8202,7 +8204,9 @@
         "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -8270,7 +8274,9 @@
         "headers": {}
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -8386,7 +8392,9 @@
         }
       },
       "ws": {
-        "public": {},
+        "public": {
+          "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+        },
         "private": {},
         "business": {}
       },
@@ -9923,15 +9931,9 @@
         "headers": {}
       },
       "ws": {
-        "public": {
-          "fallback": "wss://okx-proxy-ja.tealstreet.io/ws/v5/public"
-        },
-        "private": {
-          "fallback": "wss://okx-proxy-ja.tealstreet.io/ws/v5/private"
-        },
-        "business": {
-          "fallback": "wss://okx-proxy-ja.tealstreet.io/ws/v5/business"
-        }
+        "public": {},
+        "private": {},
+        "business": {}
       },
       "wsHeaders": {
         "Origin": "https://preview.tealstreet.io",
