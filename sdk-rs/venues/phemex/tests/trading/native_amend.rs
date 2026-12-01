@@ -245,3 +245,31 @@ fn an_unknown_replace_rereads_its_open_orders() {
         "{seen:?}"
     );
 }
+
+/// An accepted replace leaves the stored order at its old price until a Replace
+/// frame lands, so the symbol's open orders are re-read straight away.
+#[test]
+fn an_accepted_replace_rereads_its_open_orders() {
+    let mut e = rejection_engine(vec![]);
+    plain(&mut e);
+    let a = amend(&mut e, Some(67900.), None);
+    let w = writes(&a);
+    assert!(w[0].url.contains("/g-orders/replace?"), "{}", w[0].url);
+    let mut seen = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    assert!(done(&seen).is_ok(), "{:?}", done(&seen));
+    for _ in 0..4 {
+        if !open_order_reads(&seen).is_empty() {
+            break;
+        }
+        let Some((timer, at)) = latest_timer(&seen) else {
+            break;
+        };
+        e.handle(at, Event::TimerFired { timer });
+        seen = e.drain_actions().collect();
+    }
+    let reads = open_order_reads(&seen);
+    assert!(
+        reads.iter().any(|r| r.url.contains("symbol=BTCUSDT")),
+        "{seen:?}"
+    );
+}

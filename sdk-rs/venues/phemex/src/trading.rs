@@ -2795,6 +2795,13 @@ impl PhemexPerpetuals {
         {
             self.note_canceled_replacement(cx, command);
         }
+        // The ack proves the edit, but the store keeps the old price until a Replace
+        // frame or a periodic read lands; re-read the symbol's open orders now.
+        if result.is_ok()
+            && let Call::Amend { before, .. } = &request.call
+        {
+            self.orders_uncertain(cx, vec![before.symbol.clone()], None, cx.now);
+        }
         if let Some((plan, slot, context)) = &managed {
             let fact = match &result {
                 Ok(()) => WriteFact::Accepted {
