@@ -84,12 +84,13 @@ pub struct OwnPlacements {
 }
 
 /// The leg kinds (`sl`, `tp`, `tsl`) one native order a placement creates
-/// could carry. `full`: two of its full-position (`amount: 0`) stop and
-/// take-profit legs, which a venue may merge into one order (an OKX `oco`).
+/// could carry. `full`: the side of two of its full-position (`amount: 0`)
+/// stop and take-profit legs, which a venue may merge into one order (an OKX
+/// `oco`); hedged, each side's position has its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegGroup {
     kinds: Vec<&'static str>,
-    full: bool,
+    full: Option<safe_cex_engine::model::OrderSide>,
 }
 
 /// A placement's `LegGroup`s, by symbol.
@@ -114,7 +115,20 @@ pub fn leg_kinds(orders: &[safe_cex_engine::model::PlaceOrderOpts]) -> LegKinds 
         ];
         let kinds: Vec<_> = std::iter::once(kind).chain(attached).flatten().collect();
         if !kinds.is_empty() {
-            groups.push((order.symbol.clone(), LegGroup { kinds, full: false }));
+            groups.push((order.symbol.clone(), LegGroup { kinds, full: None }));
+        }
+        // A reduce-only OKX `trigger` row reads as a stop or take-profit by
+        // where its price sits: either one leg, never both.
+        if order.kind == OrderType::Conditional {
+            for kind in ["sl", "tp"] {
+                groups.push((
+                    order.symbol.clone(),
+                    LegGroup {
+                        kinds: vec![kind],
+                        full: None,
+                    },
+                ));
+            }
         }
     }
     let full = |kind: OrderType| {
@@ -129,7 +143,7 @@ pub fn leg_kinds(orders: &[safe_cex_engine::model::PlaceOrderOpts]) -> LegKinds 
             .any(|take| take.symbol == stop.symbol && take.side == stop.side);
         let group = LegGroup {
             kinds: vec!["sl", "tp"],
-            full: true,
+            full: Some(stop.side),
         };
         if merges && !groups.contains(&(stop.symbol.clone(), group.clone())) {
             groups.push((stop.symbol.clone(), group));
@@ -137,6 +151,14 @@ pub fn leg_kinds(orders: &[safe_cex_engine::model::PlaceOrderOpts]) -> LegKinds 
     }
     groups
 }
+
+/// An order's leg suffixes, its rows' client ids and parents, and the sides
+/// of its full-position (`amount: 0`) rows, as `observe_legs` gathers them.
+type RowLegs = (
+    Vec<String>,
+    Vec<String>,
+    Vec<safe_cex_engine::model::OrderSide>,
+);
 
 /// A row's leg suffix as a kind: OKX `_sl`, BloFin `__stop_loss`.
 fn leg_kind(leg: &str) -> &str {
@@ -148,8 +170,9 @@ fn leg_kind(leg: &str) -> &str {
 }
 
 /// How long an own join's acknowledgement waits for its new leg row. OKX
-/// allows one leg of each kind, so once the join is acknowledged no other
-/// client can add a leg until one is deleted.
+/// allows one leg of each kind, so once the join lands no other client can
+/// add a leg until one is deleted. Two clients joining the same algo at once
+/// both succeed (the later amend re-prices the leg); that race is not detected.
 const OWN_JOIN_WINDOW: Duration = Duration::from_secs(60);
 
 /// A fill's native order id on a client-keyed venue (`OwnPlacements::resolve`).
@@ -496,7 +519,7 @@ impl OwnPlacements {
         in_flight: impl Fn(&str) -> bool,
     ) {
         let now = Instant::now();
-        let mut current: HashMap<Key, (Vec<String>, Vec<String>, bool)> = HashMap::new();
+        let mut current: HashMap<Key, RowLegs> = HashMap::new();
         for order in orders {
             // By its native id, or the client id or parent a child also links
             // through (an OKX algo whose ack was lost keeps its receipt's id).
@@ -513,7 +536,9 @@ impl OwnPlacements {
                     .entry((order.symbol.clone(), native.to_owned()))
                     .or_default();
                 legs.push(leg.to_owned());
-                *full |= order.amount == 0.0;
+                if order.amount == 0.0 {
+                    full.push(order.side);
+                }
                 for alias in aliases.into_iter().flatten() {
                     if !alias.is_empty() && alias != native && !known.iter().any(|k| k == alias) {
                         known.push(alias.to_owned());
@@ -527,7 +552,7 @@ impl OwnPlacements {
                 .get(&key)
                 .filter(|(_, expiry)| now < *expiry)
                 .map(|(seen, _)| seen.clone());
-            if seen.is_none() && self.unsent_leg(&key, &aliases, &legs, full, now) {
+            if seen.is_none() && self.unsent_leg(&key, &aliases, &legs, &full, now) {
                 self.mark_joint(&key, &aliases, now);
             }
             let grew = seen.is_some_and(|seen| legs.iter().any(|leg| !seen.contains(leg)));
@@ -550,13 +575,14 @@ impl OwnPlacements {
     /// Whether an order's rows carry legs that no one native order of a
     /// placement recording it, by its native id or an alias, could: each leg
     /// must be a kind it sent, and several legs must fit one `LegGroup` (a
-    /// full-position order's only a merged one). Unknown when none did (an amend).
+    /// full-position order's only a merged one on its side). Unknown when none
+    /// did (an amend).
     fn unsent_leg(
         &self,
         (symbol, native): &Key,
         aliases: &[String],
         legs: &[String],
-        full: bool,
+        full: &[safe_cex_engine::model::OrderSide],
         now: Instant,
     ) -> bool {
         let mut expected: Option<Vec<&LegGroup>> = None;
@@ -572,7 +598,11 @@ impl OwnPlacements {
             return false;
         };
         let fits = |group: &&LegGroup| {
-            (legs.len() < 2 || !full || group.full)
+            (legs.len() < 2
+                || full.is_empty()
+                || group
+                    .full
+                    .is_some_and(|side| full.iter().all(|row| *row == side)))
                 && legs.iter().all(|leg| group.kinds.contains(&leg_kind(leg)))
         };
         !groups.iter().any(fits)
@@ -1126,7 +1156,12 @@ mod tests {
     const FULL_SL: &str =
         r#"{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":36000}"#;
     const FULL_TP: &str = r#"{"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":0,"price":45000}"#;
+    const SHORT_FULL_SL: &str =
+        r#"{"symbol":"BTCUSDT","type":"stop_market","side":"buy","amount":0,"price":45000}"#;
+    const SHORT_FULL_TP: &str =
+        r#"{"symbol":"BTCUSDT","type":"take_profit_market","side":"buy","amount":0,"price":36000}"#;
     const SIZED_TP: &str = r#"{"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":1,"price":45000}"#;
+    const TRIGGER: &str = r#"{"symbol":"BTCUSDT","type":"conditional","side":"sell","amount":1,"price":36000,"triggerPrice":36000,"reduceOnly":true}"#;
     const BRACKET: &str = r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":40000,"stopLoss":36000,"takeProfit":45000}"#;
 
     /// Review B's and C's first-look variants: B's TP joins A's new full SL
@@ -1140,6 +1175,9 @@ mod tests {
             format!("[{FULL_SL}]"),
             format!("[{FULL_SL},{SIZED_TP}]"),
             format!("[{FULL_SL},{BRACKET}]"),
+            // Review E (3a49471a), hedged: the short side's SL and TP merge,
+            // the long side's SL `77` stays alone.
+            format!("[{FULL_SL},{SHORT_FULL_SL},{SHORT_FULL_TP}]"),
         ];
         for (command, late) in commands.iter().flat_map(|c| [(c, false), (c, true)]) {
             let mut placements = OwnPlacements::default();
@@ -1163,7 +1201,8 @@ mod tests {
     }
 
     /// A first look that carries only what one of its placement's orders could
-    /// stays own, even while another own placement on the symbol sends others.
+    /// stays own, even while another own placement on the symbol sends others;
+    /// a reduce-only trigger (Review D) may read as either leg.
     #[test]
     fn a_first_look_at_the_legs_a_placement_sent_stays_own() {
         let symbols = [BTC.to_owned()];
@@ -1176,6 +1215,8 @@ mod tests {
         let sl = sent(&format!("[{FULL_SL}]"));
         placements.record_completion(&symbols, &one, r#"["55"]"#, &[], sl.as_ref());
         placements.record_completion(&symbols, &one, r#"["T1"]"#, &[], sl.as_ref());
+        let trigger = sent(&format!("[{TRIGGER}]"));
+        placements.record_completion(&symbols, &one, r#"["44"]"#, &[], trigger.as_ref());
         let mut sized = leg("66_sl");
         sized.amount = 1.0;
         let mut sized_tp = leg("66_tp");
@@ -1187,9 +1228,10 @@ mod tests {
             sized_tp,
             leg("55_sl"),
             leg("T1__stop_loss"),
+            leg("44_tp"),
         ];
         placements.observe_legs(&rows, |_| true);
-        for algo in ["88", "66", "55", "T1"] {
+        for algo in ["88", "66", "55", "T1", "44"] {
             let child = format!("child-{algo}");
             placements.link(BTC, &child, &[algo.into()]);
             assert!(placements.placed(BTC, &child), "{algo}");

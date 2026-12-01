@@ -228,13 +228,17 @@ identities its own clients placed, read through `AccountHandle::placements`
     (`leg_kinds`: one order's stop/take-profit kind and attached SL/TP, or a
     full-position SL and TP on one side, which OKX merges into one `oco`). An
     order's first look, whenever it comes, is joint unless all its legs fit one
-    of those (a full-position order's several legs only the merged pair); OKX
+    of those (a full-position order's several legs only the merged pair on
+    its side); OKX
     `_sl`/`_tp` and BloFin `__stop_loss`/`__take_profit` both read as SL/TP.
     Amends record nothing. A placement that joins an order it could join at dispatch
     (`joinable`) expects that new leg for a minute, when its ack comes before
     the row. A joint order's triggered children link to nobody, by its native
     id or by its rows' client ids and parents, for as long as it stays
     recorded. A venue that re-keys a row's leg on its own fails open the same way.
+    A reduce-only OKX `trigger` may read as either leg. Not detected: two
+    logins joining the same algo at once both succeed, the later amend
+    re-pricing the leg, and the login whose ack expects it claims its children.
 - **OKX TP/SL legs** placed with an order are their own `order-algo` writes,
   never `attachAlgoOrds`, so each leg's `algoId` is in its completion and the
   child its trigger creates links as above (`tests/own_placements_okx.rs`).
