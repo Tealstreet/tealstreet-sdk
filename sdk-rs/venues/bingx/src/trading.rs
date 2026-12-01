@@ -1555,7 +1555,8 @@ impl Trading {
         for o in orders {
             if let Some(id) = &o.client_order_id {
                 // A caller ID shaped as a bracket link would cascade to foreign legs.
-                if cascade::reserved(id) {
+                // Normalised as links are read, so padding or case can't slip one in.
+                if cascade::reserved(&id.trim().to_ascii_lowercase()) {
                     return Err(format!(
                         "BingX client order ids starting with {} are reserved",
                         cascade::LINK_PREFIX

@@ -115,13 +115,20 @@ fn a_split_entry_and_a_plain_order_stay_unlinked() {
 
 #[test]
 fn a_caller_id_in_the_link_namespace_is_refused_before_any_write() {
-    let mut h = Harness::new(None);
-    h.place(vec![PlaceOrderOpts {
-        client_order_id: Some("tslkmine".into()),
-        ..opts()
-    }]);
-    assert!(h.requests.is_empty());
-    assert!(h.done[0].is_err());
+    // Claude FINDINGS on e50fa2d5: padding must not slip a link past the refusal.
+    for id in [
+        "tslkmine".to_owned(),
+        format!(" {STEM}eb"),
+        format!("{STEM}eb\t"),
+    ] {
+        let mut h = Harness::new(None);
+        h.place(vec![PlaceOrderOpts {
+            client_order_id: Some(id.clone()),
+            ..opts()
+        }]);
+        assert!(h.requests.is_empty(), "{id:?}");
+        assert!(h.done[0].is_err(), "{id:?}");
+    }
 }
 
 #[test]
