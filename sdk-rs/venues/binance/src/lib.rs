@@ -2153,6 +2153,9 @@ impl Venue for BinanceFutures {
             return;
         }
 
+        if self.on_trading_timer(cx, timer) {
+            return;
+        }
         for state in self.books.values_mut() {
             if matches!(state.sync, Sync::Cooldown(t) if t == timer) {
                 state.sync = Sync::Idle;

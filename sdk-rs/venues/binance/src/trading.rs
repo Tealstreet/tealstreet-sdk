@@ -24,7 +24,7 @@ use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::text::JoinWith;
 use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, LegRole, WritePlan};
 use safe_cex_engine::{
-    Command, CommandId, Cx, ErrorKind, Method, Outcome, Response, VenueError, num,
+    Command, CommandId, Cx, ErrorKind, Method, Outcome, Response, TimerId, VenueError, num,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -42,6 +42,10 @@ const INVALID_ORDER_STATUS: i64 = -4000;
 const PENDING_MODIFICATION: i64 = -5043;
 const UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
+/// PM applies an acknowledged algo cancel about 1.1 s later (seen live, TEAL-187),
+/// so a still-NEW read-back is read again this often, at most this many times.
+const PM_SETTLE_MS: f64 = 500.0;
+const PM_SETTLE_READS: u8 = 8;
 
 pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
     if error.outcome == Some(Outcome::Unknown)
@@ -114,6 +118,8 @@ enum Call {
     },
     VerifyPmAlgo {
         target: CancelTarget,
+        /// Earlier reads that found the cancel not yet applied.
+        attempt: u8,
     },
     /// Spot's PERCENT_PRICE reference, read unsigned before an amend's cancel.
     BandReference(BandCheck),
@@ -207,6 +213,8 @@ struct Job {
     /// Putting it back is under way; the replacement's refusal.
     restoring: Option<String>,
     report: Option<PlacementReport>,
+    /// A PM algo cancel is still settling: the next step waits for this timer.
+    waiting: Option<TimerId>,
 }
 
 struct PlacementReport {
@@ -935,6 +943,21 @@ impl BinanceFutures {
         }
     }
 
+    /// A PM algo cancel's settle wait ended: its job reads the order again.
+    pub(crate) fn on_trading_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
+        let Some((&command, job)) = self
+            .trading
+            .jobs
+            .iter_mut()
+            .find(|(_, job)| job.waiting == Some(timer))
+        else {
+            return false;
+        };
+        job.waiting = None;
+        self.advance(cx, command);
+        true
+    }
+
     /// Send the job's next step, or finish it.
     fn advance(&mut self, cx: &mut Cx<'_, Pending>, command: CommandId) {
         let Some(job) = self.trading.jobs.get_mut(&command) else {
@@ -1338,8 +1361,8 @@ impl BinanceFutures {
         response: Result<Response<'_>, &str>,
         local_error: Option<VenueError>,
     ) {
-        if let Call::VerifyPmAlgo { target } = &request.call {
-            return self.pm_cancel_readback(cx, &request, target.clone(), response);
+        if let Call::VerifyPmAlgo { target, attempt } = &request.call {
+            return self.pm_cancel_readback(cx, &request, target.clone(), *attempt, response);
         }
         if let Call::BandReference(check) = &request.call {
             return self.band_readback(cx, request.command, check.clone(), response);
@@ -2100,6 +2123,7 @@ impl BinanceFutures {
         cx: &mut Cx<'_, Pending>,
         request: &Request,
         target: CancelTarget,
+        attempt: u8,
         response: Result<Response<'_>, &str>,
     ) {
         #[derive(Deserialize)]
@@ -2113,30 +2137,70 @@ impl BinanceFutures {
             actual_price: String,
             trigger_time: u64,
         }
-        let valid = response
+        // Live, the read right after the ack has also answered -2013 for our own algo.
+        let not_yet_queryable = response
+            .as_ref()
+            .ok()
+            .and_then(venue_error)
+            .is_some_and(|(code, _)| code == NO_SUCH_ORDER);
+        let proof = response
             .ok()
             .filter(|r| (200..300).contains(&r.status) && venue_error(r).is_none())
             .filter(|r| r.body.trim_start().starts_with('{'))
-            .and_then(|r| serde_json::from_str::<Proof>(r.body).ok())
-            .is_some_and(|p| {
-                // Execution requires a triggered child: all three never-triggered fields prove zero fills.
-                // https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#query-current-um-open-algo-order-user_data
-                p.algo_id > 0
-                    && target.native == Some(p.algo_id)
-                    && p.client_algo_id == target.id
-                    && p.symbol == target.symbol
-                    && p.algo_status == "CANCELED"
-                    && p.actual_order_id.is_empty()
-                    && p.trigger_time == 0
-                    && p.actual_price
-                        .parse::<f64>()
-                        .is_ok_and(|price| price == 0.0)
-            })
-            && self.cancel_target_is_current(cx, &target, true)
+            .and_then(|r| serde_json::from_str::<Proof>(r.body).ok());
+        // A filled or rebound target can never be proven cancelled, so it is not read again.
+        let current = self.cancel_target_is_current(cx, &target, true)
             && cx
                 .store
                 .order(&target.id)
                 .is_none_or(|order| order.filled == 0.0 && order.status != OrderStatus::Closed);
+        // Execution requires a triggered child: all three never-triggered fields prove zero fills.
+        // https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#query-current-um-open-algo-order-user_data
+        let untriggered = |p: &Proof| {
+            p.algo_id > 0
+                && target.native == Some(p.algo_id)
+                && p.client_algo_id == target.id
+                && p.symbol == target.symbol
+                && p.actual_order_id.is_empty()
+                && p.trigger_time == 0
+                && p.actual_price
+                    .parse::<f64>()
+                    .is_ok_and(|price| price == 0.0)
+        };
+        // A triggered NEW is never read again: no later answer can prove zero fills.
+        let settling = current
+            && (not_yet_queryable
+                || proof
+                    .as_ref()
+                    .is_some_and(|p| p.algo_status == "NEW" && untriggered(p)));
+        let valid = current
+            && proof
+                .as_ref()
+                .is_some_and(|p| p.algo_status == "CANCELED" && untriggered(p));
+        // Only the same read is repeated; the cancel itself is never resent.
+        if !valid
+            && settling
+            && attempt < PM_SETTLE_READS
+            && let Some(job) = self.trading.jobs.get_mut(&request.command)
+        {
+            let native = target.native.expect("matched native").to_string();
+            job.steps.push_front(vec![Planned {
+                receipts: Vec::new(),
+                method: Method::Get,
+                path: crate::paths::PM_ALGO_QUERY,
+                query: Query::new().str("algoId", &native),
+                call: Call::VerifyPmAlgo {
+                    target,
+                    attempt: attempt + 1,
+                },
+                roles: Vec::new(),
+            }]);
+            job.outstanding = job.outstanding.saturating_sub(1);
+            if job.outstanding == 0 {
+                job.waiting = Some(cx.set_timer(PM_SETTLE_MS));
+            }
+            return;
+        }
         if valid {
             self.mark_captured_canceled(cx, &[target], true);
         }
@@ -2634,7 +2698,7 @@ impl BinanceFutures {
                         method: Method::Get,
                         path: crate::paths::PM_ALGO_QUERY,
                         query: Query::new().str("algoId", &identity),
-                        call: Call::VerifyPmAlgo { target },
+                        call: Call::VerifyPmAlgo { target, attempt: 0 },
                         roles: Vec::new(),
                     }]);
                 }

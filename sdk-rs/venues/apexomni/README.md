@@ -75,6 +75,21 @@ Unknown statuses produce `row.skipped` and preserve the existing live order;
 they cannot establish cancellation or another terminal outcome. A new mapping
 requires the actual venue value and evidence of its meaning.
 
+## Limit amends (TEAL-29)
+
+ApeX documents no order modify, so an amend cancels, proves the cancel, then places a
+replacement. ApeX also publishes and enforces no limit-price band. Live on 2026-12-02
+(team row 29, DOGE-USDT at 0.0591), post-only buys at 0.1× and sells at 10× rested, and a GTC
+buy at 1.10× filled at the book. `maxMarketPriceRange` (0.045 there) does not bound limits, so
+no band check is made before the cancel; inventing one would refuse valid orders.
+
+What still ends an amended order is a replacement ApeX refuses after the cancel landed. Live:
+moving a resting sell to 10.0 cancelled it, then the replacement drew code 3
+`ORDER_THERE_IS_NOT_ENOUGH_MARGIN_TO_OPEN_POSITION`. Code 3 is shared, so only its exact captured
+keys are refusals: that margin key (`InsufficientBalance`) and the reduce-only key. Either one
+reports "Your … order was cancelled and its replacement was declined", with no
+`order.outcome_unknown` and no reconciliation read. Any other code 3 key stays Unknown.
+
 ## Socket supervision
 
 Private sockets use `safe_cex_engine::socket::Supervisor` with a ten-second
