@@ -2680,3 +2680,19 @@ binance value is covered by #3946's 2526208.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | coinbase | 2546659 | 2554880 | 2556928 |
+
+## 2026-12-01 — rule-17 reserve restored for combined and binance (from bot #3982)
+
+#3946's Binance percent-price amend leaves the combined package and the binance
+family within 10 KiB of their caps on master `4344f57f` (Rust SDK run
+46754115786, which the wasm-caps bot used for #3982). The combined consumers job
+measures 18362094 B, and the sealed `wasm-family-binance` artifact measures
+2520520 B. Rule 17 gives ceil((18362094 + 10 KiB) / 1 KiB) KiB = 18372608 and
+ceil((2520520 + 10 KiB) / 1 KiB) KiB = 2531328. The bot PR cannot go green, so
+the raise lands here as the master baseline. Open PRs raise above it only by
+their own growth.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18362094 | 18369536 | 18372608 |
+| binance | 2520520 | 2526208 | 2531328 |
