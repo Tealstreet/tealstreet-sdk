@@ -105,6 +105,21 @@ fn linked_entry<'a>(order: &'a Order, links: &'a Links) -> Option<(&'a str, &'st
     }
     entry_link(order.client_order_id.as_deref()).or_else(|| entry_link(links.get(&order.id)))
 }
+/// Unfilled entries whose client ID the store never knew, decided at admission
+/// so a snapshot dropping the row mid-cancel can't hide one.
+pub(super) fn unidentified(cx: &Cx<'_, Pending>, links: &Links, ids: &[String]) -> Vec<String> {
+    ids.iter()
+        .filter(|id| {
+            cx.store.order(id).is_some_and(|order| {
+                matches!(order.kind, OrderType::Limit | OrderType::Market)
+                    && order.filled == 0.0
+                    && order.client_order_id.as_deref().is_none_or(str::is_empty)
+                    && links.get(id).is_none()
+            })
+        })
+        .cloned()
+        .collect()
+}
 /// Decided before admission: a cascade's reads need the preflight's read role.
 pub(super) fn any_linked(store: &safe_cex_engine::Store, links: &Links, ids: &[String]) -> bool {
     ids.iter().any(|id| {
@@ -634,6 +649,7 @@ pub(super) fn missed_link(
     body: &str,
     ids: &[String],
     absent: bool,
+    unidentified: &[String],
 ) -> Option<String> {
     let [id] = ids else { return None };
     let own = serde_json::from_str::<Reply<'_>>(body)
@@ -652,12 +668,7 @@ pub(super) fn missed_link(
         || store
             .order(id)
             .is_some_and(|order| linked_entry(order, links).is_some());
-    let unknown = store.order(id).is_some_and(|order| {
-        matches!(order.kind, OrderType::Limit | OrderType::Market)
-            && order.filled == 0.0
-            && order.client_order_id.as_deref().is_none_or(str::is_empty)
-            && links.get(id).is_none()
-    });
+    let unknown = unidentified.iter().any(|known| known == id);
     let ruled_out = own.as_ref().is_some_and(|row| {
         !row.client_order_id.is_empty() && entry_link(Some(&row.client_order_id)).is_none()
     });

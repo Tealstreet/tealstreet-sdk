@@ -167,6 +167,8 @@ struct Job {
     cascade: Option<cascade::Cascade>,
     /// Cancelled entries whose link only the venue's reply revealed.
     missed: Vec<String>,
+    /// Entries this cancel covers whose client ID the store never knew.
+    unidentified: Vec<String>,
 }
 struct Run {
     job: Job,
@@ -1412,8 +1414,14 @@ impl Trading {
             },
             Ok(_),
         ) = (&request.call, &result)
-            && let Some(note) =
-                cascade::missed_link(cx.store, &self.links, response.body, ids, absent)
+            && let Some(note) = cascade::missed_link(
+                cx.store,
+                &self.links,
+                response.body,
+                ids,
+                absent,
+                &run.job.unidentified,
+            )
         {
             run.job.missed.push(note);
         }
@@ -1868,6 +1876,7 @@ impl Trading {
     fn cancel_orders(&self, cx: &Cx<'_, Pending>, ids: &[String]) -> Result<Job, String> {
         let mut job = self.cancel(cx, ids)?;
         cascade::attach(cx, &self.links, &mut job, ids);
+        job.unidentified = cascade::unidentified(cx, &self.links, ids);
         Ok(job)
     }
     fn cancel_all(&self, cx: &Cx<'_, Pending>, symbol: &str) -> Result<Job, String> {

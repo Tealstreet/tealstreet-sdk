@@ -611,6 +611,20 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
         "{}",
         failure(&h)
     );
+    // An ID-less entry is decided at admission: a snapshot dropping its row
+    // while the cancel is in flight can't hide it.
+    let mut h = harness(vec![id_less()]);
+    cancel(&mut h, &[ENTRY]);
+    h.engine.store_mut().set_orders(Vec::new());
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED)
+            .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), ""),
+    ));
+    assert!(
+        failure(&h).contains("didn’t report its client ID"),
+        "{}",
+        failure(&h)
+    );
     // An already-gone entry is ruling 5's residual: no warning.
     let mut h = harness(vec![id_less()]);
     cancel(&mut h, &[ENTRY]);
