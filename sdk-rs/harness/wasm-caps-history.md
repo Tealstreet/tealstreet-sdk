@@ -2681,18 +2681,20 @@ logged size. Every other family and the combined cap keep theirs.
 | --- | ---: | ---: | ---: |
 | okx | 2289555 | 2282496 | 2299904 |
 
-## 2026-12-01 — #3981 raises the Backpack family and combined caps
+## 2026-12-01 — #3981 raises the Backpack family cap
 
 At #3981 head `dc3206bc`, Rust SDK run 46764178662 fails `wasm family (backpack)`
 (job 143061358574) and `replay measurement (backpack)` (job 143061359212) with
-`venue wasm 2312798 exceeds 2290688 bytes`, and `replay combined consumers`
-(job 143061357812) with `combined wasm 18415614 exceeds 18369536 bytes`. The
-growth is the TEAL-180 entry-cancel TP/SL cascade: bracket links, the entry and
-leg read-backs, lenient reply rows and their diagnostics; the combined figure also
-carries #3953's OKX cascade, on which this branch is stacked. Rule 17 gives
-ceil((measured + 10 KiB) / 1 KiB) KiB for each; every other family keeps its cap.
+`venue wasm 2312798 exceeds 2290688 bytes`. The growth is the TEAL-180
+entry-cancel TP/SL cascade: bracket links, the entry and leg read-backs, lenient
+reply rows and their diagnostics. Rule 17 gives ceil((2312798 + 10 KiB) / 1 KiB)
+KiB = 2323456; every other family keeps its cap.
+
+The same run's `replay combined consumers` (job 143061357812) measured 18415614
+bytes against 18369536. That figure includes #3953's OKX growth, which #3953 raises
+itself, so the combined cap is not raised here: it is sized from a CI run after
+#3953 and #3974 land and master is merged, counting only #3981's growth.
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | backpack | 2312798 | 2290688 | 2323456 |
-| combined | 18415614 | 18369536 | 18425856 |
