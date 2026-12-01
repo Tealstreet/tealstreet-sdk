@@ -390,7 +390,10 @@ fn a_fill_seen_only_in_the_read_back_keeps_its_legs() {
 fn an_entry_not_confirmed_cancelled_names_its_legs() {
     for (status, answer) in [
         (200, entry_row(ENTRY, "OPEN", "0")),
-        (404, r#"{"code":1004,"message":"Data Not Found","status":404}"#.to_owned()),
+        (
+            404,
+            r#"{"code":1004,"message":"Data Not Found","status":404}"#.to_owned(),
+        ),
         (200, entry_row("7112345678901234511", "CANCELLED", "0")),
     ] {
         let mut e = boot();
@@ -504,7 +507,9 @@ fn a_leg_row_failing_any_identity_check_is_never_cancelled() {
         let actions = reply(&mut e, &only, 200, ACK);
         let error = failure(&actions);
         assert!(
-            error.message.contains(&format!("stop-loss of cancelled entry {ENTRY}")),
+            error
+                .message
+                .contains(&format!("stop-loss of cancelled entry {ENTRY}")),
             "{}",
             error.message
         );
@@ -595,7 +600,10 @@ fn an_entry_known_only_by_native_id_is_read_back_once() {
     assert_eq!(body(&own), serde_json::json!({"sa": ACCOUNT, "oi": NATIVE}));
     let actions = reply(&mut e, &own, 200, ACK);
     let read = http(&actions, "v1/order");
-    assert_eq!(body(&read), serde_json::json!({"sa": ACCOUNT, "oi": NATIVE}));
+    assert_eq!(
+        body(&read),
+        serde_json::json!({"sa": ACCOUNT, "oi": NATIVE})
+    );
     let actions = reply(&mut e, &read, 200, &entry_row(ENTRY, "CANCELLED", "0"));
     let actions = reply(
         &mut e,
@@ -614,8 +622,20 @@ fn an_entry_known_only_by_native_id_is_read_back_once() {
     let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
     let read = http(&actions, "v1/order");
     let actions = reply(&mut e, &read, 200, &entry_row("42", "CANCELLED", "0"));
+    // Done at once; the open-orders read here is the routine post-command refresh.
     assert!(matches!(finished(&actions), Some(Ok(_))));
-    assert!(try_http(&actions, "open_orders").is_none());
+    assert!(try_http(&actions, "cancel_order").is_none());
+
+    // A read-back without a client ID can't rule it out.
+    let mut e = boot();
+    seed_entry(&mut e, NATIVE, None, 0.);
+    let actions = cancel(&mut e, &[NATIVE]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let read = http(&actions, "v1/order");
+    let row = entry_row("42", "CANCELLED", "0").replace(r#""co":"42","#, "");
+    let error = failure(&reply(&mut e, &read, 200, &row));
+    assert!(error.message.contains(NATIVE), "{}", error.message);
+    assert!(error.message.contains("may still be open"));
 
     // A failed read-back can't rule it out.
     let mut e = boot();
@@ -672,4 +692,30 @@ fn a_later_failure_still_names_unresolved_legs_and_unattempted_cancels() {
         error.message
     );
     assert!(error.message.contains("43"), "{}", error.message);
+}
+
+#[test]
+fn a_leg_the_command_cancelled_first_is_not_reported_missing() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    seed_plain(&mut e, SL);
+    let actions = cancel(&mut e, &[SL, ENTRY]);
+    let own = http(&actions, "cancel_order");
+    assert_eq!(body(&own)["co"], SL);
+    let actions = reply(&mut e, &own, 200, ACK);
+    let entry_cancel = http(&actions, "cancel_order");
+    assert_eq!(body(&entry_cancel)["co"], ENTRY);
+    let actions = reply(&mut e, &entry_cancel, 200, ACK);
+    let read = http(&actions, "v1/order");
+    let actions = reply(&mut e, &read, 200, &entry_row(ENTRY, "CANCELLED", "0"));
+    let actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        200,
+        &open_orders(&[leg(&tp_leg())]),
+    );
+    let tp = http(&actions, "cancel_order");
+    assert_eq!(body(&tp)["oi"], TP_NATIVE);
+    let actions = reply(&mut e, &tp, 200, ACK);
+    assert!(matches!(finished(&actions), Some(Ok(_))));
 }

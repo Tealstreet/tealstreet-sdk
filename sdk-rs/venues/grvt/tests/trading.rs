@@ -3856,11 +3856,20 @@ fn an_id_never_seen_is_cancelled_only_in_grvts_own_id_forms() {
             "cancel_order",
         );
         assert!(r.body.as_deref().unwrap().contains(wire), "{:?}", r.body);
-        assert!(
-            done(&reply(&mut e, &r, 200, r#"{"r":{"a":true}}"#), 96)
-                .unwrap()
-                .is_ok()
-        );
+        let mut actions = reply(&mut e, &r, 200, r#"{"r":{"a":true}}"#);
+        // TEAL-183: an ID known only natively may be another client's unfilled
+        // bracket entry, so its cancel reads it back once (trading/cascade.rs);
+        // a plain client ID in the read-back rules a bracket out.
+        if id.starts_with("0x") {
+            let read = http(actions, "v1/order");
+            actions = reply(
+                &mut e,
+                &read,
+                200,
+                r#"{"r":{"oi":"0xabc","im":false,"ti":"GOOD_TILL_TIME","po":false,"ro":false,"l":[{"i":"BTC_USDT_Perp","s":"1","lp":"100","ib":true}],"m":{"co":"77","ct":"1699999999000000000"},"s1":{"s":"CANCELLED","ts":["0"],"ut":"1700000000000000000"}}}"#,
+            );
+        }
+        assert!(done(&actions, 96).unwrap().is_ok());
     }
     let actions = command(
         &mut e,

@@ -1,4 +1,5 @@
 //! Preflighted sequential writes. A cancellation ACK alone never permits replacement.
+mod cascade;
 pub(crate) mod protection;
 use crate::account::{BUILDER_MAINNET, BUILDER_TESTNET, BuilderState, decode_order};
 use crate::provider::{Create, Leg, Metadata, Placement, Signature, Trigger, TriggerDetails};
@@ -81,7 +82,10 @@ impl Request {
     pub(crate) fn is_read(&self) -> bool {
         matches!(
             self.step.effect,
-            Effect::Inspect(_) | Effect::Verify(_) | Effect::ReadSymbol(_)
+            Effect::Inspect(_)
+                | Effect::Verify(_)
+                | Effect::ReadSymbol(_)
+                | Effect::Cascade(cascade::Link::Entry(_) | cascade::Link::Legs(_))
         )
     }
     pub(crate) fn is_symbol_read(&self) -> bool {
@@ -112,6 +116,8 @@ struct Plan {
     /// A write step took effect, so a later refusal cannot mean nothing happened.
     effective: bool,
     create_report: Option<CreateReport>,
+    /// Unfilled entries this cancel covers, whose TP/SL legs follow them (TEAL-183).
+    cascade: Option<Box<cascade::Cascade>>,
 }
 struct CreateReport {
     journal: WritePlan,
@@ -130,6 +136,7 @@ impl Plan {
             cancel_attempts: vec![],
             effective: false,
             create_report: None,
+            cascade: None,
         }
     }
 }
@@ -147,7 +154,12 @@ enum Effect {
     CancelExact(Target),
     Inspect(Box<Amend>),
     Verify(Target),
-    Leverage { symbol: String, leverage: f64 },
+    Leverage {
+        symbol: String,
+        leverage: f64,
+    },
+    /// An entry-cancel cascade's read-back, leg read or leg cancel.
+    Cascade(cascade::Link),
 }
 struct CancelScope {
     instrument: String,
@@ -774,8 +786,9 @@ impl Grvt {
         execution: Option<(bool, f64)>,
         used: &mut HashSet<String>,
     ) -> Result<Step, VenueError> {
-        self.placement_with_maximum_check(cx, opts, parent, execution, used, true)
+        self.placement_with_maximum_check(cx, opts, parent, execution, used, true, None)
     }
+    #[allow(clippy::too_many_arguments)]
     fn placement_with_maximum_check(
         &self,
         cx: &Cx<'_, Pending>,
@@ -784,6 +797,7 @@ impl Grvt {
         execution: Option<(bool, f64)>,
         used: &mut HashSet<String>,
         enforce_maximum: bool,
+        link: Option<String>,
     ) -> Result<Step, VenueError> {
         if opts.stp_mode.is_some() {
             return Err("Per-order self-trade prevention is unsupported on GRVT".into());
@@ -914,9 +928,17 @@ impl Grvt {
             return Err("GRVT market orders cannot be post-only".into());
         }
         let n = nonce(cx, true)?;
-        let client = if let Some(id) = &opts.client_order_id {
+        let client = if let Some(id) = link {
+            id
+        } else if let Some(id) = &opts.client_order_id {
             if !valid_client(id) {
                 return Err("GRVT client order ID must be a canonical integer between 1 and 9223372036854775807".into());
+            }
+            if cascade::reserved(id) {
+                return Err(
+                    "GRVT client order IDs of 19 digits starting 71 are reserved for TP/SL links"
+                        .into(),
+                );
             }
             id.clone()
         } else {
@@ -1120,6 +1142,20 @@ impl Grvt {
                     {
                         return Err("GRVT trigger orders cannot carry attached brackets".into());
                     }
+                    // A bracket shares one client ID stem, so cancelling its unfilled
+                    // entry finds its legs (TEAL-183). Brackets never take caller IDs.
+                    let legs: Vec<OrderType> = [
+                        (OrderType::StopLoss, opts.stop_loss),
+                        (OrderType::TakeProfit, opts.take_profit),
+                    ]
+                    .into_iter()
+                    .filter_map(|(kind, price)| price.map(|_| kind))
+                    .collect();
+                    let stem = if legs.is_empty() || opts.client_order_id.is_some() {
+                        None
+                    } else {
+                        Some(cascade::bracket_stem(cx)?)
+                    };
                     // Legacy TS keeps the maximum guard for caller IDs;
                     // replacement and put-back also stay bounded.
                     let entry = self.placement_with_maximum_check(
@@ -1129,6 +1165,7 @@ impl Grvt {
                         None,
                         &mut used,
                         opts.client_order_id.is_some(),
+                        stem.as_deref().map(|stem| cascade::entry_id(stem, &legs)),
                     )?;
                     let Effect::Place(entry_order) = &entry.effect else {
                         unreachable!()
@@ -1178,6 +1215,7 @@ impl Grvt {
                                 Some((true, 0.)),
                                 &mut used,
                                 false,
+                                stem.as_deref().map(|stem| cascade::leg_id(stem, kind)),
                             )?);
                         }
                     }
@@ -1252,6 +1290,7 @@ impl Grvt {
                         effect: Effect::Cancel(id),
                     });
                 }
+                cascade::attach(self, cx, &mut plan);
             }
             Command::CancelSymbolOrders { symbol, .. } => {
                 #[derive(Serialize)]
@@ -1512,6 +1551,9 @@ impl Grvt {
             }
             Effect::Cancel(id) => {
                 cx.store.set_order_status(id, OrderStatus::Canceling);
+                if let Some(cascade) = &mut plan.cascade {
+                    cascade.sent(id);
+                }
             }
             Effect::CancelSymbol(symbol) => {
                 for id in &plan.affected {
@@ -1545,6 +1587,7 @@ impl Grvt {
         for id in &plan.affected {
             if error.is_some()
                 && plan.scope.is_none()
+                && !plan.cascade.as_ref().is_some_and(|c| c.cancelled(id))
                 && cx
                     .store
                     .order(id)
@@ -1555,6 +1598,30 @@ impl Grvt {
         }
         self.account.orders_revision += 1;
         self.trading.busy = false;
+        // Every unresolved leg, and every cancel a failure left unattempted, is
+        // named: a cascade never ends silently while a leg may still be open.
+        let mut error = error;
+        if let Some(cascade) = &plan.cascade {
+            let skipped = error
+                .as_ref()
+                .and_then(|error| cascade::skipped_note(&plan.steps, &error.message));
+            let notes: Vec<String> = cascade.detail().into_iter().chain(skipped).collect();
+            if !notes.is_empty() {
+                let mut terminal = error.take().unwrap_or_else(|| {
+                    VenueError::new(
+                        "GRVT cancelled the entry, but not every stop-loss or take-profit placed with it",
+                    )
+                    .kind(ErrorKind::Rejected)
+                    .outcome(Outcome::Rejected)
+                });
+                terminal.message = format!("{}. {}", terminal.message, notes.join(". "));
+                terminal.presents = true;
+                if cascade.unknown {
+                    terminal.outcome = Some(Outcome::Unknown);
+                }
+                error = Some(terminal);
+            }
+        }
         match error {
             Some(mut error) => {
                 if let Some(edit) = &plan.protection
@@ -1671,6 +1738,20 @@ impl Grvt {
         outcome: Outcome,
     ) {
         let mut request = request;
+        if let Effect::Cascade(link) = request.step.effect {
+            // A cascade call never ends the command: its failure is named.
+            if let Some(cascade) = &mut request.plan.cascade {
+                cascade.failed(link, &error, outcome);
+            }
+            self.trade_step(cx, *request.plan);
+            return;
+        }
+        if let Effect::Cancel(id) = &request.step.effect
+            && outcome != Outcome::Unknown
+            && let Some(cascade) = &mut request.plan.cascade
+        {
+            cascade.entry_cancel_refused(id);
+        }
         if let Effect::Place(order) = &request.step.effect
             && request.plan.protection.is_some()
             && outcome == Outcome::Rejected
@@ -1874,8 +1955,42 @@ impl Grvt {
                         report.next_index += 1;
                     }
                 }
-                Effect::Cancel(_) => {
+                Effect::Cancel(id) => {
                     require_ack(response.body)?;
+                    let read = request
+                        .plan
+                        .cascade
+                        .as_mut()
+                        .and_then(|cascade| cascade.after_entry_cancel(self, id));
+                    if let Some(read) = read {
+                        request.plan.steps.push_front(read);
+                    }
+                }
+                Effect::Cascade(link) => {
+                    let link = *link;
+                    let cascade = request
+                        .plan
+                        .cascade
+                        .as_mut()
+                        .expect("a cascade call belongs to its cascade");
+                    match link {
+                        cascade::Link::Entry(index) => {
+                            if let Some(read) =
+                                cascade.after_entry_read(self, cx, index, response.body)
+                            {
+                                request.plan.steps.push_front(read);
+                            }
+                        }
+                        cascade::Link::Legs(index) => {
+                            let steps = cascade.after_legs_read(self, cx, index, response.body);
+                            for step in steps.into_iter().rev() {
+                                request.plan.steps.push_front(step);
+                            }
+                        }
+                        cascade::Link::Cancel(index, kind) => {
+                            cascade.after_leg_cancel(index, kind, response.body);
+                        }
+                    }
                 }
                 Effect::CancelSymbol(_) => {
                     require_ack(response.body)?;
