@@ -19,8 +19,10 @@ fn limit(cloid: &str, price: f64) -> PlaceOrderOpts {
     .unwrap()
 }
 fn place(e: &mut Engine<Hyperliquid>, command: CommandId, orders: Vec<PlaceOrderOpts>) {
+    // Never earlier than the last event: a placement follows the frames before it.
+    let now = safe_cex_engine::test_support::dispatch_now(e).max(2001.0);
     e.handle(
-        2001.0,
+        now,
         Event::Command(Command::PlaceOrders { command, orders }),
     );
 }
@@ -473,6 +475,50 @@ fn a_full_position_stop_that_ended_frees_its_client_id() {
     message(&mut e, socket, 2200.0, &cancelled.to_string());
     place(&mut e, 8, vec![limit(CLOID, 79.0)]);
     let actions = fire_timers(&mut e);
+    assert!(failed(&actions, 8).is_none(), "{:?}", failed(&actions, 8));
+    assert_eq!(writes(&actions).len(), 1, "{actions:?}");
+}
+
+#[test]
+fn a_cancelled_full_position_stop_frees_its_client_id() {
+    let (mut e, socket) = ready("disabled");
+    place(&mut e, 7, vec![full_position_stop(CLOID)]);
+    let first = writes(&fire_timers(&mut e));
+    reply(&mut e, &first[0], 200, WAITING);
+    fire_timers(&mut e);
+    let row = |status: &str| {
+        json!({"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":77,
+        "cloid":CLOID,"side":"A","limitPx":"80","origSz":"2","sz":"2","reduceOnly":true,
+        "orderType":"Stop Market","triggerPx":"80","isTrigger":true,"isPositionTpsl":true},
+        "status":status}]})
+        .to_string()
+    };
+    message(&mut e, socket, 2100.0, &row("open"));
+    assert!(e.store().order("77").is_some(), "stored");
+    e.handle(
+        2150.0,
+        Event::Command(Command::CancelOrders {
+            command: 9,
+            ids: vec!["77".into()],
+        }),
+    );
+    let cancel = writes(&fire_timers(&mut e));
+    assert_eq!(cancel.len(), 1, "{cancel:?}");
+    reply(
+        &mut e,
+        &cancel[0],
+        200,
+        r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":["success"]}}}"#,
+    );
+    fire_timers(&mut e);
+    // HL's frame follows our cancel ack.
+    let now = safe_cex_engine::test_support::dispatch_now(&e) + 10.0;
+    message(&mut e, socket, now, &row("canceled"));
+    place(&mut e, 8, vec![limit(CLOID, 79.0)]);
+    // Let the write pacing after the cancel run out.
+    let actions = e.drain_plain().collect();
+    let until = safe_cex_engine::test_support::dispatch_now(&e) + 2_000.0;
+    let actions = advance_packet_timers(&mut e, actions, until);
     assert!(failed(&actions, 8).is_none(), "{:?}", failed(&actions, 8));
     assert_eq!(writes(&actions).len(), 1, "{actions:?}");
 }

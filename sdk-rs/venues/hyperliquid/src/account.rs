@@ -3100,15 +3100,17 @@ impl Hyperliquid {
             if update.status == "filled" {
                 self.amend_source_filled(&id);
             }
-            // A repeat of an already-handled terminal frame must not release a newer
-            // unacknowledged placement that reused the cloid (TEAL-48).
-            let repeat = self.account.suppressed.insert(id.clone(), cx.now).is_some();
+            // A terminal frame for an oid suppressed before this record existed belongs to
+            // an older order, and must not release a newer placement that reused the cloid.
+            // A suppression since (our own cancel ack) is this order's (TEAL-48).
+            let suppressed_at = self.account.suppressed.insert(id.clone(), cx.now);
             cx.store.remove_orders(&[&id]);
             if let Some(c) = row.cloid
                 && self.account.records.get(c.as_ref()).is_none_or(|record| {
                     // No oid yet, or an oid-less trigger whose pending id is its cloid.
                     let pending = record.order.id.is_empty() || record.order.id == c.as_ref();
-                    record.order.id == id || (pending && !repeat)
+                    let older = suppressed_at.is_some_and(|at| at <= record.at);
+                    record.order.id == id || (pending && !older)
                 })
             {
                 self.account.records.remove(c.as_ref());
