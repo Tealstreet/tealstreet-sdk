@@ -311,6 +311,18 @@ fn spot_plain_percent_price_bounds_both_sides() {
 }
 
 #[test]
+fn spot_by_side_outranks_a_plain_percent_price_on_the_same_symbol() {
+    // Plain ±10% would refuse a buy at 11950; BY_SIDE's bid ceiling (×1.2) is Binance's rule.
+    let both = format!(
+        r#"{BY_SIDE},{{"filterType":"PERCENT_PRICE","multiplierUp":"1.1","multiplierDown":"0.9","avgPriceMins":5}}"#
+    );
+    let mut h = spot(&both);
+    amend(&mut h, 91, "maker", Some(11950.0), None);
+    answer_reference(&mut h, 200, &reference(r#""10000""#));
+    cancels(&mut h, SPOT_ORDER);
+}
+
+#[test]
 fn spot_without_a_band_keeps_its_cancel_replace_with_no_read() {
     let mut h = spot("");
     amend(&mut h, 91, "maker", Some(50000.0), None);

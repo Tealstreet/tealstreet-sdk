@@ -194,6 +194,9 @@ lets the replacement fail.
   to Options (its exchangeInfo publishes no PERCENT_PRICE), to stops, take-profits or
   trailing stops (a stop's trigger sits outside the band by design), or to USD-M/COIN-M
   (the native modify keeps the order when it is refused).
+- PM uses the store's mark as it stands. After a market-socket outage a stale mark can
+  refuse an amend Binance would accept (the order keeps resting), or pass one it refuses
+  (as before this check).
 - The size-only amend is checked too: its replacement carries the resting price, which
   a moved reference can have left outside the band.
 - The limit compares exactly: the furthest tick inside `reference × multiplier`, with
