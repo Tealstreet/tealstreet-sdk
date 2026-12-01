@@ -147,9 +147,18 @@ describe('recordWriteOp', () => {
       'be',
       'breakeven',
       'trail',
+      'marginmode',
+      'mmode',
     ];
     const missing = orderPlacingHeads.filter((head) => !mod.AUDIT_WRITE_HEADS.has(head));
     expect(missing, `not audited: ${missing.join(', ')}`).toEqual([]);
+  });
+
+  it('records a margin-mode switch but not a margin-mode read', () => {
+    mod.setAuditEnabled(true);
+    mod.recordWriteOp('marginmode ETHUSDT', 'acct', handled());
+    mod.recordWriteOp('mmode isolated ETHUSDT', 'acct', handled());
+    expect(mod.readAuditTail(10).map((entry) => entry.command)).toEqual(['mmode isolated ETHUSDT']);
   });
 
   it('records a `be` that moves a stop', () => {

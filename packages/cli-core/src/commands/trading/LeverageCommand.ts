@@ -28,7 +28,7 @@ export class LeverageCommand extends TradingBaseCommand {
 
     const args = this.getRawArgs(ctx);
     if (args.some(arg => arg === 'isolated' || arg === 'cross')) {
-      return this.error('lev does not set margin mode; use lev <n> [SYMBOL]. Nothing was changed.');
+      return this.error('lev does not set margin mode; use marginmode cross|isolated [SYMBOL]. Nothing was changed.');
     }
     const readSymbol = args[1] && args[1] !== 'show'
       ? this.validateSymbols(exchange, [args[1]])[0]

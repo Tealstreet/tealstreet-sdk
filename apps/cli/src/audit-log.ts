@@ -316,6 +316,8 @@ export const AUDIT_WRITE_HEADS = new Set([
   'mv',
   'leverage',
   'lev',
+  'marginmode',
+  'mmode',
   'scale',
   'swarm',
   'chase',
@@ -369,8 +371,10 @@ export function recordWriteOp(
   result: { handled?: boolean; success?: boolean; error?: string; data?: { orderIds?: string[] } },
 ): void {
   if (!result.handled || !isAuditEnabled()) return;
-  const head = command.trim().split(/\s+/)[0]?.toLowerCase() ?? '';
+  const [head = '', mode = ''] = command.trim().toLowerCase().split(/\s+/);
   if (!AUDIT_WRITE_HEADS.has(head)) return;
+  // `marginmode [SYMBOL]` is a read; only a named mode switches.
+  if ((head === 'marginmode' || head === 'mmode') && mode !== 'cross' && mode !== 'isolated') return;
   const orderIds = result.data?.orderIds;
   if (orderIds?.length) rememberOrderLineage(orderIds, command, account || 'unknown');
   appendAuditEntry({

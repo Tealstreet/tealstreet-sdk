@@ -390,11 +390,44 @@ Source: `NukeCommand.ts`.
 | `leverage 10 ETHUSDT` | Set 10x on named symbol           |
 
 `lev` changes leverage only. `lev 50 isolated` and `lev 50 cross` are refused
-before changing leverage; they do not request a margin-mode change. The CLI
-has no combined leverage/margin-mode command. Use `lev <n> [SYMBOL]` and
-configure margin mode separately through the venue-supported controls.
+before changing leverage; they do not request a margin-mode change. Switch
+margin mode with [`marginmode`](#marginmode), then set leverage with
+`lev <n> [SYMBOL]`.
 
 Strings like `-5`, `5x`, `2..5` are rejected loudly. Source: `LeverageCommand.ts`.
+
+---
+
+### `marginmode` &nbsp; _(alias `mmode`)_
+
+| Form                              | Result                                     |
+| --------------------------------- | ------------------------------------------ |
+| `marginmode`                      | Read the focused symbol's margin mode      |
+| `marginmode ETHUSDT`              | Read a named loaded symbol                 |
+| `marginmode isolated`             | Switch the focused symbol to isolated      |
+| `mmode cross ETHUSDT`             | Switch a named symbol to cross             |
+
+The read uses the open position, then the venue's reported setting for a flat
+symbol, then asks the venue. If none of them has a mode, it prints `unknown`
+rather than guessing.
+
+A switch is a write, so it is skipped in simulation mode and recorded by
+`audit`. It is refused before anything is sent when the venue does not offer
+that mode (for example `isolated` on Paradex or OKX). Otherwise the venue
+decides, and a refusal is printed with the venue's reason. Common reasons:
+
+- **An open position or order on the symbol.** Binance, Bybit and Lighter,
+  among others, refuse to switch until it is closed. Close it first.
+- **The venue or account doesn't allow the switch through the API.** Examples
+  are Bitrue, Crypto.com, GRVT, Backpack, Coinbase and Binance portfolio-margin
+  accounts.
+
+On **Bybit and BloFin** the mode applies to the whole account, and the
+confirmation says so. BloFin accepts the switch while positions are open, but
+a symbol with an open position keeps its old mode until that position closes.
+The CLI warns when that can happen. Check a symbol with `marginmode SYMBOL`.
+
+Source: `MarginModeCommand.ts`.
 
 ---
 
@@ -579,7 +612,7 @@ Audit settings belong to the current login. An old chain resuming after a login
 change cannot toggle the new user's audit setting.
 
 Durable, append-only log of **write-ops** (orders / cancels / closes /
-leverage). **Off by default.** When on, each write-op appends a JSON line
+leverage / margin-mode switches). **Off by default.** When on, each write-op appends a JSON line
 to `~/.tealstreet/audit.log` with timestamp, account, the command, and
 the result (ok + order IDs, or the error) — including failed attempts.
 
