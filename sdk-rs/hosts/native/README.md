@@ -236,9 +236,10 @@ identities its own clients placed, read through `AccountHandle::placements`
     the row. A joint order's triggered children link to nobody, by its native
     id or by its rows' client ids and parents, for as long as it stays
     recorded. A venue that re-keys a row's leg on its own fails open the same way.
-    A reduce-only OKX `trigger` may read as either leg. Not detected: two
-    logins joining the same algo at once both succeed, the later amend
-    re-pricing the leg, and the login whose ack expects it claims its children.
+    A reduce-only OKX `trigger` may read as either leg. Not detected: a login
+    whose view lags another login's join of the same algo (both at once, or
+    while its socket reconnects) joins it too; OKX re-prices that leg, and the
+    later joiner, whose ack expects the leg, claims its children.
 - **OKX TP/SL legs** placed with an order are their own `order-algo` writes,
   never `attachAlgoOrds`, so each leg's `algoId` is in its completion and the
   child its trigger creates links as above (`tests/own_placements_okx.rs`).

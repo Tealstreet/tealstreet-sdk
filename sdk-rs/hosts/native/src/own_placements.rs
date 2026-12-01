@@ -84,8 +84,8 @@ pub struct OwnPlacements {
 }
 
 /// The leg kinds (`sl`, `tp`, `tsl`) one native order a placement creates
-/// could carry. `full`: the side of two of its full-position (`amount: 0`)
-/// stop and take-profit legs, which a venue may merge into one order (an OKX
+/// could carry. `full`: the side of a full-position (`amount: 0`) stop or
+/// take-profit, or of two such legs a venue may merge into one order (an OKX
 /// `oco`); hedged, each side's position has its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LegGroup {
@@ -115,7 +115,10 @@ pub fn leg_kinds(orders: &[safe_cex_engine::model::PlaceOrderOpts]) -> LegKinds 
         ];
         let kinds: Vec<_> = std::iter::once(kind).chain(attached).flatten().collect();
         if !kinds.is_empty() {
-            groups.push((order.symbol.clone(), LegGroup { kinds, full: None }));
+            let full = (matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
+                && order.amount == 0.0)
+                .then_some(order.side);
+            groups.push((order.symbol.clone(), LegGroup { kinds, full }));
         }
         // A reduce-only OKX `trigger` row reads as a stop or take-profit by
         // where its price sits: either one leg, never both.
@@ -171,8 +174,9 @@ fn leg_kind(leg: &str) -> &str {
 
 /// How long an own join's acknowledgement waits for its new leg row. OKX
 /// allows one leg of each kind, so once the join lands no other client can
-/// add a leg until one is deleted. Two clients joining the same algo at once
-/// both succeed (the later amend re-prices the leg); that race is not detected.
+/// add a leg until one is deleted. Not detected: a join this account sends
+/// while its view lags another client's join of the same algo (at once, or
+/// during a reconnect) also succeeds, re-pricing that leg, and is claimed.
 const OWN_JOIN_WINDOW: Duration = Duration::from_secs(60);
 
 /// A fill's native order id on a client-keyed venue (`OwnPlacements::resolve`).
@@ -574,9 +578,9 @@ impl OwnPlacements {
 
     /// Whether an order's rows carry legs that no one native order of a
     /// placement recording it, by its native id or an alias, could: each leg
-    /// must be a kind it sent, and several legs must fit one `LegGroup` (a
-    /// full-position order's only a merged one on its side). Unknown when none
-    /// did (an amend).
+    /// must be a kind it sent, and all its legs must fit one `LegGroup` (a
+    /// full-position stop or take-profit row only a full order's on its side,
+    /// several legs only a merged pair). Unknown when none did (an amend).
     fn unsent_leg(
         &self,
         (symbol, native): &Key,
@@ -597,9 +601,12 @@ impl OwnPlacements {
         let Some(groups) = expected else {
             return false;
         };
+        // Only a full order's group fits a full stop or take-profit row (Review
+        // G): another client can join a full order, never a sized one.
+        let needs_full =
+            !full.is_empty() && legs.iter().any(|leg| matches!(leg_kind(leg), "sl" | "tp"));
         let fits = |group: &&LegGroup| {
-            (legs.len() < 2
-                || full.is_empty()
+            (!needs_full
                 || group
                     .full
                     .is_some_and(|side| full.iter().all(|row| *row == side)))
@@ -1198,6 +1205,15 @@ mod tests {
                 "A claimed B's leg: {command} late {late}"
             );
         }
+        // Review G (bf77e193): A's leg deleted before the late first look,
+        // which sees only B's full TP; A's sized TP never fits it.
+        let mut placements = OwnPlacements::default();
+        let kinds = sent(&format!("[{FULL_SL},{SIZED_TP}]"));
+        let one = [(BTC.into(), None)];
+        placements.record_completion(&symbols, &one, r#"["77","78"]"#, &[], kinds.as_ref());
+        placements.observe_legs(&[leg("77_tp")], |_| false);
+        placements.link(BTC, "b-child", &["77".into()]);
+        assert!(!placements.placed(BTC, "b-child"), "A claimed B's lone leg");
     }
 
     /// A first look that carries only what one of its placement's orders could
@@ -1221,6 +1237,8 @@ mod tests {
         sized.amount = 1.0;
         let mut sized_tp = leg("66_tp");
         sized_tp.amount = 1.0;
+        let mut trigger_row = leg("44_tp");
+        trigger_row.amount = 1.0;
         let rows = [
             leg("88_sl"),
             leg("88_tp"),
@@ -1228,7 +1246,7 @@ mod tests {
             sized_tp,
             leg("55_sl"),
             leg("T1__stop_loss"),
-            leg("44_tp"),
+            trigger_row,
         ];
         placements.observe_legs(&rows, |_| true);
         for algo in ["88", "66", "55", "T1", "44"] {
