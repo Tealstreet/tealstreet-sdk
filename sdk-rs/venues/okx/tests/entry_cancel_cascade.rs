@@ -865,3 +865,72 @@ fn a_large_refused_cascade_names_its_entries_within_budget() {
         "{message}"
     );
 }
+
+/// Codex disposition at f8c70626 (ruling 6a): a known linked entry whose read-back
+/// can't name its link, missing or malformed, names its legs as possibly open.
+#[test]
+fn a_known_link_the_read_back_cant_name_fails_closed() {
+    for client in [r#""#, r#","clOrdId":"""#, r#","clOrdId":"garbage""#] {
+        let mut e = bracket(0.);
+        let out = cancel(&mut e, &["1"]);
+        let out = ok_cancel(&mut e, &out, 6.);
+        let r = request(&out).clone();
+        assert!(r.url.contains("ordId=1"), "{}", r.url);
+        let row = format!(
+            r#"{{"instId":"BTC-USDT-SWAP","ordId":"1"{client},"state":"canceled","accFillSz":"0","sz":"1","side":"buy","ordType":"limit"}}"#
+        );
+        reply(&mut e, &Action::Http(r), &envelope(&row), 6.);
+        let out = prepared(&mut e, 6.);
+        let message = failed(&out).unwrap_or_else(|| panic!("{client}: {out:?}"));
+        assert!(
+            message.contains("entry 1") && message.contains("may still be open"),
+            "{client}: {message}"
+        );
+    }
+}
+
+/// Codex disposition at f8c70626 (ruling 6a): only a proven terminal leg state
+/// resolves it. `pause` is active and is cancelled; an unknown state is named.
+#[test]
+fn only_a_terminal_leg_state_resolves_it() {
+    let leg = |e: &mut Engine<Okx>, out: &[Action], mark: char, algo: &str, state: &str| {
+        let r = request(out).clone();
+        assert!(
+            r.url.ends_with(&format!("algoClOrdId={LINK}{mark}")),
+            "{}",
+            r.url
+        );
+        let row = format!(
+            r#"{{"instId":"BTC-USDT-SWAP","algoId":"{algo}","algoClOrdId":"{LINK}{mark}","state":"{state}","ordType":"conditional","side":"sell","reduceOnly":"true"}}"#
+        );
+        reply(e, &Action::Http(r), &envelope(&row), 6.);
+        prepared(e, 6.)
+    };
+    // A paused stop-loss is still pending: it is cancelled.
+    let mut e = bracket(0.);
+    let out = cancel(&mut e, &["1"]);
+    let out = ok_cancel(&mut e, &out, 6.);
+    let out = entry_state(&mut e, &out, "canceled", "0");
+    let out = leg(&mut e, &out, 's', "2", "pause");
+    assert!(cancels_algo(&out, "2"));
+    let out = ok_cancel(&mut e, &out, 7.);
+    // A triggered take-profit is terminal: nothing to cancel.
+    let out = leg(&mut e, &out, 't', "3", "effective");
+    assert!(done(&out), "{out:?}");
+
+    // An unknown or empty state proves nothing: the leg is named.
+    for state in ["", "suspended"] {
+        let mut e = bracket(0.);
+        let out = cancel(&mut e, &["1"]);
+        let out = ok_cancel(&mut e, &out, 6.);
+        let out = entry_state(&mut e, &out, "canceled", "0");
+        let out = leg(&mut e, &out, 's', "2", state);
+        let out = leg(&mut e, &out, 't', "3", "canceled");
+        let message = failed(&out).unwrap_or_else(|| panic!("{state}: {out:?}"));
+        assert!(
+            message.contains("stop-loss of cancelled entry 1")
+                && message.contains("may still be open"),
+            "{state}: {message}"
+        );
+    }
+}

@@ -250,13 +250,13 @@ enum CascadeStep {
 impl Cascade {
     fn unconfirmed(&self, reason: &str) -> String {
         format!(
-            "OKX couldn’t confirm entry {} was cancelled unfilled ({reason}), so any stop-loss or take-profit attached to it stays open. Cancel them if you no longer want them",
+            "OKX couldn’t confirm entry {} was cancelled unfilled ({reason}), so any stop-loss or take-profit attached to it may still be open. Cancel them if you no longer want them",
             self.entry
         )
     }
     fn leg_unknown(&self, kind: OrderType, reason: &str) -> String {
         format!(
-            "OKX couldn’t confirm the {} of cancelled entry {} was cancelled ({reason}). Check your open orders and cancel it if it’s still there",
+            "OKX couldn’t confirm the {} of cancelled entry {} was cancelled ({reason}), so it may still be open. Check your open orders and cancel it if it’s still there",
             leg_name(kind),
             self.entry
         )
@@ -2028,15 +2028,21 @@ impl Okx {
                         return Err("foreign order row".into());
                     }
                     cancelled = matches!(row.state, "canceled" | "mmp_canceled");
-                    let Some((link, legs, window)) = entry_link(Some(row.cl_ord_id)) else {
-                        return Ok(None);
-                    };
                     let filled = row
                         .acc_fill_sz
                         .parse::<f64>()
                         .ok()
                         .filter(|n| n.is_finite())
                         .ok_or("unreadable fill size")?;
+                    // A partly filled entry keeps its legs.
+                    if filled > 0.0 {
+                        return Ok(None);
+                    }
+                    // This entry is known linked: a row that can't name the link proves
+                    // nothing, so its legs are named as possibly open (ruling 6a).
+                    let Some((link, legs, window)) = entry_link(Some(row.cl_ord_id)) else {
+                        return Err("OKX didn’t report its link".to_owned());
+                    };
                     match (row.state, filled == 0.0) {
                         ("canceled" | "mmp_canceled", true) => {
                             // An unreadable creation time is treated as recent.
@@ -2121,9 +2127,18 @@ impl Okx {
                             && !row.side.is_empty()
                             && row.side != cascade.side =>
                     {
-                        Ok(matches!(row.state, "live" | "partially_effective")
-                            .then(|| row.algo_id.to_owned())
-                            .filter(|algo| !cascade.cancelling.contains(algo)))
+                        // Only a proven terminal state resolves the leg; an active one
+                        // (including `pause`) is cancelled, and an unknown one is named.
+                        match row.state {
+                            "live" | "partially_effective" | "pause" => {
+                                Ok(Some(row.algo_id.to_owned())
+                                    .filter(|algo| !cascade.cancelling.contains(algo)))
+                            }
+                            "effective" | "canceled" | "order_failed" | "partially_failed" => {
+                                Ok(None)
+                            }
+                            state => Err(format!("its state is {state:?}")),
+                        }
                     }
                     _ => Err("its row doesn’t match the entry".to_owned()),
                 });

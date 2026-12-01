@@ -219,12 +219,14 @@ known, and each entry known only from its placement acknowledgement. The same
 command then:
 
 1. cancels the entry as before;
-2. reads the entry back (`GET /api/v5/trade/order`). An unlinked `clOrdId`
-   ends the cascade there;
+2. reads the entry back (`GET /api/v5/trade/order`). A fill above 0 ends the
+   cascade there. This entry is known linked, so a row whose `clOrdId` is missing
+   or doesn't read as a link names its legs as "may still be open";
 3. if that row says `canceled` (or `mmp_canceled`) with `accFillSz` 0, reads
    each leg the entry names, by its linked `algoClOrdId`
    (`GET /api/v5/trade/order-algo`);
-4. cancels a leg only if OKX reports it `live` or `partially_effective`, it
+4. cancels a leg only if OKX reports it active (`live`, `partially_effective`
+   or `pause`), it
    carries the exact linked ID, is reduce-only and is on the entry's opposite
    side, and this command doesn't already cancel it.
 
@@ -243,7 +245,9 @@ silently. Each of these ends the command naming what may stay open:
   the entry's own call. The 30 s is OKX's request-time tolerance, which bounds
   the cancelling client's clock error. On an older entry the leg was never
   placed;
-- a leg row that fails the checks above;
+- a leg row that fails the checks above, or in a state that is neither active
+  nor proven terminal (`effective`, `canceled`, `order_failed`,
+  `partially_failed`);
 - a lost leg cancel, or one the engine seals itself on a 408/5xx reply, which
   also keeps its Unknown outcome.
 
