@@ -373,21 +373,24 @@ pub struct PriceBand {
 }
 
 impl PriceBand {
-    /// `price` on `tick`, moved to the furthest tick inside the band if rounding left it.
-    fn clamp(&self, side: OrderSide, reference: f64, price: f64, tick: f64) -> f64 {
+    /// `price` on `tick`, moved to the furthest tick inside the band if rounding left it;
+    /// None when no tick fits inside the band at all.
+    fn clamp(&self, side: OrderSide, reference: f64, price: f64, tick: f64) -> Option<f64> {
         let (down, up) = if side == OrderSide::Buy {
             self.buy
         } else {
             self.sell
         };
-        let mut price = num::adjust(price, tick);
-        if let Some(up) = up {
-            price = price.min(inward_tick(reference, up, tick, true));
+        let ceiling = up.map(|up| inward_tick(reference, up, tick, true));
+        let floor = down.map(|down| inward_tick(reference, down, tick, false));
+        if let (Some(ceiling), Some(floor)) = (ceiling, floor)
+            && floor > ceiling
+        {
+            return None;
         }
-        if let Some(down) = down {
-            price = price.max(inward_tick(reference, down, tick, false));
-        }
-        price
+        let price = num::adjust(price, tick);
+        let price = ceiling.map_or(price, |ceiling| price.min(ceiling));
+        Some(floor.map_or(price, |floor| price.max(floor)))
     }
 
     /// Spot prefers PERCENT_PRICE_BY_SIDE, the filter Binance now publishes on every symbol.
@@ -997,12 +1000,24 @@ impl BinanceFutures {
                 amendment.replacement.price,
                 cx.store.market(&amendment.replacement.symbol),
             ) {
-                amendment.replacement.price = Some(band.clamp(
-                    amendment.replacement.side,
-                    reference,
-                    price,
-                    market.precision.price,
-                ));
+                let side = amendment.replacement.side;
+                match band.clamp(side, reference, price, market.precision.price) {
+                    Some(price) => amendment.replacement.price = Some(price),
+                    None => {
+                        self.trading.amended_position_side = None;
+                        if let Some(job) = self.trading.jobs.get_mut(&command) {
+                            let detail = "no price on its new tick size fits Binance's price band";
+                            job.planning_error = Some(match job.gone_text(false) {
+                                Some(gone) => VenueError::new(safe_cex_engine::error::with_detail(
+                                    &gone, detail,
+                                )),
+                                None => VenueError::new(detail),
+                            });
+                        }
+                        self.advance(cx, command);
+                        return;
+                    }
+                }
             }
             let plan = self.plan_place(cx, std::slice::from_ref(&amendment.replacement));
             self.trading.amended_position_side = None;
@@ -2029,9 +2044,23 @@ impl BinanceFutures {
                     BandSource::Average(mins) => format!("the {mins}-minute average price"),
                     BandSource::Last => "the last price".to_owned(),
                 };
+                // The tick may have changed while the read was out; it must still fit.
+                let fits = cx.store.market(&check.symbol).is_some_and(|market| {
+                    check
+                        .band
+                        .clamp(check.side, reference, check.price, market.precision.price)
+                        .is_some()
+                });
                 if let Some(message) = check.breach(reference, &name) {
                     job.stop = true;
                     job.planning_error = Some(not_sent(message));
+                } else if !fits {
+                    job.stop = true;
+                    job.planning_error = Some(not_sent(format!(
+                        "Your {} order was not changed: no price on its current tick size fits Binance's price band right now ({name} {})",
+                        check.symbol,
+                        number(reference),
+                    )));
                 } else if let Some(amendment) = job.amendment.as_mut() {
                     amendment.band = Some((check.band, reference));
                 }

@@ -679,3 +679,59 @@ fn a_coarser_tick_refresh_keeps_the_replacement_inside_the_band() {
         "11000"
     );
 }
+
+/// A band one tick of 0.01 wide around 10000.05, with no 0.1 tick inside it.
+const NARROW: &str = r#",{"filterType":"PERCENT_PRICE_BY_SIDE","bidMultiplierUp":"1.000001","bidMultiplierDown":"0.999999","askMultiplierUp":"1.000001","askMultiplierDown":"0.999999","avgPriceMins":5}"#;
+
+#[test]
+fn a_tick_refresh_leaving_no_price_in_the_band_refuses_before_the_cancel() {
+    let mut h = spot_with(&spot_catalogue("0.01", NARROW, r#",{"symbol":7}"#));
+    amend(&mut h, 91, "maker", Some(10000.05), None);
+    let read = h.take("/api/v3/referencePrice");
+    while !h.has_request("/api/v3/exchangeInfo") {
+        h.advance(1_000.0);
+    }
+    h.respond(
+        "/api/v3/exchangeInfo",
+        200,
+        &spot_catalogue("0.1", NARROW, ""),
+    );
+    h.reply(read.id, 200, "", &reference(r#""10000.05""#));
+    assert!(!h.has_request(SPOT_ORDER), "no cancel may follow");
+    let error = h.result(91).unwrap().clone().unwrap_err();
+    assert!(
+        error.contains("no price on its current tick size fits"),
+        "{error}"
+    );
+    assert_eq!(
+        h.engine.store().order("maker").unwrap().status,
+        OrderStatus::Open
+    );
+}
+
+#[test]
+fn a_tick_refresh_after_the_cancel_never_sends_a_price_outside_the_band() {
+    let mut h = spot_with(&spot_catalogue("0.01", NARROW, r#",{"symbol":7}"#));
+    amend(&mut h, 91, "maker", Some(10000.05), None);
+    let read = h.take("/api/v3/referencePrice");
+    while !h.has_request("/api/v3/exchangeInfo") {
+        h.advance(1_000.0);
+    }
+    let refresh = h.take("/api/v3/exchangeInfo");
+    h.reply(read.id, 200, "", &reference(r#""10000.05""#));
+    let cancel = h.take(SPOT_ORDER);
+    assert_eq!(cancel.method, Method::Delete);
+    h.reply(refresh.id, 200, "", &spot_catalogue("0.1", NARROW, ""));
+    h.reply(
+        cancel.id,
+        200,
+        "",
+        r#"{"symbol":"BTCUSDT","orderId":12,"clientOrderId":"cancel-request","origClientOrderId":"maker","origQty":"7","executedQty":"0","status":"CANCELED"}"#,
+    );
+    assert!(!h.has_request(SPOT_ORDER), "no out-of-band replacement");
+    let error = h.result(91).unwrap().clone().unwrap_err();
+    assert!(
+        error.contains("no price on its new tick size fits"),
+        "{error}"
+    );
+}
