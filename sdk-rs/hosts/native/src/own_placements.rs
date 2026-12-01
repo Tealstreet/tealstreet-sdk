@@ -487,7 +487,10 @@ impl OwnPlacements {
             let Some((aliases, _)) = self.provisional.remove(&key) else {
                 continue;
             };
-            if !named.contains(&key.1) {
+            // Naming it proves the command touched it, not that the command added
+            // the new leg: an algo the command itself created can gain another
+            // login's leg in flight. Only an order joinable at dispatch was joined.
+            if !named.contains(&key.1) || !joinable.contains(&key.1) {
                 self.mark_joint(&key, &aliases, now);
             }
             seen.push(key);
@@ -947,6 +950,22 @@ mod tests {
         assert!(!placements.placed(BTC, "b-child"), "A claimed B's leg");
     }
 
+    /// Review at eb76a5c9: an algo this account's command creates can gain another
+    /// login's leg before the command completes. Completing with its id proves the
+    /// command placed it, not that it added that leg, so the order is joint.
+    #[test]
+    fn a_leg_another_login_adds_to_an_algo_the_command_created_is_joint() {
+        let symbols = [BTC.to_owned()];
+        let mut placements = OwnPlacements::default();
+        let joinable = placements.joinable(&symbols);
+        placements.record(BTC, "77");
+        placements.observe_legs(&[leg("77_sl")], |_| true);
+        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| true);
+        placements.settle(&symbols, Some(r#"["77"]"#), &joinable);
+        placements.link(BTC, "b-child", &["77".into()]);
+        assert!(!placements.placed(BTC, "b-child"), "A claimed B's leg");
+    }
+
     /// A leg that appears while this account's own command on the symbol is in
     /// flight is its own only if that command completes naming the algo.
     #[test]
@@ -968,7 +987,8 @@ mod tests {
         placements.observe_legs(&joined, |symbol| symbol == BTC);
         placements.link(BTC, "early", &["1".into()]);
         assert!(!placements.placed(BTC, "early"), "unsettled: nobody");
-        placements.settle(&symbols, Some(r#"["1"]"#), &[]);
+        // Joinable at dispatch: its leg rows were tracked before the command.
+        placements.settle(&symbols, Some(r#"["1"]"#), &["1".into()]);
         placements.settle(&symbols, None, &[]);
         placements.link(BTC, "c1", &["1".into()]);
         placements.link(BTC, "c2", &["2".into()]);
