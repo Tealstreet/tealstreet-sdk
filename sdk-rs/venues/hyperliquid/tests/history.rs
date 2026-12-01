@@ -983,12 +983,16 @@ fn owned_history_full_inclusive_gap_survives_both_funding_outcomes() {
         assert!(event.message.contains("full inclusive page"));
     }
 }
+// Live capture, mainnet 2026-12-01 (TEAL-43): HL rested two open BTC orders under one
+// cloid, then recorded a third send under it as `badAloPxRejected`; `orderStatus` by
+// that cloid answered the rejected row while both orders stayed open. So a rejected
+// row is never proof the lost send was not placed.
 #[test]
 fn client_id_lookup_says_placed_only_for_an_order_the_venue_took() {
     for (status, found, definitive) in [
-        ("rejected", false, Some(true)),
-        ("badAloPxRejected", false, Some(true)),
-        ("perpMarginRejected", false, Some(true)),
+        ("rejected", false, Some(false)),
+        ("badAloPxRejected", false, Some(false)),
+        ("perpMarginRejected", false, Some(false)),
         ("someFutureStatus", false, Some(false)),
         ("marginCanceled", true, None),
         ("canceled", true, None),
