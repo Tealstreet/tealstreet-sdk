@@ -42,7 +42,8 @@ Unheard algo outcomes are in memory too: a restart, drain or lease move loses
 the replay a suspended device would have got, and it reads its chase as lost.
 
 An explicit Cosigned choice (`releaseDelegated`) erases the key and bars the account
-from DELEGATED for this same 48-hour window. **That bar is memory-only and does not
+from DELEGATED for this same 48-hour window (an account built COSIGNED keeps its algos:
+it returns to its browser signer in place, AGT-383). **That bar is memory-only and does not
 survive a restart or a move to another box.** After either, the box has neither the
 key nor the bar, so it asks for the key again: a device still set to Delegated that
 missed its `mode_released` notice (parked, backgrounded or offline at the release)

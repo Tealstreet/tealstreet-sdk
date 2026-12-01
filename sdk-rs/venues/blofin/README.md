@@ -21,6 +21,9 @@ HTTP 200 is also unknown, including a row with order ID `0` under an
 authorize a protective put-back. Native rate failures direct the caller to
 Check Open Orders and retain the venue code/message as diagnostic evidence.
 Reads and documented definitive refusal codes on other statuses are unchanged.
+Price-band refusals 102122-102125 (min/max buy, min/max sell) are Rejected
+with BloFin's own limit text, such as "Order maximum sell price is 302,471 USDT".
+They come back with order ID `0` and were captured live, not taken from the docs table.
 
 Trading validation and compensating writes follow the legacy TS adapter.
 Normal split lots and grouped rows do not gain a whole-plan native min/max gate;
