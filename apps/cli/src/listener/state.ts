@@ -1,5 +1,5 @@
 import { getStorageDir, onStorageOwnerChange, assertStorageSession, isRecord } from '../storage-context';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, unlinkSync } from 'fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync, renameSync, unlinkSync } from 'fs';
 import { join } from 'path';
 import crypto from 'crypto';
 
@@ -43,10 +43,18 @@ function atomicWrite(path: string, contents: string): void {
   }
 }
 
+/** A file written before these were owner-only keeps its old mode until tightened here. */
+function restrictToOwner(path: string): void {
+  if (process.platform === 'win32' || !existsSync(path)) return;
+  if ((statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600);
+}
+
 export function getListenerId(): string {
   assertStorageSession();
   if (cachedListenerId) return cachedListenerId;
   if (existsSync(LISTENER_FILE())) {
+    restrictToOwner(LISTENER_FILE());
+    restrictToOwner(TRUSTED_FILE());
     try {
       const parsed: unknown = JSON.parse(readFileSync(LISTENER_FILE(), 'utf-8'));
       if (isRecord(parsed) && typeof parsed.listenerId === 'string' && parsed.listenerId.length > 0) {
