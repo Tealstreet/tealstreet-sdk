@@ -1441,6 +1441,11 @@ fn hyro_other_uncoded_auth_denials_stay_stream_failures() {
             serde_json::json!({"ret_code":10003,"retCode":10006}),
         ),
         ("invalid api key", serde_json::json!({"ret_code":10006})),
+        // Review 6134965397: a present null code is a code, not its absence.
+        ("invalid api key", serde_json::json!({"ret_code":null})),
+        ("invalid api key", serde_json::json!({"retCode":null})),
+        ("", serde_json::json!({"ret_code":10003,"retCode":null})),
+        ("", serde_json::json!({"ret_code":null,"retCode":10003})),
     ] {
         let mut h = startup(Variant::Hyrotrader);
         let socket = h.socket("/v5/private").unwrap();
