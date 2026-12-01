@@ -2537,3 +2537,17 @@ Rule 17 gives ceil((18300251 + 10 KiB) / 1 KiB) KiB = 18311168.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18300251 | 18299904 | 18311168 |
+
+## 2026-12-01 — #3946 Binance PERCENT_PRICE pre-check raises the binance and combined caps
+
+#3946 refuses a PM or Spot limit amend that would break PERCENT_PRICE before its cancel
+(TEAL-30), including Spot's unsigned reference-price read. At PR head `11c0b55b`, Rust SDK
+run 46657936583 fails `wasm family (binance)` (job 142680812785) with
+`venue wasm 2515563 exceeds 2508800 bytes`, and `replay combined consumers`
+(job 142680812971) with `combined wasm 18320336 exceeds 18311168 bytes`. Rule 17 gives
+ceil((measured + 10 KiB) / 1 KiB) KiB for each; every other family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| binance | 2515563 | 2508800 | 2526208 |
+| combined | 18320336 | 18311168 | 18330624 |
