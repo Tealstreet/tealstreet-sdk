@@ -108,3 +108,11 @@ exact observed timestamps and cannot prove ordering between REST and streams.
 Queued edits retain caller field presence and resolve omitted size/price from the
 current ordinary order immediately before dispatch. Placement-label exhaustion
 must not prevent cancellations, edits or account reads.
+**Placement labels are a recent window, not a lifetime budget.** `Labels` keeps
+the newest `MAX_LABELS` and evicts the oldest; it never refuses for capacity.
+The lifetime cap it replaced refused every placement after 4096 orders, which
+stopped a quoting bot about 90 minutes after each start. Eviction is safe only
+because `drb_next` refuses a label with a `recovery` key and `drb_place` refuses
+a label on a live store order; keep both if the window changes. Releasing a
+label on a terminal event instead was rejected: an IOC is terminal in its own
+ACK, so a host resending that ID would get through, and a missed event leaks.
