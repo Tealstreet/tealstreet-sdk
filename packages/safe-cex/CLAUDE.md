@@ -2648,6 +2648,9 @@ reporting reconnect state. A tunnel expiry carrying `frozenMs` (the page was fro
 its deadline, TEALSTREET-NEXT-E48, or its readiness dial stayed connecting through a freeze,
 E46) raises no notice and logs one warning instead: the relay
 never had a chance to answer. The request still fails, and the next on-time expiry reports.
+The relay's own proxy-token wait (`ProxyTokenUnavailableError` from the HOW adapter) carries
+the same `frozenMs` and follows the same rule (TEALSTREET-NEXT-E3J); an on-time one names the
+latest `/api/proxykey` failure (`lastProxyKeyFailure`), as the provider's wait already does.
 All three relay-failure sites (managed `beforeRelease`, legacy/opaque dispatch and prepare
 failure) go through `reportRelayFailure`, and each has its own test. Lateness is wall
 clock, so a forward clock step of `FROZEN_EXPIRY_MS` or more also reads as frozen. Request configs and signed dispatch bytes are retained
