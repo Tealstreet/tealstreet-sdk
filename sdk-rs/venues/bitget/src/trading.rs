@@ -328,6 +328,8 @@ enum Effect {
         price: f64,
         amount: f64,
         client: String,
+        /// The fill the fallback replacement was sized from.
+        filled: f64,
     },
     Leverage {
         symbol: String,
@@ -2884,6 +2886,7 @@ impl BitgetFutures {
                     price: next_price,
                     amount: next_amount,
                     client,
+                    filled: order.filled,
                 },
             });
             job.fallback = Some(fallback);
@@ -2929,6 +2932,20 @@ impl BitgetFutures {
                 num::format(num::adjust(ratio * 100.0, 1e-6)),
             )
         })
+    }
+
+    /// A 40922 replacement is sized from the store's fill. It is placed only when the store
+    /// already holds a fill and it is the one the replacement was sized from; otherwise the fill
+    /// that caused the 40922 is unseen and the replacement would add it again (TEAL-31).
+    fn fallback_fill_is_known(&self, cx: &Cx<'_, Pending>, effect: &Effect) -> bool {
+        let Effect::Amend { id, filled, .. } = effect else {
+            return false;
+        };
+        *filled > 0.0
+            && cx
+                .store
+                .order(id)
+                .is_some_and(|order| order.filled == *filled)
     }
 
     /// One call's DATA, validated as this Plan's exact delivery before decode.
@@ -3230,6 +3247,7 @@ impl BitgetFutures {
             && parsed
                 .as_ref()
                 .is_ok_and(|reply| reply.code.0.is_some_and(modify_refusal_allows_replacement))
+            && self.fallback_fill_is_known(cx, &request.call.effect)
             && let Some(fallback) = job.fallback.take()
         {
             let message = error.clone().unwrap_or_default();
@@ -3609,11 +3627,11 @@ impl BitgetFutures {
                     Effect::ProtectiveAmend { .. } | Effect::Amend { .. }
                 );
             if native_unchanged {
+                let symbol = request.call.payload.symbol.as_deref().unwrap_or_default();
                 message = match &request.call.effect {
-                    Effect::Amend { .. } => format!(
-                        "Your {} order was not changed: {message}",
-                        request.call.payload.symbol.as_deref().unwrap_or_default()
-                    ),
+                    Effect::Amend { .. } => {
+                        format!("Your {symbol} order was not changed: {message}")
+                    }
                     _ => format!("{message}; your stop is unchanged"),
                 };
             }
@@ -3778,6 +3796,7 @@ impl BitgetFutures {
                 price,
                 amount,
                 client,
+                ..
             } => {
                 let next = parsed
                     .as_ref()

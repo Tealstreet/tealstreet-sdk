@@ -219,7 +219,12 @@ whole command now refuses in `preflight` before any I/O with the engine's shared
 A Classic plain limit amends with one `modify-order`. When Bitget refuses it, only
 `40922` ("Only work order modifications are allowed": the order is no longer a `live`,
 untouched limit) falls back to cancel-then-place, because it says nothing about a fresh
-placement at the new price. Every other explicit refusal ends the amend `Rejected` with
+placement at the new price. The replacement is the new size less the store's fill, so the
+fallback runs only when the store already holds a fill and it is still the fill the
+replacement was sized from. Otherwise the fill behind the 40922 has not reached the store,
+and the replacement would place it again, so the amend ends "not changed" with no cancel.
+A fill landing between the 40922 and the cancel is the cancel-replace race every such
+path shares. Every other explicit refusal ends the amend `Rejected` with
 `Your <symbol> order was not changed: Bitget <code>: <message>` and no further write:
 price limits and bands (43008/43009/43039/43040, 40815/40816, 22006–22009), size, value
 and balance (43006/43007, 45110–45114, 40762), tick (45115), fills above the new size
@@ -234,4 +239,7 @@ legged cancel-replace), the new price is checked against the catalogue's
 Bitget does not name the band's reference price, so a buy above `(1 + ratio)` times, or a
 sell below `(1 - ratio)` times, any live mark, last or index price is refused `NotSent`
 with the order untouched. Without a published ratio or a live price nothing is guessed.
-Stop triggers are not checked.
+Stop triggers are not checked. An accepted native modify is itself cancel-then-create
+on Bitget's side ("Modifying size and price will cancel the old order; then create a new
+order asynchronously"), so an asynchronous create failure can still end the order; the
+band check narrows that before the write.

@@ -107,15 +107,15 @@ fn a_refused_modify_over_http_400_keeps_the_order_too() {
     );
 }
 
+const NOT_LIVE: &str =
+    r#"{"code":"40922","msg":"Only work order modifications are allowed","data":null}"#;
+
 #[test]
-fn only_a_not_live_refusal_falls_back_to_cancel_and_replace() {
+fn only_a_not_live_refusal_over_a_known_fill_falls_back_to_cancel_and_replace() {
     let mut h = Harness::classic();
+    h.partly_fill();
     amend(&mut h, "1", 95.0);
-    h.respond(
-        "/modify-order",
-        200,
-        r#"{"code":"40922","msg":"Only work order modifications are allowed","data":null}"#,
-    );
+    h.respond("/modify-order", 200, NOT_LIVE);
     let cancel = h.take("/batch-cancel-orders");
     h.reply(
         cancel.id,
@@ -125,6 +125,56 @@ fn only_a_not_live_refusal_falls_back_to_cancel_and_replace() {
     let place = h.take("/batch-place-order");
     let body: serde_json::Value = serde_json::from_str(place.body.as_deref().unwrap()).unwrap();
     assert_eq!(body["orderList"][0]["price"], "95");
+    // 2 ordered, 1 filled: only the remainder is replaced.
+    assert_eq!(body["orderList"][0]["size"], "1");
+}
+
+#[test]
+fn a_not_live_refusal_with_no_fill_in_the_store_never_cancels() {
+    // Review B: the fill behind the 40922 is not in the store yet, so a replacement
+    // sized from the store would place the full size over it.
+    let mut h = Harness::classic();
+    amend(&mut h, "1", 95.0);
+    h.respond("/modify-order", 200, NOT_LIVE);
+    assert!(!cancelled_anything(&h), "{:?}", h.requests);
+    let error = h.done[0].1.clone().unwrap_err();
+    assert!(
+        error.starts_with("Your BTCUSDT order was not changed: Bitget 40922"),
+        "{error}"
+    );
+    assert_eq!(h.failures[0].outcome, Some(Outcome::Rejected));
+}
+
+#[test]
+fn a_not_live_refusal_after_a_further_fill_never_cancels() {
+    // The replacement was sized from one filled lot; a second lot fills before the 40922.
+    let mut h = Harness::classic();
+    h.partly_fill();
+    amend(&mut h, "1", 95.0);
+    h.private_message(r#"{"arg":{"channel":"orders"},"action":"snapshot","data":[{"orderId":"1","symbol":"BTCUSDT","size":"2","baseVolume":"1.5","price":"90","side":"buy","orderType":"limit","status":"partially_filled","clientOid":"caller"}]}"#);
+    h.respond("/modify-order", 200, NOT_LIVE);
+    assert!(!cancelled_anything(&h), "{:?}", h.requests);
+    assert!(h.done[0].1.clone().unwrap_err().contains("was not changed"));
+}
+
+#[test]
+fn a_not_live_body_on_an_ambiguous_status_is_unknown_and_never_falls_back() {
+    // Review A: only an explicit refusal releases the fallback.
+    for status in [408, 429, 500, 503] {
+        let mut h = Harness::classic();
+        h.partly_fill();
+        amend(&mut h, "1", 95.0);
+        h.respond("/modify-order", status, NOT_LIVE);
+        assert!(!cancelled_anything(&h), "{status}: {:?}", h.requests);
+        assert!(
+            h.requests
+                .iter()
+                .all(|r| r.method == safe_cex_engine::Method::Get),
+            "{status}: {:?}",
+            h.requests
+        );
+        assert_eq!(h.failures[0].outcome, Some(Outcome::Unknown), "{status}");
+    }
 }
 
 #[test]

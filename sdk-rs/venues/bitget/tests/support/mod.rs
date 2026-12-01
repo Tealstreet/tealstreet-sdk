@@ -244,6 +244,10 @@ impl Harness {
         h.login();
         h
     }
+    /// OPEN_ORDER "1" with one of its two lots filled, as the store would hold it.
+    pub fn partly_fill(&mut self) {
+        self.private_message(r#"{"arg":{"channel":"orders"},"action":"snapshot","data":[{"orderId":"1","symbol":"BTCUSDT","size":"2","baseVolume":"1","price":"90","side":"buy","orderType":"limit","status":"partially_filled","clientOid":"caller"}]}"#);
+    }
     pub fn orders(&mut self, normal: &str) {
         self.respond("/orders-pending", 200, normal);
         self.respond(

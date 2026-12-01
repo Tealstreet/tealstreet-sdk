@@ -286,15 +286,17 @@ fn algo_refusal_stops_later_algo_writes() {
     }
 }
 
+/// One lot of "1" is filled, so the replacement carries `amount`.
 fn amend_fallback(h: &mut Harness, amount: f64) {
+    h.partly_fill();
     h.command(Command::AmendOrder {
         command: 1,
         id: "1".into(),
         price: Some(95.0),
-        amount: Some(amount),
+        amount: Some(amount + 1.0),
     });
     let (r, body) = take_write(h, "/modify-order");
-    assert_eq!(body["newSize"], amount.to_string());
+    assert_eq!(body["newSize"], (amount + 1.0).to_string());
     assert_eq!(body["newPrice"], "95");
     assert_ne!(body["newClientOid"], "caller");
     h.reply(r.id, 200, NOT_LIVE);
@@ -556,14 +558,15 @@ fn below_minimum_last_row_is_sent_after_the_valid_prefix() {
 fn amend_fallback_sends_each_below_minimum_value_lot_after_cancel() {
     let mut h = ready(false);
     limits(&mut h, 2.0, 1.0);
+    h.partly_fill();
     h.command(Command::AmendOrder {
         command: 1,
         id: "1".into(),
         price: Some(1.0),
-        amount: Some(6.0),
+        amount: Some(7.0),
     });
     let (amend, body) = take_write(&mut h, "/modify-order");
-    assert_eq!(body["newSize"], "6");
+    assert_eq!(body["newSize"], "7");
     assert_eq!(body["newPrice"], "1");
     h.reply(amend.id, 200, NOT_LIVE);
     cancel_ack(&mut h);
@@ -868,6 +871,9 @@ fn unknown_amend_leg(cancel: bool, replacement: bool) {
         h.reply(r.id, 200, UNKNOWN_REPLY);
         unknown_pin(&h, &placed, identity);
     } else {
+        if cancel {
+            h.partly_fill();
+        }
         h.command(Command::AmendOrder {
             command: 1,
             id: "1".into(),

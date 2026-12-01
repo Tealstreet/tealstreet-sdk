@@ -638,6 +638,7 @@ fn unknown_amend_response_never_cancels_or_replaces() {
 #[test]
 fn rejected_amend_falls_back_but_cancel_failure_prevents_replacement() {
     let mut h = Harness::classic();
+    h.partly_fill();
     h.command(Command::AmendOrder {
         command: 1,
         id: "1".into(),
@@ -1359,6 +1360,7 @@ fn split_batch_and_uta_receipts_match_only_dispatched_native_ids() {
 #[test]
 fn native_amend_receipt_excludes_unused_fallback_replacement() {
     let mut h = Harness::classic();
+    h.partly_fill();
     h.command(Command::AmendOrder {
         command: 91,
         id: "1".into(),
@@ -1746,6 +1748,7 @@ fn a_symbol_cancel_finding_an_order_gone_succeeds() {
 #[test]
 fn a_replacement_refused_after_the_cancel_says_the_order_is_gone() {
     let mut h = Harness::classic();
+    h.partly_fill();
     h.command(Command::AmendOrder {
         command: 1,
         id: "1".into(),
@@ -1793,6 +1796,7 @@ fn an_amend_below_the_venue_minimum_value_is_refused_before_any_cancel() {
 #[test]
 fn an_amend_finding_its_order_gone_does_not_place_the_replacement() {
     let mut h = Harness::classic();
+    h.partly_fill();
     h.command(Command::AmendOrder {
         command: 1,
         id: "1".into(),
