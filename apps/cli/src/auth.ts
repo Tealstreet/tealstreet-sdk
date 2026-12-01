@@ -48,6 +48,11 @@ export function escapeHtml(text: string): string {
   return text.replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
 }
 
+/** The same `error` is printed to the terminal, so control characters must not reach it. */
+export function stripControlChars(text: string): string {
+  return text.replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
+}
+
 /**
  * Start local HTTP server to receive OAuth callback from web app
  */
@@ -84,7 +89,7 @@ function startCallbackServer(expectedState: string): Promise<CallbackResult> {
             </html>
           `);
           server.close();
-          settle(() => reject(new Error(error)));
+          settle(() => reject(new Error(stripControlChars(error))));
           return;
         }
 

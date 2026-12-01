@@ -89,3 +89,10 @@ it('asks a pre-pairing trusted client to approve once more', async () => {
   expect(state.isTrusted('browser')).toMatchObject({ clientId: 'browser', paired: true });
   expect(state.loadTrustedClients().clients).toHaveLength(1);
 });
+
+// Review on #3948 at bdf1eb7e: only a literal `paired: true` skips the prompt.
+it.each([['"true"', 'true'], ['false', false], ['1', 1]])('never trusts a client whose paired is %s', async (_, paired) => {
+  const entry = { clientId: 'browser', label: 'Tab', origin: 'https://v3.tealstreet.io', approvedAt: 1, paired };
+  writeFileSync(join(dir, 'trusted-clients.json'), JSON.stringify({ clients: [entry] }), { mode: 0o600 });
+  expect((await import('./state')).isTrusted('browser')).toBeUndefined();
+});

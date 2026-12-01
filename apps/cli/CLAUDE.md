@@ -357,10 +357,12 @@ Contract:
 - `src/checkin.ts:fireCheckin()` — module-level latch (at most one
   POST per CLI process). It never throws and never prints: it runs for
   every subcommand. `checkinOutcome()` resolves to `ok`,
-  `not-logged-in`, `rejected-login` (HTTP 401: an expired token, which a
-  restart would only resend, so the warning says to run `login`),
-  `unsupported-platform` or `failed` (any other non-2xx status or network
-  error, with the reason).
+  `not-logged-in`, `rejected-login` (HTTP 401, an expired token, or 403, a
+  token the CLI's own `login` did not mint; a restart would only resend it,
+  so the warning says to run `login`), `too-many-installs` (HTTP 409: the
+  account already pairs the most installs allowed on this platform in 30
+  days), `unsupported-platform` or `failed` (any other non-2xx status or
+  network error, with the reason).
 - **A bad outcome is printed by the REPL listener** (`listener/index.ts`,
   via `describeCheckinProblem`) as a warning naming the cause and the way
   out. It used to be swallowed, and the server answered 500 to every
