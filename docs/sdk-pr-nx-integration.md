@@ -38,8 +38,10 @@ The gate's own scripts run from a sparse `gate/` checkout of the merge ref
 (`github.sha`), the same revision as this workflow file; the PR head is only
 the overlay's source, so a branch cut before the scripts existed still runs.
 Private NX command output stays in mode-600 runner-temporary logs and is never
-uploaded; public logs report the gate and its result. Failures retain nonzero
-status. Reproducing the pinned command in an authorized NX checkout provides
+uploaded; public logs report the gate and its result. A failure also names up
+to 20 failing tests (Vitest `FAIL` and node:test `not ok` lines, by file and
+title) but never their messages, stacks or values, which can quote private
+source. Failures retain nonzero status. Reproducing the pinned command in an authorized NX checkout provides
 the detailed private output.
 The required context remains named `ci`: a cheap hosted aggregate requires
 the unchanged SDK validation steps (`SDK checks`) and this reusable job.
