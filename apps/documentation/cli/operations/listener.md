@@ -181,17 +181,13 @@ its `process.platform`. The web mounts its loopback worker if
 Mobile browsers and the iPad desktop-mode UA are hard-skipped — they
 can't reach loopback anyway.
 
-The check-in also registers this CLI's listener id with your account. On a
-first pairing the web connects only to a listener whose id your logged-in
-CLI registered, so another program listening on the same port can't
+The check-in also registers a private pairing id for this CLI with your account. On a
+first pairing the web connects only to a listener whose pairing id your
+logged-in CLI registered, so another program listening on the same port can't
 receive your accounts. If you run the CLI on two computers with the same
 operating system, the one that started most recently is the one a new
 browser pairs with. If a browser says the CLI isn't registered to your
 account, restart the CLI while logged in, then reload the page.
-
-The first time you run this version, the CLI gets a new listener id, so a
-browser that was already paired asks once whether to trust the new
-listener. Approve it if you just updated the CLI.
 
 **First-run experience**: launch the CLI once. On the next web page
 load, the gate flips on and the pairing flow runs as documented in

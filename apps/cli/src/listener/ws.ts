@@ -9,7 +9,7 @@ import type { ServerWebSocket, WebSocketHandler } from 'bun';
 import type { StandalonePlatformAdapter } from '../platform-adapter';
 import { logger } from '../logger';
 import { isOriginAllowed, getUserEmail } from './auth';
-import { isTrusted, addTrustedClient } from './state';
+import { isTrusted, addTrustedClient, getPairingId } from './state';
 import { promptApproval } from './prompt';
 import { handleCmdExec, type ProcessCommandFn } from './handlers/cmd';
 import { handleMutateAccount } from './handlers/account';
@@ -58,7 +58,8 @@ function isHello(msg: unknown): msg is HelloFrame {
 
 function sendWelcome(ws: ServerWebSocket<WsSessionData>, listenerId: string): void {
   const email = getUserEmail();
-  ws.send(JSON.stringify({ t: 'welcome', listenerId, user: { email } }));
+  // Sent only after this client is trusted; the web checks it on a first pairing.
+  ws.send(JSON.stringify({ t: 'welcome', listenerId, pairingId: getPairingId(), user: { email } }));
 }
 
 function sendRejected(ws: ServerWebSocket<WsSessionData>): void {

@@ -6,6 +6,7 @@ import crypto from 'crypto';
 const DIR = () => getStorageDir();
 const LISTENER_FILE = () => join(DIR(), 'listener.json');
 const TRUSTED_FILE = () => join(DIR(), 'trusted-clients.json');
+const PAIRING_FILE = () => join(DIR(), 'pairing.json');
 
 const CLIENT_ID_MAX = 64;
 
@@ -21,6 +22,7 @@ interface TrustedFile {
 }
 
 let cachedListenerId: string | null = null;
+let cachedPairingId: string | null = null;
 
 function ensureDir(): void {
   if (!existsSync(DIR())) mkdirSync(DIR(), { recursive: true });
@@ -49,13 +51,6 @@ function restrictToOwner(path: string): void {
   if ((statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600);
 }
 
-/**
- * The listener id is what a browser's first pairing trusts, so it must never have
- * been readable by another OS user. An id written before `ownerOnly` existed sat
- * in a 0644 file (and a legacy copy survives profile migration), so it is replaced
- * once rather than tightened: chmod cannot un-disclose it. Paired browsers then see
- * the listener-changed prompt once.
- */
 export function getListenerId(): string {
   assertStorageSession();
   if (cachedListenerId) return cachedListenerId;
@@ -64,12 +59,7 @@ export function getListenerId(): string {
     restrictToOwner(TRUSTED_FILE());
     try {
       const parsed: unknown = JSON.parse(readFileSync(LISTENER_FILE(), 'utf-8'));
-      if (
-        isRecord(parsed) &&
-        parsed.ownerOnly === true &&
-        typeof parsed.listenerId === 'string' &&
-        parsed.listenerId.length > 0
-      ) {
+      if (isRecord(parsed) && typeof parsed.listenerId === 'string' && parsed.listenerId.length > 0) {
         cachedListenerId = parsed.listenerId;
         return cachedListenerId;
       }
@@ -78,8 +68,36 @@ export function getListenerId(): string {
     }
   }
   const id = crypto.randomUUID();
-  atomicWrite(LISTENER_FILE(), JSON.stringify({ listenerId: id, createdAt: Date.now(), ownerOnly: true }, null, 2));
+  atomicWrite(LISTENER_FILE(), JSON.stringify({ listenerId: id, createdAt: Date.now() }, null, 2));
   cachedListenerId = id;
+  return id;
+}
+
+/**
+ * What a browser's FIRST pairing checks: the check-in registers it under the
+ * user's login and `welcome` carries it. It is not the listener id, which sat in
+ * a world-readable file before these were owner-only (and a legacy copy survives
+ * profile migration) and which webhook claims route by, so it can be neither
+ * trusted nor rotated. `pairing.json` is new, so it was only ever written 0600.
+ */
+export function getPairingId(): string {
+  assertStorageSession();
+  if (cachedPairingId) return cachedPairingId;
+  if (existsSync(PAIRING_FILE())) {
+    restrictToOwner(PAIRING_FILE());
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(PAIRING_FILE(), 'utf-8'));
+      if (isRecord(parsed) && typeof parsed.pairingId === 'string' && parsed.pairingId.length > 0) {
+        cachedPairingId = parsed.pairingId;
+        return cachedPairingId;
+      }
+    } catch {
+      /* fall through, regenerate */
+    }
+  }
+  const id = crypto.randomUUID();
+  atomicWrite(PAIRING_FILE(), JSON.stringify({ pairingId: id, createdAt: Date.now() }, null, 2));
+  cachedPairingId = id;
   return id;
 }
 
@@ -158,4 +176,5 @@ export function removeAllTrustedClients(): number {
 
 onStorageOwnerChange(() => {
   cachedListenerId = null;
+  cachedPairingId = null;
 });
