@@ -79,10 +79,18 @@ impl AlgoNotify {
     /// A fill carries its claim: the user-independent order key and whether
     /// this account placed the order (AGT-196, decided by the gateway).
     /// `key_id` is the venue's own order id.
-    fn emit_fill(&self, draft: Draft, symbol: &str, key_id: &str, placed_here: bool) {
+    fn emit_fill(
+        &self,
+        draft: Draft,
+        symbol: &str,
+        key_id: &str,
+        placed_here: bool,
+        tokens: Option<Vec<String>>,
+    ) {
         let mut notification = self.build(draft);
         notification.fill_key = Some(crate::host_notify::fill_key(&self.scope, symbol, key_id));
         notification.placed_here = Some(placed_here);
+        notification.fill_tokens = tokens;
         self.notifier.push(notification);
     }
 }
@@ -102,6 +110,8 @@ struct PendingFill {
     /// The row's identities (client order id, parent), kept for the placement
     /// claim after the venue may have removed a filled row.
     identities: Identities,
+    /// TEAL-160: each merged fill's push token, in order; `None` once past the cap.
+    tokens: Option<Vec<String>>,
     due: Instant,
 }
 
@@ -295,8 +305,19 @@ impl Tap {
                     filled: 0.0,
                     row: None,
                     identities: Identities::default(),
+                    tokens: Some(Vec::new()),
                     due,
                 });
+            if let Some(tokens) = &mut entry.tokens {
+                if tokens.len() < crate::host_notify::MAX_FILL_TOKENS {
+                    tokens.push(crate::host_notify::fill_push_token(
+                        &self.notify.scope.user,
+                        fill,
+                    ));
+                } else {
+                    entry.tokens = None;
+                }
+            }
             if fill.amount.is_finite() && fill.amount > 0.0 {
                 entry.filled += fill.amount;
             }
@@ -382,6 +403,7 @@ impl Tap {
                 &fill.symbol,
                 &key_id,
                 placed_here,
+                fill.tokens.take().filter(|tokens| !tokens.is_empty()),
             );
         }
     }

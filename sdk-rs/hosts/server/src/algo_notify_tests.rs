@@ -952,3 +952,124 @@ async fn a_fill_key_is_shared_on_one_venue_account_and_distinct_across_accounts(
         "the same id on another symbol is another order"
     );
 }
+
+fn tokens_of(notification: &Value) -> Vec<String> {
+    notification["fillTokens"]
+        .as_array()
+        .expect("fillTokens")
+        .iter()
+        .map(|token| token.as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// TEAL-160: the token is the phone's, byte for byte. The mobile client pins the same vector.
+#[test]
+fn the_fill_push_token_matches_the_mobile_client() {
+    let fill = Fill {
+        id: Some("exec-1".into()),
+        order_id: "order-1".into(),
+        symbol: "BTCUSDT".into(),
+        side: OrderSide::Buy,
+        price: 97_000.5,
+        amount: 0.001,
+    };
+    assert_eq!(
+        crate::host_notify::fill_push_token("auth0|u1", &fill),
+        "d3e26d1aa9be922942f58a1e02713bec"
+    );
+    // A fill without its own id is framed under its order id, and hashed so.
+    let order_only = Fill {
+        id: None,
+        ..fill.clone()
+    };
+    let framed = Fill {
+        id: Some("order-1".into()),
+        ..fill.clone()
+    };
+    assert_eq!(
+        crate::host_notify::fill_push_token("auth0|u1", &order_only),
+        crate::host_notify::fill_push_token("auth0|u1", &framed)
+    );
+    assert_ne!(
+        crate::host_notify::fill_push_token("auth0|u2", &fill),
+        crate::host_notify::fill_push_token("auth0|u1", &fill)
+    );
+}
+
+/// TEAL-160: a debounced burst lists one token per fill it covers, in order.
+#[tokio::test(start_paused = true)]
+async fn a_debounced_burst_carries_one_push_token_per_fill() {
+    let (tap, notifier) = tap(true, false);
+    let fills = [0.1, 0.2, 0.3].map(|amount| fill("order-2", amount));
+    for fill in &fills {
+        tap.record_fills(std::slice::from_ref(fill), &store(Vec::new()));
+    }
+    tap.flush_fills(&store(Vec::new()), true);
+    let sent = sent(&notifier);
+    assert_eq!(sent.len(), 1);
+    let expected: Vec<String> = fills
+        .iter()
+        .map(|fill| crate::host_notify::fill_push_token("auth0|u1", fill))
+        .collect();
+    assert_eq!(tokens_of(&sent[0]), expected);
+}
+
+/// Two equal partials of one order are two fills: the token appears twice.
+#[tokio::test(start_paused = true)]
+async fn equal_partials_list_their_token_twice() {
+    let (tap, notifier) = tap(true, false);
+    let partial = Fill {
+        id: None,
+        ..fill("order-2", 0.5)
+    };
+    tap.record_fills(&[partial.clone(), partial.clone()], &store(Vec::new()));
+    tap.flush_fills(&store(Vec::new()), true);
+    let token = crate::host_notify::fill_push_token("auth0|u1", &partial);
+    assert_eq!(tokens_of(&sent(&notifier)[0]), vec![token.clone(), token]);
+}
+
+/// Past the cap a push lists no tokens, so the phone always shows it.
+#[tokio::test(start_paused = true)]
+async fn a_burst_past_the_token_cap_carries_none() {
+    let (over, notifier) = tap(true, false);
+    let fills: Vec<Fill> = (0..=crate::host_notify::MAX_FILL_TOKENS)
+        .map(|n| Fill {
+            id: Some(format!("exec-{n}")),
+            ..fill("order-2", 0.01)
+        })
+        .collect();
+    over.record_fills(&fills, &store(Vec::new()));
+    over.flush_fills(&store(Vec::new()), true);
+    let queued = sent(&notifier);
+    assert_eq!(queued.len(), 1);
+    assert!(queued[0].get("fillTokens").is_none(), "{}", queued[0]);
+
+    let (capped, capped_notifier) = tap(true, false);
+    capped.record_fills(
+        &fills[..crate::host_notify::MAX_FILL_TOKENS],
+        &store(Vec::new()),
+    );
+    capped.flush_fills(&store(Vec::new()), true);
+    assert_eq!(
+        tokens_of(&sent(&capped_notifier)[0]).len(),
+        crate::host_notify::MAX_FILL_TOKENS
+    );
+}
+
+/// Only fills carry tokens.
+#[test]
+fn other_kinds_carry_no_push_tokens() {
+    let scope = Scope::new("auth0|u1", "bybit", "synthetic-main", "venue-account");
+    let notification = HostNotification::build(
+        &scope,
+        crate::host_notify::shutdown_warning(false, 1_795_103_600_000),
+        false,
+        1,
+    );
+    assert!(
+        serde_json::to_value(&notification)
+            .unwrap()
+            .get("fillTokens")
+            .is_none()
+    );
+}
