@@ -100,6 +100,13 @@ const CODES: CodeTable = CodeTable {
         // Price band: min/max buy, min/max sell ("Order maximum sell price is
         // 302,471 USDT"), each with order ID 0 (live capture 2026-12-01).
         refused(Key::Range(102122, 102125), ErrorKind::Rejected),
+        // "Post-only amend rejected, order would immediately match": the order
+        // stayed resting, unchanged (live capture 2026-12-01).
+        Row {
+            key: Key::Int(102060),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: Some(Intent::Amend),
+        },
         // Internal error: proves nothing.
         Row {
             key: Key::Int(103013),
@@ -1477,6 +1484,8 @@ impl Blofin {
             #[serde(skip_serializing_if = "Option::is_none")]
             algo_id: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
+            new_price: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             new_size: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             new_trigger_price: Option<String>,
@@ -1490,6 +1499,7 @@ impl Blofin {
             order_id: None,
             tpsl_id: None,
             algo_id: None,
+            new_price: None,
             new_size: None,
             new_trigger_price: None,
             new_tp_trigger_price: None,
@@ -1598,10 +1608,38 @@ impl Blofin {
                 "/api/v1/trade/orders-algo-pending",
                 ("algoId", source.algo_id.clone()),
             )
+        } else if order.kind == OrderType::Limit
+            && source.order_id == order.id
+            && source.tpsl_id.is_empty()
+            && source.algo_id.is_empty()
+            && source.tp <= 0.0
+            && source.sl <= 0.0
+            && trigger.is_some()
+            && amount.is_none_or(|total| {
+                (num::adjust(total, m.precision.amount)
+                    - num::adjust(order.amount / contract, m.precision.amount))
+                .abs()
+                    < m.precision.amount / 2.0
+            })
+        {
+            // A plain resting limit's price move: BloFin refuses an out-of-band or
+            // matching post-only edit and keeps the order (live, 2026-12-01). Whether
+            // `newSize` counts fills is undocumented, so a resize keeps the replacement.
+            if let Some(price) = trigger {
+                body.new_price = Some(num::format(price));
+                fields.push(("price", price));
+            }
+            body.order_id = Some(&source.order_id);
+            (
+                "/api/v1/trade/amend-order",
+                "/api/v1/trade/order-detail",
+                ("orderId", source.order_id.clone()),
+            )
         } else {
             return Ok(None);
         };
         if body.new_size.is_none()
+            && body.new_price.is_none()
             && body.new_trigger_price.is_none()
             && body.new_tp_trigger_price.is_none()
             && body.new_sl_trigger_price.is_none()
@@ -1622,6 +1660,7 @@ impl Blofin {
                     match order.kind {
                         OrderType::TakeProfit => "take profit",
                         OrderType::StopLoss => "stop",
+                        OrderType::Limit => "limit order",
                         _ => "trigger order",
                     }
                 ),
@@ -1642,6 +1681,7 @@ impl Blofin {
                     match order.kind {
                         OrderType::TakeProfit => "take profit",
                         OrderType::StopLoss => "stop",
+                        OrderType::Limit => "limit order",
                         _ => "trigger order",
                     }
                 ),

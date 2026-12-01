@@ -253,6 +253,10 @@ fn seeded() -> Harness {
     h
 }
 
+/// An entry carrying an attached take profit: its edits still cancel and re-place,
+/// where a plain limit is amended in place.
+const ATTACHED_TP: &str = r#","tpTriggerPrice":"65000","tpOrderPrice":"-1""#;
+
 fn seed_order(h: &mut Harness, id: &str, extra: &str) {
     h.ws(&format!(r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"{id}","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"60000","state":"live"{extra}}}]}}"#));
 }
@@ -371,7 +375,7 @@ fn verify_is_a_secondary_managed_read_after_one_native_pause() {
     let mut h = Harness::with_secondary();
     h.open_private();
     h.seed();
-    seed_order(&mut h, "12", "");
+    seed_order(&mut h, "12", ATTACHED_TP);
     let intents = command(&mut h, amend(7));
     assert_eq!(
         managed(&h, &intents, "cancel-batch-orders").1,
@@ -555,7 +559,7 @@ fn a_row_count_mismatch_is_unknown() {
 #[test]
 fn a_failed_verify_after_an_accepted_cancel_is_never_not_sent() {
     let mut h = seeded();
-    seed_order(&mut h, "12", "");
+    seed_order(&mut h, "12", ATTACHED_TP);
     let intents = command(&mut h, amend(7));
     managed(&h, &intents, "cancel-batch-orders");
     reply(&mut h, "cancel-batch-orders", 200, ACCEPTED_CANCEL);
@@ -635,7 +639,7 @@ fn a_plain_cancel_gone_is_satisfied_fences_and_reconciles() {
 #[test]
 fn a_replacement_cancel_gone_stops_without_a_replacement_prepare() {
     let mut h = seeded();
-    seed_order(&mut h, "12", "");
+    seed_order(&mut h, "12", ATTACHED_TP);
     let intents = command(&mut h, amend(7));
     managed(&h, &intents, "cancel-batch-orders");
     reply(&mut h, "cancel-batch-orders", 200, GONE_CANCEL);
@@ -651,7 +655,7 @@ fn a_replacement_cancel_gone_stops_without_a_replacement_prepare() {
 #[test]
 fn progress_between_steps_aborts_before_the_next_call() {
     let mut h = seeded();
-    seed_order(&mut h, "12", "");
+    seed_order(&mut h, "12", ATTACHED_TP);
     let intents = command(&mut h, amend(7));
     managed(&h, &intents, "cancel-batch-orders");
     // The order fills while its cancel is in flight.
@@ -891,7 +895,7 @@ fn a_new_uncertain_amend_requires_a_census_started_after_its_mark() {
     let mut h = Harness::with_instruments(&instruments.to_string());
     h.open_private();
     h.seed();
-    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"ETH-USDT","orderCategory":"normal","orderId":"22","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"60000","state":"live"}]}"#);
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"ETH-USDT","orderCategory":"normal","orderId":"22","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1"}]}"#);
 
     command(&mut h, place(780, 1.0));
     reply(&mut h, "batch-orders", 503, "Service Unavailable");
@@ -1189,7 +1193,7 @@ fn the_journal_owns_a_non_2xx_outcome() {
 #[test]
 fn a_verify_detail_in_the_wrong_state_is_never_not_sent() {
     let mut h = seeded();
-    seed_order(&mut h, "12", "");
+    seed_order(&mut h, "12", ATTACHED_TP);
     command(&mut h, amend(7));
     reply(&mut h, "cancel-batch-orders", 200, ACCEPTED_CANCEL);
     let at = h.now + 350.0;
@@ -1503,7 +1507,7 @@ fn a_partly_filled_amend_still_replaces_after_partially_canceled() {
     let mut h = Harness::with_secondary();
     h.open_private();
     h.seed();
-    seed_order(&mut h, "12", "");
+    seed_order(&mut h, "12", ATTACHED_TP);
     command(&mut h, amend(7));
     reply(&mut h, "cancel-batch-orders", 200, ACCEPTED_CANCEL);
     let at = h.now + 350.0;
