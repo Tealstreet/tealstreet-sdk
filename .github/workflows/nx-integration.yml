@@ -90,6 +90,11 @@ jobs:
         run: node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" readers node --test --test-concurrency=1 infra/tofu/exchange-services/scripts/unrolled-server-changes.test.mjs scripts/rust-release-runbook.test.mjs scripts/fetch-rust-beta-wasm.test.mjs
       - name: Install frozen NX dependencies
         id: install
+        env:
+          HTTPS_PROXY: http://127.0.0.1:9
+          HTTP_PROXY: http://127.0.0.1:9
+          npm_config_https_proxy: http://127.0.0.1:9
+          npm_config_proxy: http://127.0.0.1:9
         run: |
           corepack enable
           node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" install corepack yarn install --frozen-lockfile --non-interactive --network-timeout 600000 --cache-folder "$RUNNER_TEMP/nx-yarn"
