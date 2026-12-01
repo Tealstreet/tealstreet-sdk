@@ -545,11 +545,60 @@ fn a_named_leg_never_placed_on_an_old_entry_is_absent_not_unknown() {
     // The entry was created long before this cancel (engine time is in ms).
     let r = request(&out).clone();
     let row = format!(
-        r#"{{"instId":"BTC-USDT-SWAP","ordId":"1","clOrdId":"{LINK}B","state":"canceled","accFillSz":"0","side":"buy","cTime":"-100000"}}"#
+        r#"{{"instId":"BTC-USDT-SWAP","ordId":"1","clOrdId":"{LINK}B","state":"canceled","accFillSz":"0","side":"buy","cTime":"-200000"}}"#
     );
     reply(&mut e, &Action::Http(r), &envelope(&row), 6.);
     let out = prepared(&mut e, 6.);
     let out = leg_read(&mut e, &out, 's', None, 6.);
     let out = leg_read(&mut e, &out, 't', None, 6.);
+    assert!(done(&out), "{out:?}");
+}
+
+#[test]
+fn only_a_sole_bracket_in_its_command_is_linked() {
+    let mut e = trading_engine();
+    e.handle(
+        5.,
+        Event::Command(Command::PlaceOrders {
+            command: OWNER,
+            orders: ["38000", "37000"]
+                .iter()
+                .map(|price| {
+                    serde_json::from_str(&format!(
+                        r#"{{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":{price},"stopLoss":30000}}"#
+                    ))
+                    .unwrap()
+                })
+                .collect(),
+        }),
+    );
+    let out = prepared(&mut e, 5.);
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(request(&out).body.as_deref().unwrap()).unwrap();
+    for row in rows {
+        let id = row["clOrdId"].as_str().unwrap();
+        assert!(!id.starts_with("4415b2ef965e42BCL"), "{id}");
+    }
+}
+
+#[test]
+fn a_hedge_mode_leg_closes_through_the_entrys_pos_side() {
+    let mut e = bracket(0.);
+    let out = cancel(&mut e, &["1"]);
+    let out = ok_cancel(&mut e, &out, 6.);
+    let r = request(&out).clone();
+    let row = format!(
+        r#"{{"instId":"BTC-USDT-SWAP","ordId":"1","clOrdId":"{LINK}S","state":"canceled","accFillSz":"0","side":"buy","posSide":"long"}}"#
+    );
+    reply(&mut e, &Action::Http(r), &envelope(&row), 6.);
+    let out = prepared(&mut e, 6.);
+    let r = request(&out).clone();
+    let leg = format!(
+        r#"{{"instId":"BTC-USDT-SWAP","algoId":"2","algoClOrdId":"{LINK}s","state":"live","side":"sell","posSide":"long","reduceOnly":"false"}}"#
+    );
+    reply(&mut e, &Action::Http(r), &envelope(&leg), 6.);
+    let out = prepared(&mut e, 6.);
+    assert!(cancels_algo(&out, "2"));
+    let out = ok_cancel(&mut e, &out, 7.);
     assert!(done(&out), "{out:?}");
 }

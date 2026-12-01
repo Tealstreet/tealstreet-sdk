@@ -198,7 +198,7 @@ and nothing is retried. Pins: `tests/cancel_partial.rs`.
 OKX keeps attached TP/SL as standalone `order-algo` writes, so cancelling only
 the entry used to leave its legs live.
 
-**The link.** A single-lot bracket shares one client ID stem: the broker code,
+**The link.** A single-lot bracket placed as its command's sole order shares one client ID stem: the broker code,
 `LK`, then random characters, 31 in all.
 - The entry's `clOrdId` adds one character naming the legs it was placed with:
   `B` (both), `S` (stop-loss) or `T` (take-profit).
@@ -233,16 +233,23 @@ silently. Each of these ends the command naming what may stay open:
 - a refused leg cancel;
 - an entry not confirmed cancelled, or a failed read;
 - a named leg OKX has no record of (`51603`) on an entry created within the last
-  60 s, since its placement may still be in flight. On an older entry the leg
-  was never placed: each leg write leaves within its placement's 20 s calls;
+  120 s, since its placement may still be in flight. On an older entry the leg
+  was never placed: a sole bracket's at most two leg writes follow its entry,
+  each within two 20 s attempts;
 - a leg row that fails the checks above;
 - a lost leg cancel, which also keeps its Unknown outcome.
 
 Every terminal path also carries the earlier unresolved legs and every cascade
 call left unsent.
 
-Entries placed before this change, and entries split into several lots, have
-no link. They keep the old behaviour: their legs stay open after the entry is
+Entries placed before this change, entries split into several lots, and
+brackets placed alongside other orders in one command have no link.
+
+**Residual.** A plain order with a 32-character caller ID crafted as
+`<broker>LK…S|T|B`, placed before this change, reads as linked. Cancelling it
+within 120 s of placing it reports its phantom leg as unconfirmed. An algo
+carrying the exact linked `algoClOrdId` could only come from software outside
+this SDK, which never gives algos caller IDs. They keep the old behaviour: their legs stay open after the entry is
 cancelled.
 
 **Live check** (team key, 2026-12-01, DOGE-USDT-SWAP):

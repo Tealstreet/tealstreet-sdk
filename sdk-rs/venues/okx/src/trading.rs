@@ -232,6 +232,7 @@ struct Cascade {
     /// past the window in which a leg placement could still be in flight.
     link: String,
     side: String,
+    pos_side: String,
     settled: bool,
 }
 /// Each cascade call, resolved from OKX itself so a lagging store never hides a leg.
@@ -884,6 +885,7 @@ impl Okx {
     }
 
     fn plan_place(&self, cx: &Cx<'_, Pending>, orders: Vec<PlaceOrderOpts>) -> Result<Job, String> {
+        let sole_order = orders.len() == 1;
         if orders.iter().any(|order| {
             order.bybit_bbo.is_some() || order.bybit_slippage_tolerance_ticks.is_some()
         }) {
@@ -977,8 +979,9 @@ impl Okx {
                 );
             }
             // A single-lot entry shares its client ID stem with its legs, so its
-            // cancel can find them from any client (TEAL-19).
-            let link = (bracket && count == 1)
+            // cancel can find them from any client (TEAL-19). Only a sole order is
+            // linked: its legs are the next writes, inside LEG_PLACEMENT_WINDOW_MS.
+            let link = (bracket && count == 1 && sole_order)
                 .then(|| bracket_link(cx, self.broker_tag()))
                 .transpose()?;
             if let (Some(link), Some(entry)) = (&link, regular.last_mut()) {
@@ -1394,6 +1397,7 @@ impl Okx {
                 cancelling: cancelling.clone(),
                 link: String::new(),
                 side: String::new(),
+                pos_side: String::new(),
                 settled: false,
             });
         }
@@ -1956,7 +1960,12 @@ impl Okx {
                             let settled = row.c_time.parse::<f64>().is_ok_and(|created| {
                                 protocol_now - created > LEG_PLACEMENT_WINDOW_MS
                             });
-                            Ok(Some((link.to_owned(), legs, row.side.to_owned(), settled)))
+                            Ok(Some((
+                                link.to_owned(),
+                                legs,
+                                (row.side.to_owned(), row.pos_side.to_owned()),
+                                settled,
+                            )))
                         }
                         (_, false) => Ok(None),
                         (state, true) => Err(format!("its state is {state}")),
@@ -1968,9 +1977,10 @@ impl Okx {
                     job.optimistic.retain(|(id, _)| *id != entry);
                 }
                 match decided {
-                    Ok(Some((link, legs, side, settled))) => {
+                    Ok(Some((link, legs, (side, pos_side), settled))) => {
                         job.cascade[index].link = link.clone();
                         job.cascade[index].side = side;
+                        job.cascade[index].pos_side = pos_side;
                         job.cascade[index].settled = settled;
                         let cascade = &job.cascade[index];
                         for &kind in legs {
@@ -2020,7 +2030,10 @@ impl Okx {
                         if row.inst_id == cascade.inst_id
                             && !row.algo_id.is_empty()
                             && row.algo_cl_ord_id == expected
-                            && row.reduce_only
+                            // Hedge mode closes through the entry's own posSide instead.
+                            && (row.reduce_only
+                                || (matches!(row.pos_side, "long" | "short")
+                                    && row.pos_side == cascade.pos_side))
                             && !row.side.is_empty()
                             && row.side != cascade.side =>
                     {
@@ -2874,7 +2887,7 @@ impl Okx {
             })
         {
             error = VenueError::new(format!(
-                "OKX cancelled the order, but a follow-up check failed: {}",
+                "OKX’s follow-up check after the cancel failed: {}",
                 error.message
             ));
             uncertain = false;
@@ -3494,9 +3507,10 @@ fn bracket_link(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
 /// Follows the broker code in every bracket link. New plain IDs never start
 /// with `L`; an older one matches this two-character tag about once in 80,000.
 const LINK_TAG: &str = "LK";
-/// Every leg write leaves within its placement's 20 s calls: a named leg OKX
-/// has never seen, on an entry older than this, was never placed.
-const LEG_PLACEMENT_WINDOW_MS: f64 = 60_000.0;
+/// A linked entry is its command's sole order, so at most two leg writes follow
+/// it, each within two 20 s attempts: a named leg OKX has never seen, on an
+/// entry older than this, was never placed.
+const LEG_PLACEMENT_WINDOW_MS: f64 = 120_000.0;
 /// The entry's last character names the legs it was placed with.
 fn entry_mark(legs: &[OrderType]) -> char {
     match legs {
