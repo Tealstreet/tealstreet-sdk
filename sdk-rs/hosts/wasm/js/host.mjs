@@ -364,10 +364,13 @@ export class ExchangeError extends Error {
 /** The engine's request-deadline text: bare on wasm, with its diagnostic suffix natively. */
 const isRequestTimeout = (message) => typeof message === 'string' && /^Request timed out(?: \(|$)/.test(message);
 /** `transportFailureMessage`'s closed text: the request never got a venue answer. */
-const isTransportFailure = (message) => typeof message === 'string' && /^HTTP transport request failed \(cause: [a-z-]+\)$/.test(message);
-/** A soft-shape read's transient failure kind, if it was one; the caller retries it. */
+// Only causes where the request never got an answer. A response that failed to decode, a
+// tunnel-reported error, an unclassified throw, or a cancelled/disposed request stays an error.
+const isUnansweredTransportFailure = (message) =>
+  typeof message === 'string' && /^HTTP transport request failed \(cause: (?:disconnect|direct-fetch|timeout)\)$/.test(message);
+/** A soft-shape read's transient failure kind, if it was one: the request was never answered. */
 const transientReadKind = (message) =>
-  isRequestTimeout(message) ? 'timeout' : isTransportFailure(message) ? 'network' : undefined;
+  isRequestTimeout(message) ? 'timeout' : isUnansweredTransportFailure(message) ? 'network' : undefined;
 
 export class CommandTimeoutError extends Error {
   constructor(timeoutMs, command) {
