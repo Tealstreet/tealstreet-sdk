@@ -2638,3 +2638,22 @@ logged size. Every other family and the combined cap keep theirs.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | okx | 2289555 | 2282496 | 2299904 |
+
+## 2026-12-02 — #3964 raises the BingX family and combined caps
+
+At #3964 head `63bab11d` (master merged in; PR merge ref `76f62b9d`), Rust SDK run
+46735942478 fails `wasm family (bingx)` (job 142961475574) and `replay measurement
+(bingx)` (job 142961476673) with `venue wasm 2421637 exceeds 2403328 bytes`, and
+`replay combined consumers` (job 142961474546) and `combined consumers` (job
+142961474727) with `combined wasm 18383721 exceeds 18369536 bytes`. The growth is
+the TEAL-179 BingX entry-cancel TP/SL cascade (bracket links, cascade reads and leg
+cancels, and their diagnostics), plus #3953's OKX cascade carried by this stacked
+branch. The bingx row comes from `update-wasm-caps.mjs` on the sealed
+`wasm-family-bingx` artifact (web and Node both 2421637 B); the combined package was
+not uploaded, so its row applies `nextWasmCap` to the logged size. Every other
+family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bingx | 2421637 | 2403328 | 2432000 |
+| combined | 18383721 | 18369536 | 18394112 |
