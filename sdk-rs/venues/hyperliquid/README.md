@@ -112,9 +112,12 @@ A placement's record holds its cloid from the moment it is sent, so an order tha
 may be live without a stored row still holds it: an Unknown outcome, or a
 full-position trigger HL acknowledges with no oid. The uncertain-placement fence
 alone would not cover these, because it is per symbol and lets enforced
-reduce-only closes through. A terminal frame releases the cloid, and so does a
-proven refusal (a refused row, a top-level refusal, or a failure before release),
-so a rejected placement can be retried with the same cloid. Otherwise the record
+reduce-only closes through. A terminal frame releases the cloid (a repeat of an
+already-handled terminal frame does not, so it cannot free a newer placement that
+reused it), and so does a proven refusal (a refused row, a top-level refusal, or a
+failure before release), so a rejected placement can be retried with the same
+cloid. The 500-record cap evicts expired records, and records a stored order also
+backs, before a record that alone holds a cloid. Otherwise the record
 expires after 30 minutes (`RECORD_TTL_MS`); until then, an order that ended without
 a terminal frame still holds its cloid. Standalone spot reads no order frames, so
 there only a proven refusal or that expiry releases it.

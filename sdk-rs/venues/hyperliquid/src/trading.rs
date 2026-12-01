@@ -1172,15 +1172,28 @@ impl Hyperliquid {
                 }
             }
         }
-        while self.account.records.len() > 500 {
-            if let Some(old) = self
+        if self.account.records.len() > 500 {
+            // Evict expired records, and those a stored order also holds, before a
+            // record that alone holds a possibly live order's client ID (TEAL-48).
+            let stored: HashSet<&str> = cx
+                .store
+                .orders()
+                .iter()
+                .filter_map(|o| o.client_order_id.as_deref())
+                .collect();
+            let alone = |cloid: &str, record: &Placement| {
+                cx.now - record.at < crate::account::RECORD_TTL_MS && !stored.contains(cloid)
+            };
+            let mut order: Vec<_> = self
                 .account
                 .records
                 .iter()
-                .min_by(|a, b| a.1.at.total_cmp(&b.1.at))
-                .map(|(id, _)| id.clone())
-            {
-                self.account.records.remove(&old);
+                .map(|(cloid, record)| (alone(cloid, record), record.at, cloid.clone()))
+                .collect();
+            order.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            let excess = self.account.records.len() - 500;
+            for (_, _, cloid) in order.into_iter().take(excess) {
+                self.account.records.remove(&cloid);
             }
         }
         while self.account.preplacements.len() > 500 {

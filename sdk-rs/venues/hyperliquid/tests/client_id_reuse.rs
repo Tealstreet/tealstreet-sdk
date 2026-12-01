@@ -376,3 +376,88 @@ fn an_immediately_filled_placement_frees_its_client_id_after_the_record_expires(
     let actions = fire_timers(&mut e);
     assert!(failed(&actions, 8).is_none(), "{:?}", failed(&actions, 8));
 }
+
+#[test]
+fn a_repeated_terminal_frame_for_an_old_order_keeps_a_newer_placements_hold() {
+    let (mut e, socket) = ready("disabled");
+    place(&mut e, 6, vec![limit(CLOID, 80.0)]);
+    let first = writes(&fire_timers(&mut e));
+    reply(&mut e, &first[0], 200, &resting(12, CLOID));
+    fire_timers(&mut e);
+    let cancelled = json!({"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":12,
+        "cloid":CLOID,"side":"B","limitPx":"80","origSz":"1","sz":"1","reduceOnly":false,
+        "orderType":"Limit","tif":"Gtc"},"status":"canceled"}]})
+    .to_string();
+    message(&mut e, socket, 2100.0, &cancelled);
+    // The cloid is free again; a new placement reuses it and its answer is lost.
+    place(&mut e, 7, vec![limit(CLOID, 79.0)]);
+    let second = writes(&fire_timers(&mut e));
+    assert_eq!(second.len(), 1, "{second:?}");
+    message(&mut e, socket, 2200.0, &cancelled);
+    reply(&mut e, &second[0], 503, "unavailable");
+    fire_timers(&mut e);
+    let eth: PlaceOrderOpts = serde_json::from_value(json!({
+        "symbol":"ETH-PERP","type":"limit","side":"buy","price":1,"amount":1,"clientOrderId":CLOID
+    }))
+    .unwrap();
+    place(&mut e, 8, vec![eth]);
+    let actions = fire_timers(&mut e);
+    refused_unsent(&actions, 8);
+    assert!(writes(&actions).is_empty(), "{actions:?}");
+}
+
+#[test]
+fn the_record_cap_never_evicts_a_cloid_only_its_record_holds() {
+    // An oid-less full-position stop is held only by its record; 500 later placements
+    // that rest (and so are stored) must not push that record out of the cap.
+    let (mut e, _) = ready("disabled");
+    place(&mut e, 7, vec![full_position_stop(CLOID)]);
+    let first = writes(&fire_timers(&mut e));
+    reply(&mut e, &first[0], 200, WAITING);
+    fire_timers(&mut e);
+    for n in 0..500u64 {
+        let cloid = format!("0x{:032x}", 0x1000 + n);
+        // Each later placement is strictly newer, so the stop's record is the oldest.
+        let now = safe_cex_engine::test_support::dispatch_now(&e) + 10.0;
+        e.handle(
+            now,
+            Event::Command(Command::PlaceOrders {
+                command: 100 + n as CommandId,
+                orders: vec![limit(&cloid, 50.0)],
+            }),
+        );
+        let sent = writes(&fire_timers(&mut e));
+        assert_eq!(sent.len(), 1, "placement {n}: {sent:?}");
+        reply(&mut e, &sent[0], 200, &resting(1000 + n, &cloid));
+        fire_timers(&mut e);
+    }
+    let now = safe_cex_engine::test_support::dispatch_now(&e);
+    e.handle(
+        now,
+        Event::Command(Command::PlaceOrders {
+            command: 8,
+            orders: vec![limit(CLOID, 81.0)],
+        }),
+    );
+    let actions = fire_timers(&mut e);
+    refused_unsent(&actions, 8);
+    assert!(writes(&actions).is_empty(), "{actions:?}");
+}
+
+#[test]
+fn a_full_position_stop_that_ended_frees_its_client_id() {
+    let (mut e, socket) = ready("disabled");
+    place(&mut e, 7, vec![full_position_stop(CLOID)]);
+    let first = writes(&fire_timers(&mut e));
+    reply(&mut e, &first[0], 200, WAITING);
+    fire_timers(&mut e);
+    let cancelled = json!({"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":77,
+        "cloid":CLOID,"side":"A","limitPx":"80","origSz":"2","sz":"2","reduceOnly":true,
+        "orderType":"Stop Market","triggerPx":"80","isTrigger":true,"isPositionTpsl":true},
+        "status":"canceled"}]});
+    message(&mut e, socket, 2200.0, &cancelled.to_string());
+    place(&mut e, 8, vec![limit(CLOID, 79.0)]);
+    let actions = fire_timers(&mut e);
+    assert!(failed(&actions, 8).is_none(), "{:?}", failed(&actions, 8));
+    assert_eq!(writes(&actions).len(), 1, "{actions:?}");
+}

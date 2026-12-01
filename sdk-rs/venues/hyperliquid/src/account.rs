@@ -3100,14 +3100,16 @@ impl Hyperliquid {
             if update.status == "filled" {
                 self.amend_source_filled(&id);
             }
-            self.account.suppressed.insert(id.clone(), cx.now);
+            // A repeat of an already-handled terminal frame must not release a newer
+            // unacknowledged placement that reused the cloid (TEAL-48).
+            let repeat = self.account.suppressed.insert(id.clone(), cx.now).is_some();
             cx.store.remove_orders(&[&id]);
             if let Some(c) = row.cloid
-                && self
-                    .account
-                    .records
-                    .get(c.as_ref())
-                    .is_none_or(|record| record.order.id.is_empty() || record.order.id == id)
+                && self.account.records.get(c.as_ref()).is_none_or(|record| {
+                    // No oid yet, or an oid-less trigger whose pending id is its cloid.
+                    let pending = record.order.id.is_empty() || record.order.id == c.as_ref();
+                    record.order.id == id || (pending && !repeat)
+                })
             {
                 self.account.records.remove(c.as_ref());
             }
