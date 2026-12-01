@@ -265,16 +265,18 @@ impl Cascade {
 /// Terminal text is budgeted (about 4 KB): past that, every linked entry this
 /// cancel covered is named compactly instead, so none drops off the end.
 const NOTE_BUDGET: usize = 3_500;
-fn bounded_notes(job: &Job, notes: Vec<String>) -> String {
+/// Without a cascade the detail is the plain cancel report, kept as before.
+fn bounded_notes(cascade: &[Cascade], notes: Vec<String>) -> String {
     let detailed = notes.join_with(". ");
-    if detailed.len() <= NOTE_BUDGET {
+    if detailed.len() <= NOTE_BUDGET || cascade.is_empty() {
         return detailed;
     }
-    let mut text = "OKX couldn’t confirm the stop-loss and take-profit of every entry this \
-        cancel covered were cancelled. Check your open orders for those of entries"
+    let mut text = "OKX couldn’t confirm every order this cancel covered was cancelled, \
+        including the stop-loss and take-profit of its entries. Check your open orders, \
+        including the stop-loss and take-profit of entries"
         .to_owned();
     let mut listed = 0;
-    for cascade in &job.cascade {
+    for cascade in cascade {
         if text.len() + cascade.entry.len() + 24 > NOTE_BUDGET {
             break;
         }
@@ -282,8 +284,8 @@ fn bounded_notes(job: &Job, notes: Vec<String>) -> String {
         text.push_str(&cascade.entry);
         listed += 1;
     }
-    if listed < job.cascade.len() {
-        text.push_str(&format!(" and {} more", job.cascade.len() - listed));
+    if listed < cascade.len() {
+        text.push_str(&format!(" and {} more", cascade.len() - listed));
     }
     text
 }
@@ -350,11 +352,11 @@ impl CancelReport {
         notes
     }
     /// The terminal refusal when any target was definitively refused.
-    fn refusal(&mut self, status: u16) -> Option<VenueError> {
+    fn refusal(&mut self, status: u16, cascade: &[Cascade]) -> Option<VenueError> {
         if self.left.is_empty() && self.unconfirmed.is_empty() {
             return None;
         }
-        let message = (!self.left.is_empty())
+        let notes = (!self.left.is_empty())
             .then(|| {
                 format!(
                     "OKX left {} of {} orders open: {}",
@@ -365,8 +367,8 @@ impl CancelReport {
             })
             .into_iter()
             .chain(self.unconfirmed.iter().cloned())
-            .collect::<Vec<_>>()
-            .join_with(". ");
+            .collect::<Vec<_>>();
+        let message = bounded_notes(cascade, notes);
         self.left.clear();
         self.unconfirmed.clear();
         self.note = Some(message.clone());
@@ -2171,7 +2173,7 @@ impl Okx {
         }
         let plan = job.plan.clone().expect("admitted Plan");
         if job.steps.is_empty() {
-            if let Some(refusal) = job.cancel_report.refusal(response.status) {
+            if let Some(refusal) = job.cancel_report.refusal(response.status, &job.cascade) {
                 let _ = cx.finish_plan_call(&plan, &request.slot, &request.context);
                 return self.end(cx, request.command, None, refusal, false);
             }
@@ -2838,7 +2840,7 @@ impl Okx {
             job.effective = true;
         }
         let cancel_refusal = if job.steps.is_empty() {
-            job.cancel_report.refusal(response.status)
+            job.cancel_report.refusal(response.status, &job.cascade)
         } else {
             None
         };
@@ -3033,7 +3035,7 @@ impl Okx {
         let mut notes = job.cancel_report.notes();
         notes.extend(cascade_notes(&job));
         if !notes.is_empty() {
-            error.message = format!("{}. {}", error.message, bounded_notes(&job, notes));
+            error.message = format!("{}. {}", error.message, bounded_notes(&job.cascade, notes));
             error.presents = true;
         }
         if let (Some(writes), Some(index)) = (&mut job.writes, job.pending_write.take()) {
@@ -3227,7 +3229,7 @@ impl Okx {
             .chain(cascade_notes(job))
             .collect();
         if !notes.is_empty() {
-            evidence.note(&bounded_notes(job, notes));
+            evidence.note(&bounded_notes(&job.cascade, notes));
         }
     }
 

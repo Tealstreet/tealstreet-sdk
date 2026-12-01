@@ -827,3 +827,41 @@ fn a_large_engine_sealed_cascade_names_its_entries_within_budget() {
         "{message}"
     );
 }
+
+#[test]
+fn a_large_refused_cascade_names_its_entries_within_budget() {
+    let mut e = trading_engine();
+    let ids: Vec<String> = (0..40).map(|n| format!("41488{n:014}")).collect();
+    for (n, id) in ids.iter().enumerate() {
+        let link = format!("4415b2ef965e42BC{:011}LK02", n);
+        e.store_mut()
+            .upsert_order(order(id, OrderType::Limit, Some(format!("{link}B")), 0.));
+    }
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut out = cancel(&mut e, &refs);
+    while request(&out).url.ends_with("/cancel-batch-orders") {
+        out = ok_cancel(&mut e, &out, 6.);
+    }
+    // Every entry read-back is refused.
+    let mut message = None;
+    for _ in 0..ids.len() {
+        let r = request(&out).clone();
+        reply(
+            &mut e,
+            &Action::Http(r),
+            r#"{"code":"50001","msg":"Service temporarily unavailable","data":[]}"#,
+            7.,
+        );
+        out = prepared(&mut e, 7.);
+        if let Some(m) = failed(&out) {
+            message = Some(m);
+            break;
+        }
+    }
+    let message = message.expect("a visible failure");
+    assert!(!message.contains("[truncated]"), "{message}");
+    assert!(
+        message.contains(&ids[0]) && message.contains(&ids[39]),
+        "{message}"
+    );
+}
