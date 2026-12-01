@@ -187,9 +187,8 @@ can't reach loopback anyway.
 The check-in also registers a private pairing secret for this CLI with your account. The
 web connects only to a listener that proves it holds the
 secret your logged-in CLI registered, so another program listening on the same port can't
-receive your accounts. If you run the CLI on two computers with the same
-operating system, the one that started most recently is the one a new
-browser pairs with. If a browser says the CLI isn't registered to your
+receive your accounts. Each computer you run the CLI on registers its own
+secret, so running it on a second computer never disconnects the first. If a browser says the CLI isn't registered to your
 account, restart the CLI while logged in, then reload the page.
 
 **First-run experience**: launch the CLI once. On the next web page
