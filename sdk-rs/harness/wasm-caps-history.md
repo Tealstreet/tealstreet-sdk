@@ -2537,3 +2537,14 @@ Rule 17 gives ceil((18300251 + 10 KiB) / 1 KiB) KiB = 18311168.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18300251 | 18299904 | 18311168 |
+
+## 2026-12-01 — #3947 BingX price-band pre-check raises the combined cap
+
+#3947 refuses a BingX limit outside the venue's price band before sending it
+(TEAL-51). At head `74ffc91b`, Rust SDK run 46659038059 fails `combined consumers`
+(job 142684510331) with `combined wasm 18319285 exceeds 18311168 bytes`; no family
+cap is exceeded. Rule 17 gives ceil((18319285 + 10 KiB) / 1 KiB) KiB = 18329600.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18319285 | 18311168 | 18329600 |
