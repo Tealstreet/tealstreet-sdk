@@ -199,15 +199,17 @@ OKX keeps attached TP/SL as standalone `order-algo` writes, so cancelling only
 the entry used to leave its legs live.
 
 **The link.** A single-lot bracket shares one client ID stem: the broker code,
-`LK`, a two-digit write count, then random characters, 31 in all. The count
+random characters, then `LK` and a two-digit write count at a fixed offset
+(characters 28–31), 31 in all. Any client recognises the link whatever broker
+code it runs with, including a sub-broker override. The count
 (base 62, 1–3,843) is how many writes can follow the entry's batch up to its
 last leg. A command with more than that is refused before any write, so no
 bracket loses its link.
 - The entry's `clOrdId` adds one character naming the legs it was placed with:
   `B` (both), `S` (stop-loss) or `T` (take-profit).
 - Each leg's `algoClOrdId` adds `s` or `t`.
-- A caller-supplied client ID starting with the broker code and `LK` is refused, and new plain
-  generated IDs never start with `L`.
+- A 32-character caller-supplied client ID with `LK` at that offset is refused,
+  and new plain generated IDs never carry it there.
 - A plain ID placed before this change matches the shape about once in 80,000.
   For such an ID, the leg checks below find no leg, so nothing extra is
   cancelled and the cancel still succeeds.
@@ -251,7 +253,7 @@ Entries placed before this change, and entries split into several lots
 behaviour: their legs stay open after the entry is cancelled.
 
 **Residual.** A plain order with a 32-character caller ID crafted as
-`<broker>LK<count>…S|T|B`, placed before this change, reads as linked.
+`…LK<count>S|T|B`, placed before this change, reads as linked.
 Cancelling it within its bound reports its phantom leg as unconfirmed. If
 software outside this SDK also placed a reduce-only algo on the opposite side
 with the exact linked `algoClOrdId`, that algo would be cancelled. This SDK

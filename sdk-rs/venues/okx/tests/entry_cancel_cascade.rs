@@ -9,7 +9,7 @@ use safe_cex_venue_okx::Okx;
 use support::*;
 
 const OWNER: u32 = 19;
-const LINK: &str = "4415b2ef965e42BCLK02eFgHiJkLmNo";
+const LINK: &str = "4415b2ef965e42BCcDeFgHiJkLmLK02";
 
 fn order(id: &str, kind: OrderType, client: Option<String>, filled: f64) -> Order {
     let leg = kind != OrderType::Limit;
@@ -161,7 +161,7 @@ fn a_bracket_entry_and_its_legs_share_one_link() {
     let entry_id = entry[0]["clOrdId"].as_str().unwrap().to_owned();
     assert_eq!(entry_id.len(), 32);
     let link = entry_id.strip_suffix('B').expect("entry names both legs");
-    assert!(link.starts_with("4415b2ef965e42BCLK"), "{link}");
+    assert_eq!(&link[27..29], "LK", "{link}");
     let action = Action::Http(request(&out).clone());
     reply(
         &mut e,
@@ -323,7 +323,7 @@ fn a_plain_generated_id_never_reads_as_a_link() {
         let rows: Vec<serde_json::Value> =
             serde_json::from_str(request(&out).body.as_deref().unwrap()).unwrap();
         let id = rows[0]["clOrdId"].as_str().unwrap();
-        assert!(!id.starts_with("4415b2ef965e42BCL"), "{id}");
+        assert!(id.len() < 32 || &id[27..29] != "LK", "{id}");
     }
 }
 
@@ -580,8 +580,8 @@ fn each_bracket_in_a_ladder_carries_its_own_write_bound() {
         .map(|row| row["clOrdId"].as_str().unwrap().to_owned())
         .collect();
     // One entry batch, then SL1, SL2, TP1, TP2: the last legs are writes 3 and 4.
-    assert_eq!(&entries[0][16..20], "LK03", "{entries:?}");
-    assert_eq!(&entries[1][16..20], "LK04", "{entries:?}");
+    assert_eq!(&entries[0][27..31], "LK03", "{entries:?}");
+    assert_eq!(&entries[1][27..31], "LK04", "{entries:?}");
     let action = Action::Http(request(&out).clone());
     reply(
         &mut e,
@@ -667,9 +667,9 @@ fn a_long_ladder_links_every_bracket() {
     // write 1 + 40 + 20 = 61, and nothing is left unlinked.
     for row in &rows {
         let id = row["clOrdId"].as_str().unwrap();
-        assert!(id.starts_with("4415b2ef965e42BCLK"), "{id}");
+        assert_eq!(&id[27..29], "LK", "{id}");
     }
-    assert_eq!(&rows[19]["clOrdId"].as_str().unwrap()[18..20], "0z");
+    assert_eq!(&rows[19]["clOrdId"].as_str().unwrap()[29..31], "0z");
 }
 
 #[test]
@@ -698,7 +698,10 @@ fn a_ladder_too_long_to_count_is_refused_before_any_write() {
 
 #[test]
 fn any_caller_id_in_the_link_namespace_is_refused_as_invalid() {
-    for id in ["4415b2ef965e42BCLK00abcdefghijkB", "4415b2ef965e42BCLKx"] {
+    for id in [
+        "4415b2ef965e42BCabcdefghijkLK00B",
+        "CallerabcdefghijklmnopqrstuLK03x",
+    ] {
         let mut e = trading_engine();
         e.handle(
             5.,
@@ -715,4 +718,31 @@ fn any_caller_id_in_the_link_namespace_is_refused_as_invalid() {
         let message = failed(&out).expect("refused");
         assert!(message.contains("client order ID"), "{id}: {message}");
     }
+}
+
+#[test]
+fn a_bracket_placed_under_another_broker_code_still_cascades() {
+    // A sub-broker client linked it; this client runs the default broker code.
+    let link = "9ab882ede824SUDEcDeFgHiJkLmLK02";
+    let mut e = trading_engine();
+    let store = e.store_mut();
+    store.upsert_order(order("1", OrderType::Limit, Some(format!("{link}B")), 0.));
+    let out = cancel(&mut e, &["1"]);
+    let out = ok_cancel(&mut e, &out, 6.);
+    let r = request(&out).clone();
+    assert!(
+        r.url.contains("/api/v5/trade/order?"),
+        "the entry is read back: {}",
+        r.url
+    );
+    let row = format!(
+        r#"{{"instId":"BTC-USDT-SWAP","ordId":"1","clOrdId":"{link}B","state":"canceled","accFillSz":"0","side":"buy"}}"#
+    );
+    reply(&mut e, &Action::Http(r), &envelope(&row), 6.);
+    let out = prepared(&mut e, 6.);
+    assert!(
+        request(&out).url.ends_with(&format!("algoClOrdId={link}s")),
+        "{}",
+        request(&out).url
+    );
 }

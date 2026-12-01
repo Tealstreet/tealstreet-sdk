@@ -917,7 +917,7 @@ impl Okx {
                 if id.is_empty()
                     || id.len() > 32
                     || !id.bytes().all(|c| c.is_ascii_alphanumeric())
-                    || reserved_link_id(self.broker_tag(), id)
+                    || reserved_link_id(id)
                     || !seen.insert(id)
                 {
                     return Err(format!("Invalid or duplicated OKX client order ID {id}"));
@@ -1065,8 +1065,7 @@ impl Okx {
         regular: &mut [OrderPayload],
         algos: &mut [AlgoWrite],
     ) -> Result<(), String> {
-        let broker = self.broker_tag();
-        let at = broker.len() + LINK_TAG.len();
+        let at = LINK_COUNT_AT;
         let batches = regular.len().div_ceil(20);
         for (row, entry) in regular.iter_mut().enumerate() {
             // Still unsealed: the count after the tag is the `00` placeholder.
@@ -1074,11 +1073,7 @@ impl Okx {
                 .cl_ord_id
                 .as_deref()
                 .filter(|id| {
-                    id.len() == 32
-                        && id
-                            .strip_prefix(broker)
-                            .and_then(|r| r.strip_prefix(LINK_TAG))
-                            .is_some_and(|r| r.starts_with("00"))
+                    id.len() == 32 && id.get(LINK_TAG_AT..LINK_COUNT_AT + 2) == Some("LK00")
                 })
                 .map(|id| id[..31].to_owned())
             else {
@@ -1423,8 +1418,7 @@ impl Okx {
                 Some(entry)
                     if !is_algo(entry.kind)
                         && entry.filled == 0.0
-                        && entry_link(self.broker_tag(), entry.client_order_id.as_deref())
-                            .is_some() =>
+                        && entry_link(entry.client_order_id.as_deref()).is_some() =>
                 {
                     cx.store
                         .market(&entry.symbol)
@@ -1966,7 +1960,6 @@ impl Okx {
         response: Response<'_>,
         at: CascadeStep,
     ) {
-        let broker = self.broker_tag().to_owned();
         let protocol_now = cx.protocol_now();
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
@@ -2003,8 +1996,7 @@ impl Okx {
                         return Err("foreign order row".into());
                     }
                     cancelled = matches!(row.state, "canceled" | "mmp_canceled");
-                    let Some((link, legs, window)) = entry_link(&broker, Some(row.cl_ord_id))
-                    else {
+                    let Some((link, legs, window)) = entry_link(Some(row.cl_ord_id)) else {
                         return Ok(None);
                     };
                     let filled = row
@@ -2525,11 +2517,7 @@ impl Okx {
                             symbol: market.symbol.clone(),
                             inst_id: identity.inst_id,
                             algo: !ack.algo_id.is_empty(),
-                            linked: entry_link(
-                                self.options.broker_id.as_deref().unwrap_or(BROKER),
-                                identity.cl_ord_id.as_deref(),
-                            )
-                            .is_some(),
+                            linked: entry_link(identity.cl_ord_id.as_deref()).is_some(),
                             version: self.account.revision,
                         },
                     );
@@ -3546,19 +3534,21 @@ fn lookup_job(
     }));
     Ok(result)
 }
-/// A plain generated ID never starts the bracket link namespace (TEAL-19).
+/// A plain generated ID never carries the bracket link tag (TEAL-19).
 fn generated_order_id(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
     safe_cex_crypto::uuid::uuid_with_entropy(|bytes| cx.fill_entropy(bytes)).map(|id| {
-        format!("{broker}{}", id.trim_start_matches('L'))
-            .chars()
-            .take(32)
-            .collect::<String>()
+        let mut id: String = format!("{broker}{id}").chars().take(32).collect();
+        if reserved_link_id(&id) {
+            id.replace_range(LINK_TAG_AT..=LINK_TAG_AT, "x");
+        }
+        id
     })
 }
-/// A bracket's client ID stem: the broker code and random characters, one short
-/// of OKX's 32 so each order appends its own mark.
+/// A bracket's client ID stem: the broker code, random characters, `LK` and the
+/// write count, one short of OKX's 32 so each order appends its own mark. The
+/// tag sits at a fixed offset, so any broker code reads the same link.
 fn bracket_link(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
-    let wanted = (29 - LINK_TAG.len())
+    let wanted = LINK_TAG_AT
         .checked_sub(broker.len())
         .filter(|n| *n >= 8)
         .ok_or("OKX broker code leaves no room for a bracket link")?;
@@ -3570,11 +3560,14 @@ fn bracket_link(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
     }
     stem.truncate(wanted);
     // The write count is sealed once the Plan's order is known.
-    Ok(format!("{broker}{LINK_TAG}00{stem}"))
+    Ok(format!("{broker}{stem}{LINK_TAG}00"))
 }
-/// Follows the broker code in every bracket link. New plain IDs never start
-/// with `L`; an older one matches this two-character tag about once in 80,000.
+/// Marks every bracket link at a fixed offset of a 32-character ID, whatever its
+/// broker code. New plain IDs never carry it; an older one matches it, with a
+/// valid count and mark, about once in 80,000.
 const LINK_TAG: &str = "LK";
+const LINK_TAG_AT: usize = 27;
+const LINK_COUNT_AT: usize = LINK_TAG_AT + LINK_TAG.len();
 /// The link's two-digit write count, in base 62: how many writes can follow
 /// the entry's batch up to its last leg (1–3,843).
 const COUNT_DIGITS: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -3612,20 +3605,16 @@ fn leg_mark(kind: OrderType) -> char {
         't'
     }
 }
-/// The whole `<broker>LK` namespace belongs to bracket links, sealed or not.
-fn reserved_link_id(broker: &str, id: &str) -> bool {
-    id.strip_prefix(broker)
-        .is_some_and(|rest| rest.starts_with(LINK_TAG))
+/// Every 32-character ID with the tag at its offset belongs to bracket links,
+/// sealed or not.
+fn reserved_link_id(id: &str) -> bool {
+    id.len() == 32 && id.get(LINK_TAG_AT..LINK_COUNT_AT) == Some(LINK_TAG)
 }
 /// A linked entry's client ID stem, the legs it was placed with, and how long
 /// after its creation one of them may still be in flight.
-fn entry_link<'a>(
-    broker: &str,
-    client: Option<&'a str>,
-) -> Option<(&'a str, &'static [OrderType], f64)> {
-    let id = client.filter(|id| id.len() == 32 && id.is_ascii())?;
-    let rest = id.strip_prefix(broker)?.strip_prefix(LINK_TAG)?;
-    let mut count = rest.chars();
+fn entry_link(client: Option<&str>) -> Option<(&str, &'static [OrderType], f64)> {
+    let id = client.filter(|id| id.is_ascii() && reserved_link_id(id))?;
+    let mut count = id[LINK_COUNT_AT..].chars();
     let writes = COUNT_DIGITS.find(count.next()?)? * COUNT_DIGITS.len()
         + COUNT_DIGITS.find(count.next()?)?;
     if writes == 0 {
