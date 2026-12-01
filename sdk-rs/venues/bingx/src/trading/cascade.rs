@@ -644,9 +644,14 @@ pub(super) fn missed_link(
     let filled = own
         .as_ref()
         .is_some_and(|row| row.filled().is_some_and(|filled| filled > 0.0));
+    // The cancel already succeeded, so a row without its status still counts, and
+    // so does a link the store learnt while the cancel was in flight.
     let revealed = own
         .as_ref()
-        .is_some_and(|row| row.cancelled() && entry_link(Some(&row.client_order_id)).is_some());
+        .is_some_and(|row| entry_link(Some(&row.client_order_id)).is_some())
+        || store
+            .order(id)
+            .is_some_and(|order| linked_entry(order, links).is_some());
     let unknown = store.order(id).is_some_and(|order| {
         matches!(order.kind, OrderType::Limit | OrderType::Market)
             && order.filled == 0.0

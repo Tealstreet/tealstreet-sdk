@@ -575,6 +575,42 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
             failure(&h)
         );
     }
+    // Claude FINDINGS on 899f0068: a row with no status, or an empty one, proves
+    // nothing either, with or without the link in it.
+    for (status, client) in [
+        ("", String::new()),
+        ("\"status\":\"\",", String::new()),
+        ("", format!("{STEM}eb")),
+        ("\"status\":\"\",", format!("{STEM}eb")),
+    ] {
+        let mut h = harness(vec![id_less()]);
+        cancel(&mut h, &[ENTRY]);
+        h.reply(&order_reply(
+            &entry_row("CANCELLED", "0.0000", SETTLED)
+                .replace("\"status\":\"CANCELLED\",", status)
+                .replace(&format!("{STEM}eb"), &client),
+        ));
+        assert!(h.requests.is_empty());
+        assert!(
+            failure(&h).contains("may still be open"),
+            "{status} {client}: {}",
+            failure(&h)
+        );
+    }
+    // Claude P3 on 899f0068: the link reaching the store while the cancel is in
+    // flight names the legs too.
+    let mut h = harness(vec![id_less()]);
+    cancel(&mut h, &[ENTRY]);
+    h.engine.store_mut().set_orders(vec![linked('b')]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED)
+            .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), ""),
+    ));
+    assert!(
+        failure(&h).contains("hadn’t reported its link"),
+        "{}",
+        failure(&h)
+    );
     // An already-gone entry is ruling 5's residual: no warning.
     let mut h = harness(vec![id_less()]);
     cancel(&mut h, &[ENTRY]);
