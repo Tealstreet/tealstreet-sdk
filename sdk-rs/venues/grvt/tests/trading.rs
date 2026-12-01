@@ -1218,6 +1218,14 @@ fn a_reduce_only_order_with_nothing_to_reduce_is_the_engine_refusal() {
         (409, body.to_owned(), Outcome::Rejected),
         (503, body.to_owned(), Outcome::Unknown),
         (400, body.replace("2400", "2401"), Outcome::Rejected),
+        (
+            400,
+            body.replace(
+                "Reduce only order with no position",
+                "Some other 2400 refusal",
+            ),
+            Outcome::Rejected,
+        ),
         (400, body.replace("2400", "\"2400\""), Outcome::Rejected),
         (
             400,
@@ -1237,6 +1245,31 @@ fn a_reduce_only_order_with_nothing_to_reduce_is_the_engine_refusal() {
         );
         assert_eq!(error.venue_code, None, "{status} {body}");
     }
+}
+
+#[test]
+fn the_reduce_only_body_on_a_cancel_keeps_the_ordinary_verdict() {
+    use safe_cex_engine::{Outcome, error::REDUCE_ONLY_REFUSED};
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/reduce-only-refusal.json")).unwrap();
+    let body = fixture["response"]["body"].as_str().unwrap();
+    let mut e = boot();
+    seed(&mut e);
+    let r = http(
+        command(
+            &mut e,
+            Command::CancelOrders {
+                command: 43,
+                ids: vec!["42".into()],
+            },
+        ),
+        "cancel_order",
+    );
+    let actions = reply(&mut e, &r, 400, body);
+    let error = failure(&actions);
+    assert_ne!(error.message, REDUCE_ONLY_REFUSED, "{error:?}");
+    assert_eq!(error.venue_code, None, "{error:?}");
+    assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
 }
 
 #[test]

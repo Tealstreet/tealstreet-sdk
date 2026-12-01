@@ -27,11 +27,12 @@ const LEVERAGE: &str = "/lite/v1/set_initial_leverage";
 /// "Reduce only order with no position": GRVT's code for a reduce-only order on a
 /// flat symbol, captured from a team test account (tests/fixtures/reduce-only-refusal.json).
 const REDUCE_ONLY_CODE: i64 = 2400;
+const REDUCE_ONLY_MESSAGE: &str = "Reduce only order with no position";
 const UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
 
-/// Only the exact captured shape: a 400 whose integer `c` and string `m` both parse.
-/// Anything else keeps the ordinary classification.
+/// Only the exact captured pair: a 400 with integer `c` 2400 and exactly this `m`.
+/// Anything else, including another message under 2400, keeps the ordinary classification.
 fn reduce_only_refusal(response: &Response<'_>) -> Option<VenueError> {
     #[derive(Deserialize)]
     struct Refusal {
@@ -39,9 +40,10 @@ fn reduce_only_refusal(response: &Response<'_>) -> Option<VenueError> {
         m: String,
     }
     let refusal = serde_json::from_str::<Refusal>(response.body).ok()?;
-    (response.status == 400 && refusal.c == REDUCE_ONLY_CODE).then(|| {
-        VenueError::reduce_only_refused(refusal.m).venue_code(REDUCE_ONLY_CODE.to_string())
-    })
+    (response.status == 400 && refusal.c == REDUCE_ONLY_CODE && refusal.m == REDUCE_ONLY_MESSAGE)
+        .then(|| {
+            VenueError::reduce_only_refused(refusal.m).venue_code(REDUCE_ONLY_CODE.to_string())
+        })
 }
 
 #[derive(Default)]
@@ -1633,7 +1635,6 @@ impl Grvt {
         self.refresh_positions(cx);
         self.trade_next(cx);
     }
-    /// `outcome` is `Unknown` unless the write definitively did not reach the book.
     /// A failed trade answer. A placement GRVT refused as reduce-only with nothing
     /// to reduce reads as the engine's one reason; anything else keeps its verdict.
     pub(crate) fn trade_refused(
@@ -1652,6 +1653,7 @@ impl Grvt {
         let outcome = request.failed_outcome(response);
         self.trade_failed(cx, request, error, outcome);
     }
+    /// `outcome` is `Unknown` unless the write definitively did not reach the book.
     pub(crate) fn trade_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
