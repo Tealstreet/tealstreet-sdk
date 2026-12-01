@@ -257,45 +257,86 @@ struct Row {
     client_order_id: String,
     reduce_only: bool,
 }
+/// Any JSON value, so no field of an unexpected type fails the row.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Scalar {
+    Text(String),
+    Number(serde_json::Number),
+    Bool(bool),
+    Other(serde::de::IgnoredAny),
+}
+impl Scalar {
+    fn text(field: &Option<Self>) -> String {
+        match field {
+            Some(Self::Text(text)) => text.clone(),
+            _ => String::new(),
+        }
+    }
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawRow {
+    #[serde(default)]
+    order_id: Option<Scalar>,
+    #[serde(default, rename = "orderID")]
+    order_id_alias: Option<Scalar>,
+    #[serde(default)]
+    symbol: Option<Scalar>,
+    #[serde(default)]
+    side: Option<Scalar>,
+    #[serde(default)]
+    position_side: Option<Scalar>,
+    #[serde(default, rename = "type")]
+    kind: Option<Scalar>,
+    #[serde(default)]
+    status: Option<Scalar>,
+    #[serde(default)]
+    executed_qty: Option<Scalar>,
+    #[serde(default)]
+    client_order_id: Option<Scalar>,
+    #[serde(default)]
+    reduce_only: Option<Scalar>,
+}
+#[derive(Deserialize)]
+struct Nested {
+    #[serde(default)]
+    order: Option<RawRow>,
+}
 impl Row {
-    fn read(value: &serde_json::Value) -> Option<Self> {
-        let text = |key: &str| {
-            value
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_owned()
-        };
+    fn read(raw: RawRow) -> Option<Self> {
         // The acknowledgement decoder also accepts the legacy `orderID` alias.
-        let order_id = ["orderId", "orderID"]
-            .iter()
-            .find_map(|key| match value.get(*key)? {
-                serde_json::Value::String(id) if !id.trim().is_empty() => Some(id.clone()),
-                serde_json::Value::Number(id) if id.is_u64() => Some(id.to_string()),
+        let order_id = [&raw.order_id, &raw.order_id_alias]
+            .into_iter()
+            .find_map(|field| match field {
+                Some(Scalar::Text(id)) if !id.trim().is_empty() => Some(id.clone()),
+                Some(Scalar::Number(id)) if id.is_u64() => Some(id.to_string()),
                 _ => None,
             })?;
-        let executed_qty = match value.get("executedQty") {
-            Some(serde_json::Value::String(n)) => n.parse().ok(),
-            Some(serde_json::Value::Number(n)) => n.as_f64(),
+        let executed_qty = match &raw.executed_qty {
+            Some(Scalar::Text(n)) => n.parse().ok(),
+            Some(Scalar::Number(n)) => n.as_f64(),
             _ => None,
         };
-        let reduce_only = match value.get("reduceOnly") {
-            Some(serde_json::Value::Bool(flag)) => *flag,
-            Some(serde_json::Value::String(flag)) => flag.eq_ignore_ascii_case("true"),
-            Some(serde_json::Value::Number(flag)) => flag.as_f64() == Some(1.0),
+        let reduce_only = match &raw.reduce_only {
+            Some(Scalar::Bool(flag)) => *flag,
+            Some(Scalar::Text(flag)) => flag.eq_ignore_ascii_case("true"),
+            Some(Scalar::Number(flag)) => flag.as_f64() == Some(1.0),
             _ => false,
         };
         Some(Self {
             order_id,
-            symbol: text("symbol"),
-            side: text("side"),
-            position_side: text("positionSide"),
-            kind: text("type"),
-            status: text("status"),
+            symbol: Scalar::text(&raw.symbol),
+            side: Scalar::text(&raw.side),
+            position_side: Scalar::text(&raw.position_side),
+            kind: Scalar::text(&raw.kind),
+            status: Scalar::text(&raw.status),
             executed_qty,
             // Blank reads as absent; case is folded so a re-cased link still reads
             // as a link and never as a plain id that rules one out.
-            client_order_id: text("clientOrderId").trim().to_ascii_lowercase(),
+            client_order_id: Scalar::text(&raw.client_order_id)
+                .trim()
+                .to_ascii_lowercase(),
             reduce_only,
         })
     }
@@ -322,11 +363,16 @@ struct Reply<'a> {
 }
 /// The order row of a cancel or query reply: `data.order`, or `data` itself.
 fn row(data: Option<&serde_json::value::RawValue>) -> Option<Row> {
-    let data: serde_json::Value = serde_json::from_str(data?.get()).ok()?;
-    data.get("order")
-        .filter(|order| order.is_object())
+    let data = data?.get();
+    serde_json::from_str::<Nested>(data)
+        .ok()
+        .and_then(|nested| nested.order)
         .and_then(Row::read)
-        .or_else(|| Row::read(&data))
+        .or_else(|| {
+            serde_json::from_str::<RawRow>(data)
+                .ok()
+                .and_then(Row::read)
+        })
 }
 fn reply(status: u16, body: &str) -> Result<Reply<'_>, String> {
     if !(200..300).contains(&status) {
