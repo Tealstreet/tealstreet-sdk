@@ -532,3 +532,32 @@ fn spot_last_price_must_name_the_symbol_and_an_unknown_window_refuses() {
     let error = refused(&h, 91, "maker", 9000.0);
     assert!(error.contains("could not be read"), "{error}");
 }
+
+#[test]
+fn a_band_edge_exactly_on_a_tick_is_accepted_as_binance_accepts_it() {
+    // 170 × 1.03 = 175.1 exactly, though f64 makes it 175.09999999999998.
+    let premium = r#"[{"symbol":"BTCUSDT","markPrice":"170","indexPrice":"170","lastFundingRate":"0.0001","nextFundingTime":1700000000000}]"#;
+    let mut h = pm(premium);
+    amend(&mut h, 91, "maker", Some(175.1), None);
+    cancels(&mut h, PM_ORDER);
+    let mut h = pm(premium);
+    amend(&mut h, 91, "maker", Some(175.2), None);
+    let error = refused(&h, 91, "maker", 100.0);
+    assert!(error.contains("at most 175.1 "), "{error}");
+}
+
+#[test]
+fn only_the_reference_read_takes_minus_2043_as_no_reference() {
+    let mut h = spot(BY_SIDE);
+    amend(&mut h, 91, "maker", Some(9100.0), None);
+    answer_reference(&mut h, 200, &reference("null"));
+    let read = h.take("/api/v3/avgPrice");
+    h.reply(
+        read.id,
+        400,
+        "",
+        r#"{"code":-2043,"msg":"This symbol doesn't have a reference price."}"#,
+    );
+    let error = refused(&h, 91, "maker", 9000.0);
+    assert!(error.contains("could not be read"), "{error}");
+}
