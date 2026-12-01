@@ -828,3 +828,85 @@ fn stop_amends_keep_cancel_replace() {
     assert_eq!(cancel.method, Method::Delete);
     assert!(!h.has_request("/fapi/v1/order"));
 }
+
+fn ready_hedged_close() -> Harness {
+    let mut h = Harness::started(Options {
+        variant: Variant::UsdM,
+        key: Some("api-key".into()),
+        secret: Some("secret".into()),
+        ..Options::default()
+    });
+    h.respond("/fapi/v1/exchangeInfo", 200, support::EXCHANGE_INFO);
+    h.respond("/fapi/v1/leverageBracket", 200, "[]");
+    h.respond("/fapi/v1/ticker/24hr", 200, support::DAILY);
+    h.respond("/fapi/v1/ticker/bookTicker", 200, support::BOOK_TICKERS);
+    h.respond("/fapi/v1/premiumIndex", 200, support::PREMIUM);
+    h.respond("/fapi/v1/listenKey", 200, r#"{"listenKey":"private-key"}"#);
+    h.respond(
+        "/fapi/v1/positionSide/dual",
+        200,
+        r#"{"dualSidePosition":true}"#,
+    );
+    h.respond(
+        "/fapi/v3/positionRisk",
+        200,
+        r#"[{"symbol":"BTCUSDT","positionSide":"LONG","positionAmt":"7","entryPrice":"100","markPrice":"100","unRealizedProfit":"0","leverage":"20","marginType":"cross","notional":"700","liquidationPrice":"50"}]"#,
+    );
+    h.respond("/fapi/v1/symbolConfig", 200, "[]");
+    h.respond("/fapi/v3/account", 200, r#"{"assets":[]}"#);
+    h.respond(
+        "/fapi/v1/openOrders",
+        200,
+        r#"[{"symbol":"BTCUSDT","orderId":12,"clientOrderId":"maker","price":"110","origQty":"7","executedQty":"0","type":"LIMIT","side":"SELL","positionSide":"LONG","status":"NEW","timeInForce":"GTC","reduceOnly":true}]"#,
+    );
+    h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
+    let socket = h.socket("/private/ws").unwrap();
+    h.event(Event::WsOpened { socket });
+    h.answer_open_position_read();
+    h.requests.clear();
+    h
+}
+
+/// Binance marks a hedge-mode close reduce-only, but refuses `reduceOnly` in hedge mode,
+/// so the modify never sends it, as placement never does.
+#[test]
+fn a_hedge_mode_modify_never_sends_reduce_only() {
+    let mut h = ready_hedged_close();
+    assert!(h.engine.store().hedged());
+    assert!(row(&h).reduce_only);
+    amend(&mut h, 91, Some(111.0), None);
+    let modify = h.take("/fapi/v1/order");
+    assert_eq!(modify.method, Method::Put);
+    assert_eq!(param(&modify.url, "reduceOnly"), None, "{}", modify.url);
+}
+
+/// When the modify answer is lost, the AMENDMENT push alone moves a partly filled order.
+#[test]
+fn an_amendment_push_on_a_partly_filled_order_moves_its_price_and_size() {
+    for variant in BOTH {
+        let mut h = ready(variant);
+        let price = base(variant) + 1.0;
+        amend(&mut h, 91, Some(price), Some(9.0));
+        let modify = take_modify(&mut h, variant);
+        h.event(Event::HttpFailed {
+            request: modify.id,
+            error: "connection reset",
+        });
+        let ws = if variant == Variant::CoinM {
+            "/ws/coin-key"
+        } else {
+            "/private/ws"
+        };
+        h.message(
+            ws,
+            &format!(
+                r#"{{"e":"ORDER_TRADE_UPDATE","E":1,"T":1,"o":{{"s":"{}","c":"maker","S":"BUY","o":"LIMIT","f":"GTC","q":"9","p":"{price}","ap":"0","sp":"0","x":"AMENDMENT","X":"PARTIALLY_FILLED","i":12,"l":"0","z":"2","L":"0","T":1,"t":0,"R":false,"wt":"CONTRACT_PRICE","ot":"LIMIT","ps":"BOTH","cp":false}}}}"#,
+                symbol(variant)
+            ),
+        );
+        let order = row(&h);
+        assert_eq!(order.price, price, "{variant:?}");
+        assert_eq!(order.amount, 9.0, "{variant:?}");
+        assert_eq!(order.remaining, 7.0, "{variant:?}");
+    }
+}

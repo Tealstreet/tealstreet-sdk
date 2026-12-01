@@ -2500,7 +2500,16 @@ impl BinanceFutures {
         }
         if matches!(status, "PARTIALLY_FILLED" | "FILLED") && filled >= previous {
             let now = cx.now;
+            // A native modify of a partly filled order arrives as AMENDMENT with the new p and q.
+            let amended_price = (o.x.as_deref() == Some("AMENDMENT")
+                && status == "PARTIALLY_FILLED")
+                .then(|| num::parse(&o.p))
+                .filter(|price| price.is_finite() && *price > 0.0);
             cx.store.update_order(&id, |order| {
+                if let Some(price) = amended_price {
+                    order.price = price;
+                    order.amount = amount;
+                }
                 order.filled = current_filled;
                 order.remaining = (amount - current_filled).max(0.0);
                 if inverse {

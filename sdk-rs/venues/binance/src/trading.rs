@@ -2807,8 +2807,8 @@ impl BinanceFutures {
             .str("quantity", &number(quantity))
             .str("price", &number(price));
         // USD-M skips the notional minimum for a reduce-only order only when asked;
-        // COIN-M documents no such parameter.
-        if order.reduce_only && !self.is_inverse() {
+        // COIN-M documents no such parameter, and hedge mode refuses it, as at placement.
+        if order.reduce_only && !self.is_inverse() && !cx.store.hedged() {
             query = query.str("reduceOnly", "true");
         }
         let call = Call::Modify {

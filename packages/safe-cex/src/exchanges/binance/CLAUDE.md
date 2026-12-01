@@ -1226,7 +1226,7 @@ Contract: `packages/safe-cex/CLAUDE.md` → "Client order ID contract" (honor ve
 
 - **USD-M** sends `newClientOrderId`, rule `^[.A-Z:/a-z0-9_-]{1,36}$`; **PM** the same charset capped at 32. **Spot's documented legal range is narrower**, `^[A-Za-z0-9_-]{1,36}$` — `.`, `:` and `/` that USD-M accepts are rejected by Spot, so it has its own rule.
 - A caller ID replaces the generated `x-s3vFFRQp…` ID outright; no broker prefix is composed. PM and Spot return `newClientOrderId` as the order ID, so the placement result is the caller's ID there.
-- A USD-M limit `updateOrder` modifies the same order, which keeps its client ID. PM and Spot, and USD-M stops, cancel and replace; the replacement gets a generated ID (Spot refuses a reused ID until the old order fills).
+- A USD-M or COIN-M limit `updateOrder` modifies the same order, which keeps its client ID. PM and Spot, and every futures stop, cancel and replace; the replacement gets a generated ID (Spot refuses a reused ID until the old order fills).
 
 
 ## Rust client-ID lookup

@@ -123,7 +123,7 @@ canonical unknown-after-refusal message remains unchanged.
 A USD-M or COIN-M LIMIT amend is one native modify, `PUT /fapi/v1/order` or
 `PUT /dapi/v1/order` (symbol, orderId, side, the order's whole quantity and
 price). This deliberately departs from the TypeScript reference's cancel-replace
-(TEAL-30). Binance documents that a modify failing PRICE_FILTER, PERCENT_PRICE or
+(TEAL-30). Binance documents that a modify failing PRICE_FILTER, PERCENT_FILTER or
 LOT_SIZE "will be rejected and the order will stay as it is". A cancel-replace
 there loses the order whenever the venue refuses the replacement, as AsterDEX
 did in Sentry TEALSTREET-NEXT-ENF.
@@ -153,8 +153,12 @@ did in Sentry TEALSTREET-NEXT-ENF.
   (GTX) order whose new price would execute immediately cannot be checked
   locally; its -5022 answer reports the order cancelled and refreshes open orders.
 - A reduce-only USD-M limit sends `reduceOnly=true`, so Binance skips the notional
-  minimum as it does at placement. COIN-M documents no such parameter. No local
-  notional or lot check is added: Binance validates the modify and keeps the order.
+  minimum as it does at placement. COIN-M documents no such parameter, and hedge
+  mode refuses it (Binance marks hedge-mode closes reduce-only), so neither sends
+  it. No local notional or lot check is added: Binance validates the modify and
+  keeps the order.
+- An `AMENDMENT` push moves the row's price and size, including on a partly filled
+  order, so a lost modify answer still leaves the row right.
 
 PM keeps cancel-replace for limits, although Binance publishes `PUT /papi/v1/um/order`.
 Spot and Options have no modify. Every stop, take-profit and trailing stop is an algo
