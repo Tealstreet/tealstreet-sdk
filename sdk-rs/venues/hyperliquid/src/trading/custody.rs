@@ -691,6 +691,9 @@ impl Hyperliquid {
         {
             error.outcome = Some(Outcome::Unknown);
         }
+        if matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected)) {
+            self.release_client_ids(&request.effect, |_| true);
+        }
         if error.outcome == Some(Outcome::Unknown) {
             self.mark_settings_uncertain(cx, &request.effect);
             self.schedule_orders(cx);
@@ -810,6 +813,11 @@ impl Hyperliquid {
             target_order_id,
             position_key,
         };
+        let amending = self
+            .trading
+            .active
+            .as_ref()
+            .is_some_and(|job| job.amend_source.is_some());
         let mut results = Vec::new();
         for row in 0..count {
             let status = if let Effect::Place(_) = &request.effect
@@ -828,9 +836,23 @@ impl Hyperliquid {
                     applied(AppliedEffect::Cancel, Some(orders[row].id.clone()), None)
                 }
                 (Effect::Cancel(orders), Some(Status::Error { error }))
-                    if idempotent_cancel && only_terminal_cancel(error) =>
+                    if idempotent_cancel && only_terminal_cancel(error) && !amending =>
                 {
                     applied(AppliedEffect::Cancel, Some(orders[row].id.clone()), None)
+                }
+                // An amend's original already ended, filled or cancelled; HL cannot say
+                // which, so its journal claims no cancel. Plain cancels keep `applied`.
+                (Effect::Cancel(_), Some(Status::Error { error }))
+                    if idempotent_cancel && only_terminal_cancel(error) =>
+                {
+                    ElementResult::NotSent {
+                        error: Some(Box::new(
+                            VenueError::new(error.as_str())
+                                .kind(ErrorKind::Rejected)
+                                .outcome(Outcome::Rejected)
+                                .venue_message(table_message(error)),
+                        )),
+                    }
                 }
                 (_, Some(Status::Error { error })) => {
                     let native = Native {
@@ -893,6 +915,11 @@ impl Hyperliquid {
             };
             results.push(result);
         }
+        let refused: Vec<bool> = results
+            .iter()
+            .map(|result| matches!(result, ElementResult::NotSent { .. }))
+            .collect();
+        self.release_client_ids(&request.effect, |row| refused[row]);
         if let Some(job) = self.trading.active.as_mut() {
             job.journal.settle(results);
         }
