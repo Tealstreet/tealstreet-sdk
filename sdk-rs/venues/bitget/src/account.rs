@@ -2403,6 +2403,11 @@ impl BitgetFutures {
         let Ok(header) = serde_json::from_str::<Message<'_, IgnoredAny>>(text) else {
             return;
         };
+        if !header.event.is_empty() && crate::wire::planned_reconnect(&header.msg) {
+            // The route answered, so this close is not a silent pre-login drop.
+            self.account.login_answered = true;
+            return self.planned_reconnect(cx, 3);
+        }
         // Bitget answers a refused login with `event: "error"` and a 300xx code.
         let refused = header.event == "error" && !self.account.authenticated;
         if refused || header.event == "login" {

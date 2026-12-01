@@ -1101,3 +1101,9 @@ pub fn null_list(body: &str) -> bool {
         .and_then(|envelope| envelope.data)
         .is_some_and(|lists| lists.entrusted_list.is_none() || lists.list.is_none())
 }
+
+/// Bitget's planned-maintenance notice, which carries no documented code:
+/// "Service upgrade in progress. Connection reset imminent. Please reconnect."
+pub(crate) fn planned_reconnect(msg: &str) -> bool {
+    msg.starts_with("Service upgrade in progress")
+}
