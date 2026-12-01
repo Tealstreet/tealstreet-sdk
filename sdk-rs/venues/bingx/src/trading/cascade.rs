@@ -111,6 +111,12 @@ fn linked_entry(order: &Order, links: &Links) -> Option<(String, &'static [Order
         .map(|id| id.trim().to_ascii_lowercase())
         .find_map(|id| entry_link(Some(&id)).map(|(stem, legs)| (stem.to_owned(), legs)))
 }
+/// A client ID that rules a link out: non-blank and outside the reserved
+/// namespace. A malformed `tslk…` id (caller ids there are refused) proves nothing.
+fn plain_id(id: &str) -> bool {
+    let id = id.trim().to_ascii_lowercase();
+    !id.is_empty() && !reserved(&id)
+}
 /// Unfilled entries whose client ID the store never knew, decided at admission
 /// so a snapshot dropping the row mid-cancel can't hide one.
 pub(super) fn unidentified(cx: &Cx<'_, Pending>, links: &Links, ids: &[String]) -> Vec<String> {
@@ -122,7 +128,7 @@ pub(super) fn unidentified(cx: &Cx<'_, Pending>, links: &Links, ids: &[String]) 
                     && order
                         .client_order_id
                         .as_deref()
-                        .is_none_or(|id| id.trim().is_empty())
+                        .is_none_or(|id| !plain_id(id))
                     && links.get(id).is_none()
             })
         })
@@ -682,9 +688,9 @@ pub(super) fn missed_link(
             .order(id)
             .is_some_and(|order| linked_entry(order, links).is_some());
     let unknown = unidentified.iter().any(|known| known == id);
-    let ruled_out = own.as_ref().is_some_and(|row| {
-        !row.client_order_id.is_empty() && entry_link(Some(&row.client_order_id)).is_none()
-    });
+    let ruled_out = own
+        .as_ref()
+        .is_some_and(|row| plain_id(&row.client_order_id));
     let reason = if filled {
         return None;
     } else if revealed {
