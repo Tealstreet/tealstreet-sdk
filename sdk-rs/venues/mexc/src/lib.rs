@@ -755,19 +755,17 @@ impl MexcFutures {
                 self.protective_failed(cx, *request, VenueError::new(error))
             }
             Pending::Trade(request) => {
-                let error = match &request.call {
-                    trading::Call::BandRead { symbol, .. } => {
-                        VenueError::new(trading::band_unreadable(symbol))
-                    }
-                    _ => VenueError::new(error),
-                }
-                .kind(ErrorKind::Network);
+                let band = if let trading::Call::BandRead { symbol, .. } = &request.call {
+                    Some(trading::band_unreadable(symbol))
+                } else {
+                    None
+                };
+                let error =
+                    VenueError::new(band.as_deref().unwrap_or(error)).kind(ErrorKind::Network);
                 // The amend read precedes the replacement, which was never sent.
-                let before_write =
-                    matches!(
-                        request.call,
-                        trading::Call::AmendRead { .. } | trading::Call::BandRead { .. }
-                    ) || if let trading::Call::ProtectiveRead { after_cancel, .. } = &request.call {
+                let before_write = band.is_some()
+                    || matches!(request.call, trading::Call::AmendRead { .. })
+                    || if let trading::Call::ProtectiveRead { after_cancel, .. } = &request.call {
                         !*after_cancel
                     } else {
                         false

@@ -80,6 +80,7 @@ pub enum Call {
     /// MEXC's live limit-price band, read just before an amend's cancel (TEAL-29).
     BandRead {
         symbol: String,
+        market: String,
         side: OrderSide,
         price: f64,
         tick: f64,
@@ -273,9 +274,10 @@ impl MexcFutures {
         banded.then(|| Step {
             receipts: Vec::new(),
             path: BAND,
-            body: format!("symbol={}", market.id),
+            body: String::new(),
             call: Call::BandRead {
                 symbol: order.symbol.clone(),
+                market: market.id.clone(),
                 side: order.side,
                 price: num::adjust(price, market.precision.price),
                 tick: market.precision.price,
@@ -294,6 +296,7 @@ impl MexcFutures {
         let Call::BandRead {
             symbol,
             side,
+            market: _,
             price,
             tick,
         } = &request.call
@@ -1304,18 +1307,13 @@ impl MexcFutures {
             return;
         }
         if matches!(step.call, Call::BandRead { .. }) {
-            self.trading.waiting = true;
-            self.signed(
+            self.read_amend(
                 cx,
-                Method::Get,
-                step.path,
-                step.body,
-                false,
-                Pending::Trade(Request {
+                Request {
                     command,
                     call: step.call,
                     revision: self.account.revision,
-                }),
+                },
             );
             return;
         }
@@ -1518,11 +1516,14 @@ impl MexcFutures {
         }
         self.advance_trade(cx);
     }
+    /// The trading reads that precede a write: an amended order, or MEXC's band before a cancel.
     fn read_amend(&mut self, cx: &mut Cx<'_, Pending>, request: Request) {
-        let Call::AmendRead { intent, .. } = &request.call else {
-            return;
+        let path = match &request.call {
+            Call::AmendRead { intent, .. } => format!("/api/v1/private/order/get/{}", intent.id),
+            // A public read: its query rides in the path, so the signed payload stays empty.
+            Call::BandRead { market, .. } => format!("{BAND}?symbol={market}"),
+            _ => return,
         };
-        let path = format!("/api/v1/private/order/get/{}", intent.id);
         self.trading.waiting = true;
         self.signed(
             cx,
@@ -1818,7 +1819,7 @@ impl MexcFutures {
             self.amend_response(cx, request, response);
             return;
         }
-        if matches!(&request.call, Call::BandRead { .. }) {
+        if let Call::BandRead { .. } = &request.call {
             self.band_response(cx, request, response);
             return;
         }
