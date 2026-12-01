@@ -537,12 +537,13 @@ test('a failing NX command writes its diagnosis to the job summary without priva
 });
 
 // The PR branched before SDK master changed `sdk-rs/value.txt`, and NX imported that change.
-function lagFixture(t, { nxEdit = false } = {}) {
+function lagFixture(t, { nxEdit = false, prFiles = {} } = {}) {
   const f = fixture(t);
   const file = 'sdk-rs/value.txt';
   const edit = (root, value) => put(root, file, readFileSync(join(root, file), 'utf8').replace('line 1\n', `${value}\n`));
   git(f.sdk, 'checkout', '-qb', 'pr');
   edit(f.sdk, 'PR edit');
+  for (const [path, value] of Object.entries(prFiles)) put(f.sdk, path, value);
   const head = commit(f.sdk);
   git(f.sdk, 'checkout', '-q', 'master');
   let imported = f.base;
@@ -562,7 +563,7 @@ function lagFixture(t, { nxEdit = false } = {}) {
 }
 
 test('an overlay conflict from a stale PR base names the file, the NX import and the SDK commit', async (t) => {
-  const f = lagFixture(t);
+  const f = lagFixture(t, { prFiles: { 'sdk-rs/clean.txt': 'applies cleanly\n' } });
   const directory = mkdtempSync(join(tmpdir(), 'nx-overlay-summary-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const summary = join(directory, 'summary.md');
@@ -578,7 +579,32 @@ test('an overlay conflict from a stale PR base names the file, the NX import and
     `conflicted file sdk-rs/value.txt: changed on SDK master after the PR base by ${git(f.sdk, 'rev-parse', '--short', f.imported)}`,
   ];
   assert.equal(run.stderr, lines.map((line) => `${line}\n`).join(''));
-  assert.equal(readFileSync(summary, 'utf8'), `### ${lines[0]}\n\n${lines.slice(1).map((line) => `- ${line}\n`).join('')}\n`);
+  const markdown = lines.slice(1).map((line) => line.replace('file sdk-rs/value.txt', 'file `sdk-rs/value.txt`'));
+  assert.equal(readFileSync(summary, 'utf8'), `### ${lines[0]}\n\n${markdown.map((line) => `- ${line}\n`).join('')}\n`);
+});
+
+test('a conflicted path cannot start a workflow command or inject Markdown', async () => {
+  const { conflictLines, markdownCode } = await import(modulePath);
+  const conflict = { nxSha: 'a'.repeat(40), nxImport: null, missingImport: null, sdkBase: 'b'.repeat(40), sdkHead: 'c'.repeat(40),
+    files: [{ path: 'sdk-rs/a\n::warning::x`[y](z).txt', prBehind: [], nxBehind: [], nxEdited: null }] };
+  for (const line of [...conflictLines(conflict), ...conflictLines(conflict, markdownCode)]) assert.doesNotMatch(line, /\n/);
+  assert.equal(conflictLines(conflict).at(-1), 'conflicted file "sdk-rs/a\\n::warning::x`[y](z).txt"');
+  assert.equal(conflictLines(conflict, markdownCode).at(-1), 'conflicted file `"sdk-rs/a\\n::warning::x\'[y](z).txt"`');
+});
+
+test('an infra signature outranks a bare failed Turbo task, and ESLint files are tracked per task', async () => {
+  const { diagnoseOutput, classifyFailure } = await import(commandModulePath);
+  const oom = diagnoseOutput('web:build: FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\nFailed:    web#build');
+  assert.equal(classifyFailure({ status: 1 }, oom), 'infra failure (out of memory)');
+  assert.deepEqual(oom.packages, ['web#build']);
+  const lint = diagnoseOutput([
+    'web:lint: /runner/nx/apps/web/a.ts',
+    'ui:lint: /runner/nx/packages/ui/b.ts',
+    'web:lint:   1:2  error  unused  no-unused-vars',
+    '/runner/nx/c.ts',
+    '  3:4  error  bad  eqeqeq',
+  ].join('\n'), '/runner/nx');
+  assert.deepEqual(lint.lint, ['apps/web/a.ts no-unused-vars', 'c.ts eqeqeq']);
 });
 
 test('an overlay conflict with an NX-side edit says so, and a missing import trailer is named', async (t) => {
