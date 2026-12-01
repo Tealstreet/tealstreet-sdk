@@ -438,3 +438,62 @@ fn an_entry_whose_link_only_the_reply_reveals_names_its_legs() {
     h.reply(&order_reply(&entry_row("CANCELLED", "0.4000", SETTLED)));
     assert!(h.done[0].is_ok(), "{:?}", h.done);
 }
+
+/// Claude FINDINGS on 507bf193: the engine seals a 408/5xx on a cascade write
+/// itself, and its text is the plan's presentation words, which carry the report.
+#[test]
+fn an_engine_sealed_leg_cancel_still_names_every_leg_and_skipped_cancel() {
+    use safe_cex_engine::write_plan::ElementResult;
+    let plain = Order {
+        id: "555".into(),
+        client_order_id: Some("original".into()),
+        ..order()
+    };
+    let mut h = harness(vec![linked('b'), plain]);
+    cancel(&mut h, &[ENTRY, "555"]);
+    h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+    h.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
+    h.reply_status(503, "upstream unavailable");
+    assert!(h.requests.is_empty(), "{:?}", h.sent);
+    let error = h.failures.last().expect("a visible failure");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    for expected in [
+        format!("stop-loss 701 of cancelled entry {ENTRY} may still be open"),
+        format!("take-profit of cancelled entry {ENTRY} may still be open"),
+        "Not cancelled, because an earlier cancel failed".to_owned(),
+        ": 555".to_owned(),
+    ] {
+        assert!(
+            error.message.contains(&expected),
+            "{expected}: {}",
+            error.message
+        );
+    }
+    let elements = error.elements.as_ref().expect("both cancel outcomes");
+    assert!(
+        matches!(&elements[1].result, ElementResult::NotSent { error: Some(e) }
+            if e.message.contains("Not attempted")),
+        "{:?}",
+        elements[1].result
+    );
+
+    // A 503 on the entry's own cancel names its legs and the skipped cancel too.
+    let mut h = harness(vec![
+        linked('b'),
+        Order {
+            id: "555".into(),
+            ..order()
+        },
+    ]);
+    cancel(&mut h, &[ENTRY, "555"]);
+    h.reply_status(503, "upstream unavailable");
+    let error = h.failures.last().expect("a visible failure");
+    assert!(
+        error
+            .message
+            .contains(&format!("entry {ENTRY} was cancelled unfilled"))
+            && error.message.contains(": 555"),
+        "{}",
+        error.message
+    );
+}
