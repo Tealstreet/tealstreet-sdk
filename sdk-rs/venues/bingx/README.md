@@ -182,7 +182,7 @@ this change reads as linked. If software outside this SDK also placed a reduce-o
 TRIGGER_MARKET order on the opposite side with that exact linked leg ID, it would
 be cancelled. This SDK never gives legs caller IDs.
 
-A second residual (pending the lead's ruling): an unfilled entry whose rows have
+A second residual (accepted, maintainer ruling 5): an unfilled entry whose rows have
 never carried its client ID, which another client already cancelled at BingX
 without cascading (the BingX UI or a pre-change build). Cancelling the stale row
 gets 80016/109421 with no row to read the link from, so the command succeeds and
