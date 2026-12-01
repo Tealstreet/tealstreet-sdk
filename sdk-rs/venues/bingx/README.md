@@ -56,11 +56,22 @@ An unguarded LIMIT price move uses native `cancelReplace`. BingX documents only
 it fails); no mode keeps the original when the new order is refused
 ([Cancel and Replace Order](https://github.com/BingX-API/api-ai-skills/blob/main/skills/swap-trade/api-reference.md)).
 So, unlike legacy TS, the replacement's quantity bounds and `tradeMinUSDT` value
-are checked first and a breach is refused `notSent` (TEAL-32). BingX publishes
-limit-price ratios in `tradingRules` but not the price they apply to, so no band
-is guessed (TEAL-51). A hedge-mode close carries no `reduceOnly`, so it also
-takes this path and its check: such a close below `tradeMinUSDT` cannot be
-price-moved, and the original stays open.
+are checked first and a breach is refused `notSent` (TEAL-32). A hedge-mode close
+carries no `reduceOnly`, so it also takes this path and its check: such a close
+below `tradeMinUSDT` cannot be price-moved, and the original stays open.
+
+Both LIMIT price-move paths (`cancelReplace` and the closing limit's cancel,
+confirm, place) also check the `tradingRules` limit-price band before anything is
+sent (TEAL-51), so a `101211` refusal cannot cost the original. BingX publishes
+the ratios (`buyMinPrice`, `buyMaxPrice`, `sellMinPrice`, `sellMaxPrice`) but not
+the reference they multiply. A keyed live test has not yet settled it, so the
+move is refused only when it falls outside `[min × reference, max × reference]`
+for mark, index and last alike. That refuses only moves BingX would refuse
+whichever of them it uses. It needs a band cached in the last ten minutes and
+receipts of all three references from the last 5 s. Any that is missing is read
+once (unsigned `tradingRules?symbol&timestamp`, `premiumIndex?symbol`,
+`ticker?symbol`) under the command's preflight. A failed or unusable read refuses
+the move `notSent`.
 
 A reply with a successful `cancelResult` and no accepted replacement says the
 order was cancelled, and is Unknown. Every other non-gateway refusal of the whole

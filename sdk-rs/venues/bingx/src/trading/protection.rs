@@ -5,13 +5,14 @@ use safe_cex_engine::store::Store;
 use serde::{Deserialize, Serialize};
 
 #[derive(Default)]
-pub struct References([Option<(f64, f64)>; 2], [Option<f64>; 2]);
+pub struct References([Option<(f64, f64)>; 3], [Option<f64>; 3]);
 impl References {
+    // Index receipts serve only the limit price band; index triggers are refused.
     fn slot(source: StopTriggerType) -> Option<usize> {
         match source {
             StopTriggerType::LastPrice => Some(0),
             StopTriggerType::MarkPrice => Some(1),
-            StopTriggerType::IndexPrice => None,
+            StopTriggerType::IndexPrice => Some(2),
         }
     }
     fn observe(&mut self, source: StopTriggerType, value: f64, now: f64) {
@@ -33,9 +34,9 @@ impl References {
             .is_some_and(|seen| seen > at)
     }
     pub(super) fn invalidate(&mut self) {
-        self.0 = [None; 2];
+        self.0 = [None; 3];
     }
-    fn get(&self, source: StopTriggerType, now: f64) -> Option<f64> {
+    pub(super) fn get(&self, source: StopTriggerType, now: f64) -> Option<f64> {
         let (value, at) = self.0[Self::slot(source)?]?;
         (now.is_finite() && (0.0..=5_000.0).contains(&(now - at))).then_some(value)
     }
