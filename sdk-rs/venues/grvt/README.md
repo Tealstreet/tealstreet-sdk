@@ -92,8 +92,8 @@ what may still be open:
 - a lost leg cancel, which also keeps its Unknown outcome.
 
 A cascade call's failure never stops the command; its remaining cancels go
-on. When a user's own cancel fails, the terminal also lists the cancels it
-left unattempted. Past about 3.5 KB of detail it lists the entries instead,
+on. In a command that covers a linked entry, a failed user cancel also lists
+the cancels it left unattempted; other cancels keep today's text. Past about 3.5 KB of detail it lists the entries instead,
 ending in "and N more" (ruling 3).
 
 **No link, no change.** Entries placed before this change, and an entry
