@@ -197,6 +197,16 @@ impl Job {
                 _ => false,
             })
     }
+    /// Whether a placement still to be sent carries this client ID.
+    fn places(&self, id: &str) -> bool {
+        self.steps.iter().any(|step| match step {
+            Step::Place(order) => order.client_order_id.as_deref() == Some(id),
+            Step::Places(orders) => orders
+                .iter()
+                .any(|order| order.client_order_id.as_deref() == Some(id)),
+            _ => false,
+        })
+    }
     fn touches(&self, symbol: &str) -> bool {
         self.steps.iter().any(|step| match step {
             Step::ScheduleCancel { .. } | Step::Restore => true,
@@ -477,23 +487,21 @@ impl Hyperliquid {
         let (command, steps) = match command {
             Command::PlaceOrders { command, orders } => {
                 // HL accepts a cloid already on a live order, and a cloid lookup then
-                // cannot tell them apart; only a modify carries one forward (TEAL-29).
+                // cannot tell them apart; only a modify carries one forward (TEAL-29, TEAL-48).
                 if let Some(id) = orders
                     .iter()
                     .filter_map(|o| o.client_order_id.as_deref())
                     .find(|id| {
-                        cx.store
-                            .orders()
-                            .iter()
-                            .any(|o| o.client_order_id.as_deref() == Some(*id))
+                        self.client_id_held(cx, id)
+                            || self
+                                .trading
+                                .active
+                                .iter()
+                                .chain(&self.trading.queue)
+                                .any(|job| job.places(id))
                     })
                 {
-                    cx.refuse_command(
-                        Operation::Mutation,
-                        not_sent(format!(
-                            "Hyperliquid client order ID {id} is already on an open order"
-                        )),
-                    );
+                    cx.refuse_command(Operation::Mutation, not_sent(client_id_taken(id)));
                     return;
                 }
                 if let Err(error) = self.preflight(cx, &orders) {
@@ -1168,15 +1176,31 @@ impl Hyperliquid {
                 }
             }
         }
-        while self.account.records.len() > 500 {
-            if let Some(old) = self
+        if self.account.records.len() > 500 {
+            // Evict expired, store-backed and acknowledged records before a pending one
+            // (no oid yet, or a trigger's cloid placeholder) that alone holds a client ID.
+            let stored: HashSet<&str> = cx
+                .store
+                .orders()
+                .iter()
+                .filter_map(|o| o.client_order_id.as_deref())
+                .collect();
+            let alone = |cloid: &str, record: &Placement| {
+                let pending = record.order.id.is_empty() || record.order.id == cloid;
+                pending
+                    && cx.now - record.at < crate::account::RECORD_TTL_MS
+                    && !stored.contains(cloid)
+            };
+            let mut order: Vec<_> = self
                 .account
                 .records
                 .iter()
-                .min_by(|a, b| a.1.at.total_cmp(&b.1.at))
-                .map(|(id, _)| id.clone())
-            {
-                self.account.records.remove(&old);
+                .map(|(cloid, record)| (alone(cloid, record), record.at, cloid.clone()))
+                .collect();
+            order.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            let excess = self.account.records.len() - 500;
+            for (_, _, cloid) in order.into_iter().take(excess) {
+                self.account.records.remove(&cloid);
             }
         }
         while self.account.preplacements.len() > 500 {
@@ -1220,6 +1244,14 @@ impl Hyperliquid {
             }
 
             Step::Place(opts) => {
+                // An order sent or seen while this one waited may hold its cloid by now.
+                if let Some(id) = opts
+                    .client_order_id
+                    .as_deref()
+                    .filter(|id| self.client_id_held(cx, id))
+                {
+                    return Err(client_id_taken(id));
+                }
                 if self
                     .trading
                     .active
@@ -1240,6 +1272,13 @@ impl Hyperliquid {
                 ))
             }
             Step::Places(orders) => {
+                if let Some(id) = orders
+                    .iter()
+                    .filter_map(|o| o.client_order_id.as_deref())
+                    .find(|id| self.client_id_held(cx, id))
+                {
+                    return Err(client_id_taken(id));
+                }
                 let mut wires = Vec::with_capacity(orders.len());
                 let mut records = Vec::with_capacity(orders.len());
                 for opts in &orders {
@@ -1486,6 +1525,9 @@ impl Hyperliquid {
                         Some(400..=407 | 409..=499) => rejected(error, ErrorKind::Rejected),
                         _ => error.outcome(Outcome::Unknown),
                     };
+                    if error.outcome == Some(Outcome::Rejected) {
+                        self.release_client_ids(&request.effect, |_| true);
+                    }
                     self.finish_trade(cx, Err(error));
                     return;
                 }
@@ -1805,6 +1847,33 @@ impl Hyperliquid {
     }
     pub(crate) fn settings_uncertain(&self, symbol: &str) -> bool {
         self.trading.uncertain_settings.contains(symbol)
+    }
+    /// A caller client ID is held by a stored order, or by the record of a placement that
+    /// may be live unstored (Unknown, or an oid-less full-position trigger) until a terminal
+    /// frame, a proven refusal or the record's expiry releases it (TEAL-48).
+    fn client_id_held(&self, cx: &Cx<'_, Pending>, id: &str) -> bool {
+        self.account
+            .records
+            .get(id)
+            .is_some_and(|record| cx.now - record.at < crate::account::RECORD_TTL_MS)
+            || cx
+                .store
+                .orders()
+                .iter()
+                .any(|o| o.client_order_id.as_deref() == Some(id))
+    }
+    /// A refused placement never rested, so its record no longer holds its cloid.
+    fn release_client_ids(&mut self, effect: &Effect, refused: impl Fn(usize) -> bool) {
+        let Effect::Place(records) = effect else {
+            return;
+        };
+        for (row, record) in records.iter().enumerate() {
+            if let Some(cloid) = &record.order.client_order_id
+                && refused(row)
+            {
+                self.account.records.remove(cloid);
+            }
+        }
     }
     fn restore_cancel(&mut self, cx: &mut Cx<'_, Pending>, effect: &Effect) {
         // A frame for the unchanged order must not adopt the modify's price or tif.
@@ -2235,6 +2304,10 @@ fn modifiable(cx: &Cx<'_, Pending>, old: &Order, opts: &PlaceOrderOpts) -> bool 
         OrderSide::Buy => price < mid,
         OrderSide::Sell => price > mid,
     })
+}
+
+fn client_id_taken(id: &str) -> String {
+    format!("Hyperliquid client order ID {id} is already on an open order")
 }
 
 fn limit_amend(old: &Order, opts: &PlaceOrderOpts) -> bool {

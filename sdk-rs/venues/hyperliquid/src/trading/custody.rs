@@ -691,6 +691,9 @@ impl Hyperliquid {
         {
             error.outcome = Some(Outcome::Unknown);
         }
+        if matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected)) {
+            self.release_client_ids(&request.effect, |_| true);
+        }
         if error.outcome == Some(Outcome::Unknown) {
             self.mark_settings_uncertain(cx, &request.effect);
             self.schedule_orders(cx);
@@ -912,6 +915,11 @@ impl Hyperliquid {
             };
             results.push(result);
         }
+        let refused: Vec<bool> = results
+            .iter()
+            .map(|result| matches!(result, ElementResult::NotSent { .. }))
+            .collect();
+        self.release_client_ids(&request.effect, |row| refused[row]);
         if let Some(job) = self.trading.active.as_mut() {
             job.journal.settle(results);
         }
