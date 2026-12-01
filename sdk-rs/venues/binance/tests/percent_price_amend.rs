@@ -281,6 +281,11 @@ fn spot_refuses_before_the_cancel_when_the_reference_cannot_be_read() {
             r#"{"symbol":"ETHUSDT","referencePrice":"9900","timestamp":1}"#.to_owned(),
         ),
         (200, "[]".to_owned()),
+        // Positional sequences and a missing field are not the documented object.
+        (200, r#"["BTCUSDT","10000"]"#.to_owned()),
+        (200, r#"{"symbol":"BTCUSDT"}"#.to_owned()),
+        (200, reference("9900")),
+        (400, r#"{"code":-1121,"msg":"Invalid symbol."}"#.to_owned()),
     ];
     for (status, body) in unreadable {
         let mut h = spot(BY_SIDE);
@@ -364,4 +369,53 @@ fn the_refusal_names_the_furthest_tick_inside_the_band() {
         error.contains("at least 97.1 right now (the mark price 100.05 × 0.97)"),
         "{error}"
     );
+}
+
+#[test]
+fn spot_symbol_without_a_reference_falls_back_to_the_average() {
+    // Binance documents -2043 for a symbol that has never had a reference price.
+    let mut h = spot(BY_SIDE);
+    amend(&mut h, 91, "maker", Some(11950.0), None);
+    answer_reference(
+        &mut h,
+        400,
+        r#"{"code":-2043,"msg":"This symbol doesn't have a reference price."}"#,
+    );
+    let read = h.take("/api/v3/avgPrice");
+    h.reply(
+        read.id,
+        200,
+        "",
+        r#"{"mins":5,"price":"9900","closeTime":1796130594598}"#,
+    );
+    let error = refused(&h, 91, "maker", 9000.0);
+    assert!(
+        error.contains("(the 5-minute average price 9900 × 1.2)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn spot_average_must_be_the_documented_object() {
+    for body in [r#"["10000"]"#, r#"{"mins":5}"#, r#"{"mins":5,"price":"0"}"#] {
+        let mut h = spot(BY_SIDE);
+        amend(&mut h, 91, "maker", Some(9100.0), None);
+        answer_reference(&mut h, 200, &reference("null"));
+        let read = h.take("/api/v3/avgPrice");
+        h.reply(read.id, 200, "", body);
+        let error = refused(&h, 91, "maker", 9000.0);
+        assert!(error.contains("could not be read"), "{body}: {error}");
+    }
+}
+
+#[test]
+fn pm_band_is_exact_in_decimal_at_eight_mark_decimals() {
+    // 102.13592233 × 1.03 = 105.1999999999 exactly: 105.2 is one tick past Binance's ceiling.
+    let premium = r#"[{"symbol":"BTCUSDT","markPrice":"102.13592233","indexPrice":"100","lastFundingRate":"0.0001","nextFundingTime":1700000000000}]"#;
+    let mut h = pm(premium);
+    amend(&mut h, 91, "maker", Some(105.2), None);
+    let error = refused(&h, 91, "maker", 100.0);
+    assert!(error.contains("at most 105.1 "), "{error}");
+    amend(&mut h, 92, "maker", Some(105.1), None);
+    cancels(&mut h, PM_ORDER);
 }

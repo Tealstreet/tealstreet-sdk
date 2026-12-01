@@ -425,23 +425,13 @@ impl BandCheck {
         } else {
             ("sell", self.band.sell)
         };
-        // The furthest tick inside the band; the slack is far below any real tick.
         let (tick, price) = (self.tick, self.price);
-        let inward = |limit: f64, most: bool| {
-            let ticks = limit / tick;
-            let ticks = if most {
-                (ticks + 1e-9).floor()
-            } else {
-                (ticks - 1e-9).ceil()
-            };
-            num::adjust(ticks * tick, tick)
-        };
         let (bound, limit, multiplier) =
             [("most", up), ("least", down)]
                 .into_iter()
                 .find_map(|(bound, multiplier)| {
                     let multiplier = multiplier?;
-                    let limit = inward(reference * multiplier, bound == "most");
+                    let limit = inward_tick(reference, multiplier, tick, bound == "most");
                     let outside = if bound == "most" {
                         price > limit
                     } else {
@@ -458,6 +448,49 @@ impl BandCheck {
             number(price),
         ))
     }
+}
+
+/// The furthest whole tick at or inside `reference × multiplier`. Binance compares in
+/// decimal, so this does too: every input's shortest digits are exact venue decimals.
+fn inward_tick(reference: f64, multiplier: f64, tick: f64, most: bool) -> f64 {
+    exact_inward_tick(reference, multiplier, tick, most).unwrap_or_else(|| {
+        let ticks = reference * multiplier / tick;
+        num::adjust(if most { ticks.floor() } else { ticks.ceil() } * tick, tick)
+    })
+}
+
+fn exact_inward_tick(reference: f64, multiplier: f64, tick: f64, most: bool) -> Option<f64> {
+    fn decimal(value: f64) -> Option<(i128, u32)> {
+        if !value.is_finite() || value <= 0.0 {
+            return None;
+        }
+        let text = value.to_string();
+        let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+        Some((
+            format!("{whole}{fraction}").parse().ok()?,
+            fraction.len().try_into().ok()?,
+        ))
+    }
+    let rescale =
+        |(digits, from): (i128, u32), to: u32| digits.checked_mul(10i128.checked_pow(to - from)?);
+    let (r, rs) = decimal(reference)?;
+    let (m, ms) = decimal(multiplier)?;
+    let tick = decimal(tick)?;
+    let limit = (r.checked_mul(m)?, rs + ms);
+    let scale = limit.1.max(tick.1);
+    let (limit, tick) = (rescale(limit, scale)?, rescale(tick, scale)?);
+    let ticks = if most {
+        limit.div_euclid(tick)
+    } else {
+        -(-limit).div_euclid(tick)
+    };
+    let digits = format!(
+        "{:0>width$}",
+        ticks.checked_mul(tick)?,
+        width = scale as usize + 1
+    );
+    let (whole, fraction) = digits.split_at(digits.len() - scale as usize);
+    format!("{whole}.{fraction}0").parse().ok()
 }
 
 /// Request parameters in order, rendered as a query or as a batch JSON object, and
@@ -1875,36 +1908,36 @@ impl BinanceFutures {
         check: BandCheck,
         response: Result<Response<'_>, &str>,
     ) {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Reference {
-            symbol: String,
-            reference_price: Option<String>,
-        }
-        #[derive(Deserialize)]
-        struct Average {
-            price: String,
-        }
-        let body = response
-            .ok()
-            .filter(|r| (200..300).contains(&r.status) && venue_error(r).is_none())
-            .map(|r| r.body);
-        let positive = |text: &str| Some(num::parse(text)).filter(|v| v.is_finite() && *v > 0.0);
-        // Ok(Some): a reference. Ok(None): Spot publishes none, so the average applies.
-        let reference: Result<Option<f64>, ()> = match body {
-            Some(body) if check.average => serde_json::from_str::<Average>(body)
-                .ok()
-                .and_then(|a| positive(&a.price))
-                .map(Some)
-                .ok_or(()),
-            Some(body) => match serde_json::from_str::<Reference>(body) {
-                Ok(r) if r.symbol == check.symbol => match r.reference_price.as_deref() {
-                    None => Ok(None),
-                    Some(text) => positive(text).map(Some).ok_or(()),
-                },
-                _ => Err(()),
-            },
-            None => Err(()),
+        // Only the documented object shapes count: a positional array or a missing field
+        // is unreadable, never an absent reference.
+        let positive = |value: Option<&serde_json::Value>| {
+            value
+                .and_then(serde_json::Value::as_str)
+                .map(num::parse)
+                .filter(|v| v.is_finite() && *v > 0.0)
+        };
+        // Ok(Some): a reference. Ok(None): Spot has none, so its average applies.
+        let reference: Result<Option<f64>, ()> = match response {
+            // -2043: the symbol has never had a reference price set.
+            Ok(r) if !check.average && venue_error(&r).is_some_and(|(code, _)| code == -2043) => {
+                Ok(None)
+            }
+            Ok(r) if (200..300).contains(&r.status) && venue_error(&r).is_none() => {
+                match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(r.body) {
+                    Ok(body) if check.average => positive(body.get("price")).map(Some).ok_or(()),
+                    Ok(body)
+                        if body.get("symbol").and_then(serde_json::Value::as_str)
+                            == Some(check.symbol.as_str()) =>
+                    {
+                        match body.get("referencePrice") {
+                            Some(serde_json::Value::Null) => Ok(None),
+                            price => positive(price).map(Some).ok_or(()),
+                        }
+                    }
+                    _ => Err(()),
+                }
+            }
+            _ => Err(()),
         };
         let Some(job) = self.trading.jobs.get_mut(&command) else {
             return;
