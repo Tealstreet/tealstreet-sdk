@@ -1142,6 +1142,15 @@ function stopFooterScriptRefresh(): void {
  * Process a single command - first try CLI-specific commands,
  * then session commands from cli-core
  */
+/**
+ * A failed step that has printed its own error: thrown, so `retry`, `set ec` and the
+ * chain's stop rule see it, and marked reported so it is not printed a second time.
+ */
+function stepFailure(message: string): Error {
+  adapter.printError(message);
+  return Object.assign(new Error(message), { alreadyReported: true });
+}
+
 async function processSingleCommand(command: string, captureTo?: string): Promise<void> {
   const ownerSession = captureStorageSession();
   // Handle login command
@@ -1277,8 +1286,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     // web-tab `cmd:exec` / webhook run must not read or persist footer config.
     const ctxSource = getAdapterContext()?.source;
     if (ctxSource === 'cmd-exec' || ctxSource === 'webhook') {
-      adapter.printError('The footer command is only available in the interactive CLI.');
-      return;
+      throw stepFailure('The footer command is only available in the interactive CLI.');
     }
     const sub = command.slice('footer'.length).trim();
     const subLower = sub.toLowerCase();
@@ -1332,8 +1340,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
       const parts = sub.slice('add '.length).trim().split(/\s+/);
       const type = parts[0]?.toLowerCase() as FooterSegmentType;
       if (!FOOTER_SEGMENT_TYPES.includes(type)) {
-        adapter.printError(`Unknown segment type '${parts[0]}'. Valid: ${FOOTER_SEGMENT_TYPES.join(', ')}`);
-        return;
+        throw stepFailure(`Unknown segment type '${parts[0]}'. Valid: ${FOOTER_SEGMENT_TYPES.join(', ')}`);
       }
       // A trailing `right` token (after the type/name/text) sends it to the
       // right group. `script <name>` takes a name; `text <value...>` takes the
@@ -1343,12 +1350,10 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
       const name = type === 'script' ? parts[1] : undefined;
       const text = type === 'text' ? parts.slice(1, isRight ? -1 : undefined).join(' ') : undefined;
       if (type === 'script' && !name) {
-        adapter.printError('Usage: footer add script <name> [right]');
-        return;
+        throw stepFailure('Usage: footer add script <name> [right]');
       }
       if (type === 'text' && !text) {
-        adapter.printError('Usage: footer add text <value> [right]');
-        return;
+        throw stepFailure('Usage: footer add text <value> [right]');
       }
       const seg: FooterSegment = {
         type,
@@ -1365,8 +1370,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
       const idx = parseInt(sub.slice('remove '.length).trim(), 10);
       const segs = segsOrDefault();
       if (!Number.isInteger(idx) || idx < 0 || idx >= segs.length) {
-        adapter.printError(`Invalid index. Use 'footer list' to see indices (0..${segs.length - 1}).`);
-        return;
+        throw stepFailure(`Invalid index. Use 'footer list' to see indices (0..${segs.length - 1}).`);
       }
       const [removed] = segs.splice(idx, 1);
       cfg.footer.segments = segs;
@@ -1410,8 +1414,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   if (command.match(/^(watch\s+acc(ount)?|wa)(\s|$)/)) {
     const interactiveError = checkInteractiveMode();
     if (interactiveError) {
-      adapter.printError(interactiveError);
-      return;
+      throw stepFailure(interactiveError);
     }
 
     const { hasAllFlag } = parseAllFlag(command);
@@ -1419,14 +1422,12 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (hasAllFlag) {
       const accounts = getAllConnectedAccounts();
       if (accounts.length === 0) {
-        adapter.printError('No accounts connected');
-        return;
+        throw stepFailure('No accounts connected');
       }
       startWatchAccountMultiAccount(accounts, rlInstance!);
     } else {
       if (!session.currentExchange) {
-        adapter.printError('Not connected to any exchange');
-        return;
+        throw stepFailure('Not connected to any exchange');
       }
       startWatchAccount(session.currentExchange as Exchange, rlInstance!);
     }
@@ -1438,8 +1439,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   if (command.match(/^(watch\s+pos(?:ition)?s?|wp)(\s|$)/)) {
     const interactiveError = checkInteractiveMode();
     if (interactiveError) {
-      adapter.printError(interactiveError);
-      return;
+      throw stepFailure(interactiveError);
     }
 
     const { hasAllFlag } = parseAllFlag(command);
@@ -1447,14 +1447,12 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (hasAllFlag) {
       const accounts = getAllConnectedAccounts();
       if (accounts.length === 0) {
-        adapter.printError('No accounts connected');
-        return;
+        throw stepFailure('No accounts connected');
       }
       startWatchTableMultiAccount(accounts, rlInstance!, 'positions', 'Positions');
     } else {
       if (!session.currentExchange) {
-        adapter.printError('Not connected to any exchange');
-        return;
+        throw stepFailure('Not connected to any exchange');
       }
       startWatchTable(session.currentExchange as Exchange, rlInstance!, 'positions', 'Positions');
     }
@@ -1466,8 +1464,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   if (command.match(/^(watch\s+ord(?:er)?s?|wo)(\s|$)/)) {
     const interactiveError = checkInteractiveMode();
     if (interactiveError) {
-      adapter.printError(interactiveError);
-      return;
+      throw stepFailure(interactiveError);
     }
 
     const { hasAllFlag } = parseAllFlag(command);
@@ -1475,14 +1472,12 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (hasAllFlag) {
       const accounts = getAllConnectedAccounts();
       if (accounts.length === 0) {
-        adapter.printError('No accounts connected');
-        return;
+        throw stepFailure('No accounts connected');
       }
       startWatchTableMultiAccount(accounts, rlInstance!, 'orders', 'Orders');
     } else {
       if (!session.currentExchange) {
-        adapter.printError('Not connected to any exchange');
-        return;
+        throw stepFailure('Not connected to any exchange');
       }
       startWatchTable(session.currentExchange as Exchange, rlInstance!, 'orders', 'Orders');
     }
@@ -1494,8 +1489,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   if (command.match(/^(watch\s+(margin|balance|bal)|wm)(\s|$)/)) {
     const interactiveError = checkInteractiveMode();
     if (interactiveError) {
-      adapter.printError(interactiveError);
-      return;
+      throw stepFailure(interactiveError);
     }
 
     const { hasAllFlag } = parseAllFlag(command);
@@ -1503,14 +1497,12 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (hasAllFlag) {
       const accounts = getAllConnectedAccounts();
       if (accounts.length === 0) {
-        adapter.printError('No accounts connected');
-        return;
+        throw stepFailure('No accounts connected');
       }
       startWatchTableMultiAccount(accounts, rlInstance!, 'margin', 'Margin');
     } else {
       if (!session.currentExchange) {
-        adapter.printError('Not connected to any exchange');
-        return;
+        throw stepFailure('Not connected to any exchange');
       }
       startWatchTable(session.currentExchange as Exchange, rlInstance!, 'margin', 'Margin');
     }
@@ -1526,8 +1518,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (hasAllFlag) {
       const accounts = getAllConnectedAccounts();
       if (accounts.length === 0) {
-        adapter.printError('No accounts connected');
-        return;
+        throw stepFailure('No accounts connected');
       }
       // Reuse same table format as watch positions
       const output = formatMultiAccountPositionsTable(accounts);
@@ -1546,8 +1537,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (hasAllFlag) {
       const accounts = getAllConnectedAccounts();
       if (accounts.length === 0) {
-        adapter.printError('No accounts connected');
-        return;
+        throw stepFailure('No accounts connected');
       }
       // Reuse same table format as watch orders
       const output = formatMultiAccountOrdersTable(accounts);
@@ -1566,8 +1556,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (hasAllFlag) {
       const accounts = getAllConnectedAccounts();
       if (accounts.length === 0) {
-        adapter.printError('No accounts connected');
-        return;
+        throw stepFailure('No accounts connected');
       }
       // Reuse same table format as watch margin
       const output = formatMultiAccountMarginTable(accounts);
@@ -1586,8 +1575,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (hasAllFlag) {
       const accounts = getAllConnectedAccounts();
       if (accounts.length === 0) {
-        adapter.printError('No accounts connected');
-        return;
+        throw stepFailure('No accounts connected');
       }
       const output = formatMultiAccountMarginTable(accounts);
       console.log(output);
@@ -1595,8 +1583,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     } else {
       // Single account margin
       if (!session.currentExchange) {
-        adapter.printError('Not connected to any exchange');
-        return;
+        throw stepFailure('Not connected to any exchange');
       }
       const output = formatMarginTable(session.currentExchange as Exchange);
       console.log(output);
@@ -1612,8 +1599,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (hasAllFlag) {
       const accounts = getAllConnectedAccounts();
       if (accounts.length === 0) {
-        adapter.printError('No accounts connected');
-        return;
+        throw stepFailure('No accounts connected');
       }
       const output = formatMultiAccountSpotTable(accounts);
       console.log(output);
@@ -1621,8 +1607,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     } else {
       // Single account spot
       if (!session.currentExchange) {
-        adapter.printError('Not connected to any exchange');
-        return;
+        throw stepFailure('Not connected to any exchange');
       }
       const output = formatSpotTable(session.currentExchange as Exchange);
       console.log(output);
@@ -1634,12 +1619,10 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   if (command.startsWith('watch chart') || command.startsWith('watch c ')) {
     const interactiveError = checkInteractiveMode();
     if (interactiveError) {
-      adapter.printError(interactiveError);
-      return;
+      throw stepFailure(interactiveError);
     }
     if (!session.currentExchange) {
-      adapter.printError('Not connected to any exchange');
-      return;
+      throw stepFailure('Not connected to any exchange');
     }
 
     // Parse chart args (remove 'watch' prefix and parse like regular chart command).
@@ -1657,8 +1640,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     const params = chartCommand.parseChartParams(chartCtx, chartCtx.args._);
 
     if ('error' in params) {
-      adapter.printError(params.error);
-      return;
+      throw stepFailure(params.error);
     }
 
     await startWatchChart(
@@ -1675,8 +1657,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   if (command === 'watch chase' || command.startsWith('watch chase ')) {
     const interactiveError = checkInteractiveMode();
     if (interactiveError) {
-      adapter.printError(interactiveError);
-      return;
+      throw stepFailure(interactiveError);
     }
     startWatchChase(rlInstance!);
     return;
@@ -1845,14 +1826,14 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
       // under above.
       const exchange = effectiveExchange as Exchange;
       if (!exchange) {
-        adapter.printError('Not connected to exchange');
+        throw stepFailure('Not connected to exchange');
       } else {
         try {
           // Get market for the symbol
           const symbol = params.symbol as string;
           const market = exchange.store.markets.find((m: Market) => m.symbol === symbol);
           if (!market) {
-            adapter.printError(`Market not found for symbol ${symbol}`);
+            throw stepFailure(`Market not found for symbol ${symbol}`);
           } else {
             // Extract TWAP params (with optional twap-chase fields)
             const twapParams = params.params as {
@@ -1907,7 +1888,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
             adapter.printSuccess(`TWAP started [${twapInstance.id.slice(0, 8)}]`);
           }
         } catch (error) {
-          adapter.printError(`Failed to start TWAP: ${error instanceof Error ? error.message : String(error)}`);
+          throw stepFailure(`Failed to start TWAP: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
     } else if (action === 'stop' && type === 'twap') {
@@ -1932,7 +1913,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
 
   // Unknown command
   const cmdName = command.split(/\s+/)[0];
-  adapter.printError(`Unknown command: ${cmdName}. Type 'help' for available commands.`);
+  throw stepFailure(`Unknown command: ${cmdName}. Type 'help' for available commands.`);
 }
 
 /**
@@ -2699,7 +2680,9 @@ export async function executeCommandWithCapture(command: string): Promise<string
   try {
     await processSingleCommand(command);
   } catch (error) {
-    adapter.printError(`Error: ${error instanceof Error ? error.message : String(error)}`);
+    if (!(error as Error & { alreadyReported?: boolean }).alreadyReported) {
+      adapter.printError(`Error: ${error instanceof Error ? error.message : String(error)}`);
+    }
   } finally {
     // Restore console.log
     console.log = originalLog;

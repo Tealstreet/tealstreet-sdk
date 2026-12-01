@@ -142,6 +142,25 @@ it('reports success when every step succeeds', async () => {
   expect(errors).toEqual([]);
 });
 
+// Review at 14a5ec00: arms that printed an error and returned (an unknown command, no exchange,
+// a TWAP that failed to start) let the next chain step run and the chain exit 0.
+it('a printed step failure is thrown once, already reported, so the chain stop rule sees it', async () => {
+  const errors: string[] = [];
+  const stepFailure = evaluate<(message: string) => Error>(`${sourceFunction('repl.ts', 'stepFailure')}\nstepFailure;`, {
+    adapter: { printError: (message: string) => void errors.push(message) },
+  });
+  const error = stepFailure('Unknown command: levv. Type \'help\' for available commands.');
+  expect(errors).toEqual(["Unknown command: levv. Type 'help' for available commands."]);
+  expect(error).toMatchObject({ message: errors[0], alreadyReported: true });
+});
+
+it('leaves no failure arm in processSingleCommand that prints and returns', () => {
+  const source = sourceFunction('repl.ts', 'processSingleCommand');
+  expect(source).not.toMatch(/adapter\.printError\([^;]*\);\s*return;/);
+  expect(source).toContain('throw stepFailure(`Unknown command: ${cmdName}');
+  expect(source).toContain('throw stepFailure(`Failed to start TWAP');
+});
+
 it.each(switches)('drops an updater immediate created before a login change: %s', async (change) => {
   const { storage, login } = await sessionFixture();
   let run = async () => {};
