@@ -42,6 +42,7 @@ pub struct Request {
     raw_count: u32,
     /// Oldest status time among this page's order rows; `historicalOrders`
     /// returns only the most recent 2000, so this is how far back the page reaches.
+    /// NaN once any row has no usable time: how far the page reaches is then unknown.
     oldest_status: f64,
     seen: HashSet<String>,
     valid: bool,
@@ -513,8 +514,18 @@ impl Hyperliquid {
                     read.valid = false;
                     return;
                 };
-                read.oldest_status = read.oldest_status.min(row.status_timestamp);
                 let wire = &row.order;
+                // A status time is never earlier than creation, so creation stands in for a
+                // missing one; with neither, the page's reach is unknown, never "covered".
+                let reached = [row.status_timestamp, wire.timestamp]
+                    .into_iter()
+                    .find(|t| t.is_finite() && *t > 0.0)
+                    .unwrap_or(f64::NAN);
+                read.oldest_status = if reached.is_nan() || read.oldest_status.is_nan() {
+                    f64::NAN
+                } else {
+                    read.oldest_status.min(reached)
+                };
                 if !["A", "B"].contains(&wire.side.as_ref()) || wire.timestamp <= 0.0 {
                     return;
                 }
@@ -674,8 +685,9 @@ impl Hyperliquid {
             2000
         };
         let inclusive_gap = ranged && read.added == 0 && read.raw_count >= cap;
-        // A full order page is short only when its oldest update is still after the
-        // window start; reaching back past it covers the window (TEALSTREET-NEXT-EKE).
+        // A full order page covers the window only when its oldest update is strictly
+        // before the window start: a tie may cut a same-millisecond group, and an undated
+        // row leaves the reach unknown, so both keep the marker (TEALSTREET-NEXT-EKE).
         let gap = if inclusive_gap {
             Some((
                 IncompleteReason::CoverageGap,
@@ -683,7 +695,7 @@ impl Hyperliquid {
             ))
         } else if read.kind == Kind::Orders
             && read.raw_count >= 2000
-            && read.oldest_status > read.from
+            && (read.oldest_status.is_nan() || read.oldest_status >= read.from)
         {
             Some((
                 IncompleteReason::RetentionLimit,
