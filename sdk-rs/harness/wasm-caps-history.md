@@ -2609,3 +2609,19 @@ no family cap is exceeded. Rule 17 gives ceil((18358875 + 10 KiB) / 1 KiB) KiB =
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18358875 | 18336768 | 18369536 |
+
+## 2026-12-01 — rule-17 reserve restored for four families (folded from bot #3950)
+
+The wasm-caps bot (#3950) measured these families on master `d92e9d7e`, Rust SDK
+run 46703910070 (WASM caps run 46709914938), from the sealed family artifacts
+(largest of web and Node module). Each module now sits within 10 KiB of its cap,
+so rule 17 raises it to ceil((measured + 10 KiB) / 1 KiB) KiB. The bot PR could not
+go green (each rebuild starts at attempt 2), so the raises land here and #3950
+closes.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| asterdex | 2467876 | 2478080 | 2479104 |
+| bybit | 2804493 | 2812928 | 2814976 |
+| hyperliquid | 2527795 | 2531328 | 2538496 |
+| kucoin | 2063389 | 2073600 | 2074624 |
