@@ -71,7 +71,7 @@ fn hosted_identity_covers_each_declared_remote_venue() {
         );
         checked += 1;
     }
-    assert_eq!(checked, 31);
+    assert_eq!(checked, 32);
 }
 
 #[test]
