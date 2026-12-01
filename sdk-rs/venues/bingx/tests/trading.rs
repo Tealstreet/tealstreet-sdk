@@ -260,6 +260,8 @@ impl Venue for TestVenue {
 mod after_failure;
 #[path = "trading/allocation.rs"]
 mod allocation;
+#[path = "trading/entry_cancel_cascade.rs"]
+mod entry_cancel_cascade;
 #[path = "trading/price_band.rs"]
 mod price_band;
 #[path = "trading/shape.rs"]
