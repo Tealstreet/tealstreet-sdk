@@ -195,9 +195,10 @@ fn a_ladder_links_each_single_lot_entry_and_counts_its_later_writes() {
         .iter()
         .map(|o| o["newClientOrderId"].as_str().unwrap().to_owned())
         .collect();
-    // The first entry's SL is the first algo write; the second's TP the second.
-    assert_eq!(&ids[0][31..], "LK02S", "{ids:?}");
-    assert_eq!(&ids[1][31..], "LK03T", "{ids:?}");
+    // One batch holds both entries; the first's SL is the next write and the
+    // second's TP the one after.
+    assert_eq!(&ids[0][31..], "LK01S", "{ids:?}");
+    assert_eq!(&ids[1][31..], "LK02T", "{ids:?}");
 }
 
 fn urlencoding_decode(value: &str) -> String {
@@ -244,7 +245,12 @@ fn cancelling_an_unfilled_linked_entry_cancels_both_legs() {
         &algo_row(201, 's', "STOP_MARKET", true, "BOTH"),
     );
     let cancel = take_leg_cancel(&mut h, 201);
-    h.reply(cancel.id, 200, "", r#"{"algoId":201,"code":"200","msg":"success"}"#);
+    h.reply(
+        cancel.id,
+        200,
+        "",
+        r#"{"algoId":201,"code":"200","msg":"success"}"#,
+    );
     let tp = take_leg_read(&mut h, 't');
     h.reply(
         tp.id,
@@ -253,7 +259,12 @@ fn cancelling_an_unfilled_linked_entry_cancels_both_legs() {
         &algo_row(202, 't', "TAKE_PROFIT_MARKET", true, "BOTH"),
     );
     let cancel = take_leg_cancel(&mut h, 202);
-    h.reply(cancel.id, 200, "", r#"{"algoId":202,"code":"200","msg":"success"}"#);
+    h.reply(
+        cancel.id,
+        200,
+        "",
+        r#"{"algoId":202,"code":"200","msg":"success"}"#,
+    );
     assert!(
         matches!(h.result(9), Some(Ok(_))),
         "{:?} {:?}",
@@ -288,7 +299,12 @@ fn a_hedge_mode_leg_closes_through_the_entrys_position_side() {
         &algo_row(201, 's', "STOP_MARKET", false, "LONG"),
     );
     let cancel = take_leg_cancel(&mut h, 201);
-    h.reply(cancel.id, 200, "", r#"{"algoId":201,"code":"200","msg":"success"}"#);
+    h.reply(
+        cancel.id,
+        200,
+        "",
+        r#"{"algoId":201,"code":"200","msg":"success"}"#,
+    );
     assert!(matches!(h.result(9), Some(Ok(_))), "{:?}", h.failures);
     // An SL-only entry names no take-profit, so none is read.
     assert!(no_writes(&h), "{:?}", h.paths());
@@ -437,7 +453,9 @@ fn a_leg_whose_row_does_not_match_the_entry_is_named_not_cancelled() {
     assert!(no_writes(&h), "{:?}", h.paths());
     let (_, error) = h.failures.last().expect("failed");
     assert!(
-        error.legacy_text().contains("stop-loss of cancelled entry 77"),
+        error
+            .legacy_text()
+            .contains("stop-loss of cancelled entry 77"),
         "{}",
         error.legacy_text()
     );
@@ -459,7 +477,203 @@ fn an_engine_sealed_leg_cancel_still_names_every_leg() {
     h.reply(cancel.id, 503, "", "Service Unavailable");
     let (_, error) = h.failures.last().expect("failed");
     let text = error.legacy_text();
-    assert!(text.contains("stop-loss leg 201 of cancelled entry 77"), "{text}");
+    assert!(
+        text.contains("stop-loss leg 201 of cancelled entry 77"),
+        "{text}"
+    );
     assert!(text.contains("take-profit of cancelled entry 77"), "{text}");
     assert_eq!(error.outcome, Some(Outcome::Unknown));
+}
+
+/// PM's client IDs run to 32 characters: the stem is 31, then the mark.
+const PM_LINK: &str = "x-s3vFFRQpAbCdEfGhIjKlMnOpQLK02";
+
+fn pm_ready() -> Harness {
+    let mut h = Harness::started(Options {
+        key: Some("api-key".into()),
+        secret: Some("secret".into()),
+        portfolio_margin: true,
+        ..Options::default()
+    });
+    h.respond("/fapi/v1/exchangeInfo", 200, support::EXCHANGE_INFO);
+    h.respond(
+        "/papi/v1/um/leverageBracket",
+        200,
+        r#"[{"symbol":"BTCUSDT","brackets":[{"bracket":1,"initialLeverage":125}]}]"#,
+    );
+    h.respond("/fapi/v1/ticker/24hr", 200, support::DAILY);
+    h.respond("/fapi/v1/ticker/bookTicker", 200, support::BOOK_TICKERS);
+    h.respond("/fapi/v1/premiumIndex", 200, support::PREMIUM);
+    h.respond("/papi/v1/listenKey", 200, r#"{"listenKey":"pmkey"}"#);
+    h.respond(
+        "/papi/v1/um/positionSide/dual",
+        200,
+        r#"{"dualSidePosition":false}"#,
+    );
+    h.respond("/papi/v1/um/positionRisk", 200, "[]");
+    h.respond("/papi/v1/um/symbolConfig", 200, SYMBOL_CONFIG);
+    h.respond("/papi/v1/balance", 200, r#"[{"asset":"USDT","totalWalletBalance":"1000.0","crossMarginAsset":"0","crossMarginBorrowed":"0","crossMarginFree":"1000.0","crossMarginInterest":"0","crossMarginLocked":"0","umWalletBalance":"1000.0","umUnrealizedPNL":"0","cmWalletBalance":"0","cmUnrealizedPNL":"0","updateTime":0,"negativeBalance":"0"}]"#);
+    let row = entry_row(&format!("{PM_LINK}S"), "0");
+    h.respond("/papi/v1/um/openOrders", 200, &format!("[{row}]"));
+    h.respond("/papi/v1/um/algo/openAlgoOrders", 200, "[]");
+    for path in ["/public/ws", "/market/ws", "/pm/ws"] {
+        let socket = h.socket(path).unwrap();
+        h.event(Event::WsOpened { socket });
+    }
+    h.answer_open_position_read();
+    h.requests.clear();
+    h
+}
+
+#[test]
+fn pm_links_a_bracket_within_its_32_character_ids() {
+    let mut h = pm_ready();
+    h.event(Event::Command(Command::PlaceOrders {
+        command: 7,
+        orders: serde_json::from_str(
+            r#"[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.01,"price":90,"stopLoss":80,"takeProfit":120}]"#,
+        )
+        .unwrap(),
+    }));
+    let entry = h.take("/papi/v1/um/order");
+    let id = param(&entry.url, "newClientOrderId").unwrap();
+    assert_eq!(id.len(), 32, "{id}");
+    assert_eq!(&id[27..], "LK02B", "{id}");
+    h.reply(
+        entry.id,
+        200,
+        "",
+        &format!(r#"{{"orderId":101,"symbol":"BTCUSDT","status":"NEW","clientOrderId":"{id}"}}"#),
+    );
+    let sl = h.take("/papi/v1/um/algo/order");
+    assert_eq!(
+        param(&sl.url, "clientAlgoId"),
+        Some(format!("{}s", &id[..31]))
+    );
+}
+
+#[test]
+fn pm_cancels_an_unfilled_entrys_leg_and_proves_it_by_its_own_read() {
+    let entry = format!("{PM_LINK}S");
+    let mut h = pm_ready();
+    h.now += SETTLED_MS;
+    h.event(Event::Command(Command::CancelOrders {
+        command: 9,
+        ids: vec![entry.clone()],
+    }));
+    let cancel = h.take("/papi/v1/um/order");
+    assert_eq!(cancel.method, Method::Delete);
+    assert_eq!(param(&cancel.url, "origClientOrderId"), Some(entry.clone()));
+    h.reply(
+        cancel.id,
+        200,
+        "",
+        &format!(r#"{{"symbol":"BTCUSDT","orderId":77,"clientOrderId":"{entry}","origQty":"0.010","executedQty":"0","status":"CANCELED"}}"#),
+    );
+    let read = h.take("/papi/v1/um/order");
+    assert_eq!(read.method, Method::Get, "{}", read.url);
+    assert_eq!(param(&read.url, "origClientOrderId"), Some(entry.clone()));
+    h.reply(
+        read.id,
+        200,
+        "",
+        &read_back("CANCELED", "0", "BOTH").replace(&format!("{LINK}B"), &entry),
+    );
+    let leg = h.take("/papi/v1/um/algo/algoOrder");
+    assert_eq!(param(&leg.url, "clientAlgoId"), Some(format!("{PM_LINK}s")));
+    h.reply(
+        leg.id,
+        200,
+        "",
+        &algo_row(301, 's', "STOP_MARKET", true, "BOTH").replace(LINK, PM_LINK),
+    );
+    let delete = h.take("/papi/v1/um/algo/order");
+    assert_eq!(delete.method, Method::Delete);
+    assert_eq!(param(&delete.url, "algoId").as_deref(), Some("301"));
+    h.reply(delete.id, 200, "", r#"{"complete":true}"#);
+    // PM applies the acknowledged cancel about a second later (seen live): the
+    // leg still reads NEW, so it is read again after a short wait.
+    let early = h.take("/papi/v1/um/algo/algoOrder");
+    assert_eq!(param(&early.url, "algoId").as_deref(), Some("301"));
+    h.reply(
+        early.id,
+        200,
+        "",
+        &format!(r#"{{"algoId":301,"clientAlgoId":"{PM_LINK}s","symbol":"BTCUSDT","algoStatus":"NEW","actualOrderId":"","actualPrice":"0","triggerTime":0}}"#),
+    );
+    assert!(h.result(9).is_none(), "{:?}", h.result(9));
+    assert!(!h.has_request("algoOrder"), "{:?}", h.paths());
+    h.advance(500.0);
+    h.pm_cancel_proof(301, &format!("{PM_LINK}s"), "BTCUSDT");
+    assert!(
+        matches!(h.result(9), Some(Ok(_))),
+        "{:?} {:?}",
+        h.result(9),
+        h.failures
+    );
+}
+
+fn coin_ready() -> Harness {
+    let mut h = Harness::started(Options {
+        variant: safe_cex_venue_binance::Variant::CoinM,
+        key: Some("api-key".into()),
+        secret: Some("secret".into()),
+        ..Options::default()
+    });
+    h.respond("/dapi/v1/exchangeInfo", 200, r#"{"symbols":[{"symbol":"BTCUSD_PERP","status":"TRADING","baseAsset":"BTC","quoteAsset":"USD","marginAsset":"BTC","contractType":"PERPETUAL","contractSize":100,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"1","minQty":"1","maxQty":"100"},{"filterType":"MARKET_LOT_SIZE","stepSize":"1","minQty":"1","maxQty":"100"}]}]}"#);
+    h.respond("/dapi/v2/leverageBracket", 200, "[]");
+    h.respond("/dapi/v1/ticker/24hr", 200, r#"[{"symbol":"BTCUSD_PERP","lastPrice":"10000","bidPrice":"9999","askPrice":"10001","priceChangePercent":"0","volume":"1","quoteVolume":"10000","baseVolume":"1"}]"#);
+    h.respond(
+        "/dapi/v1/ticker/bookTicker",
+        200,
+        r#"[{"symbol":"BTCUSD_PERP","bidPrice":"9999","askPrice":"10001"}]"#,
+    );
+    h.respond("/dapi/v1/premiumIndex", 200, r#"[{"symbol":"BTCUSD_PERP","markPrice":"10000","indexPrice":"10000","lastFundingRate":"0","nextFundingTime":100000}]"#);
+    h.respond("/dapi/v1/listenKey", 200, r#"{"listenKey":"coin-key"}"#);
+    h.respond(
+        "/dapi/v1/positionSide/dual",
+        200,
+        r#"{"dualSidePosition":false}"#,
+    );
+    h.respond("/dapi/v1/positionRisk", 200, "[]");
+    h.respond("/dapi/v1/account", 200, r#"{"assets":[]}"#);
+    h.respond("/dapi/v1/openOrders", 200, "[]");
+    h.respond("/dapi/v1/openAlgoOrders", 200, "[]");
+    let socket = h.socket("/ws/coin-key").unwrap();
+    h.event(Event::WsOpened { socket });
+    h.answer_open_position_read();
+    h.requests.clear();
+    h
+}
+
+#[test]
+fn coin_m_links_its_legs_on_the_algo_endpoint() {
+    let mut h = coin_ready();
+    h.event(Event::Command(Command::PlaceOrders {
+        command: 7,
+        orders: serde_json::from_str(
+            r#"[{"symbol":"BTCUSD_PERP","type":"limit","side":"buy","amount":1,"price":9000,"stopLoss":8000,"takeProfit":11000}]"#,
+        )
+        .unwrap(),
+    }));
+    let entry = h.take("/dapi/v1/order");
+    let id = param(&entry.url, "newClientOrderId").unwrap();
+    assert_eq!(&id[31..], "LK02B", "{id}");
+    h.reply(
+        entry.id,
+        200,
+        "",
+        r#"{"orderId":101,"symbol":"BTCUSD_PERP","status":"NEW"}"#,
+    );
+    let sl = h.take("/dapi/v1/algoOrder");
+    assert_eq!(
+        param(&sl.url, "clientAlgoId"),
+        Some(format!("{}s", &id[..35]))
+    );
+    h.reply(sl.id, 200, "", r#"{"algoId":201}"#);
+    let tp = h.take("/dapi/v1/algoOrder");
+    assert_eq!(
+        param(&tp.url, "clientAlgoId"),
+        Some(format!("{}t", &id[..35]))
+    );
 }

@@ -3678,7 +3678,7 @@ impl BinanceFutures {
         }
     }
 
-    fn bind_strategy_native(&mut self, symbol: &str, client: &str, native: u64) {
+    pub(crate) fn bind_strategy_native(&mut self, symbol: &str, client: &str, native: u64) {
         self.bind_pm_owner(symbol, client, PmOrderSource::Strategy(native));
         if let Some(previous) = self
             .account

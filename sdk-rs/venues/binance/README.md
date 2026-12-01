@@ -119,6 +119,79 @@ also pins an accepted batch followed by a mixed refused/accepted batch, then HTT
 including five Unknown dispatched rows and the final unissued row. The engine's
 canonical unknown-after-refusal message remains unchanged.
 
+## Entry-cancel TP/SL cascade (TEAL-19)
+
+USD-M, COIN-M and PM place attached TP/SL as standalone algo orders, so
+cancelling only the entry used to leave its legs live. Since TEAL-19 (option c),
+cancelling an entry with zero fill also cancels its legs. A partly filled entry
+keeps them. The shared link and budget helpers live in
+`safe_cex_engine::bracket_link`, alongside OKX's identical cascade.
+
+**The link.** A single-lot bracket shares one client ID stem: the broker prefix,
+random characters, then `LK` and a two-digit write count. The count sits at a
+fixed offset, the last five characters of the ID, so any client recognises the
+link. IDs are 36 characters on USD-M and COIN-M and 32 on PM. The count
+(base 62, 1–3,843) is how many writes can follow the entry's batch up to its
+last leg. A placement with more is refused before any write. The
+256-request command cap already keeps every placement under that limit.
+- The entry's `newClientOrderId` adds `B`, `S` or `T`: the legs it was placed with.
+- Each leg's `clientAlgoId` adds `s` or `t`.
+- A caller client ID of the full length with `LK` at that offset is refused.
+  Plain generated IDs are at most 31 characters, so they never carry it.
+
+**The cascade.** For each entry with a link and no fill in the store, the
+same `CancelOrders`/`CancelOrdersWithSymbols` command:
+
+1. cancels the entry as before;
+2. reads it back (`GET order`, by `orderId`, or by `origClientOrderId` on PM).
+   An unlinked client ID ends the cascade there;
+3. if Binance reports `CANCELED` with `executedQty` 0, reads each leg the entry
+   names by its `clientAlgoId` (`GET algoOrder`);
+4. cancels a leg only if it is `NEW`, carries the exact linked ID and symbol, is
+   on the entry's opposite side, and is reduce-only or on the entry's hedge
+   position side. A leg this command already cancels is skipped. PM's algo
+   cancel only acknowledges, and Binance applies it about a second later
+   (measured live). A cascaded PM leg is read again every 500 ms, up to eight
+   times, until Binance reports it `CANCELED`.
+
+Legs come from Binance, not the store, so a cancel sent before the private
+stream delivers them still finds them. Each of these ends the command by naming
+what may stay open:
+- a refused, lost or engine-sealed leg cancel;
+- an entry read-back that fails, belongs to another order, or is not `CANCELED`;
+- a named leg Binance has no record of (`-2013`/`-2011`) on an entry younger than
+  `(count + 1) × 40 s + 5 s`, since its placement may still be in flight. Each
+  write is at most two 20 s attempts. Binance refuses a request stamped more than
+  1 s ahead of its clock, which bounds the reader's clock error; the rest is
+  margin. On an older entry the leg was never placed;
+- a leg row that fails the checks above.
+
+Every terminal path also names unsent cascade calls. When the detail would
+overflow the roughly 4 KB terminal text budget, it lists the linked entries
+compactly, ending in "and N more".
+
+Entries placed before this change and split entries (above the maximum
+quantity) have no link. Their legs stay open after the entry is cancelled, as
+before. Symbol cancel-all is unchanged. On USD-M and PM it already cancels every
+algo order of the symbol. COIN-M cancels the algo rows its store holds.
+
+**Residual.** A plain USD-M or PM order with a full-length caller ID crafted as
+`…LK<count>S|T|B`, placed before this change, reads as linked. If software
+outside this SDK also placed a matching reduce-only algo on the opposite side
+with the exact linked `clientAlgoId`, that algo would be cancelled. This SDK
+never gives algos caller IDs, and COIN-M accepts no caller IDs. This is the
+same residual OKX accepted.
+
+**Live check** (team PM key, 2026-12-01, DOGEUSDT, this build's engine through
+the Tealstreet proxy):
+- control: cancelling only the entry left both legs `NEW`;
+- a full bracket placed by one engine and cancelled from a fresh one: both legs
+  were cancelled;
+- an SL-only bracket: its leg was cancelled;
+- each was confirmed by separate open-order reads.
+USD-M and COIN-M were not live-checked: the team has no key for those accounts
+yet.
+
 ## Limit amends
 
 A USD-M or COIN-M LIMIT amend is one native modify, `PUT /fapi/v1/order` or
