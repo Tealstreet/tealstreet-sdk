@@ -272,9 +272,21 @@ describe('routing table / resolver (Epic 1 net)', () => {
 
     // Variants whose direct host is NOT stream.bybit.com / ws.okx.com get none:
     // demo and EEA terminate elsewhere, hyrotrader is a first-party simulator.
-    for (const ex of ['bybitdemo', 'hyrotrader', 'okxeu', 'okxdemo', 'okxeudemo'] as ExchangeName[]) {
+    for (const ex of ['hyrotrader', 'okxeu', 'okxdemo', 'okxeudemo'] as ExchangeName[]) {
       expect(resolveExchangeRouting(ex, offProxy).wsPublic.fallback, ex).toBeUndefined();
       expect(resolveExchangeRouting(ex, offProxy).wsPrivate.fallback, ex).toBeUndefined();
+    }
+    // Bybit Demo's private socket is stream-demo, but its public data is mainnet's.
+    expect(resolveExchangeRouting('bybitdemo', offProxy).wsPublic).toEqual({
+      tunnelled: false,
+      fallback: 'wss://bybit-proxy-ja.tealstreet.io/v5/public/linear',
+    });
+    expect(resolveExchangeRouting('bybitdemo', offProxy).wsPrivate.fallback).toBeUndefined();
+    // Every passthrough reaches mainnet only, so testnet resolutions carry none.
+    for (const ex of ['bybit', 'bybitdemo', 'okx'] as ExchangeName[]) {
+      const testnet = resolveExchangeRouting(ex, { ...offProxy, testnet: true });
+      expect([testnet.wsPublic, testnet.wsPrivate, testnet.wsBusiness].map((ws) => [ws.fallback, ws.relay]), ex)
+        .toEqual([[undefined, undefined], [undefined, undefined], [undefined, undefined]]);
     }
   });
 

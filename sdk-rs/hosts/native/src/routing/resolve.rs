@@ -602,6 +602,12 @@ fn resolve_ws(strategy: Option<&Strategy>, o: &RoutingInputs, egress: &str) -> R
     resolved.initial_silent_connects = strategy.initial_silent_connects;
     resolved.ignored_messages = strategy.ignored_messages.clone();
     resolved.direct_urls = strategy.direct_urls.clone();
+    // Passthroughs and relays reach only the mainnet venue: a testnet socket that walked
+    // to one would stream production data, so testnet keeps retrying its own host.
+    if o.testnet.unwrap_or(false) {
+        resolved.fallback = None;
+        return resolved;
+    }
     if resolved.fallback.is_none() {
         resolved.fallback = strategy.fallback.clone();
     }

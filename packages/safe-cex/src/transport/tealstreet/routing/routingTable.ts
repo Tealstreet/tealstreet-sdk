@@ -215,6 +215,10 @@ const buildRoutingTable = (WS: WsHosts): RoutingTable => {
       public: { kind: 'bybitBrazilConditional', host: WS.bybitBraPublicSpot, fallback: WS.bybitJaPublicSpot },
       private: bybitBrazilPrivateWs,
     },
+    // Demo streams mainnet public data from stream.bybit.com, so it shares Bybit's public
+    // passthrough (TEALSTREET-NEXT-ECF: blocked regions never opened a feed). Its private
+    // socket is stream-demo, which no passthrough serves.
+    bybitdemo: { public: { kind: 'direct', fallback: WS.bybitJaPublicLinear } },
   };
 
   // The set of exchanges is enumerated exactly once, at the type level (ExchangeName)

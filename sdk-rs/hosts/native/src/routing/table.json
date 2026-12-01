@@ -332,7 +332,13 @@
     "bybitdemo": {
       "routing": {
         "restPool": "asia",
-        "howEgress": "regionConditional"
+        "howEgress": "regionConditional",
+        "ws": {
+          "public": {
+            "kind": "direct",
+            "fallback": "wss://bybit-proxy-ja.tealstreet.io/v5/public/linear"
+          }
+        }
       },
       "requiresCors": false,
       "enforceWsTunnel": true,

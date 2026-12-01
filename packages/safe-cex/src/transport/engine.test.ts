@@ -891,6 +891,36 @@ describe('engine socket routing at the raw transport boundary', () => {
     expect(raw.connect.mock.lastCall?.[0]).toBe(url);
   });
 
+  // TEALSTREET-NEXT-ECF: Demo dials mainnet's public stream, which some regions block.
+  it('a Bybit Demo public connect abandoned before it opens selects the Bybit passthrough', () => {
+    const raw = makeRaw();
+    const routed = createEngineTransport('bybitdemo', options(), raw);
+    const url = 'wss://stream.bybit.com/v5/public/linear';
+    routed.connect(url, handlers('public')).close();
+    routed.connect(url, handlers('public'));
+    expect(raw.connect.mock.calls.map(([target]) => target)).toEqual([
+      url,
+      'wss://bybit-proxy-ja.tealstreet.io/v5/public/linear',
+    ]);
+  });
+
+  it('Bybit Demo private sockets have no passthrough', () => {
+    const raw = makeRaw();
+    const routed = createEngineTransport('bybitdemo', options(), raw);
+    const url = 'wss://stream-demo.bybit.com/v5/private';
+    for (let attempt = 0; attempt < 4; attempt++) routed.connect(url, handlers('private')).close();
+    expect(new Set(raw.connect.mock.calls.map(([target]) => target))).toEqual(new Set([url]));
+  });
+
+  it.each(['bybit', 'bybitdemo'] as ExchangeName[])('a %s testnet public socket never walks to a mainnet passthrough', (exchange) => {
+    const raw = makeRaw();
+    const routed = createEngineTransport(exchange, options({ testnet: true }), raw);
+    const url = 'wss://stream-testnet.bybit.com/v5/public/linear';
+    for (let attempt = 0; attempt < 4; attempt++) routed.connect(url, handlers('public')).close();
+    expect(new Set(raw.connect.mock.calls.map(([target]) => target))).toEqual(new Set([url]));
+    expect(resolveEngineRoutingPlan(exchange, options({ testnet: true }), 'https://api-testnet.bybit.com').ws.public.fallback).toBeUndefined();
+  });
+
   it('tracks channel fallback lifetimes separately even when upstream URLs match', () => {
     const raw = makeRaw();
     const routed = createEngineTransport('okx', options(), raw);
