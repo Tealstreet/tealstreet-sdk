@@ -2543,3 +2543,15 @@ to the logged size.
 
 Merged with master after #3914, whose 18299904-byte combined cap already
 exceeds this raise; the combined cap stays at master's value.
+
+## 2026-12-01 — #3923 merged with master raises the combined cap
+
+At #3923 head `b465fa8d` (master merged in, with #3906 also on master at run
+time), Rust SDK run 46612104090 fails `replay combined consumers` (job
+142520623189): `combined wasm 18306056 exceeds 18299904 bytes`. This rule-17
+raise applies the `nextWasmCap` rule to that logged size. Every family keeps
+its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18306056 | 18299904 | 18317312 |
