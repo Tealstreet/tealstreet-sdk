@@ -170,15 +170,18 @@ also retain passive per-order outcomes on failure. Dispatch, retry, store and
 aggregate outcome rules are unchanged. Missing or unusable row diagnostics are
 explicitly unavailable; contradictory acknowledgements remain Unknown.
 
-Settings refusals OKX documents in its Account error range (59001, 59002, 59101–59112,
-59128, 59132–59139, 59668–59670) are proven refusals: the setting is unchanged and the
+Settings refusals OKX documents in its Account error range (59001, 59002, 59101, 59102,
+59104, 59105, 59107, 59109, 59112, 59128, 59132–59139, 59668, 59669, 59670; 59000, 59103
+and 59108 were listed already) are proven refusals: the setting is unchanged and the
 command fails Rejected with OKX's own reason. 59669 ("Cancel cross-margin TP/SL,
 trailing, trigger, and chase orders…") answered every leverage change on a symbol
 with resting cross algos and read as Unknown (TEALSTREET-NEXT-ECJ). An unlisted code
-stays Unknown. An Unknown leverage or position-mode write says "Check your leverage" (or
-position mode) rather than open orders, and re-reads OKX's setting in the background so
-the shown value is the venue's. That read does not change the command's Unknown result:
-the engine never continues a Plan past an uncertain write.
+stays Unknown. When OKX's own reply leaves a leverage or position-mode write Unknown
+(a busy code, 50004, an unreadable 200), it says "Check your leverage" (or position
+mode) rather than open orders, and re-reads that one setting in the background so the
+shown value is the venue's. The read does not change the command's Unknown result:
+the engine never continues a Plan past an uncertain write. A 408/5xx the engine seals
+itself never reaches the venue, so it keeps the engine's generic wording and no re-read.
 
 `tests/write_errors.rs` records the [OKX v5 response shape](https://www.okx.com/docs-v5/en/#order-book-trading-trade-post-place-order)
 and pins decoded diagnostics, accepted siblings, unchanged settings on failure,

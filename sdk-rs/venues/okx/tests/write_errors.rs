@@ -308,4 +308,66 @@ fn unconfirmed_leverage_names_leverage_and_rereads_it() {
         )),
         "an unconfirmed leverage write re-reads OKX's leverage: {out:?}"
     );
+    let positions = out
+        .iter()
+        .filter(|action| {
+            matches!(action,
+                Action::Http(request) if request.url.contains("/api/v5/account/positions")
+            )
+        })
+        .count();
+    assert!(
+        positions <= 1,
+        "the re-read adds no second positions read: {out:?}"
+    );
+}
+
+#[test]
+fn unconfirmed_position_mode_names_position_mode_and_rereads_config() {
+    let mut engine = trading_engine();
+    engine.handle(
+        5.,
+        Event::Command(Command::SetPositionMode {
+            command: 1,
+            hedged: true,
+            symbol: None,
+        }),
+    );
+    let out = prepared(&mut engine, 5.);
+    let request = out
+        .iter()
+        .find(|action| matches!(action, Action::Http(request) if request.method != safe_cex_engine::Method::Get))
+        .expect("one released write")
+        .clone();
+    reply(
+        &mut engine,
+        &request,
+        r#"{"code":"50013","msg":"Systems are busy. Please try again later.","data":[]}"#,
+        6.,
+    );
+    let out = prepared(&mut engine, 6.);
+    let error = out
+        .iter()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(error.clone()),
+            _ => None,
+        })
+        .expect("one failure");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(
+        error
+            .message
+            .starts_with("We couldn’t confirm this position mode change")
+            && error
+                .message
+                .ends_with("Check your position mode before trying again."),
+        "{error:?}"
+    );
+    assert!(
+        out.iter().any(|action| matches!(action,
+            Action::Http(request) if request.method == safe_cex_engine::Method::Get
+                && request.url.ends_with("/api/v5/account/config")
+        )),
+        "an unconfirmed position-mode write re-reads OKX's config: {out:?}"
+    );
 }

@@ -2787,8 +2787,8 @@ impl Okx {
         // leverage or mode is OKX's own, not the unconfirmed request.
         if uncertain {
             match &job.finish {
-                Finish::Leverage(symbol, _) => self.account_refresh_settings(cx, Some(symbol)),
-                Finish::Mode(_) => self.account_refresh_settings(cx, None),
+                Finish::Leverage(symbol, _) => self.account_reread_setting(cx, Some(symbol)),
+                Finish::Mode(_) => self.account_reread_setting(cx, None),
                 _ => {}
             }
         }

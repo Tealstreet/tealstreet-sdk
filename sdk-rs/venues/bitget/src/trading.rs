@@ -3158,6 +3158,12 @@ impl BitgetFutures {
         // 25204 means the order is gone, which is what a cancel wants. Not an amend's cancel:
         // gone may mean filled, and its replacement must not then be placed.
         let is_replacing = job.replaces_stop.is_some() || job.replaces_order.is_some();
+        // An edit's cancel refused with 25204: the order already filled or was cancelled.
+        let edit_cancel_missing = is_replacing
+            && parsed
+                .as_ref()
+                .is_ok_and(|reply| reply.code.0 == Some(25204.0))
+            && request.call.is_cancel();
         let gone = !is_replacing
             && matches!(request.call.effect, Effect::Cancel { .. })
             && parsed
@@ -3587,11 +3593,7 @@ impl BitgetFutures {
                         None => error,
                     };
                     let error = error.outcome(Outcome::Rejected);
-                    // An edit's cancel refused with 25204: the order already filled or was cancelled.
-                    if is_replacing
-                        && matches!(request.call.effect, Effect::Cancel { .. })
-                        && reply.code.0 == Some(25204.0)
-                    {
+                    if edit_cancel_missing {
                         error.cause_code(safe_cex_engine::error::ErrorCause::OrderGone)
                     } else {
                         error
@@ -4888,6 +4890,10 @@ impl Job {
 impl Planned {
     fn is_place(&self) -> bool {
         matches!(self.effect, Effect::Place { .. })
+    }
+
+    fn is_cancel(&self) -> bool {
+        matches!(self.effect, Effect::Cancel { .. })
     }
 
     fn is_amend(&self) -> bool {

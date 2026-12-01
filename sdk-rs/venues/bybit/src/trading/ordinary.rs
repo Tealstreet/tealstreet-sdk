@@ -2498,8 +2498,8 @@ impl BybitLinear {
             &evidence,
             false,
             // An edit Bybit refuses as "order not exists": it already filled or was cancelled.
-            matches!(planned.call, Call::Amend | Call::ClearAttachedLeg { .. })
-                && matches!(code, 110001 | 170213),
+            // Not a leg clear: its parent's fill may have left the leg live on the position.
+            matches!(planned.call, Call::Amend) && matches!(code, 110001 | 170213),
         ) else {
             return Decision::Lost;
         };

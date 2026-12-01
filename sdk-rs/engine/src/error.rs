@@ -1169,6 +1169,26 @@ pub fn stop_gone_text(
 mod tests {
     use super::*;
 
+    /// A settings write's detail goes before its one action, as for orders (ECJ).
+    #[test]
+    fn settings_actions_stay_last() {
+        for (what, action) in [
+            ("leverage", "Check your leverage before trying again."),
+            (
+                "position mode",
+                "Check your position mode before trying again.",
+            ),
+        ] {
+            let text = format!("We couldn’t confirm this {what} change. {action}");
+            assert_eq!(
+                join_note(&text, &format!("{text}; unconfirmed request {{}}")),
+                format!(
+                    "We couldn’t confirm this {what} change; unconfirmed request {{}}. {action}"
+                )
+            );
+        }
+    }
+
     #[test]
     fn reduce_only_refused_is_a_definitive_rejection_keeping_the_venue_words() {
         let error = VenueError::reduce_only_refused("ReduceOnly Order is rejected.");
