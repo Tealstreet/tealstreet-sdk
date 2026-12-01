@@ -1,0 +1,556 @@
+//! Entry-cancel TP/SL cascade (TEAL-19 option c, TEAL-181). Aster places attached
+//! legs as standalone reduce-only conditional orders, so a single-lot bracket
+//! shares one client ID stem and cancelling its unfilled entry cancels them in the
+//! same command. The design follows OKX's and BingX's.
+use super::*;
+
+/// Every link starts here. This venue refuses caller client IDs and sends none of
+/// its own otherwise, and Aster's generated IDs are 22 characters.
+const LINK_PREFIX: &str = "tslk";
+/// `tslk` and 24 lowercase hex digits.
+const STEM_LEN: usize = 28;
+/// Terminal text is budgeted (about 4 KB); past this the entries are listed instead.
+const NOTE_BUDGET: usize = 3_500;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Link {
+    /// A linked entry's own cancel or read-back.
+    Entry(usize),
+    /// One leg's read by its linked client ID, or its cancel.
+    Leg(usize, OrderType),
+}
+
+/// A new bracket's stem; the entry appends `e` and its mark, each leg its own mark.
+pub(super) fn bracket_stem(cx: &Cx<'_, Pending>) -> Result<String, String> {
+    let mut bytes = [0u8; 12];
+    cx.fill_entropy(&mut bytes)?;
+    let mut stem = String::from(LINK_PREFIX);
+    for byte in bytes {
+        stem.push_str(&format!("{byte:02x}"));
+    }
+    Ok(stem)
+}
+/// The entry's last character names the legs it was placed with.
+pub(super) fn entry_id(stem: &str, legs: &[OrderType]) -> String {
+    let mark = match legs {
+        [OrderType::StopLoss] => 's',
+        [OrderType::TakeProfit] => 't',
+        _ => 'b',
+    };
+    format!("{stem}e{mark}")
+}
+pub(super) fn leg_id(stem: &str, kind: OrderType) -> String {
+    format!(
+        "{stem}{}",
+        if kind == OrderType::StopLoss {
+            's'
+        } else {
+            't'
+        }
+    )
+}
+fn leg_name(kind: OrderType) -> &'static str {
+    if kind == OrderType::StopLoss {
+        "stop-loss"
+    } else {
+        "take-profit"
+    }
+}
+fn stem_of(id: &str, len: usize) -> Option<&str> {
+    (id.len() == len
+        && id.starts_with(LINK_PREFIX)
+        && id.as_bytes()[LINK_PREFIX.len()..STEM_LEN]
+            .iter()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
+    .then(|| &id[..STEM_LEN])
+}
+/// A linked entry's stem and the legs it names.
+pub(super) fn entry_link(client: Option<&str>) -> Option<(&str, &'static [OrderType])> {
+    let id = client?;
+    let stem = stem_of(id, STEM_LEN + 2)?;
+    if id.as_bytes()[STEM_LEN] != b'e' {
+        return None;
+    }
+    let legs: &'static [OrderType] = match id.as_bytes()[STEM_LEN + 1] {
+        b's' => &[OrderType::StopLoss],
+        b't' => &[OrderType::TakeProfit],
+        b'b' => &[OrderType::StopLoss, OrderType::TakeProfit],
+        _ => return None,
+    };
+    Some((stem, legs))
+}
+/// A linked leg's client ID: an edited leg's replacement keeps it.
+pub(super) fn is_leg_link(client: Option<&str>) -> bool {
+    client.is_some_and(|id| {
+        stem_of(id, STEM_LEN + 1).is_some() && matches!(id.as_bytes()[STEM_LEN], b's' | b't')
+    })
+}
+
+/// The links this client placed, by native ID, with the entry's side: an entry
+/// known only from its acknowledgement, or a row without its client ID, still
+/// finds its legs. Bounded.
+#[derive(Default)]
+pub(crate) struct Links(VecDeque<(String, String, OrderSide)>);
+impl Links {
+    const CAP: usize = 256;
+    pub(super) fn remember(&mut self, id: &str, client: &str, side: OrderSide) {
+        if entry_link(Some(client)).is_none() {
+            return;
+        }
+        self.0.retain(|(known, ..)| known != id);
+        if self.0.len() == Self::CAP {
+            self.0.pop_front();
+        }
+        self.0.push_back((id.to_owned(), client.to_owned(), side));
+    }
+    fn get(&self, id: &str) -> Option<(&str, OrderSide)> {
+        self.0
+            .iter()
+            .find(|(known, ..)| known == id)
+            .map(|(_, client, side)| (client.as_str(), *side))
+    }
+}
+
+#[derive(PartialEq)]
+enum State {
+    /// Its cancel is queued or in flight.
+    Cancelling,
+    /// Its read-back is queued or in flight.
+    Reading,
+    /// Resolved: legs owed, or nothing more to do.
+    Settled,
+}
+struct Linked {
+    id: String,
+    symbol: String,
+    stem: String,
+    legs: &'static [OrderType],
+    /// The entry's native side; its legs close it from the other side.
+    side: &'static str,
+    sent: bool,
+    state: State,
+    /// Legs whose read or cancel is outstanding, with their native ID once read.
+    owed: Vec<(OrderType, Option<String>)>,
+}
+impl Linked {
+    fn unconfirmed(&self, reason: &str) -> String {
+        format!(
+            "Aster couldn’t confirm entry {} was cancelled unfilled ({reason}), so any stop-loss or take-profit placed with it may still be open. Cancel them if you no longer want them",
+            self.id
+        )
+    }
+    fn leg(&self, kind: OrderType, id: Option<&str>) -> String {
+        match id {
+            Some(id) => format!("{} {id} of cancelled entry {}", leg_name(kind), self.id),
+            None => format!("{} of cancelled entry {}", leg_name(kind), self.id),
+        }
+    }
+    fn leg_unknown(&self, kind: OrderType, id: Option<&str>, reason: &str) -> String {
+        format!(
+            "The {} may still be open ({reason}). Check your open orders and cancel it if it’s still there",
+            self.leg(kind, id)
+        )
+    }
+    fn owed_id(&self, kind: OrderType) -> Option<String> {
+        self.owed
+            .iter()
+            .find(|(owed, _)| *owed == kind)
+            .and_then(|(_, id)| id.clone())
+    }
+    fn settle_leg(&mut self, kind: OrderType) {
+        self.owed.retain(|(owed, _)| *owed != kind);
+    }
+    fn hedge_side(&self) -> &'static str {
+        if self.side == "BUY" { "LONG" } else { "SHORT" }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Cascade {
+    entries: Vec<Linked>,
+    /// Native IDs this command cancels anyway.
+    cancelling: Vec<String>,
+    notes: Vec<String>,
+}
+
+fn side(side: OrderSide) -> &'static str {
+    if side == OrderSide::Buy {
+        "BUY"
+    } else {
+        "SELL"
+    }
+}
+/// An unfilled limit or market entry's link and side, from its row or this
+/// client's memory.
+fn linked_entry(
+    order: Option<&Order>,
+    id: &str,
+    links: &Links,
+) -> Option<(String, &'static [OrderType], OrderSide)> {
+    if order
+        .is_some_and(|o| !matches!(o.kind, OrderType::Limit | OrderType::Market) || o.filled != 0.0)
+    {
+        return None;
+    }
+    let remembered = links.get(id);
+    [
+        order.and_then(|o| o.client_order_id.as_deref().map(|client| (client, o.side))),
+        remembered,
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|(client, side)| {
+        entry_link(Some(client)).map(|(stem, legs)| (stem.to_owned(), legs, side))
+    })
+}
+
+/// Links each unfilled linked entry's cancel to its legs. Aster cancels already run
+/// as one serial Plan, so the cascade's reads and cancels follow each entry.
+pub(super) fn attach(cx: &Cx<'_, Pending>, links: &Links, job: &mut Job) {
+    let mut cascade = Cascade::default();
+    for step in &mut job.steps {
+        let Call::Cancel {
+            id,
+            filled_at_amend: None,
+            link,
+        } = &mut step.call
+        else {
+            continue;
+        };
+        cascade.cancelling.push(id.clone());
+        let order = cx.store.order(id);
+        let Some((stem, legs, entry_side)) = linked_entry(order, id, links) else {
+            continue;
+        };
+        if cascade.entries.iter().any(|e| e.id == *id) {
+            continue;
+        }
+        let Some(symbol) = step.query.value("symbol").map(str::to_owned) else {
+            continue;
+        };
+        *link = Some(Link::Entry(cascade.entries.len()));
+        cascade.entries.push(Linked {
+            id: id.clone(),
+            symbol,
+            stem,
+            legs,
+            side: side(entry_side),
+            sent: false,
+            state: State::Cancelling,
+            owed: Vec::new(),
+        });
+    }
+    if !cascade.entries.is_empty() {
+        job.cascade = Some(cascade);
+    }
+}
+
+/// One order row, read field by field: a field of an unexpected type or null reads
+/// as absent, so an unexpected reply shape never drops a check that fails closed.
+pub(super) struct Row {
+    order_id: String,
+    symbol: String,
+    side: String,
+    position_side: String,
+    kind: String,
+    status: String,
+    executed_qty: Option<f64>,
+    client_order_id: String,
+    reduce_only: bool,
+}
+impl Row {
+    pub(super) fn read(body: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(body).ok()?;
+        let text = |key: &str| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        let order_id = match value.get("orderId")? {
+            serde_json::Value::String(id) if !id.trim().is_empty() => id.clone(),
+            serde_json::Value::Number(id) if id.is_u64() => id.to_string(),
+            _ => return None,
+        };
+        let executed_qty = match value.get("executedQty") {
+            Some(serde_json::Value::String(n)) => n.parse().ok(),
+            Some(serde_json::Value::Number(n)) => n.as_f64(),
+            _ => None,
+        };
+        Some(Self {
+            order_id,
+            symbol: text("symbol"),
+            side: text("side"),
+            position_side: text("positionSide"),
+            kind: text("type"),
+            status: text("status"),
+            executed_qty,
+            client_order_id: text("clientOrderId"),
+            reduce_only: value.get("reduceOnly") == Some(&serde_json::Value::Bool(true)),
+        })
+    }
+    fn filled(&self) -> Option<f64> {
+        self.executed_qty.filter(|n| n.is_finite() && *n >= 0.0)
+    }
+    fn cancelled(&self) -> bool {
+        matches!(self.status.as_str(), "CANCELED" | "EXPIRED")
+    }
+}
+fn read_step(entry: &Linked, link: Link) -> Planned {
+    let query = Query::new().str("symbol", &entry.symbol);
+    let query = match link {
+        Link::Entry(_) => query.str("orderId", &entry.id),
+        Link::Leg(_, kind) => query.str("origClientOrderId", &leg_id(&entry.stem, kind)),
+    };
+    Planned {
+        method: Method::Get,
+        endpoint: "order",
+        query,
+        call: Call::Read { link },
+        role: None,
+    }
+}
+/// How a cascade read ended: Aster's row, or why it proves nothing.
+pub(super) enum ReadReply<'a> {
+    Body(&'a str),
+    Absent,
+    Failed(String),
+}
+
+impl Cascade {
+    pub(super) fn sent(&mut self, link: Link) {
+        if let Link::Entry(index) = link {
+            self.entries[index].sent = true;
+        }
+    }
+
+    /// Decides from the entry's proven row: only a cancel with zero fill reads its legs.
+    fn decide(&mut self, index: usize, row: &Row, steps: &mut Vec<Planned>) -> Result<(), String> {
+        let entry = &mut self.entries[index];
+        entry.state = State::Settled;
+        if row.order_id != entry.id || row.symbol != entry.symbol {
+            return Err("Aster answered for another order".into());
+        }
+        if row.client_order_id != entry_id(&entry.stem, entry.legs) {
+            return Err("its client ID doesn’t match".into());
+        }
+        let filled = row.filled().ok_or("its fill is unreadable")?;
+        if filled > 0.0 {
+            // A partly filled entry keeps its legs unchanged.
+            return Ok(());
+        }
+        if !row.cancelled() {
+            return Err(format!("its status is {}", row.status));
+        }
+        for &kind in entry.legs {
+            entry.owed.push((kind, None));
+            steps.push(read_step(entry, Link::Leg(index, kind)));
+        }
+        Ok(())
+    }
+
+    /// After a linked entry's cancel: its own reply row proves zero fill, or the
+    /// entry is read back. `body` is the accepted reply; `None` a refused cancel.
+    pub(super) fn after_entry_cancel(&mut self, index: usize, body: Option<&str>) -> Vec<Planned> {
+        let mut steps = Vec::new();
+        let Some(body) = body else {
+            // A refused cancel left the entry open, with its legs.
+            self.entries[index].state = State::Settled;
+            return steps;
+        };
+        let id = self.entries[index].id.clone();
+        let proof = Row::read(body).filter(|row| {
+            row.order_id == id
+                && row
+                    .filled()
+                    .is_some_and(|filled| filled > 0.0 || row.cancelled())
+        });
+        match proof {
+            Some(row) => {
+                if let Err(reason) = self.decide(index, &row, &mut steps) {
+                    let note = self.entries[index].unconfirmed(&reason);
+                    self.notes.push(note);
+                }
+            }
+            // Already gone (-2011), or a reply without its row: what happened decides.
+            None => {
+                let entry = &mut self.entries[index];
+                entry.state = State::Reading;
+                steps.push(read_step(entry, Link::Entry(index)));
+            }
+        }
+        steps
+    }
+
+    /// After a leg's cancel: a refusal names the leg; an unknown one stays owed.
+    pub(super) fn after_leg_cancel(
+        &mut self,
+        index: usize,
+        kind: OrderType,
+        result: Result<(), Option<&str>>,
+    ) {
+        let entry = &mut self.entries[index];
+        match result {
+            Ok(()) => entry.settle_leg(kind),
+            Err(Some(refusal)) => {
+                let id = entry.owed_id(kind);
+                let note = format!(
+                    "The {} may still be open: {refusal}",
+                    entry.leg(kind, id.as_deref())
+                );
+                entry.settle_leg(kind);
+                self.notes.push(note);
+            }
+            Err(None) => {}
+        }
+    }
+
+    /// A cascade read's reply: the entry's own row, or one leg's.
+    pub(super) fn after_read(&mut self, link: Link, reply: ReadReply<'_>) -> Vec<Planned> {
+        let mut steps = Vec::new();
+        match link {
+            Link::Entry(index) => {
+                let decided = match reply {
+                    ReadReply::Body(body) => {
+                        Row::read(body).ok_or_else(|| "unreadable order row".to_owned())
+                    }
+                    ReadReply::Absent => Err("Aster has no record of it".to_owned()),
+                    ReadReply::Failed(reason) => Err(reason),
+                }
+                .and_then(|row| self.decide(index, &row, &mut steps));
+                self.entries[index].state = State::Settled;
+                if let Err(reason) = decided {
+                    let note = self.entries[index].unconfirmed(&reason);
+                    self.notes.push(note);
+                }
+            }
+            Link::Leg(index, kind) => {
+                let entry = &self.entries[index];
+                let expected = leg_id(&entry.stem, kind);
+                let native_type = if kind == OrderType::StopLoss {
+                    "STOP_MARKET"
+                } else {
+                    "TAKE_PROFIT_MARKET"
+                };
+                let live = match reply {
+                    // The entry names this leg, so it was placed or may still be in
+                    // flight: an absence never proves it gone.
+                    ReadReply::Absent => Err("Aster has no record of it".to_owned()),
+                    ReadReply::Failed(reason) => Err(reason),
+                    ReadReply::Body(body) => (|| {
+                        let row = Row::read(body).ok_or("unreadable order row")?;
+                        if row.client_order_id != expected
+                            || row.symbol != entry.symbol
+                            || row.kind != native_type
+                            || row.side.is_empty()
+                            || row.side == entry.side
+                            // Hedge mode closes through the entry's own position side instead.
+                            || !(row.reduce_only || row.position_side == entry.hedge_side())
+                        {
+                            return Err("its row doesn’t match the entry".to_owned());
+                        }
+                        match row.status.as_str() {
+                            "NEW" | "PARTIALLY_FILLED" => Ok(Some(row.order_id)),
+                            "FILLED" | "CANCELED" | "EXPIRED" | "REJECTED" => Ok(None),
+                            status => Err(format!("its status is {status}")),
+                        }
+                    })(),
+                };
+                let entry = &mut self.entries[index];
+                match live {
+                    Ok(Some(id)) if !self.cancelling.contains(&id) => {
+                        if let Some(owed) = entry.owed.iter_mut().find(|(owed, _)| *owed == kind) {
+                            owed.1 = Some(id.clone());
+                        }
+                        steps.push(Planned {
+                            method: Method::Delete,
+                            endpoint: "order",
+                            query: Query::new()
+                                .str("symbol", &entry.symbol)
+                                .str("orderId", &id),
+                            call: Call::Cancel {
+                                id,
+                                filled_at_amend: None,
+                                link: Some(link),
+                            },
+                            role: None,
+                        });
+                    }
+                    // Gone, or this command's own cancel of it reports it.
+                    Ok(_) => entry.settle_leg(kind),
+                    Err(reason) => {
+                        let note = entry.leg_unknown(kind, None, &reason);
+                        entry.settle_leg(kind);
+                        self.notes.push(note);
+                    }
+                }
+            }
+        }
+        steps
+    }
+
+    /// Every unresolved leg, and every cascade call left unsent or unproven, by name.
+    /// A call is marked sent when issued, so an engine-sealed one is named too.
+    fn pending(&self) -> Vec<String> {
+        let mut notes = self.notes.clone();
+        for entry in &self.entries {
+            match entry.state {
+                State::Cancelling if entry.sent => notes.push(entry.unconfirmed("not confirmed")),
+                State::Reading => notes.push(entry.unconfirmed("not checked")),
+                _ => {}
+            }
+            for (kind, id) in &entry.owed {
+                notes.push(entry.leg_unknown(*kind, id.as_deref(), "not confirmed"));
+            }
+        }
+        notes
+    }
+
+    /// The terminal detail, compacted to the entries when it would overflow.
+    pub(super) fn detail(&self, missed: &[String]) -> Option<String> {
+        let notes: Vec<String> = self
+            .pending()
+            .into_iter()
+            .chain(missed.iter().cloned())
+            .collect();
+        if notes.is_empty() {
+            return None;
+        }
+        let detailed = notes.join(". ");
+        if detailed.len() <= NOTE_BUDGET {
+            return Some(detailed);
+        }
+        let mut text = "Aster couldn’t confirm every order this cancel covered was cancelled; \
+            stop-loss and take-profit orders may still be open. Check your open orders, \
+            including those of entries"
+            .to_owned();
+        let ids: Vec<&str> = self.entries.iter().map(|e| e.id.as_str()).collect();
+        let mut listed = 0;
+        for id in &ids {
+            if text.len() + id.len() + 24 > NOTE_BUDGET {
+                break;
+            }
+            text.push_str(if listed == 0 { " " } else { ", " });
+            text.push_str(id);
+            listed += 1;
+        }
+        if listed < ids.len() {
+            text.push_str(&format!(" and {} more", ids.len() - listed));
+        }
+        Some(text)
+    }
+}
+
+/// A cancelled entry the command didn't follow, because its link reached this
+/// client only in the cancel reply. Its legs are named, never guessed at.
+pub(super) fn missed_link(id: &str, body: &str) -> Option<String> {
+    let row = Row::read(body).filter(|row| row.order_id == id)?;
+    entry_link(Some(&row.client_order_id))?;
+    if row.filled().is_some_and(|filled| filled > 0.0) {
+        return None;
+    }
+    Some(format!(
+        "Entry {id} was cancelled, but any stop-loss or take-profit placed with it may still be open: Aster hadn’t reported its link yet. Check your open orders and cancel them if you no longer want them"
+    ))
+}

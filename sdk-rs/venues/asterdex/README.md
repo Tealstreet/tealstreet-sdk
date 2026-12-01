@@ -107,6 +107,73 @@ the device endpoint allowlist and retains its local control. Independent ethers
 vectors pin V3 EIP-712 signatures on both networks; actual WASM fixtures exercise V1 HTTP parity,
 V3 vectors, keyless startup/WS, secondary custody and redacted failure paths.
 
+## Entry-cancel TP/SL cascade (TEAL-181)
+
+Attached SL and TP are standalone reduce-only `STOP_MARKET` and
+`TAKE_PROFIT_MARKET` orders, and Aster leaves them open when their entry is
+cancelled (checked live on 2026-12-02). Under TEAL-19 option c, cancelling an
+entry that has not filled at all also cancels its legs; a partly filled entry
+keeps them unchanged. The design follows OKX's (`../okx/README.md`,
+"Entry-cancel TP/SL cascade") and BingX's.
+
+**The link.** A single-lot bracket shares one client ID stem: `tslk` and 24
+lowercase hex characters. The entry's `newClientOrderId` adds `e` and a mark
+naming the legs it was placed with (`b` both, `s` stop-loss, `t` take-profit);
+each leg's adds `s` or `t`. This venue refuses caller client IDs and sends no
+other client ID, and Aster's generated IDs are 22 characters, so nothing else
+has this shape. An edited leg's replacement keeps its leg's ID: Aster accepts a
+client ID again once its order is cancelled, and a query by it returns the
+newest order (checked live).
+
+**The cascade.** Only cancels by order ID cascade; cancel-all already cancels
+every order on the symbol. Aster cancels already run as one serial Plan, so for
+each linked entry with no fill in the store the same command then:
+
+1. takes the cancel reply as proof when it is the entry's own row with its
+   linked client ID, `CANCELED` (or `EXPIRED`) and `executedQty` 0. A fill above
+   0 ends the cascade: the legs stay;
+2. reads back an already-gone entry (`-2011`) or one whose reply has no row
+   (`GET order?orderId`) and decides the same way;
+3. reads each leg the entry names by its linked `origClientOrderId` and cancels
+   it only if Aster reports it `NEW` or `PARTIALLY_FILLED`, with the exact
+   linked ID, the entry's symbol, the leg's order type, the opposite side, and
+   either `reduceOnly` or the entry's hedge position side, and this command
+   does not already cancel it. A leg Aster reports `FILLED`, `CANCELED`,
+   `EXPIRED` or `REJECTED` is no longer open.
+
+The link comes from the entry's store row, or from this client's memory of the
+links it placed (the last 256), so an entry known only from its acknowledgement
+still cascades. Legs come from Aster, not the store, so a cancel from any
+client (web, mobile/hosted, CLI) finds them. The reads run in the Plan under
+the account's read credential.
+
+Nothing is left open silently. Each of these ends the command naming the entry
+or leg that "may still be open":
+- a refused leg cancel, naming the leg's order ID and Aster's reply;
+- an entry not proven cancelled unfilled, or a failed read-back;
+- a named leg Aster has no record of (`-2013`): the entry names it, so it was
+  placed or its placement may still be in flight, and an absence never proves
+  it gone;
+- a leg row that fails the checks above, or is in an unknown state;
+- a lost read, or a lost or engine-sealed cancel, which keeps its Unknown
+  outcome;
+- a cancel reply that reveals a link the store and memory never knew.
+
+Every terminal, including an engine-sealed one, also names earlier unresolved
+legs. Past about 3.5 KB of detail it lists the linked entries instead, ending in
+"and N more". The cascade's reads and leg cancels add no `elements` rows.
+
+Entries placed before this change and split entries (above the lot maximum)
+have no link and keep today's behaviour.
+
+**Residual.** An unfilled linked entry whose store row carries no client ID,
+cancelled elsewhere first, answers `-2011` with no row to read the link from,
+so the command succeeds without naming its legs, as BingX's ruling 5 accepts.
+Aster's order rows always carry `clientOrderId`, so this needs a row that lost
+it. Software outside this SDK that places a reduce-only conditional order on
+the opposite side with the exact linked leg ID would have that order cancelled;
+this SDK never gives orders caller IDs on Aster.
+
 # Legacy write parity
 
 Split lots, batch rows and separate entry/SL/TP children retain the legacy

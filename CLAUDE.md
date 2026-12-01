@@ -168,6 +168,10 @@ fee/credit totals with their currencies. Unknown money remains absent; this does
 not promote the orders axis grade. The projection and limits are documented in
 [`sdk-rs/venues/okx/README.md`](sdk-rs/venues/okx/README.md#order-history-financial-projection).
 
+Cancelling an unfilled single-lot AsterDEX bracket entry also cancels its linked TP/SL
+legs (TEAL-181), as on OKX; a partly filled entry keeps them. Link and failure rules:
+`sdk-rs/venues/asterdex/README.md` "Entry-cancel TP/SL cascade".
+
 ## Native server image PR checks
 
 `docker-native-server-pr.yml` builds both production Dockerfiles from the repo root on PRs.
