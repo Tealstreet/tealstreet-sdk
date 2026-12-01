@@ -164,6 +164,10 @@ diagnostics. They add no pagination, retry or write authority.
 BingX sent cancel/amend invalid-input diagnostics carry only closed request shape;
 its bounds and replacement-provenance semantics live in `sdk-rs/venues/bingx/README.md`.
 
+Cancelling an unfilled GRVT bracket entry also cancels its linked TP/SL legs
+(TEAL-183), as on OKX; a partly filled entry keeps them. Link and failure rules:
+`sdk-rs/venues/grvt/README.md` "Entry-cancel TP/SL cascade".
+
 OKX ordinary historical orders retain native gross close PnL and signed aggregate
 fee/credit totals with their currencies. Unknown money remains absent; this does
 not promote the orders axis grade. The projection and limits are documented in
