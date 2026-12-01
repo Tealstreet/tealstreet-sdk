@@ -16,7 +16,8 @@ import {
   writeFileSync,
 } from 'fs';
 import { join } from 'path';
-import { parseArgs } from '@tealstreet/cli-core';
+// The package index loads all of cli-core; tests reload this module per case.
+import { parseArgs } from '@tealstreet/cli-core/src/commands/parseArgs';
 import { logger } from './logger';
 
 /**
