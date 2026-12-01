@@ -1,5 +1,5 @@
-//! Hosted identity-keyed accounts retain connection-local labels, with
-//! DELEGATED retention independent of the socket resume grace.
+//! Hosted account registry keyed by canonical private identity. Connections keep
+//! their labels, with DELEGATED retention independent of the socket resume grace.
 use crate::delegated::{DelegatedPair, PreparedDelegated, ResidentCopy, prepare_delegated};
 use crate::envelope::InitPayload;
 use crate::state::Log;
@@ -10,7 +10,7 @@ use safe_cex_native::resolve::{self, AccountTransport, Provider};
 use safe_cex_native::{
     AccountHandle, NetworkTransport, ProxyTokenProvider, RoutingPlan, ServerConfig,
 };
-use safe_cex_remote_signer::{Outbox, SignerLink, remote_account};
+use safe_cex_remote_signer::{Outbox, SignerLink};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -28,6 +28,8 @@ mod retention;
 pub(crate) use admission::ProbePermit;
 pub(crate) mod identity;
 
+#[cfg(test)]
+mod all_venues_tests;
 #[cfg(test)]
 mod fill_claim_tests;
 #[cfg(test)]
@@ -87,6 +89,7 @@ impl ProxyToken {
 pub struct Account {
     pub user: String,
     pub name: String,
+    /// Product-scoped actor/algo owner; credential identity remains family-scoped.
     identity: Option<String>,
     pub venue: String,
     /// `identity::venue_account`: shared by every user on this venue account.
@@ -1532,13 +1535,34 @@ pub fn build_fingerprint(init: &InitPayload) -> String {
         ]),
     };
     fields.insert("routing".into(), routing);
+    let captured_passphrase = safe_cex_venues::remote_signing_policy(&init.exchange_name)
+        .passphrase_header
+        .is_some();
+    // GRVT's login key and Hyperliquid's API-wallet `key` are settings, not identity.
+    let settings_key = matches!(
+        init.exchange_name.as_str(),
+        "grvt" | "hyperliquid" | "hyperliquidspot"
+    );
     for field in ["key", "passphrase"] {
-        if identity::enabled(init) {
+        let provider_bound =
+            (field == "key" && settings_key) || (field == "passphrase" && captured_passphrase);
+        if identity::enabled(init) && !provider_bound {
             fields.remove(field);
             continue;
         }
         if let Some(Value::String(text)) = fields.get_mut(field) {
             *text = fingerprint_digest(text);
+        }
+    }
+    if identity::enabled(init) {
+        let identity_fields: &[&str] = match init.exchange_name.as_str() {
+            "hyperliquid" | "hyperliquidspot" => &["vault"],
+            "grvt" => &["grvtTradingAccountId", "grvtSignerAddress"],
+            "paradex" => &["paradexAddress", "subkeyAddress"],
+            _ => &[],
+        };
+        for field in identity_fields {
+            fields.remove(*field);
         }
     }
     Value::Object(fields).to_string()
@@ -1572,8 +1596,17 @@ pub fn prepare(
             remote: None,
         });
     };
-    let remote = remote_account(link, venue, Some(init.account_name.clone()), &options)
-        .map_err(|error| error.to_string())?;
+    let key_id = identity::enabled(init)
+        .then(|| identity::key_id(init))
+        .transpose()?;
+    let remote = safe_cex_remote_signer::remote_account_with_key_id(
+        link,
+        venue,
+        Some(init.account_name.clone()),
+        &options,
+        key_id,
+    )
+    .map_err(|error| error.to_string())?;
     Ok(Prepared {
         plan,
         options: remote.options_json.clone(),
@@ -2571,7 +2604,7 @@ impl Registry {
         let identity = if public_only {
             None
         } else {
-            identity::digest(user, init)?
+            identity::actor_digest(user, init)?
         };
         let registry_name = identity.as_deref().unwrap_or(&init.account_name);
         let venue_account = shared_venue_account(user, &venue, registry_name, init);
@@ -3978,16 +4011,22 @@ fn proof_matches(expected: Option<&str>, presented: Option<&str>) -> bool {
             == 0
 }
 
-/// Engine/routing settings after possession proof; mode and passphrase are
-/// handled by admission and can differ between COSIGNED and sealed DELEGATED init.
+/// Engine/routing settings after possession proof. Mode and passphrase can differ
+/// between COSIGNED and sealed DELEGATED init; two COSIGNED fingerprints still
+/// compare a captured passphrase digest, whose change needs explicit settings.
 pub(crate) fn same_handover_settings(old: &str, new: &str) -> bool {
-    fn normalized(text: &str) -> Option<Map<String, Value>> {
-        let mut fields: Map<String, Value> = serde_json::from_str(text).ok()?;
+    let parse = |text: &str| serde_json::from_str::<Map<String, Value>>(text).ok();
+    let (Some(mut old), Some(mut new)) = (parse(old), parse(new)) else {
+        return false;
+    };
+    let delegated = old.contains_key("hostedSigningMode") || new.contains_key("hostedSigningMode");
+    for fields in [&mut old, &mut new] {
         fields.remove("hostedSigningMode");
-        fields.remove("passphrase");
-        Some(fields)
+        if delegated {
+            fields.remove("passphrase");
+        }
     }
-    matches!((normalized(old), normalized(new)), (Some(old), Some(new)) if old == new)
+    old == new
 }
 
 /// The top-level init fields (names only) on which two fingerprints differ.
@@ -4131,8 +4170,12 @@ pub mod testing {
         );
     }
 
+    pub fn identity_digest(user: &str, init: &InitPayload) -> Result<Option<String>, String> {
+        identity::digest(user, init)
+    }
+
     pub fn bind_identity(account: &mut Arc<Account>, init: &InitPayload) {
-        let identity = identity::digest(&account.user, init).unwrap();
+        let identity = identity::actor_digest(&account.user, init).unwrap();
         let account =
             Arc::get_mut(account).expect("identity is bound before sharing the test account");
         account.twap_owner = Arc::new(crate::twap_owner::Binding::new(
@@ -4321,7 +4364,7 @@ pub mod testing {
             init.fingerprint(),
             running,
         );
-        let remote = remote_account(
+        let remote = safe_cex_remote_signer::remote_account(
             link.clone(),
             &init.exchange_name,
             Some(init.account_name.clone()),
@@ -4894,7 +4937,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let new = InitPayload {
-            key: "synthetic-B".into(),
+            enable_spot_markets: Some(true),
             ..old.clone()
         };
         let stale = registry.obtain("u", &old, false, 7, None, Arc::new(|_| true));
@@ -5285,12 +5328,28 @@ pub(crate) mod tests {
         (account, inbox)
     }
 
+    pub(crate) fn held_account_for_init(
+        link: Option<Arc<SignerLink>>,
+        init: &InitPayload,
+    ) -> (
+        Arc<Account>,
+        mpsc::UnboundedReceiver<crate::algos::AlgoInput>,
+    ) {
+        let (mut account, inbox) = held_account_with(link, init.fingerprint());
+        testing::bind_identity(&mut account, init);
+        (account, inbox)
+    }
+
     /// `held_account_with` plus its real algo host, emitting as `build` wires it.
     pub(crate) fn held_account_running_algos(
         link: Arc<SignerLink>,
         fingerprint: String,
+        init: Option<&InitPayload>,
     ) -> Arc<Account> {
-        let (account, inbox) = held_account_with(Some(link.clone()), fingerprint);
+        let (mut account, inbox) = held_account_with(Some(link.clone()), fingerprint);
+        if let Some(init) = init {
+            testing::bind_identity(&mut account, init);
+        }
         run_algos(account, link, inbox)
     }
 
@@ -5340,6 +5399,7 @@ pub(crate) mod tests {
         registry: &Registry,
         link: Arc<SignerLink>,
         fingerprint: String,
+        init: Option<&InitPayload>,
     ) -> Arc<Account> {
         let running = Arc::new(crate::algos::Running::new(registry.algos_ended.clone()));
         let venue = HeldLoad {
@@ -5347,7 +5407,10 @@ pub(crate) mod tests {
             load_after_ms: Some(0.),
             ticker: true,
         };
-        let (account, inbox) = held_account_on(venue, Some(link.clone()), fingerprint, running);
+        let (mut account, inbox) = held_account_on(venue, Some(link.clone()), fingerprint, running);
+        if let Some(init) = init {
+            testing::bind_identity(&mut account, init);
+        }
         let account = run_algos(account, link, inbox);
         register(registry, &account);
         account
@@ -5971,15 +6034,12 @@ pub(crate) mod tests {
                 let init = InitPayload {
                     account_name: "acct".into(),
                     exchange_name: "bitget".into(),
+                    key: "synthetic-key".into(),
                     ..InitPayload::default()
                 };
                 let link = SignerLink::new(7, Arc::new(|_| true));
-                let (account, mut algos) = held_account_with(Some(link), init.fingerprint());
-                registry
-                    .accounts
-                    .lock()
-                    .unwrap()
-                    .insert(("u".into(), "acct".into()), account.clone());
+                let (account, mut algos) = held_account_for_init(Some(link), &init);
+                register(&registry, &account);
                 let again = registry
                     .obtain("u", &init, false, 8, None, Arc::new(|_| true))
                     .await
@@ -6003,15 +6063,12 @@ pub(crate) mod tests {
                 let init = InitPayload {
                     account_name: "acct".into(),
                     exchange_name: "bitget".into(),
+                    key: "synthetic-key".into(),
                     ..InitPayload::default()
                 };
                 let link = SignerLink::new(7, Arc::new(|_| true));
-                let (account, mut algos) = held_account_with(Some(link), init.fingerprint());
-                registry
-                    .accounts
-                    .lock()
-                    .unwrap()
-                    .insert(("u".into(), "acct".into()), account.clone());
+                let (account, mut algos) = held_account_for_init(Some(link), &init);
+                register(&registry, &account);
                 let other = InitPayload {
                     enable_spot_markets: Some(true),
                     ..init.clone()
@@ -6043,7 +6100,7 @@ pub(crate) mod tests {
                     .accounts
                     .lock()
                     .unwrap()
-                    .get(&("u".into(), "acct".into()))
+                    .get(&("u".into(), account.registry_name().to_owned()))
                     .cloned();
                 assert!(current.is_some_and(|current| Arc::ptr_eq(&current, &account)));
 
@@ -6055,7 +6112,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_fingerprint_compares_credentials_without_keeping_them() {
+    fn public_key_identity_and_captured_passphrase_settings_remain_separate() {
         let init = InitPayload {
             account_name: "a".into(),
             exchange_name: "okx".into(),
@@ -6075,13 +6132,18 @@ pub(crate) mod tests {
             differing_fields(&fingerprint, &rotated.fingerprint()),
             ["passphrase"]
         );
+        assert_eq!(
+            identity::digest("u", &init).unwrap(),
+            identity::digest("u", &rotated).unwrap()
+        );
         let rekeyed = InitPayload {
             key: "other".into(),
-            ..init
+            ..init.clone()
         };
-        assert_eq!(
-            differing_fields(&fingerprint, &rekeyed.fingerprint()),
-            ["key"]
+        assert!(differing_fields(&fingerprint, &rekeyed.fingerprint()).is_empty());
+        assert_ne!(
+            identity::digest("u", &init).unwrap(),
+            identity::digest("u", &rekeyed).unwrap()
         );
     }
 
@@ -6116,7 +6178,7 @@ pub(crate) mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let link = SignerLink::new(7, Arc::new(|_| true));
-                let account = held_account_running_algos(link, String::new());
+                let account = held_account_running_algos(link, String::new(), None);
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 let seen = Arc::new(Mutex::new(Vec::new()));
                 for id in [8, 9] {
@@ -6260,7 +6322,7 @@ pub(crate) mod tests {
     /// The browser's init frame, as ExchangeServerWorker sends it.
     fn init_frame(fields: &str) -> InitPayload {
         let frame = format!(
-            r#"{{"t":"init","d":{{"accountName":"a","exchangeName":"hyperliquid","key":"0xabc"{fields}}}}}"#
+            r#"{{"t":"init","d":{{"accountName":"a","exchangeName":"hyperliquid","key":"0x1111111111111111111111111111111111111111","hyperliquidSignerAddress":"0x2222222222222222222222222222222222222222"{fields}}}}}"#
         );
         match serde_json::from_str::<crate::envelope::Inbound>(&frame).unwrap() {
             crate::envelope::Inbound::Init(init) => *init,
@@ -6313,10 +6375,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_venue_fields_change_the_init_fingerprint() {
+    fn a_vault_selects_an_identity_separately_from_runtime_settings() {
         let main = init_frame("");
         let vault = init_frame(r#","vault":"0x3333333333333333333333333333333333333333""#);
-        assert_ne!(main.fingerprint(), vault.fingerprint());
+        assert_eq!(main.fingerprint(), vault.fingerprint());
+        assert_ne!(
+            identity::digest("u", &main).unwrap(),
+            identity::digest("u", &vault).unwrap()
+        );
     }
 
     const OKX_SUB_BROKER: &str = "9ab882ede824SUDE";
@@ -6477,10 +6543,6 @@ pub(crate) mod tests {
         // What the Bybit engine reads still tells them apart.
         for other in [
             InitPayload {
-                key: "k2".into(),
-                ..bybit.clone()
-            },
-            InitPayload {
                 enable_spot_markets: Some(true),
                 ..bybit.clone()
             },
@@ -6491,10 +6553,20 @@ pub(crate) mod tests {
         ] {
             assert_ne!(other.fingerprint(), bybit.fingerprint(), "{other:?}");
         }
+        let rekeyed = InitPayload {
+            key: "k2".into(),
+            ..bybit.clone()
+        };
+        assert_eq!(rekeyed.fingerprint(), bybit.fingerprint());
+        assert_ne!(
+            identity::digest("u", &rekeyed).unwrap(),
+            identity::digest("u", &bybit).unwrap()
+        );
         // On Hyperliquid the builder is part of the engine.
         let hyperliquid = InitPayload {
             exchange_name: "hyperliquid".into(),
-            key: "0xabc".into(),
+            key: format!("0x{}", "1".repeat(40)),
+            hyperliquid_signer_address: Some(format!("0x{}", "2".repeat(40))),
             ..bybit.clone()
         };
         assert_ne!(
@@ -6521,12 +6593,13 @@ pub(crate) mod tests {
                 let init = InitPayload {
                     account_name: "acct".into(),
                     exchange_name: "hyperliquid".into(),
-                    key: "0xabc".into(),
+                    key: format!("0x{}", "1".repeat(40)),
+                    hyperliquid_signer_address: Some(format!("0x{}", "2".repeat(40))),
                     hyperliquid_builder: builder(10.0),
                     ..InitPayload::default()
                 };
                 let link = SignerLink::new(7, Arc::new(|_| true));
-                let (account, mut algos) = held_account_with(Some(link), init.fingerprint());
+                let (account, mut algos) = held_account_for_init(Some(link), &init);
                 register(&registry, &account);
                 // A different effective builder is a settings change too.
                 let default_builder = InitPayload {
@@ -6587,11 +6660,12 @@ pub(crate) mod tests {
                 let init = InitPayload {
                     account_name: "acct".into(),
                     exchange_name: "hyperliquid".into(),
-                    key: "0xabc".into(),
+                    key: format!("0x{}", "1".repeat(40)),
+                    hyperliquid_signer_address: Some(format!("0x{}", "2".repeat(40))),
                     ..InitPayload::default()
                 };
                 let link = SignerLink::new(7, Arc::new(|_| true));
-                let (account, _algos) = held_account_with(Some(link), init.fingerprint());
+                let (account, _algos) = held_account_for_init(Some(link), &init);
                 register(&registry, &account);
                 let assigned = InitPayload {
                     hyperliquid_builder: Some(crate::envelope::HyperliquidBuilder {
@@ -7075,11 +7149,12 @@ mod apply_settings_tests {
                     let init = InitPayload {
                         account_name: "acct".into(),
                         exchange_name: "bitget".into(),
+                        key: "synthetic-key".into(),
                         ..Default::default()
                     };
-                    let (account, mut algos) = tests::held_account_with(
+                    let (account, mut algos) = tests::held_account_for_init(
                         Some(SignerLink::new(7, Arc::new(|_| true))),
-                        init.fingerprint(),
+                        &init,
                     );
                     testing::register(&registry, &account);
                     if parked {
