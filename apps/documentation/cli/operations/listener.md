@@ -145,13 +145,14 @@ All under `~/.tealstreet/`. Override the directory with the
 | ---------------------- | ----------------------------------------------------------------- | --------------------------------- |
 | `listener.json`        | `{ listenerId, createdAt }`                                       | no                                |
 | `pairing.json`         | `{ pairingSecret, createdAt }`                                    | **yes — owner-only (0600)**       |
-| `trusted-clients.json` | `{ clients: [{ clientId, label, origin, approvedAt }] }`          | owner-only (0600)                 |
+| `trusted-clients.json` | `{ clients: [{ clientId, label, origin, approvedAt, paired }] }`  | owner-only (0600)                 |
 | `hooks.json`           | `{ hooks: [{ id, name, secret, command, account?, createdAt }] }` | **yes — contains shared secrets** |
 
-Older files in your profile are tightened to 0600 at startup (not on
-Windows, which has no such file modes). A `pairing.json` that others
-can read and that the CLI cannot tighten (for example, one written by `sudo`)
-is replaced with a new secret, never used.
+Older `listener.json`, `trusted-clients.json` and `pairing.json` files in your
+profile are tightened to 0600 at startup (not on Windows, which has no such
+file modes). A `pairing.json` that others can read and that the CLI cannot
+tighten (for example, one written by `sudo`) is replaced with a new secret,
+never used.
 
 See [Config files](./config-files.md) for the full per-file map.
 

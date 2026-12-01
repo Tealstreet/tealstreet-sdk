@@ -40,12 +40,13 @@ client — it will trigger another approval prompt at the REPL.
 1. Web tab opens `ws://127.0.0.1:53219/ws` and sends
    `{ t: 'hello', clientId, label? }`.
 2. CLI looks `clientId` up in `~/.tealstreet/trusted-clients.json`.
-3. **Match found:** handshake continues, CLI replies `welcome`.
-4. **No match:** the REPL prints a prompt with the `label`, `origin`, and
-   first few chars of `clientId`, then blocks for operator input.
-5. **Approve:** the client is appended to `trusted-clients.json` and the
-   handshake completes. Subsequent connections from the same tab are
-   silent.
+3. **Paired match found:** handshake continues, CLI replies `welcome`.
+4. **No match, or an entry from before pairing:** the REPL prints a prompt
+   with the `label`, `origin`, and first few chars of `clientId`, then
+   blocks for operator input.
+5. **Approve:** the client is written to `trusted-clients.json` as
+   `paired` (replacing any earlier entry for it) and the handshake
+   completes. Subsequent connections from the same tab are silent.
 6. **Deny:** CLI replies `{ t: 'rejected' }` and closes the socket with
    code **4001**. Nothing is persisted.
 
@@ -66,7 +67,8 @@ close codes — is documented in
       "clientId": "4f3a1c8e-…",
       "label": "Work laptop — Chrome",
       "origin": "https://app.tealstreet.io",
-      "approvedAt": 1716045000000
+      "approvedAt": 1716045000000,
+      "paired": true
     }
   ]
 }

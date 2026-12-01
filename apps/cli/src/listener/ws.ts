@@ -230,7 +230,8 @@ export function buildWebSocketHandler({
             return;
           }
           if (!welcomeTrusted(ws, listenerId, parsed.challenge)) {
-            adapter.printError(`Approved client ${parsed.clientId.slice(0, 8)}… but could not welcome it; see the log.`);
+            const client = parsed.clientId.slice(0, 8);
+            adapter.printError(`Approved client ${client}… but could not welcome it (see the log).`);
             return;
           }
           onTrusted(ws);

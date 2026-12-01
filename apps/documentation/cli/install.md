@@ -152,7 +152,7 @@ From your shell, or as `login` inside the REPL:
 tealstreet login
 ```
 
-Your browser opens, you sign in, the CLI prints `Logged in as <email>`,
+Your browser opens, you sign in and click **Sign in the CLI**, the CLI prints `Logged in as <email>`,
 and writes the token to `~/.tealstreet/config.json`. `tealstreet logout` clears it, and
 `tealstreet whoami` (alias `auth`) shows the current user.
 
