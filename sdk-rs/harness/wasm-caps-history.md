@@ -2570,3 +2570,16 @@ its cap.
 
 Merged again with master after #3926, whose 18311168-byte combined cap is below
 this raise; the combined cap stays at 18317312.
+
+## 2026-12-01 — #3953 raises the OKX family cap
+
+At #3953 head `5d8c7068`, Rust SDK run 46719604556 fails `wasm family (okx)`
+(job 142902550935) and `replay measurement (okx)` (job 142902551625):
+`venue wasm 2289555 exceeds 2282496 bytes`. The growth is the TEAL-19
+entry-cancel TP/SL cascade: bracket link sealing, entry and leg read-backs
+and their diagnostics. This rule-17 raise applies `nextWasmCap` to that
+logged size. Every other family and the combined cap keep theirs.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| okx | 2289555 | 2282496 | 2299904 |
