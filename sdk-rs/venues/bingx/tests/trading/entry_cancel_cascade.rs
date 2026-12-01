@@ -63,13 +63,23 @@ fn a_single_lot_bracket_links_both_legs_to_its_entry() {
         .unwrap()
         .to_owned();
     assert_eq!(entry.len(), 38, "{entry}");
-    assert!(entry.starts_with("tslk") && entry.ends_with("eb"), "{entry}");
-    assert!(entry[4..36].bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    assert!(
+        entry.starts_with("tslk") && entry.ends_with("eb"),
+        "{entry}"
+    );
+    assert!(
+        entry[4..36]
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    );
     let stem = &entry[..36];
     h.reply(r#"{"code":0,"data":{"orderId":1}}"#);
     for (id, mark) in [(2, 's'), (3, 't')] {
         assert!(h.body().contains("\"type\":\"TRIGGER_MARKET\""));
-        assert!(h.body().contains(&format!("\"clientOrderId\":\"{stem}{mark}\"")));
+        assert!(
+            h.body()
+                .contains(&format!("\"clientOrderId\":\"{stem}{mark}\""))
+        );
         h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{id}}}}}"#));
     }
     assert_eq!(h.done[0].as_ref().unwrap(), "[\"1\",\"2\",\"3\"]");
@@ -122,7 +132,11 @@ fn cancelling_an_unfilled_linked_entry_cancels_both_legs_in_the_same_command() {
     h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
     for (mark, id) in [('s', 701), ('t', 702)] {
         assert_eq!(h.requests[0].method, safe_cex_engine::Method::Get);
-        assert!(url(&h).contains(&format!("clientOrderId={STEM}{mark}")), "{}", url(&h));
+        assert!(
+            url(&h).contains(&format!("clientOrderId={STEM}{mark}")),
+            "{}",
+            url(&h)
+        );
         h.reply(&order_reply(&leg_row(mark, id, "SELL", "NEW")));
         assert_eq!(h.requests[0].method, safe_cex_engine::Method::Delete);
         assert!(url(&h).contains(&format!("orderId={id}")), "{}", url(&h));
@@ -164,7 +178,11 @@ fn an_entry_already_gone_is_read_back_before_its_legs() {
     let mut row = entry_row("CANCELLED", "0.0000", SETTLED);
     row = row.replace(&format!("{STEM}eb"), &format!("{STEM}es"));
     h.reply(&order_reply(&row));
-    assert!(url(&h).contains(&format!("clientOrderId={STEM}s")), "{}", url(&h));
+    assert!(
+        url(&h).contains(&format!("clientOrderId={STEM}s")),
+        "{}",
+        url(&h)
+    );
     h.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
     h.reply(&leg_cancelled(701));
     assert!(h.requests.is_empty());
@@ -174,7 +192,9 @@ fn an_entry_already_gone_is_read_back_before_its_legs() {
     let mut h = harness(vec![linked('s')]);
     cancel(&mut h, &[ENTRY]);
     h.reply(r#"{"code":80016,"msg":"order does not exist"}"#);
-    h.reply(&order_reply(&entry_row("FILLED", "1.0000", SETTLED)));
+    h.reply(&order_reply(
+        &entry_row("FILLED", "1.0000", SETTLED).replace("eb\"", "es\""),
+    ));
     assert!(h.requests.is_empty());
     assert!(h.done[0].is_ok(), "{:?}", h.done);
 }
@@ -196,7 +216,7 @@ fn a_refused_leg_cancel_ends_visibly_and_names_that_leg() {
     );
     assert!(message.contains("may still be open"), "{message}");
     assert!(message.contains("101290"), "{message}");
-    assert!(!message.contains("stop-loss"), "{message}");
+    assert!(!message.contains("stop-loss 701"), "{message}");
 }
 
 #[test]
@@ -233,7 +253,7 @@ fn a_lost_leg_cancel_stays_unknown_and_names_that_leg() {
     assert!(
         error
             .message
-            .contains(&format!("stop-loss of cancelled entry {ENTRY}")),
+            .contains(&format!("stop-loss 701 of cancelled entry {ENTRY}")),
         "{}",
         error.message
     );
@@ -312,4 +332,35 @@ fn an_unlinked_entry_is_cancelled_alone() {
     h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
     assert!(h.requests.is_empty());
     assert!(h.done[0].is_ok(), "{:?}", h.done);
+}
+
+#[test]
+fn a_hedge_mode_leg_closes_through_the_entry_position_side() {
+    let hedged = |side: &str| {
+        leg_row('s', 701, "SELL", "NEW")
+            .replace(
+                "\"positionSide\":\"BOTH\"",
+                &format!("\"positionSide\":\"{side}\""),
+            )
+            .replace("\"reduceOnly\":true", "\"reduceOnly\":false")
+    };
+    let mut h = harness(vec![linked('s')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
+    ));
+    h.reply(&order_reply(&hedged("LONG")));
+    assert!(url(&h).contains("orderId=701"), "{}", url(&h));
+    h.reply(&leg_cancelled(701));
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+
+    // A SHORT sell opens a position: it is not this long entry's leg.
+    let mut h = harness(vec![linked('s')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
+    ));
+    h.reply(&order_reply(&hedged("SHORT")));
+    assert!(h.requests.is_empty());
+    assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
 }

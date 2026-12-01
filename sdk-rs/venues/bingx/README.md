@@ -104,6 +104,73 @@ of the entry lots (`bingx.exchange.ts:1567-1595`). Failure text counts accepted
 entry lots from the journal: accepted children never confirm a refused entry,
 and an accepted subset is described as a partially placed entry.
 
+## Entry-cancel TP/SL cascade (TEAL-179)
+
+Attached SL and TP are standalone TRIGGER_MARKET orders, so cancelling only the
+entry used to leave them live. Under TEAL-19 option c, cancelling an entry that has
+not filled at all also cancels its legs; a partly filled entry keeps them
+unchanged. The design follows OKX's (`../okx/README.md`, "Entry-cancel TP/SL
+cascade").
+
+**The link.** A single-lot bracket shares one client ID stem: `tslk` and 32
+lowercase hex characters. The entry's `clientOrderId` adds `e` and a mark naming
+the legs it was placed with (`b` both, `s` stop-loss, `t` take-profit); each leg's
+adds `s` or `t`. Generated plain IDs are 24 characters, so none has this shape,
+and a caller client ID starting with `tslk` is refused before any write.
+
+**The cascade.** Only `CancelOrders` cascades; cancel-all already cancels every
+order on the symbol, and price moves never do. When the command covers a linked
+entry with no fill in the store, it runs as one serial Plan instead of independent
+calls, and its preflight carries a read role. After each linked entry's cancel:
+
+1. The cancel reply proves it when its row has the entry's ID, `CANCELLED` (or
+   `EXPIRED`) and `executedQty` 0. A row with a fill above 0 ends the cascade:
+   the legs stay.
+2. An already-gone entry (80016, 109421) or a reply without that row is read back
+   (`GET /openApi/swap/v2/trade/order?orderId`) and decided the same way.
+3. Each leg the entry names is read by its linked `clientOrderId`. It is cancelled
+   only if BingX reports it NEW, PENDING, WORKING or PARTIALLY_FILLED, with the
+   exact linked ID, the entry's contract, TRIGGER_MARKET, the opposite side, and
+   either `reduceOnly` or the entry's hedge position side, and this command does
+   not already cancel it.
+
+Legs come from BingX, not the store, so a cancel from any client (web,
+mobile/hosted, CLI) finds them, including before the stream delivers their rows.
+Hosted bracket submits carry no caller ID (`trigger_refuses_caller_id`), so they
+link too.
+
+Nothing is left open silently. Each of these ends the command naming the entry
+or leg that "may still be open":
+- a refused leg cancel, naming the leg's order ID and BingX's reply;
+- an entry not proven cancelled unfilled, or a failed read-back;
+- a named leg BingX has no record of on an entry younger than its bound, since its
+  placement may still be in flight. The bound is `20 s × legs + 5 s + 30 s`: each
+  leg write follows its entry directly with one 20 s attempt, BingX refuses a
+  request signed more than 5 s earlier, and 30 s covers the signing clock's offset.
+  The age is the entry row's `updateTime − time`, both BingX's clock. On an older
+  entry the leg was never placed;
+- a leg row that fails the checks above, or in an unknown state;
+- a lost read, or a lost or engine-sealed leg cancel, which keeps its Unknown
+  outcome.
+
+Every terminal also names earlier unresolved legs and every cascade call left
+unsent. Past about 3.5 KB of detail it lists the linked entries instead, ending
+in "and N more". The cascade's reads and leg cancels add no `elements` rows.
+
+Entries placed before this change, split entries (above the market's maximum
+quantity) and entries whose price was moved with `cancelReplace` (the replacement
+gets a new plain ID) have no link and keep today's behaviour.
+
+**Residual.** A plain order whose caller ID was crafted in the link shape before
+this change reads as linked. If software outside this SDK also placed a reduce-only
+TRIGGER_MARKET order on the opposite side with that exact linked leg ID, it would
+be cancelled. This SDK never gives legs caller IDs.
+
+**Live check: not yet run.** No team BingX key is available (KYB pending), so this
+ships on fixture tests built from BingX's published Cancel Order and Query Order
+replies (`tests/trading/entry_cancel_cascade.rs`). A live rerun, with a control on
+the unchanged build first, is tracked on TEAL-179.
+
 Prepared native writes use the shared `WritePlan` journal. Failures expose an
 ordered `elements` array covering each placed, refused, unknown and unsent lot
 or child, with exact client/native identities. Accepted cancellation, amendment

@@ -1,0 +1,595 @@
+//! Entry-cancel TP/SL cascade (TEAL-19 option c, TEAL-179). BingX places attached
+//! legs as standalone TRIGGER_MARKET orders, so a single-lot bracket shares one
+//! client ID stem and cancelling its unfilled entry cancels them in the same command.
+use super::*;
+
+/// Every link starts here. Generated plain IDs are 24 characters and caller IDs
+/// starting with it are refused, so only bracket links carry its full shape.
+pub(super) const LINK_PREFIX: &str = "tslk";
+/// `tslk` and 32 lowercase hex digits.
+const STEM_LEN: usize = 36;
+/// Each leg write has one 20 s attempt and follows its entry directly (`format`).
+const LEG_WRITE_MS: f64 = 20_000.0;
+/// BingX refuses a request signed more than 5 s before it arrives.
+const RECV_WINDOW_MS: f64 = 5_000.0;
+/// Margin for the signing clock's offset from BingX's.
+const CLOCK_MARGIN_MS: f64 = 30_000.0;
+/// Terminal text is budgeted (about 4 KB); past this the entries are listed instead.
+const NOTE_BUDGET: usize = 3_500;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Link {
+    /// A linked entry's own cancel or read-back.
+    Entry(usize),
+    /// One leg's read by its linked client ID, or its cancel.
+    Leg(usize, OrderType),
+}
+
+/// A new bracket's stem; the entry appends `e` and its mark, each leg its own mark.
+pub(super) fn bracket_stem(cx: &Cx<'_, Pending>) -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    cx.fill_entropy(&mut bytes)?;
+    let mut stem = String::from(LINK_PREFIX);
+    for byte in bytes {
+        stem.push_str(&format!("{byte:02x}"));
+    }
+    Ok(stem)
+}
+/// The entry's last character names the legs it was placed with.
+pub(super) fn entry_id(stem: &str, legs: &[OrderType]) -> String {
+    let mark = match legs {
+        [OrderType::StopLoss] => 's',
+        [OrderType::TakeProfit] => 't',
+        _ => 'b',
+    };
+    format!("{stem}e{mark}")
+}
+pub(super) fn leg_id(stem: &str, kind: OrderType) -> String {
+    format!(
+        "{stem}{}",
+        if kind == OrderType::StopLoss {
+            's'
+        } else {
+            't'
+        }
+    )
+}
+fn leg_name(kind: OrderType) -> &'static str {
+    if kind == OrderType::StopLoss {
+        "stop-loss"
+    } else {
+        "take-profit"
+    }
+}
+pub(super) fn reserved(id: &str) -> bool {
+    id.starts_with(LINK_PREFIX)
+}
+/// A linked entry's stem and the legs it names.
+fn entry_link(client: Option<&str>) -> Option<(&str, &'static [OrderType])> {
+    let id = client.filter(|id| id.len() == STEM_LEN + 2 && reserved(id))?;
+    if !id.as_bytes()[LINK_PREFIX.len()..STEM_LEN]
+        .iter()
+        .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        || id.as_bytes()[STEM_LEN] != b'e'
+    {
+        return None;
+    }
+    let legs: &'static [OrderType] = match id.as_bytes()[STEM_LEN + 1] {
+        b's' => &[OrderType::StopLoss],
+        b't' => &[OrderType::TakeProfit],
+        b'b' => &[OrderType::StopLoss, OrderType::TakeProfit],
+        _ => return None,
+    };
+    Some((&id[..STEM_LEN], legs))
+}
+fn linked_entry(order: &Order) -> Option<(&str, &'static [OrderType])> {
+    (matches!(order.kind, OrderType::Limit | OrderType::Market) && order.filled == 0.0)
+        .then(|| entry_link(order.client_order_id.as_deref()))
+        .flatten()
+}
+/// Decided before admission: a cascade's reads need the preflight's read role.
+pub(super) fn any_linked(store: &safe_cex_engine::Store, ids: &[String]) -> bool {
+    ids.iter()
+        .any(|id| store.order(id).is_some_and(|o| linked_entry(o).is_some()))
+}
+
+#[derive(PartialEq)]
+enum State {
+    /// Its cancel is queued or in flight.
+    Cancelling,
+    /// Its read-back is queued or in flight.
+    Reading,
+    /// Resolved: legs owed, or nothing more to do.
+    Settled,
+}
+struct Linked {
+    id: String,
+    symbol: String,
+    market: String,
+    stem: String,
+    legs: &'static [OrderType],
+    /// The entry's native side; its legs close it from the other side.
+    side: &'static str,
+    sent: bool,
+    state: State,
+    /// Past the window in which a leg placement could still land.
+    settled: bool,
+    /// Legs whose read or cancel is outstanding, with their native ID once read.
+    owed: Vec<(OrderType, Option<String>)>,
+}
+impl Linked {
+    fn unconfirmed(&self, reason: &str) -> String {
+        format!(
+            "BingX couldn’t confirm entry {} was cancelled unfilled ({reason}), so its stop-loss or take-profit may still be open. Cancel them if you no longer want them",
+            self.id
+        )
+    }
+    fn leg(&self, kind: OrderType, id: Option<&str>) -> String {
+        match id {
+            Some(id) => format!("{} {id} of cancelled entry {}", leg_name(kind), self.id),
+            None => format!("{} of cancelled entry {}", leg_name(kind), self.id),
+        }
+    }
+    fn leg_unknown(&self, kind: OrderType, id: Option<&str>, reason: &str) -> String {
+        format!(
+            "The {} may still be open ({reason}). Check your open orders and cancel it if it’s still there",
+            self.leg(kind, id)
+        )
+    }
+    fn settle_leg(&mut self, kind: OrderType) {
+        self.owed.retain(|(owed, _)| *owed != kind);
+    }
+    fn hedge_side(&self) -> &'static str {
+        if self.side == "BUY" { "LONG" } else { "SHORT" }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Cascade {
+    entries: Vec<Linked>,
+    /// Native IDs this command cancels anyway.
+    cancelling: Vec<String>,
+    notes: Vec<String>,
+}
+
+/// Links each unfilled linked entry's cancel to its legs. The command then runs
+/// as one serial Plan, so the cascade's reads and cancels can follow each entry.
+pub(super) fn attach(cx: &Cx<'_, Pending>, job: &mut Job, ids: &[String]) {
+    let mut cascade = Cascade {
+        cancelling: ids.to_vec(),
+        ..Cascade::default()
+    };
+    for step in &mut job.steps {
+        let Call::Cancel { ids, link, .. } = &mut step.call else {
+            continue;
+        };
+        let Some(order) = ids.first().and_then(|id| cx.store.order(id)) else {
+            continue;
+        };
+        let (Some((stem, legs)), Some(market)) =
+            (linked_entry(order), cx.store.market(&order.symbol))
+        else {
+            continue;
+        };
+        if cascade.entries.iter().any(|e| e.id == order.id) {
+            continue;
+        }
+        *link = Some(Link::Entry(cascade.entries.len()));
+        cascade.entries.push(Linked {
+            id: order.id.clone(),
+            symbol: order.symbol.clone(),
+            market: market.id.clone(),
+            stem: stem.to_owned(),
+            legs,
+            side: side(order.side),
+            sent: false,
+            state: State::Cancelling,
+            settled: false,
+            owed: Vec::new(),
+        });
+    }
+    if !cascade.entries.is_empty() {
+        job.continue_on_error = false;
+        job.continue_after_refusal = true;
+        job.cascade = Some(cascade);
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Flag<'a> {
+    Bool(bool),
+    Text(#[serde(borrow)] Cow<'a, str>),
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Row<'a> {
+    #[serde(default, borrow)]
+    order_id: Option<Id<'a>>,
+    #[serde(default, borrow)]
+    symbol: Cow<'a, str>,
+    #[serde(default, borrow)]
+    side: Cow<'a, str>,
+    #[serde(default, borrow)]
+    position_side: Cow<'a, str>,
+    #[serde(default, borrow, rename = "type")]
+    kind: Cow<'a, str>,
+    #[serde(default, borrow)]
+    status: Cow<'a, str>,
+    #[serde(default, borrow)]
+    executed_qty: Option<Number<'a>>,
+    #[serde(default, borrow)]
+    client_order_id: Cow<'a, str>,
+    #[serde(default, borrow)]
+    reduce_only: Option<Flag<'a>>,
+    #[serde(default, borrow)]
+    time: Option<Number<'a>>,
+    #[serde(default, borrow)]
+    update_time: Option<Number<'a>>,
+}
+impl Row<'_> {
+    fn id(&self) -> String {
+        self.order_id.as_ref().map(Id::text).unwrap_or_default()
+    }
+    fn filled(&self) -> Option<f64> {
+        self.executed_qty
+            .as_ref()
+            .map(Number::value)
+            .filter(|n| n.is_finite() && *n >= 0.0)
+    }
+    fn cancelled(&self) -> bool {
+        matches!(self.status.as_ref(), "CANCELED" | "CANCELLED" | "EXPIRED")
+    }
+    fn reduce_only(&self) -> bool {
+        match &self.reduce_only {
+            Some(Flag::Bool(value)) => *value,
+            Some(Flag::Text(text)) => text.eq_ignore_ascii_case("true"),
+            None => false,
+        }
+    }
+    /// Both times are BingX's own clock, so no client clock enters the age.
+    fn settled(&self, legs: usize) -> bool {
+        let window = legs as f64 * LEG_WRITE_MS + RECV_WINDOW_MS + CLOCK_MARGIN_MS;
+        match (&self.time, &self.update_time) {
+            (Some(created), Some(updated)) => updated.value() - created.value() > window,
+            _ => false,
+        }
+    }
+}
+#[derive(Deserialize)]
+struct Reply<'a> {
+    code: i64,
+    #[serde(default, borrow)]
+    msg: Cow<'a, str>,
+    #[serde(default, borrow)]
+    data: Option<&'a serde_json::value::RawValue>,
+}
+#[derive(Deserialize)]
+struct Nested<'a> {
+    #[serde(borrow)]
+    order: Row<'a>,
+}
+/// The order row of a cancel or query reply: `data.order`, or `data` itself.
+fn row(data: Option<&serde_json::value::RawValue>) -> Option<Row<'_>> {
+    let data = data?.get();
+    serde_json::from_str::<Nested<'_>>(data)
+        .map(|nested| nested.order)
+        .or_else(|_| serde_json::from_str::<Row<'_>>(data))
+        .ok()
+        .filter(|row| row.order_id.is_some())
+}
+fn reply(status: u16, body: &str) -> Result<Reply<'_>, String> {
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}"));
+    }
+    serde_json::from_str::<Reply<'_>>(body).map_err(|_| "unreadable reply".to_owned())
+}
+fn absent(reply: &Reply<'_>) -> bool {
+    reply.code == 80016 || context::missing_order(reply.code, &reply.msg)
+}
+fn read_step(entry: &Linked, link: Link) -> Step {
+    let params = Params::new().str("symbol", &entry.market);
+    let params = match link {
+        Link::Entry(_) => params.str("orderId", &entry.id),
+        Link::Leg(_, kind) => params.str("clientOrderId", &leg_id(&entry.stem, kind)),
+    };
+    Step {
+        receipts: Vec::new(),
+        method: Method::Get,
+        path: ORDER,
+        params,
+        call: Call::Read { link },
+        role: None,
+    }
+}
+
+impl Cascade {
+    pub(super) fn sent(&mut self, link: Link) {
+        if let Link::Entry(index) = link {
+            self.entries[index].sent = true;
+        }
+    }
+
+    /// A cancel that never left: the entry stays open, or the leg does, by name.
+    pub(super) fn not_sent(&mut self, link: Link, reason: &str) {
+        match link {
+            Link::Entry(index) => self.entries[index].state = State::Settled,
+            Link::Leg(index, kind) => {
+                let entry = &mut self.entries[index];
+                let id = entry
+                    .owed
+                    .iter()
+                    .find(|(owed, _)| *owed == kind)
+                    .and_then(|(_, id)| id.clone());
+                let note = entry.leg_unknown(kind, id.as_deref(), reason);
+                entry.settle_leg(kind);
+                self.notes.push(note);
+            }
+        }
+    }
+
+    /// Decides from the entry's proven row: only a cancel with zero fill reads its legs.
+    fn decide(&mut self, index: usize, row: &Row<'_>, steps: &mut Vec<Step>) -> Result<(), String> {
+        let entry = &mut self.entries[index];
+        entry.state = State::Settled;
+        if row.id() != entry.id {
+            return Err("BingX answered for another order".into());
+        }
+        if !row.client_order_id.is_empty()
+            && row.client_order_id != entry_id(&entry.stem, entry.legs)
+        {
+            return Err("its client ID doesn’t match".into());
+        }
+        let filled = row.filled().ok_or("its fill is unreadable")?;
+        if filled > 0.0 {
+            // A partly filled entry keeps its legs unchanged.
+            return Ok(());
+        }
+        if !row.cancelled() {
+            return Err(format!("its status is {}", row.status));
+        }
+        entry.settled = row.settled(entry.legs.len());
+        for &kind in entry.legs {
+            entry.owed.push((kind, None));
+            steps.push(read_step(entry, Link::Leg(index, kind)));
+        }
+        Ok(())
+    }
+
+    /// After a linked entry's cancel: its own reply proves zero fill, or it is read back.
+    pub(super) fn after_entry_cancel(
+        &mut self,
+        index: usize,
+        body: &str,
+        result: &Result<Vec<String>, VenueError>,
+    ) -> Vec<Step> {
+        let mut steps = Vec::new();
+        match result {
+            Ok(_) => {
+                let parsed = serde_json::from_str::<Reply<'_>>(body).ok();
+                // Proof is the entry's row, terminal or partly filled, with a readable fill.
+                let proof = parsed
+                    .as_ref()
+                    .and_then(|reply| row(reply.data))
+                    .filter(|row| {
+                        row.id() == self.entries[index].id
+                            && row
+                                .filled()
+                                .is_some_and(|filled| filled > 0.0 || row.cancelled())
+                    });
+                match proof {
+                    Some(row) => {
+                        if let Err(reason) = self.decide(index, &row, &mut steps) {
+                            let note = self.entries[index].unconfirmed(&reason);
+                            self.notes.push(note);
+                        }
+                    }
+                    // Already gone, or a reply without its row: what happened decides.
+                    None => {
+                        let entry = &mut self.entries[index];
+                        entry.state = State::Reading;
+                        steps.push(read_step(entry, Link::Entry(index)));
+                    }
+                }
+            }
+            // A refused cancel left the entry open; an unknown one is named at the end.
+            Err(error) if error.outcome != Some(Outcome::Unknown) => {
+                self.entries[index].state = State::Settled;
+            }
+            Err(_) => {}
+        }
+        steps
+    }
+
+    /// After a leg's cancel. A refusal names the leg; an unknown one stays owed.
+    pub(super) fn after_leg_cancel(
+        &mut self,
+        index: usize,
+        kind: OrderType,
+        result: &Result<Vec<String>, VenueError>,
+    ) {
+        let entry = &mut self.entries[index];
+        match result {
+            Ok(_) => entry.settle_leg(kind),
+            Err(error) if error.outcome != Some(Outcome::Unknown) => {
+                let id = entry
+                    .owed
+                    .iter()
+                    .find(|(owed, _)| *owed == kind)
+                    .and_then(|(_, id)| id.clone());
+                let note = format!(
+                    "The {} may still be open: {}",
+                    entry.leg(kind, id.as_deref()),
+                    error.message
+                );
+                entry.settle_leg(kind);
+                self.notes.push(note);
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// A cascade read's reply: the entry's own row, or one leg's.
+    pub(super) fn after_read(&mut self, link: Link, status: u16, body: &str) -> Vec<Step> {
+        let mut steps = Vec::new();
+        let parsed = reply(status, body);
+        match link {
+            Link::Entry(index) => {
+                let decided = parsed.and_then(|reply| {
+                    if reply.code != 0 {
+                        return Err(format!("BingX {}: {}", reply.code, reply.msg));
+                    }
+                    row(reply.data).ok_or_else(|| "unreadable order row".to_owned())
+                });
+                let decided = decided.and_then(|row| self.decide(index, &row, &mut steps));
+                self.entries[index].state = State::Settled;
+                if let Err(reason) = decided {
+                    let note = self.entries[index].unconfirmed(&reason);
+                    self.notes.push(note);
+                }
+            }
+            Link::Leg(index, kind) => {
+                let entry = &self.entries[index];
+                let expected = leg_id(&entry.stem, kind);
+                let live = parsed.and_then(|reply| {
+                    if absent(&reply) {
+                        // The entry names this leg: on a recent entry its placement
+                        // may still be in flight; on an older one it was never placed.
+                        return if entry.settled {
+                            Ok(None)
+                        } else {
+                            Err("BingX has no record of it yet".to_owned())
+                        };
+                    }
+                    if reply.code != 0 {
+                        return Err(format!("BingX {}: {}", reply.code, reply.msg));
+                    }
+                    let row = row(reply.data).ok_or("unreadable order row")?;
+                    if row.id().is_empty()
+                        || row.client_order_id != expected
+                        || row.symbol.replace('-', "") != entry.market.replace('-', "")
+                        || row.kind != "TRIGGER_MARKET"
+                        || row.side.is_empty()
+                        || row.side == entry.side
+                        // Hedge mode closes through the entry's own position side instead.
+                        || !(row.reduce_only() || row.position_side == entry.hedge_side())
+                    {
+                        return Err("its row doesn’t match the entry".to_owned());
+                    }
+                    match row.status.as_ref() {
+                        "NEW" | "PENDING" | "WORKING" | "PARTIALLY_FILLED" => Ok(Some(row.id())),
+                        "FILLED" | "CANCELED" | "CANCELLED" | "EXPIRED" | "FAILED" => Ok(None),
+                        status => Err(format!("its status is {status}")),
+                    }
+                });
+                let entry = &mut self.entries[index];
+                match live {
+                    Ok(Some(id)) if !self.cancelling.contains(&id) => {
+                        if let Some(owed) = entry.owed.iter_mut().find(|(owed, _)| *owed == kind) {
+                            owed.1 = Some(id.clone());
+                        }
+                        steps.push(Step {
+                            receipts: Vec::new(),
+                            method: Method::Delete,
+                            path: ORDER,
+                            params: Params::new()
+                                .str("symbol", &entry.market)
+                                .str("orderId", &id),
+                            call: Call::Cancel {
+                                ids: vec![id],
+                                symbol: entry.symbol.clone(),
+                                absent_ok: true,
+                                link: Some(link),
+                            },
+                            role: None,
+                        });
+                    }
+                    // Gone, or this command's own cancel of it reports it.
+                    Ok(_) => entry.settle_leg(kind),
+                    Err(reason) => {
+                        let note = entry.leg_unknown(kind, None, &reason);
+                        entry.settle_leg(kind);
+                        self.notes.push(note);
+                    }
+                }
+            }
+        }
+        steps
+    }
+
+    /// Every unresolved leg, and every cascade call left unsent or unproven, by name.
+    fn pending(&self) -> Vec<String> {
+        let mut notes = self.notes.clone();
+        for entry in &self.entries {
+            match entry.state {
+                State::Cancelling if entry.sent => notes.push(entry.unconfirmed("not confirmed")),
+                State::Reading => notes.push(entry.unconfirmed("not checked")),
+                _ => {}
+            }
+            for (kind, id) in &entry.owed {
+                notes.push(entry.leg_unknown(*kind, id.as_deref(), "not confirmed"));
+            }
+        }
+        notes
+    }
+
+    /// The terminal detail, compacted to the entries when it would overflow.
+    pub(super) fn detail(&self) -> Option<String> {
+        let notes = self.pending();
+        if notes.is_empty() {
+            return None;
+        }
+        let detailed = notes.join(". ");
+        if detailed.len() <= NOTE_BUDGET {
+            return Some(detailed);
+        }
+        let mut text = "BingX couldn’t confirm every order this cancel covered was cancelled; \
+            stop-loss and take-profit orders may still be open. Check your open orders, \
+            including those of entries"
+            .to_owned();
+        let mut listed = 0;
+        for entry in &self.entries {
+            if text.len() + entry.id.len() + 24 > NOTE_BUDGET {
+                break;
+            }
+            text.push_str(if listed == 0 { " " } else { ", " });
+            text.push_str(&entry.id);
+            listed += 1;
+        }
+        if listed < self.entries.len() {
+            text.push_str(&format!(" and {} more", self.entries.len() - listed));
+        }
+        Some(text)
+    }
+
+    /// A command whose own calls all completed still fails while a leg is unresolved.
+    pub(super) fn refusal(&self) -> Option<VenueError> {
+        self.detail().map(|_| {
+            VenueError::new(
+                "BingX cancelled the entry, but not every stop-loss or take-profit placed with it",
+            )
+            .kind(ErrorKind::Rejected)
+            .outcome(Outcome::Rejected)
+        })
+    }
+}
+
+impl Job {
+    /// A cascade read is a Read call; a cascade's cancels keep their proven-refusal
+    /// resend, as when they ran as independent calls.
+    pub(super) fn next_call(&self) -> safe_cex_engine::request_context::plan::SerialCall {
+        use safe_cex_engine::request_context::{Operation, plan::SerialCall};
+        match self.steps.front().map(|step| &step.call) {
+            Some(Call::Read { .. }) => SerialCall {
+                operation: Operation::Read,
+                attempts: 1,
+                ..SERIAL
+            },
+            Some(Call::Cancel { .. }) if self.cascade.is_some() => SERIAL,
+            _ => SerialCall {
+                attempts: 1,
+                ..SERIAL
+            },
+        }
+    }
+}

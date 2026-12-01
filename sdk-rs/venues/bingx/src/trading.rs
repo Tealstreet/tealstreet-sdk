@@ -4,6 +4,8 @@
 use crate::Pending;
 #[path = "trading/band.rs"]
 mod band;
+#[path = "trading/cascade.rs"]
+mod cascade;
 #[path = "trading/context.rs"]
 mod context;
 #[path = "trading/diagnostics.rs"]
@@ -107,6 +109,12 @@ enum Call {
         ids: Vec<String>,
         symbol: String,
         absent_ok: bool,
+        /// Its part in an entry-cancel TP/SL cascade (TEAL-179).
+        link: Option<cascade::Link>,
+    },
+    /// A cascade read: the cancelled entry's own row, or one linked leg's.
+    Read {
+        link: cascade::Link,
     },
     Amend {
         id: String,
@@ -155,6 +163,8 @@ struct Job {
     cancelled: bool,
     // A failed bracket leaves the placed entry without the protection the user asked for.
     entry_with_brackets: Option<(String, usize)>,
+    /// Linked unfilled entries whose legs follow their cancellation (TEAL-179).
+    cascade: Option<cascade::Cascade>,
 }
 struct Run {
     job: Job,
@@ -164,6 +174,21 @@ struct Run {
     next: Option<Slot>,
     native_ids: Vec<String>,
     error: Option<VenueError>,
+}
+impl Run {
+    /// Every terminal names the legs a cascade left unresolved or unchecked.
+    fn failure(&self, error: VenueError) -> VenueError {
+        let mut error = self.writes.failure(error);
+        if let Some(detail) = self.job.cascade.as_ref().and_then(cascade::Cascade::detail) {
+            let stop = if error.message.ends_with('.') {
+                ""
+            } else {
+                "."
+            };
+            error.message = format!("{}{stop} {detail}", error.message);
+        }
+        error
+    }
 }
 /// Earlier writes that a later failure cannot roll back.
 fn partial_failure_note(run: &Run, request: &Request, may_be_live: bool) -> Option<String> {
@@ -564,12 +589,14 @@ impl Trading {
         ) {
             return false;
         }
-        let Some(entry) = Entry::begin(cx, credentials) else {
+        let cascades = matches!(&command, Command::CancelOrders { ids, .. }
+            if cascade::any_linked(cx.store, ids));
+        let Some(entry) = Entry::begin(cx, credentials, cascades) else {
             return true;
         };
         let (id, result) = match command {
             Command::PlaceOrders { command, orders } => (command, self.place(cx, &orders)),
-            Command::CancelOrders { command, ids } => (command, self.cancel(cx, &ids)),
+            Command::CancelOrders { command, ids } => (command, self.cancel_orders(cx, &ids)),
             Command::AmendOrder {
                 command,
                 id,
@@ -703,11 +730,20 @@ impl Trading {
                 .error
                 .clone()
                 .unwrap_or_else(|| unknown("BingX write failed"));
-            let error = run.writes.failure(error);
+            let error = run.failure(error);
             let _ = cx.fail_plan(&plan, error);
             return;
         }
         if let Some(step) = run.job.steps.pop_front() {
+            if let (
+                Call::Cancel {
+                    link: Some(link), ..
+                },
+                Some(cascade),
+            ) = (&step.call, run.job.cascade.as_mut())
+            {
+                cascade.sent(*link);
+            }
             let write = run.writes.begin(&step);
             let plan = run.plan.clone();
             let next = match run.next.take() {
@@ -721,7 +757,7 @@ impl Trading {
                 Err(error) => {
                     let error = error.venue_error().outcome(Outcome::NotSent);
                     run.writes.record_failure(write, &step.call, error.clone());
-                    let error = run.writes.failure(error);
+                    let error = run.failure(error);
                     let _ = cx.fail_plan(&plan, error);
                     return;
                 }
@@ -742,7 +778,7 @@ impl Trading {
                 Err(error) => {
                     let error = error.venue_error().outcome(Outcome::NotSent);
                     run.writes.record_failure(write, &step.call, error.clone());
-                    let error = run.writes.failure(error);
+                    let error = run.failure(error);
                     let _ = cx.fail_plan(&plan, error);
                     return;
                 }
@@ -760,7 +796,7 @@ impl Trading {
                 if let Err(error) = cx.store.metadata_write_started(command, scope) {
                     let error = error.outcome(Outcome::NotSent);
                     run.writes.record_failure(write, &step.call, error.clone());
-                    let error = run.writes.failure(error);
+                    let error = run.failure(error);
                     let _ = cx.fail_plan(&plan, error);
                     return;
                 }
@@ -804,8 +840,9 @@ impl Trading {
             );
         } else {
             let plan = run.plan.clone();
-            if let Some(error) = run.error.clone() {
-                let error = run.writes.failure(error);
+            let refusal = run.job.cascade.as_ref().and_then(cascade::Cascade::refusal);
+            if let Some(error) = run.error.clone().or(refusal) {
+                let error = run.failure(error);
                 let _ = cx.fail_plan(&plan, error);
                 return;
             }
@@ -826,7 +863,7 @@ impl Trading {
             let error = if let Some(run) = self.jobs.get_mut(&request.command) {
                 run.writes
                     .record_failure(request.write, &request.call, error.clone());
-                run.writes.failure(error)
+                run.failure(error)
             } else {
                 error
             };
@@ -874,6 +911,26 @@ impl Trading {
         else {
             return;
         };
+        // A lost cascade read writes nothing: the entry cancel already settled.
+        if matches!(request.call, Call::Read { .. }) {
+            let error = VenueError::new(format!(
+                "BingX’s follow-up check after the cancel failed: {}",
+                error.message
+            ));
+            let error = run.failure(error);
+            let _ = cx.fail_plan(&request.plan, error);
+            return;
+        }
+        if let (
+            Call::Cancel {
+                link: Some(link), ..
+            },
+            Some(cascade),
+            Some(Outcome::NotSent),
+        ) = (&request.call, run.job.cascade.as_mut(), error.outcome)
+        {
+            cascade.not_sent(*link, "its cancel wasn’t sent");
+        }
         // A transport loss arrives here too; only a call never sent is certainly not live.
         let note = partial_failure_note(run, &request, error.outcome != Some(Outcome::NotSent));
         let unclear = !matches!(error.outcome, Some(Outcome::NotSent | Outcome::Rejected));
@@ -900,10 +957,10 @@ impl Trading {
         {
             self.advance(cx, credentials, request.command);
         } else if let Some(note) = note {
-            let error = run.writes.failure(error);
+            let error = run.failure(error);
             let _ = cx.fail_plan_noted(&request.plan, error, &note);
         } else {
-            let error = run.writes.failure(error);
+            let error = run.failure(error);
             let _ = cx.fail_plan(&request.plan, error);
         }
     }
@@ -918,7 +975,7 @@ impl Trading {
         };
         run.writes
             .record_failure(request.write, &request.call, error.clone());
-        run.writes.failure(error)
+        run.failure(error)
     }
     pub fn on_failed(
         &mut self,
@@ -959,6 +1016,10 @@ impl Trading {
             .filter(|run| run.plan.owner() == request.plan.owner())
         {
             run.writes.evidence(proof);
+            // The engine seals this terminal itself: it still names the cascade's legs.
+            if let Some(detail) = run.job.cascade.as_ref().and_then(cascade::Cascade::detail) {
+                proof.note(&detail);
+            }
         }
     }
 
@@ -973,6 +1034,9 @@ impl Trading {
         self.settle_retired(cx);
         if !request.validate(cx) {
             return;
+        }
+        if let Call::Read { link } = request.call {
+            return self.cascade_read(cx, credentials, request, link, response);
         }
         let envelope = parse_envelope(response.body);
         let data = envelope.as_ref().ok().and_then(|e| e.data.as_ref());
@@ -1333,8 +1397,31 @@ impl Trading {
         let uncertain = result
             .as_ref()
             .is_err_and(|error| error.outcome == Some(Outcome::Unknown));
+        let mut leg_refused = false;
+        if let (
+            Call::Cancel {
+                link: Some(link), ..
+            },
+            Some(cascade),
+        ) = (&request.call, run.job.cascade.as_mut())
+        {
+            match *link {
+                cascade::Link::Entry(index) => {
+                    let follow = cascade.after_entry_cancel(index, response.body, &result);
+                    for (offset, step) in follow.into_iter().enumerate() {
+                        run.job.steps.insert(offset, step);
+                    }
+                }
+                cascade::Link::Leg(index, kind) => {
+                    cascade.after_leg_cancel(index, kind, &result);
+                    // A refused leg cancel is named in the cascade's terminal detail.
+                    leg_refused = result.is_err() && !uncertain;
+                }
+            }
+        }
         match result {
             Ok(ids) => run.native_ids.extend(ids),
+            Err(_) if leg_refused => {}
             Err(error) => {
                 let error = if run.job.cancelled {
                     run.job.protection_error(error)
@@ -1351,12 +1438,20 @@ impl Trading {
         }
         // An ordered write continues only from this call's accepted DATA.
         if uncertain {
-            let error = run
-                .writes
-                .failure(run.error.clone().unwrap_or_else(|| unknown(UNKNOWN_WORDS)));
+            let error = run.failure(run.error.clone().unwrap_or_else(|| unknown(UNKNOWN_WORDS)));
             let _ = cx.fail_plan(&request.plan, error);
             return;
         }
+        if Self::settle_call(cx, run, &request).is_err() {
+            let error = run.failure(unknown("BingX write settlement refused"));
+            let _ = cx.fail_plan(&request.plan, error);
+            return;
+        }
+        self.advance(cx, credentials, request.command);
+    }
+
+    /// Continue a serial Plan with its next call, or finish this one.
+    fn settle_call(cx: &mut Cx<'_, Pending>, run: &mut Run, request: &Request) -> Result<(), ()> {
         let settled = if !run.job.continue_on_error
             && (run.error.is_none() || run.job.continue_after_refusal)
             && !run.job.steps.is_empty()
@@ -1365,19 +1460,40 @@ impl Trading {
                 &request.plan,
                 &request.slot,
                 &request.context,
-                safe_cex_engine::request_context::plan::SerialCall {
-                    attempts: 1,
-                    ..SERIAL
-                },
+                run.job.next_call(),
             )
             .map(|slot| run.next = Some(slot))
         } else {
             cx.finish_plan_call(&request.plan, &request.slot, &request.context)
         };
-        if settled.is_err() {
-            let error = run
-                .writes
-                .failure(unknown("BingX write settlement refused"));
+        settled.map_err(|_| ())
+    }
+
+    /// A cascade read writes nothing: it only decides which legs follow (TEAL-179).
+    fn cascade_read(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        credentials: Option<&Credentials>,
+        request: Request,
+        link: cascade::Link,
+        response: Response<'_>,
+    ) {
+        let Some(run) = self
+            .jobs
+            .get_mut(&request.command)
+            .filter(|run| run.plan.owner() == request.plan.owner())
+        else {
+            let _ = cx.finish_plan_call(&request.plan, &request.slot, &request.context);
+            return;
+        };
+        if let Some(cascade) = run.job.cascade.as_mut() {
+            let follow = cascade.after_read(link, response.status, response.body);
+            for (offset, step) in follow.into_iter().enumerate() {
+                run.job.steps.insert(offset, step);
+            }
+        }
+        if Self::settle_call(cx, run, &request).is_err() {
+            let error = run.failure(VenueError::new("BingX follow-up settlement refused"));
             let _ = cx.fail_plan(&request.plan, error);
             return;
         }
@@ -1397,6 +1513,13 @@ impl Trading {
         let mut seen = HashSet::new();
         for o in orders {
             if let Some(id) = &o.client_order_id {
+                // A caller ID shaped as a bracket link would cascade to foreign legs.
+                if cascade::reserved(id) {
+                    return Err(format!(
+                        "BingX client order ids starting with {} are reserved",
+                        cascade::LINK_PREFIX
+                    ));
+                }
                 if !(1..=40).contains(&id.chars().count()) || id.chars().any(|c| c.is_uppercase()) {
                     return Err(
                         "BingX client order id requires 1–40 characters with no uppercase letters"
@@ -1597,14 +1720,29 @@ impl Trading {
         if o.client_order_id.is_some() && lots.len() != 1 {
             return Err("Client order id requires exactly one native order".into());
         }
+        // A single-lot entry shares its client ID stem with its legs, so its
+        // cancel can find them from any client (TEAL-179). Split entries stay unlinked.
+        let legs: Vec<_> = [
+            (OrderType::StopLoss, o.stop_loss),
+            (OrderType::TakeProfit, o.take_profit),
+        ]
+        .into_iter()
+        .filter_map(|(kind, trigger)| trigger.map(|_| kind))
+        .collect();
+        let stem = (!legs.is_empty()
+            && lots.len() == 1
+            && matches!(o.kind, OrderType::Limit | OrderType::Market))
+        .then(|| cascade::bracket_stem(cx))
+        .transpose()?;
         let mut out = Vec::new();
         for &lot in &lots {
             let mut p = params.clone().num("quantity", lot);
             let mut receipts = Vec::new();
             if matches!(o.kind, OrderType::Limit | OrderType::Market) {
-                let id = match &o.client_order_id {
-                    Some(id) => id.clone(),
-                    None => generated_id(cx)?,
+                let id = match (&o.client_order_id, &stem) {
+                    (Some(id), _) => id.clone(),
+                    (None, Some(stem)) => cascade::entry_id(stem, &legs),
+                    (None, None) => generated_id(cx)?,
                 };
                 p = p.str("clientOrderId", &id);
                 receipts.push(OrderIdentityReceipt {
@@ -1653,7 +1791,19 @@ impl Trading {
             if !cx.store.hedged() {
                 bracket = bracket.boolean("reduceOnly", true);
             }
-            let mut leg = place_step(bracket.num("quantity", amount));
+            let mut bracket = bracket.num("quantity", amount);
+            let mut receipts = Vec::new();
+            if let Some(stem) = &stem {
+                let id = cascade::leg_id(stem, kind);
+                bracket = bracket.str("clientOrderId", &id);
+                receipts.push(OrderIdentityReceipt {
+                    symbol: o.symbol.clone(),
+                    kind: OrderIdentityKind::ClientOrderId,
+                    identity: id,
+                });
+            }
+            let mut leg = place_step(bracket);
+            leg.receipts = receipts;
             leg.role = Some(LegRole::of_kind(kind));
             out.push(leg);
         }
@@ -1680,10 +1830,17 @@ impl Trading {
                     ids: vec![id.clone()],
                     symbol: o.symbol.clone(),
                     absent_ok: true,
+                    link: None,
                 },
                 role: None,
             });
         }
+        Ok(job)
+    }
+    /// A user's cancel: an unfilled linked entry also takes its legs (TEAL-179).
+    fn cancel_orders(&self, cx: &Cx<'_, Pending>, ids: &[String]) -> Result<Job, String> {
+        let mut job = self.cancel(cx, ids)?;
+        cascade::attach(cx, &mut job, ids);
         Ok(job)
     }
     fn cancel_all(&self, cx: &Cx<'_, Pending>, symbol: &str) -> Result<Job, String> {
@@ -1703,6 +1860,7 @@ impl Trading {
                 ids,
                 symbol: symbol.into(),
                 absent_ok: false,
+                link: None,
             },
         ))
     }
@@ -2259,7 +2417,9 @@ fn decode(call: &Call, data: &Data<'_>, absent: bool) -> Result<Vec<String>, Ven
             .ok_or_else(|| unknown("BingX replacement response omitted a fresh order id"))?;
             Ok(vec![id])
         }
-        Call::Leverage { .. } | Call::Margin { .. } | Call::Mode { .. } => Ok(Vec::new()),
+        Call::Leverage { .. } | Call::Margin { .. } | Call::Mode { .. } | Call::Read { .. } => {
+            Ok(Vec::new())
+        }
     }
 }
 fn apply(trading: &mut Trading, cx: &mut Cx<'_, Pending>, call: &Call, canceled: bool) {
@@ -2290,7 +2450,7 @@ fn apply(trading: &mut Trading, cx: &mut Cx<'_, Pending>, call: &Call, canceled:
             }
             trading.observed.remove(old_id);
         }
-        Call::Replace { .. } => {}
+        Call::Replace { .. } | Call::Read { .. } => {}
         Call::Leverage {
             symbol,
             leverage,

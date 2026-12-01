@@ -7,8 +7,14 @@ pub(super) struct Journals {
     next: usize,
 }
 
+/// A cascade's reads and leg cancels are reported through its notes, not rows.
 fn count(call: &Call) -> usize {
     match call {
+        Call::Read { .. }
+        | Call::Cancel {
+            link: Some(cascade::Link::Leg(..)),
+            ..
+        } => 0,
         Call::Replace { .. } => 2,
         Call::Cancel { ids, .. } => ids.len().max(1),
         _ => 1,
@@ -109,6 +115,8 @@ fn results(
             vec![applied(AppliedEffect::Settings, None, Some(symbol.clone()))]
         }
         (Call::Mode { .. }, Ok(_)) => vec![applied(AppliedEffect::Settings, None, None)],
+        // Reads have no rows (`count`), so `settle` never asks for them.
+        (Call::Read { .. }, Ok(_)) => Vec::new(),
         (Call::Place, Ok(ids)) => vec![ElementResult::Placed {
             order_ids: ids.clone(),
         }],
@@ -144,6 +152,9 @@ impl Journals {
         result: &Result<Vec<String>, VenueError>,
         canceled: bool,
     ) {
+        if count(&request.call) == 0 {
+            return;
+        }
         for (offset, result) in results(&request.call, result, canceled)
             .into_iter()
             .enumerate()

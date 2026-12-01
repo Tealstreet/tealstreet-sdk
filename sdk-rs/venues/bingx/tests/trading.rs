@@ -602,7 +602,9 @@ fn placements_are_sequential_and_an_ambiguous_write_is_never_retried() {
     assert!(h.done[0].is_err());
 }
 #[test]
-fn brackets_have_no_client_id_and_use_opposite_side() {
+// TEAL-179 changed this pin: legs used to carry no client ID; a single-lot bracket's
+// legs now carry its link stem (`entry_cancel_cascade.rs` pins the link itself).
+fn brackets_carry_their_link_and_use_opposite_side() {
     let mut h = Harness::new(None);
     h.engine.store_mut().set_hedged(true);
     h.place(vec![PlaceOrderOpts {
@@ -616,7 +618,7 @@ fn brackets_have_no_client_id_and_use_opposite_side() {
         assert!(h.body().contains("\"type\":\"TRIGGER_MARKET\""));
         assert!(h.body().contains("\"side\":\"SELL\""));
         assert!(h.body().contains("\"positionSide\":\"LONG\""));
-        assert!(!h.body().contains("clientOrderId"));
+        assert!(h.body().contains("\"clientOrderId\":\"tslk"));
         assert!(!h.body().contains("reduceOnly"));
         h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{id}}}}}"#));
     }
