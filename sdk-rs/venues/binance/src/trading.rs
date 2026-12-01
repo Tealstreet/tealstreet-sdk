@@ -1908,33 +1908,47 @@ impl BinanceFutures {
         check: BandCheck,
         response: Result<Response<'_>, &str>,
     ) {
-        // Only the documented object shapes count: a positional array or a missing field
-        // is unreadable, never an absent reference.
-        let positive = |value: Option<&serde_json::Value>| {
-            value
-                .and_then(serde_json::Value::as_str)
-                .map(num::parse)
-                .filter(|v| v.is_finite() && *v > 0.0)
-        };
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Reference<'a> {
+            #[serde(borrow)]
+            symbol: Cow<'a, str>,
+            // Required, though null: a missing field is not Binance saying "none".
+            #[serde(borrow, deserialize_with = "Option::deserialize")]
+            reference_price: Option<Cow<'a, str>>,
+        }
+        #[derive(Deserialize)]
+        struct Average<'a> {
+            #[serde(borrow)]
+            price: Cow<'a, str>,
+        }
+        let positive = |text: &str| Some(num::parse(text)).filter(|v| v.is_finite() && *v > 0.0);
         // Ok(Some): a reference. Ok(None): Spot has none, so its average applies.
         let reference: Result<Option<f64>, ()> = match response {
             // -2043: the symbol has never had a reference price set.
             Ok(r) if !check.average && venue_error(&r).is_some_and(|(code, _)| code == -2043) => {
                 Ok(None)
             }
-            Ok(r) if (200..300).contains(&r.status) && venue_error(&r).is_none() => {
-                match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(r.body) {
-                    Ok(body) if check.average => positive(body.get("price")).map(Some).ok_or(()),
-                    Ok(body)
-                        if body.get("symbol").and_then(serde_json::Value::as_str)
-                            == Some(check.symbol.as_str()) =>
-                    {
-                        match body.get("referencePrice") {
-                            Some(serde_json::Value::Null) => Ok(None),
-                            price => positive(price).map(Some).ok_or(()),
-                        }
+            // Only the documented objects count; derived structs would also take an array.
+            Ok(r)
+                if (200..300).contains(&r.status)
+                    && venue_error(&r).is_none()
+                    && r.body.trim_start().starts_with('{') =>
+            {
+                if check.average {
+                    serde_json::from_str::<Average>(r.body)
+                        .ok()
+                        .and_then(|a| positive(&a.price))
+                        .map(Some)
+                        .ok_or(())
+                } else {
+                    match serde_json::from_str::<Reference>(r.body) {
+                        Ok(b) if b.symbol == check.symbol => match b.reference_price.as_deref() {
+                            None => Ok(None),
+                            Some(text) => positive(text).map(Some).ok_or(()),
+                        },
+                        _ => Err(()),
                     }
-                    _ => Err(()),
                 }
             }
             _ => Err(()),
