@@ -219,24 +219,29 @@ enum Flag<'a> {
     Bool(bool),
     Text(#[serde(borrow)] Cow<'a, str>),
 }
+/// A null text field reads as absent: an unverified reply shape must never
+/// drop the whole row and with it a check that fails closed.
+fn text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Cow<'de, str>, D::Error> {
+    Ok(Option::<String>::deserialize(deserializer)?.map_or(Cow::Borrowed(""), Cow::Owned))
+}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Row<'a> {
     #[serde(default, borrow)]
     order_id: Option<Id<'a>>,
-    #[serde(default, borrow)]
+    #[serde(default, deserialize_with = "text")]
     symbol: Cow<'a, str>,
-    #[serde(default, borrow)]
+    #[serde(default, deserialize_with = "text")]
     side: Cow<'a, str>,
-    #[serde(default, borrow)]
+    #[serde(default, deserialize_with = "text")]
     position_side: Cow<'a, str>,
-    #[serde(default, borrow, rename = "type")]
+    #[serde(default, rename = "type", deserialize_with = "text")]
     kind: Cow<'a, str>,
-    #[serde(default, borrow)]
+    #[serde(default, deserialize_with = "text")]
     status: Cow<'a, str>,
     #[serde(default, borrow)]
     executed_qty: Option<Number<'a>>,
-    #[serde(default, borrow)]
+    #[serde(default, deserialize_with = "text")]
     client_order_id: Cow<'a, str>,
     #[serde(default, borrow)]
     reduce_only: Option<Flag<'a>>,

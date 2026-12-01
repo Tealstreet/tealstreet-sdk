@@ -506,6 +506,22 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
         "{message}"
     );
 
+    // Codex FINDINGS on 2cb98526: a null client ID is no more proof than an absent one.
+    let mut h = harness(vec![id_less()]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace(
+            &format!("\"clientOrderId\":\"{STEM}eb\""),
+            "\"clientOrderId\":null",
+        ),
+    ));
+    assert!(h.requests.is_empty());
+    assert!(
+        failure(&h).contains("didn’t report its client ID"),
+        "{}",
+        failure(&h)
+    );
+
     // A plain client ID in the reply rules the link out.
     let mut h = harness(vec![id_less()]);
     cancel(&mut h, &[ENTRY]);
