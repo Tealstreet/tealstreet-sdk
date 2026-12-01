@@ -774,3 +774,56 @@ fn an_engine_sealed_leg_cancel_still_names_every_leg() {
         "{message}"
     );
 }
+
+#[test]
+fn a_large_engine_sealed_cascade_names_its_entries_within_budget() {
+    let mut e = trading_engine();
+    let ids: Vec<String> = (0..200).map(|n| format!("41488{n:014}")).collect();
+    for (n, id) in ids.iter().enumerate() {
+        let link = format!("4415b2ef965e42BC{:011}LK02", n);
+        e.store_mut()
+            .upsert_order(order(id, OrderType::Limit, Some(format!("{link}B")), 0.));
+    }
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut out = cancel(&mut e, &refs);
+    // Entry batches of 20.
+    while request(&out).url.ends_with("/cancel-batch-orders") {
+        out = ok_cancel(&mut e, &out, 6.);
+    }
+    // The first entry reads back cancelled and unfilled; its live SL's cancel gets a 503.
+    let link = format!("4415b2ef965e42BC{:011}LK02", 0);
+    let r = request(&out).clone();
+    assert_eq!(r.method, Method::Get);
+    let row = format!(
+        r#"{{"instId":"BTC-USDT-SWAP","ordId":"{}","clOrdId":"{link}B","state":"canceled","accFillSz":"0","side":"buy"}}"#,
+        ids[0]
+    );
+    reply(&mut e, &Action::Http(r), &envelope(&row), 6.5);
+    let out = prepared(&mut e, 6.5);
+    let r = request(&out).clone();
+    let leg = format!(
+        r#"{{"instId":"BTC-USDT-SWAP","algoId":"9","algoClOrdId":"{link}s","state":"live","side":"sell","reduceOnly":"true"}}"#
+    );
+    reply(&mut e, &Action::Http(r), &envelope(&leg), 6.6);
+    let out = prepared(&mut e, 6.6);
+    let write = request(&out).clone();
+    assert!(write.url.ends_with("/cancel-algos"), "{}", write.url);
+    e.handle(
+        7.,
+        Event::HttpResponse {
+            request: write.id,
+            response: safe_cex_engine::Response {
+                status: 503,
+                headers: "",
+                body: "Service Unavailable",
+            },
+        },
+    );
+    let out = prepared(&mut e, 7.);
+    let message = failed(&out).expect("a visible failure");
+    assert!(!message.contains("[truncated]"), "{message}");
+    assert!(
+        message.contains(&ids[0]) && message.contains("more"),
+        "{message}"
+    );
+}

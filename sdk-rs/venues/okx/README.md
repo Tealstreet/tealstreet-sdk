@@ -248,7 +248,9 @@ silently. Each of these ends the command naming what may stay open:
   also keeps its Unknown outcome.
 
 Every terminal path also carries the earlier unresolved legs and every cascade
-call left unsent.
+call left unsent. When that detail would overflow the roughly 4 KB terminal
+text budget, the terminal lists every linked entry the cancel covered instead,
+ending in "and N more" if even the list won't fit.
 
 Entries placed before this change, and entries split into several lots
 (larger than OKX's maximum order size), have no link. They keep the old

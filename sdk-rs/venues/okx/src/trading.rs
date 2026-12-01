@@ -262,6 +262,31 @@ impl Cascade {
         )
     }
 }
+/// Terminal text is budgeted (about 4 KB): past that, every linked entry this
+/// cancel covered is named compactly instead, so none drops off the end.
+const NOTE_BUDGET: usize = 3_500;
+fn bounded_notes(job: &Job, notes: Vec<String>) -> String {
+    let detailed = notes.join_with(". ");
+    if detailed.len() <= NOTE_BUDGET {
+        return detailed;
+    }
+    let mut text = "OKX couldn’t confirm the stop-loss and take-profit of every entry this \
+        cancel covered were cancelled. Check your open orders for those of entries"
+        .to_owned();
+    let mut listed = 0;
+    for cascade in &job.cascade {
+        if text.len() + cascade.entry.len() + 24 > NOTE_BUDGET {
+            break;
+        }
+        text.push_str(if listed == 0 { " " } else { ", " });
+        text.push_str(&cascade.entry);
+        listed += 1;
+    }
+    if listed < job.cascade.len() {
+        text.push_str(&format!(" and {} more", job.cascade.len() - listed));
+    }
+    text
+}
 /// What every cascade call this job still owes leaves unknown, by name.
 fn cascade_notes(job: &Job) -> Vec<String> {
     job.steps
@@ -3008,7 +3033,7 @@ impl Okx {
         let mut notes = job.cancel_report.notes();
         notes.extend(cascade_notes(&job));
         if !notes.is_empty() {
-            error.message = format!("{}. {}", error.message, notes.join_with(". "));
+            error.message = format!("{}. {}", error.message, bounded_notes(&job, notes));
             error.presents = true;
         }
         if let (Some(writes), Some(index)) = (&mut job.writes, job.pending_write.take()) {
@@ -3202,7 +3227,7 @@ impl Okx {
             .chain(cascade_notes(job))
             .collect();
         if !notes.is_empty() {
-            evidence.note(&notes.join_with(". "));
+            evidence.note(&bounded_notes(job, notes));
         }
     }
 
