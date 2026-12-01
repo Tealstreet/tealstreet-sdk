@@ -557,8 +557,9 @@ const relayFailed = (exchange: ExchangeName, error: Error) =>
 
 /**
  * A relay request with no answer raises the outage notice, unless it expired only because the
- * page was frozen (a sleeping laptop, TEALSTREET-NEXT-E48): the relay never had a chance to
- * answer. The request still fails, and the next one reports a relay that is really down.
+ * page was frozen (a sleeping laptop, TEALSTREET-NEXT-E48; a hidden tab whose dial never opened,
+ * E46): the relay never had a chance to answer. The request still fails, and the next one reports
+ * a relay that is really down.
  */
 const reportRelayFailure = (exchange: ExchangeName, error: unknown, notice: ProxyAuthorizationNotice | undefined) => {
   const failure = error instanceof Error ? error : new Error(String(error));

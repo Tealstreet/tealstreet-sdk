@@ -2645,7 +2645,8 @@ page routing, replacement replies, the bound and zero write replay.
 
 Relay-failure notices strip URL queries from upstream error messages before
 reporting reconnect state. A tunnel expiry carrying `frozenMs` (the page was frozen past
-its deadline, TEALSTREET-NEXT-E48) raises no notice and logs one warning instead: the relay
+its deadline, TEALSTREET-NEXT-E48, or its readiness dial stayed connecting through a freeze,
+E46) raises no notice and logs one warning instead: the relay
 never had a chance to answer. The request still fails, and the next on-time expiry reports.
 All three relay-failure sites (managed `beforeRelease`, legacy/opaque dispatch and prepare
 failure) go through `reportRelayFailure`, and each has its own test. Lateness is wall
