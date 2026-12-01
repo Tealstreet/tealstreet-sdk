@@ -226,10 +226,11 @@ identities its own clients placed, read through `AccountHandle::placements`
     command created that grew in flight is joint). Each id a placement records
     keeps what each native order that placement sent on its symbol could carry
     (`leg_kinds`: one order's stop/take-profit kind and its non-zero attached
-    SL/TP; a full-position (`amount: 0`) stop or take-profit's own leg alone;
-    or a full-position SL and TP on one side, which OKX merges into one `oco`).
+    SL/TP, or a full-position (`amount: 0`) SL and TP on one side, which OKX
+    merges into one `oco`).
     An order's first look, whenever it comes, is joint unless all its legs fit
-    one of those; a full-position SL/TP row fits only a full order's on its
+    one of those; a full-position SL/TP row fits only a full order's (one
+    without attached legs; BloFin's attached ones are never full rows) on its
     side, and several such legs only the merged pair. OKX `_sl`/`_tp` and
     BloFin `__stop_loss`/`__take_profit` both read as SL/TP.
     Amends record nothing. A placement that joins an order it could join at dispatch

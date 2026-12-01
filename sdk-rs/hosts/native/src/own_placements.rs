@@ -115,20 +115,16 @@ pub fn leg_kinds(orders: &[safe_cex_engine::model::PlaceOrderOpts]) -> LegKinds 
             attached(order.stop_loss, "sl"),
             attached(order.take_profit, "tp"),
         ];
+        // OKX refuses a stop carrying attached legs (`stop_entry_legs_refusal`);
+        // BloFin sends a full stop with its attached TP as one order, whose
+        // rows are never full (size -1), so that group fits no full row.
         let full = (matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
-            && order.amount == 0.0)
-            .then_some(order.side);
-        // A full order's own leg is its group alone (Review I): any attached
-        // leg is a sized order of its own.
-        let kinds: Vec<Vec<_>> = match (full, kind) {
-            (Some(_), Some(kind)) => vec![vec![kind], attached.into_iter().flatten().collect()],
-            _ => vec![std::iter::once(kind).chain(attached).flatten().collect()],
-        };
-        for (index, kinds) in kinds.into_iter().enumerate() {
-            if !kinds.is_empty() {
-                let full = full.filter(|_| index == 0);
-                groups.push((order.symbol.clone(), LegGroup { kinds, full }));
-            }
+            && order.amount == 0.0
+            && attached.iter().all(Option::is_none))
+        .then_some(order.side);
+        let kinds: Vec<_> = std::iter::once(kind).chain(attached).flatten().collect();
+        if !kinds.is_empty() {
+            groups.push((order.symbol.clone(), LegGroup { kinds, full }));
         }
         // A reduce-only OKX `trigger` row reads as a stop or take-profit by
         // where its price sits: either one leg, never both.
@@ -1243,13 +1239,22 @@ mod tests {
         placements.record_completion(&symbols, &one, r#"["66"]"#, &[], bracket.as_ref());
         let sl = sent(&format!("[{FULL_SL}]"));
         placements.record_completion(&symbols, &one, r#"["55"]"#, &[], sl.as_ref());
-        placements.record_completion(&symbols, &one, r#"["T1"]"#, &[], sl.as_ref());
+        // Review J (dc3bc4ab): BloFin sends a full SL with its TP as one order;
+        // its whole-position rows carry size -1, never 0.
+        let blofin = sent(
+            r#"[{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":36000,"takeProfit":45000}]"#,
+        );
+        placements.record_completion(&symbols, &one, r#"["T1"]"#, &[], blofin.as_ref());
         let trigger = sent(&format!("[{TRIGGER}]"));
         placements.record_completion(&symbols, &one, r#"["44"]"#, &[], trigger.as_ref());
         let mut sized = leg("66_sl");
         sized.amount = 1.0;
         let mut sized_tp = leg("66_tp");
         sized_tp.amount = 1.0;
+        let mut blofin_sl = leg("T1__stop_loss");
+        blofin_sl.amount = -1.0;
+        let mut blofin_tp = leg("T1__take_profit");
+        blofin_tp.amount = -1.0;
         let mut trigger_row = leg("44_tp");
         trigger_row.amount = 1.0;
         let rows = [
@@ -1258,7 +1263,8 @@ mod tests {
             sized,
             sized_tp,
             leg("55_sl"),
-            leg("T1__stop_loss"),
+            blofin_sl,
+            blofin_tp,
             trigger_row,
         ];
         placements.observe_legs(&rows, |_| true);
