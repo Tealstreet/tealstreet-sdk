@@ -53,10 +53,16 @@ it fails); no mode keeps the original when the new order is refused
 So, unlike legacy TS, the replacement's quantity bounds and `tradeMinUSDT` value
 are checked first and a breach is refused `notSent` (TEAL-32). BingX publishes
 limit-price ratios in `tradingRules` but not the price they apply to, so no band
-is guessed (TEAL-51). A reply with a successful `cancelResult` and no accepted replacement
-says the order was cancelled; any other non-gateway refusal says it may have
-been. Gateway codes (100xxx), stale timestamps and missing-order replies precede
-the cancel and say neither. Outcomes, fences and the no-resend rule are unchanged.
+is guessed (TEAL-51). A hedge-mode close carries no `reduceOnly`, so it also
+takes this path and its check: such a close below `tradeMinUSDT` cannot be
+price-moved, and the original stays open.
+
+A reply with a successful `cancelResult` and no accepted replacement says the
+order was cancelled, and is Unknown. Every other non-gateway refusal of the whole
+request says the order may have been cancelled. It is also Unknown, so the orders
+are re-read, even when the code table lists the code as a definite refusal.
+Gateway codes (100xxx), stale timestamps and missing-order replies precede the
+cancel: they claim neither and keep their outcome. None is ever resent.
 Protective edits are cancel, confirm, place, with no automatic put-back (#3828).
 The cancel reply alone must prove the id, terminal status and zero fill. A local
 row that changed or filled contradicts it; a row an orders snapshot dropped after

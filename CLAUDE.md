@@ -67,7 +67,7 @@ refused `notSent`, never switched to GTC. See `sdk-rs/venues/hyperliquid/README.
 BingX swap LIMIT price moves use `cancelReplace`, which has no mode that keeps the original
 when the new order is refused. Quantity bounds and `tradeMinUSDT` are refused `notSent` first;
 a reply that cancelled without a replacement says so, and other backend refusals say the order
-may have been cancelled (TEAL-32). See `sdk-rs/venues/bingx/README.md`.
+may have been cancelled and end Unknown, so the orders are re-read (TEAL-32). See `sdk-rs/venues/bingx/README.md`.
 
 Lighter placements complete only on venue proof (an `accountOrders` row or a
 failed `tx`), never on the `sendTx` ACK alone; plain limit amends are one native

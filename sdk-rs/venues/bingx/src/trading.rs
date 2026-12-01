@@ -1124,6 +1124,14 @@ impl Trading {
             {
                 message = format!("{note}: {message}");
             }
+            // Gateway codes (100xxx) and stale timestamps precede the backend's cancel;
+            // any other refusal may follow it under STOP_ON_FAILURE (TEAL-32).
+            let replace_may_have_cancelled = matches!(call, Call::Replace { .. })
+                && !canceled
+                && envelope.as_ref().is_ok_and(|e| {
+                    e.code != 0 && !(100_000..101_000).contains(&e.code) && !missing_order
+                })
+                && !crate::sign::timestamp::refused(response.body);
             let replace_note = self
                 .jobs
                 .get(&request.command)
@@ -1131,22 +1139,16 @@ impl Trading {
                 .filter(|_| matches!(call, Call::Replace { .. }))
                 .and_then(|symbol| {
                     if canceled {
+                        let declined = |s: &str| !s.is_empty() && !matches!(s, "SUCCESS" | "true" | "TRUE");
                         let refused = envelope.as_ref().is_ok_and(|e| e.code != 0)
                             || data.is_some_and(|data| {
-                                !data.new_order_result.is_empty()
-                                    && !matches!(
-                                        data.new_order_result.as_ref(),
-                                        "SUCCESS" | "true" | "TRUE"
-                                    )
+                                declined(&data.new_order_result)
+                                    || (data.new_order_result.is_empty()
+                                        && declined(&data.replace_result))
                             });
                         return Some(safe_cex_engine::error::order_gone_text(symbol, !refused));
                     }
-                    // Gateway codes (100xxx) and stale timestamps precede the backend's cancel;
-                    // any other refusal may follow it under STOP_ON_FAILURE (TEAL-32).
-                    let backend_refused = envelope.as_ref().is_ok_and(|e| {
-                        e.code != 0 && !(100_000..101_000).contains(&e.code) && !missing_order
-                    }) && !crate::sign::timestamp::refused(response.body);
-                    backend_refused.then(|| {
+                    replace_may_have_cancelled.then(|| {
                         format!(
                             "Your {symbol} order may have been cancelled without a replacement. Check your open orders before trying again."
                         )
@@ -1186,10 +1188,12 @@ impl Trading {
                     return;
                 }
             };
+            // A refusal that may follow the cancel is Unknown, so the orders are re-read.
             let fact = if rate_limited
                 || missing_cancel_proof
                 || data.is_some_and(Data::has_order_claim)
                 || canceled
+                || replace_may_have_cancelled
                 || envelope.as_ref().is_ok_and(|e| e.code == 0)
                 || (matches!(fact.verdict(), Verdict::Satisfied(_))
                     && (!absent || decoded.is_err()))
