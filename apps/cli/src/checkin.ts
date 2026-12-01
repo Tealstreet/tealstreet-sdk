@@ -10,6 +10,7 @@ const ALLOWED_PLATFORMS = new Set(['darwin', 'win32', 'linux']);
 export type CheckinOutcome =
   | { kind: 'ok' }
   | { kind: 'not-logged-in' }
+  | { kind: 'rejected-login' }
   | { kind: 'unsupported-platform'; platform: string }
   | { kind: 'failed'; reason: string };
 
@@ -58,10 +59,9 @@ async function postCheckin(): Promise<CheckinOutcome> {
       body: JSON.stringify({ platform }),
     });
     if (response.ok) return { kind: 'ok' };
-    return {
-      kind: 'failed',
-      reason: response.status === 401 ? 'the server rejected your login (HTTP 401)' : `HTTP ${response.status}`,
-    };
+    // A restart sends the same expired token again; only a fresh `login` helps.
+    if (response.status === 401) return { kind: 'rejected-login' };
+    return { kind: 'failed', reason: `HTTP ${response.status}` };
   } catch (err) {
     return { kind: 'failed', reason: err instanceof Error ? err.message : String(err) };
   }
@@ -78,6 +78,8 @@ export function describeCheckinProblem(result: CheckinOutcome, displayName: stri
       return null;
     case 'not-logged-in':
       return `listener: not logged in. ${consequence}. Run \`login\` with the same account you use in ${displayName}, then restart the CLI.`;
+    case 'rejected-login':
+      return `listener: ${displayName} rejected this CLI's login (HTTP 401). ${consequence}. Run \`login\` again, then restart the CLI.`;
     case 'unsupported-platform':
       return `listener: account sync from ${displayName} is not available on ${result.platform}. Add accounts here with \`account add\`.`;
     case 'failed':

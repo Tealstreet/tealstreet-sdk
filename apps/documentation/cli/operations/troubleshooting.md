@@ -240,7 +240,9 @@ on that operating system. Check, in order:
    not: run `login`, then restart the CLI.
 2. **No check-in warning at startup.** `listener: could not tell
 Tealstreet this CLI is running (…)` means the check-in failed, with
-   the reason in brackets. Restart the CLI to retry.
+   the reason in brackets. Restart the CLI to retry. `rejected this
+   CLI's login (HTTP 401)` means the saved login has expired: run
+   `login` again, then restart the CLI.
 3. **The CLI was started before you switch back to the tab.** The web
    app looks again whenever the tab regains focus, or reload it.
 4. **Same computer.** The web app reaches the CLI on `127.0.0.1`, so the

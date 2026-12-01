@@ -94,6 +94,14 @@ describe('fireCheckin', () => {
     await expect(checkinOutcome()).resolves.toEqual({ kind: 'failed', reason: 'HTTP 503' });
   });
 
+  it('tells an expired login apart from a server failure', async () => {
+    fetchMock.mockImplementationOnce(() => Promise.resolve(new Response(null, { status: 401 })));
+    vi.mocked(isLoggedIn).mockReturnValue(true);
+    vi.mocked(getProxyTokenFromConfig).mockReturnValue('tok');
+    fireCheckin();
+    await expect(checkinOutcome()).resolves.toEqual({ kind: 'rejected-login' });
+  });
+
   it('resolves ok on success and not-logged-in without a token', async () => {
     vi.mocked(isLoggedIn).mockReturnValue(true);
     vi.mocked(getProxyTokenFromConfig).mockReturnValue('tok');
@@ -117,6 +125,9 @@ describe('describeCheckinProblem', () => {
       /HTTP 503.*will not offer to connect.*account add/,
     );
     expect(describeCheckinProblem({ kind: 'not-logged-in' }, 'Tealstreet')).toMatch(/not logged in.*`login`/);
+    const rejected = describeCheckinProblem({ kind: 'rejected-login' }, 'Tealstreet');
+    expect(rejected).toMatch(/HTTP 401.*Run `login` again/);
+    expect(rejected).not.toMatch(/Restart the CLI to retry/);
     expect(describeCheckinProblem({ kind: 'unsupported-platform', platform: 'freebsd' }, 'Tealstreet')).toMatch(
       /freebsd/,
     );
