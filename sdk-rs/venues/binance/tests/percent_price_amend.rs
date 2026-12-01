@@ -1,0 +1,251 @@
+//! PM and Spot limits amend by cancel-then-replace, so a replacement past the price
+//! band would be refused after the original is gone (TEAL-30). The band is checked first.
+//! https://developers.binance.com/docs/derivatives/usds-margined-futures/common-definition#filters
+//! https://developers.binance.com/docs/binance-spot-api-docs/filters#percent_price_by_side
+use support::Options;
+mod support;
+
+use safe_cex_engine::model::OrderStatus;
+use safe_cex_engine::{Command, Event, Method};
+use safe_cex_venue_binance::Variant;
+use support::Harness;
+
+const PM_ORDER: &str = "/papi/v1/um/order";
+const SPOT_ORDER: &str = "/api/v3/order";
+
+/// USD-M's band as Binance publishes it: a buy at most mark × up, a sell at least mark × down.
+const PM_EXCHANGE_INFO: &str = r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","marginAsset":"USDT","contractType":"PERPETUAL","filters":[{"filterType":"MIN_NOTIONAL","notional":"5"},{"filterType":"PRICE_FILTER","tickSize":"0.10"},{"filterType":"LOT_SIZE","stepSize":"0.001","minQty":"0.001","maxQty":"1000"},{"filterType":"MARKET_LOT_SIZE","stepSize":"0.001","minQty":"0.001","maxQty":"120"},{"filterType":"PERCENT_PRICE","multiplierUp":"1.0300","multiplierDown":"0.9700","multiplierDecimal":"4"}]}]}"#;
+
+fn pm(premium: &str) -> Harness {
+    let mut h = Harness::started(Options {
+        variant: Variant::PortfolioMargin,
+        key: Some("api-key".into()),
+        secret: Some("secret".into()),
+        ..Options::default()
+    });
+    h.respond("/fapi/v1/exchangeInfo", 200, PM_EXCHANGE_INFO);
+    h.respond("/papi/v1/um/leverageBracket", 200, "[]");
+    h.respond("/fapi/v1/ticker/24hr", 200, support::DAILY);
+    h.respond("/fapi/v1/ticker/bookTicker", 200, support::BOOK_TICKERS);
+    h.respond("/fapi/v1/premiumIndex", 200, premium);
+    h.respond("/papi/v1/listenKey", 200, r#"{"listenKey":"private-key"}"#);
+    h.respond(
+        "/papi/v1/um/positionSide/dual",
+        200,
+        r#"{"dualSidePosition":false}"#,
+    );
+    h.respond("/papi/v1/um/positionRisk", 200, "[]");
+    h.respond("/papi/v1/um/symbolConfig", 200, "[]");
+    h.respond("/papi/v1/balance", 200, "[]");
+    h.respond("/papi/v1/um/openOrders", 200, r#"[{"symbol":"BTCUSDT","orderId":12,"clientOrderId":"maker","price":"100","origQty":"7","executedQty":"0","type":"LIMIT","side":"BUY","status":"NEW","timeInForce":"GTC"},{"symbol":"BTCUSDT","orderId":13,"clientOrderId":"taker","price":"100","origQty":"7","executedQty":"0","type":"LIMIT","side":"SELL","status":"NEW","timeInForce":"GTC"}]"#);
+    h.respond("/papi/v1/um/algo/openAlgoOrders", 200, r#"[{"clientAlgoId":"stop","algoId":42,"algoStatus":"NEW","orderType":"STOP_MARKET","quantity":"7","price":"0","side":"SELL","triggerPrice":"90","symbol":"BTCUSDT","workingType":"MARK_PRICE","closePosition":false}]"#);
+    let private = h.socket("/pm/ws").unwrap();
+    h.event(Event::WsOpened { socket: private });
+    h.answer_open_position_read();
+    h
+}
+
+fn spot(filters: &str) -> Harness {
+    let mut h = Harness::started(Options {
+        variant: Variant::Spot,
+        key: Some("api-key".into()),
+        secret: Some("secret".into()),
+        ..Options::default()
+    });
+    h.respond("/api/v3/exchangeInfo", 200, &format!(r#"{{"symbols":[{{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","filters":[{{"filterType":"PRICE_FILTER","tickSize":"0.1"}},{{"filterType":"LOT_SIZE","stepSize":"1","minQty":"1","maxQty":"100"}}{filters}]}}]}}"#));
+    h.respond("/api/v3/ticker/24hr", 200, r#"[{"symbol":"BTCUSDT","lastPrice":"10000","bidPrice":"9999","askPrice":"10001","priceChangePercent":"0","volume":"1","quoteVolume":"10000"}]"#);
+    let orders = r#"[{"symbol":"BTCUSDT","orderId":12,"clientOrderId":"maker","price":"9000","origQty":"7","executedQty":"0","type":"LIMIT","side":"BUY","timeInForce":"GTC"},{"symbol":"BTCUSDT","orderId":13,"clientOrderId":"taker","price":"11000","origQty":"7","executedQty":"0","type":"LIMIT","side":"SELL","timeInForce":"GTC"}]"#;
+    h.respond("/api/v3/account", 200, r#"{"balances":[]}"#);
+    h.respond("/api/v3/openOrders", 200, orders);
+    let socket = h.socket("ws-api/v3").unwrap();
+    h.event(Event::WsOpened { socket });
+    h.answer_open_position_read();
+    h.message(
+        "ws-api/v3",
+        r#"{"id":"tealstreet-user-data-10","status":200,"result":{"subscriptionId":0}}"#,
+    );
+    h.respond("/api/v3/account", 200, r#"{"balances":[]}"#);
+    h.respond("/api/v3/openOrders", 200, orders);
+    h.message(
+        "ws-api/v3",
+        r#"{"id":"tealstreet-user-data-heartbeat-11","status":200,"result":[{"subscriptionId":0}]}"#,
+    );
+    h
+}
+
+fn amend(h: &mut Harness, command: u32, id: &str, price: Option<f64>, amount: Option<f64>) {
+    h.event(Event::Command(Command::AmendOrder {
+        command,
+        id: id.into(),
+        price,
+        amount,
+    }));
+}
+
+/// Refused before anything is sent, with the order still resting at its old price.
+fn refused(h: &Harness, command: u32, id: &str, price: f64) -> String {
+    assert!(
+        h.requests.is_empty(),
+        "nothing may be sent: {:?}",
+        h.requests
+    );
+    let error = h
+        .result(command)
+        .expect("refused at once")
+        .clone()
+        .expect_err("refused");
+    let order = h.engine.store().order(id).unwrap();
+    assert_eq!(order.status, OrderStatus::Open);
+    assert_eq!(order.price, price);
+    error
+}
+
+fn cancels(h: &mut Harness, path: &str) {
+    let cancel = h.take(path);
+    assert_eq!(cancel.method, Method::Delete, "{}", cancel.url);
+}
+
+#[test]
+fn pm_buy_amended_above_the_mark_band_is_refused_before_the_cancel() {
+    let mut h = pm(support::PREMIUM);
+    amend(&mut h, 91, "maker", Some(103.1), None);
+    let error = refused(&h, 91, "maker", 100.0);
+    assert_eq!(
+        error,
+        "Your BTCUSDT order was not changed: Binance accepts a buy limit at most 103 right now (the mark price 100 × 1.03), so its replacement at 103.1 would be refused after the cancel"
+    );
+
+    amend(&mut h, 92, "maker", Some(103.0), None);
+    cancels(&mut h, PM_ORDER);
+}
+
+#[test]
+fn pm_sell_amended_below_the_mark_band_is_refused_and_a_far_buy_is_not() {
+    let mut h = pm(support::PREMIUM);
+    amend(&mut h, 91, "taker", Some(96.9), None);
+    let error = refused(&h, 91, "taker", 100.0);
+    assert_eq!(
+        error,
+        "Your BTCUSDT order was not changed: Binance accepts a sell limit at least 97 right now (the mark price 100 × 0.97), so its replacement at 96.9 would be refused after the cancel"
+    );
+
+    // USD-M bounds a buy only from above and a sell only from below.
+    amend(&mut h, 92, "maker", Some(50.0), None);
+    cancels(&mut h, PM_ORDER);
+}
+
+#[test]
+fn pm_size_only_amend_is_refused_once_the_mark_has_left_the_resting_price_behind() {
+    let mut h = pm(
+        r#"[{"symbol":"BTCUSDT","markPrice":"90","indexPrice":"90","lastFundingRate":"0.0001","nextFundingTime":1700000000000}]"#,
+    );
+    amend(&mut h, 91, "maker", None, Some(5.0));
+    let error = refused(&h, 91, "maker", 100.0);
+    assert!(
+        error.contains("at most 92.7") && error.contains("replacement at 100 "),
+        "{error}"
+    );
+}
+
+#[test]
+fn pm_without_a_mark_price_keeps_its_cancel_replace() {
+    let mut h = pm("[]");
+    amend(&mut h, 91, "maker", Some(150.0), None);
+    cancels(&mut h, PM_ORDER);
+}
+
+#[test]
+fn pm_stop_trigger_outside_the_band_still_cancel_replaces() {
+    // A sell stop rests below the band's floor by design; only limits are bounded.
+    let mut h = pm(support::PREMIUM);
+    amend(&mut h, 91, "stop", Some(89.0), None);
+    assert_eq!(h.take("/papi/v1/um/algo/order").method, Method::Delete);
+}
+
+#[test]
+fn spot_band_by_side_bounds_each_side_from_the_last_price() {
+    let by_side = r#",{"filterType":"PERCENT_PRICE_BY_SIDE","bidMultiplierUp":"1.2","bidMultiplierDown":"0.5","askMultiplierUp":"2","askMultiplierDown":"0.8","avgPriceMins":5}"#;
+    for (id, price, text) in [
+        (
+            "maker",
+            12000.1,
+            "a buy limit at most 12000 right now (the last price 10000 × 1.2)",
+        ),
+        (
+            "maker",
+            4999.9,
+            "a buy limit at least 5000 right now (the last price 10000 × 0.5)",
+        ),
+        (
+            "taker",
+            7999.9,
+            "a sell limit at least 8000 right now (the last price 10000 × 0.8)",
+        ),
+        (
+            "taker",
+            20000.1,
+            "a sell limit at most 20000 right now (the last price 10000 × 2)",
+        ),
+    ] {
+        let mut h = spot(by_side);
+        amend(&mut h, 91, id, Some(price), None);
+        let resting = if id == "maker" { 9000.0 } else { 11000.0 };
+        let error = refused(&h, 91, id, resting);
+        assert_eq!(
+            error,
+            format!(
+                "Your BTCUSDT order was not changed: Binance accepts {text}, so its replacement at {price} would be refused after the cancel"
+            )
+        );
+    }
+    for (id, price) in [
+        ("maker", 12000.0),
+        ("maker", 5000.0),
+        ("taker", 8000.0),
+        ("taker", 20000.0),
+    ] {
+        let mut h = spot(by_side);
+        amend(&mut h, 91, id, Some(price), None);
+        cancels(&mut h, SPOT_ORDER);
+    }
+}
+
+#[test]
+fn spot_plain_percent_price_bounds_both_sides() {
+    let plain = r#",{"filterType":"PERCENT_PRICE","multiplierUp":"1.1","multiplierDown":"0.9","avgPriceMins":5}"#;
+    let mut h = spot(plain);
+    amend(&mut h, 91, "maker", Some(8999.9), None);
+    let error = refused(&h, 91, "maker", 9000.0);
+    assert!(error.contains("a buy limit at least 9000 "), "{error}");
+    let mut h = spot(plain);
+    amend(&mut h, 91, "taker", Some(11000.1), None);
+    let error = refused(&h, 91, "taker", 11000.0);
+    assert!(error.contains("a sell limit at most 11000 "), "{error}");
+}
+
+#[test]
+fn spot_without_a_band_keeps_its_cancel_replace() {
+    let mut h = spot("");
+    amend(&mut h, 91, "maker", Some(50000.0), None);
+    cancels(&mut h, SPOT_ORDER);
+}
+
+#[test]
+fn the_refusal_names_the_furthest_tick_inside_the_band() {
+    let mut h = pm(
+        r#"[{"symbol":"BTCUSDT","markPrice":"100.05","indexPrice":"100","lastFundingRate":"0.0001","nextFundingTime":1700000000000}]"#,
+    );
+    // 100.05 × 1.03 = 103.0515 and 100.05 × 0.97 = 97.0485, on a 0.1 tick.
+    amend(&mut h, 91, "maker", Some(103.1), None);
+    let error = refused(&h, 91, "maker", 100.0);
+    assert!(
+        error.contains("at most 103 right now (the mark price 100.05 × 1.03)"),
+        "{error}"
+    );
+    amend(&mut h, 92, "taker", Some(97.0), None);
+    let error = refused(&h, 92, "taker", 100.0);
+    assert!(
+        error.contains("at least 97.1 right now (the mark price 100.05 × 0.97)"),
+        "{error}"
+    );
+}
