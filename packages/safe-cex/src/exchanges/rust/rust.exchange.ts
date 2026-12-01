@@ -4004,8 +4004,14 @@ export class RustEngineExchange extends BaseExchange {
     try {
       const candles = await source.fetchOHLCV(opts);
       // A soft-shape venue (OKX) answers a timed-out read with []: that read was not answered.
-      if ((candles as { commandError?: { kind?: string } }).commandError?.kind === 'timeout') {
+      const unansweredKind = (candles as { commandError?: { kind?: string } }).commandError?.kind;
+      if (unansweredKind === 'timeout') {
         source.candleReadTimeouts += 1;
+        lease.failed(source, source.candleSourceBroken);
+        return candles;
+      }
+      // A network failure is not the engine wedging, but the read still went unanswered.
+      if (unansweredKind === 'network') {
         lease.failed(source, source.candleSourceBroken);
         return candles;
       }
