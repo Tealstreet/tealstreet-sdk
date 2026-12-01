@@ -1,7 +1,8 @@
 //! TEAL-29: a limit amend cancels first, so a replacement outside MEXC's published
 //! `bidLimitPriceRate`/`askLimitPriceRate` band would lose the order. The band is checked
-//! before the cancel. The reference price is not documented, so only a price outside the
-//! band for every live reference (last 60000, fair 60001, index 59999) is refused.
+//! before the cancel. The docs do not name the reference price (the ticker's maxBidPrice
+//! suggests index), so only a price outside the band for every fresh reference (last 60000,
+//! fair 60001, index 59999) is refused.
 mod support;
 use safe_cex_engine::{Action, Command, Event, Notice, Outcome};
 use support::*;
@@ -107,7 +108,7 @@ fn a_sell_below_the_band_for_every_reference_is_refused_before_the_cancel() {
 
 #[test]
 fn a_resize_of_an_order_resting_outside_the_band_is_refused_before_the_cancel() {
-    // The market moved away: the unchanged price is now outside the band.
+    // A resize is checked at the order's own price.
     let mut e = engine(
         &banded(RATES),
         &SELL.replace("\"price\":61000", "\"price\":50000"),
