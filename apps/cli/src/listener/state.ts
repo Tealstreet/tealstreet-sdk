@@ -50,7 +50,12 @@ function atomicWrite(path: string, contents: string): void {
 /** A file written before these were owner-only keeps its old mode until tightened here. */
 function restrictToOwner(path: string): void {
   if (process.platform === 'win32' || !existsSync(path)) return;
-  if ((statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600);
+  try {
+    if ((statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600);
+  } catch (err) {
+    // A file this user cannot chmod (written by sudo) must not stop the listener.
+    console.warn(`Could not restrict ${path} to its owner: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 export function getListenerId(): string {
