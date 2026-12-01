@@ -347,36 +347,38 @@ impl Job {
     fn cascade_detail(&self, first: Option<String>) -> Option<String> {
         let mut notes: Vec<String> = first.into_iter().collect();
         notes.extend(self.cascade_notes.iter().cloned());
-        for planned in self.steps.iter().flatten() {
-            match &planned.call {
-                Call::CascadeEntry(index) => {
-                    notes.push(self.cascade[*index].unconfirmed("not checked"));
-                }
-                Call::CascadeLeg(index, kind) => {
-                    notes.push(self.cascade[*index].leg_unknown(*kind, "not checked"));
-                }
-                Call::VerifyPmAlgo { target, .. } => {
-                    if let Some(name) = self.leg_names.get(&target.id) {
-                        notes.push(format!(
-                            "Binance couldn’t confirm the {name} was cancelled. Check your open orders and cancel it if it’s still there"
-                        ));
-                    }
-                }
-                Call::Cancel { ids, .. } => {
-                    if let Some(name) = ids.first().and_then(|id| self.leg_names.get(id)) {
-                        notes.push(format!(
-                            "Binance didn’t cancel the {name}. Check your open orders and cancel it if it’s still there"
-                        ));
-                    }
-                }
-                _ => {}
-            }
-        }
+        notes.extend(
+            self.steps
+                .iter()
+                .flatten()
+                .filter_map(|planned| self.unsent_note(&planned.call)),
+        );
         if notes.is_empty() {
             return None;
         }
         let entries: Vec<&str> = self.cascade.iter().map(|c| c.entry.as_str()).collect();
         Some(bracket_link::bounded_notes("Binance", &entries, notes))
+    }
+
+    /// What a cascade call this job owes but never completes leaves open, by name.
+    fn unsent_note(&self, call: &Call) -> Option<String> {
+        match call {
+            Call::CascadeEntry(index) => Some(self.cascade[*index].unconfirmed("not checked")),
+            Call::CascadeLeg(index, kind) => {
+                Some(self.cascade[*index].leg_unknown(*kind, "not checked"))
+            }
+            Call::VerifyPmAlgo { target, .. } => self.leg_names.get(&target.id).map(|name| {
+                format!(
+                    "Binance couldn’t confirm the {name} was cancelled. Check your open orders and cancel it if it’s still there"
+                )
+            }),
+            Call::Cancel { ids, .. } => ids.first().and_then(|id| self.leg_names.get(id)).map(|name| {
+                format!(
+                    "Binance didn’t cancel the {name}. Check your open orders and cancel it if it’s still there"
+                )
+            }),
+            _ => None,
+        }
     }
 
     /// A cascade leg cancel's display name, when `call` is one.
@@ -666,7 +668,7 @@ impl BinanceFutures {
                     })
                     .collect::<Result<Vec<Order>, String>>();
                 let plan =
-                    orders.map(|orders| self.with_cascade(self.plan_cancel(&orders), &orders));
+                    orders.map(|orders| self.with_cascade(self.plan_cancel(&orders), &orders, &[]));
                 (command, plan)
             }
             Command::CancelOrdersWithSymbols {
@@ -674,6 +676,8 @@ impl BinanceFutures {
                 orders,
                 own_orders,
             } => {
+                // A rowless own order's stand-in has no client ID: its read-back decides.
+                let mut stand_ins = Vec::new();
                 let orders = orders
                     .iter()
                     .map(|named| {
@@ -683,7 +687,10 @@ impl BinanceFutures {
                             .or_else(|| cx.store.lost_order(&named.id))
                         {
                             Some(order) => Ok(order.clone()),
-                            None if own_orders => self.cancel_stand_in(cx, named),
+                            None if own_orders => {
+                                stand_ins.push(named.id.clone());
+                                self.cancel_stand_in(cx, named)
+                            }
                             // An unproven symbol's -2011 would read as cancelled (TEAL-23).
                             None => Err(format!(
                                 "Order {} not found; cancellation requires its row",
@@ -692,8 +699,9 @@ impl BinanceFutures {
                         }
                     })
                     .collect::<Result<Vec<Order>, String>>();
-                let plan =
-                    orders.map(|orders| self.with_cascade(self.plan_cancel(&orders), &orders));
+                let plan = orders.map(|orders| {
+                    self.with_cascade(self.plan_cancel(&orders), &orders, &stand_ins)
+                });
                 (command, plan)
             }
             Command::AmendOrder {
@@ -1018,6 +1026,17 @@ impl BinanceFutures {
         // A placement's conflicting-order cancel is a cancel leg; an
         // amendment's cancel stays part of the amend.
         let amending = job.amendment.is_some();
+        // A step this loop has popped is no longer queued: a failure before it is
+        // sent still names what it leaves open (TEAL-19).
+        let unsent: Vec<String> = step
+            .iter()
+            .filter_map(|planned| job.unsent_note(&planned.call))
+            .collect();
+        let note_unsent = |trading: &mut TradingState| {
+            if let Some(job) = trading.jobs.get_mut(&command) {
+                job.cascade_notes.extend(unsent.iter().cloned());
+            }
+        };
         for planned in step {
             let verifying_pm_cancel = matches!(planned.call, Call::VerifyPmAlgo { .. });
             // A cascade read writes nothing; only its answer decides the legs.
@@ -1025,6 +1044,7 @@ impl BinanceFutures {
                 || matches!(planned.call, Call::CascadeEntry(_) | Call::CascadeLeg(..));
             if verifying_pm_cancel && root.deadline() <= cx.now + 20_000.0 {
                 let _ = cx.inherit_http_uncertainty(&root);
+                note_unsent(&mut self.trading);
                 let error = self.take_trade_failure(command, VenueError::new("Binance PM algo cancellation could not be confirmed within the command bound; check Open Orders before re-placing"), None);
                 let _ = cx.fail_context(&root, error);
                 return;
@@ -1063,6 +1083,7 @@ impl BinanceFutures {
                 if verifying_pm_cancel {
                     let _ = cx.inherit_http_uncertainty(&root);
                 }
+                note_unsent(&mut self.trading);
                 let error = self.take_trade_failure(
                     command,
                     VenueError::new("Binance HTTP lifecycle refused the next leg"),
@@ -1089,6 +1110,7 @@ impl BinanceFutures {
                 if verifying_pm_cancel {
                     let _ = cx.inherit_http_uncertainty(&root);
                 }
+                note_unsent(&mut self.trading);
                 let error = self.take_trade_failure(
                     command,
                     not_sent("Binance HTTP lifecycle refused the next leg"),
@@ -2241,9 +2263,9 @@ impl BinanceFutures {
     }
 
     /// Plans the read-back of each linked entry a cancel covers with no fill
-    /// known, after every cancel (TEAL-19). USD-M and COIN-M only: the other
-    /// profiles place no linked legs.
-    fn with_cascade(&self, mut job: Job, orders: &[Order]) -> Job {
+    /// known, after every cancel, and of each rowless stand-in, whose link only
+    /// Binance knows (TEAL-19). Spot and Options place no linked legs.
+    fn with_cascade(&self, mut job: Job, orders: &[Order], stand_ins: &[String]) -> Job {
         let Some(link) = self.link() else {
             return job;
         };
@@ -2255,7 +2277,8 @@ impl BinanceFutures {
         for order in orders {
             if self.order_uses_strategy(order)
                 || order.filled != 0.0
-                || link.entry(order.client_order_id.as_deref()).is_none()
+                || (link.entry(order.client_order_id.as_deref()).is_none()
+                    && !self.stand_in_may_be_linked(link, order, stand_ins))
                 || job.cascade.iter().any(|c| c.entry == order.id)
             {
                 continue;
@@ -2286,6 +2309,13 @@ impl BinanceFutures {
             });
         }
         job
+    }
+
+    /// A rowless stand-in's link: PM names it by our client ID, which shows the
+    /// link itself; the others name it by Binance's ID, so only a read can tell.
+    fn stand_in_may_be_linked(&self, link: Layout, order: &Order, stand_ins: &[String]) -> bool {
+        stand_ins.contains(&order.id)
+            && (!self.options.portfolio_margin || link.entry(Some(&order.id)).is_some())
     }
 
     /// Ok when a modify answer proves the order moved, Err with what ended it instead,

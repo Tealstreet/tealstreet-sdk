@@ -1153,6 +1153,13 @@ fn an_own_order_never_listed_is_cancelled_by_its_named_symbol() {
             } else {
                 h.reply(cancel.id, 200, "", &format!(r#"{{"symbol":"BTCUSDT","orderId":31,"clientOrderId":"cancel-request","origClientOrderId":"{id}","origQty":"7","executedQty":"0","status":"CANCELED"}}"#));
             }
+            // A USD-M stand-in carries no client ID, so Binance's row shows whether
+            // it was a linked bracket entry (TEAL-19); a plain one ends there.
+            if variant == Variant::UsdM {
+                let read = h.take("/fapi/v1/order");
+                assert_eq!(read.method, Method::Get, "{}", read.url);
+                h.reply(read.id, 200, "", r#"{"orderId":31,"symbol":"BTCUSDT","status":"CANCELED","clientOrderId":"chaser-31","executedQty":"0","side":"BUY","positionSide":"BOTH","time":1}"#);
+            }
             assert!(
                 h.result(120).unwrap().is_ok(),
                 "{variant:?} unknown={unknown}: {:?}",

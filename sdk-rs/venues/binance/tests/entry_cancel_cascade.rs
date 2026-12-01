@@ -677,3 +677,106 @@ fn coin_m_links_its_legs_on_the_algo_endpoint() {
         Some(format!("{}t", &id[..35]))
     );
 }
+
+#[test]
+fn a_rowless_own_entry_is_read_back_and_its_legs_cancelled() {
+    let mut h = ready("plain");
+    h.now += SETTLED_MS;
+    h.event(Event::Command(Command::CancelOrdersWithSymbols {
+        command: 9,
+        orders: vec![safe_cex_engine::model::CancelOrderRef {
+            id: "31".into(),
+            symbol: "BTCUSDT".into(),
+        }],
+        own_orders: true,
+    }));
+    let cancel = h.take("/fapi/v1/order");
+    assert_eq!(cancel.method, Method::Delete);
+    assert_eq!(param(&cancel.url, "orderId").as_deref(), Some("31"));
+    h.reply(
+        cancel.id,
+        200,
+        "",
+        &cancel_ack("0")
+            .replace("\"orderId\":77", "\"orderId\":31")
+            .replace("LK02B", "LK02S"),
+    );
+    // The stand-in carries no client ID: only Binance's row shows the link.
+    let read = h.take("/fapi/v1/order");
+    assert_eq!(read.method, Method::Get, "{}", read.url);
+    assert_eq!(param(&read.url, "orderId").as_deref(), Some("31"));
+    h.reply(
+        read.id,
+        200,
+        "",
+        &read_back("CANCELED", "0", "BOTH")
+            .replace("\"orderId\":77", "\"orderId\":31")
+            .replace("LK02B", "LK02S"),
+    );
+    let sl = take_leg_read(&mut h, 's');
+    h.reply(
+        sl.id,
+        200,
+        "",
+        &algo_row(201, 's', "STOP_MARKET", true, "BOTH"),
+    );
+    let leg = take_leg_cancel(&mut h, 201);
+    h.reply(
+        leg.id,
+        200,
+        "",
+        r#"{"algoId":201,"code":"200","msg":"success"}"#,
+    );
+    assert!(matches!(h.result(9), Some(Ok(_))), "{:?}", h.failures);
+}
+
+#[test]
+fn a_pm_leg_still_settling_at_the_command_bound_is_named() {
+    let entry = format!("{PM_LINK}S");
+    let mut h = pm_ready();
+    h.now += SETTLED_MS;
+    h.event(Event::Command(Command::CancelOrders {
+        command: 9,
+        ids: vec![entry.clone()],
+    }));
+    // Every answer arrives just inside its own 20 s, using up the command's 120 s.
+    let slow = |h: &mut Harness, path: &str, body: &str| {
+        let request = h.take(path);
+        h.now += 19_000.0;
+        h.reply(request.id, 200, "", body);
+    };
+    slow(
+        &mut h,
+        "/papi/v1/um/order",
+        &format!(
+            r#"{{"symbol":"BTCUSDT","orderId":77,"clientOrderId":"{entry}","origQty":"0.010","executedQty":"0","status":"CANCELED"}}"#
+        ),
+    );
+    slow(
+        &mut h,
+        "/papi/v1/um/order",
+        &read_back("CANCELED", "0", "BOTH").replace(&format!("{LINK}B"), &entry),
+    );
+    slow(
+        &mut h,
+        "/papi/v1/um/algo/algoOrder",
+        &algo_row(301, 's', "STOP_MARKET", true, "BOTH").replace(LINK, PM_LINK),
+    );
+    slow(&mut h, "/papi/v1/um/algo/order", r#"{"complete":true}"#);
+    let settling = format!(
+        r#"{{"algoId":301,"clientAlgoId":"{PM_LINK}s","symbol":"BTCUSDT","algoStatus":"NEW","actualOrderId":"","actualPrice":"0","triggerTime":0}}"#
+    );
+    for _ in 0..2 {
+        slow(&mut h, "/papi/v1/um/algo/algoOrder", &settling);
+        h.advance(500.0);
+    }
+    let (_, error) = h.failures.last().expect("failed");
+    let text = error.legacy_text();
+    assert!(text.contains("within the command bound"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "stop-loss leg {PM_LINK}s of cancelled entry {entry}"
+        )),
+        "{text}"
+    );
+}

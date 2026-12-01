@@ -154,8 +154,10 @@ same `CancelOrders`/`CancelOrdersWithSymbols` command:
    (measured live). A cascaded PM leg is read again every 500 ms, up to eight
    times, until Binance reports it `CANCELED`.
 
-Legs come from Binance, not the store, so a cancel sent before the private
-stream delivers them still finds them. Each of these ends the command by naming
+A rowless own order's stand-in (see Lost-row cancels) is read back too on
+USD-M and COIN-M, since only Binance's row shows its link; on PM its client ID
+shows it. Legs come from Binance, not the store, so a cancel sent before the
+private stream delivers them still finds them. Each of these ends the command by naming
 what may stay open:
 - a refused, lost or engine-sealed leg cancel;
 - an entry read-back that fails, belongs to another order, or is not `CANCELED`;
@@ -166,7 +168,8 @@ what may stay open:
   margin. On an older entry the leg was never placed;
 - a leg row that fails the checks above.
 
-Every terminal path also names unsent cascade calls. When the detail would
+Every terminal path also names unsent cascade calls, including one a failure
+stops just before sending, such as a PM leg still settling at the command bound. When the detail would
 overflow the roughly 4 KB terminal text budget, it lists the linked entries
 compactly, ending in "and N more".
 
