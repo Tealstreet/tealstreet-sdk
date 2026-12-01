@@ -170,6 +170,40 @@ it('leaves no failure arm in processSingleCommand that prints and returns', () =
   expect(direct).toHaveLength(4);
 });
 
+// Review at ef7b4413: helpers (webhook, hook, clients) print an error and return normally.
+it('fails any chain step that printed an error, wherever it printed from', async () => {
+  const { AsyncLocalStorage } = await import('node:async_hooks');
+  const printed: string[] = [];
+  const stepErrors = new AsyncLocalStorage<{ printed: number }>();
+  const adapter = {
+    printError: (message: string) => {
+      const step = stepErrors.getStore();
+      if (step) step.printed += 1;
+      printed.push(message);
+    },
+  };
+  const helper = async () => {
+    await Promise.resolve();
+    adapter.printError('webhook claim refused');
+  };
+  const fire = (body: () => Promise<void>, resolvedCommand = 'webhook claim') => {
+    const counter = { printed: 0 };
+    return stepErrors.run(counter, async () => {
+      await body();
+      if (counter.printed > 0) {
+        throw Object.assign(new Error(`"${resolvedCommand}" reported an error`), { alreadyReported: true });
+      }
+    });
+  };
+  await expect(fire(helper)).rejects.toMatchObject({ alreadyReported: true });
+  await expect(fire(async () => {})).resolves.toBeUndefined();
+  expect(printed).toEqual(['webhook claim refused']);
+  // The runner wires exactly this: the source must keep the same shape.
+  const source = sourceFunction('repl.ts', 'runStep');
+  expect(source).toContain('return stepErrors.run(printed, async () => {');
+  expect(source).toContain('if (printed.printed > 0) {');
+});
+
 it('a TWAP start failure that already reported is not wrapped and printed again', () => {
   const source = sourceFunction('repl.ts', 'processSingleCommand');
   const start = source.indexOf('throw stepFailure(`Failed to start TWAP');

@@ -12,6 +12,7 @@ import {
   StorageSessionCancelledError,
 } from './storage-context';
 import * as readline from 'readline';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import * as fs from 'fs';
 
 import chalk from 'chalk';
@@ -141,6 +142,18 @@ import { parseScriptInvocation } from './script-dispatcher';
 import { BRAND } from './brand';
 
 const adapter = createStandalonePlatformAdapter();
+/**
+ * Errors a running chain step printed, wherever they came from (helpers such as the
+ * webhook, hook and clients commands print and return). A step that printed one has
+ * failed, so `retry`, `set ec` and the chain's stop rule see it like a throw.
+ */
+const stepErrors = new AsyncLocalStorage<{ printed: number }>();
+const printAdapterError = adapter.printError.bind(adapter);
+adapter.printError = (message: string) => {
+  const step = stepErrors.getStore();
+  if (step) step.printed += 1;
+  printAdapterError(message);
+};
 const exchangeManager = new ExchangeManager(adapter);
 // Set exchange manager reference on adapter for connection status queries
 adapter.setExchangeManager(exchangeManager);
@@ -2105,7 +2118,15 @@ async function runStep(step: import('@tealstreet/cli-core').PreprocessedStep): P
     return;
   }
 
-  const fire = () => processSingleCommand(resolvedCommand, step.captureTo);
+  const fire = () => {
+    const printed = { printed: 0 };
+    return stepErrors.run(printed, async () => {
+      await processSingleCommand(resolvedCommand, step.captureTo);
+      if (printed.printed > 0) {
+        throw Object.assign(new Error(`"${resolvedCommand}" reported an error`), { alreadyReported: true });
+      }
+    });
+  };
 
   // Sleep — block the chain.
   if (step.block) {
