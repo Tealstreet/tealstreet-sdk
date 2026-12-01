@@ -237,6 +237,13 @@ Load-bearing details:
   is a `bun build --compile` binary; `@sentry/node`'s OpenTelemetry
   auto-instrumentation is not reliable there.
 - Same 2-per-5-minutes throttle as the web/mobile clients.
+- **No diagnostics-channel integrations, and no `tracesSampleRate`.** `@sentry/bun`
+  11.21 warns on stderr at every command when a channel-based integration is
+  installed without a Bun preload or bundler plugin. The CLI drops the
+  web-framework error integrations (Express, Fastify, Hapi, Hono, Koa, Nitro), and
+  leaves `tracesSampleRate` unset because even `0` installs the channel-based
+  database tracing integrations. `src/sentry.test.ts` runs these options under Bun
+  and fails if stderr carries a `[Sentry]` line.
 
 User-facing doc: [`cli/operations/config-files.md`](../documentation/cli/operations/config-files.md) → "Crash reporting".
 
