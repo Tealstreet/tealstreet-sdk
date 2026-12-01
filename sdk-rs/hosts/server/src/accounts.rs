@@ -655,7 +655,11 @@ impl Account {
             (requested, outbox.clone(), registration.map(Arc::from)),
         );
         outbox(crate::envelope::account_signing_mode(
-            label, requested, actual,
+            label,
+            requested,
+            actual,
+            // A browser signer survives, so a Cosigned choice returns it in place (AGT-383).
+            self.link.is_some(),
         ));
         true
     }
@@ -676,7 +680,10 @@ impl Account {
                 })
             {
                 outbox(crate::envelope::account_signing_mode(
-                    label, *requested, actual,
+                    label,
+                    *requested,
+                    actual,
+                    self.link.is_some(),
                 ));
             }
         }
@@ -2237,6 +2244,12 @@ impl Registry {
                             )? {
                                 return Ok(account);
                             }
+                        } else if init.release_in_place_only == Some(true) {
+                            // The page promised these algos keep running (TEAL-26); a resident
+                            // that would stop them is not the one it confirmed.
+                            return Err(crate::envelope::ModeTransitionRefusal::Changed
+                                .reason()
+                                .into());
                         } else if self.release_delegated(&account, holder, outbox.clone())? {
                             break 'existing;
                         }

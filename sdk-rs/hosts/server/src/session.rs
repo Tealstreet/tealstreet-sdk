@@ -651,7 +651,12 @@ impl Session {
                                 &completed.account_name,
                                 reason,
                                 requested_mode,
-                                envelope::AccountSigningMode::Cosigned,
+                                // An in-place-only release left the DELEGATED resident as it was.
+                                if reason == envelope::ModeTransitionRefusal::Changed {
+                                    envelope::AccountSigningMode::Delegated
+                                } else {
+                                    envelope::AccountSigningMode::Cosigned
+                                },
                             ),
                             None => envelope::init_unverified(
                                 &completed.account_name,

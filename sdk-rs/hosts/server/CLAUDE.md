@@ -233,6 +233,12 @@ dispatch handles never retain it. Reconfiguration shares that authority between
 accounts, and the last account owner drop erases retained engine handles.
 Confirmed joins and upgrades publish `account-signing-mode` to each confirmed
 registration's label/instanceId. Refusals have attached=false and no actualMode.
+An actualMode `delegated` confirmation also carries boolean `returnsInPlace`
+(`Account.link.is_some()`): true means a Cosigned choice returns the account in place
+with its algos running (AGT-383); false means it is released and rebuilt. Cosigned
+confirmations omit it; clients treat absence (older boxes) as false.
+A `releaseInPlaceOnly` init (the page promised the algos keep running) refuses a
+resident with no link with transient `mode_transition_changed` and changes nothing.
 Socket handover and possession verification precede any transition. A verified
 resident public-key join uses the local key proof, not an unsigned startup read.
 Coinbase COSIGNED proves its opaque CDP key through native JWT/private startup,
@@ -404,7 +410,8 @@ Permission failures and the Binance -2015/-2014, Bybit 10003/10010 and OKX
 keys use `key_invalid`. Network, timeout, rate-limit and venue-unavailable errors
 use `venue_unavailable`; missing/unrelated evidence stays `unknown`. Numeric
 namespaces are scoped to exact venue families, not prefixes. HyroTrader's
-ambiguous 10003 stays `unknown`: a disabled challenge can reject an unchanged
+ambiguous 10003, and any uncoded Hyro `authInvalid` (its private-auth denial has
+no code), stay `unknown`: a disabled challenge can reject an unchanged
 valid key, as its Bybit CLAUDE contract documents. This is coarse
 recovery guidance, never proof of a specific IP or permission defect. Raw venue
 text never enters this frame; typed JS-safe venue codes may accompany the class. The fixed message, transient flag, registration

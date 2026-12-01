@@ -258,3 +258,156 @@ fn a_trigger_order_without_legs_amends_its_trigger_in_place() {
     h.respond(read, r#"{"code":"0","data":[{"algoId":"78","triggerPrice":"61500","orderPrice":"60900","size":"3","state":"live"}]}"#);
     assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
 }
+
+/// A plain resting limit (no attached legs), from the open-orders census.
+fn plain(h: &mut Harness, filled: &str, state: &str, kind: &str) {
+    h.open_private();
+    h.modes();
+    h.reply(
+        "account/positions",
+        &format!("{{\"code\":\"0\",\"data\":[{POSITION}]}}"),
+    );
+    h.reply(
+        "balances",
+        r#"{"code":"0","data":[{"currency":"USDT","balance":"1010","available":"1000","frozen":"10"}]}"#,
+    );
+    h.reply("orders-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"{kind}","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"{filled}","price":"60000","state":"{state}"}}]}}"#));
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    for path in ["orders-tpsl-pending", "orders-algo-pending"] {
+        h.reply(path, r#"{"code":"0","data":[]}"#);
+    }
+}
+
+fn limit_status(h: &Harness) -> safe_cex_engine::model::OrderStatus {
+    h.e.store().order("12").expect("the limit").status
+}
+
+#[test]
+fn a_plain_limit_price_move_is_amended_in_place_and_read_back() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    let r = h.take("amend-order");
+    assert_eq!(
+        body(&r),
+        serde_json::json!({"instId":"BTC-USDT","orderId":"12","newPrice":"61000"})
+    );
+    assert!(!destructive(&h), "the limit is never cancelled");
+    h.respond(
+        r,
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    let read = h.take("order-detail");
+    assert!(
+        read.url.ends_with("instId=BTC-USDT&orderId=12"),
+        "{}",
+        read.url
+    );
+    h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"61000.000000000000000000","size":"10.000000000000000000","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert!(!destructive(&h));
+}
+
+/// Live 2026-12-01 (DOGE-USDT): a move past the band answers 102123 and the
+/// order keeps resting at its old price with the same orderId.
+#[test]
+fn a_plain_limit_move_past_the_price_band_is_refused_and_the_order_stays() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(90000.0), None);
+    let r = h.take("amend-order");
+    assert!(!destructive(&h));
+    h.respond(
+        r,
+        r#"{"code":"102123","msg":"Order maximum buy price is 66000 USDT"}"#,
+    );
+    let error = failure(&h).expect("the band refusal");
+    assert!(
+        error.message.contains("unchanged")
+            && error
+                .message
+                .contains("Order maximum buy price is 66000 USDT"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert!(!destructive(&h), "no cancel or re-place follows a refusal");
+    assert_eq!(limit_status(&h), safe_cex_engine::model::OrderStatus::Open);
+}
+
+/// Live 2026-12-01: a post-only move that would match answers 102060 and the order stays.
+#[test]
+fn a_post_only_move_that_would_match_is_refused_in_place() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "post_only");
+    amend(&mut h, OrderType::Limit, Some(70000.0), None);
+    let r = h.take("amend-order");
+    assert_eq!(
+        body(&r),
+        serde_json::json!({"instId":"BTC-USDT","orderId":"12","newPrice":"70000"})
+    );
+    h.respond(
+        r,
+        r#"{"code":"102060","msg":"Post-only amend rejected, order would immediately match."}"#,
+    );
+    let error = failure(&h).expect("the post-only refusal");
+    assert!(error.message.contains("unchanged"), "{}", error.message);
+    assert!(!destructive(&h));
+}
+
+/// BloFin does not say whether `newSize` counts fills, and a row can omit
+/// `filledSize`: any resize keeps the guarded replacement rather than guess.
+#[test]
+fn a_plain_limit_resize_keeps_the_replacement_path() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), Some(12.0));
+    assert!(
+        !h.pending.iter().any(|r| r.url.contains("amend-order")),
+        "a resize is not sent as a native edit"
+    );
+    assert!(destructive(&h), "the guarded replacement cancels first");
+}
+
+/// The caller restating the current total is a price move, filled or not.
+#[test]
+fn a_price_move_restating_the_total_is_amended_in_place() {
+    for (filled, state) in [("0", "live"), ("2", "partially_filled")] {
+        let mut h = Harness::new();
+        plain(&mut h, filled, state, "limit");
+        amend(&mut h, OrderType::Limit, Some(61000.0), Some(10.0));
+        let r = h.take("amend-order");
+        assert_eq!(
+            body(&r),
+            serde_json::json!({"instId":"BTC-USDT","orderId":"12","newPrice":"61000"}),
+            "{state}"
+        );
+        assert!(!destructive(&h));
+    }
+}
+
+#[test]
+fn a_partly_filled_plain_limit_moves_its_price_in_place() {
+    let mut h = Harness::new();
+    plain(&mut h, "2", "partially_filled", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    let r = h.take("amend-order");
+    assert_eq!(
+        body(&r),
+        serde_json::json!({"instId":"BTC-USDT","orderId":"12","newPrice":"61000"})
+    );
+    assert!(!destructive(&h));
+}
+
+/// BloFin does not say whether `newSize` counts fills, so a partly filled
+/// resize keeps the guarded replacement rather than guess.
+#[test]
+fn a_partly_filled_plain_limit_resize_keeps_the_replacement_path() {
+    let mut h = Harness::new();
+    plain(&mut h, "2", "partially_filled", "limit");
+    amend(&mut h, OrderType::Limit, None, Some(12.0));
+    assert!(
+        !h.pending.iter().any(|r| r.url.contains("amend-order")),
+        "a partly filled resize is not sent as a native edit"
+    );
+}
