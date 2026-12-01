@@ -542,15 +542,66 @@ impl Cascade {
     }
 }
 
-/// A cancelled entry the command didn't follow, because its link reached this
-/// client only in the cancel reply. Its legs are named, never guessed at.
-pub(super) fn missed_link(id: &str, body: &str) -> Option<String> {
-    let row = Row::read(body).filter(|row| row.order_id == id)?;
-    entry_link(Some(&row.client_order_id))?;
-    if row.filled().is_some_and(|filled| filled > 0.0) {
-        return None;
+/// Aster's answer for an order it no longer knows (`-2011`): it is not open.
+fn unknown_order(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value.get("code")?.as_i64())
+        == Some(-2011)
+}
+/// A leg cancel's reply proves the leg ended: its own row in a terminal state,
+/// or Aster no longer knowing it. Anything else leaves it possibly open.
+pub(super) fn leg_ended(id: &str, body: &str) -> bool {
+    match Row::read(body) {
+        Some(row) => {
+            row.order_id == id
+                && matches!(
+                    row.status.as_str(),
+                    "CANCELED" | "EXPIRED" | "FILLED" | "REJECTED"
+                )
+        }
+        None => unknown_order(body),
     }
+}
+/// Unfilled entries whose client ID neither the store nor this client's memory
+/// knows, decided at admission: only their cancel reply can rule a link out.
+pub(super) fn unidentified(cx: &Cx<'_, Pending>, links: &Links, job: &Job) -> Vec<String> {
+    job.steps
+        .iter()
+        .filter_map(|step| match &step.call {
+            Call::Cancel {
+                id,
+                filled_at_amend: None,
+                link: None,
+            } => Some(id),
+            _ => None,
+        })
+        .filter(|id| {
+            cx.store.order(id).is_some_and(|order| {
+                matches!(order.kind, OrderType::Limit | OrderType::Market)
+                    && order.filled == 0.0
+                    && order.client_order_id.as_deref().is_none_or(str::is_empty)
+                    && links.get(id).is_none()
+            })
+        })
+        .cloned()
+        .collect()
+}
+/// A cancelled entry the command didn't follow: its reply reveals a link, or the
+/// store never knew its client ID and the reply doesn't rule a link out with a
+/// plain client ID or a fill. Its legs are named, never guessed at. An
+/// already-gone reply (`-2011`) is ruling 5's residual.
+pub(super) fn missed_link(id: &str, body: &str, unidentified: bool) -> Option<String> {
+    let reason = match Row::read(body).filter(|row| row.order_id == id) {
+        Some(row) if row.filled().is_some_and(|filled| filled > 0.0) => return None,
+        Some(row) if entry_link(Some(&row.client_order_id)).is_some() => {
+            "Aster hadn’t reported its link yet"
+        }
+        Some(row) if !row.client_order_id.is_empty() => return None,
+        _ if unidentified && !unknown_order(body) => "Aster didn’t report its client ID",
+        _ => return None,
+    };
     Some(format!(
-        "Entry {id} was cancelled, but any stop-loss or take-profit placed with it may still be open: Aster hadn’t reported its link yet. Check your open orders and cancel them if you no longer want them"
+        "Entry {id} was cancelled, but any stop-loss or take-profit placed with it may still be open: {reason}. Check your open orders and cancel them if you no longer want them"
     ))
 }

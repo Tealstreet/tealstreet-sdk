@@ -373,6 +373,8 @@ struct Job {
     cascade: Option<cascade::Cascade>,
     /// Cancelled entries whose link only the cancel reply revealed.
     missed: Vec<String>,
+    /// Unfilled entries with no known client ID: their reply must rule a link out.
+    unidentified: Vec<String>,
 }
 impl Job {
     /// What the terminal must still name: unresolved legs of linked entries, and
@@ -687,6 +689,7 @@ impl AsterDex {
                     self.plan_cancel_refs(&orders).map(|mut job| {
                         job.error = error.map(not_sent);
                         cascade::attach(cx, &self.trading.links, &mut job);
+                        job.unidentified = cascade::unidentified(cx, &self.trading.links, &job);
                         job
                     }),
                 )
@@ -695,6 +698,7 @@ impl AsterDex {
                 command,
                 self.plan_cancel_refs(&orders).map(|mut job| {
                     cascade::attach(cx, &self.trading.links, &mut job);
+                    job.unidentified = cascade::unidentified(cx, &self.trading.links, &job);
                     job
                 }),
             ),
@@ -1200,12 +1204,12 @@ impl AsterDex {
             *status = response.as_ref().ok().map(|response| response.status);
         }
         // A user's cancel: a linked entry's, a cascade leg's, or a plain one (TEAL-181).
-        let (cancel_link, plain_cancel) = match &request.call {
+        let (cancel_link, cancel_id) = match &request.call {
             Call::Cancel {
                 id,
                 filled_at_amend: None,
                 link,
-            } => (*link, link.is_none().then(|| id.clone())),
+            } => (*link, Some(id.clone())),
             _ => (None, None),
         };
         let reply_body = response.as_ref().ok().map(|response| response.body);
@@ -1623,8 +1627,14 @@ impl AsterDex {
                     Err(_) => {}
                 },
                 (Some(cascade::Link::Leg(index, kind)), Some(cascade)) => {
+                    let ended = cancel_id
+                        .as_deref()
+                        .zip(reply_body)
+                        .is_some_and(|(id, body)| cascade::leg_ended(id, body));
                     let result = match &outcome {
-                        Ok(()) => Ok(()),
+                        Ok(()) if ended => Ok(()),
+                        // A reply that doesn't prove the leg ended leaves it possibly open.
+                        Ok(()) => Err(Some("Aster didn’t confirm it was cancelled".to_owned())),
                         Err(_) if uncertain => Err(None),
                         Err((code, message)) => Err(Some(refusal_text(*code, message))),
                     };
@@ -1635,8 +1645,10 @@ impl AsterDex {
                     );
                 }
                 _ => {
-                    if let (Some(id), Ok(()), Some(body)) = (&plain_cancel, &outcome, reply_body)
-                        && let Some(note) = cascade::missed_link(id, body)
+                    if let (None, Some(id), Ok(()), Some(body)) =
+                        (cancel_link, &cancel_id, &outcome, reply_body)
+                        && let Some(note) =
+                            cascade::missed_link(id, body, job.unidentified.contains(id))
                     {
                         job.missed.push(note);
                     }

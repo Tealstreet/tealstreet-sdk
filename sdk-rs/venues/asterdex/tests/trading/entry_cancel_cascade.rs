@@ -641,7 +641,10 @@ fn a_leg_cancel_reply_that_does_not_prove_the_leg_ended_names_it() {
         let mut h = Harness::linked('s', 0.0);
         h.cancel(&["100"]);
         let cancel = h.take(Method::Delete);
-        h.reply(cancel, &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"));
+        h.reply(
+            cancel,
+            &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+        );
         let read = h.expect_read();
         h.reply(read, &leg_row("101", 's', "NEW"));
         let leg = h.take(Method::Delete);
@@ -657,7 +660,10 @@ fn a_leg_cancel_reply_that_does_not_prove_the_leg_ended_names_it() {
     let mut h = Harness::linked('s', 0.0);
     h.cancel(&["100"]);
     let cancel = h.take(Method::Delete);
-    h.reply(cancel, &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"));
+    h.reply(
+        cancel,
+        &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+    );
     let read = h.expect_read();
     h.reply(read, &leg_row("101", 's', "NEW"));
     let leg = h.take(Method::Delete);
@@ -679,13 +685,23 @@ fn an_entry_with_no_known_client_id_needs_its_reply_to_rule_a_link_out() {
         let cancel = h.take(Method::Delete);
         h.reply(cancel, &body);
         let message = h.failure(2);
-        assert!(message.contains("Entry 100 was cancelled"), "{body}: {message}");
+        assert!(
+            message.contains("Entry 100 was cancelled"),
+            "{body}: {message}"
+        );
         assert!(message.contains("may still be open"), "{body}: {message}");
     }
 
     // A plain client ID, a fill, or an already-gone reply (ruling 5) succeeds as before.
     for body in [
-        row("100", "nY8xKfiVBYYj8btuDRYRQj", "LIMIT", "BUY", "CANCELED", "0"),
+        row(
+            "100",
+            "nY8xKfiVBYYj8btuDRYRQj",
+            "LIMIT",
+            "BUY",
+            "CANCELED",
+            "0",
+        ),
         row("100", "", "LIMIT", "BUY", "CANCELED", "0.5"),
         UNKNOWN_ORDER.to_owned(),
     ] {

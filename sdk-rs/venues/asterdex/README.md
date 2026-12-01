@@ -149,7 +149,9 @@ the account's read credential.
 
 Nothing is left open silently. Each of these ends the command naming the entry
 or leg that "may still be open":
-- a refused leg cancel, naming the leg's order ID and Aster's reply;
+- a refused leg cancel, naming the leg's order ID and Aster's reply, or an
+  accepted one whose reply isn't that leg's own row in a terminal state (an
+  already-gone `-2011` counts as ended);
 - an entry not proven cancelled unfilled, or a failed read-back;
 - a named leg Aster has no record of (`-2013`): the entry names it, so it was
   placed or its placement may still be in flight, and an absence never proves
@@ -157,7 +159,11 @@ or leg that "may still be open":
 - a leg row that fails the checks above, or is in an unknown state;
 - a lost read, or a lost or engine-sealed cancel, which keeps its Unknown
   outcome;
-- a cancel reply that reveals a link the store and memory never knew.
+- a cancel reply that reveals a link the store and memory never knew, or, for
+  an unfilled entry whose client ID neither knew, a successful reply that
+  doesn't rule a link out with the entry's own row carrying a plain client ID
+  or a fill. Aster's rows always carry `clientOrderId`, so ordinary cancels are
+  unaffected.
 
 Every terminal, including an engine-sealed one, also names earlier unresolved
 legs. Past about 3.5 KB of detail it lists the linked entries instead, ending in

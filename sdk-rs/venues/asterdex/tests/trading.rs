@@ -242,7 +242,10 @@ fn order(id: &str, kind: OrderType) -> Order {
         remaining: 1.0,
         reduce_only: true,
         close: None,
-        client_order_id: None,
+        // Aster rows always carry a clientOrderId (22 venue-generated characters).
+        // Without one, a cancel whose reply omits it can't rule out a bracket link
+        // and names possible legs (TEAL-181, Codex FINDINGS at b27ba96e).
+        client_order_id: Some(format!("plain{id}")),
         time_in_force: Some(TimeInForce::PostOnly),
         last_update: 0.0,
         trigger_type: Some(StopTriggerType::LastPrice),
