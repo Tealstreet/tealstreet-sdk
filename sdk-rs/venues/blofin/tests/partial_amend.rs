@@ -1,5 +1,5 @@
 //! A partly filled order's resize re-places only its unfilled remainder; a
-//! price-only edit moves it in place.
+//! price-only edit, or one restating the total, moves it in place.
 mod support;
 use safe_cex_engine::{Action, Command, Event};
 use support::*;
@@ -67,11 +67,6 @@ fn a_price_edit_moves_the_order_in_place() {
 }
 
 #[test]
-fn an_edit_keeping_the_total_replaces_the_remainder() {
-    assert_eq!(amend_replacement(PARTIAL, Some(6.0))[0]["size"], "4");
-}
-
-#[test]
 fn an_edit_growing_the_total_replaces_total_less_filled() {
     assert_eq!(amend_replacement(PARTIAL, Some(8.0))[0]["size"], "6");
 }
@@ -131,7 +126,7 @@ fn after_live(amount: Option<f64>) -> Result<serde_json::Value, String> {
 
 #[test]
 fn a_fill_seen_after_placement_still_sizes_the_remainder() {
-    assert_eq!(after_live(Some(6.0)).unwrap()[0]["size"], "4");
+    assert_eq!(after_live(Some(7.0)).unwrap()[0]["size"], "5");
 }
 
 const DETAIL: &str = r#"{"code":"0","msg":"success","data":{"instId":"BTC-USDT","orderId":"12","state":"partially_canceled","size":"6","filledSize":"2"}}"#;

@@ -1614,20 +1614,20 @@ impl Blofin {
             && source.algo_id.is_empty()
             && source.tp <= 0.0
             && source.sl <= 0.0
-            && (amount.is_none() || order.filled == 0.0)
+            && trigger.is_some()
+            && amount.is_none_or(|total| {
+                (num::adjust(total, m.precision.amount)
+                    - num::adjust(order.amount / contract, m.precision.amount))
+                .abs()
+                    < m.precision.amount / 2.0
+            })
         {
-            // A plain resting limit: BloFin refuses an out-of-band or matching
-            // post-only edit and keeps the order (live, 2026-12-01). Whether
-            // `newSize` counts fills is undocumented, so only an unfilled one resizes.
+            // A plain resting limit's price move: BloFin refuses an out-of-band or
+            // matching post-only edit and keeps the order (live, 2026-12-01). Whether
+            // `newSize` counts fills is undocumented, so a resize keeps the replacement.
             if let Some(price) = trigger {
                 body.new_price = Some(num::format(price));
                 fields.push(("price", price));
-            }
-            if let Some(size) = size {
-                let size = num::adjust(size, m.precision.amount);
-                positive(size, "amend amount")?;
-                body.new_size = Some(num::format(size));
-                fields.push(("size", size));
             }
             body.order_id = Some(&source.order_id);
             (

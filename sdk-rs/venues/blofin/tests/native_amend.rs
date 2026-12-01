@@ -355,26 +355,35 @@ fn a_post_only_move_that_would_match_is_refused_in_place() {
     assert!(!destructive(&h));
 }
 
+/// BloFin does not say whether `newSize` counts fills, and a row can omit
+/// `filledSize`: any resize keeps the guarded replacement rather than guess.
 #[test]
-fn an_unfilled_plain_limit_resize_sends_its_whole_new_size() {
+fn a_plain_limit_resize_keeps_the_replacement_path() {
     let mut h = Harness::new();
     plain(&mut h, "0", "live", "limit");
     amend(&mut h, OrderType::Limit, Some(61000.0), Some(12.0));
-    let r = h.take("amend-order");
-    assert_eq!(
-        body(&r),
-        serde_json::json!({"instId":"BTC-USDT","orderId":"12","newPrice":"61000","newSize":"12"})
+    assert!(
+        !h.pending.iter().any(|r| r.url.contains("amend-order")),
+        "a resize is not sent as a native edit"
     );
-    assert!(!destructive(&h));
-    h.respond(
-        r,
-        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
-    );
-    h.reply(
-        "order-detail",
-        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"12","state":"live"}}"#,
-    );
-    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert!(destructive(&h), "the guarded replacement cancels first");
+}
+
+/// The caller restating the current total is a price move, filled or not.
+#[test]
+fn a_price_move_restating_the_total_is_amended_in_place() {
+    for (filled, state) in [("0", "live"), ("2", "partially_filled")] {
+        let mut h = Harness::new();
+        plain(&mut h, filled, state, "limit");
+        amend(&mut h, OrderType::Limit, Some(61000.0), Some(10.0));
+        let r = h.take("amend-order");
+        assert_eq!(
+            body(&r),
+            serde_json::json!({"instId":"BTC-USDT","orderId":"12","newPrice":"61000"}),
+            "{state}"
+        );
+        assert!(!destructive(&h));
+    }
 }
 
 #[test]

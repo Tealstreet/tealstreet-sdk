@@ -25,14 +25,15 @@ Price-band refusals 102122-102125 (min/max buy, min/max sell) are Rejected
 with BloFin's own limit text, such as "Order maximum sell price is 302,471 USDT".
 They come back with order ID `0` and were captured live, not taken from the docs table.
 
-A plain resting limit (no attached TP/SL) is edited in place with one
-`POST /api/v1/trade/amend-order` (`newPrice`, and `newSize` only while unfilled),
-then read back through `order-detail`; it is never cancelled first (TEAL-29).
-Live 2026-12-01 on DOGE-USDT: in-band moves and resizes kept the orderId; a move
-past the band (`102123`) and a matching post-only move (`102060`, Rejected for
-amends only) left the order resting unchanged. BloFin does not say whether
-`newSize` counts fills, so a partly filled resize, and any entry with attached
-TP/SL, keep the guarded cancel and re-place.
+A plain resting limit's price move (no attached TP/SL; an amount equal to the
+current total counts as no resize) is edited in place with one
+`POST /api/v1/trade/amend-order` carrying only `newPrice`, then read back through
+`order-detail`; it is never cancelled first (TEAL-29). Live 2026-12-01 on
+DOGE-USDT: in-band moves kept the orderId; a move past the band (`102123`) and a
+matching post-only move (`102060`, Rejected for amends only) left the order
+resting unchanged. BloFin does not say whether `newSize` counts fills, and a row
+can omit `filledSize`, so every resize, and any entry with attached TP/SL, keeps
+the guarded cancel and re-place.
 
 Trading validation and compensating writes follow the legacy TS adapter.
 Normal split lots and grouped rows do not gain a whole-plan native min/max gate;
