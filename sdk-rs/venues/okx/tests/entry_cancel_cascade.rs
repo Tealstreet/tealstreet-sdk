@@ -255,24 +255,68 @@ fn legs_and_entry_the_store_has_not_seen_are_found_from_okx() {
         }),
     );
     let out = prepared(&mut e, 5.);
-    let action = Action::Http(request(&out).clone());
+    let placed = request(&out).clone();
+    // Follow the bracket this test placed, not the fixed `LINK` fixture.
+    let body: serde_json::Value = serde_json::from_str(placed.body.as_deref().unwrap()).unwrap();
+    let entry = body[0]["clOrdId"].as_str().unwrap().to_owned();
+    let stem = &entry[..31];
     reply(
         &mut e,
-        &action,
+        &Action::Http(placed),
         &envelope(r#"{"ordId":"1","sCode":"0","sMsg":""}"#),
         5.5,
     );
     prepared(&mut e, 5.5);
     let out = cancel(&mut e, &["1"]);
     let out = ok_cancel(&mut e, &out, 6.);
-    let out = entry_state(&mut e, &out, "canceled", "0");
-    let out = leg_read(&mut e, &out, 's', Some("2"), 6.);
-    assert!(cancels_algo(&out, "2"));
-    let out = ok_cancel(&mut e, &out, 7.);
-    let out = leg_read(&mut e, &out, 't', Some("3"), 7.);
-    assert!(cancels_algo(&out, "3"));
-    let out = ok_cancel(&mut e, &out, 8.);
+    let r = request(&out).clone();
+    assert!(r.url.contains("ordId=1"), "{}", r.url);
+    let row = format!(
+        r#"{{"instId":"BTC-USDT-SWAP","ordId":"1","clOrdId":"{entry}","state":"canceled","accFillSz":"0","sz":"1","side":"buy","ordType":"limit"}}"#
+    );
+    reply(&mut e, &Action::Http(r), &envelope(&row), 6.);
+    let mut out = prepared(&mut e, 6.);
+    for (mark, algo, now) in [('s', "2", 6.), ('t', "3", 7.)] {
+        let r = request(&out).clone();
+        assert!(
+            r.url.ends_with(&format!("algoClOrdId={stem}{mark}")),
+            "{}",
+            r.url
+        );
+        let leg = format!(
+            r#"{{"instId":"BTC-USDT-SWAP","algoId":"{algo}","algoClOrdId":"{stem}{mark}","state":"live","ordType":"conditional","side":"sell","reduceOnly":"true"}}"#
+        );
+        reply(&mut e, &Action::Http(r), &envelope(&leg), now);
+        let next = prepared(&mut e, now);
+        assert!(cancels_algo(&next, algo));
+        out = ok_cancel(&mut e, &next, now + 1.);
+    }
     assert!(done(&out), "{out:?}");
+}
+
+/// Codex FINDINGS at d5b85414 (ruling 6): a read-back whose valid link differs
+/// from the one placed, in leg mark or stem, names the legs and reads none.
+#[test]
+fn a_read_back_link_other_than_the_placed_one_fails_closed() {
+    for other in [
+        format!("{LINK}S"),
+        format!("{}B", LINK.replacen('4', "5", 1)),
+    ] {
+        let mut e = bracket(0.);
+        let out = cancel(&mut e, &["1"]);
+        let out = ok_cancel(&mut e, &out, 6.);
+        let r = request(&out).clone();
+        let row = format!(
+            r#"{{"instId":"BTC-USDT-SWAP","ordId":"1","clOrdId":"{other}","state":"canceled","accFillSz":"0","sz":"1","side":"buy","ordType":"limit"}}"#
+        );
+        reply(&mut e, &Action::Http(r), &envelope(&row), 6.);
+        let out = prepared(&mut e, 6.);
+        let message = failed(&out).unwrap_or_else(|| panic!("{other}: {out:?}"));
+        assert!(
+            message.contains("entry 1") && message.contains("may still be open"),
+            "{other}: {message}"
+        );
+    }
 }
 
 #[test]

@@ -198,8 +198,9 @@ pub struct Acknowledged {
     pub(crate) symbol: String,
     inst_id: String,
     algo: bool,
-    /// Placed as a bracket-linked entry, so its cancel reads it back (TEAL-19).
-    linked: bool,
+    /// The full `clOrdId` of a bracket-linked entry, so its cancel reads it back
+    /// and holds the read-back to this exact link (TEAL-19).
+    link: Option<String>,
     pub version: u64,
 }
 struct Job {
@@ -230,6 +231,8 @@ struct Cascade {
     inst_id: String,
     /// Native algo ids this command cancels anyway.
     cancelling: Vec<String>,
+    /// The entry's full `clOrdId` as placed, from the store or the placement ack.
+    known: String,
     /// From the entry's read-back: its link stem and side, and whether it is
     /// past the window in which a leg placement could still be in flight.
     link: String,
@@ -1446,20 +1449,25 @@ impl Okx {
             .collect();
         let mut cascade = Vec::new();
         for id in &ids {
-            let inst_id = match cx.store.order(id) {
+            let (inst_id, known) = match cx.store.order(id) {
                 Some(entry)
                     if !is_algo(entry.kind)
                         && entry.filled == 0.0
                         && entry_link(entry.client_order_id.as_deref()).is_some() =>
                 {
-                    cx.store
+                    let inst_id = cx
+                        .store
                         .market(&entry.symbol)
                         .ok_or_else(|| "unknown market".to_owned())?
                         .id
-                        .clone()
+                        .clone();
+                    (inst_id, entry.client_order_id.clone().unwrap_or_default())
                 }
                 None => match self.trading.acknowledged.get(id) {
-                    Some(order) if order.linked => order.inst_id.clone(),
+                    Some(order) if order.link.is_some() => (
+                        order.inst_id.clone(),
+                        order.link.clone().unwrap_or_default(),
+                    ),
                     _ => continue,
                 },
                 Some(_) => continue,
@@ -1479,6 +1487,7 @@ impl Okx {
                 entry: id.clone(),
                 inst_id,
                 cancelling: cancelling.clone(),
+                known,
                 link: String::new(),
                 side: String::new(),
                 pos_side: String::new(),
@@ -2044,6 +2053,10 @@ impl Okx {
                     let Some((link, legs, window)) = entry_link(Some(row.cl_ord_id)) else {
                         return Err("OKX didn’t report its link".to_owned());
                     };
+                    // Another stem or leg mark would read the wrong legs, or too few.
+                    if row.cl_ord_id != cascade.known {
+                        return Err("its link doesn’t match the one placed".to_owned());
+                    }
                     match (row.state, filled == 0.0) {
                         ("canceled" | "mmp_canceled", true) => {
                             // An unreadable creation time is treated as recent.
@@ -2565,7 +2578,10 @@ impl Okx {
                             symbol: market.symbol.clone(),
                             inst_id: identity.inst_id,
                             algo: !ack.algo_id.is_empty(),
-                            linked: entry_link(identity.cl_ord_id.as_deref()).is_some(),
+                            link: identity
+                                .cl_ord_id
+                                .clone()
+                                .filter(|id| entry_link(Some(id)).is_some()),
                             version: self.account.revision,
                         },
                     );

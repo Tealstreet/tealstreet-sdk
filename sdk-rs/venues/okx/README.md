@@ -221,7 +221,8 @@ command then:
 1. cancels the entry as before;
 2. reads the entry back (`GET /api/v5/trade/order`). A fill above 0 ends the
    cascade there. This entry is known linked, so a row whose `clOrdId` is missing
-   or doesn't read as a link names its legs as "may still be open";
+   or doesn't read as a link, or differs from the `clOrdId` placed (held from the
+   store or the placement acknowledgement), names its legs as "may still be open";
 3. if that row says `canceled` (or `mmp_canceled`) with `accFillSz` 0, reads
    each leg the entry names, by its linked `algoClOrdId`
    (`GET /api/v5/trade/order-algo`);
