@@ -245,7 +245,11 @@ identities its own clients placed, read through `AccountHandle::placements`
     another login swaps for one of the same kind (deleting this login's TP,
     then joining its own) while this login's view lags both steps: the rows
     look unchanged, so the order stays this login's. A leg lost while an own
-    join is still provisional makes the order joint.
+    join is still provisional makes the order joint, and a join of an order
+    already holding both legs, or one that then loses a leg, expects none. Not
+    detected: a join applied before this login's own in-flight delete of that
+    leg kind, the delete seen before the ack; the next leg anyone adds within
+    a minute counts as this login's.
 - **OKX TP/SL legs** placed with an order are their own `order-algo` writes,
   never `attachAlgoOrds`, so each leg's `algoId` is in its completion and the
   child its trigger creates links as above (`tests/own_placements_okx.rs`).

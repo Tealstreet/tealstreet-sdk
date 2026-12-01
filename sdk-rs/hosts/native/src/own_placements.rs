@@ -183,6 +183,8 @@ fn leg_kind(leg: &str) -> &str {
 /// add a leg until one is deleted. Not detected: a join this account sends
 /// while its view lags another client's join of the same algo (at once, or
 /// during a reconnect) also succeeds, re-pricing that leg, and is claimed.
+/// Nor a join applied before this account's own in-flight delete of that
+/// leg kind whose delete is seen before the ack: the leg added next is its.
 const OWN_JOIN_WINDOW: Duration = Duration::from_secs(60);
 
 /// A fill's native order id on a client-keyed venue (`OwnPlacements::resolve`).
@@ -573,6 +575,10 @@ impl OwnPlacements {
             if lost && self.provisional.remove(&key).is_some() {
                 self.mark_joint(&key, &aliases, now);
             }
+            // Nor does it expect a leg back once one is gone (Review Q).
+            if lost {
+                self.own_joins.remove(&key);
+            }
             let grew = seen.is_some_and(|seen| legs.iter().any(|leg| !seen.contains(leg)));
             let own_join = grew
                 && self
@@ -696,7 +702,14 @@ impl OwnPlacements {
             let key = (symbol.clone(), id);
             // A leg already seen in flight was just settled; an expectation left for
             // it would let the next leg anyone adds count as this account's own.
-            if !self.joint.contains_key(&key) && !seen.contains(&key) {
+            // An order already holding both legs cannot grow: the join only
+            // re-priced a same-kind leg whose delete was in flight (Review Q).
+            let full = self.leg_rows.get(&key).is_some_and(|(legs, _)| {
+                ["sl", "tp"]
+                    .iter()
+                    .all(|kind| legs.iter().any(|leg| leg_kind(leg) == *kind))
+            });
+            if !self.joint.contains_key(&key) && !seen.contains(&key) && !full {
                 if self.own_joins.len() >= CAPACITY {
                     self.own_joins.retain(|_, expiry| now < *expiry);
                 }
@@ -1205,6 +1218,23 @@ mod tests {
             !placements.placed(BTC, "b-child"),
             "A claimed B's swapped leg"
         );
+    }
+
+    /// Review Q (036dd9a6): A's join only re-priced its own TP (its delete was
+    /// in flight), so it expects no new leg; B's TP added within a minute,
+    /// after A saw its own deleted, is joint.
+    #[test]
+    fn a_join_that_only_re_priced_a_leg_expects_none() {
+        let symbols = [BTC.to_owned()];
+        let mut placements = OwnPlacements::default();
+        placements.record(BTC, "77");
+        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| false);
+        let joinable = placements.joinable(&symbols);
+        placements.settle(&symbols, Some(r#"["77"]"#), &joinable);
+        placements.observe_legs(&[leg("77_sl")], |_| false);
+        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| false);
+        placements.link(BTC, "b-child", &["77".into()]);
+        assert!(!placements.placed(BTC, "b-child"), "A claimed B's leg");
     }
 
     /// Review B's and C's first-look variants: B's TP joins A's new full SL
