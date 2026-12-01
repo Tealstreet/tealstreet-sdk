@@ -64,12 +64,15 @@ it.skipIf(process.platform === 'win32')(
 
 // Re-check @753127e6 on NX #10710: a client id from an older, readable trusted-clients.json
 // replayed in hello must not be welcomed (and handed the pairing id) without a prompt.
-it('asks again for a client trusted before trusted clients were owner-only', async () => {
+it('retires a client id trusted before trusted clients were owner-only', async () => {
   const legacy = { clientId: 'legacy-client', label: 'old', origin: 'https://preview.tealstreet.io', approvedAt: 1 };
   writeFileSync(join(dir, 'trusted-clients.json'), JSON.stringify({ clients: [legacy] }), { mode: 0o644 });
   const state = await import('./state');
   expect(state.isTrusted('legacy-client')).toBeUndefined();
-  expect(state.isTrusted('unknown-client')).toBeUndefined();
-  state.addTrustedClient({ clientId: 'legacy-client', label: 'old', origin: legacy.origin });
-  expect(state.isTrusted('legacy-client')).toMatchObject({ clientId: 'legacy-client', ownerOnly: true });
+  expect(state.isRetiredClientId('legacy-client')).toBe(true);
+  // An unknown id is prompted as before, and an approval is trusted, not retired.
+  expect(state.isRetiredClientId('fresh-client')).toBe(false);
+  state.addTrustedClient({ clientId: 'fresh-client', label: 'new', origin: legacy.origin });
+  expect(state.isTrusted('fresh-client')).toMatchObject({ ownerOnly: true });
+  expect(state.isRetiredClientId('fresh-client')).toBe(false);
 });

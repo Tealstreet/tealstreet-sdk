@@ -49,9 +49,10 @@ When the web app's CLI tab targets `listener`, it opens
    per browser-tab namespace; max 64 chars. `label` is an optional human
    string for the trust prompt.
 3. **Trust check.** The CLI looks up `clientId` in
-   `~/.tealstreet/trusted-clients.json`. Known clients pass through silently,
-   except ones approved by a CLI older than the owner-only pairing id, which are
-   asked about once more.
+   `~/.tealstreet/trusted-clients.json`. Known clients pass through silently.
+   A client id approved by a CLI older than the owner-only pairing id is
+   refused (`rejected`, close `4001`); current web builds present a new id,
+   which you approve once.
    Unknown clients pause the WS handshake and trigger a REPL prompt asking
    the operator to approve or deny.
 4. **Accept or reject.** On approval the CLI replies

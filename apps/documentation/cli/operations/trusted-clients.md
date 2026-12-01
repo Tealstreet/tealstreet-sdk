@@ -79,7 +79,7 @@ close codes — is documented in
 | `label`      | Optional human string from the `hello` frame. Shown in the approval prompt. |
 | `origin`     | The browser-supplied origin header at connect time.                         |
 | `approvedAt` | Unix ms timestamp of the operator approval.                                 |
-| `ownerOnly`  | Set by CLIs that write this file owner-only (0600). An entry without it came from an older, readable file and is asked about once more before it is trusted again. |
+| `ownerOnly`  | Set by CLIs that write this file owner-only (0600). An entry without it came from an older, readable file, so its client id is refused; the web app pairs again with a new id. |
 
 Keep the file private (the CLI writes it 0600): a trusted `clientId` is
 welcomed without a prompt and is sent this CLI's pairing id. Losing it just

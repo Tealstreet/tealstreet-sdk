@@ -9,7 +9,7 @@ import type { ServerWebSocket, WebSocketHandler } from 'bun';
 import type { StandalonePlatformAdapter } from '../platform-adapter';
 import { logger } from '../logger';
 import { isOriginAllowed, getUserEmail } from './auth';
-import { isTrusted, addTrustedClient, getPairingId } from './state';
+import { isTrusted, isRetiredClientId, addTrustedClient, getPairingId } from './state';
 import { promptApproval } from './prompt';
 import { handleCmdExec, type ProcessCommandFn } from './handlers/cmd';
 import { handleMutateAccount } from './handlers/account';
@@ -172,6 +172,15 @@ export function buildWebSocketHandler({
         ws.data.label = parsed.label ?? '';
         ws.data.webCrossTradeActive = parsed.webCrossTradeActive === true;
         maybeWarnCrossTradeBoth(adapter, ws);
+
+        if (isRetiredClientId(parsed.clientId)) {
+          logger.warn(
+            `listener: refused retired client id ${parsed.clientId.slice(0, 8)} (reload the web app to pair again)`,
+          );
+          sendRejected(ws);
+          ws.close(4001, 'client-id-retired');
+          return;
+        }
 
         const known = isTrusted(parsed.clientId);
         if (known) {

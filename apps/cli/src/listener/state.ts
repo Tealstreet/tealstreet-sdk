@@ -133,11 +133,19 @@ function isValidClientId(id: unknown): id is string {
 /**
  * A trusted client is welcomed without a prompt, and `welcome` carries the
  * pairing id. Entries from before this file was owner-only may have been read
- * (a legacy copy also survives profile migration), so a replayed id would get
- * the pairing id unprompted; they need one fresh approval, which re-adds them.
+ * (a legacy copy also survives profile migration), so they are not trusted.
  */
 export function isTrusted(clientId: string): TrustedClient | undefined {
   return loadTrustedClients().clients.find((c) => c.clientId === clientId && c.ownerOnly === true);
+}
+
+/**
+ * A client id from such an entry is refused outright rather than re-approved:
+ * approving it again would leave the disclosed copy usable. Current web builds
+ * present a fresh id instead (NX `tealstreet:cli:pairingClientId`).
+ */
+export function isRetiredClientId(clientId: string): boolean {
+  return loadTrustedClients().clients.some((c) => c.clientId === clientId && c.ownerOnly !== true);
 }
 
 export function addTrustedClient(entry: { clientId: string; label: string; origin: string }): void {
