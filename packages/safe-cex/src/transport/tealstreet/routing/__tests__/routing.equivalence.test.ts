@@ -282,12 +282,20 @@ describe('routing table / resolver (Epic 1 net)', () => {
       fallback: 'wss://bybit-proxy-ja.tealstreet.io/v5/public/linear',
     });
     expect(resolveExchangeRouting('bybitdemo', offProxy).wsPrivate.fallback).toBeUndefined();
-    // Every passthrough reaches mainnet only, so testnet resolutions carry none.
+    // Bybit and OKX passthroughs reach mainnet only, while testnet uses its own host.
     for (const ex of ['bybit', 'bybitdemo', 'okx'] as ExchangeName[]) {
       const testnet = resolveExchangeRouting(ex, { ...offProxy, testnet: true });
       expect([testnet.wsPublic, testnet.wsPrivate, testnet.wsBusiness].map((ws) => [ws.fallback, ws.relay]), ex)
         .toEqual([[undefined, undefined], [undefined, undefined], [undefined, undefined]]);
     }
+    // Bitget's testnet shares the mainnet WS origins and Bitunix forces its fallback on
+    // `tealstreetWsRoute`, so neither loses its route on testnet.
+    expect(resolveExchangeRouting('bitget', { ...offProxy, testnet: true }).wsPublic.fallback).toBe(
+      resolveExchangeRouting('bitget', offProxy).wsPublic.fallback,
+    );
+    expect(resolveExchangeRouting('bitunix', { ...offProxy, testnet: true }).wsPublic.fallback).toBe(
+      resolveExchangeRouting('bitunix', offProxy).wsPublic.fallback,
+    );
   });
 
   it('tunnel relay candidates attach to bybit/okx PRIVATE direct resolutions only', () => {

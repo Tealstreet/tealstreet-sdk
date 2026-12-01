@@ -13876,6 +13876,7 @@
       },
       "ws": {
         "public": {
+          "fallback": "wss://bitget-public-proxy-ja.tealstreet.io/v2/ws/public",
           "initialSilentConnects": 1
         },
         "private": {
@@ -14974,6 +14975,7 @@
       },
       "ws": {
         "public": {
+          "fallback": "wss://bitget-public-proxy-ja.tealstreet.io/v2/ws/public",
           "initialSilentConnects": 1
         },
         "private": {
@@ -16072,6 +16074,7 @@
       },
       "ws": {
         "public": {
+          "fallback": "wss://bitget-public-proxy-ja.tealstreet.io/v2/ws/public",
           "initialSilentConnects": 1
         },
         "private": {
@@ -25388,9 +25391,15 @@
         "tunnelUrl": "wss://fsjnpy143pbz-tyo.tealstreet.io/tunnel"
       },
       "ws": {
-        "public": {},
-        "private": {},
-        "business": {}
+        "public": {
+          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/public/"
+        },
+        "private": {
+          "fallback": "wss://bitunix-fapi-proxy-ja.tealstreet.io/private/"
+        },
+        "business": {
+          "fallback": "wss://bitunix-api-proxy-ja.tealstreet.io/ws-futures/?from=contract&compress=2"
+        }
       },
       "wsHeaders": {
         "Origin": "https://preview.tealstreet.io",

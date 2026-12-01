@@ -2070,6 +2070,12 @@ describe('Bitunix explicit WebSocket routing', () => {
     } finally { transport.dispose!(); }
   });
 
+  it('keeps the explicit route on testnet', () => {
+    const plan = resolveEngineRoutingPlan('bitunix', options({ tealstreetWsRoute: true, testnet: true }), 'https://fapi.bitunix.com');
+    expect(plan.ws.public.host).toBe('wss://bitunix-fapi-proxy-ja.tealstreet.io/public/');
+    expect(plan.ws.private.host).toBe('wss://bitunix-fapi-proxy-ja.tealstreet.io/private/');
+  });
+
   it('keeps direct-provider sockets direct and reports unsupported explicit routing', () => {
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const raw = makeRaw();
