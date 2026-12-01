@@ -1218,6 +1218,41 @@ fn retired_place_settles_from_the_immediate_reconcile_hook_once() {
     )));
     assert!(terminal(&again, 870).is_empty());
 }
+/// A native replace sealed Unknown before the venue sees its reply may still have
+/// moved the order: its symbol owes an open-orders read after the signed expiry.
+#[test]
+fn retired_native_replace_owes_a_post_expiry_open_orders_read() {
+    let (mut e, _) = started();
+    let mut resting = cached_order("old-live");
+    resting.time_in_force = Some(TimeInForce::GoodTillCancel);
+    e.store_mut().upsert_order(resting);
+    let output = at(
+        &mut e,
+        NOW + 10.,
+        Event::Command(Command::AmendOrder {
+            command: 872,
+            id: "old-live".into(),
+            price: Some(67900.),
+            amount: None,
+        }),
+    );
+    let output = release(&mut e, NOW + 10., output);
+    let request = wire(&output, "g-orders/replace");
+    let failed = reply(&mut e, NOW + 11., &request, 408, "{}");
+    assert_eq!(
+        terminal(&failed, 872)[0].as_ref().unwrap_err().outcome,
+        Some(Outcome::Unknown)
+    );
+    let expiry = value_header(&request, "x-phemex-request-expiry")
+        .parse::<f64>()
+        .unwrap()
+        * 1000.;
+    assert!(
+        failed.iter().any(|action| matches!(action,
+            Action::SetTimer { at_ms, .. } if *at_ms == expiry + 5000.)),
+        "the post-expiry open-orders read is owed"
+    );
+}
 #[test]
 fn retired_cancel_restores_unchanged_canceling_row_before_next_command() {
     let (mut e, _) = started();

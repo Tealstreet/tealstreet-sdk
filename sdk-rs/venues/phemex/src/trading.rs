@@ -368,8 +368,12 @@ enum Call {
         before: Vec<Order>,
         ids: Vec<String>,
     },
-    /// A plain limit's native edit; the order keeps its id.
-    Amend { before: Box<Order> },
+    /// A plain limit's native price move; the order keeps its id.
+    Amend {
+        before: Box<Order>,
+        /// The rounded price sent, which the acknowledgement must echo.
+        price: f64,
+    },
     /// A nuke's venue cancel-all; it names no order, so no row or repair state follows it.
     CancelAccount,
     Settings {
@@ -405,8 +409,19 @@ pub(crate) fn unproven_diagnostics(
         }
     }
 }
-/// A replace answer proves the edit only with every field present: bizError and
-/// ordStatus are required, unlike a create's `Identity` (live: bizError 0, New).
+/// The symbols an uncertain write may have changed: a placement job's, plus a
+/// native replace's, which is read back like a placement.
+fn uncertain_symbols(mut symbols: Vec<String>, call: &Call) -> Vec<String> {
+    if let Call::Amend { before, .. } = call
+        && !symbols.contains(&before.symbol)
+    {
+        symbols.push(before.symbol.clone());
+    }
+    symbols
+}
+/// A replace answer proves the edit only with every field present: bizError,
+/// ordStatus, execStatus and the new priceRp are required, unlike a create's
+/// `Identity` (live: bizError 0, New, PendingReplace, the requested price).
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReplaceAck {
@@ -414,6 +429,9 @@ struct ReplaceAck {
     order_id: String,
     biz_error: i64,
     ord_status: String,
+    exec_status: String,
+    #[serde(deserialize_with = "crate::wire::optional_number")]
+    price_rp: Option<f64>,
     #[serde(default)]
     code: i64,
     #[serde(default)]
@@ -1235,9 +1253,17 @@ impl PhemexPerpetuals {
             && parent.kind == OrderType::Limit
             && tp.is_none()
             && sl.is_none()
-            && (amount.is_none() || parent.filled == 0.)
+            && let Some(price) = price
+            && amount.is_none_or(|total| {
+                cx.store.market(&parent.symbol).is_some_and(|m| {
+                    (num::adjust(total, m.precision.amount)
+                        - num::adjust(parent.amount, m.precision.amount))
+                    .abs()
+                        < m.precision.amount / 2.0
+                })
+            })
         {
-            return self.native_replace(cx, parent, position_side, price, amount);
+            return self.native_replace(cx, parent, position_side, price);
         }
         let opts = PlaceOrderOpts {
             symbol: parent.symbol.clone(),
@@ -1311,16 +1337,15 @@ impl PhemexPerpetuals {
         Ok(cancel)
     }
 
-    /// A plain limit's edit in place: Phemex answers a refusal with data null and
-    /// keeps the order resting (live, 2026-12-01). Whether `orderQtyRq` counts
-    /// fills is undocumented, so only an unfilled order is resized here.
+    /// A plain limit's price move in place: Phemex answers a refusal with data null
+    /// and keeps the order resting (live, 2026-12-01). Whether `orderQtyRq` counts
+    /// fills is undocumented, so a resize keeps the cancel and re-place.
     fn native_replace(
         &self,
         cx: &Cx<'_, Pending>,
         parent: &Order,
         position_side: Option<&str>,
-        price: Option<f64>,
-        amount: Option<f64>,
+        price: f64,
     ) -> Result<VecDeque<Step>, String> {
         let m = cx
             .store
@@ -1336,27 +1361,20 @@ impl PhemexPerpetuals {
         if !matches!(pos_side.as_str(), "Merged" | "Long" | "Short") {
             return Err("Phemex amendment position side is invalid".into());
         }
-        let price = price.map(|p| positive(p, m.precision.price)).transpose()?;
-        let qty = amount
-            .map(|q| positive(q, m.precision.amount))
-            .transpose()?;
-        let mut params = vec![
+        let price = positive(price, m.precision.price)?;
+        let params = vec![
             ("symbol", self.native_symbol(&m.symbol).to_owned()),
             ("orderID", parent.id.clone()),
             ("posSide", pos_side),
+            ("priceRp", num::format(price)),
         ];
-        if let Some(price) = price {
-            params.push(("priceRp", num::format(price)));
-        }
-        if let Some(qty) = qty {
-            params.push(("orderQtyRq", num::format(qty)));
-        }
         Ok(VecDeque::from([Step {
             method: Method::Put,
             path: "/g-orders/replace",
             query: query(params),
             call: Call::Amend {
                 before: Box::new(parent.clone()),
+                price,
             },
             replacement: None,
         }]))
@@ -2413,7 +2431,8 @@ impl PhemexPerpetuals {
                     Call::Place { order, .. } => Some(&**order),
                     _ => None,
                 };
-                self.note_uncertain_orders(retired.placing, lost, expiry + CLOCK_SKEW_MS);
+                let symbols = uncertain_symbols(retired.placing, &retired.request.call);
+                self.note_uncertain_orders(symbols, lost, expiry + CLOCK_SKEW_MS);
             }
         }
         restored
@@ -2539,7 +2558,7 @@ impl PhemexPerpetuals {
                         | 20004
                         | 39999
                 );
-                if let Call::Amend { before } = call
+                if let Call::Amend { before, .. } = call
                     && env.data.as_ref().is_none_or(|data| data.get() == "null")
                     && listed
                 {
@@ -2690,7 +2709,7 @@ impl PhemexPerpetuals {
                         return Err(error);
                     }
                 }
-                Call::Amend { before } => {
+                Call::Amend { before, price } => {
                     let raw = env
                         .data
                         .filter(|raw| raw.get() != "null")
@@ -2701,6 +2720,11 @@ impl PhemexPerpetuals {
                         || ack.biz_error != 0
                         || ack.code != 0
                         || !matches!(ack.ord_status.as_str(), "New" | "PartiallyFilled")
+                        || !matches!(
+                            ack.exec_status.as_str(),
+                            "PendingReplace" | "Replaced" | "ReAdded"
+                        )
+                        || ack.price_rp != Some(*price)
                         || ack
                             .symbol
                             .as_deref()
@@ -3309,13 +3333,10 @@ impl PhemexPerpetuals {
             } else {
                 expiry + CLOCK_SKEW_MS
             };
-            let mut symbols = job.map(|job| job.placing).unwrap_or_default();
-            // A replace that may have landed is read back like a placement.
-            if let Call::Amend { before } = &request.call
-                && !symbols.contains(&before.symbol)
-            {
-                symbols.push(before.symbol.clone());
-            }
+            let symbols = uncertain_symbols(
+                job.map(|job| job.placing).unwrap_or_default(),
+                &request.call,
+            );
             self.orders_uncertain(cx, symbols, lost, read_at);
         } else {
             self.orders_uncertain(cx, vec![], None, cx.now);

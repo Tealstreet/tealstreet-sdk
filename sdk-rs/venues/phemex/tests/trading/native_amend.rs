@@ -1,4 +1,4 @@
-//! A plain resting limit moves with one native `PUT /g-orders/replace`, so a
+//! A plain resting limit's price move is one native `PUT /g-orders/replace`, so a
 //! refused edit never cancels it first (TEAL-29). Bodies follow the live
 //! DOGEUSDT capture of 2026-12-01.
 use super::*;
@@ -51,9 +51,9 @@ fn a_plain_limit_price_move_is_one_native_replace() {
 fn a_refused_replace_leaves_the_order_and_is_rejected() {
     let mut e = engine();
     plain(&mut e);
-    let a = amend(&mut e, None, Some(0.9));
+    let a = amend(&mut e, Some(67900.), None);
     let w = writes(&a);
-    assert_eq!(p(&w[0], "orderQtyRq").as_deref(), Some("0.9"));
+    assert!(w[0].url.contains("/g-orders/replace?"), "{}", w[0].url);
     let a = respond(
         &mut e,
         &w[0],
@@ -119,8 +119,47 @@ fn a_partly_filled_limit_moves_its_price_in_place() {
     assert_eq!(p(&w[0], "orderQtyRq"), None);
 }
 
-/// Phemex does not say whether `orderQtyRq` counts fills, so a partly filled
-/// resize keeps the cancel and re-place rather than guess.
+/// Phemex does not say whether `orderQtyRq` counts fills, and a row's fill can
+/// lag, so any resize keeps the cancel and re-place rather than guess.
+#[test]
+fn an_unfilled_resize_keeps_the_replacement_path() {
+    let mut e = engine();
+    plain(&mut e);
+    let a = amend(&mut e, Some(67900.), Some(0.2));
+    let w = writes(&a);
+    assert!(!w[0].url.contains("/g-orders/replace"), "{}", w[0].url);
+}
+
+/// The caller restating the current total is a price move, filled or not.
+#[test]
+fn a_price_move_restating_the_total_is_replaced_in_place() {
+    for filled in [0., 0.04] {
+        let mut e = engine();
+        let mut old = order("old");
+        old.filled = filled;
+        old.remaining = 0.1 - filled;
+        e.store_mut().upsert_order(old);
+        let a = amend(&mut e, Some(67900.), Some(0.1));
+        let w = writes(&a);
+        assert_eq!(w.len(), 1, "{filled}");
+        assert!(w[0].url.contains("/g-orders/replace?"), "{}", w[0].url);
+        assert_eq!(p(&w[0], "orderQtyRq"), None, "{filled}");
+    }
+}
+
+#[test]
+fn a_partly_filled_resize_keeps_the_replacement_path_too() {
+    let mut e = engine();
+    let mut old = order("old");
+    old.filled = 0.04;
+    old.remaining = 0.06;
+    e.store_mut().upsert_order(old);
+    let a = amend(&mut e, Some(67900.), Some(0.2));
+    let w = writes(&a);
+    assert!(!w[0].url.contains("/g-orders/replace"), "{}", w[0].url);
+}
+
+/// A resize alone also keeps the replacement.
 #[test]
 fn a_partly_filled_resize_keeps_the_replacement_path() {
     let mut e = engine();
@@ -134,12 +173,13 @@ fn a_partly_filled_resize_keeps_the_replacement_path() {
 }
 
 /// Only a full acknowledgement proves the edit: a same-id answer missing
-/// bizError or ordStatus, or one that contradicts itself, stays Unknown.
+/// bizError, ordStatus, execStatus or the new priceRp, or one that contradicts
+/// itself or still shows the old price, stays Unknown.
 #[test]
 fn an_incomplete_or_contradictory_replace_answer_is_unknown() {
     let full = replaced("67900", "0.1");
     let mut cases = Vec::new();
-    for field in ["bizError", "ordStatus"] {
+    for field in ["bizError", "ordStatus", "execStatus", "priceRp"] {
         let mut body = full.clone();
         body["data"].as_object_mut().unwrap().remove(field);
         cases.push(body);
@@ -149,6 +189,9 @@ fn an_incomplete_or_contradictory_replace_answer_is_unknown() {
         ("code", json!(11001)),
         ("ordStatus", json!("Rejected")),
         ("ordStatus", json!("Canceled")),
+        ("execStatus", json!("Rejected")),
+        ("execStatus", json!("Canceled")),
+        ("priceRp", json!("69000")),
         ("symbol", json!("ETHUSDT")),
     ] {
         let mut body = full.clone();
