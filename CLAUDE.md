@@ -59,8 +59,9 @@ A reduce-only or `close` order carrying a non-zero stop-loss or take-profit is r
 every `placeOrder`/`placeOrders` with `reduceOnlyWithAttachedLegs`.
 
 Binance USD-M/COIN-M limit amends are one native modify, so a refused move leaves the
-order resting; PM, Spot, Options and every stop keep cancel-replace. Answer mapping and
-the modify-count limit: `sdk-rs/venues/binance/README.md` "Limit amends" (TEAL-30).
+order resting; PM, Spot, Options and every stop keep cancel-replace. A PM or Spot limit
+whose replacement would break PERCENT_PRICE is refused before its cancel. Answer mapping,
+the band check and the modify-count limit: `sdk-rs/venues/binance/README.md` "Limit amends" (TEAL-30).
 
 Hyperliquid amends a passive plain limit with one `batchModify` (TEAL-33). HL cancels
 first, so "Error placing new order during modify" is the lost-order outcome; only its
@@ -76,6 +77,10 @@ may have been cancelled and end Unknown, so the orders are re-read (TEAL-32). Se
 A refused Bitget Classic `modify-order` falls back to cancel-then-place only on 40922 (not a
 `live` limit) over a fill the store already holds; every other refusal leaves the order untouched. Every limit amend first checks
 the published `buy/sellLimitPriceRatio` band (TEAL-31). See `sdk-rs/venues/bitget/README.md`.
+
+ApeX Omni has no order modify and enforces no limit-price band (live, TEAL-29), so amends keep
+cancel-then-replace with no band check. A code 3 replacement refusal is proven only by its exact
+margin or reduce-only key. See `sdk-rs/venues/apexomni/README.md` "Limit amends".
 
 Lighter placements complete only on venue proof (an `accountOrders` row or a
 failed `tx`), never on the `sendTx` ACK alone; plain limit amends are one native

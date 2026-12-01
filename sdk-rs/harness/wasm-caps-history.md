@@ -2500,8 +2500,9 @@ fails `wasm family (hyperliquid)` (job 142117474039) and both Hyperliquid replay
 measurements: `venue wasm 2519353 exceeds 2516992 bytes`. `combined consumers`
 (job 142117473766) fails with `combined wasm 18275160 exceeds 18271232 bytes`.
 The hyperliquid family itself grew, so its cap rises; every other family keeps
-its cap. A package over its cap is not uploaded, so this rule-17 raise applies
-the `nextWasmCap` rule to the logged sizes. The follow-up `992837bc` adds one
+its cap. On a PR, an over-cap `wasm-family-*` artifact is still uploaded after a
+byte-ceiling failure, while an over-cap combined package is not; this rule-17
+raise applies the `nextWasmCap` rule to the logged sizes of both. The follow-up `992837bc` adds one
 post-only refusal and is covered by the reserve.
 
 | module | measured B | cap before | cap after |
@@ -2537,3 +2538,132 @@ Rule 17 gives ceil((18300251 + 10 KiB) / 1 KiB) KiB = 18311168.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18300251 | 18299904 | 18311168 |
+
+## 2026-12-01 — #3923 Hyperliquid client-ID hold raises the combined cap
+
+#3923 holds a Hyperliquid caller client ID from send until a terminal frame, a
+proven refusal or the record's expiry (TEAL-48). At PR head `1843d613`, Rust SDK
+run 46558650430 fails `replay combined consumers` (job 142341138735):
+`combined wasm 18286479 exceeds 18285568 bytes`. `wasm family (hyperliquid)`
+passed under its cap, so every family keeps its cap. An over-cap combined
+package is not uploaded, so this rule-17 raise applies the `nextWasmCap` rule
+to the logged size.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18286479 | 18285568 | 18296832 |
+
+Merged with master after #3914, whose 18299904-byte combined cap already
+exceeds this raise; the combined cap stays at master's value.
+
+## 2026-12-01 — #3923 merged with master raises the combined cap
+
+At #3923 head `b465fa8d` (master merged in, with #3906 also on master at run
+time), Rust SDK run 46612104090 fails `replay combined consumers` (job
+142520623189): `combined wasm 18306056 exceeds 18299904 bytes`. This rule-17
+raise applies the `nextWasmCap` rule to that logged size. Every family keeps
+its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18306056 | 18299904 | 18317312 |
+
+Merged again with master after #3926, whose 18311168-byte combined cap is below
+this raise; the combined cap stays at 18317312.
+
+## 2026-12-01 — #3947 BingX price-band pre-check raises the combined cap
+
+#3947 refuses a BingX limit outside the venue's price band before sending it
+(TEAL-51). At head `898ca6b0` (master merged in, including #3923), Rust SDK run
+46664535032 fails `combined consumers` (job 142703673892) and `replay combined
+consumers` (job 142703673552) with `combined wasm 18325701 exceeds 18317312 bytes`;
+no family cap is exceeded. Rule 17 gives ceil((18325701 + 10 KiB) / 1 KiB) KiB =
+18336768.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18325701 | 18317312 | 18336768 |
+
+## 2026-12-01 — #3947 BingX limit price band raises the bingx cap
+
+#3947 refuses a BingX swap LIMIT price move outside the `tradingRules` band before
+anything is cancelled (TEAL-51): a cached band, one-shot unsigned public reads and
+a final-Claim re-check. At `9e05b1e5`, Rust SDK run 46655614197 fails
+`wasm family (bingx)` (job 142671972129) and `replay measurement (bingx)` at
+2390533 B over the 2383872 B cap. The release re-check added at `832ef6b9` measures
+2392276 B locally (pinned build.sh, binaryen 132, web = node). Rule 17 gives
+ceil((2392276 + 10 KiB) / 1 KiB) KiB = 2403328.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bingx | 2392276 | 2383872 | 2403328 |
+
+## 2026-12-01 — #3946 Binance PERCENT_PRICE pre-check, merged with master, raises the combined cap
+
+At #3946's master merge `efa6ced4`, which carries master `bba52d25` with #3947 BingX,
+#3952 BloFin and #3954 Phemex, Rust SDK run 46718918930 fails `replay combined
+consumers` (job 142900013651) with `combined wasm 18358875 exceeds 18341888 bytes`;
+no family cap is exceeded. Rule 17 gives ceil((18358875 + 10 KiB) / 1 KiB) KiB =
+18369536.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18358875 | 18336768 | 18369536 |
+
+## 2026-12-01 — rule-17 reserve restored for four families (folded from bot #3950)
+
+The wasm-caps bot (#3950) measured these families on master `d92e9d7e`, Rust SDK
+run 46703910070 (WASM caps run 46709914938), from the sealed family artifacts
+(largest of web and Node module). Each module now sits within 10 KiB of its cap,
+so rule 17 raises it to ceil((measured + 10 KiB) / 1 KiB) KiB. The bot PR could not
+go green (each rebuild starts at attempt 2), so the raises land here and #3950
+closes.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| asterdex | 2467876 | 2478080 | 2479104 |
+| bybit | 2804493 | 2812928 | 2814976 |
+| hyperliquid | 2527795 | 2531328 | 2538496 |
+| kucoin | 2063389 | 2073600 | 2074624 |
+
+## 2026-12-01 — rule-17 reserve restored for phemex (from bot #3966)
+
+#3954's Phemex native replace leaves the phemex family within 10 KiB of its cap.
+The sealed `wasm-family-phemex` artifact measures 2332673 B on master `bba52d25`
+(Rust SDK run 46718426425, which the wasm-caps bot used for #3966) and again on master
+`6591e1fc` (run 46722124761). Rule 17 gives ceil((2332673 + 10 KiB) / 1 KiB) KiB =
+2343936. #3966's other values are already met by master after #3961, so this raise
+lands alone and #3966 closes.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| phemex | 2332673 | 2336768 | 2343936 |
+
+## 2026-12-01 — #3946 Binance PERCENT_PRICE pre-check raises the binance and combined caps
+
+#3946 refuses a PM or Spot limit amend that would break PERCENT_PRICE before its cancel
+(TEAL-30), including Spot's unsigned reference-price read. At PR head `11c0b55b`, Rust SDK
+run 46657936583 fails `wasm family (binance)` (job 142680812785) with
+`venue wasm 2515563 exceeds 2508800 bytes`, and `replay combined consumers`
+(job 142680812971) with `combined wasm 18320336 exceeds 18311168 bytes`. Rule 17 gives
+ceil((measured + 10 KiB) / 1 KiB) KiB for each; every other family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| binance | 2515563 | 2508800 | 2526208 |
+| combined | 18320336 | 18311168 | 18330624 |
+
+Merged with master after #3923, whose 18317312-byte combined cap is below this
+raise; the combined cap stays at 18330624 pending the merged tree's measurement.
+
+## 2026-12-01 — #3946 merged with master raises the combined cap
+
+At #3946 head `8ed51ce0` (master merged in at `ec87181c`, carrying #3923), Rust SDK run
+46668712263 fails `replay combined consumers` (job 142718858732):
+`combined wasm 18331316 exceeds 18330624 bytes`. `wasm family (binance)` passes under
+its cap. Rule 17 gives ceil((18331316 + 10 KiB) / 1 KiB) KiB = 18341888; every family
+keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18331316 | 18330624 | 18341888 |

@@ -3,7 +3,11 @@
 // that wait out their whole deadline instead of recovering after a reconnect.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createAxiosHttpOverWebsocketAdapter, TradeTunnelTimeoutError } from './axiosHttpOverWebsocketAdapter';
+import {
+  createAxiosHttpOverWebsocketAdapter,
+  FROZEN_EXPIRY_MS,
+  TradeTunnelTimeoutError,
+} from './axiosHttpOverWebsocketAdapter';
 import { configureHOW } from './config';
 import { HOWWebSocket } from './HOWWebSocket';
 import { EngineHost } from '@tealstreet/safe-cex-wasm/host';
@@ -555,10 +559,31 @@ describe('HOWWebSocket reconnect recovery (real socket stack, fake tunnel)', () 
     FakeTunnelSocket.defaultMode = { neverOpen: true };
     const throttled = track(adapter(instrumentsInfo(200_000)));
     await advance(100);
-    vi.setSystemTime(Date.now() + 100_000);
+    vi.setSystemTime(Date.now() + 60_000);
     await advance(30_000);
-    expect(throttled.error()).toMatchObject({ name: 'TradeTunnelReadinessError' });
+    expect(throttled.error()).toMatchObject({
+      name: 'TradeTunnelReadinessError',
+      readiness: { stage: 'connect', socketPhase: 'connecting', tunnelOutage: false },
+    });
+    expect(throttled.error().readiness.socketPhaseSeconds).toBeGreaterThanOrEqual(60);
     expect(throttled.error().frozenMs).toBeUndefined();
+  });
+
+  // TEAL-64 / TEALSTREET-NEXT-E46: a hidden tab frozen mid-dial expired its readiness wait about
+  // 89 s late, under the lateness threshold, but its one dial had been connecting for 119 s.
+  it('a readiness wait whose dial stayed connecting through a freeze is frozen', async () => {
+    FakeTunnelSocket.defaultMode = { neverOpen: true };
+    const frozen = track(adapter(instrumentsInfo(200_000)));
+    await advance(100);
+    vi.setSystemTime(Date.now() + 119_000);
+    await advance(30_000);
+    expect(frozen.error()).toMatchObject({
+      name: 'TradeTunnelReadinessError',
+      readiness: { stage: 'connect', socketPhase: 'connecting', tunnelOutage: false },
+    });
+    expect(frozen.error().elapsedMs - 30_000).toBeLessThan(FROZEN_EXPIRY_MS);
+    expect(frozen.error().frozenMs).toBe(frozen.error().readiness.socketPhaseSeconds * 1000);
+    expect(frozen.error().frozenMs).toBeGreaterThanOrEqual(119_000);
   });
 
   it('a readiness failure names what it was waiting for and the socket loop state', async () => {

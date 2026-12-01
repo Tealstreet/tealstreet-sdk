@@ -38,8 +38,20 @@ The gate's own scripts run from a sparse `gate/` checkout of the merge ref
 (`github.sha`), the same revision as this workflow file; the PR head is only
 the overlay's source, so a branch cut before the scripts existed still runs.
 Private NX command output stays in mode-600 runner-temporary logs and is never
-uploaded; public logs report the gate and its result. Failures retain nonzero
-status. Reproducing the pinned command in an authorized NX checkout provides
+uploaded; public logs report the gate and its result. A failed gate prints a
+diagnosis to its log and the job summary (TEAL-189): a consumer break, an infra
+failure (killed, unable to start, or a network, memory, disk or registry
+signature) or unclassified. It names up to 20 each of failing Turbo tasks,
+TypeScript error locations and codes, ESLint files and rule IDs, and failing
+tests (Vitest `FAIL` and node:test `not ok` lines, by file and title), but never
+their messages, stacks or values, which can quote private source. An overlay
+conflict names each conflicted mirrored path, the NX baseline, the SDK import
+it carries (its `SdkMirror-RevId`), the PR's SDK base and head, and per file
+whether the PR base lacks SDK commits NX already has (merge SDK master), NX
+lacks commits on the PR base (import lag), or NX's copy differs from the SDK
+(an NX-side edit). A final step lists every failed step and its kind, so
+checkout and baseline failures, which print nothing of the gate's own, are
+named as infra. Failures retain nonzero status. Reproducing the pinned command in an authorized NX checkout provides
 the detailed private output.
 The required context remains named `ci`: a cheap hosted aggregate requires
 the unchanged SDK validation steps (`SDK checks`) and this reusable job.

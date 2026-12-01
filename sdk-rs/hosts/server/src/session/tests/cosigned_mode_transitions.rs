@@ -75,7 +75,7 @@ async fn cosigned_join_proves_its_own_key_and_attaches_to_delegated_resident() {
     let frames: Vec<Value> = std::iter::from_fn(|| sent.try_recv().ok()).map(|text| serde_json::from_str(&text).unwrap()).collect();
     let mode = frames.iter().find(|frame| frame["d"]["op"] == "account-signing-mode").expect("confirmed actual mode");
     assert_eq!(mode["d"]["instanceId"], "attach");
-    assert_eq!(mode["d"]["data"], json!({"version":1,"requestedMode":"cosigned","actualMode":"delegated","attached":true,"reason":"delegated-enabled-elsewhere"}));
+    assert_eq!(mode["d"]["data"], json!({"version":1,"requestedMode":"cosigned","actualMode":"delegated","attached":true,"reason":"delegated-enabled-elsewhere","returnsInPlace":false}));
     assert!(f.private_reads.load(Ordering::SeqCst) > 0);
     assert_eq!(f.private_writes.load(Ordering::SeqCst), 0);
     session.close();
