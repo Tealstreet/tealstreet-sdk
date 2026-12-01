@@ -142,9 +142,10 @@ each linked entry with no fill in the store the same command then:
    cancel, whose reply must then prove the leg ended. A leg Aster reports `FILLED`, `CANCELED`,
    `EXPIRED` or `REJECTED` is no longer open.
 
-The link comes from the entry's store row, or from this client's memory of the
-links it placed (the last 256), so an entry known only from its acknowledgement
-still cascades. Legs come from Aster, not the store, so a cancel from any
+The link comes from the entry's store row, or, until the store sees the order,
+from its placement acknowledgement, so an entry known only from its
+acknowledgement still cascades. Such an entry's side comes from its proven
+row. Legs come from Aster, not the store, so a cancel from any
 client (web, mobile/hosted, CLI) finds them. The reads run in the Plan under
 the account's read credential.
 
@@ -160,7 +161,7 @@ or leg that "may still be open":
 - a leg row that fails the checks above, or is in an unknown state;
 - a lost read, or a lost or engine-sealed cancel, which keeps its Unknown
   outcome;
-- a cancel reply that reveals a link the store and memory never knew, or, for
+- a cancel reply that reveals a link the store and this client never knew, or, for
   an unfilled entry whose client ID neither knew (including an order absent
   from the store that this client didn't place unlinked), a successful reply that
   doesn't rule a link out with the entry's own row carrying a plain client ID

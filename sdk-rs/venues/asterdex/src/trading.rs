@@ -21,7 +21,7 @@ use safe_cex_engine::{
     Command, CommandId, Cx, ErrorKind, Method, Outcome, Response, VenueError, num,
 };
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 mod cascade;
 
@@ -301,8 +301,8 @@ enum Call {
     Place {
         symbol: String,
         position_side: Option<PositionSide>,
-        /// A bracket entry's linked client ID and side, remembered at its ACK (TEAL-181).
-        entry_link: Option<(String, OrderSide)>,
+        /// A bracket entry's linked client ID, remembered at its ACK (TEAL-181).
+        entry_link: Option<String>,
     },
     Cancel {
         id: String,
@@ -416,9 +416,9 @@ pub struct TradingState {
     // Keep routing provenance only until Store/terminal sees the ID or cancellation.
     acknowledged: HashMap<String, String>,
     pub(crate) protections: HashMap<String, NativeProtection>,
-    links: cascade::Links,
-    /// Acknowledged placements this client made unlinked, until the store sees them.
-    plain: HashSet<String>,
+    /// Acknowledged placements by native ID, until the store sees them: a bracket
+    /// entry's linked client ID, or empty for an unlinked placement (TEAL-181).
+    placed: HashMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -690,8 +690,8 @@ impl AsterDex {
                     command,
                     self.plan_cancel_refs(&orders).map(|mut job| {
                         job.error = error.map(not_sent);
-                        cascade::attach(cx, &self.trading.links, &mut job);
-                        job.unidentified = cascade::unidentified(cx, &self.trading.links, &self.trading.plain, &job);
+                        cascade::attach(cx, &self.trading.placed, &mut job);
+                        job.unidentified = cascade::unidentified(cx, &self.trading.placed, &job);
                         job
                     }),
                 )
@@ -699,8 +699,8 @@ impl AsterDex {
             Command::CancelOrdersWithSymbols { command, orders, .. } => (
                 command,
                 self.plan_cancel_refs(&orders).map(|mut job| {
-                    cascade::attach(cx, &self.trading.links, &mut job);
-                    job.unidentified = cascade::unidentified(cx, &self.trading.links, &self.trading.plain, &job);
+                    cascade::attach(cx, &self.trading.placed, &mut job);
+                    job.unidentified = cascade::unidentified(cx, &self.trading.placed, &job);
                     job
                 }),
             ),
@@ -1055,8 +1055,8 @@ impl AsterDex {
         });
         let acknowledged = &self.trading.acknowledged;
         self.trading
-            .plain
-            .retain(|id| acknowledged.contains_key(id));
+            .placed
+            .retain(|id, _| acknowledged.contains_key(id));
     }
     fn advance_trade(&mut self, cx: &mut Cx<'_, Pending>, id: CommandId) {
         let Some(job) = self.trading.jobs.get_mut(&id) else {
@@ -1318,15 +1318,16 @@ impl AsterDex {
                     });
                     if cx.store.order(&id).is_none() && !self.account.terminal.contains_key(&id) {
                         self.trading.acknowledged.insert(id.clone(), symbol);
+                        self.trading
+                            .placed
+                            .insert(id.clone(), entry_link.unwrap_or_default());
                     }
+                    let acknowledged = &self.trading.acknowledged;
+                    self.trading
+                        .placed
+                        .retain(|id, _| acknowledged.contains_key(id));
                     if let Some(side) = position_side {
                         self.record_order_position_side(&id, side);
-                    }
-                    match &entry_link {
-                        Some((client, side)) => self.trading.links.remember(&id, client, *side),
-                        None => {
-                            self.trading.plain.insert(id.clone());
-                        }
                     }
                     placed = Some(id);
                     self.account.order_revision = self.account.order_revision.wrapping_add(1);
@@ -1677,8 +1678,8 @@ impl AsterDex {
                     }
                 }
             }
-            for (offset, step) in follow.into_iter().enumerate() {
-                job.steps.insert(offset, step);
+            for step in follow.into_iter().rev() {
+                job.steps.push_front(step);
             }
         }
         // The fact is recorded: continue the serial plan into the next native
@@ -1837,8 +1838,8 @@ impl AsterDex {
             .as_mut()
             .map(|cascade| cascade.after_read(link, reply))
             .unwrap_or_default();
-        for (offset, step) in follow.into_iter().enumerate() {
-            job.steps.insert(offset, step);
+        for step in follow.into_iter().rev() {
+            job.steps.push_front(step);
         }
         match (leg, &plan) {
             (Some(leg), Some((plan, slot))) if !job.steps.is_empty() => {
@@ -2296,7 +2297,7 @@ impl AsterDex {
                                 (0, Some(stem), _) if single => {
                                     let client = cascade::entry_id(stem, &legs);
                                     query = query.str("newClientOrderId", &client);
-                                    entry_link = Some((client, child.side));
+                                    entry_link = Some(client);
                                     linked = Some(stem.clone());
                                 }
                                 (1.., _, Some(stem)) => {

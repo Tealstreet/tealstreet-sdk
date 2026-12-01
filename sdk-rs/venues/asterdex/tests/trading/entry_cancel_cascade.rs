@@ -248,7 +248,17 @@ fn an_entry_known_only_from_its_acknowledgement_cascades() {
     );
     let leg = h.take(Method::Delete);
     assert_eq!(query(&leg, "orderId").as_deref(), Some("102"));
-    h.reply(leg, r#"{"orderId":102,"status":"CANCELED"}"#);
+    h.reply(
+        leg,
+        &row(
+            "102",
+            &format!("{stem}t"),
+            "TAKE_PROFIT_MARKET",
+            "SELL",
+            "CANCELED",
+            "0",
+        ),
+    );
     assert!(h.result(2).is_ok(), "{:?}", h.result(2));
 }
 

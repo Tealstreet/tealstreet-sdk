@@ -887,7 +887,7 @@ fn cancel_with_caller_symbol_works_before_reconciliation_and_for_external_orders
         // that can't rule out a bracket link names possible legs (TEAL-181).
         h.reply(
             cancel,
-            &format!(r#"{{"orderId":{id},"status":"CANCELED","executedQty":"0","clientOrderId":"nY8xKfiVBYYj8btuDRYRQj"}}"#),
+            &format!(r#"{{"orderId":{id},"symbol":"BTCUSDT","status":"CANCELED","clientOrderId":"nY8xKfiVBYYj8btuDRYRQj","price":"9300","origQty":"1.234","executedQty":"0","type":"LIMIT","side":"BUY"}}"#),
         );
         assert!(h.result(command).is_ok());
         assert!(h.engine.store().order(id).is_none());

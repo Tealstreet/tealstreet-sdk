@@ -798,7 +798,7 @@ fn unknown_cancel_fences_snapshots_and_open_events_without_hiding_late_fills() {
     // that can't rule out a bracket link names possible legs (TEAL-181).
     h.reply(
         "/order",
-        r#"{"orderId":9001,"status":"CANCELED","clientOrderId":"nY8xKfiVBYYj8btuDRYRQj"}"#,
+        r#"{"orderId":9001,"symbol":"BTCUSDT","status":"CANCELED","clientOrderId":"nY8xKfiVBYYj8btuDRYRQj","price":"100","origQty":"2","executedQty":"0","type":"LIMIT","side":"BUY"}"#,
     );
     assert!(
         h.done
