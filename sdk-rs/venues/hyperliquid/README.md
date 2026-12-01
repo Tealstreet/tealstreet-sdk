@@ -115,8 +115,9 @@ alone would not cover these, because it is per symbol and lets enforced
 reduce-only closes through. A terminal frame releases the cloid, and so does a
 proven refusal (a refused row, a top-level refusal, or a failure before release),
 so a rejected placement can be retried with the same cloid. Otherwise the record
-expires after 30 minutes; until then, an order that ended without a terminal frame
-still holds its cloid.
+expires after 30 minutes (`RECORD_TTL_MS`); until then, an order that ended without
+a terminal frame still holds its cloid. Standalone spot reads no order frames, so
+there only a proven refusal or that expiry releases it.
 
 Only a modify carries a cloid forward; a cancel-then-replace replacement always
 mints a fresh one.

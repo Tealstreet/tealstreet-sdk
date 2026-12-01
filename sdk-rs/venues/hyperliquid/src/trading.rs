@@ -1823,7 +1823,10 @@ impl Hyperliquid {
     /// may be live unstored (Unknown, or an oid-less full-position trigger) until a terminal
     /// frame, a proven refusal or the record's expiry releases it (TEAL-48).
     fn client_id_held(&self, cx: &Cx<'_, Pending>, id: &str) -> bool {
-        self.account.records.contains_key(id)
+        self.account
+            .records
+            .get(id)
+            .is_some_and(|record| cx.now - record.at < crate::account::RECORD_TTL_MS)
             || cx
                 .store
                 .orders()

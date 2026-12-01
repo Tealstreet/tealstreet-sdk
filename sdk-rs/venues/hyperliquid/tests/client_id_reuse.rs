@@ -350,3 +350,29 @@ fn a_placement_refused_before_release_frees_its_client_id() {
     assert!(failed(&actions, 8).is_none(), "{actions:?}");
     assert_eq!(writes(&actions).len(), 1, "{actions:?}");
 }
+
+#[test]
+fn an_immediately_filled_placement_frees_its_client_id_after_the_record_expires() {
+    let (mut e, _) = ready("disabled");
+    place(&mut e, 7, vec![limit(CLOID, 80.0)]);
+    let first = writes(&fire_timers(&mut e));
+    reply(
+        &mut e,
+        &first[0],
+        200,
+        &json!({"status":"ok","response":{"type":"order","data":{"statuses":[
+        {"filled":{"oid":12,"totalSz":"1","avgPx":"80"}}]}}})
+        .to_string(),
+    );
+    fire_timers(&mut e);
+    let later = 2001.0 + 31.0 * 60_000.0;
+    e.handle(
+        later,
+        Event::Command(Command::PlaceOrders {
+            command: 8,
+            orders: vec![limit(CLOID, 79.0)],
+        }),
+    );
+    let actions = fire_timers(&mut e);
+    assert!(failed(&actions, 8).is_none(), "{:?}", failed(&actions, 8));
+}

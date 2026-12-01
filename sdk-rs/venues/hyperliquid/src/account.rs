@@ -306,6 +306,8 @@ enum Mode {
     Unified,
     Portfolio,
 }
+/// How long a placement record is kept, and so how long it can hold its client ID.
+pub(crate) const RECORD_TTL_MS: f64 = 1_800_000.0;
 #[derive(Clone)]
 pub struct Placement {
     pub order: Order,
@@ -3125,7 +3127,7 @@ impl Hyperliquid {
         };
         self.account
             .records
-            .retain(|_, r| cx.now - r.at < 1_800_000.0);
+            .retain(|_, r| cx.now - r.at < RECORD_TTL_MS);
         let record = row
             .cloid
             .as_deref()
