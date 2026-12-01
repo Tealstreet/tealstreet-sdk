@@ -236,11 +236,14 @@ impl Row {
                 .unwrap_or("")
                 .to_owned()
         };
-        let order_id = match value.get("orderId")? {
-            serde_json::Value::String(id) if !id.is_empty() => id.clone(),
-            serde_json::Value::Number(id) if id.is_u64() => id.to_string(),
-            _ => return None,
-        };
+        // The acknowledgement decoder also accepts the legacy `orderID` alias.
+        let order_id = ["orderId", "orderID"]
+            .iter()
+            .find_map(|key| match value.get(*key)? {
+                serde_json::Value::String(id) if !id.trim().is_empty() => Some(id.clone()),
+                serde_json::Value::Number(id) if id.is_u64() => Some(id.to_string()),
+                _ => None,
+            })?;
         let executed_qty = match value.get("executedQty") {
             Some(serde_json::Value::String(n)) => n.parse().ok(),
             Some(serde_json::Value::Number(n)) => n.as_f64(),
@@ -621,32 +624,43 @@ fn skipped_note(steps: &[&Step], cause: &str) -> Option<String> {
     }
     Some(text)
 }
-/// A cancelled entry the store never knew was linked: its reply names the link,
-/// but the command can't follow it, so the legs are named as possibly open.
-/// A reply without the client ID can't rule out a link either: an entry the
-/// store never knew an ID for fails closed, as before this cascade existed.
+/// A cancelled entry the command can't follow: its reply reveals a link, or the
+/// store never knew its client ID. The latter succeeds only when its own reply
+/// row rules the link out with a plain client ID or a proven fill; any reply this
+/// reader can't interpret fails closed. An already-gone reply is ruling 5.
 pub(super) fn missed_link(
     store: &safe_cex_engine::Store,
     links: &Links,
     body: &str,
     ids: &[String],
+    absent: bool,
 ) -> Option<String> {
-    let reply = serde_json::from_str::<Reply<'_>>(body).ok()?;
-    let row = row(reply.data)?;
     let [id] = ids else { return None };
+    let own = serde_json::from_str::<Reply<'_>>(body)
+        .ok()
+        .and_then(|reply| row(reply.data))
+        .filter(|row| row.id() == *id);
     // A fill keeps the legs; an unreadable one can't rule a link out.
-    if row.id() != *id || !row.cancelled() || row.filled().is_some_and(|filled| filled > 0.0) {
+    let filled = own
+        .as_ref()
+        .is_some_and(|row| row.filled().is_some_and(|filled| filled > 0.0));
+    let revealed = own
+        .as_ref()
+        .is_some_and(|row| row.cancelled() && entry_link(Some(&row.client_order_id)).is_some());
+    let unknown = store.order(id).is_some_and(|order| {
+        matches!(order.kind, OrderType::Limit | OrderType::Market)
+            && order.filled == 0.0
+            && order.client_order_id.as_deref().is_none_or(str::is_empty)
+            && links.get(id).is_none()
+    });
+    let ruled_out = own.as_ref().is_some_and(|row| {
+        !row.client_order_id.is_empty() && entry_link(Some(&row.client_order_id)).is_none()
+    });
+    let reason = if filled {
         return None;
-    }
-    let reason = if entry_link(Some(&row.client_order_id)).is_some() {
+    } else if revealed {
         "BingX hadn’t reported its link yet"
-    } else if row.client_order_id.is_empty()
-        && store.order(id).is_some_and(|order| {
-            matches!(order.kind, OrderType::Limit | OrderType::Market)
-                && order.client_order_id.as_deref().is_none_or(str::is_empty)
-                && links.get(id).is_none()
-        })
-    {
+    } else if unknown && !absent && !ruled_out {
         "BingX didn’t report its client ID"
     } else {
         return None;

@@ -555,6 +555,32 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
     ));
     assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
 
+    // Codex FINDINGS on 899f0068: an `orderID` alias, or an ack with no row at
+    // all, can't rule the link out either.
+    for reply in [
+        order_reply(
+            &entry_row("CANCELLED", "0.0000", SETTLED)
+                .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), "")
+                .replace("\"orderId\"", "\"orderID\""),
+        ),
+        format!(r#"{{"code":0,"data":{{"orderId":{ENTRY}}}}}"#),
+    ] {
+        let mut h = harness(vec![id_less()]);
+        cancel(&mut h, &[ENTRY]);
+        h.reply(&reply);
+        assert!(h.requests.is_empty());
+        assert!(
+            failure(&h).contains("may still be open"),
+            "{reply}: {}",
+            failure(&h)
+        );
+    }
+    // An already-gone entry is ruling 5's residual: no warning.
+    let mut h = harness(vec![id_less()]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(r#"{"code":80016,"msg":"order does not exist"}"#);
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+
     // A plain client ID in the reply rules the link out.
     let mut h = harness(vec![id_less()]);
     cancel(&mut h, &[ENTRY]);

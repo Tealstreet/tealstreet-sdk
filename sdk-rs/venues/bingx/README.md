@@ -139,9 +139,11 @@ so an order update or snapshot row that omits the optional field keeps the
 known one, and this client also remembers the links it placed (the last 256),
 so a row that arrived without its client ID still cascades. A row that has never
 carried its ID can't be followed: when its cancel reply then shows a linked
-entry cancelled unfilled, or carries no client ID at all, the command fails
-naming that entry's legs as "may still be open". Only a client ID that rules the
-link out lets it succeed.
+entry cancelled unfilled, or doesn't rule a link out, the command fails naming
+that entry's legs as "may still be open". Only the entry's own reply row with a
+plain client ID, or a proven fill, lets it succeed; a bare acknowledgement, an
+unreadable row or a missing client ID fails closed. An already-gone reply
+(80016/109421) is ruling 5's residual below.
 
 Legs come from BingX, not the store, so a cancel from any client (web,
 mobile/hosted, CLI) finds them, including before the stream delivers their rows.
