@@ -2570,3 +2570,16 @@ its cap.
 
 Merged again with master after #3926, whose 18311168-byte combined cap is below
 this raise; the combined cap stays at 18317312.
+
+## 2026-12-01 — #3947 BingX price-band pre-check raises the combined cap
+
+#3947 refuses a BingX limit outside the venue's price band before sending it
+(TEAL-51). At head `898ca6b0` (master merged in, including #3923), Rust SDK run
+46664535032 fails `combined consumers` (job 142703673892) and `replay combined
+consumers` (job 142703673552) with `combined wasm 18325701 exceeds 18317312 bytes`;
+no family cap is exceeded. Rule 17 gives ceil((18325701 + 10 KiB) / 1 KiB) KiB =
+18336768.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18325701 | 18317312 | 18336768 |
