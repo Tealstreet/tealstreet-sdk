@@ -1154,8 +1154,7 @@ impl Venue for Grvt {
                 }
                 self.account_refresh(cx, pending);
             } else if let Job::Trade(request) = pending.job {
-                let outcome = request.failed_outcome(&response);
-                self.trade_failed(cx, request, &error, outcome);
+                self.trade_refused(cx, request, &response, &error);
             } else if let Job::History(request) = pending.job {
                 self.history_failed(cx, *request, &error);
             } else {

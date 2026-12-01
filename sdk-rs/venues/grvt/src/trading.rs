@@ -24,8 +24,27 @@ const CANCEL_ALL: &str = "/lite/v1/cancel_all_orders";
 const GET: &str = "/lite/v1/order";
 const OPEN: &str = "/lite/v1/open_orders";
 const LEVERAGE: &str = "/lite/v1/set_initial_leverage";
+/// "Reduce only order with no position": GRVT's code for a reduce-only order on a
+/// flat symbol, captured from a team test account (tests/fixtures/reduce-only-refusal.json).
+const REDUCE_ONLY_CODE: i64 = 2400;
+const REDUCE_ONLY_MESSAGE: &str = "Reduce only order with no position";
 const UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
+
+/// Only the exact captured pair: a 400 with integer `c` 2400 and exactly this `m`.
+/// Anything else, including another message under 2400, keeps the ordinary classification.
+fn reduce_only_refusal(response: &Response<'_>) -> Option<VenueError> {
+    #[derive(Deserialize)]
+    struct Refusal {
+        c: i64,
+        m: String,
+    }
+    let refusal = serde_json::from_str::<Refusal>(response.body).ok()?;
+    (response.status == 400 && refusal.c == REDUCE_ONLY_CODE && refusal.m == REDUCE_ONLY_MESSAGE)
+        .then(|| {
+            VenueError::reduce_only_refused(refusal.m).venue_code(REDUCE_ONLY_CODE.to_string())
+        })
+}
 
 #[derive(Default)]
 pub(crate) struct Trading {
@@ -1616,6 +1635,24 @@ impl Grvt {
         self.refresh_positions(cx);
         self.trade_next(cx);
     }
+    /// A failed trade answer. A placement GRVT refused as reduce-only with nothing
+    /// to reduce reads as the engine's one reason; anything else keeps its verdict.
+    pub(crate) fn trade_refused(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        response: &Response<'_>,
+        error: &str,
+    ) {
+        if matches!(request.step.effect, Effect::Place(_))
+            && let Some(refusal) = reduce_only_refusal(response)
+        {
+            self.trade_failed_error(cx, request, refusal, Outcome::Rejected);
+            return;
+        }
+        let outcome = request.failed_outcome(response);
+        self.trade_failed(cx, request, error, outcome);
+    }
     /// `outcome` is `Unknown` unless the write definitively did not reach the book.
     pub(crate) fn trade_failed(
         &mut self,
@@ -1707,8 +1744,7 @@ impl Grvt {
         response: Response<'_>,
     ) {
         if let Err(error) = crate::wire::check(&response) {
-            let outcome = request.failed_outcome(&response);
-            self.trade_failed(cx, request, &error, outcome);
+            self.trade_refused(cx, request, &response, &error);
             return;
         }
         let result = (|| -> Result<(), VenueError> {

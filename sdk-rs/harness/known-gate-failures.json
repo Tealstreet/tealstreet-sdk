@@ -1077,23 +1077,42 @@
     },
     {
       "venue": "binance",
-      "tapeSha256": "710a58aa511ed26bfe55bad1fef6b67a2544e5a119178560763261675d8862bf",
+      "tapeSha256": "1babd1a669a6a5c6215c8ce7164e52e374bfcb70c8ff1e5ee8c867189e42e4be",
       "tape": "sdk-rs/harness/fixtures/binance-scripted-lifecycle-private.jsonl",
       "diagnostics": [
         {
           "divergence": "Native/caller client ID is missing or differs between the actual TS receiver and Rust frame.",
           "keys": [
             "account orders[0].clientOrderId",
-            "account orders[1].clientOrderId",
             "checkpoint 3 account.orders[0].clientOrderId",
             "checkpoint 4 account.orders[0].clientOrderId",
-            "checkpoint 4 account.orders[1].clientOrderId",
             "checkpoint 5 account.orders[0].clientOrderId",
-            "checkpoint 5 account.orders[1].clientOrderId",
             "checkpoint 6 account.orders[0].clientOrderId",
-            "checkpoint 6 account.orders[1].clientOrderId",
-            "checkpoint 7 account.orders[0].clientOrderId",
-            "checkpoint 7 account.orders[1].clientOrderId"
+            "checkpoint 7 account.orders[0].clientOrderId"
+          ]
+        },
+        {
+          "divergence": "TEAL-30: Rust amends USD-M limit 1001 in place with one native modify; the legacy TS reference cancels it and places replacement 1002. Order rows, prices, statuses, the amend result id and the cancel command's tagged record differ by design.",
+          "keys": [
+            "account orders.length",
+            "account orders[0].price",
+            "account orders[1]",
+            "checkpoint 3 account.orders[0].price",
+            "checkpoint 3 account.orders[0].status",
+            "checkpoint 4 account.orders.length",
+            "checkpoint 4 account.orders[0].price",
+            "checkpoint 4 account.orders[1]",
+            "checkpoint 4 recordIndex",
+            "checkpoint 5 account.orders.length",
+            "checkpoint 5 account.orders[0].price",
+            "checkpoint 5 account.orders[1]",
+            "checkpoint 6 account.orders.length",
+            "checkpoint 6 account.orders[0].price",
+            "checkpoint 6 account.orders[1]",
+            "checkpoint 7 account.orders.length",
+            "checkpoint 7 account.orders[0].price",
+            "checkpoint 7 account.orders[1]",
+            "command results[1].ok[0]"
           ]
         }
       ]

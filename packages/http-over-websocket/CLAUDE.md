@@ -154,6 +154,9 @@ yarn test           # Vitest
   Successful token/poll settlement rechecks wall time and cancellation before
   accepting the result: after suspension, its microtask can beat an overdue timer.
   Frozen JavaScript cannot reject on time; elapsed diagnostics retain that delay.
+  An expiry that ran at least `FROZEN_EXPIRY_MS` (120 s, twice the minute intensive hidden-tab throttling can delay a timer) after
+  its own deadline also carries `frozenMs`, so callers can tell a frozen page from a relay
+  that did not answer. The deadline itself stays wall-clock: a write is never released late.
 - Socket opening, time sync and authorization share a readiness cap of 30 s,
   bounded by the original request deadline. Exceeding that cap raises
   `TradeTunnelReadinessError`, a timeout subclass; readiness never resets the deadline.

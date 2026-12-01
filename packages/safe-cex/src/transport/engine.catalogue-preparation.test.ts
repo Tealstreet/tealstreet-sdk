@@ -215,6 +215,22 @@ it('still reports a genuine tunnel readiness deadline as a relay failure and sen
   expect(native.request).not.toHaveBeenCalled();
 });
 
+// Review of #3922: a preparation that failed with a frozen expiry reports through the same rule.
+it('raises no relay outage for a preparation that expired while the page was frozen', async () => {
+  const { TradeTunnelTimeoutError } = await import('@tealstreet/http-over-websocket/src/axiosHttpOverWebsocketAdapter');
+  const url = 'https://fapi.binance.com/fapi/v1/ticker/price';
+  const frozen = new TradeTunnelTimeoutError('HTTP tunnel was not ready within 30 s', {
+    config: {}, method: 'GET', url, frozenMs: 28_395_935,
+    route: { selectedRegion: 'JA', tunnelHost: 'tokyo' },
+  });
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const { engine, reports, prepares } = await setup(frozen);
+  await expect(engine.prepareHttp!(packet(url))).rejects.toBeDefined();
+  expect(prepares()).toBe(1);
+  expect(reports).not.toHaveBeenCalled();
+  expect(String(warn.mock.lastCall?.[0])).toContain('frozen for 28396 s');
+});
+
 it('does not trust a foreign error claiming catalogue provenance', async () => {
   const foreign = Object.assign(new Error('foreign failure'), { preparationSource: 'catalogue_coordination' });
   const { engine, reports, prepares } = await setup(foreign);

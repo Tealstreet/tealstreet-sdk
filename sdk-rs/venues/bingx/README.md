@@ -22,9 +22,14 @@ permitted CORS egress or a transport on a server/Worker; API allowlists must
 include that host's direct egress IP. The internal public host is not BingX's
 documented public protocol and remains a deployment dependency for TS parity.
 
-REST non-POST requests use `application/json; charset=utf-8`; POST retains
-`application/json`. The same valid media type applies to Spot and API-key-only
-listen-key renewal; header normalization does not change signing or query/body bytes.
+Only a POST, the one request with a body, declares `Content-Type: application/json`.
+GET, PUT and DELETE (Spot and listen-key renewal included) send no Content-Type, as
+BingX's reference client and the legacy TS wire did. BingX binds a DELETE that declares
+JSON from its empty body and answers 109400 "does not meet the requirements", whatever
+the query holds: every single cancel, and from #3828 every guarded TP/SL edit, failed
+that way (TEALSTREET-NEXT-EK1/E3F, TEAL-34). The old invalid `application/json,
+charset=utf-8` escaped this only because BingX did not read it as JSON. Header
+selection does not change signing or query/body bytes.
 
 Time-range fields (`startTime`/`endTime`, `startTs`/`endTs`) go out through
 `Params::time`, which floors to integer milliseconds. BingX answers 109400 ("The
