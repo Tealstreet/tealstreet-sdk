@@ -165,6 +165,8 @@ struct Job {
     entry_with_brackets: Option<(String, usize)>,
     /// Linked unfilled entries whose legs follow their cancellation (TEAL-179).
     cascade: Option<cascade::Cascade>,
+    /// Cancelled entries whose link only the venue's reply revealed.
+    missed: Vec<String>,
 }
 struct Run {
     job: Job,
@@ -179,7 +181,7 @@ impl Run {
     /// Every terminal names the legs a cascade left unresolved or unchecked.
     fn failure(&self, error: VenueError) -> VenueError {
         let mut error = self.writes.failure(error);
-        if let Some(detail) = self.job.cascade.as_ref().and_then(cascade::Cascade::detail) {
+        if let Some(detail) = self.cascade_detail() {
             let stop = if error.message.ends_with('.') {
                 ""
             } else {
@@ -803,10 +805,14 @@ impl Trading {
                     return;
                 }
             }
-            let words = run
+            let mut words = run
                 .job
                 .unknown_words()
                 .unwrap_or_else(|| UNKNOWN_WORDS.into());
+            // An engine-sealed failure shows these words: they carry the cascade's report.
+            if let Some(detail) = run.sealed_detail() {
+                words = format!("{words} {detail}");
+            }
             let _ = cx.present_plan_failure(&plan, words);
             let protective = run.job.guard.is_some() && matches!(step.call, Call::Cancel { .. });
             let replacement =
@@ -842,7 +848,7 @@ impl Trading {
             );
         } else {
             let plan = run.plan.clone();
-            let refusal = run.job.cascade.as_ref().and_then(cascade::Cascade::refusal);
+            let refusal = run.cascade_refusal();
             if let Some(error) = run.error.clone().or(refusal) {
                 let error = run.failure(error);
                 let _ = cx.fail_plan(&plan, error);
@@ -1021,11 +1027,8 @@ impl Trading {
             .get(&request.command)
             .filter(|run| run.plan.owner() == request.plan.owner())
         {
-            run.writes.evidence(proof);
             // The engine seals this terminal itself: it still names the cascade's legs.
-            if let Some(detail) = run.job.cascade.as_ref().and_then(cascade::Cascade::detail) {
-                proof.note(&detail);
-            }
+            run.sealed_evidence(proof);
         }
     }
 
@@ -1403,6 +1406,16 @@ impl Trading {
         let uncertain = result
             .as_ref()
             .is_err_and(|error| error.outcome == Some(Outcome::Unknown));
+        if let (
+            Call::Cancel {
+                ids, link: None, ..
+            },
+            Ok(_),
+        ) = (&request.call, &result)
+            && let Some(note) = cascade::missed_link(response.body, ids)
+        {
+            run.job.missed.push(note);
+        }
         let mut leg_refused = false;
         if let (
             Call::Cancel {

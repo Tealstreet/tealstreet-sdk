@@ -339,7 +339,9 @@ fn a_leg_this_command_already_cancels_is_not_cancelled_twice() {
 fn an_unlinked_entry_is_cancelled_alone() {
     let mut h = harness(vec![order()]);
     cancel(&mut h, &[ENTRY]);
-    h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace(&format!("{STEM}eb"), "original"),
+    ));
     assert!(h.requests.is_empty());
     assert!(h.done[0].is_ok(), "{:?}", h.done);
 }
@@ -407,4 +409,32 @@ fn an_entry_this_client_placed_cascades_after_its_row_lost_the_client_id() {
         "{}",
         url(&h)
     );
+}
+
+/// Codex FINDINGS on 507bf193: a row that never carried its client ID can't be
+/// followed, but the cancel reply reveals the link, so its legs are named.
+#[test]
+fn an_entry_whose_link_only_the_reply_reveals_names_its_legs() {
+    let mut h = harness(vec![Order {
+        client_order_id: None,
+        ..order()
+    }]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+    assert!(h.requests.is_empty());
+    let message = failure(&h);
+    assert!(
+        message.contains(&format!("Entry {ENTRY} was cancelled"))
+            && message.contains("may still be open"),
+        "{message}"
+    );
+
+    // A fill keeps the legs: nothing to name.
+    let mut h = harness(vec![Order {
+        client_order_id: None,
+        ..order()
+    }]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(&entry_row("CANCELLED", "0.4000", SETTLED)));
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
 }

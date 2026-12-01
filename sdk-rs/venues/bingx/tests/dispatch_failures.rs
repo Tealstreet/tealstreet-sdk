@@ -640,6 +640,25 @@ fn a_cascade_ended_by_an_unsigned_call_reports_every_unattempted_cancel() {
         ElementResult::NotSent { error: Some(_) }
     ));
 
+    // Codex FINDINGS on 507bf193: an engine-sealed 503 on the entry cancel
+    // still reports the later cancel as not attempted, with the cause.
+    let mut h = start();
+    h.release();
+    h.reply_status(503, "upstream unavailable");
+    let error = h.error().clone();
+    assert!(
+        error.message.contains("Not cancelled") && error.message.contains(": two"),
+        "{}",
+        error.message
+    );
+    let elements = error.elements.as_ref().expect("both cancel outcomes");
+    assert!(
+        matches!(&elements[1].result, ElementResult::NotSent { error: Some(e) }
+            if e.message.contains("Not attempted")),
+        "{:?}",
+        elements[1].result
+    );
+
     // The entry is cancelled, then its first leg read can't be signed.
     let mut h = start();
     h.release();

@@ -137,7 +137,10 @@ calls, and its preflight carries a read role. After each linked entry's cancel:
 The link is read from the entry's store row. A BingX client ID never changes,
 so an order update or snapshot row that omits the optional field keeps the
 known one, and this client also remembers the links it placed (the last 256),
-so a row that arrived without its client ID still cascades.
+so a row that arrived without its client ID still cascades. A row that has never
+carried its ID can't be followed: when its cancel reply then shows a linked
+entry cancelled unfilled, the command fails naming that entry's legs as "may
+still be open".
 
 Legs come from BingX, not the store, so a cancel from any client (web,
 mobile/hosted, CLI) finds them, including before the stream delivers their rows.
@@ -163,7 +166,9 @@ or leg that "may still be open":
 
 Running serially, a call that fails before it is sent (for example, signing) or
 ends Unknown stops the command. Every cancel it never attempted then reports not
-cancelled, with that cause, in its `elements` row and in the terminal text.
+cancelled, with that cause, in its `elements` row and in the terminal text. An
+engine-sealed 408/5xx reports the same, through the sealed evidence and the
+plan's failure words.
 Every terminal also names earlier unresolved legs and every cascade call left
 unsent. Past about 3.5 KB of detail it lists the linked entries instead, ending
 in "and N more". The cascade's reads and leg cancels add no `elements` rows.

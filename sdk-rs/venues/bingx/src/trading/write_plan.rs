@@ -181,6 +181,23 @@ impl Journals {
         }).count()
     }
 
+    /// This journal with `steps`, not yet begun, recorded as never sent.
+    pub(super) fn with_unsent(&self, steps: &[&Step], error: &VenueError) -> WritePlan {
+        let outcomes = self.plan.outcomes();
+        let mut plan = WritePlan::new(outcomes.iter().map(|row| row.element.clone()).collect());
+        for (index, row) in outcomes.into_iter().enumerate() {
+            let _ = plan.record(index, row.result);
+        }
+        let mut next = self.next;
+        for step in steps {
+            for index in next..next + count(&step.call) {
+                let _ = plan.record(index, failed(error));
+            }
+            next += count(&step.call);
+        }
+        plan
+    }
+
     pub(super) fn evidence(
         &self,
         evidence: &mut safe_cex_engine::request_context::UnprovenEvidence,

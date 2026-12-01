@@ -148,7 +148,7 @@ struct Linked {
 impl Linked {
     fn unconfirmed(&self, reason: &str) -> String {
         format!(
-            "BingX couldn’t confirm entry {} was cancelled unfilled ({reason}), so its stop-loss or take-profit may still be open. Cancel them if you no longer want them",
+            "BingX couldn’t confirm entry {} was cancelled unfilled ({reason}), so any stop-loss or take-profit placed with it may still be open. Cancel them if you no longer want them",
             self.id
         )
     }
@@ -589,10 +589,93 @@ impl Cascade {
         }
         Some(text)
     }
+}
 
+/// One of the user's own cancels, not a cascade's leg cancel.
+fn user_cancel(step: &&Step) -> bool {
+    matches!(
+        step.call,
+        Call::Cancel {
+            link: None | Some(Link::Entry(_)),
+            ..
+        }
+    )
+}
+/// The user's own cancels a cascade's serial Plan has not attempted yet.
+fn unattempted(job: &Job) -> Vec<&Step> {
+    if job.cascade.is_none() {
+        return Vec::new();
+    }
+    job.steps.iter().filter(user_cancel).collect()
+}
+fn not_attempted(cause: &str) -> VenueError {
+    not_sent(format!(
+        "Not attempted after an earlier cancel failed: {cause}"
+    ))
+}
+fn skipped_note(steps: &[&Step], cause: &str) -> Option<String> {
+    let ids: Vec<&str> = steps
+        .iter()
+        .flat_map(|step| match &step.call {
+            Call::Cancel { ids, .. } => ids.iter().map(String::as_str).collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    if ids.is_empty() {
+        return None;
+    }
+    let mut text = format!("Not cancelled, because an earlier cancel failed ({cause}):");
+    let mut listed = 0;
+    for id in &ids {
+        if text.len() + id.len() + 24 > NOTE_BUDGET {
+            break;
+        }
+        text.push_str(if listed == 0 { " " } else { ", " });
+        text.push_str(id);
+        listed += 1;
+    }
+    if listed < ids.len() {
+        text.push_str(&format!(" and {} more", ids.len() - listed));
+    }
+    Some(text)
+}
+/// A cancelled entry the store never knew was linked: its reply names the link,
+/// but the command can't follow it, so the legs are named as possibly open.
+pub(super) fn missed_link(body: &str, ids: &[String]) -> Option<String> {
+    let reply = serde_json::from_str::<Reply<'_>>(body).ok()?;
+    let row = row(reply.data)?;
+    let [id] = ids else { return None };
+    (row.id() == *id
+        && entry_link(Some(&row.client_order_id)).is_some()
+        && row.cancelled()
+        && row.filled() == Some(0.0))
+    .then(|| {
+        format!(
+            "Entry {id} was cancelled, but any stop-loss or take-profit placed with it may still be open: BingX hadn’t reported its link yet. Check your open orders and cancel them if you no longer want them"
+        )
+    })
+}
+
+/// The engine seals a 408/5xx itself, with no later venue callback.
+const SEALED_CAUSE: &str = "BingX didn’t confirm it";
+
+impl Run {
+    /// What the terminal must still name: the cascade's unresolved legs, and the
+    /// legs of entries whose link the store never knew.
+    pub(super) fn cascade_detail(&self) -> Option<String> {
+        let notes: Vec<String> = self
+            .job
+            .cascade
+            .as_ref()
+            .and_then(Cascade::detail)
+            .into_iter()
+            .chain(self.job.missed.iter().cloned())
+            .collect();
+        (!notes.is_empty()).then(|| notes.join(". "))
+    }
     /// A command whose own calls all completed still fails while a leg is unresolved.
-    pub(super) fn refusal(&self) -> Option<VenueError> {
-        self.detail().map(|_| {
+    pub(super) fn cascade_refusal(&self) -> Option<VenueError> {
+        self.cascade_detail().map(|_| {
             VenueError::new(
                 "BingX cancelled the entry, but not every stop-loss or take-profit placed with it",
             )
@@ -600,39 +683,53 @@ impl Cascade {
             .outcome(Outcome::Rejected)
         })
     }
-}
-
-impl Run {
     /// A cascade's serial Plan ending early: every cancel it never attempted is
     /// reported not cancelled, with the cause, in its row and in the terminal text.
     pub(super) fn abandon(&mut self, cause: &VenueError) {
         if self.job.cascade.is_none() {
             return;
         }
-        let mut skipped = Vec::new();
-        for step in std::mem::take(&mut self.job.steps) {
-            let Call::Cancel {
-                ids,
-                link: None | Some(Link::Entry(_)),
-                ..
-            } = &step.call
-            else {
-                continue;
-            };
-            let write = self.writes.begin(&step);
-            let error = not_sent(format!(
-                "Not attempted after an earlier cancel failed: {}",
-                cause.message
-            ));
-            self.writes.record_failure(write, &step.call, error);
-            skipped.extend(ids.iter().cloned());
+        let steps = std::mem::take(&mut self.job.steps);
+        let skipped: Vec<&Step> = steps.iter().filter(user_cancel).collect();
+        for step in &skipped {
+            let write = self.writes.begin(step);
+            self.writes
+                .record_failure(write, &step.call, not_attempted(&cause.message));
         }
-        if let (false, Some(cascade)) = (skipped.is_empty(), self.job.cascade.as_mut()) {
-            cascade.notes.push(format!(
-                "Not cancelled, because an earlier cancel failed ({}): {}",
-                cause.message,
-                skipped.join(", ")
-            ));
+        if let (Some(note), Some(cascade)) = (
+            skipped_note(&skipped, &cause.message),
+            self.job.cascade.as_mut(),
+        ) {
+            cascade.notes.push(note);
+        }
+    }
+
+    /// An engine-sealed terminal carries the same report: rows, legs and skipped cancels.
+    /// What an engine-sealed failure of the call now in flight must name.
+    pub(super) fn sealed_detail(&self) -> Option<String> {
+        let skipped = unattempted(&self.job);
+        let detail: Vec<String> = self
+            .cascade_detail()
+            .into_iter()
+            .chain(skipped_note(&skipped, SEALED_CAUSE))
+            .collect();
+        (!detail.is_empty()).then(|| detail.join(". "))
+    }
+
+    /// An engine-sealed terminal's rows: every cancel not attempted, with the cause.
+    pub(super) fn sealed_evidence(
+        &self,
+        proof: &mut safe_cex_engine::request_context::UnprovenEvidence,
+    ) {
+        let skipped = unattempted(&self.job);
+        if skipped.is_empty() {
+            self.writes.evidence(proof);
+        } else {
+            let error = not_attempted(SEALED_CAUSE);
+            proof.write_plan(&self.writes.with_unsent(&skipped, &error));
+        }
+        if let Some(detail) = self.sealed_detail() {
+            proof.note(&detail);
         }
     }
 }
