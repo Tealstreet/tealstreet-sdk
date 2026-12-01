@@ -2625,3 +2625,16 @@ closes.
 | bybit | 2804493 | 2812928 | 2814976 |
 | hyperliquid | 2527795 | 2531328 | 2538496 |
 | kucoin | 2063389 | 2073600 | 2074624 |
+
+## 2026-12-01 — rule-17 reserve restored for phemex (from bot #3966)
+
+#3954's Phemex native replace leaves the phemex family within 10 KiB of its cap.
+The sealed `wasm-family-phemex` artifact measures 2332673 B on master `bba52d25`
+(Rust SDK run 46718426425, which the wasm-caps bot used for #3966) and again on master
+`6591e1fc` (run 46722124761). Rule 17 gives ceil((2332673 + 10 KiB) / 1 KiB) KiB =
+2343936. #3966's other values are already met by master after #3961, so this raise
+lands alone and #3966 closes.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| phemex | 2332673 | 2336768 | 2343936 |
