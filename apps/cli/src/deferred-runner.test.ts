@@ -202,6 +202,24 @@ it('fails any chain step that printed an error, wherever it printed from', async
   const source = sourceFunction('repl.ts', 'runStep');
   expect(source).toContain('return stepErrors.run(printed, async () => {');
   expect(source).toContain('if (printed.printed > 0) {');
+  expect(source).toContain("outcome: 'unknown',");
+});
+
+// Review at a1a94646: a step that printed one error may have placed another order;
+// `retry` must stop at the first such failure instead of placing it again.
+it('never retries a step that printed an error, since part of it may have been placed', async () => {
+  const { runCommandWithRetries } = await import('./command-outcome');
+  const run = vi.fn(async () => {
+    throw Object.assign(new Error('"chase buy BTC,ETH $100" reported an error'), {
+      alreadyReported: true,
+      outcome: 'unknown',
+    });
+  });
+  const { storage } = await sessionFixture();
+  await expect(storage.runInStorageSession(() => runCommandWithRetries(run, 2))).rejects.toMatchObject({
+    outcome: 'unknown',
+  });
+  expect(run).toHaveBeenCalledTimes(1);
 });
 
 it('a TWAP start failure that already reported is not wrapped and printed again', () => {

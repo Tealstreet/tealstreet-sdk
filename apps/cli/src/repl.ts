@@ -2113,6 +2113,8 @@ async function runStep(step: import('@tealstreet/cli-core').PreprocessedStep): P
   // retry / capture / error-mode semantics as regular commands. The
   // arm lives in `runStep` (not `processSingleCommand`) so the retry
   // loop can preflight idempotency before user code runs.
+  // Script steps are not counted by `stepErrors`: a script owns its own failure, by
+  // throwing, and may print errors it has handled.
   if (resolvedCommand.startsWith('script:')) {
     await runScriptStep(resolvedCommand, step);
     return;
@@ -2123,7 +2125,12 @@ async function runStep(step: import('@tealstreet/cli-core').PreprocessedStep): P
     return stepErrors.run(printed, async () => {
       await processSingleCommand(resolvedCommand, step.captureTo);
       if (printed.printed > 0) {
-        throw Object.assign(new Error(`"${resolvedCommand}" reported an error`), { alreadyReported: true });
+        // Outcome unknown: the step may also have placed something (one symbol of a
+        // multi-symbol chase, some of `close all`), so `retry` must never repeat it.
+        throw Object.assign(new Error(`"${resolvedCommand}" reported an error`), {
+          alreadyReported: true,
+          outcome: 'unknown',
+        });
       }
     });
   };
