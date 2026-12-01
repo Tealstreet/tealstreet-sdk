@@ -3084,6 +3084,15 @@ impl BinanceFutures {
                 return Err(message);
             }
         }
+        // The replacement carries the price the band approved: re-rounding it after a
+        // tick-size refresh could send one the check never saw.
+        let replacement = match &band {
+            Some(check) => PlaceOrderOpts {
+                price: Some(check.price),
+                ..replacement
+            },
+            None => replacement,
+        };
         // Validate before canceling; build the final payload after its cumulative fill is known.
         self.plan_place(cx, std::slice::from_ref(&replacement))?;
         let mut job = self.plan_cancel(std::slice::from_ref(&order));

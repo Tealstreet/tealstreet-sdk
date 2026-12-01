@@ -47,7 +47,7 @@ pub struct Filter<'a> {
     pub max_qty: Option<Str<'a>>,
     #[serde(borrow, default, alias = "minNotional")]
     pub notional: Option<Str<'a>>,
-    /// PERCENT_PRICE: USD-M against the mark price, Spot against its average price.
+    /// PERCENT_PRICE: USD-M against the mark price, Spot against its reference price.
     #[serde(borrow, default)]
     pub multiplier_up: Option<Str<'a>>,
     #[serde(borrow, default)]

@@ -50,14 +50,24 @@ fn pm_with(exchange_info: &str, premium: &str) -> Harness {
     h
 }
 
+fn spot_catalogue(tick: &str, filters: &str, sibling: &str) -> String {
+    format!(
+        r#"{{"symbols":[{{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","filters":[{{"filterType":"PRICE_FILTER","tickSize":"{tick}"}},{{"filterType":"LOT_SIZE","stepSize":"1","minQty":"1","maxQty":"100"}}{filters}]}}{sibling}]}}"#
+    )
+}
+
 fn spot(filters: &str) -> Harness {
+    spot_with(&spot_catalogue("0.1", filters, ""))
+}
+
+fn spot_with(exchange_info: &str) -> Harness {
     let mut h = Harness::started(Options {
         variant: Variant::Spot,
         key: Some("api-key".into()),
         secret: Some("secret".into()),
         ..Options::default()
     });
-    h.respond("/api/v3/exchangeInfo", 200, &format!(r#"{{"symbols":[{{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","filters":[{{"filterType":"PRICE_FILTER","tickSize":"0.1"}},{{"filterType":"LOT_SIZE","stepSize":"1","minQty":"1","maxQty":"100"}}{filters}]}}]}}"#));
+    h.respond("/api/v3/exchangeInfo", 200, exchange_info);
     h.respond("/api/v3/ticker/24hr", 200, r#"[{"symbol":"BTCUSDT","lastPrice":"10000","bidPrice":"9999","askPrice":"10001","priceChangePercent":"0","volume":"1","quoteVolume":"10000"}]"#);
     let orders = r#"[{"symbol":"BTCUSDT","orderId":12,"clientOrderId":"maker","price":"9000","origQty":"7","executedQty":"0","type":"LIMIT","side":"BUY","timeInForce":"GTC"},{"symbol":"BTCUSDT","orderId":13,"clientOrderId":"taker","price":"11000","origQty":"7","executedQty":"0","type":"LIMIT","side":"SELL","timeInForce":"GTC"}]"#;
     h.respond("/api/v3/account", 200, r#"{"balances":[]}"#);
@@ -560,4 +570,36 @@ fn only_the_reference_read_takes_minus_2043_as_no_reference() {
     );
     let error = refused(&h, 91, "maker", 9000.0);
     assert!(error.contains("could not be read"), "{error}");
+}
+
+#[test]
+fn the_replacement_carries_the_price_the_band_approved_across_a_tick_refresh() {
+    // A malformed sibling makes discovery read exchangeInfo again while the amend waits.
+    let mut h = spot_with(&spot_catalogue("0.1", BY_SIDE, r#",{"symbol":7}"#));
+    amend(&mut h, 91, "maker", Some(12000.01), None);
+    let read = h.take("/api/v3/referencePrice");
+    while !h.has_request("/api/v3/exchangeInfo") {
+        h.advance(1_000.0);
+    }
+    h.respond(
+        "/api/v3/exchangeInfo",
+        200,
+        &spot_catalogue("0.01", BY_SIDE, ""),
+    );
+    h.reply(read.id, 200, "", &reference(r#""10000""#));
+    let cancel = h.take(SPOT_ORDER);
+    assert_eq!(cancel.method, Method::Delete);
+    h.reply(
+        cancel.id,
+        200,
+        "",
+        r#"{"symbol":"BTCUSDT","orderId":12,"clientOrderId":"cancel-request","origClientOrderId":"maker","origQty":"7","executedQty":"0","status":"CANCELED"}"#,
+    );
+    let replacement = h.take(SPOT_ORDER);
+    assert_eq!(replacement.method, Method::Post);
+    let price = replacement
+        .url
+        .split(['?', '&'])
+        .find_map(|field| field.strip_prefix("price="));
+    assert_eq!(price, Some("12000"), "{}", replacement.url);
 }

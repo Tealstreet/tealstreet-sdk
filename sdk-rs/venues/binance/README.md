@@ -173,9 +173,9 @@ NotSent with `Your <symbol> order was not changed: Binance accepts a <side> limi
 most|least <limit> right now (<source> <reference> × <multiplier>), so its replacement
 at <price> would be refused after the cancel`. `<source>` is the mark price, the
 reference price, the N-minute average price or the last price, and `<limit>` is the
-furthest tick inside the band, computed in decimal. Nothing is sent, and the order
-keeps resting. The legacy TypeScript reference has no such check; it cancels and
-lets the replacement fail.
+furthest tick inside the band, computed exactly in decimal. Nothing is cancelled (Spot
+sends only its unsigned reference read), and the order keeps resting. The legacy
+TypeScript reference has no such check; it cancels and lets the replacement fail.
 
 - **PM (USD-M filter):** `PERCENT_PRICE`. A buy may be at most mark × `multiplierUp`, a
   sell at least mark × `multiplierDown`. The other side is open, as Binance documents.
@@ -192,7 +192,8 @@ lets the replacement fail.
   endpoints (`-1101`). An unreadable answer, a foreign symbol, a non-positive price, a
   mismatched window or an unknown `avgPriceMins` refuses the amend NotSent: a blind
   cancel is what this check exists to prevent. The reference can still move between
-  the read and the replacement, but it is a mean over minutes.
+  the read and the replacement. The replacement carries the exact price the band
+  approved, so a tick-size refresh in between can't re-round it past the check.
 - Bands are parsed with the exchangeInfo rows and applied only when that catalogue
   publishes, so a failed refresh leaves the previous band with the previous market.
 - **No check:** an amend proceeds unchanged when the symbol has no band, or when a PM
@@ -205,8 +206,6 @@ lets the replacement fail.
   (as before this check).
 - The size-only amend is checked too: its replacement carries the resting price, which
   a moved reference can have left outside the band.
-- The limit compares exactly: the furthest tick inside `reference × multiplier`, with
-  only float-noise slack (a billionth of a tick).
 
 ## Bounded fill and order history
 
