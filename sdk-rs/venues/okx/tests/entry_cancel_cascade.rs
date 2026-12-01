@@ -297,6 +297,34 @@ fn a_lost_leg_cancel_names_that_leg_and_the_unchecked_one() {
             && message.contains("take-profit of cancelled entry 1"),
         "{message}"
     );
+    assert_ne!(
+        e.store().order("1").map(|o| o.status),
+        Some(OrderStatus::Open),
+        "OKX proved the entry cancelled"
+    );
+}
+
+#[test]
+fn a_plain_generated_id_never_reads_as_a_link() {
+    for n in 0..200 {
+        let mut e = trading_engine();
+        e.handle(
+            5.,
+            Event::Command(Command::PlaceOrders {
+                command: OWNER,
+                orders: vec![serde_json::from_str(&format!(
+                    r#"{{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":{}}}"#,
+                    38000 + n
+                ))
+                .unwrap()],
+            }),
+        );
+        let out = prepared(&mut e, 5.);
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(request(&out).body.as_deref().unwrap()).unwrap();
+        let id = rows[0]["clOrdId"].as_str().unwrap();
+        assert!(!id.starts_with("4415b2ef965e42BCL"), "{id}");
+    }
 }
 
 #[test]
@@ -344,9 +372,8 @@ fn legs_cancelled_in_the_same_command_are_not_cancelled_twice() {
     let out = cancel(&mut e, &["1", "2_sl", "3_tp"]);
     let out = ok_cancel(&mut e, &out, 6.);
     let out = ok_cancel(&mut e, &out, 7.);
+    // Legs this command already cancels are not even read.
     let out = entry_state(&mut e, &out, "canceled", "0");
-    let out = leg_read(&mut e, &out, 's', Some("2"), 7.);
-    let out = leg_read(&mut e, &out, 't', Some("3"), 7.);
     assert!(done(&out), "{out:?}");
 }
 

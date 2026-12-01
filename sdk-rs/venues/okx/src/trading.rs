@@ -1928,6 +1928,7 @@ impl Okx {
         match at {
             CascadeStep::Entry(index) => {
                 let cascade = &job.cascade[index];
+                let mut cancelled = false;
                 let decided = rows.and_then(|rows| {
                     let [row] = rows.as_slice() else {
                         return Err("expected exactly one order row".to_owned());
@@ -1935,6 +1936,7 @@ impl Okx {
                     if row.ord_id != cascade.entry || row.inst_id != cascade.inst_id {
                         return Err("foreign order row".into());
                     }
+                    cancelled = matches!(row.state, "canceled" | "mmp_canceled");
                     let Some((link, legs)) = entry_link(&broker, Some(row.cl_ord_id)) else {
                         return Ok(None);
                     };
@@ -1952,12 +1954,24 @@ impl Okx {
                         (state, true) => Err(format!("its state is {state}")),
                     }
                 });
+                // OKX just proved the entry cancelled: a later terminal never reverts it to open.
+                if cancelled {
+                    let entry = cascade.entry.clone();
+                    job.optimistic.retain(|(id, _)| *id != entry);
+                }
                 match decided {
                     Ok(Some((link, legs, side))) => {
                         job.cascade[index].link = link.clone();
                         job.cascade[index].side = side;
                         let cascade = &job.cascade[index];
                         for &kind in legs {
+                            let expected = format!("{}{}", cascade.link, leg_mark(kind));
+                            if cx.store.orders().iter().any(|o| {
+                                o.client_order_id.as_deref() == Some(expected.as_str())
+                                    && cascade.cancelling.iter().any(|c| c == native_id(&o.id))
+                            }) {
+                                continue;
+                            }
                             let mut read = match step("/api/v5/trade/order-algo", &(), 0, false) {
                                 Ok(read) => read,
                                 Err(error) => {
@@ -3441,9 +3455,14 @@ fn lookup_job(
     }));
     Ok(result)
 }
+/// A plain generated ID never starts the bracket link namespace (TEAL-19).
 fn generated_order_id(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
-    safe_cex_crypto::uuid::uuid_with_entropy(|bytes| cx.fill_entropy(bytes))
-        .map(|id| format!("{broker}{id}").chars().take(32).collect::<String>())
+    safe_cex_crypto::uuid::uuid_with_entropy(|bytes| cx.fill_entropy(bytes)).map(|id| {
+        format!("{broker}{}", id.trim_start_matches(LINK_TAG))
+            .chars()
+            .take(32)
+            .collect::<String>()
+    })
 }
 /// A bracket's client ID stem: the broker code and random characters, one short
 /// of OKX's 32 so each order appends its own mark.
