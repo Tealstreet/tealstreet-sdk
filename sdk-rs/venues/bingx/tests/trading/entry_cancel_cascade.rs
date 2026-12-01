@@ -706,3 +706,18 @@ fn a_symbol_wide_cancel_never_reports_missed_legs() {
         assert!(h.done[0].is_ok(), "{:?}", h.done);
     }
 }
+
+/// CodeRabbit on 63bab11d: BingX REST spells a partial fill PARTIALLYFILLED; a
+/// leg in that state is still live and is cancelled.
+#[test]
+fn a_rest_partiallyfilled_leg_is_cancelled() {
+    let mut h = harness(vec![linked('s')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
+    ));
+    h.reply(&order_reply(&leg_row('s', 701, "SELL", "PARTIALLYFILLED")));
+    assert!(url(&h).contains("orderId=701"), "{}", url(&h));
+    h.reply(&leg_cancelled(701));
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+}

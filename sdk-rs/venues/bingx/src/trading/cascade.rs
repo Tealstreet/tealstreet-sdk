@@ -516,7 +516,9 @@ impl Cascade {
                         return Err("its row doesn’t match the entry".to_owned());
                     }
                     match row.status.as_str() {
-                        "NEW" | "PENDING" | "WORKING" | "PARTIALLY_FILLED" => Ok(Some(row.id())),
+                        "NEW" | "PENDING" | "WORKING" | "PARTIALLY_FILLED" | "PARTIALLYFILLED" => {
+                            Ok(Some(row.id()))
+                        }
                         "FILLED" | "CANCELED" | "CANCELLED" | "EXPIRED" | "FAILED" => Ok(None),
                         status => Err(format!("its status is {status}")),
                     }
@@ -624,7 +626,7 @@ fn not_attempted(cause: &str) -> VenueError {
         "Not attempted after an earlier cancel failed: {cause}"
     ))
 }
-fn skipped_note(steps: &[&Step], cause: &str) -> Option<String> {
+fn skipped_note(steps: &[&Step], cause: &str, budget: usize) -> Option<String> {
     let ids: Vec<&str> = steps
         .iter()
         .flat_map(|step| match &step.call {
@@ -638,7 +640,7 @@ fn skipped_note(steps: &[&Step], cause: &str) -> Option<String> {
     let mut text = format!("Not cancelled, because an earlier cancel failed ({cause}):");
     let mut listed = 0;
     for id in &ids {
-        if text.len() + id.len() + 24 > NOTE_BUDGET {
+        if text.len() + id.len() + 24 > budget {
             break;
         }
         text.push_str(if listed == 0 { " " } else { ", " });
@@ -697,6 +699,9 @@ pub(super) fn missed_link(
     ))
 }
 
+/// Room the skipped list always keeps to name its cause and count.
+const SKIPPED_FLOOR: usize = 240;
+
 /// The engine seals a 408/5xx itself, with no later venue callback.
 const SEALED_CAUSE: &str = "BingX didn’t confirm it";
 
@@ -738,7 +743,7 @@ impl Run {
                 .record_failure(write, &step.call, not_attempted(&cause.message));
         }
         if let (Some(note), Some(cascade)) = (
-            skipped_note(&skipped, &cause.message),
+            skipped_note(&skipped, &cause.message, NOTE_BUDGET),
             self.job.cascade.as_mut(),
         ) {
             cascade.notes.push(note);
@@ -748,11 +753,16 @@ impl Run {
     /// An engine-sealed terminal carries the same report: rows, legs and skipped cancels.
     /// What an engine-sealed failure of the call now in flight must name.
     pub(super) fn sealed_detail(&self) -> Option<String> {
+        // One budget for both parts: the engine's note field cuts past ~4 KB with
+        // no count, so the skipped list takes what the leg report leaves.
         let skipped = unattempted(&self.job);
-        let detail: Vec<String> = self
-            .cascade_detail()
+        let legs = self.cascade_detail();
+        let room = NOTE_BUDGET
+            .saturating_sub(legs.as_ref().map_or(0, String::len))
+            .max(SKIPPED_FLOOR);
+        let detail: Vec<String> = legs
             .into_iter()
-            .chain(skipped_note(&skipped, SEALED_CAUSE))
+            .chain(skipped_note(&skipped, SEALED_CAUSE, room))
             .collect();
         (!detail.is_empty()).then(|| detail.join(". "))
     }

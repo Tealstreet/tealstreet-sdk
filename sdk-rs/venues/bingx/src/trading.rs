@@ -1532,7 +1532,9 @@ impl Trading {
             }
         }
         if Self::settle_call(cx, run, &request).is_err() {
-            let error = run.failure(VenueError::new("BingX follow-up settlement refused"));
+            let cause = VenueError::new("BingX follow-up settlement refused");
+            run.abandon(&cause);
+            let error = run.failure(cause);
             let _ = cx.fail_plan(&request.plan, error);
             return;
         }
