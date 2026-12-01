@@ -326,14 +326,14 @@ export const signHostedHttp = async (
     } : bingx ? {
       'X-BX-APIKEY': credential,
       'X-SOURCE-KEY': 'Tealstreet',
-      'Content-Type': 'application/json; charset=utf-8',
     } : mexc || cryptocom ? { 'Content-Type': 'application/json' } : woo ? { 'cache-control': 'no-cache' } : phemex ? {} : blofin ? {
       'Content-Type': 'application/json',
     } : binance ? {
       'X-MBX-APIKEY': credential,
       'Content-Type': 'application/json; charset=utf-8',
     } : {
-      'X-Referer': BROKER_ID,
+      // Bybit's broker attribution; Hyro's CORS allowlist refuses it (TEAL-22).
+      ...(name === 'hyrotrader' ? {} : { 'X-Referer': BROKER_ID }),
       'X-BAPI-RECV-WINDOW': options.extra?.recvWindow ?? RECV_WINDOW,
       'Content-Type': 'application/json; charset=utf-8',
       ...siteHeaders,

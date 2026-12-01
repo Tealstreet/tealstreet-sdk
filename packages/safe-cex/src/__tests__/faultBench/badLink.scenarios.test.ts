@@ -188,16 +188,16 @@ describe('bad link: finding an order whose response was lost', () => {
     expect(venue.received).toHaveLength(0);
   });
 
-  it('reports an order the venue never received as definitively not found', async () => {
+  it('reports an order the venue never received as a miss, never as proof it was not placed', async () => {
     const { exchange, bench } = setup();
     bench.on(BATCH_ORDERS, 'dropBeforeSend');
     const clientOrderId = exchange.mintClientOrderId(limit())!;
 
     await expect(exchange.placeOrderWithClientOrderId({ ...limit(), clientOrderId })).rejects.toThrow();
-    // OKX's order details cover closed orders too, so its miss means "never placed".
+    // OKX bounds when an accepted order reaches this read only by an `expTime` we don't send (TEAL-43).
     await expect(exchange.findOrderByClientOrderId(MARKET.symbol, clientOrderId)).resolves.toEqual({
       found: false,
-      definitive: true,
+      definitive: false,
     });
   });
 

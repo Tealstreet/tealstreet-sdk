@@ -21,6 +21,9 @@ HTTP 200 is also unknown, including a row with order ID `0` under an
 authorize a protective put-back. Native rate failures direct the caller to
 Check Open Orders and retain the venue code/message as diagnostic evidence.
 Reads and documented definitive refusal codes on other statuses are unchanged.
+Price-band refusals 102122-102125 (min/max buy, min/max sell) are Rejected
+with BloFin's own limit text, such as "Order maximum sell price is 302,471 USDT".
+They come back with order ID `0` and were captured live, not taken from the docs table.
 
 Trading validation and compensating writes follow the legacy TS adapter.
 Normal split lots and grouped rows do not gain a whole-plan native min/max gate;
@@ -107,3 +110,16 @@ row acknowledgement to the Store and cannot authorize put-back or replacement.
 Success code `0` and aggregate status codes `1`/`2` retain their row semantics.
 An uncertain error envelope emits one `order.outcome_unknown` event alongside
 the existing logical child-failure report and its per-element journal.
+
+## Stale request timestamps (152405)
+
+BloFin refuses an `ACCESS-TIMESTAMP` more than 60 s behind its clock with 152405,
+before processing. Every request is signed at dispatch, so a 152405 means the
+signed request was held before delivery (typically across device sleep) or the
+host clock was off. Reads report it as that refusal, with its venue code, instead of a missing
+list, and keep their existing retries, each freshly signed. A write's 152405 proves
+only that the late copy was refused: a host resend after sleep can follow an earlier
+delivery that executed. Writes therefore stay Unknown, with check-open-orders guidance
+naming 152405, are never resent, and halt a TWAP. Startup still treats it as transient.
+BloFin documents no server-time endpoint; protocol time stays the host's
+synchronized clock (TEALSTREET-NEXT-E6R).

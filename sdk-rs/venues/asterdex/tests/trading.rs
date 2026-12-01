@@ -18,6 +18,23 @@ struct Harness {
     failures: Vec<(u32, safe_cex_engine::VenueError)>,
     events: Vec<safe_cex_engine::log::LogEvent>,
 }
+static V3_WALLET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+thread_local! {
+    static WALLET_HELD: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+/// V3 nonces come from one process-wide sequence per wallet, so parallel tests on the
+/// shared fixture wallet would stale each other's nonces. A test's thread takes the
+/// lock once (a test may build several harnesses) and releases it when the test ends.
+fn hold_v3_wallet() {
+    WALLET_HELD.with(|held| {
+        held.borrow_mut().get_or_insert_with(|| {
+            V3_WALLET
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        });
+    });
+}
 impl Harness {
     fn new() -> Self {
         Self::options(Options {
@@ -27,6 +44,9 @@ impl Harness {
         })
     }
     fn options(options: Options) -> Self {
+        if options.application_id.is_some() {
+            hold_v3_wallet();
+        }
         let mut engine = support::engine(options);
         engine.store_mut().set_markets(vec![Market {
             id: "BTCUSDT".into(),
@@ -852,6 +872,7 @@ fn cancel_with_caller_symbol_works_before_reconciliation_and_for_external_orders
                 id: id.into(),
                 symbol: "BTCUSDT".into(),
             }],
+            own_orders: false,
         });
         let cancel = h.take(Method::Delete);
         assert!(
@@ -1306,6 +1327,51 @@ fn a_refused_limit_replacement_says_the_order_is_gone() {
         message.contains("order was cancelled and its replacement was declined"),
         "{message}"
     );
+    // Sentry TEALSTREET-NEXT-ENF: the gone text was prefixed twice.
+    assert_eq!(
+        h.failures[0].1.message,
+        format!(
+            "Your BTCUSDT order was cancelled and its replacement was declined: {}",
+            safe_cex_engine::error::REDUCE_ONLY_REFUSED
+        )
+    );
+}
+
+/// The engine's one reduce-only refusal, keeping Aster's code and words.
+fn assert_reduce_only_refused(error: &safe_cex_engine::VenueError) {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    use safe_cex_engine::{ErrorKind, Outcome};
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(error.kind, Some(ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("-2022"));
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("ReduceOnly Order is rejected.")
+    );
+}
+
+// -2022 reads as the engine's one reduce-only refusal, on the command and on its row.
+#[test]
+fn a_refused_reduce_only_order_says_there_is_no_position_to_reduce() {
+    use safe_cex_engine::write_plan::ElementResult;
+    let mut h = Harness::new();
+    let mut close = limit();
+    close["side"] = json!("sell");
+    close["reduceOnly"] = json!(true);
+    h.place(close);
+    let refused = h.take(Method::Post);
+    h.reply(
+        refused,
+        r#"{"code":-2022,"msg":"ReduceOnly Order is rejected."}"#,
+    );
+    let (_, error) = h.failures.last().expect("a refused placement");
+    assert_reduce_only_refused(error);
+    let rows = error.elements.as_ref().expect("the order's row");
+    let ElementResult::NotSent { error: Some(row) } = &rows[0].result else {
+        panic!("{:?}", rows[0].result)
+    };
+    assert_reduce_only_refused(row);
 }
 
 #[test]
@@ -1476,8 +1542,8 @@ fn the_amount_step_is_the_lot_step_not_quantity_precision() {
     assert_eq!(market.limits.amount.min, 1.0);
 }
 
-/// An amend whose size is off the lot step is rounded onto it before the cancel;
-/// one that rounds to nothing is refused before any cancel is sent.
+/// An amend whose size is off the lot step is rounded onto it before the cancel
+/// (or V3 modify); one that rounds to nothing is refused before anything is sent.
 #[test]
 fn an_off_step_amend_is_rounded_or_refused_before_the_cancel() {
     for v3 in [false, true] {
@@ -1506,6 +1572,13 @@ fn an_off_step_amend_is_rounded_or_refused_before_the_cancel() {
             price: None,
             amount: Some(150.4),
         });
+        if v3 {
+            // A V3 limit amend is one native modify; it never cancels.
+            let modify = h.take(Method::Put);
+            assert!(modify.url.contains("&quantity=150&"), "{}", modify.url);
+            assert!(!h.requests.iter().any(|r| r.method == Method::Delete));
+            continue;
+        }
         let cancel = h.take(Method::Delete);
         h.reply(cancel, r#"{"orderId":5104447791,"status":"CANCELED"}"#);
         let place = h.take(Method::Post);
@@ -1515,6 +1588,33 @@ fn an_off_step_amend_is_rounded_or_refused_before_the_cancel() {
             place.url
         );
     }
+}
+
+/// Below the venue's value minimum a V3 modify is refused locally; the order stays as it is.
+#[test]
+fn a_v3_amend_below_the_value_minimum_is_refused_before_the_modify() {
+    let mut h = Harness::options(v3_options());
+    h.load(CFX_INFO);
+    let mut resting = cfx_order();
+    resting.reduce_only = false;
+    h.engine.store_mut().set_orders(vec![resting]);
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: "5104447791".into(),
+        price: Some(0.01),
+        amount: None,
+    });
+    assert!(
+        !h.requests.iter().any(|r| r.url.contains("/order?")),
+        "{:?}",
+        h.requests
+    );
+    let error = &h.failures.last().expect("a local refusal").1;
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(
+        error.message,
+        "Your CFXUSDT order was not changed: its remaining value 1 is below the 5 minimum"
+    );
 }
 
 #[test]
@@ -1722,5 +1822,71 @@ fn only_the_bracketed_orders_rows_are_named_in_a_mixed_batch() {
             Some(LegRole::TakeProfit),
             None
         ]
+    );
+}
+
+/// Aster removed the V1 order routes; its router answers an HTML 404 that never
+/// reached an order handler. That is a visible refusal naming the V3 key, not Unknown.
+const RETIRED_ROUTE: &str =
+    "<!DOCTYPE html>\n<html><head><title>404</title></head><body>Not Found</body></html>";
+
+fn assert_retired_refusal(h: &Harness) {
+    let (_, error) = h.failures.last().expect("the write fails visibly");
+    assert_ne!(
+        error.outcome,
+        Some(safe_cex_engine::Outcome::Unknown),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.kind,
+        Some(safe_cex_engine::ErrorKind::AuthInvalid),
+        "{error:?}"
+    );
+    assert!(error.message.contains("V3 API wallet"), "{}", error.message);
+    assert!(
+        h.requests.iter().all(|r| r.method == Method::Get),
+        "never resent: {:?}",
+        h.requests
+    );
+}
+
+#[test]
+fn v1_place_on_a_retired_route_is_refused_with_the_v3_steer() {
+    let mut h = Harness::new();
+    h.place(limit());
+    let request = h.take(Method::Post);
+    assert!(request.url.contains("/fapi/v1/order?"));
+    h.reply_status(request, 404, RETIRED_ROUTE);
+    assert_retired_refusal(&h);
+}
+
+#[test]
+fn v1_cancel_on_a_retired_route_is_refused_with_the_v3_steer() {
+    let mut h = Harness::new();
+    h.engine
+        .store_mut()
+        .set_orders(vec![order("7", OrderType::Limit)]);
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: vec!["7".into()],
+    });
+    let request = h.take(Method::Delete);
+    h.reply_status(request, 404, RETIRED_ROUTE);
+    assert_retired_refusal(&h);
+}
+
+#[test]
+fn v3_place_404_keeps_its_existing_classification() {
+    // V3 still serves its order routes; only the retired V1 routes are a known refusal.
+    let mut h = Harness::options(v3_options());
+    h.place(limit());
+    let request = h.take(Method::Post);
+    assert!(request.url.contains("/fapi/v3/order?"));
+    h.reply_status(request, 404, RETIRED_ROUTE);
+    let (_, error) = h.failures.last().expect("the write fails visibly");
+    assert!(
+        !error.message.contains("V3 API wallet"),
+        "{}",
+        error.message
     );
 }

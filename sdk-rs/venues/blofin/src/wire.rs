@@ -123,6 +123,26 @@ pub struct Envelope<'a> {
     #[serde(borrow, default)]
     pub msg: Str<'a>,
 }
+/// BloFin's pre-processing refusal of an `ACCESS-TIMESTAMP` more than 60 s
+/// behind its clock: a request held after signing, such as across device sleep.
+pub const STALE_TIMESTAMP_CODE: &str = "152405";
+const STALE_TIMESTAMP_TEXT: &str = "BloFin refused a request that arrived more than 60 seconds after it was signed (152405). If this keeps happening, check that your device clock is set automatically.";
+
+/// The typed refusal for a 152405 body; nothing was processed.
+pub fn stale_timestamp(body: &str) -> Option<safe_cex_engine::VenueError> {
+    let envelope = serde_json::from_str::<Envelope<'_>>(body).ok()?;
+    (envelope.code == STALE_TIMESTAMP_CODE).then(|| {
+        let error = safe_cex_engine::VenueError::new(STALE_TIMESTAMP_TEXT)
+            .kind(safe_cex_engine::ErrorKind::Rejected)
+            .venue_code(STALE_TIMESTAMP_CODE);
+        if envelope.msg.is_empty() {
+            error
+        } else {
+            error.venue_message(envelope.msg.as_ref())
+        }
+    })
+}
+
 pub fn check(response: &safe_cex_engine::Response<'_>) -> Result<(), String> {
     if !(200..300).contains(&response.status) {
         return Err(format!(
@@ -131,6 +151,9 @@ pub fn check(response: &safe_cex_engine::Response<'_>) -> Result<(), String> {
         ));
     }
     let envelope: Envelope<'_> = serde_json::from_str(response.body).map_err(|e| e.to_string())?;
+    if envelope.code == STALE_TIMESTAMP_CODE {
+        return Err(STALE_TIMESTAMP_TEXT.into());
+    }
     if envelope.code != "0" {
         return Err(format!("BloFin {}: {}", envelope.code, envelope.msg));
     }
@@ -241,6 +264,9 @@ pub struct OrderRow<'a> {
     pub order_type: Str<'a>,
     #[serde(borrow, default)]
     pub state: Str<'a>,
+    /// `user_canceled` for a user's cancel (BloFin documents no other values).
+    #[serde(borrow, default, deserialize_with = "nullable_text")]
+    pub cancel_source: Str<'a>,
     #[serde(borrow, default)]
     pub side: Str<'a>,
     #[serde(borrow, default)]

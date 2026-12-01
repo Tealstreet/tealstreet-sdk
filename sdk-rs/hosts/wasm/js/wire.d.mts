@@ -27,6 +27,7 @@ export const SECTION: {
   CAPABILITIES: 19;
   UNDERLYING_TOKENS: 20;
   ACCOUNT_READ: 21;
+  ORDERS_READ: 23;
   TICKER_OBSERVATIONS: 24;
   MESSAGE_HANDLER_STATS: 25;
   SOCKET_HEALTH: 26;
@@ -254,6 +255,13 @@ export type ManagedOrderOwnership = Pick<NonNullable<StoreData['orders'][number]
   isFromTwap?: boolean;
   twapId?: string;
 };
+/** The source's orders read covers, on the source's clock (ms). */
+export interface OrdersRead {
+  /** Send time of the last complete account-wide read; it speaks for every symbol. */
+  account: number | undefined;
+  /** Symbols read more recently than the account, and their send times. */
+  symbols: ReadonlyMap<string, number>;
+}
 export class Frame {
   constructor(buffer: ArrayBuffer);
   readonly buffer: ArrayBuffer;
@@ -262,6 +270,8 @@ export class Frame {
   /** NONE is absent; other references require a valid STRINGS entry. */
   string(index: number): string | undefined;
   accountRead(): boolean;
+  /** ORDERS_READ revision 1; undefined when absent, malformed or another revision. */
+  ordersRead(): OrdersRead | undefined;
   markets(): MarketTable | undefined;
   predictionMarkets(): PredictionMarketTable | undefined;
   instrumentClassifications(): InstrumentClassificationTable | undefined;

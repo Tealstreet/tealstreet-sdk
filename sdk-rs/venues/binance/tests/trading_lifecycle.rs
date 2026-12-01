@@ -1,10 +1,13 @@
 //! Adversarial cancel/replace cases with documented full cancellation replies.
 use support::Options;
 mod support;
-use safe_cex_engine::model::OrderStatus;
+use safe_cex_engine::model::{CancelOrderRef, OrderStatus};
 use safe_cex_engine::{Command, Event, Method};
 use safe_cex_venue_binance::Variant;
 use support::Harness;
+
+/// Spot limits still cancel, then replace; COIN-M limits modify in place (`native_modify`).
+const LIMIT_CANCEL_REPLACE: [Variant; 1] = [Variant::Spot];
 
 fn ready(variant: Variant) -> Harness {
     let spot = variant == Variant::Spot;
@@ -117,7 +120,7 @@ fn quantity(url: &str) -> Option<&str> {
 
 #[test]
 fn replacement_uses_remaining_after_snapshot_fills_and_authoritative_cancel_ack() {
-    for variant in [Variant::Spot, Variant::CoinM] {
+    for variant in LIMIT_CANCEL_REPLACE {
         let mut h = ready(variant);
         amend(&mut h, variant);
         let cancel = h.take(path(variant));
@@ -144,7 +147,7 @@ fn replacement_uses_remaining_after_snapshot_fills_and_authoritative_cancel_ack(
 }
 #[test]
 fn racing_fill_recomputes_remaining_and_closed_wins_over_late_cancel() {
-    for variant in [Variant::Spot, Variant::CoinM] {
+    for variant in LIMIT_CANCEL_REPLACE {
         for (filled, expected) in [("4", Some("3")), ("7", None)] {
             let mut h = ready(variant);
             amend(&mut h, variant);
@@ -175,7 +178,7 @@ fn racing_fill_recomputes_remaining_and_closed_wins_over_late_cancel() {
 }
 #[test]
 fn missing_rejected_mismatched_or_unknown_cancel_never_places_a_replacement() {
-    for variant in [Variant::Spot, Variant::CoinM] {
+    for variant in LIMIT_CANCEL_REPLACE {
         for body in [
             "{}".to_owned(),
             ack(variant, 999, "2", "CANCELED"),
@@ -199,7 +202,7 @@ fn missing_rejected_mismatched_or_unknown_cancel_never_places_a_replacement() {
 }
 #[test]
 fn cancel_ack_filled_is_authoritative_without_a_stream_execution() {
-    for variant in [Variant::Spot, Variant::CoinM] {
+    for variant in LIMIT_CANCEL_REPLACE {
         let mut h = ready(variant);
         amend(&mut h, variant);
         let cancel = h.take(path(variant));
@@ -318,7 +321,7 @@ fn inverse_full_close_stop_price_amend_recreates_a_zero_quantity_close_position_
 
 #[test]
 fn removed_original_order_fences_amendment_instead_of_replacing_the_original_total() {
-    for variant in [Variant::Spot, Variant::CoinM] {
+    for variant in LIMIT_CANCEL_REPLACE {
         let mut h = ready(variant);
         amend(&mut h, variant);
         let cancel = h.take(path(variant));
@@ -573,7 +576,7 @@ fn unquantified_old_spot_execution_emits_once_without_mutating_a_reused_client_o
 
 #[test]
 fn original_order_cannot_be_amended_again_while_its_replacement_post_is_in_flight() {
-    for variant in [Variant::Spot, Variant::CoinM] {
+    for variant in LIMIT_CANCEL_REPLACE {
         let mut h = ready(variant);
         amend(&mut h, variant);
         let cancel = h.take(path(variant));
@@ -733,4 +736,286 @@ fn historical_spot_lifecycle_before_trade_keeps_delivery_progress_and_the_new_ro
             assert_eq!(h.engine.store().order("maker"), Some(&before));
         }
     }
+}
+
+/// A stale open-orders snapshot that misses the resting rows drops them.
+fn lose_rows(h: &mut Harness, variant: Variant) {
+    let read = if variant == Variant::Spot {
+        "/api/v3/openOrders"
+    } else {
+        "/dapi/v1/openOrders"
+    };
+    for _ in 0..120 {
+        if h.has_request(read) {
+            break;
+        }
+        h.advance(1_000.0);
+    }
+    h.respond(read, 200, "[]");
+    if variant != Variant::Spot {
+        h.respond("/dapi/v1/openAlgoOrders", 200, "[]");
+    }
+}
+
+#[test]
+fn a_lost_row_is_still_cancelled_by_its_id_and_symbol() {
+    for variant in [Variant::Spot, Variant::CoinM] {
+        let mut h = ready(variant);
+        lose_rows(&mut h, variant);
+        assert!(h.engine.store().order(id(variant)).is_none(), "{variant:?}");
+        h.event(Event::Command(Command::CancelOrders {
+            command: 93,
+            ids: vec![id(variant).into()],
+        }));
+        assert!(h.result(93).is_none(), "{variant:?}: {:?}", h.result(93));
+        let cancel = h.take(path(variant));
+        let (symbol, named) = if variant == Variant::Spot {
+            ("symbol=BTCUSDT", "origClientOrderId=maker")
+        } else {
+            ("symbol=BTCUSD_PERP", "orderId=12")
+        };
+        assert!(cancel.url.contains(symbol), "{variant:?}: {}", cancel.url);
+        assert!(cancel.url.contains(named), "{variant:?}: {}", cancel.url);
+        h.reply(cancel.id, 200, "", &ack(variant, 12, "2", "CANCELED"));
+        assert!(
+            h.result(93).unwrap().is_ok(),
+            "{variant:?}: {:?}",
+            h.result(93)
+        );
+    }
+}
+
+#[test]
+fn review_b_b_a_lost_rows_cancel_answered_filled_forgets_its_copy() {
+    for variant in [Variant::Spot, Variant::CoinM] {
+        let mut h = ready(variant);
+        lose_rows(&mut h, variant);
+        h.event(Event::Command(Command::CancelOrders {
+            command: 93,
+            ids: vec![id(variant).into()],
+        }));
+        let cancel = h.take(path(variant));
+        h.reply(cancel.id, 200, "", &ack(variant, 12, "2", "FILLED"));
+        assert!(
+            h.engine.store().lost_order(id(variant)).is_none(),
+            "{variant:?}: the venue answered FILLED, yet the stale copy stays cancellable"
+        );
+    }
+}
+
+#[test]
+fn review_b_d_a_lost_rows_cancel_answered_unknown_order_forgets_its_copy() {
+    for variant in [Variant::Spot, Variant::CoinM] {
+        let mut h = ready(variant);
+        lose_rows(&mut h, variant);
+        h.event(Event::Command(Command::CancelOrders {
+            command: 94,
+            ids: vec![id(variant).into()],
+        }));
+        let cancel = h.take(path(variant));
+        h.reply(
+            cancel.id,
+            400,
+            "",
+            r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+        );
+        assert!(
+            h.result(94).is_some_and(|result| result.is_ok()),
+            "{variant:?}: -2011 is reported as a cancel success"
+        );
+        // The venue no longer has the order: its stale copy must not stay cancellable.
+        h.event(Event::Command(Command::CancelOrders {
+            command: 95,
+            ids: vec![id(variant).into()],
+        }));
+        assert!(
+            !h.has_request(path(variant)),
+            "{variant:?}: -2011 answered, yet a second cancel reached the wire"
+        );
+    }
+}
+
+#[test]
+fn an_id_never_listed_is_refused_unsent() {
+    let mut h = ready(Variant::CoinM);
+    h.event(Event::Command(Command::CancelOrders {
+        command: 94,
+        ids: vec!["999".into()],
+    }));
+    assert!(!h.has_request("/dapi/v1/order"));
+    let refusal = h.result(94).unwrap().as_ref().unwrap_err();
+    assert!(refusal.contains("Order 999 not found"), "{refusal}");
+}
+
+fn cancel_named(h: &mut Harness, command: u32, id: &str, symbol: &str, own_orders: bool) {
+    h.event(Event::Command(Command::CancelOrdersWithSymbols {
+        command,
+        orders: vec![CancelOrderRef {
+            id: id.into(),
+            symbol: symbol.into(),
+        }],
+        own_orders,
+    }));
+}
+
+/// A cancel naming its symbol reaches an order the store holds no row or kept copy
+/// of (AGT-394): a chase or TWAP order whose row was lost can still be cancelled.
+#[test]
+fn an_id_never_listed_is_cancelled_by_its_named_symbol() {
+    for (variant, id, symbol, named) in [
+        (Variant::Spot, "ghost", "BTCUSDT", "origClientOrderId=ghost"),
+        (Variant::CoinM, "31", "BTCUSD_PERP", "orderId=31"),
+    ] {
+        let mut h = ready(variant);
+        cancel_named(&mut h, 97, id, symbol, true);
+        assert!(h.result(97).is_none(), "{variant:?}: {:?}", h.result(97));
+        let cancel = h.take(path(variant));
+        assert!(
+            cancel.url.contains(&format!("symbol={symbol}")),
+            "{variant:?}: {}",
+            cancel.url
+        );
+        assert!(cancel.url.contains(named), "{variant:?}: {}", cancel.url);
+        h.reply(
+            cancel.id,
+            200,
+            "",
+            &format!(
+                r#"{{"symbol":"{symbol}","orderId":31,"clientOrderId":"cancel-request","origClientOrderId":"{id}","origQty":"7","executedQty":"0","status":"CANCELED"}}"#
+            ),
+        );
+        assert!(
+            h.result(97).unwrap().is_ok(),
+            "{variant:?}: {:?}",
+            h.result(97)
+        );
+        assert!(h.engine.store().order(id).is_none(), "{variant:?}");
+    }
+}
+
+/// -2011 says no such order is open, filled or cancelled alike: the cancel is
+/// answered as for a listed row, and no row is invented for the order.
+#[test]
+fn an_unknown_answer_to_a_never_listed_ids_cancel_marks_no_row() {
+    let mut h = ready(Variant::CoinM);
+    cancel_named(&mut h, 98, "31", "BTCUSD_PERP", true);
+    let cancel = h.take("/dapi/v1/order");
+    h.reply(
+        cancel.id,
+        400,
+        "",
+        r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+    );
+    assert!(h.result(98).unwrap().is_ok(), "{:?}", h.result(98));
+    assert!(h.engine.store().order("31").is_none());
+    assert!(h.engine.store().lost_order("31").is_none());
+}
+
+/// A stand-in names only what Binance can resolve: an order id in the variant's id
+/// form, on a market the store lists. Anything else is refused before sending.
+#[test]
+fn a_named_cancel_binance_cannot_resolve_is_refused_unsent() {
+    for (variant, id, symbol) in [
+        (Variant::CoinM, "ghost", "BTCUSD_PERP"),
+        (Variant::CoinM, "31", "ETHUSD_PERP"),
+        (Variant::CoinM, "0", "BTCUSD_PERP"),
+        (Variant::Spot, "", "BTCUSDT"),
+        (Variant::Spot, "ghost", "ETHUSDT"),
+    ] {
+        let mut h = ready(variant);
+        cancel_named(&mut h, 99, id, symbol, true);
+        assert!(!h.has_request(path(variant)), "{variant:?} {id} {symbol}");
+        assert!(
+            h.result(99).is_some_and(|result| result.is_err()),
+            "{variant:?} {id} {symbol}: {:?}",
+            h.result(99)
+        );
+    }
+}
+
+/// A listed row's own symbol and kind route its cancel, as by id, whoever names it.
+#[test]
+fn a_named_cancel_of_a_listed_row_goes_by_that_row() {
+    for own_orders in [true, false] {
+        let mut h = ready(Variant::CoinM);
+        cancel_named(&mut h, 100, "12", "BTCUSD_PERP", own_orders);
+        let cancel = h.take("/dapi/v1/order");
+        assert!(cancel.url.contains("orderId=12"), "{}", cancel.url);
+        h.reply(
+            cancel.id,
+            200,
+            "",
+            &ack(Variant::CoinM, 12, "2", "CANCELED"),
+        );
+        assert!(h.result(100).unwrap().is_ok(), "{:?}", h.result(100));
+        assert_eq!(
+            h.engine.store().order("12").map(|order| order.status),
+            Some(OrderStatus::Canceled)
+        );
+    }
+}
+
+/// Only an algo naming its own order proves the symbol (TEAL-23). Any other caller
+/// could name the wrong one, and Binance's -2011 there would read as cancelled while
+/// the order rests on its real symbol, so a rowless id is refused before sending.
+#[test]
+fn a_rowless_id_another_caller_names_is_refused_unsent() {
+    for (variant, id, symbol) in [
+        (Variant::Spot, "ghost", "BTCUSDT"),
+        (Variant::CoinM, "31", "BTCUSD_PERP"),
+    ] {
+        let mut h = ready(variant);
+        cancel_named(&mut h, 101, id, symbol, false);
+        assert!(!h.has_request(path(variant)), "{variant:?}");
+        let refusal = h.result(101).unwrap().as_ref().unwrap_err();
+        assert!(
+            refusal.contains(&format!("Order {id} not found")),
+            "{refusal}"
+        );
+    }
+}
+
+/// A captured cancel whose client id moved to a new order is not proven by the old
+/// order's ack, even once no row is left: only a stand-in, with no captured order id,
+/// is proven by its ack alone.
+#[test]
+fn an_old_ack_stays_unproven_after_the_reused_ids_row_leaves() {
+    let mut h = ready(Variant::Spot);
+    h.event(Event::Command(Command::CancelOrders {
+        command: 102,
+        ids: vec!["maker".into()],
+    }));
+    let cancel = h.take("/api/v3/order");
+    reuse_spot_id(&mut h);
+    h.engine.store_mut().set_orders(vec![]);
+    h.reply(cancel.id, 200, "", &ack(Variant::Spot, 12, "3", "CANCELED"));
+    assert!(h.result(102).unwrap().is_err(), "{:?}", h.result(102));
+}
+
+#[test]
+fn review_b_e_a_reused_ids_lost_resting_copy_survives_the_old_orders_unknown_answer() {
+    let mut h = ready(Variant::Spot);
+    lose_rows(&mut h, Variant::Spot);
+    h.event(Event::Command(Command::CancelOrders {
+        command: 96,
+        ids: vec!["maker".into()],
+    }));
+    let cancel = h.take("/api/v3/order");
+    // While the old order's cancel is in flight, the id is reused by a resting order
+    // (native 15) that a stale snapshot then drops too.
+    reuse_spot_id(&mut h);
+    lose_rows(&mut h, Variant::Spot);
+    let resting = h.engine.store().lost_order("maker").cloned();
+    assert!(resting.is_some(), "the reused order's copy is kept");
+    h.reply(
+        cancel.id,
+        400,
+        "",
+        r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+    );
+    let kept = h.engine.store().lost_order("maker").cloned();
+    assert_eq!(
+        kept, resting,
+        "-2011 for native 12 forgot the copy of native 15, which still rests"
+    );
 }

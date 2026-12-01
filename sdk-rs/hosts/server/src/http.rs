@@ -1040,6 +1040,7 @@ async fn serve(
                             break;
                         }
                     }
+                    Message::Pong(payload) => outgoing.delivery().ponged(&payload),
                     Message::Close(_) => break,
                     _ => {}
                 }
@@ -1050,7 +1051,7 @@ async fn serve(
                     Log::warn(&idle_dropped(session.socket, user.as_deref()));
                     break;
                 }
-                if !send(&mut sink, Message::Ping(Vec::new().into())).await { break }
+                if !send(&mut sink, Message::Ping(outgoing.delivery().ping().into())).await { break }
             }
         }
     }
@@ -1065,6 +1066,151 @@ mod activation_scope_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A registered device's socket hears an algo error live and answers the
+    /// keepalive Ping written after it: that Pong, reaching the ledger its join
+    /// handed the algo host, proves the device has it, so its next socket is told nothing.
+    #[tokio::test]
+    async fn a_named_devices_pong_proves_an_algo_error_for_its_later_socket() {
+        use tokio_tungstenite::tungstenite::{Message as ClientMessage, client::IntoClientRequest};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let app = Arc::new(App {
+                    registry: registry.clone(),
+                    metrics: Arc::default(),
+                    verifier: Arc::new(Verifier::unsigned()),
+                    config: Config {
+                        port: 0,
+                        region: None,
+                        release: None,
+                        engine_threads: 1,
+                        max_connections: 16,
+                        max_public_per_ip: 2,
+                        idle_timeout: Duration::from_secs(30),
+                        resume_grace: Duration::from_secs(60),
+                        account_flush: Duration::from_millis(60),
+                        access: None,
+                        router_lease: Default::default(),
+                        idle_release_ttl: Duration::from_millis(
+                            crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS,
+                        ),
+                    },
+                    started: Instant::now(),
+                    public_per_ip: Default::default(),
+                    closing: tokio::sync::watch::channel(false).0,
+                });
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let router = router(app);
+                tokio::spawn(async move {
+                    axum::serve(
+                        listener,
+                        router.into_make_service_with_connect_info::<SocketAddr>(),
+                    )
+                    .await
+                    .unwrap();
+                });
+                let init = json!({"accountName":"acct","exchangeName":"bybit","key":"k",
+                    "instanceId":"tab"});
+                let account = crate::accounts::testing::trading_account(
+                    &registry,
+                    "u",
+                    &serde_json::from_value(init.clone()).unwrap(),
+                );
+                let token = crate::auth::unsigned_token("u", now_ms() / 1000 + 3600);
+                let connect = || async {
+                    let request = format!("ws://{address}/account?proxyToken={token}")
+                        .into_client_request()
+                        .unwrap();
+                    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+                    for frame in [json!({"t":"init","d":init}), json!({"t":"ping","d":null})] {
+                        socket
+                            .send(ClientMessage::text(frame.to_string()))
+                            .await
+                            .unwrap();
+                    }
+                    socket
+                };
+                let errors = |frames: &[serde_json::Value]| {
+                    frames
+                        .iter()
+                        .filter(|frame| frame["d"]["op"] == "error")
+                        .count()
+                };
+                let mut first = connect().await;
+                let mut heard = Vec::new();
+                let mut pinged_after_error = false;
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    let mut raised = false;
+                    while !pinged_after_error {
+                        match first.next().await.unwrap().unwrap() {
+                            ClientMessage::Text(text) => {
+                                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                                if frame["t"] == "pong" && !raised {
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                    account
+                                        .algos
+                                        .as_ref()
+                                        .unwrap()
+                                        .send(crate::algos::AlgoInput::Op {
+                                            op: "chaser:start".into(),
+                                            data: "not a chase".into(),
+                                            origin: "test".into(),
+                                            twap_owner: account.twap_owner.snapshot(),
+                                            action: None,
+                                        })
+                                        .unwrap();
+                                    raised = true;
+                                }
+                                heard.push(frame);
+                            }
+                            // tungstenite answers it; the next write flushes that Pong.
+                            ClientMessage::Ping(_) if errors(&heard) == 1 => {
+                                pinged_after_error = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    first
+                        .send(ClientMessage::text(
+                            json!({"t":"ping","d":null}).to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                })
+                .await
+                .expect("the keepalive Ping after the error");
+                assert_eq!(errors(&heard), 1, "the first socket heard it live");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let mut later = connect().await;
+                let replayed = tokio::time::timeout(Duration::from_secs(15), async {
+                    let mut frames = Vec::new();
+                    loop {
+                        let ClientMessage::Text(text) = later.next().await.unwrap().unwrap() else {
+                            continue;
+                        };
+                        let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if frame["t"] == "pong" {
+                            // Whatever the join replays arrives within a quiet second.
+                            while let Ok(Some(Ok(message))) =
+                                tokio::time::timeout(Duration::from_secs(1), later.next()).await
+                            {
+                                if let ClientMessage::Text(text) = message {
+                                    frames.push(serde_json::from_str(&text).unwrap());
+                                }
+                            }
+                            return frames;
+                        }
+                        frames.push(frame);
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(errors(&replayed), 0, "{replayed:?}");
+            })
+            .await;
+    }
 
     #[tokio::test]
     async fn authenticated_upgrade_marker_reaches_account_once_and_untrusted_headers_do_nothing() {
@@ -1634,7 +1780,7 @@ mod tests {
                 let registry = crate::accounts::tests::registry();
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
                 let account =
-                    crate::accounts::tests::held_account_counted(&registry, link, String::new());
+                    crate::accounts::tests::held_account_counted(&registry, link, String::new(), None);
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 let op = |op: &str, data: &str| {
                     let input = crate::algos::AlgoInput::Op {

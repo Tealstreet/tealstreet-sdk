@@ -304,7 +304,11 @@ mod legacy {
                 CommandIn::CancelOrders { command, ids } => Self::CancelOrders { command, ids },
                 #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
                 CommandIn::CancelOrdersWithSymbols { command, orders } => {
-                    Self::CancelOrdersWithSymbols { command, orders }
+                    Self::CancelOrdersWithSymbols {
+                        command,
+                        orders,
+                        own_orders: false,
+                    }
                 }
                 CommandIn::AmendOrder {
                     command,

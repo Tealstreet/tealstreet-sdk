@@ -150,7 +150,7 @@ fn secondary_account_cache_never_answers_primary_lookup() {
                 "absent" => {
                     let lookup = lookup.unwrap();
                     assert!(!lookup.found);
-                    assert_eq!(lookup.definitive, Some(true));
+                    assert_eq!(lookup.definitive, Some(false));
                     assert!(lookup.order.is_none());
                 }
                 _ => assert!(lookup.is_err()),
@@ -254,8 +254,12 @@ fn lookup_routes_signed_primary_usdm_and_pm_and_keeps_native_identity() {
         assert_unchanged_account(&before, h.engine.snapshot_frame(42.0), [1, 0, 0, 0, 0]);
     }
 }
+// Binance keeps a client ID "unique among open orders" only (newClientOrderId,
+// https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Order)
+// and does not say which row a reused ID returns, so a refused row may be another
+// send's and is never proof the lost one was not placed (TEAL-43).
 #[test]
-fn a_refused_or_unfilled_expired_order_is_definitively_not_placed() {
+fn a_refused_or_unfilled_expired_order_is_only_a_nondefinitive_miss() {
     for native in ["REJECTED", "EXPIRED", "EXPIRED_IN_MATCH"] {
         let mut h = ready(false);
         query(&mut h, "BTCUSDT", "caller:/1");
@@ -266,7 +270,7 @@ fn a_refused_or_unfilled_expired_order_is_definitively_not_placed() {
         h.reply(r.id, 200, "", &row);
         let lookup = result(&mut h).unwrap();
         assert!(!lookup.found, "{native}");
-        assert_eq!(lookup.definitive, Some(true), "{native}");
+        assert_eq!(lookup.definitive, Some(false), "{native}");
     }
 }
 #[test]
@@ -286,9 +290,11 @@ fn lookup_keeps_open_filled_and_all_native_cancellation_statuses() {
         assert_eq!(result(&mut h).unwrap().order.unwrap().status, expected);
     }
 }
+// Binance documents no bound on when an accepted order becomes visible to this read,
+// so -2013 is a miss, never absence (TEAL-43). Only a found refusal row is.
 #[test]
-fn only_native_order_does_not_exist_is_a_definitive_miss() {
-    for (status, body, definitive) in [
+fn native_order_does_not_exist_is_only_a_nondefinitive_miss() {
+    for (status, body, miss) in [
         (400, r#"{"code": -2013,"msg":"Order does not exist"}"#, true),
         (200, r#"{"code":-2013,"msg":"missing"}"#, true),
         (500, r#"{"code":-2013,"msg":"missing"}"#, false),
@@ -305,10 +311,10 @@ fn only_native_order_does_not_exist_is_a_definitive_miss() {
         query(&mut h, "BTCUSDT", "caller:/1");
         let r = h.requests.pop().unwrap();
         h.reply(r.id, status, "", body);
-        if definitive {
+        if miss {
             let value = result(&mut h).unwrap();
             assert!(!value.found);
-            assert_eq!(value.definitive, Some(true));
+            assert_eq!(value.definitive, Some(false));
             assert!(value.order.is_none());
         } else {
             assert!(result(&mut h).is_err(), "{body}");

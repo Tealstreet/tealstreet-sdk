@@ -34,6 +34,8 @@ struct Job {
     waiting: Vec<(String, Option<String>)>,
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
+    telemetry_request: Option<safe_cex_engine::RequestId>,
+    telemetry_status: Option<u16>,
 }
 struct Step {
     action: Action,
@@ -167,9 +169,11 @@ impl TxFlow {
                     .collect::<Result<Vec<_>, _>>();
                 (command, refs.and_then(|refs| self.cancel_steps(cx, &refs)))
             }
-            Command::CancelOrdersWithSymbols { command, orders } => {
-                (command, self.cancel_steps(cx, &orders))
-            }
+            // Any caller may name a rowless id: an unknown order on the named asset is an
+            // explicit rejection, never a cancel, so a wrong symbol cannot misreport (TEAL-25).
+            Command::CancelOrdersWithSymbols {
+                command, orders, ..
+            } => (command, self.cancel_steps(cx, &orders)),
             Command::CancelSymbolOrders { command, symbol } => {
                 let refs = cx
                     .store
@@ -371,6 +375,8 @@ impl TxFlow {
                     ids: vec![],
                     waiting: vec![],
                     effective: false,
+                    telemetry_request: None,
+                    telemetry_status: None,
                 });
                 self.pump_trades(cx);
             }
@@ -781,6 +787,8 @@ impl TxFlow {
         }
         self.trading.inflight = false;
         // A transport or HTTP failure may follow execution.
+        let job = self.trading.active.as_mut().unwrap();
+        job.telemetry_status = response.as_ref().ok().map(|response| response.status);
         if let Err(mut error) = response
             .map_err(|error| unknown(error).kind(ErrorKind::Network))
             .and_then(|r| parse_reply(r, request.response_type))
@@ -1000,6 +1008,18 @@ impl TxFlow {
                         && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
                     {
                         error.outcome = None;
+                    }
+                    // Engine-sealed managed failures fail the plan before a response
+                    // reaches the venue; the engine hook reports those.
+                    if error.outcome == Some(Outcome::Unknown) {
+                        let event = crate::unknown_outcome::unknown_event(
+                            job.command,
+                            job.telemetry_request,
+                            job.telemetry_status,
+                            job.ids.iter().map(String::as_str),
+                            std::iter::empty(),
+                        );
+                        cx.event(event.level, event.code, event.message, event.fields);
                     }
                     self.finish_trade_owner(cx, &job, Err(error));
                 }

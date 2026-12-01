@@ -98,6 +98,21 @@ the typed write handoff and consume its single-use binding through
 `Engine::claim_websocket_write` immediately before the physical send. The shared
 write lifecycle reports transport-neutral timeout and unproven-outcome errors.
 
+## Journal-only Unknown telemetry
+
+Sometimes only the write journal makes a command Unknown: a released, answered
+write is refused with a granted resend, and that resend is never released. In
+that case the engine reports exactly one `order.outcome_unknown` event. It names
+the released write's request and HTTP status, and uses the venue's
+`unknown_outcome_telemetry` projection, or a closed default (`command`,
+`outcome`, `request`, `status`). It is published at `drain_actions` only for a
+terminal Unknown. If the venue emitted its own `order.outcome_unknown` for that
+command, the engine adds nothing. Attribution uses the event's `command` field
+(a number, or a decimal suffix such as `asterdex.7`), or otherwise the delivery's
+command. Engine-owned sources (transport loss, unproven replies) are recorded
+with or without a hook, so the journal never names a write in their place. They
+are still published only through a venue hook.
+
 ## Bybit ticker reference freshness
 
 Bybit derivatives omit unchanged fields from ticker deltas. Only references
@@ -187,7 +202,12 @@ from wasm; engine issuance retains numeric bounded deadlines. TS conservatively
 labels non-GET methods `orderWrite` regardless of hints while honoring the
 explicit remaining engine deadline. Labels grant no send or retry authority.
 Timeouts name class, budget and elapsed milliseconds, including host diagnostics
-when engine expiry wins the timer race. HOW readiness remains capped at 30 s
+when engine expiry wins the timer race. A read's expiry also gives the venue's
+`request.failed` report `kind=timeout` when the venue attached none, so hosts
+handle it as a transient read failure instead of an unclassified error; write
+expiries stay unclassified and visible. Note `class=orderRead` covers every
+credentialed background read and command reads such as candles, not only open
+orders. HOW readiness remains capped at 30 s
 inside the same original deadline. Legacy GET paths use exact catalogue/history/
 order components; unknown paths use the 20 s read default and non-GET requests
 conservatively use the short write default. Explicit transport deadlines win.

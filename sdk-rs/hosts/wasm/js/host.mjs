@@ -4,9 +4,9 @@ import { bingxWriteShapeFromError } from './bingx-write-shape.mjs';
 export { bingxWriteShapeOf, bingxWriteShapeFromError } from './bingx-write-shape.mjs';
 import { historyDecodeOf } from './history-decode.mjs';
 export { historyDecodeOf } from './history-decode.mjs';
-import { ManagedHttp, prepareFetch } from './managed-http.mjs';
+import { ENGINE_CANCEL_REASON, ManagedHttp, prepareFetch } from './managed-http.mjs';
 import { transportFailureMessage } from './request-failure.mjs';
-export { HttpPreparationError } from './managed-http.mjs';
+export { ENGINE_CANCEL_REASON, HttpPreparationError } from './managed-http.mjs';
 
 function signingNonce(value) {
   if (typeof value !== 'string' || value.length < 1 || value.length > 20
@@ -361,6 +361,17 @@ export class ExchangeError extends Error {
   }
 }
 
+/** The engine's request-deadline text: bare on wasm, with its diagnostic suffix natively. */
+const isRequestTimeout = (message) => typeof message === 'string' && /^Request timed out(?: \(|$)/.test(message);
+/** `transportFailureMessage`'s closed text: the request never got a venue answer. */
+// Only causes where the request never got an answer. A response that failed to decode, a
+// tunnel-reported error, an unclassified throw, or a cancelled/disposed request stays an error.
+const isUnansweredTransportFailure = (message) =>
+  typeof message === 'string' && /^HTTP transport request failed \(cause: (?:disconnect|direct-fetch|timeout)\)$/.test(message);
+/** A soft-shape read's transient failure kind, if it was one: the request was never answered. */
+const transientReadKind = (message) =>
+  isRequestTimeout(message) ? 'timeout' : isUnansweredTransportFailure(message) ? 'network' : undefined;
+
 export class CommandTimeoutError extends Error {
   constructor(timeoutMs, command) {
     super(`This action timed out after ${timeoutMs} ms`);
@@ -418,6 +429,15 @@ export class EngineDeadError extends Error {
     }
   }
 }
+
+// Rust-returned errors are thrown by the glue after the borrow is released. Any
+// other throw unwound through wasm frames with the `&mut self` borrow still held,
+// so every later entry would fail wasm-bindgen's guard; retire the engine instead.
+const BORROW_GUARD = /^(recursive use of an object detected|attempted to take ownership of Rust value while it was borrowed|null pointer passed to rust)/;
+const engineUnusable = (error) => !(error instanceof Error)
+  || (typeof WebAssembly !== 'undefined' && error instanceof WebAssembly.RuntimeError)
+  || error instanceof RangeError || error.name === 'InternalError'
+  || BORROW_GUARD.test(error.message);
 
 export class EngineHost {
   constructor(engine, transport, handlers = {}, options = {}) {
@@ -587,9 +607,7 @@ export class EngineHost {
       return result;
     } catch (error) {
       // Do not inspect Rust state after a trap: its mutable borrow may be held.
-      const fatal = (typeof WebAssembly !== 'undefined' && error instanceof WebAssembly.RuntimeError)
-        || error instanceof RangeError;
-      if (!fatal) throw error;
+      if (!engineUnusable(error)) throw error;
       this.failEngine(error);
     }
   }
@@ -1145,7 +1163,7 @@ export class EngineHost {
       settled = true;
       clearTimer();
       if (code) {
-        try { controller.abort(); } catch { /* Provider listeners cannot strand completion. */ }
+        try { controller.abort(ENGINE_CANCEL_REASON()); } catch { /* Provider listeners cannot strand completion. */ }
       }
       complete(result, code);
       if (!executing) workJoined();
@@ -1722,6 +1740,12 @@ export class EngineHost {
             if (typeof pending.incomplete === 'string') Object.defineProperty(result, 'incompleteReason', { value: pending.incomplete, writable: true, configurable: true });
             if (pending.historyFailure) Object.defineProperty(result, 'historyFailure', { value: pending.historyFailure, writable: true, configurable: true });
           }
+          // A soft-shape read (OKX candles) answers [] after its request failed; say so, and whether it was transient.
+          if (pending.firstCommandError !== undefined && Array.isArray(result)) {
+            const kind = transientReadKind(pending.firstCommandError);
+            const commandError = { message: pending.firstCommandError, ...(kind ? { kind } : {}) };
+            Object.defineProperty(result, 'commandError', { value: commandError, writable: true, configurable: true });
+          }
           this.settleCommand(action.command, result);
         }
         // Settlement wins before any consumer runs: a broken toast/log handler
@@ -1729,7 +1753,8 @@ export class EngineHost {
         let callbackFailure;
         try { this.commandProgress(action.command, [], true, false); }
         catch (error) { callbackFailure = error; }
-        if (action.error === undefined && pending.firstCommandError !== undefined) {
+        // A timeout or transport failure was already logged as a warning; it is transient, not an error to report (E95, ECC).
+        if (action.error === undefined && pending.firstCommandError !== undefined && !transientReadKind(pending.firstCommandError)) {
           try { this.commandDiagnostic('error', pending.firstCommandError); }
           catch (error) { callbackFailure ??= error; }
         }

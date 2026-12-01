@@ -7,6 +7,7 @@ mod local_context;
 pub mod sign;
 mod socket_codec;
 mod trading;
+mod unknown_outcome;
 mod wire;
 
 use safe_cex_engine::Level;
@@ -741,6 +742,17 @@ impl TxFlow {
     }
 }
 impl Venue for TxFlow {
+    fn display_name(&self) -> Option<&str> {
+        Some("TxFlow")
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_outcome::engine_unknown_telemetry)
+    }
+
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn http_plans() -> bool {
         true
     }

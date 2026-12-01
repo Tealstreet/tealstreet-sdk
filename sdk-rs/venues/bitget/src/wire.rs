@@ -64,6 +64,10 @@ pub struct Contract<'a> {
     #[serde(default, rename = "minTradeUSDT")]
     pub min_trade_usdt: Number,
     #[serde(default)]
+    pub buy_limit_price_ratio: Number,
+    #[serde(default)]
+    pub sell_limit_price_ratio: Number,
+    #[serde(default)]
     pub max_order_qty: Number,
     #[serde(default)]
     pub max_market_order_qty: Number,
@@ -1100,4 +1104,10 @@ pub fn null_list(body: &str) -> bool {
         .ok()
         .and_then(|envelope| envelope.data)
         .is_some_and(|lists| lists.entrusted_list.is_none() || lists.list.is_none())
+}
+
+/// Bitget's planned-maintenance notice, which carries no documented code:
+/// "Service upgrade in progress. Connection reset imminent. Please reconnect."
+pub(crate) fn planned_reconnect(msg: &str) -> bool {
+    msg.starts_with("Service upgrade in progress")
 }

@@ -31,7 +31,10 @@ impl Harness {
         })
     }
     pub fn with(options: Options) -> Self {
-        let mut e = super::engine(options);
+        Self::from_engine(super::engine(options))
+    }
+    /// The scripted startup over a caller-built engine, such as one with a wrapped signer.
+    pub fn from_engine(mut e: Engine<Bitrue>) -> Self {
         e.start(0.0);
         let mut h = Self {
             e,

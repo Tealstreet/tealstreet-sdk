@@ -9,8 +9,10 @@ vi.mock('./scroll-region', () => ({
     resize.push(fn);
     return () => {};
   },
-  reserveTop() {},
+  reserveAlert() {},
   reserveBottom() {},
+  alertRow: () => 22,
+  regionActive: () => true,
   resumeRegion() {},
   suspendRegion() {},
 }));

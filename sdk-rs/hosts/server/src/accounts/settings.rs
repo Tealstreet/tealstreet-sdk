@@ -35,6 +35,7 @@ const FIELDS: &[&str] = &[
     "enableOptionMarkets",
     "enableSpotMarkets",
     "endpoints",
+    "extra",
     "grvtSignerAddress",
     "grvtTradingAccountId",
     "hyperliquidBuilder",

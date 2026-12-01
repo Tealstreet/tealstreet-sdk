@@ -244,6 +244,10 @@ You can find more [info here](https://announcements.bybit.com/article/introducin
 
 - Yes. Connect it as `HyroTrader` in Tealstreet, then paste the challenge API key and secret from HyroTrader. Do not connect HyroTrader challenge keys as `Bybit Demo`.
 
+### Why do some prices stop updating on a HyroTrader account?
+
+- HyroTrader allows at most 32 live market-data streams per connection, and each open chart or order book uses some of them. Tealstreet decides which symbols get those streams. Symbols open on a chart or order book come first, then symbols where you have a position or an open order. Prices for other symbols, such as in the watchlist or the screener, can be out of date. Placing and managing orders is not affected. To see a live price, open the symbol's chart.
+
 ### I have available balance but my available margin is zero and I can't place orders?
 
 - Try toggling your isolated / cross margin settings on the official Bybit website. Some users have reported that this resolves the issue.

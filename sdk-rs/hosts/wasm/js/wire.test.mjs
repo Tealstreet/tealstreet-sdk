@@ -1240,9 +1240,9 @@ test('revision two rejects invalid identity refs, truncated columns and unsuppor
   }
 });
 
-// Read covers (docs/plans/RUST_FRAME_FED_READ_COVER.md §4.2): a decoder that
-// predates ORDERS_READ (23) reads the orders beside it and ignores it.
-test('an ORDERS_READ section beside ORDERS is ignored by this decoder', () => {
+// Read covers (docs/plans/RUST_FRAME_FED_READ_COVER.md §4.2): ORDERS beside an
+// ORDERS_READ (23) section still reads, and the covers decode on the source clock.
+test('an ORDERS_READ section beside ORDERS decodes without changing the orders', () => {
   const buffer = new ArrayBuffer(16 + 8 + 8 + 8 + 16);
   const view = new DataView(buffer);
   view.setUint32(0, 0x46584353, true);
@@ -1251,13 +1251,70 @@ test('an ORDERS_READ section beside ORDERS is ignored by this decoder', () => {
   view.setUint16(16, SECTION.ORDERS, true);
   view.setUint16(18, 1, true);
   view.setUint32(20, 8, true);
-  view.setUint16(32, 23, true);
+  view.setUint16(32, SECTION.ORDERS_READ, true);
   view.setUint16(34, 1, true);
   view.setUint32(36, 16, true);
   view.setFloat64(48, 1_000, true);
   const frame = new Frame(buffer);
   assert.equal(frame.orders().count, 0);
   assert.equal(frame.accountRead(), false);
+  assert.deepEqual(frame.ordersRead(), { account: 1_000, symbols: new Map() });
+});
+
+const stringsSection = (texts) => {
+  const strings = new Uint8Array(stringFrame(texts).buffer).slice(24);
+  return { kind: SECTION.STRINGS, length: Math.ceil(strings.length / 8) * 8,
+    write(view, offset) { new Uint8Array(view.buffer, offset, strings.length).set(strings); } };
+};
+// Revision 1 (`Store::write_orders_read`): u32 count, pad, f64 account, refs, pad, covers.
+const ordersReadSection = ({ revision = 1, count, account, refs = [], covers = [], length } = {}) => {
+  const coversAt = 16 + Math.ceil((refs.length * 4) / 8) * 8;
+  return { kind: SECTION.ORDERS_READ, revision, length: length ?? coversAt + covers.length * 8,
+    write(view, offset) {
+      if (length !== undefined && length < 16) return;
+      view.setUint32(offset, count ?? refs.length, true);
+      view.setFloat64(offset + 8, account, true);
+      refs.forEach((ref, i) => view.setUint32(offset + 16 + i * 4, ref, true));
+      covers.forEach((sent, i) => view.setFloat64(offset + coversAt + i * 8, sent, true));
+    } };
+};
+
+test('ORDERS_READ covers decode per symbol, and an account cover alone is optional', () => {
+  const symbols = stringsSection(['BTCUSDT', 'ETHUSDT']);
+  const read = numericFrame([symbols, ordersReadSection({ account: 5, refs: [0, 1], covers: [9, 3] })]).ordersRead();
+  assert.equal(read.account, 5);
+  assert.deepEqual([...read.symbols], [['BTCUSDT', 9], ['ETHUSDT', 3]]);
+  const perSymbol = numericFrame([symbols, ordersReadSection({ account: NaN, refs: [1], covers: [7] })]).ordersRead();
+  assert.equal(perSymbol.account, undefined, 'NaN: no complete account read yet');
+  assert.deepEqual([...perSymbol.symbols], [['ETHUSDT', 7]]);
+  assert.equal(numericFrame([symbols]).ordersRead(), undefined, 'absent');
+});
+
+// Like the Rust ingest, a bad or unknown ORDERS_READ withholds every cover and never
+// fails the frame: the orders beside it, and every other section, still apply.
+test('a malformed or other-revision ORDERS_READ reads as absent and never throws', () => {
+  const symbols = stringsSection(['BTCUSDT', '']);
+  const valid = { account: 5, refs: [0], covers: [6] };
+  assert.notEqual(numericFrame([symbols, ordersReadSection(valid)]).ordersRead(), undefined);
+  for (const [label, section] of [
+    ['revision 0', ordersReadSection({ ...valid, revision: 0 })],
+    ['revision 2', ordersReadSection({ ...valid, revision: 2 })],
+    ['a count the section cannot hold', ordersReadSection({ ...valid, count: 1_000 })],
+    ['an infinite account cover', ordersReadSection({ ...valid, account: Infinity })],
+    ['a NaN symbol cover', ordersReadSection({ ...valid, covers: [NaN] })],
+    ['an infinite symbol cover', ordersReadSection({ ...valid, covers: [-Infinity] })],
+    ['a reference outside the strings', ordersReadSection({ ...valid, refs: [77] })],
+    ['an absent reference', ordersReadSection({ ...valid, refs: [NONE] })],
+    ['an empty symbol', ordersReadSection({ ...valid, refs: [1] })],
+    ['truncated', ordersReadSection({ ...valid, length: 8 })],
+    ['trailing bytes', ordersReadSection({ ...valid, length: 40 })],
+  ]) {
+    const frame = numericFrame([symbols, { kind: SECTION.ORDERS, revision: 1, length: 8, write() {} }, section]);
+    assert.equal(frame.ordersRead(), undefined, label);
+    assert.equal(frame.orders().count, 0, label);
+  }
+  const noStrings = numericFrame([ordersReadSection(valid)]);
+  assert.equal(noStrings.ordersRead(), undefined, 'a reference with no STRINGS section');
 });
 
 test('STATUS distinguishes unmeasured latency from a measured zero and legacy samples', () => {

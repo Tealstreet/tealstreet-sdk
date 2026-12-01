@@ -22,9 +22,19 @@ permitted CORS egress or a transport on a server/Worker; API allowlists must
 include that host's direct egress IP. The internal public host is not BingX's
 documented public protocol and remains a deployment dependency for TS parity.
 
-REST non-POST requests use `application/json; charset=utf-8`; POST retains
-`application/json`. The same valid media type applies to Spot and API-key-only
-listen-key renewal; header normalization does not change signing or query/body bytes.
+Only a POST, the one request with a body, declares `Content-Type: application/json`.
+GET, PUT and DELETE (Spot and listen-key renewal included) send no Content-Type, as
+BingX's reference client and the legacy TS wire did. BingX binds a DELETE that declares
+JSON from its empty body and answers 109400 "does not meet the requirements", whatever
+the query holds: every single cancel, and from #3828 every guarded TP/SL edit, failed
+that way (TEALSTREET-NEXT-EK1/E3F, TEAL-34). The old invalid `application/json,
+charset=utf-8` escaped this only because BingX did not read it as JSON. Header
+selection does not change signing or query/body bytes.
+
+Time-range fields (`startTime`/`endTime`, `startTs`/`endTs`) go out through
+`Params::time`, which floors to integer milliseconds. BingX answers 109400 ("The
+request you constructed does not meet the requirements") to a fractional value,
+and calibrated `protocol_now()` and caller-supplied bounds can both carry one.
 
 Writes are sequenced and never retried after transport failures. A refusal
 BingX makes before processing, a bad signature (100001) or a stale timestamp
@@ -38,10 +48,35 @@ update both hedge sides sequentially, matching the engine's symbol-level API.
 Legacy TS formats all placement rows before sending them, but does not validate
 every lot or TP/SL child for notional, require a MARKET last-price reference,
 or impose a combined native-write count limit. Ordinary quantity amendment
-checks normalized quantity bounds; atomic price replacement leaves its new
-notional and quantity rules to the venue. These known partial-placement cases
+checks normalized quantity bounds. These known partial-placement cases
 retain the pre-existing behavior rather than adding a new validation gate.
-Protective put-back, restore and replacement behavior is unchanged.
+
+An unguarded LIMIT price move uses native `cancelReplace`. BingX documents only
+`STOP_ON_FAILURE` (stop if the cancel fails) and `ALLOW_FAILURE` (place even if
+it fails); no mode keeps the original when the new order is refused
+([Cancel and Replace Order](https://github.com/BingX-API/api-ai-skills/blob/main/skills/swap-trade/api-reference.md)).
+So, unlike legacy TS, the replacement's quantity bounds and `tradeMinUSDT` value
+are checked first and a breach is refused `notSent` (TEAL-32). BingX publishes
+limit-price ratios in `tradingRules` but not the price they apply to, so no band
+is guessed (TEAL-51). A hedge-mode close carries no `reduceOnly`, so it also
+takes this path and its check: such a close below `tradeMinUSDT` cannot be
+price-moved, and the original stays open.
+
+A reply with a successful `cancelResult` and no accepted replacement says the
+order was cancelled, and is Unknown. Every other non-gateway refusal of the whole
+request says the order may have been cancelled. It is also Unknown, so the orders
+are re-read, even when the code table lists the code as a definite refusal.
+Gateway codes (100xxx), stale timestamps and missing-order replies precede the
+cancel: they claim neither and keep their outcome. None is ever resent.
+Protective edits are cancel, confirm, place, with no automatic put-back (#3828).
+The cancel reply alone must prove the id, terminal status and zero fill. A local
+row that changed or filled contradicts it; a row an orders snapshot dropped after
+the cancel was sent does not (TEALSTREET-NEXT-EM6).
+
+Only STOP_MARKET, TAKE_PROFIT_MARKET and TRIGGER_MARKET stops move. The limit
+triggers STOP, TAKE_PROFIT and TRIGGER_LIMIT (placed on BingX itself; they map to
+stop-loss/take-profit) refuse `notSent` before any request with static,
+user-facing text, as do trigger size changes. NX groups those texts as a warning.
 
 Lot allocation follows `bingx.exchange.ts:1544-1564`: take
 `ceil(amount / maxQty)` equal rounded lots, then append the rounded native
@@ -70,19 +105,30 @@ An ordinary cancel answered `109400` with exactly `order not exist`, or `109421`
 uses the same satisfied-cancel path as `80016`: the command completes, but its
 symbols remain fenced until a fresh primary-key order snapshot reconciles them.
 Edits and protective cancels require their existing cancellation proof; a missing
-order reply never authorizes a replacement or put-back. Generic `109400`
+order reply never authorizes a replacement. Generic `109400`
 parameter and timestamp refusals keep their existing classifications.
 
 Invalid-input diagnostics for a sent cancel/amend retain a closed
 `bingxWriteShape`: endpoint family, method, allowlisted parameter names (including
-only the *names* `timestamp`/`signature`), numeric/other/missing target-ID class
-and digit count, closed target kind, symbol-format class and replacement origin.
+only the *names* `timestamp`/`signature`), numeric/numericOverInt64/other/missing
+target-ID class and digit count, closed target kind, symbol-format class and replacement origin.
 No parameter values, native identities, symbols, keys, prices or signatures enter
 this record. Unknown parameter names are omitted and set `hasOtherParameters`.
-Digit count64 means64 or more; nonnumeric/missing IDs use zero. Request shape is
+Digit count64 means64 or more; nonnumeric/missing IDs use zero.
+`numericOverInt64` is all digits above 9223372036854775807: BingX's int64 `orderId`
+binder answers 109400 "does not meet the requirements" to it, as it does to a
+fractional or exponent number. A precision-rounded id would still parse, so it
+cannot produce that text (TEALSTREET-NEXT-EK1). Request shape is
 captured before dispatch and survives authoritative row removal and journal
 sealing. Success, ordinary auth/network errors and unsent local validation gain
 no shape. A final109400 refusal is included even when its kind is not invalidInput.
+A code-0 reply that still fails to prove its change ends Unknown and carries the
+shape too, with a closed `unconfirmed` reason: `cancelUnproven` (a guarded edit's
+cancel ACK did not prove CANCELLED, same id and zero fill), `cancelAck`, `amendAck`,
+`replaceAck`, `placeAck` (that call's ACK did not match) or `placementUnproven` (a
+guarded replacement proved no new order). Every other shape says `notApplicable`.
+It stands in for the free-text `venueMessage`, which can echo venue text and is
+never sent to Sentry (TEALSTREET-NEXT-EM6, DZG).
 
 Replacement `observed` means this engine accepted that replacement ID;
 `unobserved` makes no claim about earlier sessions or evicted evidence. The passive
@@ -136,17 +182,22 @@ canceled alongside the existing status spellings. Other unknown states still
 refuse the whole history read; this read-only mapping conveys no write authority.
 
 Protective edits retain native closing authority and use a final managed-Claim
-veto with a genuine <=5 s Mark/Last receipt. Proven standalone stop-market edits
-use native cancelReplace; explicit partial refusal permits one exact put-back.
-Ambiguous replies and guarded rate limits are Unknown, with no resend or restore.
+veto with a genuine <=5 s Mark/Last receipt. Every protective edit, including a
+reduce-only LIMIT price move, cancels the original, requires a target-matching
+terminal cancellation with zero execution, then places; native cancelReplace
+remains only for unguarded LIMIT moves. A refused cancel leaves the original; a
+refused placement after a proven cancel is Unprotected with a re-place warning.
+The placement's final Claim refuses if the cancelled original changed or filled
+after its proof, and its ACK must name a fresh id on the edited symbol.
+Ambiguous replies and guarded rate limits are Unknown, with no resend or put-back.
 A missing or stale requested receipt triggers one unsigned Daily (Last) or
 Premium (Mark) preflight read, bounded to 20 s with no retry, before destructive
 admission. The target row retains its actual receipt time and is usable only
 after the whole envelope succeeds, within the unchanged 5 s freshness limit.
 Frame-fed edits use this same path; frame arrival never refreshes a reference.
 A failed, sparse, wrong-source or delayed read leaves the original open. Final
-Claims, re-signs and restores still use the same pure veto. Only the veto is
-I/O-free; re-signs and restores retain their existing server-time reads and writes.
+Claims and re-signs still use the same pure veto. Only the veto is I/O-free;
+re-signs retain their existing server-time reads and writes.
 See [protective edits](../../../../docs/plans/callers/bingx-protective-edits.md)
 for the native classes, proof requirements and frame-state version contract.
 The genuine <=5 s per-source proof is intentionally stricter than legacy TS,

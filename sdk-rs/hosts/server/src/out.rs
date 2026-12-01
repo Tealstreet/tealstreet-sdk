@@ -6,9 +6,75 @@ use tokio::sync::{Notify, mpsc};
 
 pub const OUTBOUND_CAPACITY: usize = 1024;
 
+/// What one socket has queued and what its client has acknowledged. Every frame
+/// is numbered as it is queued; the keepalive Ping carries the number written so
+/// far, and its echoing Pong proves the client's socket received those frames.
+#[derive(Default)]
+pub struct Delivery {
+    state: Mutex<DeliveryState>,
+}
+
+#[derive(Default)]
+struct DeliveryState {
+    queued: u64,
+    written: u64,
+    /// The highest number a Pong has echoed.
+    proven: u64,
+    /// The last frame dropped unwritten: a retired account's output.
+    dropped: u64,
+}
+
+impl Delivery {
+    /// The number of the last frame queued.
+    pub fn queued(&self) -> u64 {
+        self.state.lock().unwrap().queued
+    }
+
+    /// The keepalive Ping's payload: how many frames precede it.
+    pub fn ping(&self) -> Vec<u8> {
+        self.state.lock().unwrap().written.to_be_bytes().to_vec()
+    }
+
+    /// A Pong: frames up to the number its Ping carried reached the client.
+    pub fn ponged(&self, payload: &[u8]) {
+        if let Ok(bytes) = <[u8; 8]>::try_from(payload) {
+            let mut state = self.state.lock().unwrap();
+            let through = u64::from_be_bytes(bytes).min(state.written);
+            state.proven = state.proven.max(through);
+        }
+    }
+
+    /// Whether a frame queued after `before` and by `after` provably reached the client.
+    pub fn proves(&self, before: u64, after: u64) -> bool {
+        let state = self.state.lock().unwrap();
+        before < after && state.proven >= after && state.dropped <= before
+    }
+
+    /// Numbers and queues one frame, so numbers follow queue order.
+    fn queue(&self, push: impl FnOnce(u64) -> bool) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let number = state.queued + 1;
+        let queued = push(number);
+        if queued {
+            state.queued = number;
+        }
+        queued
+    }
+
+    fn dequeued(&self, number: u64, written: bool) {
+        let mut state = self.state.lock().unwrap();
+        if written {
+            state.written = state.written.max(number);
+        } else {
+            state.dropped = state.dropped.max(number);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Out {
     tx: mpsc::Sender<Queued>,
+    delivery: Arc<Delivery>,
     overflow: Arc<Notify>,
     accounts: Arc<Mutex<HashMap<String, Owner>>>,
     owner: Option<Owner>,
@@ -57,20 +123,13 @@ impl Owner {
 struct Queued {
     text: String,
     owner: Option<Owner>,
-}
-
-impl Queued {
-    fn into_current(self) -> Option<String> {
-        self.owner
-            .as_ref()
-            .is_none_or(Owner::is_current)
-            .then_some(self.text)
-    }
+    number: u64,
 }
 
 /// Only current-owner messages leave the queue, including when draining before close.
 pub struct Receiver {
     rx: mpsc::Receiver<Queued>,
+    delivery: Arc<Delivery>,
 }
 
 impl Receiver {
@@ -81,7 +140,8 @@ impl Receiver {
 
     pub async fn recv(&mut self) -> Option<String> {
         loop {
-            if let Some(text) = self.rx.recv().await?.into_current() {
+            let queued = self.rx.recv().await?;
+            if let Some(text) = self.current(queued) {
                 return Some(text);
             }
         }
@@ -89,10 +149,22 @@ impl Receiver {
 
     pub fn try_recv(&mut self) -> Result<String, mpsc::error::TryRecvError> {
         loop {
-            if let Some(text) = self.rx.try_recv()?.into_current() {
+            let queued = self.rx.try_recv()?;
+            if let Some(text) = self.current(queued) {
                 return Ok(text);
             }
         }
+    }
+
+    /// The socket's delivery ledger, which every dequeued frame advances.
+    pub fn delivery(&self) -> &Arc<Delivery> {
+        &self.delivery
+    }
+
+    fn current(&self, queued: Queued) -> Option<String> {
+        let current = queued.owner.as_ref().is_none_or(Owner::is_current);
+        self.delivery.dequeued(queued.number, current);
+        current.then_some(queued.text)
     }
 }
 
@@ -115,9 +187,11 @@ impl Out {
     pub fn channel(capacity: usize) -> (Self, Receiver, Arc<Notify>) {
         let (tx, rx) = mpsc::channel(capacity);
         let overflow = Arc::new(Notify::new());
+        let delivery = Arc::new(Delivery::default());
         (
             Self {
                 tx,
+                delivery: delivery.clone(),
                 overflow: overflow.clone(),
                 accounts: Arc::default(),
                 owner: None,
@@ -126,7 +200,7 @@ impl Out {
                 pending_signs: None,
                 order_receipts: Arc::default(),
             },
-            Receiver { rx },
+            Receiver { rx, delivery },
             overflow,
         )
     }
@@ -324,6 +398,11 @@ impl Out {
         }
     }
 
+    /// This socket's delivery ledger, shared by every account's output on it.
+    pub fn delivery(&self) -> Arc<Delivery> {
+        self.delivery.clone()
+    }
+
     pub(crate) fn outbox(&self) -> safe_cex_remote_signer::Outbox {
         let out = self.clone();
         Arc::new(move |text| out.send(text))
@@ -360,23 +439,69 @@ impl Out {
             Some(instance_id) => crate::envelope::with_instance_id(text, instance_id),
             None => text,
         };
-        match self.tx.try_send(Queued {
-            text,
-            owner: self.owner.clone(),
-        }) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.overflow.notify_one();
-                false
+        let mut full = false;
+        let queued = self.delivery.queue(|number| {
+            match self.tx.try_send(Queued {
+                text,
+                owner: self.owner.clone(),
+                number,
+            }) {
+                Ok(()) => true,
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    full = true;
+                    false
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        });
+        if full {
+            self.overflow.notify_one();
         }
+        queued
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_pong_echoing_a_ping_written_after_a_frame_proves_it() {
+        let (out, mut rx, _) = Out::channel(8);
+        let delivery = rx.delivery().clone();
+        assert!(out.send("before".into()));
+        let early_ping = delivery.ping();
+        let before = delivery.queued();
+        assert!(out.send("outcome".into()));
+        let after = delivery.queued();
+        assert!(!delivery.proves(before, after), "queued, not yet written");
+        assert_eq!(rx.try_recv().as_deref(), Ok("before"));
+        delivery.ponged(&early_ping);
+        assert!(!delivery.proves(before, after), "an earlier Ping's Pong");
+        delivery.ponged(&[]);
+        assert_eq!(rx.try_recv().as_deref(), Ok("outcome"));
+        assert!(
+            !delivery.proves(before, after),
+            "written, but no Ping since"
+        );
+        delivery.ponged(&delivery.ping());
+        assert!(delivery.proves(before, after));
+    }
+
+    #[test]
+    fn a_frame_dropped_unwritten_is_never_proved() {
+        let (out, mut rx, _) = Out::channel(8);
+        let delivery = rx.delivery().clone();
+        let acct = out.account("acct");
+        let before = delivery.queued();
+        assert!(acct.send("outcome".into()));
+        let after = delivery.queued();
+        out.retire_account("acct");
+        assert!(out.send("later".into()));
+        assert_eq!(rx.try_recv().as_deref(), Ok("later"));
+        delivery.ponged(&delivery.ping());
+        assert!(!delivery.proves(before, after));
+    }
 
     #[test]
     fn drained_unjoined_names_do_not_accumulate_owner_records() {

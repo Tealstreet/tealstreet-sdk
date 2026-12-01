@@ -973,7 +973,7 @@ describe('RustEngineExchange', () => {
       expect(writes).toHaveLength(1);
       expect(JSON.parse(writes[0].body!)[0].clOrdId).toBe('Caller123');
       const minted = exchange.mintClientOrderId(order)!;
-      expect(minted).toMatch(/^e847386590ce4dBC[A-Za-z0-9]{0,16}$/);
+      expect(minted).toMatch(/^4415b2ef965e42BC[A-Za-z0-9]{0,16}$/);
       await expect(exchange.findOrderByClientOrderId('BTCUSDT', 'Resting301')).resolves.toMatchObject({
         found: true,
         order: { id: '301' },
