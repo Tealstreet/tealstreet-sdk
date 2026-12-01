@@ -231,6 +231,19 @@ command then:
    carries the exact linked ID, is reduce-only and is on the entry's opposite
    side, and this command doesn't already cancel it.
 
+The link is kept across incomplete updates: a stream or census row that omits
+`clOrdId` keeps the known one, and this client remembers each link it placed
+until that order is terminal. The placed link outranks the store's, and only a
+terminal stream row drops it, so a conflicting update or read-back can't
+redirect a later cancel.
+
+An unfilled entry whose row has no client ID may still be another client's
+bracket. When OKX accepts its cancel and the cancel row doesn't itself show a
+non-bracket `clOrdId`, the entry is read back once by `ordId`:
+- a read-back carrying a link cascades (or warns) as above;
+- no client ID (an OKX-UI order) or a plain one: not a bracket, no warning;
+- a failed read-back names its possible legs as "may still be open".
+
 Legs come from OKX, not the store, so a cancel sent before the private stream
 delivers the rows still finds them. It works the same from any client: web,
 mobile/hosted or CLI.

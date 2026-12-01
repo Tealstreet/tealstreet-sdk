@@ -262,6 +262,11 @@ fn ack(
         for row in &mut rows {
             row["sCode"] = "0".into();
             row["sMsg"] = "".into();
+            // TEAL-19: OKX cancel rows carry `clOrdId`; without it an ID-less entry
+            // is read back by ordId.
+            if row.get("ordId").is_some() {
+                row["clOrdId"] = "".into();
+            }
         }
         serde_json::json!({ "code": "0", "data": rows }).to_string()
     } else {
@@ -726,7 +731,9 @@ fn standalone_cancel_logs_item_errors_and_continues_regular_and_algo_batches() {
     );
     let out = prepared(&mut e, 5.0);
     let mut rows: Vec<_> = (0..19)
-        .map(|id| format!(r#"{{"ordId":"{id}","sCode":"0","sMsg":""}}"#))
+        // TEAL-19: OKX cancel rows carry `clOrdId` (empty without one); an ID-less
+        // entry whose cancel row omitted it is now read back by ordId.
+        .map(|id| format!(r#"{{"ordId":"{id}","clOrdId":"","sCode":"0","sMsg":""}}"#))
         .collect();
     rows.push(r#"{"ordId":"19","sCode":"51000","sMsg":"Parameter error"}"#.into());
     let mixed = format!(r#"{{"code":"0","msg":"","data":[{}]}}"#, rows.join(","));
@@ -2832,7 +2839,8 @@ fn review_cancel_two_rows(data: &str) -> Vec<Action> {
 #[test]
 fn review_cancel_51400_cannot_hide_a_wrong_success_sibling_echo() {
     let correct = review_cancel_two_rows(
-        r#"[{"ordId":"1","sCode":"51400","sMsg":"localized"},{"ordId":"2","sCode":"0"}]"#,
+        // TEAL-19: a cancel row carries `clOrdId`, so the ID-less entry 2 isn't read back.
+        r#"[{"ordId":"1","sCode":"51400","sMsg":"localized"},{"ordId":"2","clOrdId":"","sCode":"0"}]"#,
     );
     assert!(
         terminals(&correct, 2)[0].is_ok(),

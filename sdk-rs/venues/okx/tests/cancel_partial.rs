@@ -122,6 +122,26 @@ fn answer(
     prepared(e, now)
 }
 
+/// TEAL-19 changed these pins: a cancelled limit whose row has no client ID is
+/// now read back once by ordId, in case it is another client's bracket entry.
+/// Answer each with an OKX-UI row (no `clOrdId`), which ends the cascade.
+fn read_backs(e: &mut Engine<Okx>, mut out: Vec<Action>, now: f64) -> Vec<Action> {
+    while let Some(read) = out
+        .iter()
+        .find(|a| matches!(a, Action::Http(r) if r.method == Method::Get && r.url.contains("/api/v5/trade/order?")))
+        .cloned()
+    {
+        let Action::Http(r) = &read else { unreachable!() };
+        let id = r.url.split("ordId=").nth(1).unwrap().split('&').next().unwrap();
+        let row = format!(
+            r#"{{"code":"0","msg":"","data":[{{"instId":"BTC-USDT-SWAP","ordId":"{id}","state":"canceled","accFillSz":"0","sz":"1","side":"buy","ordType":"limit"}}]}}"#
+        );
+        reply(e, &read, &row, now);
+        out = prepared(e, now);
+    }
+    out
+}
+
 fn terminal(out: &[Action]) -> Option<Result<&str, &safe_cex_engine::VenueError>> {
     out.iter().find_map(|a| match a {
         Action::Notice(Notice::CommandDone {
@@ -168,6 +188,7 @@ fn an_already_gone_row_in_a_partial_batch_still_cancels_the_algo_orders() {
     assert_eq!(algo_ids, ["4114011563", "4114014928"]);
     let out = answer(&mut e, sent[0], "0", &[], 7.);
     assert!(writes(&out).is_empty());
+    let out = read_backs(&mut e, out, 7.);
     assert_eq!(
         terminal(&out),
         Some(Ok("[]")),
@@ -175,14 +196,18 @@ fn an_already_gone_row_in_a_partial_batch_still_cancels_the_algo_orders() {
     );
     // As on master, completion restores the optimistic status; only the order
     // stream or census publishes Canceled (`replay correctness (okx)` pins this).
-    assert!(
-        e.store()
-            .orders()
-            .iter()
-            .all(|o| o.status == OrderStatus::Open),
-        "{:?}",
-        e.store().orders()
-    );
+    // TEAL-19 changed this pin: the two limits OKX cancelled are now read back
+    // (no client ID), and a read-back proving them cancelled keeps them out of
+    // the restore, as for any cascade entry; they stay Canceling until the stream.
+    for o in e.store().orders() {
+        let proven = matches!(o.id.as_str(), "4114014121" | "4114015612");
+        let expected = if proven {
+            OrderStatus::Canceling
+        } else {
+            OrderStatus::Open
+        };
+        assert_eq!(o.status, expected, "{:?}", e.store().orders());
+    }
 }
 
 #[test]
@@ -200,6 +225,7 @@ fn a_refused_row_is_reported_by_id_after_every_other_group_is_cancelled() {
     let algos = writes(&out)[0].clone();
     assert!(url(&algos).ends_with("/cancel-algos"));
     let out = answer(&mut e, &algos, "0", &[], 7.);
+    let out = read_backs(&mut e, out, 7.);
     let Some(Err(error)) = terminal(&out) else {
         panic!("a refused target fails the command: {out:?}")
     };

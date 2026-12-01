@@ -1093,3 +1093,119 @@ fn a_conflicting_stored_link_never_redirects_the_cascade() {
         "{message}"
     );
 }
+
+/// Lead, after 5160f6a1 (ruling 6a): an unfilled entry whose row has no client ID
+/// may be another client's bracket, so its cancel reads it back once by ordId.
+fn id_less_cancel(read_back: &str) -> Vec<Action> {
+    let mut e = trading_engine();
+    e.store_mut()
+        .upsert_order(order("1", OrderType::Limit, None, 0.));
+    let out = cancel(&mut e, &["1"]);
+    let out = ok_cancel(&mut e, &out, 6.);
+    let r = request(&out).clone();
+    assert!(
+        r.method == Method::Get
+            && r.url.contains("/api/v5/trade/order?")
+            && r.url.contains("ordId=1"),
+        "{}",
+        r.url
+    );
+    reply(&mut e, &Action::Http(r), read_back, 6.);
+    prepared(&mut e, 6.)
+}
+
+#[test]
+fn an_id_less_entry_whose_read_back_carries_a_link_cascades() {
+    let row = format!(
+        r#"{{"instId":"BTC-USDT-SWAP","ordId":"1","clOrdId":"{LINK}B","state":"canceled","accFillSz":"0","sz":"1","side":"buy","ordType":"limit"}}"#
+    );
+    let out = id_less_cancel(&envelope(&row));
+    assert!(
+        request(&out).url.ends_with(&format!("algoClOrdId={LINK}s")),
+        "{}",
+        request(&out).url
+    );
+}
+
+#[test]
+fn an_id_less_entry_whose_read_back_has_no_client_id_is_not_ours() {
+    let row = r#"{"instId":"BTC-USDT-SWAP","ordId":"1","state":"canceled","accFillSz":"0","sz":"1","side":"buy","ordType":"limit"}"#;
+    let out = id_less_cancel(&envelope(row));
+    assert!(done(&out), "{out:?}");
+    assert!(failed(&out).is_none(), "{out:?}");
+}
+
+#[test]
+fn an_id_less_entry_whose_read_back_fails_names_its_legs() {
+    let out =
+        id_less_cancel(r#"{"code":"50001","msg":"Service temporarily unavailable","data":[]}"#);
+    let message = failed(&out).unwrap_or_else(|| panic!("{out:?}"));
+    assert!(
+        message.contains("entry 1") && message.contains("may still be open"),
+        "{message}"
+    );
+}
+
+/// A cancel row that already shows the order's (empty) client ID needs no read.
+#[test]
+fn an_id_less_entry_whose_cancel_row_shows_no_client_id_is_not_read_back() {
+    let mut e = trading_engine();
+    e.store_mut()
+        .upsert_order(order("1", OrderType::Limit, None, 0.));
+    let out = cancel(&mut e, &["1"]);
+    let r = request(&out).clone();
+    reply(
+        &mut e,
+        &Action::Http(r),
+        r#"{"code":"0","data":[{"ordId":"1","clOrdId":"","sCode":"0","sMsg":""}]}"#,
+        6.,
+    );
+    let out = prepared(&mut e, 6.);
+    assert!(done(&out), "{out:?}");
+}
+
+/// Codex FINDINGS at 5160f6a1 (ruling 6b): a read-back with another bracket's
+/// link warns and keeps the placed link, so a retry can't adopt the stale store's.
+#[test]
+fn a_retry_after_a_conflicting_read_back_still_fails_closed() {
+    let mut e = trading_engine();
+    e.handle(
+        5.,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: vec![
+                serde_json::from_str(
+                    r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":38000,"stopLoss":30000,"takeProfit":45000}"#,
+                )
+                .unwrap(),
+            ],
+        }),
+    );
+    let out = prepared(&mut e, 5.);
+    let placed = request(&out).clone();
+    reply(
+        &mut e,
+        &Action::Http(placed),
+        &envelope(r#"{"ordId":"1","sCode":"0","sMsg":""}"#),
+        5.5,
+    );
+    prepared(&mut e, 5.5);
+    let other = format!("{LINK}B");
+    e.store_mut()
+        .set_orders(vec![order("1", OrderType::Limit, Some(other.clone()), 0.)]);
+    let conflicting = format!(
+        r#"{{"instId":"BTC-USDT-SWAP","ordId":"1","clOrdId":"{other}","state":"canceled","accFillSz":"0","sz":"1","side":"buy","ordType":"limit"}}"#
+    );
+    for attempt in 0..2 {
+        let out = cancel(&mut e, &["1"]);
+        let out = ok_cancel(&mut e, &out, 6.);
+        let r = request(&out).clone();
+        reply(&mut e, &Action::Http(r), &envelope(&conflicting), 6.);
+        let out = prepared(&mut e, 6.);
+        let message = failed(&out).unwrap_or_else(|| panic!("attempt {attempt}: {out:?}"));
+        assert!(
+            message.contains("may still be open"),
+            "attempt {attempt}: {message}"
+        );
+    }
+}
