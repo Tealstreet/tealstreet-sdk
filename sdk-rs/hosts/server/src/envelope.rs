@@ -936,6 +936,15 @@ mod tests {
             ),
             InitRefusalReasonClass::Unknown,
         );
+        // Live Hyro's private-auth denial carries no code (TEALSTREET-NEXT-EC3).
+        assert_eq!(
+            InitRefusalReasonClass::from_error(
+                "hyrotrader",
+                Some(safe_cex_engine::ErrorKind::AuthInvalid),
+                None
+            ),
+            InitRefusalReasonClass::Unknown,
+        );
     }
 
     #[test]
