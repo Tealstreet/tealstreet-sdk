@@ -108,21 +108,22 @@ replacement. The same holds for a bracketed limit, and for a resize sent through
 alias, which re-places the parent at its own price; only a price-only leg edit is a native modify.
 Before anything is sent (the cancel, or a bracketed limit's inspection read), the replacement
 price is checked against the catalogue's `bidLimitPriceRate`/`askLimitPriceRate`
-([contract detail](https://mexcdevelop.github.io/apidocs/contract_v1_en/#get-the-contract-information)),
-whose breach MEXC refuses with 2003 "Overpriced to pay" or 2004 "Low-price for selling".
+([contract detail](https://mexcdevelop.github.io/apidocs/contract_v1_en/#get-the-contract-information)).
 
-MEXC's docs do not name the band's reference price. Its public ticker does: on 2026-12-02
-`maxBidPrice` and `minAskPrice` were exactly index × (1 ± rate) on BTC_USDT and DOGE_USDT. So the
-check runs only with a fresh index quote, and then refuses a buy only above `(1 + bid rate)` times
-every fresh last, fair and index quote, and a sell only below `(1 - ask rate)` times every one, with
-a 1e-9 relative allowance so a price on the edge is never refused for floating-point error. A
-quote is fresh within five seconds of its own source's receipt (the protective guard's
-`References`, cleared when the public socket closes). The checked price is the tick-rounded one
-that would be sent. This leans towards letting an amend through: an index that moved within those
-five seconds, or a band MEXC measures differently, can still refuse the replacement after the
-cancel, as before. The refusal is `NotSent`, with the order untouched. The band is checked once,
-when the amend starts. Without a published rate or a fresh index nothing is checked. Stops and plan
-orders are not checked. No live order capture backs this yet: the only team key had expired.
+**The band is on the index.** Live on 2026-12-02 (team row 68, XRP_USDC, rate 0.2), a cancel-then-
+replace to 1.2 drew `2003 Exceeded the maximum buying price 1.1515USDC` with the index at 0.9596
+(× 1.2 = 1.15152) and fair at 0.9593 (× 1.2 = 1.15116); the ticker's `maxBidPrice`/`minAskPrice`
+are index × (1 ± rate) too. So a buy past `index × (1 + bid rate)` or a sell past
+`index × (1 − ask rate)` is refused `NotSent`, with the order untouched, and a 1e-9 relative
+allowance keeps an on-edge price valid despite floating-point error. The checked price is the
+tick-rounded one that would be sent. The index must be fresh: `protective_amend::fresh_reference`,
+five seconds on the store's seen-times, which a shared public feed updates as well as the venue's
+own socket. A first version read the venue's own socket quotes; hosts that feed prices through a
+shared feed (the CLI, the web app) never have those, so live it checked nothing and lost the order.
+An index that moved within those five seconds can still refuse a valid amend or let a refused one
+through. Without a published rate or a fresh index nothing is checked. Stops and plan orders are
+not checked. Live after the fix: buy 1.2 and sell 0.70 moves were refused before any request and
+both orders kept resting; an in-band move replaced the order.
 
 ## Batch refusal fallback
 

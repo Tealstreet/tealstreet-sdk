@@ -146,6 +146,20 @@ pub fn private_started_with_public(
     Option<safe_cex_engine::TimerId>,
     Option<SocketId>,
 ) {
+    private_started_with_policy(markets, safe_cex_engine::PublicFeedPolicy::Direct)
+}
+/// As `private_started_with_public`, under the given public feed policy.
+pub fn private_started_with_policy(
+    markets: &str,
+    policy: safe_cex_engine::PublicFeedPolicy,
+) -> (
+    TestEngine,
+    SocketId,
+    Vec<HttpRequest>,
+    safe_cex_engine::TimerId,
+    Option<safe_cex_engine::TimerId>,
+    Option<SocketId>,
+) {
     let mut e = configured(Options {
         recv_window: None,
         read_credentials: None,
@@ -153,6 +167,7 @@ pub fn private_started_with_public(
         key: Some("replay-key".into()),
         secret: Some("replay-secret".into()),
     });
+    e.set_public_feed_policy(policy).unwrap();
     e.start(0.0);
     let r = public_requests(&mut e, 0.).remove(0);
     response(&mut e, &r, markets);
@@ -161,15 +176,14 @@ pub fn private_started_with_public(
         Action::SetTimer { timer, at_ms } if jittered(*at_ms - 100.0, 1000.0) => Some(*timer),
         _ => None,
     });
-    let ticker = actions
-        .iter()
-        .find_map(|a| match a {
-            Action::Http(r) if r.url.contains("contract/ticker") => Some(r.clone()),
-            _ => None,
-        })
-        .unwrap();
-    response(&mut e, &ticker, TICKERS);
-    actions.extend(prepared(&mut e, 100.));
+    // A shared public feed reads no tickers of its own.
+    if let Some(ticker) = actions.iter().find_map(|a| match a {
+        Action::Http(r) if r.url.contains("contract/ticker") => Some(r.clone()),
+        _ => None,
+    }) {
+        response(&mut e, &ticker, TICKERS);
+        actions.extend(prepared(&mut e, 100.));
+    }
     let public_socket = actions.iter().find_map(|a| match a {
         Action::WsConnect {
             socket,

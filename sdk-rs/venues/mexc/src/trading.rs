@@ -245,9 +245,9 @@ fn json<T: Serialize>(value: &T) -> Result<String, String> {
 }
 
 impl MexcFutures {
-    /// MEXC's published limit-price band, checked before an amend's cancel (TEAL-29). The ticker's
-    /// `maxBidPrice`/`minAskPrice` put it on the index, so nothing refuses without a fresh index
-    /// quote; then a tick-rounded price must be past the band for every fresh last, fair and index.
+    /// MEXC's published limit-price band, checked before an amend's cancel (TEAL-29). The band
+    /// is on the index: live, MEXC refused a buy past "the maximum buying price 1.1515" when the
+    /// index was 0.9596 at a 0.2 rate. Without a rate or a fresh index nothing is refused.
     fn price_limit_refusal(
         &self,
         cx: &Cx<'_, Pending>,
@@ -259,39 +259,28 @@ impl MexcFutures {
         }
         let (bid, ask) = self.trading.price_limits.get(&order.symbol).copied()?;
         let price = num::adjust(price, cx.store.market(&order.symbol)?.precision.price);
-        let quotes = self.references.get(&order.symbol)?;
-        let (now, utc) = (cx.now, cx.protocol_now());
-        quotes.get(StopTriggerType::IndexPrice, now, utc)?;
-        let references = [
-            StopTriggerType::LastPrice,
-            StopTriggerType::MarkPrice,
+        // The store's seen-times cover the venue socket and a shared public feed alike.
+        let index = safe_cex_engine::protective_amend::fresh_reference(
+            cx.store,
+            &order.symbol,
             StopTriggerType::IndexPrice,
-        ]
-        .into_iter()
-        .filter_map(|source| quotes.get(source, now, utc));
-        let (side, direction, ratio, limit) = match order.side {
-            OrderSide::Buy if bid > 0.0 => (
-                "buy",
-                "above",
-                bid,
-                references.map(|r| r * (1.0 + bid)).reduce(f64::max)?,
-            ),
-            OrderSide::Sell if ask > 0.0 && ask < 1.0 => (
-                "sell",
-                "below",
-                ask,
-                references.map(|r| r * (1.0 - ask)).reduce(f64::min)?,
-            ),
-            _ => return None,
-        };
+            cx.now,
+        )?;
         // A price on the band edge stays valid despite f64 error in `limit`.
-        let breached = match order.side {
-            OrderSide::Buy => price > limit * (1.0 + 1e-9),
-            OrderSide::Sell => price < limit * (1.0 - 1e-9),
+        let (side, direction, ratio, limit, breached) = match order.side {
+            OrderSide::Buy if bid > 0.0 => {
+                let limit = index * (1.0 + bid);
+                ("buy", "above", bid, limit, price > limit * (1.0 + 1e-9))
+            }
+            OrderSide::Sell if ask > 0.0 && ask < 1.0 => {
+                let limit = index * (1.0 - ask);
+                ("sell", "below", ask, limit, price < limit * (1.0 - 1e-9))
+            }
+            _ => return None,
         };
         breached.then(|| {
             format!(
-                "Your {} order was not changed: a {side} limit {direction} {} is outside MEXC's {}% price band",
+                "Your {} order was not changed: MEXC refuses a {side} limit {direction} {} ({}% {direction} the index price)",
                 order.symbol,
                 num::format(num::adjust(limit, 1e-8)),
                 num::format(num::adjust(ratio * 100.0, 1e-6)),

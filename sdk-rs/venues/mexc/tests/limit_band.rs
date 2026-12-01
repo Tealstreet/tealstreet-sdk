@@ -1,8 +1,7 @@
 //! TEAL-29: a limit amend cancels first, so a replacement outside MEXC's published
 //! `bidLimitPriceRate`/`askLimitPriceRate` band would lose the order. The band is checked
-//! before the cancel. The docs do not name the reference price (the ticker's maxBidPrice
-//! suggests index), so only a price outside the band for every fresh reference (last 60000,
-//! fair 60001, index 59999) is refused.
+//! before the cancel against a fresh index (59999 here, from the startup tickers): MEXC's
+//! live refusal named the index-based cap.
 mod support;
 use safe_cex_engine::{Action, Command, Event, Notice, Outcome};
 use support::*;
@@ -70,31 +69,31 @@ fn sent(actions: &[Action]) -> Vec<&safe_cex_engine::HttpRequest> {
 const RATES: &str = r#""bidLimitPriceRate":0.1,"askLimitPriceRate":0.1"#;
 
 #[test]
-fn a_buy_above_the_band_for_every_reference_is_refused_before_the_cancel() {
+fn a_buy_above_the_index_band_is_refused_before_the_cancel() {
     let mut e = engine(&banded(RATES), BUY);
-    let actions = amend(&mut e, "buy", Some(66100.0), None);
+    let actions = amend(&mut e, "buy", Some(66000.0), None);
     assert!(sent(&actions).is_empty(), "{actions:?}");
     let error = refusal(&actions).expect("refused");
     assert_eq!(error.outcome, Some(Outcome::NotSent));
     assert_eq!(
         error.message,
-        "Your BTCUSDT order was not changed: a buy limit above 66001.1 is outside MEXC's 10% price band"
+        "Your BTCUSDT order was not changed: MEXC refuses a buy limit above 65998.9 (10% above the index price)"
     );
     assert_eq!(e.store().order("buy").unwrap().price, 59000.0);
 }
 
 #[test]
-fn a_buy_inside_the_band_for_one_reference_still_cancels_and_replaces() {
-    // 66000 is above index × 1.1 (65998.9) but inside fair × 1.1 (66001.1).
+fn a_buy_on_the_index_band_still_cancels_and_replaces() {
+    // 66000 would be inside a fair-price band (66001.1) but MEXC bands on the index.
     let mut e = engine(&banded(RATES), BUY);
-    let actions = amend(&mut e, "buy", Some(66000.0), None);
+    let actions = amend(&mut e, "buy", Some(65998.9), None);
     assert!(refusal(&actions).is_none(), "{actions:?}");
     let requests = sent(&actions);
     assert!(requests[0].url.ends_with("/order/cancel"), "{requests:?}");
 }
 
 #[test]
-fn a_sell_below_the_band_for_every_reference_is_refused_before_the_cancel() {
+fn a_sell_below_the_index_band_is_refused_before_the_cancel() {
     let mut e = engine(&banded(RATES), SELL);
     let actions = amend(&mut e, "sell", Some(53900.0), None);
     assert!(sent(&actions).is_empty(), "{actions:?}");
@@ -102,7 +101,7 @@ fn a_sell_below_the_band_for_every_reference_is_refused_before_the_cancel() {
     assert_eq!(error.outcome, Some(Outcome::NotSent));
     assert_eq!(
         error.message,
-        "Your BTCUSDT order was not changed: a sell limit below 53999.1 is outside MEXC's 10% price band"
+        "Your BTCUSDT order was not changed: MEXC refuses a sell limit below 53999.1 (10% below the index price)"
     );
 }
 
@@ -159,12 +158,12 @@ fn a_bracketed_limit_outside_the_band_is_refused_before_its_inspection_read() {
 
 #[test]
 fn the_tick_rounded_price_is_the_one_checked() {
-    // Ceiling 66001.1 at a 0.1 tick: 66001.14 is sent as 66001.1, 66001.16 as 66001.2.
+    // Cap 65998.9 at a 0.1 tick: 65998.94 is sent as 65998.9, 65998.96 as 65999.0.
     let mut e = engine(&banded(RATES), BUY);
-    let actions = amend(&mut e, "buy", Some(66001.14), None);
+    let actions = amend(&mut e, "buy", Some(65998.94), None);
     assert!(refusal(&actions).is_none(), "{actions:?}");
     let mut e = engine(&banded(RATES), BUY);
-    let actions = amend(&mut e, "buy", Some(66001.16), None);
+    let actions = amend(&mut e, "buy", Some(65998.96), None);
     assert!(sent(&actions).is_empty(), "{actions:?}");
     assert!(refusal(&actions).is_some());
 }
@@ -248,4 +247,30 @@ fn a_resize_through_a_bracket_leg_alias_is_checked_at_the_parents_price() {
     let mut e = engine(&banded(RATES), &bracketed);
     let actions = amend(&mut e, "buy__sl", Some(56000.0), None);
     assert!(refusal(&actions).is_none(), "{actions:?}");
+}
+
+#[test]
+fn an_index_from_the_shared_public_feed_counts() {
+    // Hosts (the CLI, the web app) feed prices to an account engine through a shared public
+    // feed, not its own socket; live, a check on the venue's own quotes never ran and the
+    // order was lost. Index 60009 here: the cap is 66009.9.
+    let (mut e, socket, reads, _, _, public) =
+        private_started_with_policy(&banded(RATES), safe_cex_engine::PublicFeedPolicy::Shared);
+    assert!(public.is_none());
+    for r in reads {
+        response(&mut e, &r, r#"{"success":true,"code":0,"data":[]}"#);
+    }
+    ws(&mut e, socket, BUY);
+    e.apply_public_feed(
+        9_000.0,
+        serde_json::from_str(
+            r#"{"tickers":[{"symbol":"BTCUSDT","observedAt":[9000,9000,9000],"last":60010,"mark":60011,"index":60009}]}"#,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    e.drain_actions().for_each(drop);
+    let actions = amend_at(&mut e, 9_100.0, "buy", Some(66100.0), None);
+    assert!(sent(&actions).is_empty(), "{actions:?}");
+    assert!(refusal(&actions).is_some());
 }
