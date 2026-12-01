@@ -182,6 +182,14 @@ this change reads as linked. If software outside this SDK also placed a reduce-o
 TRIGGER_MARKET order on the opposite side with that exact linked leg ID, it would
 be cancelled. This SDK never gives legs caller IDs.
 
+A second residual (pending the lead's ruling): an unfilled entry whose rows have
+never carried its client ID, which another client already cancelled at BingX
+without cascading (the BingX UI or a pre-change build). Cancelling the stale row
+gets 80016/109421 with no row to read the link from, so the command succeeds and
+does not name the legs. The other client's cancel left them open, as it would
+without this change. Warning on every already-gone ID-less cancel, or reading
+each one back serially, was tried and dropped: both change ordinary cancels.
+
 Absence on an older entry is read as "never placed". That rests on BingX's
 Query Order by `clientOrderId` finding an untriggered TRIGGER_MARKET order,
 which the live rerun must confirm.
