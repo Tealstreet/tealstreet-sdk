@@ -61,6 +61,9 @@ pub struct Filter<'a> {
     pub ask_multiplier_up: Option<Str<'a>>,
     #[serde(borrow, default)]
     pub ask_multiplier_down: Option<Str<'a>>,
+    /// Spot's fallback averaging window in minutes; 0 means the last price.
+    #[serde(default, deserialize_with = "lenient_optional_number")]
+    pub avg_price_mins: Option<f64>,
 }
 
 #[derive(Deserialize)]

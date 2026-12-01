@@ -363,9 +363,11 @@ pub struct TradingState {
 /// Multipliers of the reference price that bound a limit, as (down, up) per side.
 /// A `None` leaves that side open: USD-M bounds a buy from above and a sell from below.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct PriceBand {
+pub struct PriceBand {
     buy: (Option<f64>, Option<f64>),
     sell: (Option<f64>, Option<f64>),
+    /// Spot's `avgPriceMins`: the average its null reference falls back to (0: last price).
+    window: Option<u32>,
 }
 
 impl PriceBand {
@@ -377,8 +379,16 @@ impl PriceBand {
                 .filter(|value| value.is_finite() && *value > 0.0)
         };
         let filter = |kind: &str| filters.iter().find(|f| f.filter_type == kind);
+        let window = |f: &crate::wire::Filter<'_>| {
+            f.avg_price_mins
+                .filter(|mins| {
+                    spot && mins.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(mins)
+                })
+                .map(|mins| mins as u32)
+        };
         if spot && let Some(f) = filter("PERCENT_PRICE_BY_SIDE") {
             return Some(Self {
+                window: window(f),
                 buy: (
                     multiplier(&f.bid_multiplier_down),
                     multiplier(&f.bid_multiplier_up),
@@ -395,11 +405,13 @@ impl PriceBand {
             Self {
                 buy: (down, up),
                 sell: (down, up),
+                window: window(f),
             }
         } else {
             Self {
                 buy: (None, up),
                 sell: (down, None),
+                window: None,
             }
         })
     }
@@ -413,8 +425,16 @@ pub(crate) struct BandCheck {
     price: f64,
     tick: f64,
     band: PriceBand,
-    /// Spot's reference price was null, so Binance falls back to this average.
-    average: bool,
+    source: BandSource,
+}
+
+/// Which Spot price the band follows: its reference price, or, when that is absent,
+/// the `avgPriceMins` average (the last price when that is 0).
+#[derive(Clone, Copy, PartialEq)]
+enum BandSource {
+    Reference,
+    Average(u32),
+    Last,
 }
 
 impl BandCheck {
@@ -1854,10 +1874,10 @@ impl BinanceFutures {
         root: &Context,
         check: BandCheck,
     ) {
-        let path = if check.average {
-            "/api/v3/avgPrice"
-        } else {
-            "/api/v3/referencePrice"
+        let path = match check.source {
+            BandSource::Reference => "/api/v3/referencePrice",
+            BandSource::Average(_) => "/api/v3/avgPrice",
+            BandSource::Last => "/api/v3/ticker/price",
         };
         let url = format!("{}{path}?symbol={}", self.urls.rest, check.symbol);
         let context = cx.http_leg_context(
@@ -1917,8 +1937,13 @@ impl BinanceFutures {
             #[serde(borrow, deserialize_with = "Option::deserialize")]
             reference_price: Option<Cow<'a, str>>,
         }
+        /// `avgPrice` names its window; `ticker/price` its symbol.
         #[derive(Deserialize)]
-        struct Average<'a> {
+        struct Price<'a> {
+            #[serde(default)]
+            mins: Option<u32>,
+            #[serde(borrow, default)]
+            symbol: Option<Cow<'a, str>>,
             #[serde(borrow)]
             price: Cow<'a, str>,
         }
@@ -1926,7 +1951,10 @@ impl BinanceFutures {
         // Ok(Some): a reference. Ok(None): Spot has none, so its average applies.
         let reference: Result<Option<f64>, ()> = match response {
             // -2043: the symbol has never had a reference price set.
-            Ok(r) if !check.average && venue_error(&r).is_some_and(|(code, _)| code == -2043) => {
+            Ok(r)
+                if check.source == BandSource::Reference
+                    && venue_error(&r).is_some_and(|(code, _)| code == -2043) =>
+            {
                 Ok(None)
             }
             // Only the documented objects count; derived structs would also take an array.
@@ -1935,10 +1963,16 @@ impl BinanceFutures {
                     && venue_error(&r).is_none()
                     && r.body.trim_start().starts_with('{') =>
             {
-                if check.average {
-                    serde_json::from_str::<Average>(r.body)
+                if check.source != BandSource::Reference {
+                    // The average must be over the filter's own window; the last price
+                    // must name this symbol.
+                    serde_json::from_str::<Price>(r.body)
                         .ok()
-                        .and_then(|a| positive(&a.price))
+                        .filter(|p| match check.source {
+                            BandSource::Average(mins) => p.mins == Some(mins),
+                            _ => p.symbol.as_deref() == Some(check.symbol.as_str()),
+                        })
+                        .and_then(|p| positive(&p.price))
                         .map(Some)
                         .ok_or(())
                 } else {
@@ -1958,28 +1992,33 @@ impl BinanceFutures {
         };
         match reference {
             Ok(Some(reference)) => {
-                let name = if check.average {
-                    "the 5-minute average price"
-                } else {
-                    "the reference price"
+                let name = match check.source {
+                    BandSource::Reference => "the reference price".to_owned(),
+                    BandSource::Average(mins) => format!("the {mins}-minute average price"),
+                    BandSource::Last => "the last price".to_owned(),
                 };
-                if let Some(message) = check.breach(reference, name) {
+                if let Some(message) = check.breach(reference, &name) {
                     job.stop = true;
                     job.planning_error = Some(not_sent(message));
                 }
             }
-            Ok(None) => job.steps.push_front(vec![Planned {
-                receipts: Vec::new(),
-                method: Method::Get,
-                path: "/api/v3/avgPrice",
-                query: Query::new(),
-                call: Call::BandReference(BandCheck {
-                    average: true,
-                    ..check
-                }),
-                roles: Vec::new(),
-            }]),
-            Err(()) => {
+            // Only a reference read can answer "none"; an unknown window can't be read.
+            Ok(None) if check.band.window.is_some() => {
+                let source = match check.band.window {
+                    Some(0) => BandSource::Last,
+                    Some(mins) => BandSource::Average(mins),
+                    None => unreachable!(),
+                };
+                job.steps.push_front(vec![Planned {
+                    receipts: Vec::new(),
+                    method: Method::Get,
+                    path: "",
+                    query: Query::new(),
+                    call: Call::BandReference(BandCheck { source, ..check }),
+                    roles: Vec::new(),
+                }]);
+            }
+            Ok(None) | Err(()) => {
                 job.stop = true;
                 job.planning_error = Some(not_sent(format!(
                     "Your {} order was not changed: Binance's reference price for its price band could not be read, so the replacement could not be checked before the cancel. Try again shortly",
@@ -3098,7 +3137,7 @@ impl BinanceFutures {
             price,
             tick,
             band,
-            average: false,
+            source: BandSource::Reference,
         })
     }
 

@@ -18,13 +18,17 @@ const SPOT_ORDER: &str = "/api/v3/order";
 const PM_EXCHANGE_INFO: &str = r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","marginAsset":"USDT","contractType":"PERPETUAL","filters":[{"filterType":"MIN_NOTIONAL","notional":"5"},{"filterType":"PRICE_FILTER","tickSize":"0.10"},{"filterType":"LOT_SIZE","stepSize":"0.001","minQty":"0.001","maxQty":"1000"},{"filterType":"MARKET_LOT_SIZE","stepSize":"0.001","minQty":"0.001","maxQty":"120"},{"filterType":"PERCENT_PRICE","multiplierUp":"1.0300","multiplierDown":"0.9700","multiplierDecimal":"4"}]}]}"#;
 
 fn pm(premium: &str) -> Harness {
+    pm_with(PM_EXCHANGE_INFO, premium)
+}
+
+fn pm_with(exchange_info: &str, premium: &str) -> Harness {
     let mut h = Harness::started(Options {
         variant: Variant::PortfolioMargin,
         key: Some("api-key".into()),
         secret: Some("secret".into()),
         ..Options::default()
     });
-    h.respond("/fapi/v1/exchangeInfo", 200, PM_EXCHANGE_INFO);
+    h.respond("/fapi/v1/exchangeInfo", 200, exchange_info);
     h.respond("/papi/v1/um/leverageBracket", 200, "[]");
     h.respond("/fapi/v1/ticker/24hr", 200, support::DAILY);
     h.respond("/fapi/v1/ticker/bookTicker", 200, support::BOOK_TICKERS);
@@ -418,4 +422,113 @@ fn pm_band_is_exact_in_decimal_at_eight_mark_decimals() {
     assert!(error.contains("at most 105.1 "), "{error}");
     amend(&mut h, 92, "maker", Some(105.1), None);
     cancels(&mut h, PM_ORDER);
+}
+
+#[test]
+fn a_failed_catalogue_refresh_keeps_the_band_it_was_replacing() {
+    // A malformed sibling row makes discovery read exchangeInfo again later.
+    let first = PM_EXCHANGE_INFO.replace(r#"]}]}"#, r#"]},{"symbol":7}]}"#);
+    let mut h = pm_with(&first, support::PREMIUM);
+    amend(&mut h, 91, "maker", Some(104.0), None);
+    refused(&h, 91, "maker", 100.0);
+    // Answer the retry as soon as discovery sends it, inside its own deadline.
+    while !h.has_request("/fapi/v1/exchangeInfo") {
+        h.advance(1_000.0);
+    }
+    let retry = h.take("/fapi/v1/exchangeInfo");
+    let without_band = r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","marginAsset":"USDT","contractType":"PERPETUAL","filters":[{"filterType":"MIN_NOTIONAL","notional":"5"},{"filterType":"PRICE_FILTER","tickSize":"0.10"},{"filterType":"LOT_SIZE","stepSize":"0.001","minQty":"0.001","maxQty":"1000"},{"filterType":"MARKET_LOT_SIZE","stepSize":"0.001","minQty":"0.001","maxQty":"120"}]},"#;
+    h.event(Event::HttpStart {
+        request: retry.id,
+        status: 200,
+        headers: "",
+    });
+    h.event(Event::HttpChunk {
+        request: retry.id,
+        data: without_band.as_bytes(),
+    });
+    h.event(Event::HttpFailed {
+        request: retry.id,
+        error: "connection reset",
+    });
+    // Ten minutes of unanswered background reads are not the amend's.
+    h.requests.clear();
+    amend(&mut h, 92, "maker", Some(104.0), None);
+    let error = refused(&h, 92, "maker", 100.0);
+    assert!(error.contains("at most 103 "), "{error}");
+}
+
+#[test]
+fn spot_window_of_zero_falls_back_to_binances_last_price() {
+    let last = BY_SIDE.replace(r#""avgPriceMins":5"#, r#""avgPriceMins":0"#);
+    let mut h = spot(&last);
+    amend(&mut h, 91, "maker", Some(12050.0), None);
+    answer_reference(&mut h, 200, &reference("null"));
+    let read = h.take("/api/v3/ticker/price");
+    assert!(
+        read.url.ends_with("/api/v3/ticker/price?symbol=BTCUSDT"),
+        "{}",
+        read.url
+    );
+    h.reply(read.id, 200, "", r#"{"symbol":"BTCUSDT","price":"10000"}"#);
+    let error = refused(&h, 91, "maker", 9000.0);
+    assert!(
+        error.contains("at most 12000 right now (the last price 10000 × 1.2)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn spot_average_must_span_the_filters_own_window() {
+    let one_minute = BY_SIDE.replace(r#""avgPriceMins":5"#, r#""avgPriceMins":1"#);
+    let mut h = spot(&one_minute);
+    amend(&mut h, 91, "maker", Some(9100.0), None);
+    answer_reference(&mut h, 200, &reference("null"));
+    let read = h.take("/api/v3/avgPrice");
+    h.reply(
+        read.id,
+        200,
+        "",
+        r#"{"mins":5,"price":"10100","closeTime":1796130594598}"#,
+    );
+    let error = refused(&h, 91, "maker", 9000.0);
+    assert!(error.contains("could not be read"), "{error}");
+
+    let mut h = spot(&one_minute);
+    amend(&mut h, 91, "maker", Some(12050.0), None);
+    answer_reference(&mut h, 200, &reference("null"));
+    let read = h.take("/api/v3/avgPrice");
+    h.reply(
+        read.id,
+        200,
+        "",
+        r#"{"mins":1,"price":"9900","closeTime":1796130594598}"#,
+    );
+    let error = refused(&h, 91, "maker", 9000.0);
+    assert!(
+        error.contains("(the 1-minute average price 9900 × 1.2)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn spot_last_price_must_name_the_symbol_and_an_unknown_window_refuses() {
+    let last = BY_SIDE.replace(r#""avgPriceMins":5"#, r#""avgPriceMins":0"#);
+    for body in [
+        r#"{"symbol":"ETHUSDT","price":"10000"}"#,
+        r#"{"price":"10000"}"#,
+    ] {
+        let mut h = spot(&last);
+        amend(&mut h, 91, "maker", Some(9100.0), None);
+        answer_reference(&mut h, 200, &reference("null"));
+        let read = h.take("/api/v3/ticker/price");
+        h.reply(read.id, 200, "", body);
+        let error = refused(&h, 91, "maker", 9000.0);
+        assert!(error.contains("could not be read"), "{body}: {error}");
+    }
+    let unknown = BY_SIDE.replace(r#","avgPriceMins":5"#, "");
+    let mut h = spot(&unknown);
+    amend(&mut h, 91, "maker", Some(9100.0), None);
+    answer_reference(&mut h, 200, &reference("null"));
+    let error = refused(&h, 91, "maker", 9000.0);
+    assert!(error.contains("could not be read"), "{error}");
 }

@@ -170,10 +170,11 @@ order, which the modify endpoint does not accept.
 A PM or Spot LIMIT amend checks the replacement's price against the symbol's
 PERCENT_PRICE band before the cancel. A replacement that would break it is refused
 NotSent with `Your <symbol> order was not changed: Binance accepts a <side> limit at
-most|least <limit> right now (<the mark price|the reference price|the 5-minute average price> <reference> × <multiplier>), so its
-replacement at <price> would be refused after the cancel`, where `<limit>` is the
-furthest tick inside the band. Nothing is sent, and the
-order keeps resting. The legacy TypeScript reference has no such check; it cancels and
+most|least <limit> right now (<source> <reference> × <multiplier>), so its replacement
+at <price> would be refused after the cancel`. `<source>` is the mark price, the
+reference price, the N-minute average price or the last price, and `<limit>` is the
+furthest tick inside the band, computed in decimal. Nothing is sent, and the order
+keeps resting. The legacy TypeScript reference has no such check; it cancels and
 lets the replacement fail.
 
 - **PM (USD-M filter):** `PERCENT_PRICE`. A buy may be at most mark × `multiplierUp`, a
@@ -182,13 +183,18 @@ lets the replacement fail.
 - **Spot:** `PERCENT_PRICE_BY_SIDE` (every symbol carries it): a buy must fall within
   `bidMultiplierDown`..`bidMultiplierUp`, a sell within `askMultiplierDown`..`askMultiplierUp`.
   A plain `PERCENT_PRICE` bounds both sides, and is used only when BY_SIDE is absent.
-  Binance measures against its own reference price, or the weighted average over
-  `avgPriceMins` when the reference is null, and the store holds neither. So the amend
-  first sends an unsigned `GET /api/v3/referencePrice` (and `/api/v3/avgPrice` after a
-  null), and the cancel waits for the answer. Spot refuses signed parameters on these
-  endpoints (`-1101`). An unreadable, foreign-symbol or non-positive answer refuses the
-  amend NotSent: a blind cancel is what this check exists to prevent. The reference can
-  still move between the read and the replacement, but it is a five-minute mean.
+  Binance measures against its own reference price, or, when that is null, the average
+  over the filter's `avgPriceMins` (the last price when it is 0). The store holds none of
+  these, so the amend first sends an unsigned `GET /api/v3/referencePrice`, and the
+  cancel waits for the answer. A null reference or a 400 `-2043` (no reference ever set)
+  then reads `/api/v3/avgPrice`, whose `mins` must equal `avgPriceMins`, or
+  `/api/v3/ticker/price` for a window of 0. Spot refuses signed parameters on these
+  endpoints (`-1101`). An unreadable answer, a foreign symbol, a non-positive price, a
+  mismatched window or an unknown `avgPriceMins` refuses the amend NotSent: a blind
+  cancel is what this check exists to prevent. The reference can still move between
+  the read and the replacement, but it is a mean over minutes.
+- Bands are parsed with the exchangeInfo rows and applied only when that catalogue
+  publishes, so a failed refresh leaves the previous band with the previous market.
 - **No check:** an amend proceeds unchanged when the symbol has no band, or when a PM
   mark price is unknown (Spot refuses instead, as above). The check also never applies
   to Options (its exchangeInfo publishes no PERCENT_PRICE), to stops, take-profits or
