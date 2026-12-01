@@ -40,6 +40,8 @@ const POSITION_READ_TAIL_MS: f64 = 30_000.0;
 const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
 /// Consecutive Hyro reads the private stream may overtake before one is admitted.
 const HYRO_OVERTAKEN_READS: u8 = 2;
+/// A HyroTrader private-auth 10003: the key is wrong, or its challenge was disabled.
+const HYRO_KEY_REJECTED: &str = "HyroTrader rejected your API key (10003). Its challenge may be inactive: check its status on HyroTrader or contact HyroTrader support";
 const FILL_REPAIR_GRACE_MS: f64 = 8_000.0;
 /// A failed order snapshot is retried this often until one succeeds.
 const ORDERS_RETRY_MS: f64 = 15_000.0;
@@ -1449,16 +1451,20 @@ impl BybitLinear {
     }
 
     fn fail_hyro(&mut self, cx: &mut Cx<'_, Pending>, message: &str) {
-        self.fail_hyro_error(cx, VenueError::new(format!("HyroTrader {message}")));
+        self.fail_hyro_error(
+            cx,
+            code::STREAM_UNAVAILABLE,
+            VenueError::new(format!("HyroTrader {message}")),
+        );
     }
 
-    fn fail_hyro_error(&mut self, cx: &mut Cx<'_, Pending>, error: VenueError) {
+    fn fail_hyro_error(&mut self, cx: &mut Cx<'_, Pending>, code: &'static str, error: VenueError) {
         self.account.hyro_transient = false;
         self.account.hyro_transient_streak = 0;
         if error.kind.is_some() {
-            cx.notice_error(Level::Error, code::STREAM_UNAVAILABLE, &error);
+            cx.notice_error(Level::Error, code, &error);
         } else {
-            cx.notice(Level::Error, code::STREAM_UNAVAILABLE, error.message);
+            cx.notice(Level::Error, code, error.message);
         }
         if let Some(feed) = self.private.feed {
             cx.retire_socket(
@@ -1483,16 +1489,18 @@ impl BybitLinear {
             cx.clear_timer(timer);
         }
         if frame.success != Some(true) {
-            // An explicit auth denial refuses this admission without diagnosing
-            // why 10003 occurred or declaring the key invalid for another route.
+            // An explicit 10003 auth denial is HyroTrader refusing the user's key (or
+            // its disabled challenge, TEALSTREET-NEXT-EC3): the account's auth failure,
+            // as REST 10003 already is. Credentials are kept; Hyro may re-enable them.
             if expected == "auth"
                 && frame.success == Some(false)
                 && frame.venue_code().as_deref() == Some("10003")
             {
                 self.fail_hyro_error(
                     cx,
-                    VenueError::new("HyroTrader private handshake rejected")
-                        .kind(ErrorKind::Rejected)
+                    code::AUTH_REJECTED,
+                    VenueError::new(HYRO_KEY_REJECTED)
+                        .kind(ErrorKind::AuthInvalid)
                         .venue_code("10003"),
                 );
             } else {

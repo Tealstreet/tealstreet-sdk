@@ -1383,7 +1383,9 @@ fn hyro_explicit_handshake_refusal_is_the_accounts_key_rejection() {
             "a key refusal is not a stream outage"
         );
         assert!(
-            errors[0].message.contains("HyroTrader rejected your API key"),
+            errors[0]
+                .message
+                .contains("HyroTrader rejected your API key"),
             "{errors:?}"
         );
         assert!(

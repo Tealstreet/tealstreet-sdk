@@ -214,10 +214,16 @@ do not change requests, deadlines, retry policy, pacing or writes.
 ## HyroTrader auth refusal during admission
 
 A current, correlated `auth` acknowledgement with explicit `success:false` and
-native `10003` reports a generic typed `rejected` event. Hosted admission can
-refuse that attempt promptly without guessing a key/IP cause, disabling the
-credential, changing resident ownership, or authorizing any write. The numeric
-code is retained without interpreting its cause; raw reply text is not copied.
+native `10003` is the account's key rejection: `auth.rejected`, kind
+`authInvalid`, venue code `10003`, "HyroTrader rejected your API key (10003)…",
+as a REST 10003 already is. It was a `stream.unavailable` until
+TEALSTREET-NEXT-EC3, which the web showed as a network failure and Sentry
+captured as an error; `auth.rejected` gives the web's HyroTrader challenge-key
+badge and a warning. Hyro also answers 10003 for a disabled challenge with an
+unchanged valid key, so the text points at the challenge, credentials are not
+deactivated, and the hosted `reason_class` stays `unknown` (`envelope.rs`).
+Hosted admission refuses that attempt promptly without changing resident
+ownership or authorizing any write. Raw reply text is not copied.
 Missing/null success, other codes, subscription responses, stale request IDs and
 transport/handshake timeouts retain their existing uncertainty and retry behavior.
 
