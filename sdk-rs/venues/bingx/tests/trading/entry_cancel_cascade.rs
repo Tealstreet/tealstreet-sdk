@@ -275,6 +275,16 @@ fn a_missing_leg_on_a_recent_entry_may_still_be_in_flight() {
     );
     assert!(message.contains("may still be open"), "{message}");
 
+    // Claude FINDINGS on 9453540b: the entry's own call counts, so 70 s is still
+    // inside an SL-only entry's 75 s bound.
+    let mut h = harness(vec![linked('s')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", 71_000).replace("eb\"", "es\""),
+    ));
+    h.reply(r#"{"code":109421,"msg":"order not exist"}"#);
+    assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
+
     // An old entry's missing leg was never placed.
     let mut h = harness(vec![linked('s')]);
     cancel(&mut h, &[ENTRY]);

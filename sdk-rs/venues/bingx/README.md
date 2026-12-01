@@ -149,9 +149,12 @@ or leg that "may still be open":
 - a refused leg cancel, naming the leg's order ID and BingX's reply;
 - an entry not proven cancelled unfilled, or a failed read-back;
 - a named leg BingX has no record of on an entry younger than its bound, since its
-  placement may still be in flight. The bound is `20 s × legs + 5 s + 30 s`: each
-  leg write follows its entry directly with one 20 s attempt, BingX refuses a
-  request signed more than 5 s earlier, and 30 s covers the signing clock's offset.
+  placement may still be in flight. The bound is `20 s × (legs + 1) + 5 s + 30 s`:
+  the entry's reply and each leg write take at most one 20 s call (a held request
+  may be re-signed up to that deadline), each leg follows its entry directly, BingX
+  refuses a request signed more than 5 s earlier, and 30 s covers the signing
+  clock's offset. As on OKX, a leg write that already timed out and lands later was
+  reported Unknown by its placement.
   The age is the entry row's `updateTime − time`, both BingX's clock. On an older
   entry the leg was never placed;
 - a leg row that fails the checks above, or in an unknown state;
@@ -173,6 +176,10 @@ gets a new plain ID) have no link and keep today's behaviour.
 this change reads as linked. If software outside this SDK also placed a reduce-only
 TRIGGER_MARKET order on the opposite side with that exact linked leg ID, it would
 be cancelled. This SDK never gives legs caller IDs.
+
+Absence on an older entry is read as "never placed". That rests on BingX's
+Query Order by `clientOrderId` finding an untriggered TRIGGER_MARKET order,
+which the live rerun must confirm.
 
 **Live check: not yet run.** No team BingX key is available (KYB pending), so this
 ships on fixture tests built from BingX's published Cancel Order and Query Order

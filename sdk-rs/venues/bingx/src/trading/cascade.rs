@@ -8,8 +8,9 @@ use super::*;
 pub(super) const LINK_PREFIX: &str = "tslk";
 /// `tslk` and 32 lowercase hex digits.
 const STEM_LEN: usize = 36;
-/// Each leg write has one 20 s attempt and follows its entry directly (`format`).
-const LEG_WRITE_MS: f64 = 20_000.0;
+/// Each write has one 20 s call bound, and a leg follows its entry directly
+/// (`format`). The entry's own call counts too: its reply may take the whole bound.
+const WRITE_MS: f64 = 20_000.0;
 /// BingX refuses a request signed more than 5 s before it arrives.
 const RECV_WINDOW_MS: f64 = 5_000.0;
 /// Margin for the signing clock's offset from BingX's.
@@ -276,7 +277,7 @@ impl Row<'_> {
     }
     /// Both times are BingX's own clock, so no client clock enters the age.
     fn settled(&self, legs: usize) -> bool {
-        let window = legs as f64 * LEG_WRITE_MS + RECV_WINDOW_MS + CLOCK_MARGIN_MS;
+        let window = (legs as f64 + 1.0) * WRITE_MS + RECV_WINDOW_MS + CLOCK_MARGIN_MS;
         match (&self.time, &self.update_time) {
             (Some(created), Some(updated)) => updated.value() - created.value() > window,
             _ => false,
