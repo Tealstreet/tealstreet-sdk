@@ -606,16 +606,18 @@ impl<T, A: HistoryAuthority> CursorHistory<T, A> {
     /// A fully validated native page can still advertise coverage the adapter
     /// cannot consume. Record that fact atomically with admission, never from a
     /// failed response or after the owner has completed.
-    fn advance_coverage_inner(&mut self, page: CursorPage, gap: Option<String>) -> CursorStep {
+    fn advance_coverage_inner(
+        &mut self,
+        page: CursorPage,
+        gap: Option<(IncompleteReason, String)>,
+    ) -> CursorStep {
         if self.finished || self.lifecycle_error.is_some() {
             self.lifecycle_error
                 .get_or_insert("history cursor coverage admitted after completion");
             return CursorStep::Done;
         }
-        if let Some(message) = gap {
-            self.rows
-                .completion
-                .incomplete(IncompleteReason::CoverageGap, message);
+        if let Some((reason, message)) = gap {
+            self.rows.completion.incomplete(reason, message);
         }
         self.advance_page(page)
     }
@@ -924,7 +926,7 @@ impl<T> CursorHistory<T, LegacyAuthority> {
         self.advance_probe_inner(page)
     }
     pub fn advance_with_coverage(&mut self, page: CursorPage, gap: Option<String>) -> CursorStep {
-        self.advance_coverage_inner(page, gap)
+        self.advance_coverage_inner(page, gap.map(|m| (IncompleteReason::CoverageGap, m)))
     }
 }
 impl<T> RangeHistory<T, LegacyAuthority> {
@@ -1155,9 +1157,18 @@ impl<T, P> CursorAdmission<'_, '_, T, P> {
         self.owner.advance_probe_inner(page)
     }
     pub fn advance_with_coverage(&mut self, page: CursorPage, gap: Option<String>) -> CursorStep {
+        self.advance_with_incomplete(page, gap.map(|m| (IncompleteReason::CoverageGap, m)))
+    }
+    /// As `advance_with_coverage`, for a page whose shortfall has a more specific
+    /// reason than a coverage gap, such as a venue retention boundary.
+    pub fn advance_with_incomplete(
+        &mut self,
+        page: CursorPage,
+        incomplete: Option<(IncompleteReason, String)>,
+    ) -> CursorStep {
         self.owner.rows.completion.bind_page(self.leg, self.attempt);
         self.commit_page_identities();
-        self.owner.advance_coverage_inner(page, gap)
+        self.owner.advance_coverage_inner(page, incomplete)
     }
 }
 impl<T, P> RangeAdmission<'_, '_, T, P> {

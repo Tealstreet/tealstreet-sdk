@@ -180,7 +180,41 @@ restores as running): a box restart, a user move to another box, the 48 h
 lapse, and a Cosigned choice made while this box holds no DELEGATED resident for the
 account all let a Delegated device that missed `mode_released` hand its key over again
 (accepted by the lead as a limitation, 2026-11-28; `DELEGATED_RETENTION.md`). The caller contract is in
-`docs/plans/callers/delegated-action-frames.md` -> "Mode release and claim". In-place handover that keeps algos running is not implemented (AGT-383). A proved DELEGATED join upgrades
+`docs/plans/callers/delegated-action-frames.md` -> "Mode release and claim".
+**AGT-383 slice 1, in-place return:** an account built COSIGNED and later upgraded still
+has its browser signer, so its release does not stop or rebuild it. `return_delegated`
+runs instead, in one step under the `accounts`, holders and signer locks:
+`AccountSigner::return_to_browser` (the reverse of `upgrade_proven`) reinstalls the
+original remote provider, drops the alias map, revokes the resident key and returns the
+link from server-owned to the joining socket (`SignerLink::return_to_browser`); the bar
+is set as for a release; parked holders and every other socket's DELEGATED hold are
+detached (told `mode_released`), since a DELEGATED device cannot sign; the joining
+socket takes the hold. A DELEGATED hold is found by the mode it was admitted with
+(`Holders::delegated_holds`), not only by its later confirmation: the session confirms
+after `join().await`, and a hold still unconfirmed at the switch once survived it,
+then confirmed, parked, resumed and took the link (Review B, #3906). Any DELEGATED hold
+or confirmation after the switch (a probed DELEGATED join past its mode check,
+`resume_delegated` past `release_parked_label`, a late `confirm_signing_mode`) rechecks
+the account's mode under the holders lock and is refused with `mode_released`. The actor, its chases and TWAPs are never told anything; COSIGNED
+tabs stay attached and hear `actualMode: cosigned`. A signature in flight (an algo mid-sign)
+refuses the switch with transient `mode_transition_busy`: that work finishes under the
+resident alone and the bar is not set. `park` and `resume` skip a holder the switch
+detached (`Holders::detached_sockets`), so a DELEGATED device can never take signing on
+the COSIGNED account; a detached socket that holds again (a COSIGNED rejoin with its own
+proof) is an ordinary holder and parks normally, and its one close consumes the entry.
+The joiner's own other DELEGATED labels are detached too, and a label detached from a
+socket that keeps another alias loses `holds_label` (`Holders::detached_labels`). An
+AGT-79 dispose decided before the switch rechecks the mode under the accounts lock
+(`dispose_departed_delegated`): a returned account that is still held is kept. Holds
+report the locked decision (`HoldOutcome`). Every path that drops a join releases its
+hold too (`Session::drop_unconfirmed_join`, like a closed socket): a DELEGATED confirm that
+did not commit (released, or its token expired during the join) and a refused or released
+post-join hold (`commit_join_hold`). A last DELEGATED holder leaving then arms retention, or
+evicts an already stopped account, instead of pinning the key past its bound. A resume never passes the bar, even with
+`claimDelegated` (`delegated_bar_set`). From
+then on the ordinary COSIGNED lifecycle applies (60 s resume window, 15 s signature
+timeout). An account built DELEGATED (no link) is still released and rebuilt as above
+until slice 2. A proved DELEGATED join upgrades
 a supported COSIGNED resident without replacing its actor, orders or algo jobs.
 Public-key handovers locally match the candidate to the original provider's
 completed Ethereum/Stark binding or canonical Ed25519 public identity. Schnorr
@@ -698,7 +732,9 @@ Only the socket whose resume consumed the id may claim, one label at a time, and
 owner, label, venue, identity digest and `same_handover_settings` must match.
 The claim cancels retention like any admitted hold and never revives a disposed,
 replaced or retention-expired account. Every refusal is the transient
-`resume_unavailable` init error; the client falls back to the ordinary handover.
+`resume_unavailable` init error, and the client falls back to the ordinary handover,
+except on an account a Cosigned choice barred (a release or an AGT-383 in-place
+return): that refusal is the permanent `mode_released`.
 Clients send `resume` only for advertised labels, so an older box never sees it.
 
 ## DELEGATED intent clock skew

@@ -2974,6 +2974,7 @@ mod tests {
             fn capabilities(&self) -> safe_cex_engine::Capabilities {
                 safe_cex_engine::Capabilities::BASE
             }
+            #[cfg(feature = "algos")]
             fn order_minimum(
                 &self,
                 market: &safe_cex_engine::model::Market,
@@ -3204,6 +3205,7 @@ mod tests {
         fn capabilities(&self) -> safe_cex_engine::Capabilities {
             safe_cex_engine::Capabilities::BASE
         }
+        #[cfg(feature = "algos")]
         fn order_minimum(
             &self,
             market: &safe_cex_engine::model::Market,
@@ -3295,6 +3297,7 @@ mod tests {
             fn capabilities(&self) -> safe_cex_engine::Capabilities {
                 safe_cex_engine::Capabilities::BASE
             }
+            #[cfg(feature = "algos")]
             fn order_minimum(
                 &self,
                 market: &safe_cex_engine::model::Market,

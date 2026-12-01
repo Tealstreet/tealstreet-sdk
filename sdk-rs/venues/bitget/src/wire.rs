@@ -64,6 +64,10 @@ pub struct Contract<'a> {
     #[serde(default, rename = "minTradeUSDT")]
     pub min_trade_usdt: Number,
     #[serde(default)]
+    pub buy_limit_price_ratio: Number,
+    #[serde(default)]
+    pub sell_limit_price_ratio: Number,
+    #[serde(default)]
     pub max_order_qty: Number,
     #[serde(default)]
     pub max_market_order_qty: Number,

@@ -554,12 +554,14 @@ impl Session {
                         self.out.retire_account(&completed.account_name);
                     }
                     out = out.account(&completed.account_name);
-                    account.hold_registration(
-                        self.socket,
-                        out.outbox(),
-                        self.identity.token.clone(),
+                    if !self.commit_join_hold(
+                        &account,
+                        &out,
                         &completed.account_name,
-                    );
+                        requested_mode,
+                    ) {
+                        return Ok(());
+                    }
                     if let Some(joined) = self.joined.get_mut(&completed.account_name)
                         && Arc::ptr_eq(&joined.account, &account)
                     {
@@ -585,7 +587,7 @@ impl Session {
                             .await;
                     }
                     if self.joined.contains_key(&completed.account_name) {
-                        self.joined[&completed.account_name]
+                        let confirmed = self.joined[&completed.account_name]
                             .account
                             .confirm_signing_mode(
                                 self.socket,
@@ -594,6 +596,11 @@ impl Session {
                                 out.outbox(),
                                 out.instance_id(),
                             );
+                        if !confirmed && requested_mode == envelope::AccountSigningMode::Delegated {
+                            let account = self.joined[&completed.account_name].account.clone();
+                            self.drop_unconfirmed_join(&completed.account_name, &account);
+                            return Ok(());
+                        }
                         if self.joined[&completed.account_name]
                             .account
                             .delegated()
@@ -989,6 +996,11 @@ impl Session {
         let _ = out.send(text);
     }
 
+    #[cfg(test)]
+    pub(crate) fn out_for_test(&self, name: &str) -> Out {
+        self.out.account(name)
+    }
+
     fn account_out(&self, name: &str) -> Out {
         self.joined
             .get(name)
@@ -1182,8 +1194,13 @@ impl Session {
                 self.socket
             ));
             self.drop_early(&name, "delegated resume unavailable");
+            // A Cosigned choice (release or in-place return) barred it: say so, not "retry".
             out.account(&name)
-                .send(envelope::init_resume_unavailable(&name));
+                .send(if self.registry.delegated_bar_set(self.user(), &init) {
+                    envelope::delegated_released(&name)
+                } else {
+                    envelope::init_resume_unavailable(&name)
+                });
             return;
         };
         Log::info(&format!(
@@ -1197,7 +1214,11 @@ impl Session {
             return;
         };
         let account = joined.account.clone();
-        account.confirm_signing_mode(self.socket, &name, mode, out.outbox(), out.instance_id());
+        if !account.confirm_signing_mode(self.socket, &name, mode, out.outbox(), out.instance_id())
+        {
+            self.drop_unconfirmed_join(&name, &account);
+            return;
+        }
         self.registry.interruptions.delegated_status(
             self.user(),
             &name,
@@ -1692,6 +1713,7 @@ impl Session {
                     out.outbox(),
                     self.identity.token.clone(),
                     &init.account_name,
+                    requested_mode,
                 );
             } else {
                 account.update_reply_outbox(self.socket, out.outbox(), &init.account_name);
@@ -1950,6 +1972,56 @@ impl Session {
         Self::leave_engine(joined);
         self.registry
             .release_label(&account, self.socket, &label, disposal);
+    }
+
+    /// A DELEGATED join whose confirmation did not commit (an in-place return released it,
+    /// or its token expired during the join) leaves no key status, replay, join or hold.
+    /// Released like a closed socket: a last DELEGATED holder arms retention (AGT-383).
+    fn drop_unconfirmed_join(&mut self, name: &str, account: &Arc<Account>) {
+        if self
+            .joined
+            .get(name)
+            .is_some_and(|joined| Arc::ptr_eq(&joined.account, account))
+            && let Some(joined) = self.joined.remove(name)
+        {
+            Self::leave_engine(joined);
+        }
+        self.registry
+            .release_label(account, self.socket, name, Disposal::SocketClosed);
+    }
+
+    /// The session's own hold after a verified join (obtain already held for the probe's
+    /// output). False when refused: the refusal is sent, and obtain's hold is released with
+    /// the join, so a refused or released DELEGATED join never pins the account (AGT-383).
+    pub(crate) fn commit_join_hold(
+        &mut self,
+        account: &Arc<Account>,
+        out: &Out,
+        name: &str,
+        requested_mode: envelope::AccountSigningMode,
+    ) -> bool {
+        let refusal = match account.hold_registration(
+            self.socket,
+            out.outbox(),
+            self.identity.token.clone(),
+            name,
+            requested_mode,
+        ) {
+            crate::accounts::HoldOutcome::Held => return true,
+            // An in-place return to COSIGNED (AGT-383) landed after the join.
+            crate::accounts::HoldOutcome::Released => {
+                self.drop_early(name, "delegated registration was released");
+                envelope::delegated_released(name)
+            }
+            // The DELEGATED account stopped or lost its key after the join.
+            crate::accounts::HoldOutcome::Refused => {
+                self.drop_early(name, "account stopped");
+                envelope::error(Some(name), "account stopped")
+            }
+        };
+        self.drop_unconfirmed_join(name, account);
+        out.send(refusal);
+        false
     }
 
     fn leave_engine(joined: Joined) {

@@ -188,6 +188,12 @@ fn rolling_order_retention_marker_owns_its_result_before_done_at_error_only_leve
         [("command", safe_cex_engine::Value::Num(1.0))]
     );
     assert_eq!(event.fields[1].0, "reason");
+    assert!(
+        matches!(
+            &event.fields[1].1,
+            safe_cex_engine::Value::StaticStr("retentionLimit")
+        ) || matches!(&event.fields[1].1, safe_cex_engine::Value::Str(r) if r == "retentionLimit")
+    );
     assert!(event.message.contains("rolling retention limit"));
     let (done_index, result) = actions
         .iter()
@@ -209,6 +215,101 @@ fn rolling_order_retention_marker_owns_its_result_before_done_at_error_only_leve
         Action::Http(_) | Action::Notice(Notice::CommandFailed { .. })
     )));
 }
+// TEALSTREET-NEXT-EKE: a full page whose oldest update predates the window start
+// covers that window, so it is complete, never a retention or coverage marker.
+#[test]
+fn full_order_page_reaching_past_the_window_start_is_complete() {
+    let (mut e, _) = ready("disabled");
+    query(
+        &mut e,
+        Query::OrderHistory {
+            symbol: None,
+            from_ms: Some(3000.0),
+            to_ms: Some(5000.0),
+            limit: None,
+        },
+    );
+    let request = read(&mut e);
+    assert_eq!(kind(&request), "historicalOrders");
+    let rows: Vec<_> = (1..=2000)
+        .map(|id| {
+            let at = 1000 + id * 2;
+            format!(r#"{{"order":{{"coin":"BTC","oid":{id},"side":"B","limitPx":"90","origSz":"2","sz":"0","orderType":"Limit","timestamp":{at}}},"status":"filled","statusTimestamp":{at}}}"#)
+        })
+        .collect();
+    reply(&mut e, &request, 200, &format!("[{}]", rows.join(",")));
+    let actions: Vec<_> = prepared_now(&mut e).into_iter().collect();
+    assert!(!actions.iter().any(|action| matches!(
+        action,
+        Action::Notice(Notice::Event(event)) if event.code == safe_cex_engine::log::code::HISTORY_INCOMPLETE
+    )));
+    let result = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandDone { command: 1, result }) => Some(result),
+            _ => None,
+        })
+        .expect("covered history completes");
+    let rows: Vec<Value> = serde_json::from_str(result).unwrap();
+    // Created at 3000..=5000 inclusive: ids 1000..=2000.
+    assert_eq!(rows.len(), 1001);
+}
+
+/// A full page's reach is judged from its oldest update; one that is unknown or only
+/// ties the window start cannot prove coverage (TEALSTREET-NEXT-EKE review).
+fn full_order_page_marker(
+    from: f64,
+    oldest: u64,
+    undated_status: bool,
+    undated_order: bool,
+) -> bool {
+    let (mut e, _) = ready("disabled");
+    query(
+        &mut e,
+        Query::OrderHistory {
+            symbol: None,
+            from_ms: Some(from),
+            to_ms: Some(9000.0),
+            limit: None,
+        },
+    );
+    let request = read(&mut e);
+    let rows: Vec<_> = (0..2000u64)
+        .map(|i| {
+            let id = i + 1;
+            let at = oldest + i;
+            let created = if undated_order && i == 1000 { 0 } else { at };
+            let status = if undated_status && i == 1000 {
+                String::new()
+            } else {
+                format!(r#","statusTimestamp":{at}"#)
+            };
+            format!(r#"{{"order":{{"coin":"BTC","oid":{id},"side":"B","limitPx":"90","origSz":"2","sz":"0","orderType":"Limit","timestamp":{created}}},"status":"filled"{status}}}"#)
+        })
+        .collect();
+    reply(&mut e, &request, 200, &format!("[{}]", rows.join(",")));
+    prepared_now(&mut e).into_iter().any(|action| matches!(
+        action,
+        Action::Notice(Notice::Event(event)) if event.code == safe_cex_engine::log::code::HISTORY_INCOMPLETE
+    ))
+}
+
+#[test]
+fn full_order_page_with_an_undated_row_is_never_proven_complete() {
+    // The page reaches only 5001; a missing status time must not read as 0.
+    assert!(full_order_page_marker(3000.0, 5001, true, false));
+    // Creation time stands in for a missing status time.
+    assert!(!full_order_page_marker(3000.0, 1000, true, false));
+    // With neither time, the reach is unknown.
+    assert!(full_order_page_marker(3000.0, 1000, true, true));
+}
+
+#[test]
+fn full_order_page_ending_exactly_at_the_window_start_keeps_the_marker() {
+    assert!(full_order_page_marker(3000.0, 3000, false, false));
+    assert!(!full_order_page_marker(3000.0, 2999, false, false));
+}
+
 #[test]
 fn income_splits_fill_pnl_and_rebate_and_reads_nested_funding() {
     let (mut e, _) = ready("disabled");
