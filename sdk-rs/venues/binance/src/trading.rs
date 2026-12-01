@@ -316,6 +316,8 @@ struct Amendment {
     /// A trailing stop's native parameters, captured before the cancel: what its put-back
     /// restores, whatever a later snapshot says.
     trailing: Option<NativeTrailing>,
+    /// The band and reference that approved a limit's price, held to the final wire tick.
+    band: Option<(PriceBand, f64)>,
 }
 
 #[derive(Clone)]
@@ -371,6 +373,23 @@ pub struct PriceBand {
 }
 
 impl PriceBand {
+    /// `price` on `tick`, moved to the furthest tick inside the band if rounding left it.
+    fn clamp(&self, side: OrderSide, reference: f64, price: f64, tick: f64) -> f64 {
+        let (down, up) = if side == OrderSide::Buy {
+            self.buy
+        } else {
+            self.sell
+        };
+        let mut price = num::adjust(price, tick);
+        if let Some(up) = up {
+            price = price.min(inward_tick(reference, up, tick, true));
+        }
+        if let Some(down) = down {
+            price = price.max(inward_tick(reference, down, tick, false));
+        }
+        price
+    }
+
     /// Spot prefers PERCENT_PRICE_BY_SIDE, the filter Binance now publishes on every symbol.
     pub(crate) fn from_filters(filters: &[crate::wire::Filter<'_>], spot: bool) -> Option<Self> {
         let multiplier = |text: &Option<Cow<'_, str>>| {
@@ -972,6 +991,19 @@ impl BinanceFutures {
                 amendment.target_total - filled
             };
             self.trading.amended_position_side = amendment.position_side;
+            // A tick-size refresh since the check re-rounds the price; keep it in the band.
+            if let (Some((band, reference)), Some(price), Some(market)) = (
+                amendment.band,
+                amendment.replacement.price,
+                cx.store.market(&amendment.replacement.symbol),
+            ) {
+                amendment.replacement.price = Some(band.clamp(
+                    amendment.replacement.side,
+                    reference,
+                    price,
+                    market.precision.price,
+                ));
+            }
             let plan = self.plan_place(cx, std::slice::from_ref(&amendment.replacement));
             self.trading.amended_position_side = None;
             if let Some(job) = self.trading.jobs.get_mut(&command) {
@@ -2000,6 +2032,8 @@ impl BinanceFutures {
                 if let Some(message) = check.breach(reference, &name) {
                     job.stop = true;
                     job.planning_error = Some(not_sent(message));
+                } else if let Some(amendment) = job.amendment.as_mut() {
+                    amendment.band = Some((check.band, reference));
                 }
             }
             // Only a reference read can answer "none"; an unknown window can't be read.
@@ -3073,15 +3107,16 @@ impl BinanceFutures {
         let band = (order.kind == OrderType::Limit)
             .then(|| self.band_check(cx, &order, replacement.price))
             .flatten();
+        let mut approved = None;
         if let Some(check) = &band
             && !self.is_spot()
         {
             let mark = cx.store.ticker(&order.symbol).map_or(0.0, |t| t.mark);
-            if mark.is_finite()
-                && mark > 0.0
-                && let Some(message) = check.breach(mark, "the mark price")
-            {
-                return Err(message);
+            if mark.is_finite() && mark > 0.0 {
+                if let Some(message) = check.breach(mark, "the mark price") {
+                    return Err(message);
+                }
+                approved = Some((check.band, mark));
             }
         }
         // The replacement carries the price the band approved: re-rounding it after a
@@ -3124,6 +3159,7 @@ impl BinanceFutures {
             original,
             position_side: self.order_position_side(id),
             trailing,
+            band: approved,
         });
         Ok(job)
     }

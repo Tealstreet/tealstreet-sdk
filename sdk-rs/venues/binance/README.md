@@ -192,8 +192,9 @@ TypeScript reference has no such check; it cancels and lets the replacement fail
   endpoints (`-1101`). An unreadable answer, a foreign symbol, a non-positive price, a
   mismatched window or an unknown `avgPriceMins` refuses the amend NotSent: a blind
   cancel is what this check exists to prevent. The reference can still move between
-  the read and the replacement. The replacement carries the exact price the band
-  approved, so a tick-size refresh in between can't re-round it past the check.
+  the read and the replacement. The replacement carries the price the band approved
+  and the reference that approved it. If a tick-size refresh in between re-rounds it
+  past an edge, it takes the furthest tick inside the band instead (PM likewise).
 - Bands are parsed with the exchangeInfo rows and applied only when that catalogue
   publishes, so a failed refresh leaves the previous band with the previous market.
 - **No check:** an amend proceeds unchanged when the symbol has no band, or when a PM

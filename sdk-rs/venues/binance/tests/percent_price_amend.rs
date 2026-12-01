@@ -623,3 +623,59 @@ fn a_successful_catalogue_without_the_filter_withdraws_the_band() {
     amend(&mut h, 91, "maker", Some(104.0), None);
     cancels(&mut h, PM_ORDER);
 }
+
+/// Amend across a tick refresh during the reference read; the replacement's wire price.
+fn replaced_across_refresh(from: &str, to: &str, id: &str, price: f64, reference: &str) -> String {
+    let mut h = spot_with(&spot_catalogue(from, BY_SIDE, r#",{"symbol":7}"#));
+    amend(&mut h, 91, id, Some(price), None);
+    let read = h.take("/api/v3/referencePrice");
+    while !h.has_request("/api/v3/exchangeInfo") {
+        h.advance(1_000.0);
+    }
+    h.respond(
+        "/api/v3/exchangeInfo",
+        200,
+        &spot_catalogue(to, BY_SIDE, ""),
+    );
+    h.reply(read.id, 200, "", &self::reference(reference));
+    let cancel = h.take(SPOT_ORDER);
+    assert_eq!(cancel.method, Method::Delete);
+    let (native, client) = if id == "maker" {
+        (12, "maker")
+    } else {
+        (13, "taker")
+    };
+    h.reply(
+        cancel.id,
+        200,
+        "",
+        &format!(r#"{{"symbol":"BTCUSDT","orderId":{native},"clientOrderId":"cancel-request","origClientOrderId":"{client}","origQty":"7","executedQty":"0","status":"CANCELED"}}"#),
+    );
+    let replacement = h.take(SPOT_ORDER);
+    assert_eq!(replacement.method, Method::Post);
+    replacement
+        .url
+        .split(['?', '&'])
+        .find_map(|field| field.strip_prefix("price="))
+        .expect("a priced replacement")
+        .to_owned()
+}
+
+#[test]
+fn a_coarser_tick_refresh_keeps_the_replacement_inside_the_band() {
+    // 10000.05 × 1.2 = 12000.06 and × 0.8 = 8000.04: on a 0.1 tick, 12000.1 and 8000
+    // would each cross the edge; the replacement takes the furthest tick inside instead.
+    assert_eq!(
+        replaced_across_refresh("0.01", "0.1", "maker", 12000.06, r#""10000.05""#),
+        "12000"
+    );
+    assert_eq!(
+        replaced_across_refresh("0.01", "0.1", "taker", 8000.04, r#""10000.05""#),
+        "8000.1"
+    );
+    // Away from an edge the refresh only re-rounds.
+    assert_eq!(
+        replaced_across_refresh("0.01", "0.1", "maker", 11000.04, r#""10000.05""#),
+        "11000"
+    );
+}
