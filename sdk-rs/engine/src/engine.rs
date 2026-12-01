@@ -4299,6 +4299,10 @@ impl PublicFeedWatch {
     const WAIT_MS: f64 = 20_000.;
     /// Longer than any public feed's backoff, so a feed retired on purpose stays quiet.
     const STILL_TRYING_MS: f64 = 17_000.;
+    /// A silence this long is a suspension. A failing feed's own events can be 45 s apart
+    /// (Kraken's public connect timeout; 30 s backoff caps) and a hidden tab's timers run once
+    /// a minute, so anything shorter mistook a real outage for a wake and re-armed forever.
+    const SUSPENDED_MS: f64 = 120_000.;
 
     fn attempted(&mut self, socket: SocketId) {
         self.attempts.insert(socket);
@@ -4317,11 +4321,11 @@ impl PublicFeedWatch {
         if !now.is_finite() {
             return false;
         }
-        // A failing feed delivers an event well inside the wait, so a longer silence means
-        // the engine was suspended (a sleeping laptop): the feed has had no time to recover.
+        // A silence longer than any failing feed's own event spacing means the engine was
+        // suspended (a sleeping laptop): the feed has had no time to recover.
         let suspended = self
             .last_check
-            .is_some_and(|last| now - last > Self::WAIT_MS);
+            .is_some_and(|last| now - last > Self::SUSPENDED_MS);
         self.last_check = Some(now);
         if suspended && self.deadline.is_some() {
             self.deadline = Some(now + Self::WAIT_MS);
@@ -4413,6 +4417,28 @@ mod public_feed_watch_tests {
             !recovered.is_due(woke + 20_000.),
             "reconnected after waking"
         );
+    }
+
+    /// A blackholed feed's only events are its own timers. Review of #3922: when they are
+    /// further apart than the wait (Kraken's 45 s public connect timeout, a 22.5-30 s capped
+    /// backoff, a hidden tab's once-a-minute timers) each one looked like a wake.
+    #[test]
+    fn a_feed_whose_own_events_are_slower_than_the_wait_is_still_noticed() {
+        for spacing in [45_000., 25_000., 60_000.] {
+            let mut watch = PublicFeedWatch::default();
+            let mut now = 0.;
+            let mut noticed = false;
+            for socket in 1..=10 {
+                watch.attempted(SocketId(socket));
+                noticed |= watch.is_due(now);
+                now += spacing;
+                noticed |= watch.is_due(now);
+                now += 10.;
+                watch.closed(SocketId(socket));
+                noticed |= watch.is_due(now);
+            }
+            assert!(noticed, "events {spacing} ms apart were never noticed");
+        }
     }
 }
 
