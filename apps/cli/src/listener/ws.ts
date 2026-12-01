@@ -229,7 +229,10 @@ export function buildWebSocketHandler({
             ws.close(4001, 'persist-failed');
             return;
           }
-          if (!welcomeTrusted(ws, listenerId, parsed.challenge)) return;
+          if (!welcomeTrusted(ws, listenerId, parsed.challenge)) {
+            adapter.printError(`Approved client ${parsed.clientId.slice(0, 8)}… but could not welcome it; see the log.`);
+            return;
+          }
           onTrusted(ws);
           adapter.printSuccess(`Approved client ${parsed.clientId.slice(0, 8)}…`);
           return;

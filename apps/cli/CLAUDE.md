@@ -254,7 +254,7 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
   commands (vars + aliases + reserved `binds`).
 - `listener.json` — Persistent `listenerId` UUID (web clients pin it; webhook claims route by it)
 - `pairing.json` — Owner-only `pairingSecret` the startup checkin registers; `welcome` answers a browser's challenge with an HMAC under it, never the secret itself. One readable by others that cannot be chmodded is replaced, never registered; state files are written through a fresh exclusive temp file
-- `trusted-clients.json` — Approved web `clientId` → `{label, origin, approvedAt}`
+- `trusted-clients.json` — Approved web `clientId` → `{label, origin, approvedAt, paired}`. An entry without `paired` predates pairing and is approved once more before it is trusted (`isTrusted`)
 - `hooks.json` — Webhook registry (id + secret + command). **Contains shared secrets.**
 - `scripts/` — User-authored custom scripts (one `.ts` file per script) plus three seeded files: `tsconfig.json` (only-if-missing), `types.d.ts` (regenerated on every CLI launch so ambient types stay in sync with the running binary's script-API surface — content comes from `@tealstreet/script-authoring`'s `script-types-bundle.ts`, see Phase 6 gotcha below), `hello.ts` (only-if-missing example). Loaded via dynamic `import()` by `src/scripts-store.ts`; the directory IS the registry (no JSON manifest). Invoked via the `script:<name>` REPL prefix — see SPEC §6.1 + `apps/documentation/cli/reference/commands.md#scripts`. REPL `script reload` re-scans. Phase 5's dispatcher arm in `repl.ts:runStep` awaits `awaitScriptsLoaded()` so a cold-REPL `script:foo` doesn't race the fire-and-forget initial load.
 - `cli.log` — User-scoped log file (appended on startup)

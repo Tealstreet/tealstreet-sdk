@@ -76,3 +76,16 @@ it.skipIf(process.platform === 'win32')('never writes the pairing secret through
   (await import('./state')).getPairingSecret();
   expect(mode('pairing.json')).toBe(0o600);
 });
+
+// NX #10710 review: an entry from before pairing may sit in a copy another user could read,
+// so that client is prompted once more; approving it again records it as paired.
+it('asks a pre-pairing trusted client to approve once more', async () => {
+  const legacy = { clientId: 'browser', label: 'Old tab', origin: 'https://v3.tealstreet.io', approvedAt: 1 };
+  writeFileSync(join(dir, 'trusted-clients.json'), JSON.stringify({ clients: [legacy] }), { mode: 0o600 });
+  const state = await import('./state');
+  expect(state.isTrusted('browser')).toBeUndefined();
+  expect(state.loadTrustedClients().clients).toHaveLength(1);
+  state.addTrustedClient({ clientId: 'browser', label: 'Old tab', origin: 'https://v3.tealstreet.io' });
+  expect(state.isTrusted('browser')).toMatchObject({ clientId: 'browser', paired: true });
+  expect(state.loadTrustedClients().clients).toHaveLength(1);
+});

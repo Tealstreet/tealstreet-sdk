@@ -78,11 +78,17 @@ close codes — is documented in
 | `label`      | Optional human string from the `hello` frame. Shown in the approval prompt. |
 | `origin`     | The browser-supplied origin header at connect time.                         |
 | `approvedAt` | Unix ms timestamp of the operator approval.                                 |
+| `paired`     | `true` once approved by a CLI that answers the pairing challenge.           |
 
 Keep the file private (the CLI writes it owner-only, 0600): a trusted
 `clientId` is welcomed without a prompt and receives whatever the CLI sends a
 trusted client. Losing it just forces every client through the approval
 prompt again.
+
+An entry without `paired` was approved before pairing existed, and an older
+CLI may have left a copy of it readable by other users. That client is asked
+to approve once more on its next connect; approving it again marks it
+`paired`. `clients list` shows such entries as "asks again on next connect".
 
 ---
 
