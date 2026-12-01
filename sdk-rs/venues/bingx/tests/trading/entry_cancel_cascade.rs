@@ -670,3 +670,39 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
     ));
     assert!(h.done[0].is_ok(), "{:?}", h.done);
 }
+
+/// Codex FINDINGS on 5b53ef53: a stored link in another case is still the
+/// entry's link, so its cancel cascades (BingX lower-cases client IDs).
+#[test]
+fn a_re_cased_stored_link_still_cascades() {
+    let mut h = harness(vec![Order {
+        client_order_id: Some(format!("{STEM}eb").to_ascii_uppercase()),
+        ..order()
+    }]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+    assert!(
+        url(&h).contains(&format!("clientOrderId={STEM}s")),
+        "{}",
+        url(&h)
+    );
+}
+
+/// CodeRabbit on 5b53ef53: a symbol-wide cancel takes every order on the symbol,
+/// legs included, so it never reports a linked entry's legs as possibly open.
+#[test]
+fn a_symbol_wide_cancel_never_reports_missed_legs() {
+    for client in [None, Some(format!("{STEM}eb"))] {
+        let mut h = harness(vec![Order {
+            client_order_id: client,
+            ..order()
+        }]);
+        h.command(Command::CancelSymbolOrders {
+            command: 1,
+            symbol: "BTCUSDT".into(),
+        });
+        h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+        assert!(h.requests.is_empty());
+        assert!(h.done[0].is_ok(), "{:?}", h.done);
+    }
+}

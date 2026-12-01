@@ -99,11 +99,17 @@ impl Links {
             .map(|(_, client)| client.as_str())
     }
 }
-fn linked_entry<'a>(order: &'a Order, links: &'a Links) -> Option<(&'a str, &'static [OrderType])> {
+/// Case is folded, as for reply rows: BingX lower-cases client IDs, so a
+/// re-cased stored link is still this entry's link.
+fn linked_entry(order: &Order, links: &Links) -> Option<(String, &'static [OrderType])> {
     if !matches!(order.kind, OrderType::Limit | OrderType::Market) || order.filled != 0.0 {
         return None;
     }
-    entry_link(order.client_order_id.as_deref()).or_else(|| entry_link(links.get(&order.id)))
+    [order.client_order_id.as_deref(), links.get(&order.id)]
+        .into_iter()
+        .flatten()
+        .map(|id| id.trim().to_ascii_lowercase())
+        .find_map(|id| entry_link(Some(&id)).map(|(stem, legs)| (stem.to_owned(), legs)))
 }
 /// Unfilled entries whose client ID the store never knew, decided at admission
 /// so a snapshot dropping the row mid-cancel can't hide one.

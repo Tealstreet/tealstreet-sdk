@@ -1414,6 +1414,10 @@ impl Trading {
             },
             Ok(_),
         ) = (&request.call, &result)
+            // A symbol-wide cancel takes the legs with it; a protective edit's
+            // cancel is not an entry cancel.
+            && request.path == ORDER
+            && run.job.guard.is_none()
             && let Some(note) = cascade::missed_link(
                 cx.store,
                 &self.links,
