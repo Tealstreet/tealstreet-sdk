@@ -9,6 +9,8 @@ vi.mock('../logger', () => ({
   originalConsoleLog: vi.fn(),
   originalConsoleWarn: vi.fn(),
   originalConsoleError: vi.fn(),
+  writeAbovePrompt: (write: () => void) => write(),
+  isStdoutReservedForJson: () => false,
 }));
 beforeEach(() => {
   vi.resetModules();
@@ -148,4 +150,22 @@ it('closes, never trusts, a known client it cannot welcome', async () => {
   expect(ws.data.trusted).toBe(false);
   expect(frames).toEqual([]);
   expect(ws.close).toHaveBeenCalledWith(4001, 'welcome-failed');
+});
+
+// A pre-pairing trusted entry is not welcomed on its own: the operator approves it again.
+it('prompts again for a client trusted before pairing', async () => {
+  const f = await fixture();
+  const { writeFileSync } = await import('node:fs');
+  const { getStoragePath } = await import('../storage-context');
+  const legacy = { clientId: 'browser', label: 'Old tab', origin: 'https://v3.tealstreet.io', approvedAt: 1 };
+  writeFileSync(getStoragePath('trusted-clients.json'), JSON.stringify({ clients: [legacy] }), { mode: 0o600 });
+  approval.mockResolvedValue(true);
+  const handler = f.buildWebSocketHandler(f.options());
+  const { ws, frames } = socket();
+  handler.open?.(ws);
+  await handler.message?.(ws, JSON.stringify({ t: 'hello', clientId: 'browser' }));
+  expect(approval).toHaveBeenCalledTimes(1);
+  expect(ws.data.trusted).toBe(true);
+  expect(frames.some((frame) => (frame as { t?: string }).t === 'welcome')).toBe(true);
+  expect(f.state.isTrusted('browser')).toMatchObject({ paired: true });
 });

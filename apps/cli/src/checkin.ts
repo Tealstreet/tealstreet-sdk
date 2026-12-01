@@ -11,7 +11,8 @@ const ALLOWED_PLATFORMS = new Set(['darwin', 'win32', 'linux']);
 export type CheckinOutcome =
   | { kind: 'ok' }
   | { kind: 'not-logged-in' }
-  | { kind: 'rejected-login' }
+  | { kind: 'rejected-login'; status: 401 | 403 }
+  | { kind: 'too-many-installs' }
   | { kind: 'unsupported-platform'; platform: string }
   | { kind: 'failed'; reason: string };
 
@@ -30,10 +31,11 @@ let outcome: Promise<CheckinOutcome> | null = null;
  * check-in is written. When it fails, first-time sync is impossible from
  * every browser, and for months that failure was silent (TEAL-54).
  *
- * It also registers this CLI's pairing secret (`listener/state.ts`). A browser
- * pairs for the first time only with a listener whose answer to its challenge
- * the server verifies against that secret, registered under the user's login,
- * so another local process bound to the port cannot receive their keys.
+ * It also registers this CLI's pairing secret (`listener/state.ts`), which only
+ * a token from the CLI's own `login` may do. A browser pairs for the first time
+ * only with a listener whose answer to its challenge the server verifies
+ * against a secret registered under the user's login, so another local process
+ * bound to the port cannot receive their keys.
  *
  * At most one check-in per CLI invocation (module-level latch).
  */
@@ -66,8 +68,12 @@ async function postCheckin(): Promise<CheckinOutcome> {
       body: JSON.stringify({ platform, pairingSecret }),
     });
     if (response.ok) return { kind: 'ok' };
-    // A restart sends the same expired token again; only a fresh `login` helps.
-    if (response.status === 401) return { kind: 'rejected-login' };
+    // A restart sends the same token again; only a fresh `login` helps. 401: it
+    // expired. 403: it was not minted by the CLI login, so it may not register
+    // a pairing secret (a login from before pairing existed).
+    if (response.status === 401 || response.status === 403) return { kind: 'rejected-login', status: response.status };
+    // The server pairs at most ten installs per platform seen in 30 days.
+    if (response.status === 409) return { kind: 'too-many-installs' };
     return { kind: 'failed', reason: `HTTP ${response.status}` };
   } catch (err) {
     return { kind: 'failed', reason: err instanceof Error ? err.message : String(err) };
@@ -86,7 +92,9 @@ export function describeCheckinProblem(result: CheckinOutcome, displayName: stri
     case 'not-logged-in':
       return `listener: not logged in. ${consequence}. Run \`login\` with the same account you use in ${displayName}, then restart the CLI.`;
     case 'rejected-login':
-      return `listener: ${displayName} rejected this CLI's login (HTTP 401). ${consequence}. Run \`login\` again, then restart the CLI.`;
+      return `listener: ${displayName} rejected this CLI's login (HTTP ${result.status}). ${consequence}. Run \`login\` again, then restart the CLI.`;
+    case 'too-many-installs':
+      return `listener: ${displayName} already pairs the most CLI installs it allows on this platform in 30 days (HTTP 409). ${consequence}. Use an install that has paired before, or wait for an unused one to expire.`;
     case 'unsupported-platform':
       return `listener: account sync from ${displayName} is not available on ${result.platform}. Add accounts here with \`account add\`.`;
     case 'failed':

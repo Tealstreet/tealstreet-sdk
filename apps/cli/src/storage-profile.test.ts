@@ -45,7 +45,7 @@ function sharedFiles(directory = root) {
   writeFileSync(
     join(directory, 'trusted-clients.json'),
     JSON.stringify({
-      clients: [{ clientId: 'A-browser', label: 'A', origin: 'https://v3.tealstreet.io', approvedAt: 1 }],
+      clients: [{ clientId: 'A-browser', label: 'A', origin: 'https://v3.tealstreet.io', approvedAt: 1, paired: true }],
     }),
   );
   writeFileSync(join(directory, 'vars.json'), JSON.stringify({ 'A-private': 'synthetic' }));

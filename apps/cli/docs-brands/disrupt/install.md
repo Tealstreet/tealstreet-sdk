@@ -132,7 +132,7 @@ From your shell, or as `login` inside the REPL:
 disrupt login
 ```
 
-Your browser opens, you sign in, the CLI prints `Logged in as <email>`,
+Your browser opens, you sign in and click **Sign in the CLI**, the CLI prints `Successfully logged in as <email>`,
 and writes the token to `~/.disrupt/config.json`. `disrupt logout` clears it, and
 `disrupt whoami` (alias `auth`) shows the current user.
 

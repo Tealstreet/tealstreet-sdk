@@ -40,12 +40,13 @@ client — it will trigger another approval prompt at the REPL.
 1. Web tab opens `ws://127.0.0.1:53219/ws` and sends
    `{ t: 'hello', clientId, label? }`.
 2. CLI looks `clientId` up in `~/.tealstreet/trusted-clients.json`.
-3. **Match found:** handshake continues, CLI replies `welcome`.
-4. **No match:** the REPL prints a prompt with the `label`, `origin`, and
-   first few chars of `clientId`, then blocks for operator input.
-5. **Approve:** the client is appended to `trusted-clients.json` and the
-   handshake completes. Subsequent connections from the same tab are
-   silent.
+3. **Paired match found:** handshake continues, CLI replies `welcome`.
+4. **No match, or an entry from before pairing:** the REPL prints a prompt
+   with the `label`, `origin`, and first few chars of `clientId`, then
+   blocks for operator input.
+5. **Approve:** the client is written to `trusted-clients.json` as
+   `paired` (replacing any earlier entry for it) and the handshake
+   completes. Subsequent connections from the same tab are silent.
 6. **Deny:** CLI replies `{ t: 'rejected' }` and closes the socket with
    code **4001**. Nothing is persisted.
 
@@ -66,7 +67,8 @@ close codes — is documented in
       "clientId": "4f3a1c8e-…",
       "label": "Work laptop — Chrome",
       "origin": "https://app.tealstreet.io",
-      "approvedAt": 1716045000000
+      "approvedAt": 1716045000000,
+      "paired": true
     }
   ]
 }
@@ -78,11 +80,17 @@ close codes — is documented in
 | `label`      | Optional human string from the `hello` frame. Shown in the approval prompt. |
 | `origin`     | The browser-supplied origin header at connect time.                         |
 | `approvedAt` | Unix ms timestamp of the operator approval.                                 |
+| `paired`     | `true` once approved by a CLI that answers the pairing challenge.           |
 
 Keep the file private (the CLI writes it owner-only, 0600): a trusted
 `clientId` is welcomed without a prompt and receives whatever the CLI sends a
 trusted client. Losing it just forces every client through the approval
 prompt again.
+
+An entry without `paired` was approved before pairing existed, and an older
+CLI may have left a copy of it readable by other users. That client is asked
+to approve once more on its next connect; approving it again marks it
+`paired`. `clients list` shows such entries as "asks again on next connect".
 
 ---
 

@@ -15,6 +15,12 @@ export interface TrustedClient {
   label: string;
   origin: string;
   approvedAt: number;
+  /**
+   * Approved by a CLI that answers the pairing challenge. An entry without it
+   * predates pairing (and may sit in a copy another user could read), so the
+   * client is prompted once more before it is trusted again.
+   */
+  paired?: true;
 }
 
 interface TrustedFile {
@@ -33,9 +39,9 @@ function atomicWrite(path: string, contents: string): void {
   // A fresh name created exclusively, so its owner-only mode always applies: an
   // existing file (a leftover with a reused pid) would keep its own mode.
   const tmp = `${path}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
-  // Owner-only: the listener id is what a browser's first pairing trusts.
-  writeFileSync(tmp, contents, { mode: 0o600, flag: 'wx' });
   try {
+    // Owner-only: these files hold the pairing secret and the trusted clients.
+    writeFileSync(tmp, contents, { mode: 0o600, flag: 'wx' });
     renameSync(tmp, path);
   } catch (err) {
     try {
@@ -126,7 +132,8 @@ export function loadTrustedClients(): TrustedFile {
         isValidClientId(client.clientId) &&
         typeof client.label === 'string' &&
         typeof client.origin === 'string' &&
-        typeof client.approvedAt === 'number',
+        typeof client.approvedAt === 'number' &&
+        (client.paired === undefined || client.paired === true),
     );
     return { clients };
   } catch {
@@ -142,8 +149,9 @@ function isValidClientId(id: unknown): id is string {
   return typeof id === 'string' && id.length > 0 && id.length <= CLIENT_ID_MAX;
 }
 
+/** A paired entry for this client; a pre-pairing one is approved again first. */
 export function isTrusted(clientId: string): TrustedClient | undefined {
-  return loadTrustedClients().clients.find((c) => c.clientId === clientId);
+  return loadTrustedClients().clients.find((c) => c.clientId === clientId && c.paired === true);
 }
 
 export function addTrustedClient(entry: { clientId: string; label: string; origin: string }): void {
@@ -157,6 +165,7 @@ export function addTrustedClient(entry: { clientId: string; label: string; origi
     label: entry.label.slice(0, 200),
     origin: entry.origin,
     approvedAt: Date.now(),
+    paired: true,
   };
   if (existing >= 0) {
     state.clients[existing] = record;
