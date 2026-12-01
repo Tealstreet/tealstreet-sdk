@@ -262,3 +262,23 @@ fn an_accepted_replace_moves_the_stored_price() {
     assert_eq!(stored.price, 67900.);
     assert_eq!(stored.status, OrderStatus::Open);
 }
+
+/// Review on #3954 at 0ec65ff4: PendingReplace is accepted, not applied, so an order
+/// a fill closed before the answer keeps the price it filled at.
+#[test]
+fn an_accepted_replace_leaves_a_closed_order_at_its_fill_price() {
+    let mut e = engine();
+    plain(&mut e);
+    let old = e.store().order("old").unwrap().price;
+    let a = amend(&mut e, Some(67900.), None);
+    let w = writes(&a);
+    e.store_mut().update_order("old", |order| {
+        order.status = OrderStatus::Closed;
+        order.filled = order.amount;
+        order.remaining = 0.0;
+    });
+    respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let stored = e.store().order("old").unwrap();
+    assert_eq!(stored.status, OrderStatus::Closed);
+    assert_eq!(stored.price, old);
+}

@@ -2734,9 +2734,14 @@ impl PhemexPerpetuals {
                     }
                     // The proven ack carries the new price. A REST read keeps a stored row
                     // as it is, so only this write or a later Replace/ReAdded frame moves it.
+                    // PendingReplace is not applied yet: a fill frame that closed the order
+                    // first keeps the price it filled at.
                     known_effects = true;
-                    cx.store
-                        .update_order(&before.id, |order| order.price = *price);
+                    cx.store.update_order(&before.id, |order| {
+                        if order.status == OrderStatus::Open {
+                            order.price = *price;
+                        }
+                    });
                     cx.store.invalidate_order_snapshots();
                 }
                 // Documented `"data":0`: a bare number that names no order.
