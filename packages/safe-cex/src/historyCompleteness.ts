@@ -37,7 +37,7 @@ const failureOf = (value: object, field: 'failure' | 'historyFailure', reason: s
 };
 
 /** Read the host's explicit array marker before mapping or serializing its rows. */
-export const historyCompletenessOf = (rows: unknown): HistoryCompleteness | undefined => {
+export const historyCompletenessOfRenamedForProof = (rows: unknown): HistoryCompleteness | undefined => {
   if (
     !Array.isArray(rows) ||
     !Object.prototype.hasOwnProperty.call(rows, 'incomplete') ||
