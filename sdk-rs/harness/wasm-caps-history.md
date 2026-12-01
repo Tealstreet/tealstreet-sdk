@@ -2509,3 +2509,17 @@ post-only refusal and is covered by the reserve.
 | --- | ---: | ---: | ---: |
 | hyperliquid | 2519353 | 2516992 | 2530304 |
 | combined | 18275160 | 18271232 | 18285568 |
+
+## 2026-12-01 — #3923 Hyperliquid client-ID hold raises the combined cap
+
+#3923 holds a Hyperliquid caller client ID from send until a terminal frame, a
+proven refusal or the record's expiry (TEAL-48). At PR head `1843d613`, Rust SDK
+run 46558650430 fails `replay combined consumers` (job 142341138735):
+`combined wasm 18286479 exceeds 18285568 bytes`. `wasm family (hyperliquid)`
+passed under its cap, so every family keeps its cap. An over-cap combined
+package is not uploaded, so this rule-17 raise applies the `nextWasmCap` rule
+to the logged size.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18286479 | 18285568 | 18296832 |
