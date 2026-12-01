@@ -638,6 +638,7 @@ fn unknown_amend_response_never_cancels_or_replaces() {
 #[test]
 fn rejected_amend_falls_back_but_cancel_failure_prevents_replacement() {
     let mut h = Harness::classic();
+    h.partly_fill();
     h.command(Command::AmendOrder {
         command: 1,
         id: "1".into(),
@@ -647,7 +648,7 @@ fn rejected_amend_falls_back_but_cancel_failure_prevents_replacement() {
     h.respond(
         "/modify-order",
         200,
-        r#"{"code":"40017","msg":"cannot modify","data":null}"#,
+        r#"{"code":"40922","msg":"Only work order modifications are allowed","data":null}"#,
     );
     let (request, _) = body(&mut h, "/batch-cancel-orders");
     h.reply(request,200,r#"{"code":"00000","data":{"successList":[],"failureList":[{"orderId":"1","errorMsg":"cancel failed"}]}}"#);
@@ -1359,6 +1360,7 @@ fn split_batch_and_uta_receipts_match_only_dispatched_native_ids() {
 #[test]
 fn native_amend_receipt_excludes_unused_fallback_replacement() {
     let mut h = Harness::classic();
+    h.partly_fill();
     h.command(Command::AmendOrder {
         command: 91,
         id: "1".into(),
@@ -1375,7 +1377,7 @@ fn native_amend_receipt_excludes_unused_fallback_replacement() {
     h.reply(
         request.id,
         200,
-        r#"{"code":"40017","msg":"cannot modify","data":null}"#,
+        r#"{"code":"40922","msg":"Only work order modifications are allowed","data":null}"#,
     );
     let cancel = h.take("/batch-cancel-orders");
     h.reply(cancel.id,200,r#"{"code":"00000","data":{"successList":[],"failureList":[{"orderId":"1","errorMsg":"cancel failed"}]}}"#);
@@ -1746,6 +1748,7 @@ fn a_symbol_cancel_finding_an_order_gone_succeeds() {
 #[test]
 fn a_replacement_refused_after_the_cancel_says_the_order_is_gone() {
     let mut h = Harness::classic();
+    h.partly_fill();
     h.command(Command::AmendOrder {
         command: 1,
         id: "1".into(),
@@ -1755,7 +1758,7 @@ fn a_replacement_refused_after_the_cancel_says_the_order_is_gone() {
     h.respond(
         "/modify-order",
         200,
-        r#"{"code":"40017","msg":"cannot modify","data":null}"#,
+        r#"{"code":"40922","msg":"Only work order modifications are allowed","data":null}"#,
     );
     let (request, _) = body(&mut h, "/batch-cancel-orders");
     h.reply(
@@ -1793,6 +1796,7 @@ fn an_amend_below_the_venue_minimum_value_is_refused_before_any_cancel() {
 #[test]
 fn an_amend_finding_its_order_gone_does_not_place_the_replacement() {
     let mut h = Harness::classic();
+    h.partly_fill();
     h.command(Command::AmendOrder {
         command: 1,
         id: "1".into(),
@@ -1802,7 +1806,7 @@ fn an_amend_finding_its_order_gone_does_not_place_the_replacement() {
     h.respond(
         "/modify-order",
         200,
-        r#"{"code":"40017","msg":"cannot modify","data":null}"#,
+        r#"{"code":"40922","msg":"Only work order modifications are allowed","data":null}"#,
     );
     let (request, _) = body(&mut h, "/batch-cancel-orders");
     h.reply(

@@ -363,6 +363,14 @@ export class ExchangeError extends Error {
 
 /** The engine's request-deadline text: bare on wasm, with its diagnostic suffix natively. */
 const isRequestTimeout = (message) => typeof message === 'string' && /^Request timed out(?: \(|$)/.test(message);
+/** `transportFailureMessage`'s closed text: the request never got a venue answer. */
+// Only causes where the request never got an answer. A response that failed to decode, a
+// tunnel-reported error, an unclassified throw, or a cancelled/disposed request stays an error.
+const isUnansweredTransportFailure = (message) =>
+  typeof message === 'string' && /^HTTP transport request failed \(cause: (?:disconnect|direct-fetch|timeout)\)$/.test(message);
+/** A soft-shape read's transient failure kind, if it was one: the request was never answered. */
+const transientReadKind = (message) =>
+  isRequestTimeout(message) ? 'timeout' : isUnansweredTransportFailure(message) ? 'network' : undefined;
 
 export class CommandTimeoutError extends Error {
   constructor(timeoutMs, command) {
@@ -1732,9 +1740,10 @@ export class EngineHost {
             if (typeof pending.incomplete === 'string') Object.defineProperty(result, 'incompleteReason', { value: pending.incomplete, writable: true, configurable: true });
             if (pending.historyFailure) Object.defineProperty(result, 'historyFailure', { value: pending.historyFailure, writable: true, configurable: true });
           }
-          // A soft-shape read (OKX candles) answers [] after its request failed; say so, and whether it timed out.
+          // A soft-shape read (OKX candles) answers [] after its request failed; say so, and whether it was transient.
           if (pending.firstCommandError !== undefined && Array.isArray(result)) {
-            const commandError = { message: pending.firstCommandError, ...(isRequestTimeout(pending.firstCommandError) ? { kind: 'timeout' } : {}) };
+            const kind = transientReadKind(pending.firstCommandError);
+            const commandError = { message: pending.firstCommandError, ...(kind ? { kind } : {}) };
             Object.defineProperty(result, 'commandError', { value: commandError, writable: true, configurable: true });
           }
           this.settleCommand(action.command, result);
@@ -1744,8 +1753,8 @@ export class EngineHost {
         let callbackFailure;
         try { this.commandProgress(action.command, [], true, false); }
         catch (error) { callbackFailure = error; }
-        // A request timeout was already logged as a warning; it is transient, not an error to report (E95).
-        if (action.error === undefined && pending.firstCommandError !== undefined && !isRequestTimeout(pending.firstCommandError)) {
+        // A timeout or transport failure was already logged as a warning; it is transient, not an error to report (E95, ECC).
+        if (action.error === undefined && pending.firstCommandError !== undefined && !transientReadKind(pending.firstCommandError)) {
           try { this.commandDiagnostic('error', pending.firstCommandError); }
           catch (error) { callbackFailure ??= error; }
         }

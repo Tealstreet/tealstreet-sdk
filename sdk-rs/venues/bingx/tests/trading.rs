@@ -1299,6 +1299,36 @@ fn writeplan_independent_cancels_keep_native_continuation_and_applied_targets() 
     );
 }
 
+/// BingX binds a DELETE that declares JSON from its empty body and answers 109400
+/// "does not meet the requirements" (TEALSTREET-NEXT-EK1, TEAL-34): only a body
+/// carries a Content-Type, as in BingX's reference client and the legacy TS wire.
+#[test]
+fn a_bodyless_cancel_declares_no_content_type() {
+    let content_type = |r: &HttpRequest| {
+        r.headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.clone())
+    };
+    let mut h = Harness::new(None);
+    h.engine.store_mut().set_orders(vec![order()]);
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: vec![order().id],
+    });
+    let cancel = &h.requests[0];
+    assert_eq!(cancel.method, safe_cex_engine::Method::Delete);
+    assert!(cancel.url.contains("/openApi/swap/v2/trade/order?"));
+    assert!(cancel.body.is_none());
+    assert_eq!(content_type(cancel), None, "{:?}", cancel.headers);
+
+    let mut h = Harness::new(None);
+    h.place(vec![opts()]);
+    let place = &h.requests[0];
+    assert_eq!(place.method, safe_cex_engine::Method::Post);
+    assert_eq!(content_type(place).as_deref(), Some("application/json"));
+}
+
 #[test]
 fn writeplan_independent_cancel_keeps_its_initial_proven_refusal_resend() {
     let mut second = order();

@@ -228,6 +228,33 @@ current process.
 
 ---
 
+## The web app never offers to connect to the CLI
+
+Account sync between the CLI and the web app (or the desktop app) starts
+with a **Connect to CLI?** prompt in the browser. A browser that has not
+paired before only shows it once the CLI has checked in for your account
+on that operating system. Check, in order:
+
+1. **The CLI is signed in** with the same account as the web app. At the
+   `tealstreet` prompt, a `listener: not logged in` warning means it is
+   not: run `login`, then restart the CLI.
+2. **No check-in warning at startup.** `listener: could not tell
+Tealstreet this CLI is running (…)` means the check-in failed, with
+   the reason in brackets. Restart the CLI to retry. `rejected this
+   CLI's login (HTTP 401)` means the saved login has expired: run
+   `login` again, then restart the CLI.
+3. **The CLI was started before you switch back to the tab.** The web
+   app looks again whenever the tab regains focus, or reload it.
+4. **Same computer.** The web app reaches the CLI on `127.0.0.1`, so the
+   browser and the CLI must run on one machine. Running the web app and
+   the desktop app at the same time is fine; each pairs on its own.
+
+If sync still cannot start, add the key directly with
+`tealstreet account add` (see [Getting started](../getting-started.md)).
+The full flow is in [Listener](./listener.md#web-auto-connect-gate).
+
+---
+
 ## "Did my order go through? I was in `sim`"
 
 When [simulation](../reference/safety.md#simulation) is on, no orders

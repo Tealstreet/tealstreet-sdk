@@ -3155,10 +3155,12 @@ export class RustEngineExchange extends BaseExchange {
       const unsupportedHistory =
         PRIVATE_HISTORY_OPS.has(command.op) && error instanceof ExchangeError && error.kind === 'unsupported';
       // A venue's kline rate limit is paced by the caller's history backoff (ECD): a breadcrumb, not an error.
-      const rateLimitedCandles = command.op === 'fetchCandles' && classifiedError(error)?.kind === 'rateLimited';
-      if (rateLimitedCandles) {
+      const candleKind = command.op === 'fetchCandles' ? classifiedError(error)?.kind : undefined;
+      // A market the venue does not list (another venue's id, a delisting): the chart shows no data.
+      if (candleKind === 'rateLimited' || candleKind === 'unsupported') {
         markErrorReported(error);
-        diagnosticConsole.warn('candle read rate limited', error);
+        const label = candleKind === 'rateLimited' ? 'candle read rate limited' : 'candle read unavailable';
+        diagnosticConsole.warn(label, error);
       } else if (report && !callerReports && !unsupportedHistory) this.reportCommandError(error, command.op);
       throw error;
     }
@@ -4004,8 +4006,14 @@ export class RustEngineExchange extends BaseExchange {
     try {
       const candles = await source.fetchOHLCV(opts);
       // A soft-shape venue (OKX) answers a timed-out read with []: that read was not answered.
-      if ((candles as { commandError?: { kind?: string } }).commandError?.kind === 'timeout') {
+      const unansweredKind = (candles as { commandError?: { kind?: string } }).commandError?.kind;
+      if (unansweredKind === 'timeout') {
         source.candleReadTimeouts += 1;
+        lease.failed(source, source.candleSourceBroken);
+        return candles;
+      }
+      // A network failure is not the engine wedging, but the read still went unanswered.
+      if (unansweredKind === 'network') {
         lease.failed(source, source.candleSourceBroken);
         return candles;
       }
