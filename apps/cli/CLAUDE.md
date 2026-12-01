@@ -252,7 +252,7 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
 - `aliases-sync.json` — alias changes queued for the server plus its revision cursor (`src/alias-sync.ts`, shared logic in cli-core `aliasSync`). The SERVER orders changes (`supabase/cli_aliases.sql`); never add device timestamps. Only user changes through `FilePreprocessStore`'s overrides are queued — `applyRemoteAliases` and construction-time loading must not be, or every pull echoes back as a push.
 - `cli-export.json` — Default target for the `export` / `import` REPL
   commands (vars + aliases + reserved `binds`).
-- `listener.json` — Persistent `listenerId` UUID (web clients pin this on first approval)
+- `listener.json` — Persistent `listenerId` UUID, owner-only (registered by the startup checkin; web clients pin it on first approval)
 - `trusted-clients.json` — Approved web `clientId` → `{label, origin, approvedAt}`
 - `hooks.json` — Webhook registry (id + secret + command). **Contains shared secrets.**
 - `scripts/` — User-authored custom scripts (one `.ts` file per script) plus three seeded files: `tsconfig.json` (only-if-missing), `types.d.ts` (regenerated on every CLI launch so ambient types stay in sync with the running binary's script-API surface — content comes from `@tealstreet/script-authoring`'s `script-types-bundle.ts`, see Phase 6 gotcha below), `hello.ts` (only-if-missing example). Loaded via dynamic `import()` by `src/scripts-store.ts`; the directory IS the registry (no JSON manifest). Invoked via the `script:<name>` REPL prefix — see SPEC §6.1 + `apps/documentation/cli/reference/commands.md#scripts`. REPL `script reload` re-scans. Phase 5's dispatcher arm in `repl.ts:runStep` awaits `awaitScriptsLoaded()` so a cold-REPL `script:foo` doesn't race the fire-and-forget initial load.
@@ -370,6 +370,12 @@ Contract:
   counterpart via `apps/web/src/app/api/utils/verifyProxyToken.ts`
   (NOT Auth0 `/userinfo` — the CLI's token is RS256-signed by us,
   not an Auth0 access token).
+- **The body carries `listenerId` (`listener/state.ts:getListenerId()`)
+  as well as `platform`.** The web pins a first-contact listener only when
+  its `welcome` id matches one the user's CLI registered this way, so a
+  process without the user's login cannot be paired after one click on the
+  detection modal and then receive their API secrets. That is also why
+  `listener.json` is written owner-only (0600).
 
 If you rename either side: update both `apps/cli/src/checkin.ts` and
 `apps/web/src/app/api/cli/checkin/route.ts` and

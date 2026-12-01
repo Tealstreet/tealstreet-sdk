@@ -1,5 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('./listener/state', () => ({
+  getListenerId: vi.fn(() => '0f8b3c4e-6a1d-4b2f-9e7a-5c3d2b1a0f9e'),
+}));
+
 vi.mock('./auth', () => ({
   isLoggedIn: vi.fn(),
   getProxyTokenFromConfig: vi.fn(),
@@ -65,7 +69,10 @@ describe('fireCheckin', () => {
     expect(init.method).toBe('POST');
     expect((init.headers as Record<string, string>)['authorization']).toBe('Bearer tok-abc');
     expect((init.headers as Record<string, string>)['content-type']).toBe('application/json');
-    expect(JSON.parse(init.body as string)).toEqual({ platform: 'darwin' });
+    expect(JSON.parse(init.body as string)).toEqual({
+      platform: 'darwin',
+      listenerId: '0f8b3c4e-6a1d-4b2f-9e7a-5c3d2b1a0f9e',
+    });
   });
 
   it('only fires once per process — second call is a no-op', () => {

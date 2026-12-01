@@ -29,7 +29,8 @@ function ensureDir(): void {
 function atomicWrite(path: string, contents: string): void {
   ensureDir();
   const tmp = `${path}.tmp.${process.pid}`;
-  writeFileSync(tmp, contents);
+  // Owner-only: the listener id is what a browser's first pairing trusts.
+  writeFileSync(tmp, contents, { mode: 0o600 });
   try {
     renameSync(tmp, path);
   } catch (err) {

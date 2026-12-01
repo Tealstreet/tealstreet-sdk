@@ -1,4 +1,5 @@
 import { getProxyTokenFromConfig, getTealstreetApiBaseUrl, isLoggedIn } from './auth';
+import { getListenerId } from './listener/state';
 
 const ALLOWED_PLATFORMS = new Set(['darwin', 'win32', 'linux']);
 
@@ -29,6 +30,10 @@ let outcome: Promise<CheckinOutcome> | null = null;
  * check-in is written. When it fails, first-time sync is impossible from
  * every browser, and for months that failure was silent (TEAL-54).
  *
+ * It also registers this CLI's loopback `listenerId`. A browser pairs for the
+ * first time only with a listener whose id arrived this way, under the user's
+ * login, so another local process bound to the port cannot receive their keys.
+ *
  * At most one check-in per CLI invocation (module-level latch).
  */
 export function fireCheckin(): void {
@@ -50,13 +55,14 @@ async function postCheckin(): Promise<CheckinOutcome> {
   if (!ALLOWED_PLATFORMS.has(platform)) return { kind: 'unsupported-platform', platform };
 
   try {
+    const listenerId = getListenerId();
     const response = await fetch(`${getTealstreetApiBaseUrl()}/api/cli/checkin`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
         authorization: `Bearer ${token}`,
       },
-      body: JSON.stringify({ platform }),
+      body: JSON.stringify({ platform, listenerId }),
     });
     if (response.ok) return { kind: 'ok' };
     // A restart sends the same expired token again; only a fresh `login` helps.
