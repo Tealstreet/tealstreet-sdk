@@ -113,7 +113,10 @@ pub(super) fn unidentified(cx: &Cx<'_, Pending>, links: &Links, ids: &[String]) 
             cx.store.order(id).is_some_and(|order| {
                 matches!(order.kind, OrderType::Limit | OrderType::Market)
                     && order.filled == 0.0
-                    && order.client_order_id.as_deref().is_none_or(str::is_empty)
+                    && order
+                        .client_order_id
+                        .as_deref()
+                        .is_none_or(|id| id.trim().is_empty())
                     && links.get(id).is_none()
             })
         })
@@ -278,7 +281,9 @@ impl Row {
             kind: text("type"),
             status: text("status"),
             executed_qty,
-            client_order_id: text("clientOrderId"),
+            // Blank reads as absent; case is folded so a re-cased link still reads
+            // as a link and never as a plain id that rules one out.
+            client_order_id: text("clientOrderId").trim().to_ascii_lowercase(),
             reduce_only,
         })
     }

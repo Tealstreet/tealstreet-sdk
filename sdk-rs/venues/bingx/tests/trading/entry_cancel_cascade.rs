@@ -625,6 +625,28 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
         "{}",
         failure(&h)
     );
+    // Codex FINDINGS on 774e27b8: a blank client ID is no plain ID, and a
+    // re-cased link is still a link; a blank stored ID is no known one either.
+    for (store, reply) in [
+        (None, "   ".to_owned()),
+        (None, format!("{STEM}eb").to_ascii_uppercase()),
+        (Some("  ".to_owned()), String::new()),
+    ] {
+        let mut h = harness(vec![Order {
+            client_order_id: store.clone(),
+            ..order()
+        }]);
+        cancel(&mut h, &[ENTRY]);
+        h.reply(&order_reply(
+            &entry_row("CANCELLED", "0.0000", SETTLED).replace(&format!("{STEM}eb"), &reply),
+        ));
+        assert!(h.requests.is_empty());
+        assert!(
+            failure(&h).contains("may still be open"),
+            "{store:?} {reply:?}: {}",
+            failure(&h)
+        );
+    }
     // An already-gone entry is ruling 5's residual: no warning.
     let mut h = harness(vec![id_less()]);
     cancel(&mut h, &[ENTRY]);
