@@ -115,7 +115,8 @@ fn beta_mixed_cancel_removes_only_successful_legs_in_either_row_order() {
             } else {
                 ("10", "9")
             };
-            // TWAP and the chaser read a plain cancel's `applied` row as gone (TEAL-58).
+            // The published batch journal keeps a plain cancel's terminal miss `applied`, which
+            // TWAP and the chaser read as gone (TEAL-58).
             let row = failed(&actions)
                 .elements
                 .as_ref()

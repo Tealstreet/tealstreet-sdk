@@ -25,7 +25,7 @@ continues to the replacement unfenced (TEAL-58), but HL cannot say whether the
 order filled. The amend's cancel row is `notSent` (rejected, HL's text), never an
 applied cancel; a plain cancel's row stays `applied`, which TWAP and the chaser read
 as gone. A failed replacement says the original "was already closed (filled or
-cancelled)", not "was cancelled".
+cancelled)", not "was cancelled" (or, for a sized stop, "was removed").
 
 Protective put-back kept per Sam's decision, SPLIT_PLAN_INVARIANT.md exception 2
 (doc #3355). After a definite full-position replacement refusal, master's existing
