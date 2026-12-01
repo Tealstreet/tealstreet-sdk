@@ -1436,7 +1436,7 @@ SDK.
   its positional TP/SL replacement answers with no order ID at all.
 - **`updateOrder` never moves a caller ID to a different native order.** A
   native amend keeps the venue order and so its client ID (Bybit `REPLACE_ORDER`,
-  OKX amend, Crypto.com, KuCoin Spot, WOO, Orderly, Paradex, BingX, Bitunix,
+  OKX amend, Binance USD-M/COIN-M limit modify, Crypto.com, KuCoin Spot, WOO, Orderly, Paradex, BingX, Bitunix,
   Coinbase). Hyperliquid's passive limit modify moves the order to a new oid
   that keeps the cloid (live capture, TEAL-29). HL's `orderStatus` by that cloid
   then answers with the cancelled original, so the SDK answers lookups from the

@@ -58,6 +58,10 @@ A reduce-only or `close` order carrying a non-zero stop-loss or take-profit is r
 (`PlaceOrderOpts::reduce_only_with_attached_legs`, AGT-120). The TS reference mirrors it in
 every `placeOrder`/`placeOrders` with `reduceOnlyWithAttachedLegs`.
 
+Binance USD-M/COIN-M limit amends are one native modify, so a refused move leaves the
+order resting; PM, Spot, Options and every stop keep cancel-replace. Answer mapping and
+the modify-count limit: `sdk-rs/venues/binance/README.md` "Limit amends" (TEAL-30).
+
 Hyperliquid amends a passive plain limit with one `batchModify` (TEAL-33). HL cancels
 first, so "Error placing new order during modify" is the lost-order outcome; only its
 captured validation refusals leave the order unchanged. A GTC price that may execute keeps
