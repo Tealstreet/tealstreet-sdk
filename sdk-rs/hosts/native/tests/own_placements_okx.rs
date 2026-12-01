@@ -18,7 +18,7 @@
 mod support;
 
 use safe_cex_engine::{Action, Command, Engine, Event, Fill, Method, Notice};
-use safe_cex_native::own_placements::OwnPlacements;
+use safe_cex_native::own_placements::{OwnPlacements, leg_kinds};
 use safe_cex_venue_okx::Okx;
 use support::*;
 
@@ -129,30 +129,33 @@ fn acknowledge(e: &mut Engine<Okx>, mut out: Vec<Action>, acks: &[(&str, &str)])
     all
 }
 
-/// What the placing login's actor records for command 1 (no caller ids).
-fn record(ledger: &mut OwnPlacements, actions: &[Action], held: &[String]) {
-    record_joining(ledger, actions, held, &[]);
+/// What the placing login's actor records for command 1 placing `order` (no
+/// caller ids).
+fn record(ledger: &mut OwnPlacements, order: &str, actions: &[Action], held: &[String]) {
+    record_joining(ledger, order, actions, held, &[]);
 }
 
 /// `record` for a placement dispatched with `joinable` own orders.
 fn record_joining(
     ledger: &mut OwnPlacements,
+    order: &str,
     actions: &[Action],
     held: &[String],
     joinable: &[String],
 ) {
     let symbols = [SYMBOL.to_owned()];
     let legs = [(SYMBOL.to_owned(), None)];
+    let kinds = leg_kinds(&[serde_json::from_str(order).unwrap()]);
     for action in actions {
         match action {
             Action::Notice(Notice::CommandProgress {
                 command: 1,
                 receipts,
             }) => {
-                ledger.record_receipts(&symbols, &legs, receipts, None);
+                ledger.record_receipts(&symbols, &legs, receipts, Some(&kinds));
             }
             Action::Notice(Notice::CommandDone { command: 1, result }) => {
-                ledger.record_completion(&symbols, &legs, result, held, None);
+                ledger.record_completion(&symbols, &legs, result, held, Some(&kinds));
                 ledger.settle(&symbols, Some(result), joinable);
             }
             // Not a definitive refusal: the receipts stay recorded.
@@ -206,6 +209,8 @@ fn fire_named(
         .unwrap_or_default()
 }
 
+const BRACKET: &str = r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":2,"price":38000,"stopLoss":36000,"takeProfit":42000}"#;
+
 /// The stop-loss and take-profit placed with a limit are separate algos whose
 /// ids the placing login records from their acks; the child either one's
 /// trigger creates is claimed by that login, never by the other.
@@ -213,10 +218,7 @@ fn fire_named(
 fn a_brackets_triggered_leg_is_claimed_by_the_placing_login_only() {
     for (leg, algo) in [("stop-loss", SL_ALGO), ("take-profit", TP_ALGO)] {
         let (mut e, private, _) = ready();
-        let out = place(
-            &mut e,
-            r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":2,"price":38000,"stopLoss":36000,"takeProfit":42000}"#,
-        );
+        let out = place(&mut e, BRACKET);
         let actions = acknowledge(
             &mut e,
             out,
@@ -241,7 +243,7 @@ fn a_brackets_triggered_leg_is_claimed_by_the_placing_login_only() {
         );
         let mut placer = OwnPlacements::default();
         let mut other = OwnPlacements::default();
-        record(&mut placer, &actions, &[]);
+        record(&mut placer, BRACKET, &actions, &[]);
         assert!(placer.placed(SYMBOL, algo), "{leg}: its ack's algoId");
         let fills = fire(&mut e, private, algo, [&mut placer, &mut other]);
         assert_eq!(fills.len(), 1, "{leg}");
@@ -292,7 +294,7 @@ fn a_places_the_stop() -> (Engine<Okx>, Socket, Socket, OwnPlacements) {
         )],
     );
     let mut ledger = OwnPlacements::default();
-    record(&mut ledger, &actions, &[]);
+    record(&mut ledger, FULL_SL, &actions, &[]);
     observe(&mut ledger, &e, false);
     algo_row(&mut e, business, STOP_ONLY);
     observe(&mut ledger, &e, false);
@@ -322,7 +324,7 @@ fn a_joined_algo_is_claimed_by_neither_login() {
         )),
         "{actions:?}"
     );
-    record(&mut b_ledger, &actions, &held);
+    record(&mut b_ledger, FULL_TP, &actions, &held);
     assert!(!b_ledger.placed(SYMBOL, "77"), "the joiner never claims 77");
     // Each resident's stream now carries the two-leg algo.
     for (e, business) in [(&mut a, a_business), (&mut b, b_business)] {
@@ -336,6 +338,32 @@ fn a_joined_algo_is_claimed_by_neither_login() {
     assert_eq!((a_fills.len(), b_fills.len()), (1, 1));
     assert!(!a_ledger.placed(SYMBOL, CHILD), "A never claims B's leg");
     assert!(!b_ledger.placed(SYMBOL, CHILD), "B never claims A's leg");
+}
+
+/// Review C (5cdc577d): A first sees its stop `77` only once B has joined it
+/// (a census or reconnect after a missed push). The TP leg A never sent makes
+/// it joint, so A never claims B's child.
+#[test]
+fn a_late_first_look_at_a_joined_algo_is_claimed_by_neither_login() {
+    let (mut a, a_private, a_business) = ready();
+    let out = place(&mut a, FULL_SL);
+    let actions = acknowledge(
+        &mut a,
+        out,
+        &[(
+            "/order-algo",
+            r#"{"algoClOrdId":"","algoId":"77","clOrdId":"","sCode":"0","sMsg":"","tag":""}"#,
+        )],
+    );
+    let mut a_ledger = OwnPlacements::default();
+    record(&mut a_ledger, FULL_SL, &actions, &[]);
+    observe(&mut a_ledger, &a, false);
+    algo_row(&mut a, a_business, JOINED);
+    observe(&mut a_ledger, &a, false);
+    let mut nobody = OwnPlacements::default();
+    let fills = fire(&mut a, a_private, "77", [&mut a_ledger, &mut nobody]);
+    assert_eq!(fills.len(), 1);
+    assert!(!a_ledger.placed(SYMBOL, CHILD), "A never claims B's leg");
 }
 
 /// Review A (8e01a745a1): A's full stop times out (Unknown), so `77` is never
@@ -376,7 +404,7 @@ fn a_joined_algo_whose_ack_was_lost_is_claimed_by_neither_login() {
         })
         .expect("the stop's generated algoClOrdId");
     let mut a_ledger = OwnPlacements::default();
-    record(&mut a_ledger, &actions, &[]);
+    record(&mut a_ledger, FULL_SL, &actions, &[]);
     assert!(!a_ledger.placed(SYMBOL, "77") && a_ledger.placed(SYMBOL, &client));
     let with_client = |row: &str| {
         row.replace(
@@ -392,7 +420,7 @@ fn a_joined_algo_whose_ack_was_lost_is_claimed_by_neither_login() {
     let held = b_ledger.held_rows(&[SYMBOL.into()], b.store().orders());
     let out = place(&mut b, FULL_TP);
     let joined = acknowledge(&mut b, out, &[("/amend-algos", JOIN_ACK)]);
-    record(&mut b_ledger, &joined, &held);
+    record(&mut b_ledger, FULL_TP, &joined, &held);
     for (e, business) in [(&mut a, a_business), (&mut b, b_business)] {
         algo_row(e, business, &with_client(JOINED));
     }
@@ -436,7 +464,7 @@ fn joining_this_logins_own_algo_keeps_it_claimed() {
         }
         reply(&mut e, &request, &envelope(JOIN_ACK), 8.0);
         let actions = prepared(&mut e, 8.0);
-        record_joining(&mut own, &actions, &held, &joinable);
+        record_joining(&mut own, FULL_TP, &actions, &held, &joinable);
         observe(&mut own, &e, false);
         if !row_first {
             algo_row(&mut e, business, JOINED);
