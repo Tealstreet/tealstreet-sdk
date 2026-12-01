@@ -241,7 +241,10 @@ identities its own clients placed, read through `AccountHandle::placements`
     A reduce-only OKX `trigger` may read as either leg. Not detected: a login
     whose view lags another login's join of the same algo (both at once, or
     while its socket reconnects) joins it too; OKX re-prices that leg, and the
-    later joiner, whose ack expects the leg, claims its children.
+    later joiner, whose ack expects the leg, claims its children. Nor a leg
+    another login swaps for one of the same kind (deleting this login's TP,
+    then joining its own) while this login's view lags both steps: the rows
+    look unchanged, so the order stays this login's.
 - **OKX TP/SL legs** placed with an order are their own `order-algo` writes,
   never `attachAlgoOrds`, so each leg's `algoId` is in its completion and the
   child its trigger creates links as above (`tests/own_placements_okx.rs`).
