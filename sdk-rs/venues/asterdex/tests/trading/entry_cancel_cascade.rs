@@ -627,3 +627,75 @@ fn an_unproven_entry_cancel_names_its_legs() {
         error.message
     );
 }
+
+#[test]
+fn a_leg_cancel_reply_that_does_not_prove_the_leg_ended_names_it() {
+    let unproven = [
+        "{}".to_owned(),
+        // Another order's row.
+        leg_row("999", 's', "CANCELED"),
+        // The leg still live.
+        leg_row("101", 's', "NEW"),
+    ];
+    for body in unproven {
+        let mut h = Harness::linked('s', 0.0);
+        h.cancel(&["100"]);
+        let cancel = h.take(Method::Delete);
+        h.reply(cancel, &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"));
+        let read = h.expect_read();
+        h.reply(read, &leg_row("101", 's', "NEW"));
+        let leg = h.take(Method::Delete);
+        h.reply(leg, &body);
+        let message = h.failure(2);
+        assert!(
+            message.contains("stop-loss 101 of cancelled entry 100 may still be open"),
+            "{body}: {message}"
+        );
+    }
+
+    // Already gone at Aster: the leg is no longer open.
+    let mut h = Harness::linked('s', 0.0);
+    h.cancel(&["100"]);
+    let cancel = h.take(Method::Delete);
+    h.reply(cancel, &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"));
+    let read = h.expect_read();
+    h.reply(read, &leg_row("101", 's', "NEW"));
+    let leg = h.take(Method::Delete);
+    h.reply(leg, UNKNOWN_ORDER);
+    assert!(h.result(2).is_ok(), "{:?}", h.result(2));
+}
+
+#[test]
+fn an_entry_with_no_known_client_id_needs_its_reply_to_rule_a_link_out() {
+    for body in [
+        "{}".to_owned(),
+        entry_row("CANCELED", "0").replace(&format!(r#""clientOrderId":"{}","#, entry_id('b')), ""),
+    ] {
+        let mut h = Harness::new();
+        h.engine
+            .store_mut()
+            .set_orders(vec![entry("100", None, 0.0)]);
+        h.cancel(&["100"]);
+        let cancel = h.take(Method::Delete);
+        h.reply(cancel, &body);
+        let message = h.failure(2);
+        assert!(message.contains("Entry 100 was cancelled"), "{body}: {message}");
+        assert!(message.contains("may still be open"), "{body}: {message}");
+    }
+
+    // A plain client ID, a fill, or an already-gone reply (ruling 5) succeeds as before.
+    for body in [
+        row("100", "nY8xKfiVBYYj8btuDRYRQj", "LIMIT", "BUY", "CANCELED", "0"),
+        row("100", "", "LIMIT", "BUY", "CANCELED", "0.5"),
+        UNKNOWN_ORDER.to_owned(),
+    ] {
+        let mut h = Harness::new();
+        h.engine
+            .store_mut()
+            .set_orders(vec![entry("100", None, 0.0)]);
+        h.cancel(&["100"]);
+        let cancel = h.take(Method::Delete);
+        h.reply(cancel, &body);
+        assert!(h.result(2).is_ok(), "{body}: {:?}", h.result(2));
+    }
+}
