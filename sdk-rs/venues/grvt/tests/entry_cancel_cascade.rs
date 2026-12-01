@@ -719,3 +719,36 @@ fn a_leg_the_command_cancelled_first_is_not_reported_missing() {
     let actions = reply(&mut e, &tp, 200, ACK);
     assert!(matches!(finished(&actions), Some(Ok(_))));
 }
+
+#[test]
+fn an_unreadable_client_id_never_rules_a_bracket_out() {
+    const NATIVE: &str = "0x01010104037b0e3a0000000137dc9494";
+    for (stored, replied) in [
+        (None, " "),
+        (Some(" "), ENTRY),
+        (Some("7100000000000000099"), ENTRY),
+        (Some(" "), " "),
+    ] {
+        let mut e = boot();
+        seed_entry(&mut e, NATIVE, stored, 0.);
+        let actions = cancel(&mut e, &[NATIVE]);
+        let own = http(&actions, "cancel_order");
+        assert_eq!(body(&own)["oi"], NATIVE);
+        let actions = reply(&mut e, &own, 200, ACK);
+        let read = http(&actions, "v1/order");
+        assert_eq!(
+            body(&read),
+            serde_json::json!({"sa": ACCOUNT, "oi": NATIVE})
+        );
+        let actions = reply(&mut e, &read, 200, &entry_row(replied, "CANCELLED", "0"));
+        if replied == ENTRY {
+            // The read-back's link cascades.
+            assert!(try_http(&actions, "open_orders").is_some());
+            assert!(finished(&actions).is_none());
+        } else {
+            let error = failure(&actions);
+            assert!(error.message.contains(NATIVE), "{}", error.message);
+            assert!(error.message.contains("may still be open"));
+        }
+    }
+}

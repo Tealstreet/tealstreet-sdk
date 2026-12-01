@@ -65,6 +65,11 @@ fn entry_link(id: &str) -> Option<(&str, &'static [OrderType])> {
     };
     Some((&id[..STEM_LEN], legs))
 }
+/// A client ID that rules a bracket out: a canonical GRVT client ID outside the
+/// link namespace, or a leg's own ID. Blank or malformed IDs prove nothing.
+fn rules_out(id: &str) -> bool {
+    (valid_client(id) && !reserved(id)) || leg_link(id)
+}
 /// A leg's own client ID: it is no entry, so it names no legs.
 fn leg_link(id: &str) -> bool {
     reserved(id) && id.bytes().all(|b| b.is_ascii_digit()) && matches!(&id[STEM_LEN..], "20" | "30")
@@ -166,11 +171,10 @@ pub(super) fn attach(grvt: &Grvt, cx: &Cx<'_, Pending>, plan: &mut Plan) {
             .or_else(|| id.starts_with("0x").then(|| id.clone()));
         let link = match client {
             Some(client) if entry_link(&client).is_some() => Some(client),
-            // A plain client ID rules a bracket out.
-            Some(_) => continue,
-            // Known only by native ID: its read-back decides.
-            None if native.is_some() => None,
-            None => continue,
+            Some(client) if rules_out(&client) => continue,
+            // No readable client ID: its read-back decides, or it is named.
+            _ if native.is_some() => None,
+            _ => continue,
         };
         if cascade.entries.iter().any(|e| e.id == *id) {
             continue;
@@ -309,7 +313,7 @@ impl Cascade {
                 Some(client) if entry_link(client).is_some() => {
                     entry.link = Some(client.to_owned());
                 }
-                Some(client) if !reserved(client) || leg_link(client) => return Ok(false),
+                Some(client) if rules_out(client) => return Ok(false),
                 Some(_) => return Err("its client ID can’t be read as a link".into()),
                 None => return Err("GRVT didn’t report its client ID".into()),
             },

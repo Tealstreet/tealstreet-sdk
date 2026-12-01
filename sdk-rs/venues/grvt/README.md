@@ -76,9 +76,11 @@ entry's cancel is acknowledged, the same command:
 
 A store fill above 0 skips the cascade entirely. An entry known only by
 native ID (no client ID in the store) is read back once: a link cascades as
-above, and a plain client ID or a leg's own ID rules a bracket out. A row
-without a client ID, or with a reserved one that reads as no link, names its
-possible legs (ruling 6: only an explicit client ID or fill is trusted).
+above, and only a canonical client ID outside the link namespace, or a leg's
+own ID, rules a bracket out. A stored client ID that is blank or malformed
+counts as none, so it is read back too. A read-back without a readable client
+ID names its possible legs (ruling 6: only an explicit client ID or fill is
+trusted).
 
 **Nothing is left open silently.** Each of these ends the command naming
 what may still be open:
