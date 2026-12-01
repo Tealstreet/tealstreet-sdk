@@ -195,7 +195,10 @@ The check-in also registers a private pairing secret for this CLI with your acco
 web connects only to a listener that proves it holds the
 secret your logged-in CLI registered, so another program listening on the same port can't
 receive your accounts. Each computer you run the CLI on registers its own
-secret, so running it on a second computer never disconnects the first. If a browser says it couldn't prove this is your logged-in CLI, update the
+secret, and those secrets coexist: up to ten installs per platform that have
+checked in within 30 days. Beyond that, a new install's check-in is refused
+(HTTP 409) until an unused one expires; an install that paired before is
+never locked out. If a browser says it couldn't prove this is your logged-in CLI, update the
 CLI, restart it while logged in, then reload the page.
 
 **First-run experience**: launch the CLI once. On the next web page

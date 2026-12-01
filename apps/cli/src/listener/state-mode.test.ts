@@ -19,7 +19,7 @@ afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 const mode = (file: string) => statSync(join(dir, file)).mode & 0o777;
 
-// Review on #3941: a browser's first pairing trusts this id, so another OS user must not read it.
+// Review on #3941: every listener state file is owner-only, the listener id included.
 it.skipIf(process.platform === 'win32')('writes a new listener id owner-only', async () => {
   const state = await import('./state');
   state.getListenerId();

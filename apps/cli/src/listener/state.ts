@@ -40,7 +40,7 @@ function atomicWrite(path: string, contents: string): void {
   // existing file (a leftover with a reused pid) would keep its own mode.
   const tmp = `${path}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
   try {
-    // Owner-only: the listener id is what a browser's first pairing trusts.
+    // Owner-only: these files hold the pairing secret and the trusted clients.
     writeFileSync(tmp, contents, { mode: 0o600, flag: 'wx' });
     renameSync(tmp, path);
   } catch (err) {
