@@ -1,0 +1,675 @@
+//! Entry-cancel TP/SL cascade (TEAL-19 option c, TEAL-183). GRVT leaves a
+//! bracket's standalone legs open when only the entry is cancelled (live check
+//! on TEAL-183), so cancelling an unfilled linked entry cancels its legs too.
+use safe_cex_engine::model::*;
+use safe_cex_engine::{Action, Command, Engine, Event, HttpRequest, Notice, Outcome, Response};
+use safe_cex_venue_grvt::{Grvt, Options};
+use serde_json::Value;
+use std::collections::VecDeque;
+
+const NOW: f64 = 1_700_000_000_000.;
+const ACCOUNT: &str = "9007199254740993";
+const CATALOG: &str = r#"{"r":[{"i":"BTC_USDT_Perp","ih":"0x030501","b":"BTC","q":"USDT","k":"PERPETUAL","ts":"0.1","ms":"0.001","mp":"1000","bd":9,"qd":6},{"i":"ETH_USDT_Perp","ih":"0x030401","b":"ETH","q":"USDT","k":"PERPETUAL","ts":"0.01","ms":"0.001","mp":"1000","bd":9,"qd":6}]}"#;
+const AUTHORIZED: &str = r#"{"results":[{"builder_account_id":"0xee8f3559f298fffa79b8253437969d15b5dccff3","max_futures_fee_rate":"0.03"}]}"#;
+/// `71`, a 15-digit stem, then the entry's `1` and its mark (`3`: both legs).
+const ENTRY: &str = "7112345678901234513";
+const SL: &str = "7112345678901234520";
+const TP: &str = "7112345678901234530";
+const SL_NATIVE: &str = "0x0103010403f51eb200000000000438a1";
+const TP_NATIVE: &str = "0x0103010403e4073500000000000438a2";
+const ACK: &str = r#"{"r":{"a":true}}"#;
+
+fn drain(e: &mut Engine<Grvt>) -> Vec<Action> {
+    safe_cex_engine::test_support::prepared_actions(e, NOW + 3.)
+}
+fn boot() -> Engine<Grvt> {
+    let options = Options {
+        key: Some("grvt-test-key".into()),
+        secret: Some(format!("0x{}", "01".repeat(32))),
+        trading_account_id: Some(ACCOUNT.into()),
+        session_proxy: true,
+        ..Options::default()
+    };
+    let mut e = safe_cex_engine::test_support::seeded_engine(Grvt::new(options));
+    e.start(NOW);
+    let mut pending: VecDeque<HttpRequest> = http_of(drain(&mut e)).collect();
+    for _ in 0..30 {
+        let Some(request) = pending.pop_front() else {
+            break;
+        };
+        let (headers, body) = if request.url.ends_with("all_instruments") {
+            ("", CATALOG)
+        } else if request.url.ends_with("auth/api_key/login") {
+            (
+                "Set-Cookie: gravity=test-session; Path=/\nX-Grvt-Account-Id: test-account",
+                r#"{"sub_account_id":"9007199254740993"}"#,
+            )
+        } else if request.url.ends_with("aggregated_account_summary") {
+            (
+                "",
+                r#"{"r":{"te":"1000","ts2":"1000","tu":"0","sas":[{"si":"9007199254740993"}]}}"#,
+            )
+        } else if request.url.ends_with("get_authorized_builders") {
+            ("", AUTHORIZED)
+        } else if request.url.ends_with("get_all_initial_leverage") {
+            ("", r#"{"r":[{"i":"BTC_USDT_Perp","l":"10"}]}"#)
+        } else {
+            ("", r#"{"r":[]}"#)
+        };
+        e.handle(
+            NOW + 1.,
+            Event::HttpResponse {
+                request: request.id,
+                response: Response {
+                    status: 200,
+                    headers,
+                    body,
+                },
+            },
+        );
+        pending.extend(http_of(drain(&mut e)));
+    }
+    e
+}
+fn http_of(actions: Vec<Action>) -> impl Iterator<Item = HttpRequest> {
+    actions.into_iter().filter_map(|a| match a {
+        Action::Http(r) => Some(r),
+        _ => None,
+    })
+}
+fn command(e: &mut Engine<Grvt>, c: Command) -> Vec<Action> {
+    e.handle(NOW + 2., Event::Command(c));
+    drain(e)
+}
+fn cancel(e: &mut Engine<Grvt>, ids: &[&str]) -> Vec<Action> {
+    command(
+        e,
+        Command::CancelOrders {
+            command: 9,
+            ids: ids.iter().map(|id| id.to_string()).collect(),
+        },
+    )
+}
+/// The first request in `actions` whose URL ends with `suffix`.
+fn http(actions: &[Action], suffix: &str) -> HttpRequest {
+    try_http(actions, suffix).unwrap_or_else(|| panic!("Missing request {suffix}"))
+}
+fn try_http(actions: &[Action], suffix: &str) -> Option<HttpRequest> {
+    actions.iter().find_map(|a| match a {
+        Action::Http(r) if r.url.ends_with(suffix) => Some(r.clone()),
+        _ => None,
+    })
+}
+fn reply(e: &mut Engine<Grvt>, r: &HttpRequest, status: u16, body: &str) -> Vec<Action> {
+    e.handle(
+        NOW + 3.,
+        Event::HttpResponse {
+            request: r.id,
+            response: Response {
+                status,
+                headers: "",
+                body,
+            },
+        },
+    );
+    drain(e)
+}
+fn finished(actions: &[Action]) -> Option<Result<String, safe_cex_engine::VenueError>> {
+    actions.iter().find_map(|a| match a {
+        Action::Notice(Notice::CommandDone { command: 9, result }) => Some(Ok(result.clone())),
+        Action::Notice(Notice::CommandFailed { command: 9, error }) => Some(Err(error.clone())),
+        _ => None,
+    })
+}
+fn failure(actions: &[Action]) -> safe_cex_engine::VenueError {
+    match finished(actions) {
+        Some(Err(error)) => error,
+        other => panic!("expected a failed cancel, got {other:?}"),
+    }
+}
+fn body(r: &HttpRequest) -> Value {
+    serde_json::from_str(r.body.as_deref().unwrap()).unwrap()
+}
+fn seed_entry(e: &mut Engine<Grvt>, id: &str, client: Option<&str>, filled: f64) {
+    e.store_mut().upsert_order(Order {
+        id: id.into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTC_USDT_PERP".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        price: 100.,
+        amount: 1.,
+        filled,
+        remaining: 1. - filled,
+        reduce_only: false,
+        close: None,
+        client_order_id: client.map(str::to_owned),
+        time_in_force: Some(TimeInForce::GoodTillCancel),
+        last_update: NOW,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    });
+}
+fn seed_plain(e: &mut Engine<Grvt>, id: &str) {
+    seed_entry(e, id, Some(id), 0.);
+}
+fn entry_row(co: &str, status: &str, traded: &str) -> String {
+    format!(
+        r#"{{"r":{{"oi":"0x01010104037b0e3a0000000137dc9494","sa":"{ACCOUNT}","im":false,"ti":"GOOD_TILL_TIME","po":false,"ro":false,"l":[{{"i":"BTC_USDT_Perp","s":"1","lp":"100","ib":true}}],"m":{{"co":"{co}","ct":"1699999999000000000"}},"s1":{{"s":"{status}","ts":["{traded}"],"ut":"1700000000002000000"}}}}}}"#
+    )
+}
+struct Leg<'a> {
+    co: &'a str,
+    oi: &'a str,
+    trigger: &'a str,
+    reduce_only: bool,
+    buying: bool,
+    instrument: &'a str,
+    status: &'a str,
+}
+fn sl_leg() -> Leg<'static> {
+    Leg {
+        co: SL,
+        oi: SL_NATIVE,
+        trigger: "STOP_LOSS",
+        reduce_only: true,
+        buying: false,
+        instrument: "BTC_USDT_Perp",
+        status: "PENDING",
+    }
+}
+fn tp_leg() -> Leg<'static> {
+    Leg {
+        co: TP,
+        oi: TP_NATIVE,
+        trigger: "TAKE_PROFIT",
+        ..sl_leg()
+    }
+}
+fn leg(l: &Leg<'_>) -> String {
+    format!(
+        r#"{{"sa":"{ACCOUNT}","oi":"{}","im":true,"ti":"GOOD_TILL_TIME","po":false,"ro":{},"l":[{{"i":"{}","s":"1","lp":"0","ib":{}}}],"m":{{"co":"{}","ct":"1699999999000000000","t":{{"tt":"{}","t":{{"tb":"LAST","tp":"90","cp":false,"is":false}}}}}},"s1":{{"s":"{}","ts":["0"],"ut":"1700000000000000000"}}}}"#,
+        l.oi, l.reduce_only, l.instrument, l.buying, l.co, l.trigger, l.status
+    )
+}
+fn open_orders(legs: &[String]) -> String {
+    format!(r#"{{"r":[{}]}}"#, legs.join(","))
+}
+/// Cancels the linked entry and answers its cancel and read-back; returns the
+/// actions after the read-back reply.
+fn cancel_entry_cancelled_unfilled(e: &mut Engine<Grvt>, ids: &[&str]) -> Vec<Action> {
+    let actions = cancel(e, ids);
+    let entry_cancel = http(&actions, "cancel_order");
+    assert_eq!(
+        body(&entry_cancel),
+        serde_json::json!({"sa": ACCOUNT, "co": ENTRY})
+    );
+    let actions = reply(e, &entry_cancel, 200, ACK);
+    let read = http(&actions, "v1/order");
+    assert_eq!(body(&read), serde_json::json!({"sa": ACCOUNT, "co": ENTRY}));
+    reply(e, &read, 200, &entry_row(ENTRY, "CANCELLED", "0"))
+}
+
+fn place_bracket(stop_loss: Option<f64>, take_profit: Option<f64>) -> Vec<Value> {
+    let mut e = boot();
+    let opts = PlaceOrderOpts {
+        symbol: "BTC_USDT_PERP".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        amount: 1.,
+        price: Some(100.),
+        trigger_price: None,
+        stop_loss,
+        take_profit,
+        reduce_only: Some(false),
+        time_in_force: Some(TimeInForce::GoodTillCancel),
+        trigger_type: None,
+        tp_trigger_type: None,
+        sl_trigger_type: None,
+        client_order_id: None,
+        max_slippage_pct: None,
+        bybit_bbo: None,
+        bybit_slippage_tolerance_ticks: None,
+        implied_volatility: None,
+        close: None,
+        stp_mode: None,
+    };
+    let mut actions = command(
+        &mut e,
+        Command::PlaceOrders {
+            command: 4,
+            orders: vec![opts],
+        },
+    );
+    let mut bodies = vec![];
+    while let Some(create) = try_http(&actions, "create_order") {
+        bodies.push(body(&create));
+        actions = reply(&mut e, &create, 200, r#"{"r":{"oi":"0x00"}}"#);
+    }
+    bodies
+}
+fn client(order: &Value) -> String {
+    order["o"]["m"]["co"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn a_bracket_entry_and_its_legs_share_one_link() {
+    let orders = place_bracket(Some(90.), Some(120.));
+    let [entry, sl, tp] = &orders[..] else {
+        panic!("entry, stop-loss and take-profit")
+    };
+    let (entry, sl, tp) = (client(entry), client(sl), client(tp));
+    for id in [&entry, &sl, &tp] {
+        assert_eq!(id.len(), 19, "{id}");
+        assert!(id.starts_with("71"), "{id}");
+        assert!(id.bytes().all(|b| b.is_ascii_digit()), "{id}");
+    }
+    assert_eq!(&entry[..17], &sl[..17]);
+    assert_eq!(&entry[..17], &tp[..17]);
+    assert_eq!(&entry[17..], "13");
+    assert_eq!(&sl[17..], "20");
+    assert_eq!(&tp[17..], "30");
+    assert_eq!(orders[1]["o"]["m"]["t"]["tt"], "STOP_LOSS");
+    assert_eq!(orders[2]["o"]["m"]["t"]["tt"], "TAKE_PROFIT");
+}
+
+#[test]
+fn a_single_leg_bracket_names_only_its_leg() {
+    let orders = place_bracket(Some(90.), None);
+    assert_eq!(orders.len(), 2);
+    assert_eq!(&client(&orders[0])[17..], "11");
+    assert_eq!(&client(&orders[1])[17..], "20");
+    let orders = place_bracket(None, Some(120.));
+    assert_eq!(orders.len(), 2);
+    assert_eq!(&client(&orders[0])[17..], "12");
+    assert_eq!(&client(&orders[1])[17..], "30");
+}
+
+#[test]
+fn a_plain_order_stays_out_of_the_link_namespace() {
+    let orders = place_bracket(None, None);
+    let [plain] = &orders[..] else {
+        panic!("one plain order")
+    };
+    let id = client(plain);
+    assert!(!(id.len() == 19 && id.starts_with("71")), "{id}");
+}
+
+#[test]
+fn a_caller_id_in_the_link_namespace_is_refused_before_any_write() {
+    let mut e = boot();
+    let opts = PlaceOrderOpts {
+        symbol: "BTC_USDT_PERP".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        amount: 1.,
+        price: Some(100.),
+        trigger_price: None,
+        stop_loss: None,
+        take_profit: None,
+        reduce_only: Some(false),
+        time_in_force: Some(TimeInForce::GoodTillCancel),
+        trigger_type: None,
+        tp_trigger_type: None,
+        sl_trigger_type: None,
+        client_order_id: Some("7100000000000000000".into()),
+        max_slippage_pct: None,
+        bybit_bbo: None,
+        bybit_slippage_tolerance_ticks: None,
+        implied_volatility: None,
+        close: None,
+        stp_mode: None,
+    };
+    let actions = command(
+        &mut e,
+        Command::PlaceOrders {
+            command: 9,
+            orders: vec![opts],
+        },
+    );
+    let error = failure(&actions);
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert!(try_http(&actions, "create_order").is_none());
+}
+
+#[test]
+fn cancelling_an_unfilled_linked_entry_cancels_both_legs() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+    let read = http(&actions, "open_orders");
+    assert_eq!(body(&read), serde_json::json!({"sa": ACCOUNT}));
+    let actions = reply(
+        &mut e,
+        &read,
+        200,
+        &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+    );
+    let first = http(&actions, "cancel_order");
+    assert_eq!(
+        body(&first),
+        serde_json::json!({"sa": ACCOUNT, "oi": SL_NATIVE})
+    );
+    let actions = reply(&mut e, &first, 200, ACK);
+    let second = http(&actions, "cancel_order");
+    assert_eq!(
+        body(&second),
+        serde_json::json!({"sa": ACCOUNT, "oi": TP_NATIVE})
+    );
+    let actions = reply(&mut e, &second, 200, ACK);
+    assert!(matches!(finished(&actions), Some(Ok(_))));
+}
+
+#[test]
+fn a_partly_filled_entry_in_the_store_keeps_its_legs() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.2);
+    let actions = cancel(&mut e, &[ENTRY]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    assert!(matches!(finished(&actions), Some(Ok(_))));
+    assert!(try_http(&actions, "v1/order").is_none());
+    assert!(try_http(&actions, "cancel_order").is_none());
+}
+
+#[test]
+fn a_fill_seen_only_in_the_read_back_keeps_its_legs() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel(&mut e, &[ENTRY]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let read = http(&actions, "v1/order");
+    let actions = reply(&mut e, &read, 200, &entry_row(ENTRY, "CANCELLED", "0.3"));
+    assert!(matches!(finished(&actions), Some(Ok(_))));
+    assert!(try_http(&actions, "cancel_order").is_none());
+}
+
+#[test]
+fn an_entry_not_confirmed_cancelled_names_its_legs() {
+    for (status, answer) in [
+        (200, entry_row(ENTRY, "OPEN", "0")),
+        (404, r#"{"code":1004,"message":"Data Not Found","status":404}"#.to_owned()),
+        (200, entry_row("7112345678901234511", "CANCELLED", "0")),
+    ] {
+        let mut e = boot();
+        seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+        let actions = cancel(&mut e, &[ENTRY]);
+        let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+        let read = http(&actions, "v1/order");
+        let actions = reply(&mut e, &read, status, &answer);
+        let error = failure(&actions);
+        assert!(error.message.contains(ENTRY), "{}", error.message);
+        assert!(
+            error.message.contains("may still be open"),
+            "{}",
+            error.message
+        );
+        // The entry's own cancel took effect.
+        assert_eq!(error.outcome, None, "{}", error.message);
+        assert!(try_http(&actions, "cancel_order").is_none());
+    }
+}
+
+#[test]
+fn a_refused_leg_cancel_names_the_leg_and_the_cascade_continues() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        200,
+        &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+    );
+    let actions = reply(
+        &mut e,
+        &http(&actions, "cancel_order"),
+        400,
+        r#"{"code":2001,"message":"refused","status":400}"#,
+    );
+    let second = http(&actions, "cancel_order");
+    assert_eq!(body(&second)["oi"], TP_NATIVE);
+    let actions = reply(&mut e, &second, 200, ACK);
+    let error = failure(&actions);
+    assert!(
+        error
+            .message
+            .contains(&format!("stop-loss {SL} of cancelled entry {ENTRY}")),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("may still be open"));
+    assert!(!error.message.contains(TP), "{}", error.message);
+    assert_eq!(error.outcome, None);
+}
+
+#[test]
+fn a_lost_leg_cancel_keeps_its_unknown_outcome_and_names_the_leg() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        200,
+        &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+    );
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 503, "unavailable");
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let error = failure(&actions);
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    let text = format!(
+        "{} {}",
+        error.message,
+        error.venue_message.as_deref().unwrap_or_default()
+    );
+    assert!(text.contains(SL), "{text}");
+    assert!(text.contains("may still be open"), "{text}");
+}
+
+#[test]
+fn a_leg_row_failing_any_identity_check_is_never_cancelled() {
+    let cases = [
+        Leg {
+            reduce_only: false,
+            ..sl_leg()
+        },
+        Leg {
+            buying: true,
+            ..sl_leg()
+        },
+        Leg {
+            instrument: "ETH_USDT_Perp",
+            ..sl_leg()
+        },
+        Leg {
+            trigger: "TAKE_PROFIT",
+            ..sl_leg()
+        },
+    ];
+    for bad in cases {
+        let mut e = boot();
+        seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+        let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+        let actions = reply(
+            &mut e,
+            &http(&actions, "open_orders"),
+            200,
+            &open_orders(&[leg(&bad), leg(&tp_leg())]),
+        );
+        let only = http(&actions, "cancel_order");
+        assert_eq!(body(&only)["oi"], TP_NATIVE);
+        let actions = reply(&mut e, &only, 200, ACK);
+        let error = failure(&actions);
+        assert!(
+            error.message.contains(&format!("stop-loss of cancelled entry {ENTRY}")),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("may still be open"));
+    }
+}
+
+#[test]
+fn a_leg_missing_from_open_orders_is_named_never_assumed_gone() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        200,
+        &open_orders(&[leg(&sl_leg())]),
+    );
+    let only = http(&actions, "cancel_order");
+    assert_eq!(body(&only)["oi"], SL_NATIVE);
+    let actions = reply(&mut e, &only, 200, ACK);
+    let error = failure(&actions);
+    assert!(
+        error
+            .message
+            .contains(&format!("take-profit of cancelled entry {ENTRY}")),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn a_failed_leg_read_names_every_leg() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        400,
+        r#"{"code":2001,"message":"refused","status":400}"#,
+    );
+    let error = failure(&actions);
+    assert!(error.message.contains("stop-loss"), "{}", error.message);
+    assert!(error.message.contains("take-profit"), "{}", error.message);
+    assert!(try_http(&actions, "cancel_order").is_none());
+}
+
+#[test]
+fn a_leg_this_command_cancels_anyway_is_cancelled_once() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    seed_plain(&mut e, SL);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY, SL]);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        200,
+        &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+    );
+    let tp = http(&actions, "cancel_order");
+    assert_eq!(body(&tp)["oi"], TP_NATIVE);
+    let actions = reply(&mut e, &tp, 200, ACK);
+    let own = http(&actions, "cancel_order");
+    assert_eq!(body(&own), serde_json::json!({"sa": ACCOUNT, "co": SL}));
+    let actions = reply(&mut e, &own, 200, ACK);
+    assert!(matches!(finished(&actions), Some(Ok(_))));
+}
+
+#[test]
+fn an_unlinked_entry_cancels_alone() {
+    let mut e = boot();
+    seed_plain(&mut e, "42");
+    let actions = cancel(&mut e, &["42"]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    assert!(matches!(finished(&actions), Some(Ok(_))));
+    assert!(try_http(&actions, "v1/order").is_none());
+}
+
+#[test]
+fn an_entry_known_only_by_native_id_is_read_back_once() {
+    const NATIVE: &str = "0x01010104037b0e3a0000000137dc9494";
+    // Read-back carries a link: the cascade continues from it.
+    let mut e = boot();
+    seed_entry(&mut e, NATIVE, None, 0.);
+    let actions = cancel(&mut e, &[NATIVE]);
+    let own = http(&actions, "cancel_order");
+    assert_eq!(body(&own), serde_json::json!({"sa": ACCOUNT, "oi": NATIVE}));
+    let actions = reply(&mut e, &own, 200, ACK);
+    let read = http(&actions, "v1/order");
+    assert_eq!(body(&read), serde_json::json!({"sa": ACCOUNT, "oi": NATIVE}));
+    let actions = reply(&mut e, &read, 200, &entry_row(ENTRY, "CANCELLED", "0"));
+    let actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        200,
+        &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+    );
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    assert!(matches!(finished(&actions), Some(Ok(_))));
+
+    // A plain client ID rules a bracket out.
+    let mut e = boot();
+    seed_entry(&mut e, NATIVE, None, 0.);
+    let actions = cancel(&mut e, &[NATIVE]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let read = http(&actions, "v1/order");
+    let actions = reply(&mut e, &read, 200, &entry_row("42", "CANCELLED", "0"));
+    assert!(matches!(finished(&actions), Some(Ok(_))));
+    assert!(try_http(&actions, "open_orders").is_none());
+
+    // A failed read-back can't rule it out.
+    let mut e = boot();
+    seed_entry(&mut e, NATIVE, None, 0.);
+    let actions = cancel(&mut e, &[NATIVE]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let read = http(&actions, "v1/order");
+    let actions = reply(
+        &mut e,
+        &read,
+        404,
+        r#"{"code":1004,"message":"Data Not Found","status":404}"#,
+    );
+    let error = failure(&actions);
+    assert!(error.message.contains(NATIVE), "{}", error.message);
+    assert!(error.message.contains("may still be open"));
+}
+
+#[test]
+fn a_later_failure_still_names_unresolved_legs_and_unattempted_cancels() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    seed_plain(&mut e, "42");
+    seed_plain(&mut e, "43");
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY, "42", "43"]);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        200,
+        &open_orders(&[leg(&sl_leg())]),
+    );
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let own = http(&actions, "cancel_order");
+    assert_eq!(body(&own)["co"], "42");
+    let actions = reply(
+        &mut e,
+        &own,
+        400,
+        r#"{"code":2001,"message":"refused","status":400}"#,
+    );
+    let error = failure(&actions);
+    assert!(
+        error
+            .message
+            .contains(&format!("take-profit of cancelled entry {ENTRY}")),
+        "{}",
+        error.message
+    );
+    assert!(
+        error
+            .message
+            .contains("Not cancelled, because an earlier cancel failed"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("43"), "{}", error.message);
+}
