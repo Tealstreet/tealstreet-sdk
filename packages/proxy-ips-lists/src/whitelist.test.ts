@@ -37,10 +37,9 @@ it('a venue with no AWS list copies only the fleet', () => {
 it('keeps the live Bitunix passthrough extras, but no retired WS proxy extras', () => {
   expect(whitelistIpGroups('bitunix').copy).toEqual([
     ...privateProxyIpsVultrTokyo,
-    '72.46.86.143',
     '202.182.126.32',
   ]);
-  expect(whitelistIpGroups('bitunix').extras).toEqual(['72.46.86.143', '202.182.126.32']);
+  expect(whitelistIpGroups('bitunix').extras).toEqual(['202.182.126.32']);
   exchangesRequireWsIp.push('bybit');
   try {
     expect(whitelistIpGroups('bybit').copy).toEqual(privateProxyIpsVultrTokyo);
