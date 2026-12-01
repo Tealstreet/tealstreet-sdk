@@ -27,8 +27,18 @@ fn engine(markets: &str, order: &str) -> TestEngine {
 }
 
 fn amend(e: &mut TestEngine, id: &str, price: Option<f64>, amount: Option<f64>) -> Vec<Action> {
+    amend_at(e, 300.0, id, price, amount)
+}
+
+fn amend_at(
+    e: &mut TestEngine,
+    now: f64,
+    id: &str,
+    price: Option<f64>,
+    amount: Option<f64>,
+) -> Vec<Action> {
     e.handle(
-        300.0,
+        now,
         Event::Command(Command::AmendOrder {
             command: 1,
             id: id.into(),
@@ -144,4 +154,25 @@ fn a_bracketed_limit_outside_the_band_is_refused_before_its_inspection_read() {
         refusal(&actions).expect("refused").outcome,
         Some(Outcome::NotSent)
     );
+}
+
+#[test]
+fn the_tick_rounded_price_is_the_one_checked() {
+    // Ceiling 66001.1 at a 0.1 tick: 66001.14 is sent as 66001.1, 66001.16 as 66001.2.
+    let mut e = engine(&banded(RATES), BUY);
+    let actions = amend(&mut e, "buy", Some(66001.14), None);
+    assert!(refusal(&actions).is_none(), "{actions:?}");
+    let mut e = engine(&banded(RATES), BUY);
+    let actions = amend(&mut e, "buy", Some(66001.16), None);
+    assert!(sent(&actions).is_empty(), "{actions:?}");
+    assert!(refusal(&actions).is_some());
+}
+
+#[test]
+fn stale_quotes_never_refuse() {
+    // The startup quotes are more than five seconds old: the market may have moved.
+    let mut e = engine(&banded(RATES), BUY);
+    let actions = amend_at(&mut e, 10_000.0, "buy", Some(70000.0), None);
+    assert!(refusal(&actions).is_none(), "{actions:?}");
+    assert!(sent(&actions)[0].url.ends_with("/order/cancel"));
 }

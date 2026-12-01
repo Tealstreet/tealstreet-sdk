@@ -246,8 +246,8 @@ fn json<T: Serialize>(value: &T) -> Result<String, String> {
 
 impl MexcFutures {
     /// MEXC's published limit-price band, checked before an amend's cancel (TEAL-29). MEXC
-    /// does not name the band's reference price, so only a price outside the band for every
-    /// live last, fair and index price refuses; without a rate or a live price nothing is guessed.
+    /// does not name the band's reference price, so only a tick-rounded price outside the band
+    /// for every fresh last, fair and index quote refuses; with no rate or fresh quote, nothing does.
     fn price_limit_refusal(
         &self,
         cx: &Cx<'_, Pending>,
@@ -258,10 +258,16 @@ impl MexcFutures {
             return None;
         }
         let (bid, ask) = self.trading.price_limits.get(&order.symbol).copied()?;
-        let ticker = cx.store.ticker(&order.symbol)?;
-        let references = [ticker.last, ticker.mark, ticker.index]
-            .into_iter()
-            .filter(|reference| reference.is_finite() && *reference > 0.0);
+        let price = num::adjust(price, cx.store.market(&order.symbol)?.precision.price);
+        let quotes = self.references.get(&order.symbol)?;
+        let (now, utc) = (cx.now, cx.protocol_now());
+        let references = [
+            StopTriggerType::LastPrice,
+            StopTriggerType::MarkPrice,
+            StopTriggerType::IndexPrice,
+        ]
+        .into_iter()
+        .filter_map(|source| quotes.get(source, now, utc));
         let (side, direction, ratio, limit) = match order.side {
             OrderSide::Buy if bid > 0.0 => (
                 "buy",

@@ -109,10 +109,12 @@ the replacement price is checked against the catalogue's `bidLimitPriceRate`/`as
 ([contract detail](https://mexcdevelop.github.io/apidocs/contract_v1_en/#get-the-contract-information)),
 whose breach MEXC refuses with 2003 "Overpriced to pay" or 2004 "Low-price for selling".
 MEXC does not name the band's reference price, so a buy is refused only above `(1 + bid rate)`
-times every live last, fair and index price, and a sell only below `(1 - ask rate)` times every
-one. The refusal is `NotSent`, with the order untouched. This applies to resizes too, because an
+times every fresh last, fair and index quote, and a sell only below `(1 - ask rate)` times every
+one. A quote counts only within five seconds of its own source's receipt (the same `References`
+freshness the protective guard uses), and the checked price is the tick-rounded one that would be
+sent. The refusal is `NotSent`, with the order untouched. This applies to resizes too, because an
 order the market has moved away from would be refused when it is re-placed. Without a
-published rate or a live price nothing is guessed. Stops and plan orders are not checked.
+published rate or a fresh quote nothing is guessed. Stops and plan orders are not checked.
 No live order capture backs this yet: the only team key had expired.
 
 ## Batch refusal fallback

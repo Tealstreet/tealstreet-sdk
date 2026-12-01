@@ -12,7 +12,7 @@ impl References {
             }
         }
     }
-    fn get(&self, source: StopTriggerType, now: f64, utc: f64) -> Option<f64> {
+    pub(crate) fn get(&self, source: StopTriggerType, now: f64, utc: f64) -> Option<f64> {
         let (value, at, observed_utc) = self.0[match source {
             StopTriggerType::LastPrice => 0,
             StopTriggerType::MarkPrice => 1,
