@@ -41,7 +41,7 @@ interface HelloFrame {
   clientId: string;
   label?: string;
   webCrossTradeActive?: boolean;
-  /** A browser's first-contact challenge; answered in welcome's `pairingProof`. */
+  /** A browser's per-hello challenge; answered in welcome's `pairingProof`. */
   challenge?: string;
 }
 

@@ -372,11 +372,11 @@ Contract:
   (NOT Auth0 `/userinfo` — the CLI's token is RS256-signed by us,
   not an Auth0 access token).
 - **The body carries `pairingSecret` (`listener/state.ts:getPairingSecret()`)
-  as well as `platform`.** On first contact the browser puts a random
-  `challenge` in `hello`, and `welcome` answers with `pairingProof`
+  as well as `platform`.** Every browser `hello` carries a random
+  `challenge`, and `welcome` answers with `pairingProof`
   (`listener/pairing.ts:computePairingProof`, HMAC-SHA256 under the secret).
-  NX's `/api/cli/pairing/verify` checks it, and the web pins the listener only
-  if it passes. The secret never goes over the socket. Older CLIs wrote
+  NX's `/api/cli/pairing/verify` checks it, and the web trusts the listener
+  (even an already-pinned listener id) only if it passes. The secret never goes over the socket. Older CLIs wrote
   `listener.json` and `trusted-clients.json` world-readable (and profile
   migration keeps legacy copies), so anything sent to a "trusted" client
   could be fetched by replaying a copied client id. An HMAC answer to one
