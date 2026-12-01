@@ -185,6 +185,42 @@ fn a_bracket_entry_and_its_legs_share_one_link() {
     assert_eq!(take["algoClOrdId"], format!("{link}t"));
 }
 
+/// Answers one linked leg read: `None` is OKX's "Order does not exist".
+fn leg_read(
+    e: &mut Engine<Okx>,
+    out: &[Action],
+    mark: char,
+    live: Option<&str>,
+    now: f64,
+) -> Vec<Action> {
+    let r = request(out);
+    assert_eq!(r.method, Method::Get);
+    assert!(
+        r.url.contains("/api/v5/trade/order-algo?")
+            && r.url.ends_with(&format!("algoClOrdId={LINK}{mark}")),
+        "{}",
+        r.url
+    );
+    let body = match live {
+        Some(algo) => envelope(&format!(
+            r#"{{"instId":"BTC-USDT-SWAP","algoId":"{algo}","algoClOrdId":"{LINK}{mark}","state":"live","ordType":"conditional","side":"sell"}}"#
+        )),
+        None => r#"{"code":"51603","msg":"Order does not exist","data":[]}"#.into(),
+    };
+    let action = Action::Http(r.clone());
+    reply(e, &action, &body, now);
+    prepared(e, now)
+}
+
+fn cancels_algo(out: &[Action], algo: &str) -> bool {
+    let r = request(out);
+    r.url.ends_with("/cancel-algos")
+        && r.body
+            .as_deref()
+            .unwrap()
+            .contains(&format!("\"algoId\":\"{algo}\""))
+}
+
 #[test]
 fn cancelling_an_unfilled_entry_cancels_its_legs() {
     let mut e = bracket(0.);
@@ -192,13 +228,72 @@ fn cancelling_an_unfilled_entry_cancels_its_legs() {
     assert!(request(&out).url.ends_with("/cancel-batch-orders"));
     let out = ok_cancel(&mut e, &out, 6.);
     let out = entry_state(&mut e, &out, "canceled", "0");
-    let legs = request(&out);
-    assert!(legs.url.ends_with("/cancel-algos"), "{}", legs.url);
-    let rows: Vec<serde_json::Value> = serde_json::from_str(legs.body.as_deref().unwrap()).unwrap();
-    let ids: Vec<_> = rows.iter().map(|r| r["algoId"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["2", "3"]);
+    let out = leg_read(&mut e, &out, 's', Some("2"), 6.);
+    assert!(cancels_algo(&out, "2"));
     let out = ok_cancel(&mut e, &out, 7.);
+    let out = leg_read(&mut e, &out, 't', Some("3"), 7.);
+    assert!(cancels_algo(&out, "3"));
+    let out = ok_cancel(&mut e, &out, 8.);
     assert!(done(&out), "{out:?}");
+}
+
+#[test]
+fn legs_and_entry_the_store_has_not_seen_are_found_from_okx() {
+    // Only the placement acknowledgement is known: no entry or leg rows yet.
+    let mut e = trading_engine();
+    e.handle(
+        5.,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: vec![
+                serde_json::from_str(
+                    r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":38000}"#,
+                )
+                .unwrap(),
+            ],
+        }),
+    );
+    let out = prepared(&mut e, 5.);
+    let action = Action::Http(request(&out).clone());
+    reply(
+        &mut e,
+        &action,
+        &envelope(r#"{"ordId":"1","sCode":"0","sMsg":""}"#),
+        5.5,
+    );
+    prepared(&mut e, 5.5);
+    let out = cancel(&mut e, &["1"]);
+    let out = ok_cancel(&mut e, &out, 6.);
+    let out = entry_state(&mut e, &out, "canceled", "0");
+    let out = leg_read(&mut e, &out, 's', Some("2"), 6.);
+    assert!(cancels_algo(&out, "2"));
+    let out = ok_cancel(&mut e, &out, 7.);
+    let out = leg_read(&mut e, &out, 't', None, 7.);
+    assert!(done(&out), "{out:?}");
+}
+
+#[test]
+fn a_lost_leg_cancel_names_that_leg_and_the_unchecked_one() {
+    let mut e = bracket(0.);
+    let out = cancel(&mut e, &["1"]);
+    let out = ok_cancel(&mut e, &out, 6.);
+    let out = entry_state(&mut e, &out, "canceled", "0");
+    let out = leg_read(&mut e, &out, 's', Some("2"), 6.);
+    let write = request(&out).clone();
+    e.handle(
+        7.,
+        Event::HttpFailed {
+            request: write.id,
+            error: "connection reset",
+        },
+    );
+    let out = prepared(&mut e, 7.);
+    let message = failed(&out).expect("a visible failure");
+    assert!(
+        message.contains("stop-loss of cancelled entry 1")
+            && message.contains("take-profit of cancelled entry 1"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -208,8 +303,7 @@ fn a_fill_the_store_has_not_seen_keeps_the_legs() {
     let out = ok_cancel(&mut e, &out, 6.);
     let out = entry_state(&mut e, &out, "canceled", "0.4");
     assert!(
-        !out.iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/cancel-algos"))),
+        !out.iter().any(|a| matches!(a, Action::Http(_))),
         "a partly filled entry keeps its legs"
     );
     assert!(done(&out), "{out:?}");
@@ -230,15 +324,15 @@ fn a_leg_that_stays_open_is_named() {
     let out = cancel(&mut e, &["1"]);
     let out = ok_cancel(&mut e, &out, 6.);
     let out = entry_state(&mut e, &out, "canceled", "0");
+    let out = leg_read(&mut e, &out, 's', None, 6.);
+    let out = leg_read(&mut e, &out, 't', Some("3"), 6.);
     let r = request(&out).clone();
-    let body = r#"{"code":"1","msg":"","data":[{"algoId":"2","sCode":"0","sMsg":""},{"algoId":"3","sCode":"51000","sMsg":"Parameter error"}]}"#;
+    let body =
+        r#"{"code":"1","msg":"","data":[{"algoId":"3","sCode":"51000","sMsg":"Parameter error"}]}"#;
     reply(&mut e, &Action::Http(r), body, 7.);
     let out = prepared(&mut e, 7.);
     let message = failed(&out).expect("a visible failure");
-    assert!(
-        message.contains("take-profit") && message.contains("3_tp"),
-        "{message}"
-    );
+    assert!(message.contains("take-profit leg 3_tp"), "{message}");
 }
 
 #[test]
@@ -247,6 +341,9 @@ fn legs_cancelled_in_the_same_command_are_not_cancelled_twice() {
     let out = cancel(&mut e, &["1", "2_sl", "3_tp"]);
     let out = ok_cancel(&mut e, &out, 6.);
     let out = ok_cancel(&mut e, &out, 7.);
+    let out = entry_state(&mut e, &out, "canceled", "0");
+    let out = leg_read(&mut e, &out, 's', Some("2"), 7.);
+    let out = leg_read(&mut e, &out, 't', Some("3"), 7.);
     assert!(done(&out), "{out:?}");
 }
 
@@ -276,13 +373,10 @@ fn a_live_entry_after_its_cancel_names_the_legs_it_keeps() {
     let out = cancel(&mut e, &["1"]);
     let out = ok_cancel(&mut e, &out, 6.);
     let out = entry_state(&mut e, &out, "live", "0");
-    assert!(
-        !out.iter()
-            .any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/cancel-algos")))
-    );
+    assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
     let message = failed(&out).expect("a visible failure");
     assert!(
-        message.contains("stop-loss 2_sl") && message.contains("take-profit 3_tp"),
+        message.contains("entry 1") && message.contains("stop-loss or take-profit"),
         "{message}"
     );
 }
@@ -308,7 +402,7 @@ fn a_lost_fill_read_names_the_legs_it_keeps() {
     );
     let message = failed(&out).expect("a visible failure");
     assert!(
-        message.contains("stop-loss 2_sl") && message.contains("take-profit 3_tp"),
+        message.contains("entry 1") && message.contains("stop-loss or take-profit"),
         "{message}"
     );
 }

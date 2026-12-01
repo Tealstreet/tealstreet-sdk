@@ -176,8 +176,8 @@ struct Step {
     leg_delete: bool,
     /// Reporting only: each receipt's part in a split bracket (AGT-214).
     roles: Vec<Option<LegRole>>,
-    /// Reads this job's linked entry back before its legs are cancelled (TEAL-19).
-    cascade_read: Option<usize>,
+    /// This step's part in an entry-cancel TP/SL cascade (TEAL-19).
+    cascade: Option<CascadeStep>,
 }
 impl Step {
     fn cancels(&self) -> bool {
@@ -226,22 +226,46 @@ struct Job {
 struct Cascade {
     entry: String,
     inst_id: String,
-    /// Store id and display name of each open leg.
-    legs: Vec<(String, &'static str)>,
+    /// Native algo ids this command cancels anyway.
+    cancelling: Vec<String>,
+}
+/// Each cascade call, resolved from OKX itself so a lagging store never hides a leg.
+#[derive(Clone, Copy)]
+enum CascadeStep {
+    /// The cancelled entry's own row: its link and its fill.
+    Entry(usize),
+    /// One possible leg, read by its linked `algoClOrdId`.
+    Leg(usize, OrderType),
+    /// The cancel of one live leg.
+    Cancel(usize, OrderType),
 }
 impl Cascade {
     fn unconfirmed(&self, reason: &str) -> String {
-        let names = self
-            .legs
-            .iter()
-            .map(|(id, name)| format!("{name} {id}"))
-            .collect::<Vec<_>>()
-            .join_with(", ");
         format!(
-            "OKX couldn’t confirm entry {} was cancelled unfilled ({reason}), so its {names} stay open. Cancel them if you no longer want them",
+            "OKX couldn’t confirm entry {} was cancelled unfilled ({reason}), so any stop-loss or take-profit attached to it stays open. Cancel them if you no longer want them",
             self.entry
         )
     }
+    fn leg_unknown(&self, kind: OrderType, reason: &str) -> String {
+        format!(
+            "OKX couldn’t confirm the {} of cancelled entry {} was cancelled ({reason}). Check your open orders and cancel it if it’s still there",
+            leg_name(kind),
+            self.entry
+        )
+    }
+}
+/// What every cascade call this job still owes leaves unknown, by name.
+fn cascade_notes(job: &Job) -> Vec<String> {
+    job.steps
+        .iter()
+        .filter_map(|step| step.cascade)
+        .map(|step| match step {
+            CascadeStep::Entry(index) => job.cascade[index].unconfirmed("not checked"),
+            CascadeStep::Leg(index, kind) | CascadeStep::Cancel(index, kind) => {
+                job.cascade[index].leg_unknown(kind, "not confirmed")
+            }
+        })
+        .collect()
 }
 /// A cancellation's per-row results across its batches, so a partial batch
 /// never hides the later algo batch and the terminal names what is still open.
@@ -1293,36 +1317,53 @@ impl Okx {
             delete.leg_delete = true;
             steps.push(delete);
         }
-        // Each entry's fill is read back after its cancel; only then its legs go.
+        // A linked entry, or one whose row has not arrived yet, is read back after
+        // its cancel; only its own row and OKX's legs decide the cascade.
+        let cancelling: Vec<String> = ids
+            .iter()
+            .filter(|id| {
+                cx.store.order(id).map_or_else(
+                    || self.trading.acknowledged.get(*id).is_some_and(|a| a.algo),
+                    |o| is_algo(o.kind),
+                )
+            })
+            .map(|id| native_id(id).to_owned())
+            .collect();
         let mut cascade = Vec::new();
         for id in &ids {
-            let Some(entry) = cx.store.order(id) else {
-                continue;
+            let inst_id = match cx.store.order(id) {
+                Some(entry)
+                    if !is_algo(entry.kind)
+                        && entry.filled == 0.0
+                        && entry_link(entry.client_order_id.as_deref()).is_some() =>
+                {
+                    cx.store
+                        .market(&entry.symbol)
+                        .ok_or_else(|| "unknown market".to_owned())?
+                        .id
+                        .clone()
+                }
+                None => match self.trading.acknowledged.get(id) {
+                    Some(order) if !order.algo => order.inst_id.clone(),
+                    _ => continue,
+                },
+                Some(_) => continue,
             };
-            let legs: Vec<_> = linked_legs(cx, entry)
-                .into_iter()
-                .filter(|leg| !ids.contains(&leg.id))
-                .map(|leg| (leg.id.clone(), leg_name(leg.kind)))
-                .collect();
-            if legs.is_empty() || cascade.iter().any(|c: &Cascade| c.entry == *id) {
+            if cascade.iter().any(|c: &Cascade| c.entry == *id) {
                 continue;
             }
-            let market = cx
-                .store
-                .market(&entry.symbol)
-                .ok_or_else(|| "unknown market".to_owned())?;
             let mut read = step("/api/v5/trade/order", &(), 0, false)?;
             read.query = Some(format!(
                 "instId={}&ordId={}",
-                safe_cex_engine::url::encode_component(&market.id),
+                safe_cex_engine::url::encode_component(&inst_id),
                 safe_cex_engine::url::encode_component(id)
             ));
-            read.cascade_read = Some(cascade.len());
+            read.cascade = Some(CascadeStep::Entry(cascade.len()));
             steps.push(read);
             cascade.push(Cascade {
                 entry: id.clone(),
-                inst_id: market.id.clone(),
-                legs,
+                inst_id,
+                cancelling: cancelling.clone(),
             });
         }
         let mut result = job(steps, Finish::Empty);
@@ -1824,96 +1865,146 @@ impl Okx {
     }
 
     /// The cancelled entry's own row decides its legs: only a cancel with zero
-    /// fill takes them, and any read that cannot prove that leaves them open.
+    /// fill takes them, and any read that cannot prove that leaves them open by name.
     fn cascade_response(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         request: Request,
         response: Response<'_>,
-        index: usize,
+        at: CascadeStep,
     ) {
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
-        let cascade = &job.cascade[index];
-        let unfilled = (|| {
+        job.steps.pop_front();
+        let rows = (|| {
             if !(200..300).contains(&response.status) {
                 return Err(format!("HTTP {}", response.status));
             }
             let envelope: wire::Envelope<'_> =
                 serde_json::from_str(response.body).map_err(|_| "unreadable reply".to_owned())?;
+            // A linked leg that was never placed, or is long gone, is not an order.
+            if matches!(at, CascadeStep::Leg(..)) && envelope.code == "51603" {
+                return Ok(Vec::new());
+            }
             if envelope.code != "0" {
                 return Err(format!("{} (code {})", envelope.msg, envelope.code));
             }
-            let rows: Vec<wire::OrderRow<'_>> = envelope
+            envelope
                 .data
-                .and_then(|data| serde_json::from_str(data.get()).ok())
-                .ok_or("unreadable order row")?;
-            let [row] = rows.as_slice() else {
-                return Err("expected exactly one order row".into());
-            };
-            if row.ord_id != cascade.entry || row.inst_id != cascade.inst_id {
-                return Err("foreign order row".into());
-            }
-            let filled = row
-                .acc_fill_sz
-                .parse::<f64>()
-                .ok()
-                .filter(|n| n.is_finite())
-                .ok_or("unreadable fill size")?;
-            match (row.state, filled == 0.0) {
-                ("canceled" | "mmp_canceled", true) => Ok(true),
-                (_, false) => Ok(false),
-                (state, true) => Err(format!("its state is {state}")),
-            }
+                .and_then(|data| serde_json::from_str::<Vec<wire::OrderRow<'_>>>(data.get()).ok())
+                .ok_or_else(|| "unreadable order row".to_owned())
         })();
-        job.steps.pop_front();
-        match unfilled {
-            Ok(true) => {
-                let mut targets = Vec::new();
-                for (id, name) in &cascade.legs {
-                    if cx.store.order(id).is_some_and(|o| {
-                        matches!(o.status, OrderStatus::Open | OrderStatus::Updating)
-                    }) {
-                        job.cancel_report.names.insert(
-                            native_id(id).to_owned(),
-                            format!("{name} leg {id} of cancelled entry {}", cascade.entry),
-                        );
-                        targets.push(native_id(id));
+        let mut follow = Vec::new();
+        match at {
+            CascadeStep::Entry(index) => {
+                let cascade = &job.cascade[index];
+                let decided = rows.and_then(|rows| {
+                    let [row] = rows.as_slice() else {
+                        return Err("expected exactly one order row".to_owned());
+                    };
+                    if row.ord_id != cascade.entry || row.inst_id != cascade.inst_id {
+                        return Err("foreign order row".into());
                     }
-                }
-                let mut legs = Vec::new();
-                for batch in targets.chunks(10) {
-                    let rows: Vec<_> = batch
-                        .iter()
-                        .map(|id| Cancel {
-                            inst_id: &cascade.inst_id,
-                            ord_id: None,
-                            algo_id: Some(id),
-                        })
-                        .collect();
-                    match step("/api/v5/trade/cancel-algos", &rows, rows.len(), false) {
-                        Ok(step) => legs.push(step),
-                        Err(error) => {
-                            let error = VenueError::new(error);
-                            let _ = cx.finish_plan_call(
-                                job.plan.as_ref().expect("admitted Plan"),
-                                &request.slot,
-                                &request.context,
-                            );
-                            return self.end(cx, request.command, None, error, false);
+                    let Some(link) = entry_link(Some(row.cl_ord_id)) else {
+                        return Ok(None);
+                    };
+                    let filled = row
+                        .acc_fill_sz
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|n| n.is_finite())
+                        .ok_or("unreadable fill size")?;
+                    match (row.state, filled == 0.0) {
+                        ("canceled" | "mmp_canceled", true) => Ok(Some(link.to_owned())),
+                        (_, false) => Ok(None),
+                        (state, true) => Err(format!("its state is {state}")),
+                    }
+                });
+                match decided {
+                    Ok(Some(link)) => {
+                        for kind in [OrderType::StopLoss, OrderType::TakeProfit] {
+                            let mut read = match step("/api/v5/trade/order-algo", &(), 0, false) {
+                                Ok(read) => read,
+                                Err(error) => {
+                                    job.cancel_report
+                                        .unconfirmed
+                                        .push(cascade.leg_unknown(kind, &error));
+                                    continue;
+                                }
+                            };
+                            read.query = Some(format!(
+                                "algoClOrdId={}",
+                                safe_cex_engine::url::encode_component(&format!(
+                                    "{link}{}",
+                                    leg_mark(kind)
+                                ))
+                            ));
+                            read.cascade = Some(CascadeStep::Leg(index, kind));
+                            follow.push(read);
                         }
                     }
-                }
-                for (offset, leg) in legs.into_iter().enumerate() {
-                    job.steps.insert(offset, leg);
+                    Ok(None) => {}
+                    Err(reason) => {
+                        let message = cascade.unconfirmed(&reason);
+                        job.cancel_report.unconfirmed.push(message);
+                    }
                 }
             }
-            Ok(false) => {}
-            Err(reason) => {
-                let message = cascade.unconfirmed(&reason);
-                job.cancel_report.unconfirmed.push(message);
+            CascadeStep::Leg(index, kind) => {
+                let cascade = &job.cascade[index];
+                let live = rows.and_then(|rows| match rows.as_slice() {
+                    [] => Ok(None),
+                    [row] if row.inst_id == cascade.inst_id && !row.algo_id.is_empty() => {
+                        Ok(matches!(row.state, "live" | "partially_effective")
+                            .then(|| row.algo_id.to_owned())
+                            .filter(|algo| !cascade.cancelling.contains(algo)))
+                    }
+                    _ => Err("unexpected leg row".to_owned()),
+                });
+                match live {
+                    Ok(Some(algo)) => {
+                        let suffix = if kind == OrderType::StopLoss {
+                            "_sl"
+                        } else {
+                            "_tp"
+                        };
+                        job.cancel_report.names.insert(
+                            algo.clone(),
+                            format!(
+                                "{} leg {algo}{suffix} of cancelled entry {}",
+                                leg_name(kind),
+                                cascade.entry
+                            ),
+                        );
+                        let row = [Cancel {
+                            inst_id: &cascade.inst_id,
+                            ord_id: None,
+                            algo_id: Some(&algo),
+                        }];
+                        match step("/api/v5/trade/cancel-algos", &row, 1, false) {
+                            Ok(mut cancel) => {
+                                cancel.cascade = Some(CascadeStep::Cancel(index, kind));
+                                follow.push(cancel);
+                            }
+                            Err(error) => {
+                                job.cancel_report
+                                    .unconfirmed
+                                    .push(cascade.leg_unknown(kind, &error));
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        let message = cascade.leg_unknown(kind, &reason);
+                        job.cancel_report.unconfirmed.push(message);
+                    }
+                }
             }
+            CascadeStep::Cancel(..) => unreachable!("leg cancels settle as writes"),
+        }
+        for (offset, next) in follow.into_iter().enumerate() {
+            job.steps.insert(offset, next);
         }
         let plan = job.plan.clone().expect("admitted Plan");
         if job.steps.is_empty() {
@@ -2149,7 +2240,8 @@ impl Okx {
             .jobs
             .get(&request.command)
             .and_then(|job| job.steps.front())
-            .and_then(|step| step.cascade_read)
+            .and_then(|step| step.cascade)
+            .filter(|at| !matches!(at, CascadeStep::Cancel(..)))
         {
             return self.cascade_response(cx, request, response, index);
         }
@@ -2704,25 +2796,23 @@ impl Okx {
         {
             let _ = cx.finish_plan_failed_call(&plan, &request.slot, &request.context);
         }
-        // A lost read writes nothing: the entry cancel already settled, and its
-        // legs stay open by name (TEAL-19).
+        // A lost cascade read writes nothing: the entry cancel already settled.
         if let Some(job) = self.trading.jobs.get_mut(&request.command)
-            && let Some(index) = job.steps.front().and_then(|step| step.cascade_read)
+            && job.steps.front().is_some_and(|step| {
+                matches!(
+                    step.cascade,
+                    Some(CascadeStep::Entry(_) | CascadeStep::Leg(..))
+                )
+            })
         {
-            let mut message = vec![job.cascade[index].unconfirmed(&error.message)];
-            // Later entries' reads are abandoned with this one.
-            message.extend(
-                job.steps
-                    .iter()
-                    .skip(1)
-                    .filter_map(|step| step.cascade_read)
-                    .map(|later| job.cascade[later].unconfirmed("not read")),
-            );
+            let mut message = vec![format!(
+                "OKX cancelled the order, but a follow-up check failed: {}",
+                error.message
+            )];
             if let Some(refusal) = job.cancel_report.refusal(0) {
                 message.insert(0, refusal.message);
             }
             error = VenueError::new(message.join_with(". "));
-            error.presents = true;
             uncertain = false;
         }
         self.end(cx, request.command, None, error, uncertain);
@@ -2776,6 +2866,12 @@ impl Okx {
         let Some(mut job) = self.trading.jobs.remove(&command) else {
             return;
         };
+        // Every cascade call left unsent or unproven names what may stay open (TEAL-19).
+        let notes = cascade_notes(&job);
+        if !notes.is_empty() {
+            error.message = format!("{}. {}", error.message, notes.join_with(". "));
+            error.presents = true;
+        }
         if let (Some(writes), Some(index)) = (&mut job.writes, job.pending_write.take()) {
             let classified = if uncertain {
                 error.clone().outcome(Outcome::Unknown)
@@ -3222,7 +3318,7 @@ fn step<T: Serialize + ?Sized>(
         unknown_row: None,
         leg_delete: false,
         roles: Vec::new(),
-        cascade_read: None,
+        cascade: None,
     })
 }
 
@@ -3339,33 +3435,11 @@ fn leg_mark(kind: OrderType) -> char {
         't'
     }
 }
-/// The legs a linked, still unfilled entry leaves open, in store order.
-fn linked_legs<'a>(cx: &'a Cx<'_, Pending>, entry: &Order) -> Vec<&'a Order> {
-    let Some(link) = entry
-        .client_order_id
-        .as_deref()
+/// A linked entry's client ID stem, from the entry's own `clOrdId`.
+fn entry_link(client: Option<&str>) -> Option<&str> {
+    client
         .filter(|id| id.len() == 32)
         .and_then(|id| id.strip_suffix(ENTRY_MARK))
-    else {
-        return Vec::new();
-    };
-    if entry.filled != 0.0 || is_algo(entry.kind) {
-        return Vec::new();
-    }
-    cx.store
-        .orders()
-        .iter()
-        .filter(|o| {
-            o.symbol == entry.symbol
-                && matches!(o.status, OrderStatus::Open | OrderStatus::Updating)
-                && matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit)
-                && o.client_order_id
-                    .as_deref()
-                    .and_then(|id| id.strip_prefix(link))
-                    .and_then(|rest| rest.strip_suffix(leg_mark(o.kind)))
-                    == Some("")
-        })
-        .collect()
 }
 fn trailing_step(symbol: &str, payload: &TrailingOrder) -> Result<Step, String> {
     let mut write = step("/api/v5/trade/order-algo", payload, 1, true)?;

@@ -1178,8 +1178,13 @@ fn cancel_all_includes_acknowledged_entries_and_brackets_before_any_stream_rows(
             r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":2,"price":38000,"stopLoss":36000,"takeProfit":42000}"#,
         )],
     );
+    let mut entry_client = String::new();
     for (id, algo) in [("entry", false), ("stop", true), ("profit", true)] {
         let request = out.iter().find(|a| matches!(a, Action::Http(_))).unwrap();
+        if !algo {
+            let rows: Vec<serde_json::Value> = serde_json::from_str(body(request)).unwrap();
+            entry_client = rows[0]["clOrdId"].as_str().unwrap().to_owned();
+        }
         let ack = if algo {
             format!(r#"{{"algoId":"{id}","sCode":"0"}}"#)
         } else {
@@ -1226,7 +1231,38 @@ fn cancel_all_includes_acknowledged_entries_and_brackets_before_any_stream_rows(
         &serde_json::json!({ "code": "0", "data": acks }).to_string(),
         9.0,
     );
-    assert!(prepared(&mut e, 9.0).iter().any(|a| matches!(
+    // TEAL-19: the entry is read back, and legs this command already cancels stay untouched.
+    let mut out = prepared(&mut e, 9.0);
+    let link = entry_client.strip_suffix('e').unwrap().to_owned();
+    for (path, row) in [
+        (
+            "/api/v5/trade/order?",
+            format!(
+                r#"{{"instId":"BTC-USDT-SWAP","ordId":"entry","clOrdId":"{entry_client}","state":"canceled","accFillSz":"0"}}"#
+            ),
+        ),
+        (
+            "algoClOrdId=",
+            format!(
+                r#"{{"instId":"BTC-USDT-SWAP","algoId":"stop","algoClOrdId":"{link}s","state":"live"}}"#
+            ),
+        ),
+        (
+            "algoClOrdId=",
+            format!(
+                r#"{{"instId":"BTC-USDT-SWAP","algoId":"profit","algoClOrdId":"{link}t","state":"live"}}"#
+            ),
+        ),
+    ] {
+        let request = out.iter().find(|a| matches!(a, Action::Http(_))).unwrap();
+        assert!(
+            matches!(request, Action::Http(r) if r.method == safe_cex_engine::Method::Get && r.url.contains(path)),
+            "{request:?}"
+        );
+        reply(&mut e, request, &envelope(&row), 9.5);
+        out = prepared(&mut e, 9.5);
+    }
+    assert!(out.iter().any(|a| matches!(
         a,
         Action::Notice(Notice::CommandDone {
             command: 2,
