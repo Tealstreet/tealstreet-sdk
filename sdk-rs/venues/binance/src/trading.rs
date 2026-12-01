@@ -1759,30 +1759,29 @@ impl BinanceFutures {
                 .store
                 .order(&target.id)
                 .is_none_or(|order| order.filled == 0.0 && order.status != OrderStatus::Closed);
+        // Execution requires a triggered child: all three never-triggered fields prove zero fills.
+        // https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#query-current-um-open-algo-order-user_data
+        let untriggered = |p: &Proof| {
+            p.algo_id > 0
+                && target.native == Some(p.algo_id)
+                && p.client_algo_id == target.id
+                && p.symbol == target.symbol
+                && p.actual_order_id.is_empty()
+                && p.trigger_time == 0
+                && p.actual_price
+                    .parse::<f64>()
+                    .is_ok_and(|price| price == 0.0)
+        };
+        // A triggered NEW is never read again: no later answer can prove zero fills.
         let settling = current
             && (not_yet_queryable
-                || proof.as_ref().is_some_and(|p| {
-                    p.algo_id > 0
-                        && target.native == Some(p.algo_id)
-                        && p.client_algo_id == target.id
-                        && p.symbol == target.symbol
-                        && p.algo_status == "NEW"
-                }));
+                || proof
+                    .as_ref()
+                    .is_some_and(|p| p.algo_status == "NEW" && untriggered(p)));
         let valid = current
-            && proof.is_some_and(|p| {
-                // Execution requires a triggered child: all three never-triggered fields prove zero fills.
-                // https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#query-current-um-open-algo-order-user_data
-                p.algo_id > 0
-                    && target.native == Some(p.algo_id)
-                    && p.client_algo_id == target.id
-                    && p.symbol == target.symbol
-                    && p.algo_status == "CANCELED"
-                    && p.actual_order_id.is_empty()
-                    && p.trigger_time == 0
-                    && p.actual_price
-                        .parse::<f64>()
-                        .is_ok_and(|price| price == 0.0)
-            });
+            && proof
+                .as_ref()
+                .is_some_and(|p| p.algo_status == "CANCELED" && untriggered(p));
         // Only the same read is repeated; the cancel itself is never resent.
         if !valid
             && settling

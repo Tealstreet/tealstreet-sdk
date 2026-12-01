@@ -215,6 +215,27 @@ fn a_settling_pm_algo_cancel_is_read_again_until_binance_applies_it() {
     assert!(h.failures.is_empty());
     assert!(!h.requests.iter().any(|r| r.method == Method::Delete));
 }
+#[test]
+fn a_triggered_new_read_back_is_unknown_at_once_and_never_replaced() {
+    for (field, value) in [
+        ("actualOrderId", serde_json::json!("789")),
+        ("triggerTime", serde_json::json!(1)),
+        ("actualPrice", serde_json::json!("1")),
+    ] {
+        let mut h = ready();
+        amend(&mut h);
+        let request = cancel(&mut h);
+        h.reply(request.id, 200, "", r#"{"complete":true}"#);
+        let query = h.take("/papi/v1/um/algo/algoOrder");
+        let mut p = proof("NEW");
+        p[field] = value;
+        h.reply(query.id, 200, "", &p.to_string());
+        h.advance(500.);
+        // A later clean CANCELED can never be asked for, so no replacement is placed.
+        assert!(!h.has_request("/papi/v1/um/algo/algoOrder"), "{field}");
+        assert_unknown_no_create(&h, field);
+    }
+}
 const NOT_YET: &str = r#"{"code":-2013,"msg":"Order does not exist."}"#;
 #[test]
 fn a_pm_algo_not_yet_queryable_after_the_ack_is_read_again() {
