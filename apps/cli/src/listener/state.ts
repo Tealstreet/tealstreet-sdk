@@ -49,6 +49,13 @@ function restrictToOwner(path: string): void {
   if ((statSync(path).mode & 0o077) !== 0) chmodSync(path, 0o600);
 }
 
+/**
+ * The listener id is what a browser's first pairing trusts, so it must never have
+ * been readable by another OS user. An id written before `ownerOnly` existed sat
+ * in a 0644 file (and a legacy copy survives profile migration), so it is replaced
+ * once rather than tightened: chmod cannot un-disclose it. Paired browsers then see
+ * the listener-changed prompt once.
+ */
 export function getListenerId(): string {
   assertStorageSession();
   if (cachedListenerId) return cachedListenerId;
@@ -57,7 +64,12 @@ export function getListenerId(): string {
     restrictToOwner(TRUSTED_FILE());
     try {
       const parsed: unknown = JSON.parse(readFileSync(LISTENER_FILE(), 'utf-8'));
-      if (isRecord(parsed) && typeof parsed.listenerId === 'string' && parsed.listenerId.length > 0) {
+      if (
+        isRecord(parsed) &&
+        parsed.ownerOnly === true &&
+        typeof parsed.listenerId === 'string' &&
+        parsed.listenerId.length > 0
+      ) {
         cachedListenerId = parsed.listenerId;
         return cachedListenerId;
       }
@@ -66,7 +78,7 @@ export function getListenerId(): string {
     }
   }
   const id = crypto.randomUUID();
-  atomicWrite(LISTENER_FILE(), JSON.stringify({ listenerId: id, createdAt: Date.now() }, null, 2));
+  atomicWrite(LISTENER_FILE(), JSON.stringify({ listenerId: id, createdAt: Date.now(), ownerOnly: true }, null, 2));
   cachedListenerId = id;
   return id;
 }

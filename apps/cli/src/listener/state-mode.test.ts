@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -26,15 +26,29 @@ it.skipIf(process.platform === 'win32')('writes a new listener id owner-only', a
   expect(mode('listener.json')).toBe(0o600);
 });
 
-it.skipIf(process.platform === 'win32')(
-  'tightens a listener id and trusted clients written world-readable before the upgrade',
-  async () => {
-    const id = '0f8b3c4e-6a1d-4b2f-9e7a-5c3d2b1a0f9e';
-    writeFileSync(join(dir, 'listener.json'), JSON.stringify({ listenerId: id }), { mode: 0o644 });
-    writeFileSync(join(dir, 'trusted-clients.json'), JSON.stringify({ clients: [] }), { mode: 0o644 });
-    const state = await import('./state');
-    expect(state.getListenerId()).toBe(id);
-    expect(mode('listener.json')).toBe(0o600);
-    expect(mode('trusted-clients.json')).toBe(0o600);
-  },
-);
+const legacyId = '0f8b3c4e-6a1d-4b2f-9e7a-5c3d2b1a0f9e';
+
+// Re-check on NX #10710: a pre-upgrade id may already have been read (and its legacy
+// copy outlives profile migration), so it is replaced, not merely tightened.
+it('replaces a listener id written before ids were owner-only', async () => {
+  writeFileSync(join(dir, 'listener.json'), JSON.stringify({ listenerId: legacyId }), { mode: 0o600 });
+  const state = await import('./state');
+  const id = state.getListenerId();
+  expect(id).not.toBe(legacyId);
+  expect(JSON.parse(readFileSync(join(dir, 'listener.json'), 'utf-8'))).toMatchObject({ listenerId: id, ownerOnly: true });
+});
+
+it('keeps an owner-only listener id across restarts', async () => {
+  const first = (await import('./state')).getListenerId();
+  vi.resetModules();
+  expect((await import('./state')).getListenerId()).toBe(first);
+});
+
+it.skipIf(process.platform === 'win32')('tightens trusted clients written world-readable before the upgrade', async () => {
+  writeFileSync(join(dir, 'listener.json'), JSON.stringify({ listenerId: legacyId }), { mode: 0o644 });
+  writeFileSync(join(dir, 'trusted-clients.json'), JSON.stringify({ clients: [] }), { mode: 0o644 });
+  const state = await import('./state');
+  state.getListenerId();
+  expect(mode('listener.json')).toBe(0o600);
+  expect(mode('trusted-clients.json')).toBe(0o600);
+});

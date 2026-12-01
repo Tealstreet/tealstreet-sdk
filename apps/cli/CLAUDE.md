@@ -375,7 +375,10 @@ Contract:
   its `welcome` id matches one the user's CLI registered this way, so a
   process without the user's login cannot be paired after one click on the
   detection modal and then receive their API secrets. That is also why
-  `listener.json` is written owner-only (0600).
+  `listener.json` is written owner-only (0600). An id without the file's
+  `ownerOnly: true` marker predates that and may have been read, so
+  `getListenerId()` replaces it once instead of tightening it; already-paired
+  browsers see the listener-changed prompt that one time.
 
 If you rename either side: update both `apps/cli/src/checkin.ts` and
 `apps/web/src/app/api/cli/checkin/route.ts` and

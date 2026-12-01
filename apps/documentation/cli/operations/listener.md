@@ -189,6 +189,10 @@ operating system, the one that started most recently is the one a new
 browser pairs with. If a browser says the CLI isn't registered to your
 account, restart the CLI while logged in, then reload the page.
 
+The first time you run this version, the CLI gets a new listener id, so a
+browser that was already paired asks once whether to trust the new
+listener. Approve it if you just updated the CLI.
+
 **First-run experience**: launch the CLI once. On the next web page
 load, the gate flips on and the pairing flow runs as documented in
 [Pairing](./pairing.md). After that the trustedListenerId fast-path
