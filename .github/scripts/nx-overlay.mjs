@@ -44,10 +44,12 @@ export function describeConflict({ sdk, nx, nxSha, ancestor, head, prefix, files
   const unmerged = new Set(text(nx, 'diff', '--name-only', '-z', '--diff-filter=U').split('\0').filter(Boolean));
   const mapped = (file) => (prefix ? `${prefix}/${file}` : file);
   // A refused (non-three-way) apply leaves no unmerged entries; only Git's refusal records name its paths.
-  // Git C-quotes unusual paths in those records, so both spellings are checked.
+  // Git C-quotes unusual paths in those records; a record must fill its whole stderr line.
   const quoted = (path) => `"${path.replace(/[\\"]/g, '\\$&').replace(/\n/g, '\\n').replace(/\t/g, '\\t')}"`;
-  const refused = (path) => [path, quoted(path)].some((name) => [`error: patch failed: ${name}:`, `error: ${name}: patch does not apply`,
-    `error: ${name}: does not exist in index`, `error: ${name}: already exists in index`].some((record) => stderr.includes(record)));
+  const records = new Set(stderr.split('\n').map((line) => line.replace(/^(error: patch failed: .+):\d+$/, '$1:')));
+  const refused = (path) => [...(/[\n\t"\\]/.test(path) ? [] : [path]), quoted(path)].some((name) => [`error: patch failed: ${name}:`,
+    `error: ${name}: patch does not apply`, `error: ${name}: does not exist in index`, `error: ${name}: already exists in index`]
+    .some((record) => records.has(record)));
   const named = files.filter((file) => (unmerged.size ? unmerged.has(mapped(file)) : refused(mapped(file))));
   const trailer = text(nx, 'log', '-1', '--first-parent', '--format=%(trailers:key=SdkMirror-RevId,valueonly)',
     '--grep=^SdkMirror-RevId: ', nxSha).split('\n').map((line) => line.trim()).find((line) => /^[a-f0-9]{40}$/.test(line));

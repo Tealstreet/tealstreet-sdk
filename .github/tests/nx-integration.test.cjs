@@ -596,6 +596,7 @@ test('no public line can carry a legacy ##[ or line-start :: workflow command', 
   const { publicLine } = await import(commandModulePath);
   assert.equal(publicLine('conflicted file sdk-rs/##[warning]x.txt ##[group]y'), 'conflicted file sdk-rs/# #[warning]x.txt # #[group]y');
   assert.equal(publicLine('::error::x'), ': :error::x');
+  assert.equal(publicLine(' \t::warning::x'), ' \t: :warning::x');
   for (const script of ['nx-command.mjs', 'nx-overlay.mjs', 'nx-base.mjs']) {
     const source = readFileSync(join(__dirname, '../scripts', script), 'utf8');
     for (const [call] of source.matchAll(/console\.error\([^\n]*/g)) {
@@ -612,6 +613,9 @@ test('Git refusal records name C-quoted paths; with no named path the files are 
     files: ['sdk-rs/value.txt', odd] };
   const named = describeConflict({ ...args, stderr: 'error: patch failed: "sdk-rs/a\\nb.txt":3\nerror: "sdk-rs/a\\nb.txt": patch does not apply\n' });
   assert.deepEqual([named.identified, named.files.map((file) => file.path)], [true, [odd]]);
+  // Refusal text quoted inside another record's filename cannot name a clean file.
+  const embedded = describeConflict({ ...args, stderr: 'error: patch failed: "x\\nerror: patch failed: sdk-rs/value.txt:1":3\n' });
+  assert.equal(embedded.identified, false);
   const unnamed = describeConflict({ ...args, stderr: 'error: something unrecognised\n' });
   assert.deepEqual([unnamed.identified, unnamed.files.length], [false, 2]);
   const lines = conflictLines(unnamed);
