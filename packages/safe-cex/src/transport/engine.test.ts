@@ -233,6 +233,37 @@ describe('engine HTTP routing at the raw transport boundary', () => {
     } finally { warn.mockRestore(); routed.dispose!(); }
   });
 
+  // Review of #3922: the managed path (`beforeRelease`, which writes take) reports through the same rule.
+  it('raises no relay outage when a managed tunnel bind expired while the page was frozen', async () => {
+    const url = 'https://api.bybit.com/v5/order/create';
+    const expired = (frozenMs?: number) =>
+      new TradeTunnelTimeoutError('HTTP tunnel was not ready within 30 s', {
+        config: {}, method: 'POST', url, ...(frozenMs === undefined ? {} : { frozenMs }),
+        route: { selectedRegion: 'JA', tunnelHost: 'tokyo' },
+      });
+    let failure = expired(28_395_935);
+    Reflect.set(mocks.adapter, 'prepare', vi.fn(async () => ({ bind: () => { throw failure; }, cancel: vi.fn() })));
+    const reports: string[] = [];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const routed = createEngineTransport('bybit', options({ tealstreetTunnel: true }), makeRaw(), undefined, (message) => reports.push(message));
+    const packet = { ...request(url), request: 77, headers: {}, intent: 'primary' as const };
+    try {
+      const frozen = await routed.prepareHttp!(packet);
+      expect(() => frozen.bind(packet)).toThrow();
+      expect(reports).toEqual([]);
+      expect(String(warn.mock.lastCall?.[0])).toContain('frozen for 28396 s');
+      failure = expired();
+      const onTime = await routed.prepareHttp!(packet);
+      expect(() => onTime.bind(packet)).toThrow();
+      expect(reports).toHaveLength(1);
+      expect(reports[0]).toContain('The connection to the Tealstreet relay failed');
+    } finally {
+      warn.mockRestore();
+      routed.dispose!();
+      Reflect.deleteProperty(mocks.adapter, 'prepare');
+    }
+  });
+
   it.each(['coinbase', 'coinbasespot'] as const)('preserves %s venue JWT separately from REST proxy authorization', async (exchange) => {
     const raw = makeRaw();
     const opts = options({ tealstreetProxy: true, tealstreetTunnel: false });
