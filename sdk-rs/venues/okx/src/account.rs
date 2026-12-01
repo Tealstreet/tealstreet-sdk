@@ -2239,6 +2239,9 @@ impl Okx {
                     );
                     let native_id = if algo_row { row.algo_id } else { row.ord_id };
                     self.trading.acknowledged.remove(native_id);
+                    if terminal {
+                        self.trading.forget_link(native_id);
+                    }
                     if failed && !self.account.order_final(native_id) {
                         cx.notice(
                             Level::Error,

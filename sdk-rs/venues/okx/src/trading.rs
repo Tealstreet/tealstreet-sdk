@@ -194,29 +194,23 @@ pub struct TradingState {
     pub acknowledged: HashMap<String, Acknowledged>,
     pub(crate) algo_orders: HashMap<String, ObservedAlgo>,
     /// Bracket links this client placed, by native id: an order update drops the
-    /// acknowledgement, and may omit the client ID too. Bounded (TEAL-19).
-    links: std::collections::VecDeque<(String, String)>,
+    /// acknowledgement, and may omit or change the client ID. Kept until the
+    /// order is terminal, so no later placement evicts a live entry's (TEAL-19).
+    links: HashMap<String, String>,
 }
 impl TradingState {
-    const LINKS: usize = 256;
     /// Takes only the links, so it can run while a job is borrowed.
-    fn remember_link(
-        links: &mut std::collections::VecDeque<(String, String)>,
-        id: &str,
-        link: Option<&str>,
-    ) {
-        let Some(link) = link else { return };
-        links.retain(|(known, _)| known != id);
-        if links.len() == Self::LINKS {
-            links.pop_front();
+    fn remember_link(links: &mut HashMap<String, String>, id: &str, link: Option<&str>) {
+        if let Some(link) = link {
+            links.insert(id.to_owned(), link.to_owned());
         }
-        links.push_back((id.to_owned(), link.to_owned()));
     }
     fn link(&self, id: &str) -> Option<&str> {
-        self.links
-            .iter()
-            .find(|(known, _)| known == id)
-            .map(|(_, link)| link.as_str())
+        self.links.get(id).map(String::as_str)
+    }
+    /// A terminal order needs no link: nothing can cancel it any more.
+    pub(crate) fn forget_link(&mut self, id: &str) {
+        self.links.remove(id);
     }
 }
 pub struct Acknowledged {
@@ -1474,14 +1468,17 @@ impl Okx {
             .collect();
         let mut cascade = Vec::new();
         for id in &ids {
-            // The store's link, or the one this client placed if a later update
-            // left the row without its client ID.
+            // The link this client placed outranks the store's, which a later
+            // update may have dropped or changed; the read-back must then match it.
             let stored_link = |entry: &Order| {
-                entry
-                    .client_order_id
-                    .as_deref()
-                    .filter(|id| entry_link(Some(id)).is_some())
-                    .or_else(|| self.trading.link(id))
+                self.trading
+                    .link(id)
+                    .or_else(|| {
+                        entry
+                            .client_order_id
+                            .as_deref()
+                            .filter(|id| entry_link(Some(id)).is_some())
+                    })
                     .map(str::to_owned)
             };
             let (inst_id, known) = match cx.store.order(id) {
@@ -2114,6 +2111,7 @@ impl Okx {
                 if cancelled {
                     let entry = cascade.entry.clone();
                     job.optimistic.retain(|(id, _)| *id != entry);
+                    self.trading.links.remove(&entry);
                 }
                 match decided {
                     Ok(Some((link, legs, (side, pos_side), settled))) => {

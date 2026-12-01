@@ -1048,3 +1048,48 @@ fn an_entry_whose_row_lost_its_client_id_still_cascades() {
         request(&out).url
     );
 }
+
+/// Codex FINDINGS at b1ac5c75 (ruling 6): an update that gives the entry another
+/// bracket's link can't redirect the cascade. The link this client placed
+/// outranks it, so a read-back repeating the other link names the legs.
+#[test]
+fn a_conflicting_stored_link_never_redirects_the_cascade() {
+    let mut e = trading_engine();
+    e.handle(
+        5.,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: vec![
+                serde_json::from_str(
+                    r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":38000,"stopLoss":30000,"takeProfit":45000}"#,
+                )
+                .unwrap(),
+            ],
+        }),
+    );
+    let out = prepared(&mut e, 5.);
+    let placed = request(&out).clone();
+    reply(
+        &mut e,
+        &Action::Http(placed),
+        &envelope(r#"{"ordId":"1","sCode":"0","sMsg":""}"#),
+        5.5,
+    );
+    prepared(&mut e, 5.5);
+    let other = format!("{LINK}B");
+    e.store_mut()
+        .set_orders(vec![order("1", OrderType::Limit, Some(other.clone()), 0.)]);
+    let out = cancel(&mut e, &["1"]);
+    let out = ok_cancel(&mut e, &out, 6.);
+    let r = request(&out).clone();
+    let row = format!(
+        r#"{{"instId":"BTC-USDT-SWAP","ordId":"1","clOrdId":"{other}","state":"canceled","accFillSz":"0","sz":"1","side":"buy","ordType":"limit"}}"#
+    );
+    reply(&mut e, &Action::Http(r), &envelope(&row), 6.);
+    let out = prepared(&mut e, 6.);
+    let message = failed(&out).unwrap_or_else(|| panic!("{out:?}"));
+    assert!(
+        message.contains("entry 1") && message.contains("may still be open"),
+        "{message}"
+    );
+}
