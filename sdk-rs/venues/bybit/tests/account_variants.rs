@@ -1344,7 +1344,8 @@ fn hyro_v1_optional_position_fields_still_reject_supplied_nonfinite_numbers() {
 }
 
 #[test]
-fn hyro_explicit_handshake_refusal_is_typed_without_condemning_the_key() {
+// TEALSTREET-NEXT-EC3: a stream outage was a Sentry error and a "network" badge.
+fn hyro_explicit_handshake_refusal_is_the_accounts_key_rejection() {
     use safe_cex_engine::{Notice, log::Value};
     for code in [serde_json::json!(10003), serde_json::json!("10003")] {
         let op = "auth";
@@ -1371,14 +1372,23 @@ fn hyro_explicit_handshake_refusal_is_typed_without_condemning_the_key() {
             .notices
             .iter()
             .filter_map(|notice| match notice {
-                Notice::Event(event) if event.code == "stream.unavailable" => Some(event),
+                Notice::Event(event) if event.code == "auth.rejected" => Some(event),
                 _ => None,
             })
             .collect();
         assert_eq!(errors.len(), 1, "one original refusal event");
         assert!(
+            !h.notices.iter().any(|notice| matches!(notice,
+                Notice::Event(event) if event.code == "stream.unavailable")),
+            "a key refusal is not a stream outage"
+        );
+        assert!(
+            errors[0].message.contains("HyroTrader rejected your API key"),
+            "{errors:?}"
+        );
+        assert!(
             errors[0].fields.iter().any(|(name, value)| *name == "kind"
-                && matches!(value, Value::Str(text) if text == "rejected")),
+                && matches!(value, Value::Str(text) if text == "authInvalid")),
             "an explicit handshake refusal must settle the admission: {errors:?}"
         );
         assert!(
@@ -1464,6 +1474,7 @@ fn hyro_uncertain_or_foreign_handshake_frames_never_claim_typed_rejection() {
         assert!(h.notices.iter().all(|notice| match notice {
             Notice::Event(event) if event.code == "stream.unavailable" =>
                 event.fields.iter().all(|(name, _)| *name != "kind"),
+            Notice::Event(event) => event.code != "auth.rejected",
             _ => true,
         }));
         assert!(!h.deactivated);
