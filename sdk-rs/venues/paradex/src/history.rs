@@ -72,29 +72,15 @@ pub struct Request {
     raw_rows: usize,
     fallback: bool,
     lookup_history: bool,
-    /// The venue answered for this client ID with an order it never placed.
-    lookup_refused: bool,
 }
-/// What a lookup row says about placement: a refusal, or a terminal row with nothing
-/// filled and no reason, is not evidence the order was placed.
-enum Placement {
-    Placed,
-    Refused,
-    Unconfirmed,
-}
-fn placement(row: &crate::account::NativeOrder) -> Placement {
+/// A refusal, or a terminal row with nothing filled and no user cancel, is not evidence
+/// the order was placed. Nor is it proof against: the client ID may be another send's.
+fn placed(row: &crate::account::NativeOrder) -> bool {
     if matches!(row.status.as_str(), "REJECTED" | "EXPIRED") {
-        return Placement::Refused;
+        return false;
     }
     let terminal = matches!(row.status.as_str(), "CLOSED" | "CANCELED");
-    if !terminal || row.size != row.remaining_size {
-        return Placement::Placed;
-    }
-    match row.cancel_reason.as_str() {
-        "USER_CANCELED" => Placement::Placed,
-        "" => Placement::Unconfirmed,
-        _ => Placement::Refused,
-    }
+    !terminal || row.size != row.remaining_size || row.cancel_reason == "USER_CANCELED"
 }
 impl Request {
     /// Admit the delivered page through its own leg; a stale leg admits nothing
@@ -446,7 +432,6 @@ impl History {
             raw_rows: 0,
             fallback: false,
             lookup_history: false,
-            lookup_refused: false,
         };
         self.issue(cx, account, request);
     }
@@ -587,10 +572,8 @@ impl History {
                 && page.fresh(row.id.clone())
             {
                 if let Ok(order) = crate::account::map_order(&row) {
-                    match placement(&row) {
-                        Placement::Placed => page.stage(Output::Lookup(order)),
-                        Placement::Refused => request.lookup_refused = true,
-                        Placement::Unconfirmed => {}
+                    if placed(&row) {
+                        page.stage(Output::Lookup(order));
                     }
                 } else {
                     request.valid = false;
@@ -954,8 +937,6 @@ impl History {
         };
         let lookup = matches!(request.query, Query::OrderByClientId { .. });
         let sort = !matches!(request.query, Query::PublicTrades { .. });
-        // Even a complete open+history scan is never absence; only a refusal row is (TEAL-43).
-        let definitive = request.lookup_refused;
         let _ = request.history.finish_with(cx, result, move |mut rows| {
             if lookup {
                 #[derive(Serialize)]
@@ -972,7 +953,8 @@ impl History {
                 });
                 return serde_json::to_string(&Lookup {
                     found: order.is_some(),
-                    definitive: order.is_none().then_some(definitive),
+                    // Neither a complete scan nor a refusal row is absence (TEAL-43).
+                    definitive: order.is_none().then_some(false),
                     order,
                 })
                 .map_err(|e| VenueError::new(e.to_string()));

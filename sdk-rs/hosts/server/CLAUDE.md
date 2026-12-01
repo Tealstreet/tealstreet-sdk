@@ -180,7 +180,41 @@ restores as running): a box restart, a user move to another box, the 48 h
 lapse, and a Cosigned choice made while this box holds no DELEGATED resident for the
 account all let a Delegated device that missed `mode_released` hand its key over again
 (accepted by the lead as a limitation, 2026-11-28; `DELEGATED_RETENTION.md`). The caller contract is in
-`docs/plans/callers/delegated-action-frames.md` -> "Mode release and claim". In-place handover that keeps algos running is not implemented (AGT-383). A proved DELEGATED join upgrades
+`docs/plans/callers/delegated-action-frames.md` -> "Mode release and claim".
+**AGT-383 slice 1, in-place return:** an account built COSIGNED and later upgraded still
+has its browser signer, so its release does not stop or rebuild it. `return_delegated`
+runs instead, in one step under the `accounts`, holders and signer locks:
+`AccountSigner::return_to_browser` (the reverse of `upgrade_proven`) reinstalls the
+original remote provider, drops the alias map, revokes the resident key and returns the
+link from server-owned to the joining socket (`SignerLink::return_to_browser`); the bar
+is set as for a release; parked holders and every other socket's DELEGATED hold are
+detached (told `mode_released`), since a DELEGATED device cannot sign; the joining
+socket takes the hold. A DELEGATED hold is found by the mode it was admitted with
+(`Holders::delegated_holds`), not only by its later confirmation: the session confirms
+after `join().await`, and a hold still unconfirmed at the switch once survived it,
+then confirmed, parked, resumed and took the link (Review B, #3906). Any DELEGATED hold
+or confirmation after the switch (a probed DELEGATED join past its mode check,
+`resume_delegated` past `release_parked_label`, a late `confirm_signing_mode`) rechecks
+the account's mode under the holders lock and is refused with `mode_released`. The actor, its chases and TWAPs are never told anything; COSIGNED
+tabs stay attached and hear `actualMode: cosigned`. A signature in flight (an algo mid-sign)
+refuses the switch with transient `mode_transition_busy`: that work finishes under the
+resident alone and the bar is not set. `park` and `resume` skip a holder the switch
+detached (`Holders::detached_sockets`), so a DELEGATED device can never take signing on
+the COSIGNED account; a detached socket that holds again (a COSIGNED rejoin with its own
+proof) is an ordinary holder and parks normally, and its one close consumes the entry.
+The joiner's own other DELEGATED labels are detached too, and a label detached from a
+socket that keeps another alias loses `holds_label` (`Holders::detached_labels`). An
+AGT-79 dispose decided before the switch rechecks the mode under the accounts lock
+(`dispose_departed_delegated`): a returned account that is still held is kept. Holds
+report the locked decision (`HoldOutcome`). Every path that drops a join releases its
+hold too (`Session::drop_unconfirmed_join`, like a closed socket): a DELEGATED confirm that
+did not commit (released, or its token expired during the join) and a refused or released
+post-join hold (`commit_join_hold`). A last DELEGATED holder leaving then arms retention, or
+evicts an already stopped account, instead of pinning the key past its bound. A resume never passes the bar, even with
+`claimDelegated` (`delegated_bar_set`). From
+then on the ordinary COSIGNED lifecycle applies (60 s resume window, 15 s signature
+timeout). An account built DELEGATED (no link) is still released and rebuilt as above
+until slice 2. A proved DELEGATED join upgrades
 a supported COSIGNED resident without replacing its actor, orders or algo jobs.
 Public-key handovers locally match the candidate to the original provider's
 completed Ethereum/Stark binding or canonical Ed25519 public identity. Schnorr
@@ -222,9 +256,9 @@ mappings reject `signingKey` and empty signing secrets. The canonical registry
 setup validates the material before the unchanged private-startup proof. There
 is no fallback to the old scalar-in-init layout.
 
-The existing Bybit identity-sharing namespace and remote `keyId` scheme remain
-unchanged in both modes. Other hosted venues retain their current account-label
-identity; that distinction does not gate DELEGATED or COSIGNED admission.
+Bybit keeps its published identity digest and remote `keyId` in both modes.
+Other hosted venues key private accounts by canonical public identity (see Hosted
+private identity); identity does not gate DELEGATED or COSIGNED admission.
 
 Private COSIGNED admissions require possession proof independently of
 DELEGATED hosted eligibility. The COSIGNED proof-ready catalog does not restrict
@@ -437,7 +471,8 @@ before the venue. A numeric WOO ID needs NX router and SDK outbox outcome checks
 to accept it before the box emits one. The router UUID/fingerprint ledger
 remains primary dedupe in every case. Backpack and GRVT also omit the caller ID: their numeric fields cannot carry
 the UUID losslessly. HyroTrader omits it because the native codec supports no
-caller IDs. Those native validators are unchanged; explicit unsupported caller
+caller IDs. Bitrue omits it because its adapter caps caller IDs at 31 characters,
+below both lossless forms. Those native validators are unchanged; explicit unsupported caller
 IDs still refuse. Bybit protection also omits its unsupported caller ID and
 reports null, as do orders whose adapter refuses a caller ID by shape
 (`trigger_refuses_caller_id`: BloFin, Phemex, OKX, Bitget, KuCoin, Bitunix, ApeX Omni,
@@ -572,7 +607,13 @@ record per device, marked held every 60 s while it holds), until that device
 proves it; one device's proof never cancels another's. Only a Pong echoing a
 keepalive Ping written after the frame proves it (`out::Delivery`); no other
 inbound frame does. `Joined` carries the joining socket's own outbox and queue, so
-a replay reaches the joiner, not whoever signs. Debts not held by a named device are
+a replay reaches the joiner, not whoever signs. A same-socket re-init under
+another `instanceId` (each NX reload, or a bare COSIGNED resume named by its init)
+sends `Joined` with `replaces`, moving the socket out of only that record: another
+label joining the same socket moves nothing. A record left with no socket was
+replaced, not gone, so it is dropped with no bare departure or cap overflow, and
+later ends are not owed to it. Its debts and earlier sends, proved through the
+socket's own `Delivery`, are unchanged (#3864). Debts not held by a named device are
 kept apart (the invariant is spelled out at `algos::Unheard`). Nobody holding the
 account, with no bare client gone recently, leaves one any joiner may take and
 then settle by its own proof. Bare clients (no `instanceId`) cannot be told apart,
@@ -698,7 +739,9 @@ Only the socket whose resume consumed the id may claim, one label at a time, and
 owner, label, venue, identity digest and `same_handover_settings` must match.
 The claim cancels retention like any admitted hold and never revives a disposed,
 replaced or retention-expired account. Every refusal is the transient
-`resume_unavailable` init error; the client falls back to the ordinary handover.
+`resume_unavailable` init error, and the client falls back to the ordinary handover,
+except on an account a Cosigned choice barred (a release or an AGT-383 in-place
+return): that refusal is the permanent `mode_released`.
 Clients send `resume` only for advertised labels, so an older box never sees it.
 
 ## DELEGATED intent clock skew
@@ -739,3 +782,19 @@ drain refusals settle notSent (a drained start still keeps its pre-existing
 interrupted receipt); accepted edits keep the existing unknown algo receipt and
 reconcile through account events/state. Exact units/limits and mobile event
 names live in docs/plans/callers/delegated-action-frames.md.
+
+## Hosted private identity
+
+Private hosted registry keys use the verified user and canonical public credential
+within its venue/network/site namespace and native product; account names remain
+per-connection labels. Sibling products share credential scope, but have separate
+actors and TWAP owners. GRVT login-key and provider-captured API passphrase changes
+use explicit settings replacement, compared through process-salted digests.
+Wallet public fields bind that credential; Lighter keeps its label identity because
+its registered-key admission owns that read. Paradex keys on `subkeyAddress`.
+DELEGATED construction derives the signer or Stark key from the sealed secret and
+refuses a differing claim (`identity::check_sealed_signer`). This does not enable a venue or replace its
+possession proof. See `docs/plans/callers/hosted-account-identity.md` for the host
+fields and NEEDS-NX requirements. Existing public-only identities remain unchanged.
+The non-Bybit TWAP owner moved from uid to actor digest; roll that release only
+through the pre-roll check in `DESIGN.md` under "Drain and roll".

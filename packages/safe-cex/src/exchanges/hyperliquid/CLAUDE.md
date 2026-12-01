@@ -1726,7 +1726,10 @@ replacement's freshly minted cloid as `clientOrderId`. Callers reading
 
 **Lookup** (`findOrderByClientOrderId`) asks `orderStatus` with the cloid as
 `oid`, which also answers for filled and cancelled orders and, unlike
-`fetchOrders` here, never writes the store. A miss is still never definitive.
+`fetchOrders` here, never writes the store. A miss is still never definitive,
+and neither is a found `*Rejected` row: Hyperliquid keeps no cloid unique, even
+among open orders, and `orderStatus` answers with the latest order under it
+(live capture 2026-12-01, TEAL-43), so a rejected row can hide a live one.
 
 **The WS handler reads the record first.** `handleOrderUpdates` looks the
 frame's `cloid` up (`getPlacementRecord`) before any inference. On a hit it
