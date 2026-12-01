@@ -345,7 +345,9 @@ fn spot_by_side_outranks_a_plain_percent_price_on_the_same_symbol() {
 fn spot_without_a_band_keeps_its_cancel_replace_with_no_read() {
     let mut h = spot("");
     amend(&mut h, 91, "maker", Some(50000.0), None);
+    assert!(!h.has_request("/api/v3/referencePrice"));
     cancels(&mut h, SPOT_ORDER);
+    assert!(!h.has_request("/api/v3/referencePrice"));
 }
 
 #[test]
