@@ -482,6 +482,7 @@ impl OwnPlacements {
             .cloned()
             .collect();
         let now = Instant::now();
+        let mut seen = Vec::new();
         for key in settled {
             let Some((aliases, _)) = self.provisional.remove(&key) else {
                 continue;
@@ -489,6 +490,7 @@ impl OwnPlacements {
             if !named.contains(&key.1) {
                 self.mark_joint(&key, &aliases, now);
             }
+            seen.push(key);
         }
         // A placement completes with an existing id only when it joined it.
         let [symbol] = symbols else {
@@ -496,7 +498,9 @@ impl OwnPlacements {
         };
         for id in named.into_iter().filter(|id| joinable.contains(id)) {
             let key = (symbol.clone(), id);
-            if !self.joint.contains_key(&key) {
+            // A leg already seen in flight was just settled; an expectation left for
+            // it would let the next leg anyone adds count as this account's own.
+            if !self.joint.contains_key(&key) && !seen.contains(&key) {
                 if self.own_joins.len() >= CAPACITY {
                     self.own_joins.retain(|_, expiry| now < *expiry);
                 }
@@ -923,6 +927,24 @@ mod tests {
         placements.link(BTC, "c99", &["99".into()]);
         assert!(placements.placed(BTC, "c77"), "its own join");
         assert!(!placements.placed(BTC, "c99"), "not joinable: joint");
+    }
+
+    /// Review at 590b4945: an own join whose leg row arrived before its ack is
+    /// settled from `provisional` and must leave no `own_joins` expectation, or a
+    /// later leg another login adds to the same algo would be claimed here.
+    #[test]
+    fn a_row_first_own_join_leaves_no_expectation_for_another_logins_leg() {
+        let symbols = [BTC.to_owned()];
+        let mut placements = OwnPlacements::default();
+        placements.record(BTC, "77");
+        placements.observe_legs(&[leg("77_sl")], |_| false);
+        let joinable = placements.joinable(&symbols);
+        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| true);
+        placements.settle(&symbols, Some(r#"["77"]"#), &joinable);
+        placements.observe_legs(&[leg("77_sl")], |_| false);
+        placements.observe_legs(&[leg("77_sl"), leg("77_tp")], |_| false);
+        placements.link(BTC, "b-child", &["77".into()]);
+        assert!(!placements.placed(BTC, "b-child"), "A claimed B's leg");
     }
 
     /// A leg that appears while this account's own command on the symbol is in
