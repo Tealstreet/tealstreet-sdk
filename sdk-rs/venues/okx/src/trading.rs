@@ -198,8 +198,9 @@ pub struct Acknowledged {
     pub(crate) symbol: String,
     inst_id: String,
     algo: bool,
-    /// Placed as a bracket-linked entry, so its cancel reads it back (TEAL-19).
-    linked: bool,
+    /// The full `clOrdId` of a bracket-linked entry, so its cancel reads it back
+    /// and holds the read-back to this exact link (TEAL-19).
+    link: Option<String>,
     pub version: u64,
 }
 struct Job {
@@ -230,6 +231,8 @@ struct Cascade {
     inst_id: String,
     /// Native algo ids this command cancels anyway.
     cancelling: Vec<String>,
+    /// The entry's full `clOrdId` as placed, from the store or the placement ack.
+    known: String,
     /// From the entry's read-back: its link stem and side, and whether it is
     /// past the window in which a leg placement could still be in flight.
     link: String,
@@ -250,13 +253,13 @@ enum CascadeStep {
 impl Cascade {
     fn unconfirmed(&self, reason: &str) -> String {
         format!(
-            "OKX couldn’t confirm entry {} was cancelled unfilled ({reason}), so any stop-loss or take-profit attached to it stays open. Cancel them if you no longer want them",
+            "OKX couldn’t confirm entry {} was cancelled unfilled ({reason}), so any stop-loss or take-profit attached to it may still be open. Cancel them if you no longer want them",
             self.entry
         )
     }
     fn leg_unknown(&self, kind: OrderType, reason: &str) -> String {
         format!(
-            "OKX couldn’t confirm the {} of cancelled entry {} was cancelled ({reason}). Check your open orders and cancel it if it’s still there",
+            "OKX couldn’t confirm the {} of cancelled entry {} was cancelled ({reason}), so it may still be open. Check your open orders and cancel it if it’s still there",
             leg_name(kind),
             self.entry
         )
@@ -1446,20 +1449,25 @@ impl Okx {
             .collect();
         let mut cascade = Vec::new();
         for id in &ids {
-            let inst_id = match cx.store.order(id) {
+            let (inst_id, known) = match cx.store.order(id) {
                 Some(entry)
                     if !is_algo(entry.kind)
                         && entry.filled == 0.0
                         && entry_link(entry.client_order_id.as_deref()).is_some() =>
                 {
-                    cx.store
+                    let inst_id = cx
+                        .store
                         .market(&entry.symbol)
                         .ok_or_else(|| "unknown market".to_owned())?
                         .id
-                        .clone()
+                        .clone();
+                    (inst_id, entry.client_order_id.clone().unwrap_or_default())
                 }
                 None => match self.trading.acknowledged.get(id) {
-                    Some(order) if order.linked => order.inst_id.clone(),
+                    Some(order) if order.link.is_some() => (
+                        order.inst_id.clone(),
+                        order.link.clone().unwrap_or_default(),
+                    ),
                     _ => continue,
                 },
                 Some(_) => continue,
@@ -1479,6 +1487,7 @@ impl Okx {
                 entry: id.clone(),
                 inst_id,
                 cancelling: cancelling.clone(),
+                known,
                 link: String::new(),
                 side: String::new(),
                 pos_side: String::new(),
@@ -2028,15 +2037,26 @@ impl Okx {
                         return Err("foreign order row".into());
                     }
                     cancelled = matches!(row.state, "canceled" | "mmp_canceled");
-                    let Some((link, legs, window)) = entry_link(Some(row.cl_ord_id)) else {
-                        return Ok(None);
-                    };
+                    // A negative or non-finite fill is unreadable, never "not zero".
                     let filled = row
                         .acc_fill_sz
                         .parse::<f64>()
                         .ok()
-                        .filter(|n| n.is_finite())
+                        .filter(|n| n.is_finite() && *n >= 0.0)
                         .ok_or("unreadable fill size")?;
+                    // A partly filled entry keeps its legs.
+                    if filled > 0.0 {
+                        return Ok(None);
+                    }
+                    // This entry is known linked: a row that can't name the link proves
+                    // nothing, so its legs are named as possibly open (ruling 6a).
+                    let Some((link, legs, window)) = entry_link(Some(row.cl_ord_id)) else {
+                        return Err("OKX didn’t report its link".to_owned());
+                    };
+                    // Another stem or leg mark would read the wrong legs, or too few.
+                    if row.cl_ord_id != cascade.known {
+                        return Err("its link doesn’t match the one placed".to_owned());
+                    }
                     match (row.state, filled == 0.0) {
                         ("canceled" | "mmp_canceled", true) => {
                             // An unreadable creation time is treated as recent.
@@ -2121,9 +2141,18 @@ impl Okx {
                             && !row.side.is_empty()
                             && row.side != cascade.side =>
                     {
-                        Ok(matches!(row.state, "live" | "partially_effective")
-                            .then(|| row.algo_id.to_owned())
-                            .filter(|algo| !cascade.cancelling.contains(algo)))
+                        // Only a proven terminal state resolves the leg; an active one
+                        // (including `pause`) is cancelled, and an unknown one is named.
+                        match row.state {
+                            "live" | "partially_effective" | "pause" => {
+                                Ok(Some(row.algo_id.to_owned())
+                                    .filter(|algo| !cascade.cancelling.contains(algo)))
+                            }
+                            "effective" | "canceled" | "order_failed" | "partially_failed" => {
+                                Ok(None)
+                            }
+                            state => Err(format!("its state is {state:?}")),
+                        }
                     }
                     _ => Err("its row doesn’t match the entry".to_owned()),
                 });
@@ -2549,7 +2578,10 @@ impl Okx {
                             symbol: market.symbol.clone(),
                             inst_id: identity.inst_id,
                             algo: !ack.algo_id.is_empty(),
-                            linked: entry_link(identity.cl_ord_id.as_deref()).is_some(),
+                            link: identity
+                                .cl_ord_id
+                                .clone()
+                                .filter(|id| entry_link(Some(id)).is_some()),
                             version: self.account.revision,
                         },
                     );
