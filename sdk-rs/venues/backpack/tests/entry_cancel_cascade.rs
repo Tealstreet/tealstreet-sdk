@@ -413,12 +413,13 @@ fn an_unconfirmed_entry_cancel_names_its_legs() {
     );
 }
 
-#[test]
-fn a_leg_this_command_already_cancels_is_not_cancelled_twice() {
+/// Leg 101 is in the user's own list: the cascade leaves its cancel to that
+/// step, whose reply must still prove it cancelled. Order: the entry goes first.
+fn mixed_cancel(user_reply: &str) -> Result<String, safe_cex_engine::VenueError> {
     let mut e = bracket("0");
-    cancel(&mut e, &["100", "101"]);
+    cancel(&mut e, &["101", "100"]);
     let r = next(&mut e);
-    assert!(is_cancel(&r, "100"));
+    assert!(is_cancel(&r, "100"), "the linked entry is cancelled first");
     reply(
         &mut e,
         &r,
@@ -449,8 +450,30 @@ fn a_leg_this_command_already_cancels_is_not_cancelled_twice() {
     reply(&mut e, &r, 200, &leg_row("102", TAKE, "150", "Cancelled"));
     let r = next(&mut e);
     assert!(is_cancel(&r, "101"));
-    reply(&mut e, &r, 200, "{}");
-    assert!(finished(&idle(&mut e)).is_ok());
+    reply(&mut e, &r, 200, user_reply);
+    finished(&idle(&mut e))
+}
+
+#[test]
+fn a_leg_this_command_already_cancels_is_not_cancelled_twice() {
+    assert!(mixed_cancel(&leg_row("101", STOP, "130", "Cancelled")).is_ok());
+}
+
+#[test]
+fn the_users_own_cancel_of_a_live_leg_must_prove_it_cancelled() {
+    for body in [
+        leg_row("101", STOP, "130", "TriggerPending"),
+        "{}".to_owned(),
+    ] {
+        let error = mixed_cancel(&body).unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("stop-loss 101 of cancelled entry 100 may still be open"),
+            "{}",
+            error.message
+        );
+    }
 }
 
 #[test]

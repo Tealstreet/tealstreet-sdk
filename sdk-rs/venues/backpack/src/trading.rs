@@ -1699,6 +1699,9 @@ impl Backpack {
                                 cascade.after_leg_reply(index, kind, response.body);
                             }
                             (None, _) if job.watch_links => {
+                                if let Some(cascade) = job.cascade.as_mut() {
+                                    cascade.after_user_cancel(id, response.body);
+                                }
                                 if let Some(note) = cascade::missed_link(
                                     cx.store,
                                     &self.trading.links,

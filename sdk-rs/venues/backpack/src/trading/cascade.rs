@@ -270,7 +270,7 @@ pub(super) fn attach(
         cancelling: ids.to_vec(),
         ..Cascade::default()
     };
-    for step in steps {
+    for step in steps.iter_mut() {
         let Step::Cancel { id, link, .. } = step else {
             continue;
         };
@@ -303,6 +303,17 @@ pub(super) fn attach(
             owed: Vec::new(),
         });
     }
+    // Linked entries go first, so their legs are read before any of the user's
+    // own cancels of them; the order of independent cancels is not significant.
+    steps.sort_by_key(|step| {
+        !matches!(
+            step,
+            Step::Cancel {
+                link: Some(Link::Entry(_)),
+                ..
+            }
+        )
+    });
     (!cascade.entries.is_empty()).then_some(cascade)
 }
 
@@ -533,6 +544,26 @@ impl Cascade {
         self.entries[index].settle_leg(kind);
     }
 
+    /// After one of the user's own cancels: a live leg this command left to it
+    /// settles only on that leg's own terminal row.
+    pub(super) fn after_user_cancel(&mut self, id: &str, body: &str) {
+        let owed: Vec<(usize, OrderType)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .flat_map(|(index, entry)| {
+                entry
+                    .owed
+                    .iter()
+                    .filter(|(_, owed)| owed.as_deref() == Some(id))
+                    .map(move |(kind, _)| (index, *kind))
+            })
+            .collect();
+        for (index, kind) in owed {
+            self.after_leg_reply(index, kind, body);
+        }
+    }
+
     /// After a leg's failed cancel. A refusal names the leg; an unknown one stays owed.
     pub(super) fn after_leg_cancel(
         &mut self,
@@ -622,8 +653,13 @@ impl Cascade {
                             link: Some(link),
                         });
                     }
-                    // Gone, or this command's own cancel of it reports it.
-                    Ok(_) => entry.settle_leg(kind),
+                    // The user's own cancel of it must prove it, as a cascade cancel would.
+                    Ok(Some(id)) => {
+                        if let Some(owed) = entry.owed.iter_mut().find(|(owed, _)| *owed == kind) {
+                            owed.1 = Some(id);
+                        }
+                    }
+                    Ok(None) => entry.settle_leg(kind),
                     Err(reason) => {
                         let note = entry.leg_unknown(kind, None, &reason);
                         entry.settle_leg(kind);
