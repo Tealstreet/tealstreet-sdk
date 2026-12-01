@@ -242,6 +242,7 @@ const REDUCE_ONLY_MESSAGE: &str = "No open positions to close.";
 
 /// Only the exact captured pair: HTTP 200 with string `code` 300009 and exactly this
 /// `msg`. Anything else, including another message under 300009, keeps its classification.
+/// The TS reference shows KuCoin's own `msg`; here it stays in `venue_message`, as for WOO (#3920).
 fn reduce_only_refusal(status: u16, body: &str) -> Option<VenueError> {
     #[derive(Deserialize)]
     struct Refusal {
@@ -1417,17 +1418,14 @@ impl Kucoin {
             _ => {}
         }
         if let Err(error) = result {
-            let replacing = match &request.step.call {
+            let (placing, replacing) = match &request.step.call {
                 Call::PlaceAfterCancel {
                     symbol, amended, ..
-                } => Some((symbol.clone(), *amended)),
-                _ => None,
+                } => (true, Some((symbol.clone(), *amended))),
+                Call::Place => (true, None),
+                _ => (false, None),
             };
             let confirming = request.step.call.confirms_cancel();
-            let placing = matches!(
-                request.step.call,
-                Call::Place | Call::PlaceAfterCancel { .. }
-            );
             if let Call::ConfirmCancel(mut replacement) = request.step.call
                 && replacement.read_retries < 2
             {

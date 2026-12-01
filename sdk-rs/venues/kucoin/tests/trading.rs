@@ -1702,6 +1702,52 @@ fn a_reduce_only_order_with_nothing_to_reduce_is_the_engine_refusal() {
     }
 }
 
+/// Cancel-then-replace with the replacement refused by `body`; the cancel took effect.
+fn refused_amend_replacement(status: u16, body: &str) -> (String, safe_cex_engine::VenueError) {
+    let mut h = Harness::new();
+    h.set_order("old", OrderType::Limit, 6.0);
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: "old".into(),
+        price: Some(101.0),
+        amount: None,
+    });
+    h.metadata(false, "CROSS");
+    let cancel = h.take("/api/v1/orders/old");
+    h.response(
+        &cancel,
+        200,
+        r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
+    );
+    h.pace();
+    h.confirm_cancel("old", 10.0, 4.0);
+    let create = h.take("/api/v1/orders");
+    h.response(&create, status, body);
+    h.pace();
+    assert!(!h.has("/api/v1/orders"));
+    let text = h.done(1).unwrap_err();
+    let [error] = std::mem::take(&mut h.failures).try_into().unwrap();
+    (text, error)
+}
+
+#[test]
+fn a_reduce_only_refusal_of_an_amend_replacement_says_the_order_is_gone() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    let (status, body) = reduce_only_capture();
+    let (text, error) = refused_amend_replacement(status, &body);
+    assert!(
+        text.contains("order was cancelled and its replacement was declined"),
+        "{text}"
+    );
+    assert!(text.contains(REDUCE_ONLY_REFUSED), "{text}");
+    assert_eq!(error.venue_code.as_deref(), Some("300009"));
+    // The outcome is whatever master gives any refused replacement after an
+    // effective cancel; only the reason text changes.
+    let (_, master) =
+        refused_amend_replacement(200, r#"{"code":"300003","msg":"Balance insufficient"}"#);
+    assert_eq!((error.kind, error.outcome), (master.kind, master.outcome));
+}
+
 #[test]
 fn the_reduce_only_body_on_a_cancel_keeps_the_ordinary_verdict() {
     use safe_cex_engine::{Outcome, error::REDUCE_ONLY_REFUSED};
