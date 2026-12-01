@@ -562,7 +562,8 @@ Clear screen.
 
 ### `login`, `logout`, `auth` &nbsp; _(standalone-only)_
 
-OAuth flow. `whoami` shows the current logged-in user. Listens on port 9876
+OAuth flow: the browser page asks you to click **Sign in the CLI** after you
+sign in. `whoami` shows the current logged-in user. Listens on port 9876
 for the OAuth callback.
 
 ### `logs` / `log` / `clearlogs` &nbsp; _(standalone-only)_

@@ -1439,8 +1439,10 @@ SDK.
   Coinbase). Hyperliquid's passive limit modify moves the order to a new oid
   that keeps the cloid (live capture, TEAL-29). HL's `orderStatus` by that cloid
   then answers with the cancelled original, so the SDK answers lookups from the
-  held order. Hyperliquid also refuses a caller ID already on an open order,
-  because HL itself would accept the duplicate. A cancel+replace path gives the replacement a GENERATED ID: reuse
+  held order. Hyperliquid also refuses a caller ID held by an open order, a
+  queued placement, or a sent placement not yet proven refused (including Unknown
+  outcomes on any symbol), at admission and again when the write is prepared,
+  because HL itself would accept the duplicate (TEAL-48). A cancel+replace path gives the replacement a GENERATED ID: reuse
   collides with venue uniqueness rules (Bybit/OKX/Bitget reject it, Binance Spot
   refuses it until the old order fills, Coinbase dedupes and returns the
   cancelled order without creating one), and `Order` carries no record of
@@ -2643,7 +2645,8 @@ page routing, replacement replies, the bound and zero write replay.
 
 Relay-failure notices strip URL queries from upstream error messages before
 reporting reconnect state. A tunnel expiry carrying `frozenMs` (the page was frozen past
-its deadline, TEALSTREET-NEXT-E48) raises no notice and logs one warning instead: the relay
+its deadline, TEALSTREET-NEXT-E48, or its readiness dial stayed connecting through a freeze,
+E46) raises no notice and logs one warning instead: the relay
 never had a chance to answer. The request still fails, and the next on-time expiry reports.
 All three relay-failure sites (managed `beforeRelease`, legacy/opaque dispatch and prepare
 failure) go through `reportRelayFailure`, and each has its own test. Lateness is wall

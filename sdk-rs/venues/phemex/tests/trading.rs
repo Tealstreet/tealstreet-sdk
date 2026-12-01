@@ -1,5 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 //! Documented g-API payloads and mutation lifecycle regressions.
+#[path = "trading/native_amend.rs"]
+mod native_amend;
 mod support;
 #[path = "support/unknown_fields.rs"]
 mod unknown_fields;
@@ -281,6 +283,20 @@ fn p(r: &HttpRequest, key: &str) -> Option<String> {
 
 fn ack(r: &HttpRequest, id: &str) -> Value {
     json!({"code":0,"data":{"orderID":id,"clOrdID":p(r,"clOrdID").unwrap(),"symbol":"BTCUSDT","side":p(r,"side").unwrap(),"posSide":p(r,"posSide").unwrap(),"orderType":p(r,"ordType").unwrap(),"orderQtyRq":p(r,"orderQtyRq").unwrap(),"priceRp":p(r,"priceRp").unwrap_or("0".into()),"ordStatus":"New","execStatus":"New","timeInForce":"GoodTillCancel"}})
+}
+
+/// A limit carrying a stop-loss leg: its edits still cancel and re-place, where a
+/// plain limit is replaced natively (`trading/native_amend.rs`).
+fn bracketed_limit(e: &mut Engine<PhemexPerpetuals>) {
+    let mut parent = order("old");
+    parent.stop_loss = Some(68000.);
+    e.store_mut().upsert_order(parent);
+    let mut sl = order("old__stop_loss");
+    sl.parent_id = Some("old".into());
+    sl.kind = OrderType::StopLoss;
+    sl.trigger_type = Some(StopTriggerType::LastPrice);
+    sl.price = 68000.;
+    e.store_mut().upsert_order(sl);
 }
 
 fn order(id: &str) -> Order {
@@ -1271,12 +1287,22 @@ fn a_hedged_close_amended_stays_on_its_position_side() {
         socket,
         vec![json!({
             "orderID":"old","symbol":"BTCUSDT","side":"Sell","posSide":"Long","ordType":"Limit",
-            "ordStatus":"New","orderQty":"0.1","cumQty":"0","leavesQty":"0.1","priceRp":"69000",
+            "ordStatus":"PartiallyFilled","orderQty":"0.1","cumQty":"0.04","leavesQty":"0.06","priceRp":"69000",
             "timeInForce":"PostOnly","transactTimeNs":1_900_000_000_u64,"reduceOnly":false
         })],
     );
     assert!(!e.store().order("old").unwrap().reduce_only);
-    let cancel = amend_old(&mut e);
+    // A partly filled resize still cancels and re-places.
+    let a = command(
+        &mut e,
+        Command::AmendOrder {
+            command: 1,
+            id: "old".into(),
+            price: Some(67900.),
+            amount: Some(0.2),
+        },
+    );
+    let cancel = writes(&a)[0].clone();
     assert_eq!(p(&cancel, "posSide").as_deref(), Some("Long"));
     let a = respond(
         &mut e,
@@ -1328,7 +1354,7 @@ fn imported_unknown_bracket_type_rejects_before_cancel() {
 #[test]
 fn fill_during_cancel_prevents_replacement() {
     let mut e = engine();
-    e.store_mut().upsert_order(order("old"));
+    bracketed_limit(&mut e);
     let a = command(
         &mut e,
         Command::AmendOrder {
@@ -1355,7 +1381,7 @@ fn fill_during_cancel_prevents_replacement() {
 #[test]
 fn cancel_ack_cumulative_fill_prevents_replacement_without_ws_echo() {
     let mut e = engine();
-    e.store_mut().upsert_order(order("old"));
+    bracketed_limit(&mut e);
     let a = command(
         &mut e,
         Command::AmendOrder {
@@ -1710,7 +1736,7 @@ fn standalone_take_profit_amend_preserves_mark_price_trigger() {
 #[test]
 fn accepted_init_cancel_never_replaces_or_tombstones_before_private_finality() {
     let (mut e, socket) = authenticated("OneWay");
-    e.store_mut().upsert_order(order("old"));
+    bracketed_limit(&mut e);
     let a = command(
         &mut e,
         Command::AmendOrder {
@@ -1812,7 +1838,7 @@ fn missing_or_rejected_cancel_results_restore_previous_state() {
         json!({"code":0,"data":{"orderID":"old","ordStatus":"Rejected"}}),
     ] {
         let mut e = engine();
-        e.store_mut().upsert_order(order("old"));
+        bracketed_limit(&mut e);
         let a = command(
             &mut e,
             Command::AmendOrder {
@@ -3931,9 +3957,10 @@ fn amend_old(e: &mut Engine<PhemexPerpetuals>) -> HttpRequest {
 #[test]
 fn a_pending_cancel_ack_is_accepted_and_the_replacement_waits_for_the_socket() {
     let (mut e, socket) = authenticated("OneWay");
-    let mut old = order("old");
-    old.time_in_force = Some(TimeInForce::GoodTillCancel);
-    e.store_mut().upsert_order(old);
+    bracketed_limit(&mut e);
+    e.store_mut().update_order("old", |o| {
+        o.time_in_force = Some(TimeInForce::GoodTillCancel)
+    });
     let cancel = amend_old(&mut e);
     let a = respond(
         &mut e,
@@ -3965,9 +3992,10 @@ fn a_pending_cancel_ack_is_accepted_and_the_replacement_waits_for_the_socket() {
 #[test]
 fn a_socket_frame_that_beats_the_ack_does_not_make_it_unknown() {
     let (mut e, socket) = authenticated("OneWay");
-    let mut old = order("old");
-    old.time_in_force = Some(TimeInForce::GoodTillCancel);
-    e.store_mut().upsert_order(old);
+    bracketed_limit(&mut e);
+    e.store_mut().update_order("old", |o| {
+        o.time_in_force = Some(TimeInForce::GoodTillCancel)
+    });
     let cancel = amend_old(&mut e);
     ws_orders(&mut e, socket, vec![canceled_row("old")]);
     let a = respond(
@@ -4008,7 +4036,7 @@ fn a_moved_partial_stop_keeps_its_quantity_after_a_deactivated_ack() {
 #[test]
 fn a_cancel_of_a_gone_order_settles_and_never_replaces() {
     let (mut e, _) = authenticated("OneWay");
-    e.store_mut().upsert_order(order("old"));
+    bracketed_limit(&mut e);
     let a = command(
         &mut e,
         Command::CancelOrders {
@@ -4025,7 +4053,7 @@ fn a_cancel_of_a_gone_order_settles_and_never_replaces() {
     assert!(e.store().order("old").is_none());
 
     let (mut e, _) = authenticated("OneWay");
-    e.store_mut().upsert_order(order("old"));
+    bracketed_limit(&mut e);
     let cancel = amend_old(&mut e);
     let a = raw(
         &mut e,
@@ -4039,7 +4067,7 @@ fn a_cancel_of_a_gone_order_settles_and_never_replaces() {
 #[test]
 fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
     let (mut e, _) = authenticated("OneWay");
-    e.store_mut().upsert_order(order("old"));
+    bracketed_limit(&mut e);
     let cancel = amend_old(&mut e);
     let a = respond(
         &mut e,
@@ -4453,7 +4481,7 @@ fn a_nuke_cancels_account_wide_because_a_symbol_cancel_misses_unseen_orders() {
 #[test]
 fn a_replacement_waiting_on_its_cancel_rereads_the_account() {
     let (mut e, _socket) = authenticated("OneWay");
-    e.store_mut().upsert_order(order("old"));
+    bracketed_limit(&mut e);
     let r = amend_old(&mut e);
     let a = respond(
         &mut e,
@@ -5076,7 +5104,7 @@ fn ordinary_replacement_text_matches_master() {
         (503, ""),
     ] {
         let (mut e, _) = authenticated("OneWay");
-        e.store_mut().upsert_order(order("old"));
+        bracketed_limit(&mut e);
         let cancel = amend_old(&mut e);
         let a = respond(
             &mut e,
@@ -5106,7 +5134,7 @@ fn ordinary_cross_symbol_fills_allow_planning_and_replacement() {
         eth.id = "ETHUSDT".into();
         eth.symbol = "ETHUSDT".into();
         e.store_mut().set_markets(vec![btc, eth]);
-        e.store_mut().upsert_order(order("old"));
+        bracketed_limit(&mut e);
         if before_plan {
             protective_exit_frame(&mut e, socket, vec![protective_sparse_fill("ETHUSDT")]);
         }
@@ -5124,7 +5152,7 @@ fn ordinary_cross_symbol_fills_allow_planning_and_replacement() {
 fn ordinary_same_symbol_fills_veto_planning_or_replacement() {
     for before_plan in [true, false] {
         let (mut e, socket) = authenticated("OneWay");
-        e.store_mut().upsert_order(order("old"));
+        bracketed_limit(&mut e);
         if before_plan {
             protective_exit_frame(&mut e, socket, vec![protective_sparse_fill("BTCUSDT")]);
         } else {
@@ -5161,7 +5189,7 @@ fn ordinary_same_symbol_fills_veto_planning_or_replacement() {
 #[test]
 fn ordinary_post_cancel_pause_says_the_order_was_canceled_and_needs_replacement() {
     let (mut e, socket) = authenticated("OneWay");
-    e.store_mut().upsert_order(order("old"));
+    bracketed_limit(&mut e);
     protective_cancel_wait(&mut e);
     let a = command(
         &mut e,
