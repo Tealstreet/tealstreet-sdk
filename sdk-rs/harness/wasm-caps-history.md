@@ -2667,3 +2667,15 @@ keeps its cap.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18331316 | 18330624 | 18341888 |
+
+## 2026-12-01 — #3959 MEXC limit amend band read raises the combined cap
+
+#3959 reads MEXC's live limit-price band before an amend's cancel and refuses a
+replacement past it (TEAL-29). At head `0d600772`, Rust SDK run 46727835848 fails
+`combined consumers` (job 142932304978) and `replay combined consumers` (job
+142932304847) with `combined wasm 18347729 exceeds 18336768 bytes`; no family cap
+is exceeded. Rule 17 gives ceil((18347729 + 10 KiB) / 1 KiB) KiB = 18358272.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18347729 | 18336768 | 18358272 |
