@@ -1,6 +1,6 @@
 //! Typed rare reads; Aster executions carry cumulative PnL, unlike Binance.
 use crate::{AsterDex, Pending, account, sign::Query};
-use safe_cex_engine::history::ReadCompletion;
+use safe_cex_engine::history::{IncompleteReason, ReadCompletion};
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{Interval, OrderStatus, OrderType};
@@ -915,7 +915,8 @@ impl AsterDex {
                 .or_else(|| native_error(r.body)),
             Err(e) => Some(e.into()),
         };
-        let mut full_page = false;
+        let mut incomplete: Option<(IncompleteReason, String)> = None;
+        let mut skipped_notice = None;
         let (root, refusal, result) = match request {
             Request::Fills {
                 root,
@@ -974,15 +975,21 @@ impl AsterDex {
                 skipped,
                 skipped_type,
             } => {
-                full_page = open_window && native_rows >= 1000;
-                if let Some(native) = skipped_type.filter(|_| refusal.is_none()) {
-                    cx.notice(
-                        Level::Warn,
-                        code::ROW_SKIPPED,
-                        format!(
-                            "Aster skipped {skipped} order history rows of unknown type {native}"
-                        ),
+                // Skipped rows leave a gap the caller must not record as covered.
+                if let Some(native) = skipped_type {
+                    let text = format!(
+                        "Aster skipped {skipped} order history rows of unknown type {native}"
                     );
+                    incomplete = Some((
+                        IncompleteReason::CoverageGap,
+                        format!("history is INCOMPLETE: {text}"),
+                    ));
+                    skipped_notice = Some(text);
+                } else if open_window && native_rows >= 1000 {
+                    incomplete = Some((
+                        IncompleteReason::PageFull,
+                        "history is INCOMPLETE: Aster orders read one page and it was full".into(),
+                    ));
                 }
                 rows.sort_by(|a, b| b.created_time.total_cmp(&a.created_time));
                 let refusal = refusal.map(|cause| malformed("order", &cause));
@@ -1044,18 +1051,20 @@ impl AsterDex {
         } else {
             result.map_err(|e| e.to_string())
         };
+        if let (Ok(_), Some(text)) = (&result, skipped_notice) {
+            cx.notice(Level::Warn, code::ROW_SKIPPED, text);
+        }
         let _ = match result {
-            Ok(data) if full_page => {
+            Ok(data) if incomplete.is_some() => {
                 let Owner::Command { id, .. } = root.owner() else {
                     let _ = cx.done_context(&root, data);
                     return;
                 };
                 match ReadCompletion::from_context(cx, id, root.clone()) {
                     Ok(mut completion) => {
-                        completion.incomplete(
-                            safe_cex_engine::history::IncompleteReason::PageFull,
-                            "history is INCOMPLETE: Aster orders read one page and it was full",
-                        );
+                        if let Some((reason, message)) = incomplete {
+                            completion.incomplete(reason, message);
+                        }
                         let _ = completion.finish(cx, Ok(data));
                         return;
                     }

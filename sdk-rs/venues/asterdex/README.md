@@ -60,10 +60,11 @@ row broke. Row values never enter it (Sentry TEALSTREET-NEXT-EDM).
 
 Order history reads a `LIQUIDATION` row (Aster's forced close, a limit IOC at
 the bankruptcy price) as a `limit` order, as Binance and Lighter do. A well-formed
-order row of any other unmapped `type` is left out with one `ROW_SKIPPED` warning
-per page naming the first such code, and still counts toward the full-page
-`PageFull` check. Unknown statuses, missing fields and bad decimals still refuse
-the read (Sentry TEALSTREET-NEXT-EMD).
+order row of any other unmapped `type` is left out: the read finishes INCOMPLETE
+(`coverageGap`) so callers never record that range as covered, one `ROW_SKIPPED`
+warning names the first such code, and the row still counts toward the
+full-page check. A read that fails or retries reports no skip. Unknown statuses,
+missing fields and bad decimals still refuse the read (Sentry TEALSTREET-NEXT-EMD).
 
 A V3 LIMIT amend is one native `PUT /fapi/v3/order` (symbol, orderId, side, the
 order's whole quantity and price). Aster documents that a modify failing
