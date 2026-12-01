@@ -149,10 +149,10 @@ fn record_joining(
                 command: 1,
                 receipts,
             }) => {
-                ledger.record_receipts(&symbols, &legs, receipts);
+                ledger.record_receipts(&symbols, &legs, receipts, None);
             }
             Action::Notice(Notice::CommandDone { command: 1, result }) => {
-                ledger.record_completion(&symbols, &legs, result, held);
+                ledger.record_completion(&symbols, &legs, result, held, None);
                 ledger.settle(&symbols, Some(result), joinable);
             }
             // Not a definitive refusal: the receipts stay recorded.
@@ -276,7 +276,7 @@ fn algo_row(e: &mut Engine<Okx>, business: Socket, row: &str) {
 /// What the actor's `observe_legs` sees: this resident's store, with its own
 /// command on the symbol in flight or not.
 fn observe(ledger: &mut OwnPlacements, e: &Engine<Okx>, in_flight: bool) {
-    ledger.observe_legs(e.store().orders(), |_| in_flight, |_| None);
+    ledger.observe_legs(e.store().orders(), |_| in_flight);
 }
 
 /// Login A places full-position stop `77`; it is A's, and its child is A's.

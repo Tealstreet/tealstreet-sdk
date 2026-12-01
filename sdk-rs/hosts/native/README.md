@@ -222,7 +222,12 @@ identities its own clients placed, read through `AccountHandle::placements`
     OKX algo whose ack was lost is known only by its receipt's `algoClOrdId`). A leg new since the last look, added while no
     own command on that symbol was in flight, makes the order joint; one added
     during an own command is settled by it (`settle`: its completion must name
-    the order). A placement that joins an order it could join at dispatch
+    the order, and the order must have been joinable at dispatch; one the
+    command created that grew in flight is joint). Each id a placement records
+    keeps the leg kinds that placement sent on its symbol (`leg_kinds`: its
+    stop/take-profit kind and attached SL/TP); an order's first look, whenever
+    it comes, that carries any other leg (OKX `_tp`, BloFin `__take_profit`) is
+    joint. Amends record no kinds. A placement that joins an order it could join at dispatch
     (`joinable`) expects that new leg for a minute, when its ack comes before
     the row. A joint order's triggered children link to nobody, by its native
     id or by its rows' client ids and parents, for as long as it stays
