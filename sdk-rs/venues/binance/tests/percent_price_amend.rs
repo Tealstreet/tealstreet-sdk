@@ -605,3 +605,21 @@ fn the_replacement_carries_the_price_the_band_approved_across_a_tick_refresh() {
         .find_map(|field| field.strip_prefix("price="));
     assert_eq!(price, Some("12000"), "{}", replacement.url);
 }
+
+#[test]
+fn a_successful_catalogue_without_the_filter_withdraws_the_band() {
+    let first = PM_EXCHANGE_INFO.replace(r#"]}]}"#, r#"]},{"symbol":7}]}"#);
+    let mut h = pm_with(&first, support::PREMIUM);
+    while !h.has_request("/fapi/v1/exchangeInfo") {
+        h.advance(1_000.0);
+    }
+    let without_band = PM_EXCHANGE_INFO.replace(
+        r#",{"filterType":"PERCENT_PRICE","multiplierUp":"1.0300","multiplierDown":"0.9700","multiplierDecimal":"4"}"#,
+        "",
+    );
+    assert_ne!(without_band, PM_EXCHANGE_INFO);
+    h.respond("/fapi/v1/exchangeInfo", 200, &without_band);
+    h.requests.clear();
+    amend(&mut h, 91, "maker", Some(104.0), None);
+    cancels(&mut h, PM_ORDER);
+}
