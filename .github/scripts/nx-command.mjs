@@ -23,7 +23,7 @@ const INFRA = [
 export function diagnoseOutput(output, root = '') {
   const tests = new Set(); const packages = new Set(); const typeErrors = new Set(); const lint = new Set();
   const infra = new Set();
-  let lintFile = '';
+  const lintFiles = new Map();
   const relative = (path) => (root && path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path);
   for (const raw of output.replace(/\x1b\[[0-9;]*m/g, '').split('\n')) {
     const turbo = TURBO_LINE.exec(raw);
@@ -33,9 +33,9 @@ export function diagnoseOutput(output, root = '') {
     if (test) tests.add((test[1] ?? test[2]).replace(/\s+(?:\d+m?s|\[ \S+ \])$/, ''));
     const type = /^\s*([\w./@-]+\.[cm]?[jt]sx?)(?:\((\d+),(\d+)\): | ?:(\d+):(\d+) - )error (TS\d+):/.exec(line);
     if (type) typeErrors.add(`${scope ? `${turbo[1]} ` : ''}${relative(type[1])}:${type[2] ?? type[4]}:${type[3] ?? type[5]} ${type[6]}`);
-    if (/^\/\S+\.[cm]?[jt]sx?$/.test(line.trim())) lintFile = relative(line.trim());
+    if (/^\/\S+\.[cm]?[jt]sx?$/.test(line.trim())) lintFiles.set(scope, relative(line.trim()));
     const rule = /^\s+\d+:\d+\s+error\s+.+?\s{2,}(@?[a-z0-9][\w-]*(?:\/[\w-]+)*)\s*$/.exec(line);
-    if (rule && lintFile) lint.add(`${lintFile} ${rule[1]}`);
+    if (rule && lintFiles.has(scope)) lint.add(`${lintFiles.get(scope)} ${rule[1]}`);
     const failed = /^\s*Failed:\s+(.+)$/.exec(line);
     if (failed && !turbo) for (const task of failed[1].split(',').map((name) => name.trim())) if (TASK.test(task)) packages.add(task);
     const exited = /^\s*(?:ERROR:?\s+)?([@a-z0-9][\w./@-]*#[a-z][\w:-]*): command \(/i.exec(line);
@@ -53,8 +53,10 @@ export function classifyFailure(child, diagnosis) {
   if (child.signal) return `infra failure (killed by ${child.signal})`;
   if (child.status === 137 || child.status === 143) return `infra failure (killed, exit ${child.status})`;
   const { tests, packages, typeErrors, lint, infra } = diagnosis;
-  if (tests.length || packages.length || typeErrors.length || lint.length) return 'consumer break';
+  if (tests.length || typeErrors.length || lint.length) return 'consumer break';
+  // Turbo also reports a task failed when its process ran out of memory or network.
   if (infra.length) return `infra failure (${infra.join(', ')})`;
+  if (packages.length) return 'consumer break';
   return 'unclassified (no failing test, package, type error or known infra signature found)';
 }
 

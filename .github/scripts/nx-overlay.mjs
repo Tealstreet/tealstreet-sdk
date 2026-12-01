@@ -42,8 +42,10 @@ const blob = (root, ref, file) => text(root, 'ls-tree', ref, '--', file).split(/
 export function describeConflict({ sdk, nx, nxSha, ancestor, head, prefix, files, stderr }) {
   const unmerged = new Set(text(nx, 'diff', '--name-only', '-z', '--diff-filter=U').split('\0').filter(Boolean));
   const mapped = (file) => (prefix ? `${prefix}/${file}` : file);
-  // A refused (non-three-way) apply leaves no unmerged entries; Git names the paths it rejected.
-  const named = files.filter((file) => unmerged.has(mapped(file)) || stderr.includes(mapped(file)));
+  // A refused (non-three-way) apply leaves no unmerged entries; only Git's refusal records name its paths.
+  const refused = new Set([...stderr.matchAll(/^error: (?:patch failed: (.+):\d+|(.+): (?:patch does not apply|does not exist in index|already exists in index))$/gm)]
+    .map((match) => match[1] ?? match[2]));
+  const named = files.filter((file) => (unmerged.size ? unmerged : refused).has(mapped(file)));
   const trailer = text(nx, 'log', '-1', '--first-parent', '--format=%(trailers:key=SdkMirror-RevId,valueonly)',
     '--grep=^SdkMirror-RevId: ', nxSha).split('\n').map((line) => line.trim()).find((line) => /^[a-f0-9]{40}$/.test(line));
   const nxImport = trailer && spawnSync('git', ['cat-file', '-e', `${trailer}^{commit}`], { cwd: sdk }).status === 0 ? trailer : null;
@@ -60,7 +62,11 @@ export function describeConflict({ sdk, nx, nxSha, ancestor, head, prefix, files
   };
 }
 
-export function conflictLines(c) {
+// Git allows newlines in paths; a raw one could start an Actions workflow command line.
+const printable = (path) => (/^[\x20-\x7e]+$/.test(path) ? path : JSON.stringify(path));
+export const markdownCode = (value) => `\`${value.replace(/`/g, "'")}\``;
+
+export function conflictLines(c, quote = (path) => path) {
   const short = (value) => value.slice(0, 12);
   const lines = [`NX overlay conflict: ${c.files.length} file(s) do not apply onto NX baseline ${short(c.nxSha)}`];
   if (c.nxImport) {
@@ -78,7 +84,7 @@ export function conflictLines(c) {
     if (file.nxBehind.length) causes.push(`changed by ${file.nxBehind.join(', ')}, not yet imported into NX`);
     if (file.nxEdited) causes.push('NX copy differs from the SDK at its import (NX-side edit)');
     if (file.nxEdited === false && !causes.length) causes.push('no SDK-side cause found');
-    lines.push(`conflicted file ${file.path}${causes.length ? `: ${causes.join('; ')}` : ''}`);
+    lines.push(`conflicted file ${quote(printable(file.path))}${causes.length ? `: ${causes.join('; ')}` : ''}`);
   }
   return lines;
 }
@@ -146,9 +152,9 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     console.log(JSON.stringify(overlaySdk({ sdk, nx, base, head })));
   } catch (error) {
     if (error.conflict) {
-      const [title, ...details] = conflictLines(error.conflict);
-      for (const line of [title, ...details]) console.error(line);
+      for (const line of conflictLines(error.conflict)) console.error(line);
       if (process.env.GITHUB_STEP_SUMMARY) {
+        const [title, ...details] = conflictLines(error.conflict, markdownCode);
         appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### ${title}\n\n${details.map((line) => `- ${line}\n`).join('')}\n`);
       }
     } else {
