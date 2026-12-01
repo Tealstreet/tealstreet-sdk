@@ -96,6 +96,8 @@ struct Linked {
     symbol: Option<String>,
     side: Option<OrderSide>,
     sent: bool,
+    /// GRVT acknowledged its cancel, so the store must not restore it as open.
+    acked: bool,
     state: State,
     /// Legs whose read or cancel is outstanding, with their native ID once read.
     owed: Vec<(OrderType, Option<String>)>,
@@ -186,6 +188,7 @@ pub(super) fn attach(grvt: &Grvt, cx: &Cx<'_, Pending>, plan: &mut Plan) {
             symbol: order.map(|o| o.symbol.clone()),
             side: order.map(|o| o.side),
             sent: false,
+            acked: false,
             state: State::Cancelling,
             owed: Vec::new(),
         });
@@ -219,6 +222,7 @@ impl Cascade {
     pub(super) fn after_entry_cancel(&mut self, grvt: &Grvt, id: &str) -> Option<Step> {
         let index = self.index(id)?;
         let entry = &mut self.entries[index];
+        entry.acked = true;
         entry.state = State::Reading;
         let identity = Identity {
             sa: grvt.trade_account().ok()?,
@@ -486,9 +490,7 @@ impl Cascade {
     }
     /// Its cancel was acknowledged, so the store must not restore it as open.
     pub(super) fn cancelled(&self, id: &str) -> bool {
-        self.entries
-            .iter()
-            .any(|e| e.id == id && e.state != State::Cancelling)
+        self.entries.iter().any(|e| e.id == id && e.acked)
     }
     /// Every unresolved leg, and every cascade call left unsent or unproven, by name.
     fn pending(&self) -> Vec<String> {

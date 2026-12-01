@@ -752,3 +752,19 @@ fn an_unreadable_client_id_never_rules_a_bracket_out() {
         }
     }
 }
+
+#[test]
+fn a_refused_entry_cancel_leaves_the_entry_open() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel(&mut e, &[ENTRY]);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "cancel_order"),
+        400,
+        r#"{"code":2001,"message":"refused","status":400}"#,
+    );
+    assert!(failure(&actions).message.contains("refused"));
+    assert!(try_http(&actions, "v1/order").is_none());
+    assert_eq!(e.store().order(ENTRY).unwrap().status, OrderStatus::Open);
+}
