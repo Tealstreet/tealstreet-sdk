@@ -174,6 +174,13 @@ it. Software outside this SDK that places a reduce-only conditional order on
 the opposite side with the exact linked leg ID would have that order cancelled;
 this SDK never gives orders caller IDs on Aster.
 
+**Live check** (team V3 key, 2026-12-02, XRPUSDT, this branch's WASM):
+- a full bracket (twice) and an SL-only bracket each lost every leg when only
+  the entry was cancelled;
+- each result was confirmed by REST reads of every order and by a fresh engine;
+- a control run on the unchanged build left both `STOP_MARKET` and
+  `TAKE_PROFIT_MARKET` open.
+
 # Legacy write parity
 
 Split lots, batch rows and separate entry/SL/TP children retain the legacy
