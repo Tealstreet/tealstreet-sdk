@@ -2,12 +2,15 @@
 //! ordered writes on a streamed serial Plan, native continue-on-error cancels as
 //! independent calls of a complete Plan.
 use crate::Pending;
+#[path = "trading/band.rs"]
+mod band;
 #[path = "trading/context.rs"]
 mod context;
 #[path = "trading/diagnostics.rs"]
 mod diagnostics;
 #[path = "trading/reference.rs"]
 mod reference;
+pub use band::{BandRead, PriceBand};
 pub use reference::ReferenceRead;
 #[path = "trading/protection.rs"]
 pub(crate) mod protection;
@@ -64,6 +67,8 @@ pub struct Request {
     protective: bool,
     /// The guarded placement after a proven cancel: its final Claim re-checks the original.
     replacement: bool,
+    /// A LIMIT price move's first destructive write: its final Claim re-checks the band.
+    banded: bool,
 }
 impl Request {
     pub fn settings_scope(&self) -> Option<Option<&str>> {
@@ -145,6 +150,8 @@ struct Job {
     // A limit's cancelReplace may cancel and then refuse the placement.
     replaces_order: Option<String>,
     guard: Option<protection::Guard>,
+    // A LIMIT price move, judged against the band at admission and final Claim.
+    band: Option<band::BandCheck>,
     cancelled: bool,
     // A failed bracket leaves the placed entry without the protection the user asked for.
     entry_with_brackets: Option<(String, usize)>,
@@ -219,6 +226,8 @@ pub struct Trading {
     mode_known: bool,
     /// tradeMinUSDT by contract id. Market limits carry no value minimum.
     min_order_value: HashMap<String, f64>,
+    /// tradingRules limit-price ratios by contract id, with their receipt time.
+    price_bands: HashMap<String, (PriceBand, f64)>,
 }
 
 #[derive(Deserialize)]
@@ -628,6 +637,9 @@ impl Trading {
                 {
                     on_entry(cx);
                     self.read_reference(cx, entry, id, job);
+                } else if let Some(need) = job.band.as_ref().and_then(|b| b.need(self, cx.now)) {
+                    on_entry(cx);
+                    self.read_band(cx, entry, id, job, need, 0);
                 } else {
                     self.admit_job(cx, credentials, entry, id, job, on_entry);
                 }
@@ -761,6 +773,8 @@ impl Trading {
             let protective = run.job.guard.is_some() && matches!(step.call, Call::Cancel { .. });
             let replacement =
                 run.job.guard.is_some() && run.job.cancelled && matches!(step.call, Call::Place);
+            let banded = run.job.band.is_some()
+                && matches!(step.call, Call::Cancel { .. } | Call::Replace { .. });
             let shape = diagnostics::capture(
                 cx,
                 &step,
@@ -785,6 +799,7 @@ impl Trading {
                     params: step.params,
                     protective,
                     replacement,
+                    banded,
                 },
             );
         } else {
@@ -1888,6 +1903,12 @@ impl Trading {
         if !price.is_finite() || price <= 0.0 || price == o.price {
             return Err("Replacement price must change after rounding".into());
         }
+        // Both paths cancel before placing and neither puts the original back.
+        let band = band::BandCheck {
+            order: o.clone(),
+            market_id: market.id.clone(),
+            price,
+        };
         let identity = generated_id(cx)?;
         let mut order = base
             .str("side", side(o.side))
@@ -1930,8 +1951,10 @@ impl Trading {
             guard
                 .check(cx.store, &self.references, cx.now)
                 .map_err(|e| e.message)?;
+            let band = band.gate(self, cx.store, cx.now)?;
             let mut job = self.cancel(cx, &[id.into()])?;
             job.guard = Some(guard);
+            job.band = Some(band);
             job.continue_on_error = false;
             if let Some(Step {
                 call: Call::Cancel { absent_ok, .. },
@@ -1961,6 +1984,7 @@ impl Trading {
                 "Order value is below the BingX minimum of {min_value} USDT; order not changed"
             ));
         }
+        let band = band.gate(self, cx.store, cx.now)?;
         let mut params = order.str("cancelReplaceMode", "STOP_ON_FAILURE");
         // As legacy: a WORKING or OPEN order may still be PENDING at the venue.
         params = match meta.native_status.as_ref() {
@@ -1986,6 +2010,7 @@ impl Trading {
         );
         job.steps.front_mut().unwrap().receipts = receipts;
         job.replaces_order = Some(o.symbol.clone());
+        job.band = Some(band);
         Ok(job)
     }
     fn leverage(

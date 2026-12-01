@@ -2583,3 +2583,17 @@ no family cap is exceeded. Rule 17 gives ceil((18325701 + 10 KiB) / 1 KiB) KiB =
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18325701 | 18317312 | 18336768 |
+
+## 2026-12-01 — #3947 BingX limit price band raises the bingx cap
+
+#3947 refuses a BingX swap LIMIT price move outside the `tradingRules` band before
+anything is cancelled (TEAL-51): a cached band, one-shot unsigned public reads and
+a final-Claim re-check. At `9e05b1e5`, Rust SDK run 46655614197 fails
+`wasm family (bingx)` (job 142671972129) and `replay measurement (bingx)` at
+2390533 B over the 2383872 B cap. The release re-check added at `832ef6b9` measures
+2392276 B locally (pinned build.sh, binaryen 132, web = node). Rule 17 gives
+ceil((2392276 + 10 KiB) / 1 KiB) KiB = 2403328.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bingx | 2392276 | 2383872 | 2403328 |
