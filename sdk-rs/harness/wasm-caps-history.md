@@ -2508,3 +2508,32 @@ post-only refusal and is covered by the reserve.
 | --- | ---: | ---: | ---: |
 | hyperliquid | 2519353 | 2516992 | 2530304 |
 | combined | 18275160 | 18271232 | 18285568 |
+
+## 2026-12-01 — #3914 Binance native modify raises the binance and combined caps
+
+#3914 amends USD-M and COIN-M limit orders with one native `PUT /fapi/v1/order` /
+`PUT /dapi/v1/order` instead of cancel-then-replace (TEAL-30), and maps every
+documented modify refusal. At PR head `afd0bf5b`, Rust SDK run 46527936204 fails
+`wasm family (binance)` (job 142234734022) and the five Binance replay measurements:
+`venue wasm 2497281 exceeds 2496512 bytes` (web and Node modules both 2497281 B in
+the retained PR artifact). `replay combined consumers` (job 142234734058) fails with
+`combined wasm 18288944 exceeds 18285568 bytes`. The binance family itself grew, so
+its cap rises; every other family keeps its cap. This rule-17 raise applies the
+`nextWasmCap` rule to the logged sizes.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| binance | 2497281 | 2496512 | 2507776 |
+| combined | 18288944 | 18285568 | 18299904 |
+
+## 2026-12-01 — #3926 BingX cancelReplace reporting raises the combined cap
+
+#3926 keeps a BingX swap limit that `cancelReplace` cancelled without a replacement
+from being reported as moved (TEAL-32). After its master merge `a0063dd0`, Rust SDK
+run 46604833949 fails `combined consumers` (job 142496112070) with
+`combined wasm 18300251 exceeds 18299904 bytes`; the bingx family fits its cap.
+Rule 17 gives ceil((18300251 + 10 KiB) / 1 KiB) KiB = 18311168.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18300251 | 18299904 | 18311168 |

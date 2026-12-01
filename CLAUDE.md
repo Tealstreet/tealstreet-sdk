@@ -58,11 +58,24 @@ A reduce-only or `close` order carrying a non-zero stop-loss or take-profit is r
 (`PlaceOrderOpts::reduce_only_with_attached_legs`, AGT-120). The TS reference mirrors it in
 every `placeOrder`/`placeOrders` with `reduceOnlyWithAttachedLegs`.
 
+Binance USD-M/COIN-M limit amends are one native modify, so a refused move leaves the
+order resting; PM, Spot, Options and every stop keep cancel-replace. Answer mapping and
+the modify-count limit: `sdk-rs/venues/binance/README.md` "Limit amends" (TEAL-30).
+
 Hyperliquid amends a passive plain limit with one `batchModify` (TEAL-33). HL cancels
 first, so "Error placing new order during modify" is the lost-order outcome; only its
 captured validation refusals leave the order unchanged. A GTC price that may execute keeps
 cancel-then-replace; a post-only one, or an ALO row of unknown intent after a reload, is
 refused `notSent`, never switched to GTC. See `sdk-rs/venues/hyperliquid/README.md` "Native limit amends".
+
+BingX swap LIMIT price moves use `cancelReplace`, which has no mode that keeps the original
+when the new order is refused. Quantity bounds and `tradeMinUSDT` are refused `notSent` first;
+a reply that cancelled without a replacement says so, and other backend refusals say the order
+may have been cancelled and end Unknown, so the orders are re-read (TEAL-32). See `sdk-rs/venues/bingx/README.md`.
+
+A refused Bitget Classic `modify-order` falls back to cancel-then-place only on 40922 (not a
+`live` limit) over a fill the store already holds; every other refusal leaves the order untouched. Every limit amend first checks
+the published `buy/sellLimitPriceRatio` band (TEAL-31). See `sdk-rs/venues/bitget/README.md`.
 
 Lighter placements complete only on venue proof (an `accountOrders` row or a
 failed `tx`), never on the `sendTx` ACK alone; plain limit amends are one native

@@ -12,6 +12,7 @@ import {
   StorageSessionCancelledError,
 } from './storage-context';
 import * as readline from 'readline';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import * as fs from 'fs';
 
 import chalk from 'chalk';
@@ -122,7 +123,7 @@ import {
   type FooterSegmentType,
   type FooterState,
 } from './footer-segments';
-import { enableStatusLine } from './status-line';
+import { enableStatusLine, redrawStatusLine } from './status-line';
 import { startListener, stopListener } from './listener';
 import { webhookBodyRefusal, webhookChainRefusal, webhookRefusal } from '@tealstreet/cli-core';
 import { restartWebhookRelay, startWebhookRelay, stopWebhookRelay } from './listener/webhook-relay';
@@ -141,6 +142,18 @@ import { parseScriptInvocation } from './script-dispatcher';
 import { BRAND } from './brand';
 
 const adapter = createStandalonePlatformAdapter();
+/**
+ * Errors a running chain step printed, wherever they came from (helpers such as the
+ * webhook, hook and clients commands print and return). A step that printed one has
+ * failed, so `retry`, `set ec` and the chain's stop rule see it like a throw.
+ */
+const stepErrors = new AsyncLocalStorage<{ printed: number }>();
+const printAdapterError = adapter.printError.bind(adapter);
+adapter.printError = (message: string) => {
+  const step = stepErrors.getStore();
+  if (step) step.printed += 1;
+  printAdapterError(message);
+};
 const exchangeManager = new ExchangeManager(adapter);
 // Set exchange manager reference on adapter for connection status queries
 adapter.setExchangeManager(exchangeManager);
@@ -376,6 +389,8 @@ function hookFooterRepaint(rl: readline.Interface): void {
   r._refreshLine = function patchedRefreshLine(this: unknown) {
     orig.call(this);
     redrawFooter();
+    // The alert bar sits above the footer, so readline's clearScreenDown wipes it too.
+    redrawStatusLine();
   };
   r.__footerHooked = true;
 }
@@ -1142,6 +1157,15 @@ function stopFooterScriptRefresh(): void {
  * Process a single command - first try CLI-specific commands,
  * then session commands from cli-core
  */
+/**
+ * A failed step that has printed its own error: thrown, so `retry`, `set ec` and the
+ * chain's stop rule see it, and marked reported so it is not printed a second time.
+ */
+function stepFailure(message: string): Error {
+  adapter.printError(message);
+  return Object.assign(new Error(message), { alreadyReported: true });
+}
+
 async function processSingleCommand(command: string, captureTo?: string): Promise<void> {
   const ownerSession = captureStorageSession();
   // Handle login command
@@ -1266,7 +1290,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
         }
       }
     } else {
-      adapter.printError('Usage: audit [on|off|status|tail [N]]');
+      throw stepFailure('Usage: audit [on|off|status|tail [N]]');
     }
     return;
   }
@@ -1277,8 +1301,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     // web-tab `cmd:exec` / webhook run must not read or persist footer config.
     const ctxSource = getAdapterContext()?.source;
     if (ctxSource === 'cmd-exec' || ctxSource === 'webhook') {
-      adapter.printError('The footer command is only available in the interactive CLI.');
-      return;
+      throw stepFailure('The footer command is only available in the interactive CLI.');
     }
     const sub = command.slice('footer'.length).trim();
     const subLower = sub.toLowerCase();
@@ -1332,8 +1355,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
       const parts = sub.slice('add '.length).trim().split(/\s+/);
       const type = parts[0]?.toLowerCase() as FooterSegmentType;
       if (!FOOTER_SEGMENT_TYPES.includes(type)) {
-        adapter.printError(`Unknown segment type '${parts[0]}'. Valid: ${FOOTER_SEGMENT_TYPES.join(', ')}`);
-        return;
+        throw stepFailure(`Unknown segment type '${parts[0]}'. Valid: ${FOOTER_SEGMENT_TYPES.join(', ')}`);
       }
       // A trailing `right` token (after the type/name/text) sends it to the
       // right group. `script <name>` takes a name; `text <value...>` takes the
@@ -1343,12 +1365,10 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
       const name = type === 'script' ? parts[1] : undefined;
       const text = type === 'text' ? parts.slice(1, isRight ? -1 : undefined).join(' ') : undefined;
       if (type === 'script' && !name) {
-        adapter.printError('Usage: footer add script <name> [right]');
-        return;
+        throw stepFailure('Usage: footer add script <name> [right]');
       }
       if (type === 'text' && !text) {
-        adapter.printError('Usage: footer add text <value> [right]');
-        return;
+        throw stepFailure('Usage: footer add text <value> [right]');
       }
       const seg: FooterSegment = {
         type,
@@ -1365,8 +1385,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
       const idx = parseInt(sub.slice('remove '.length).trim(), 10);
       const segs = segsOrDefault();
       if (!Number.isInteger(idx) || idx < 0 || idx >= segs.length) {
-        adapter.printError(`Invalid index. Use 'footer list' to see indices (0..${segs.length - 1}).`);
-        return;
+        throw stepFailure(`Invalid index. Use 'footer list' to see indices (0..${segs.length - 1}).`);
       }
       const [removed] = segs.splice(idx, 1);
       cfg.footer.segments = segs;
@@ -1374,7 +1393,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
       apply();
       adapter.printSuccess(`Removed '${removed.type}'`);
     } else {
-      adapter.printError(usage);
+      throw stepFailure(usage);
     }
     return;
   }
@@ -1400,7 +1419,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
         adapter.printInfo(`  - ${s.name}`);
       }
     } catch (err) {
-      adapter.printError(`Failed to reload scripts: ${err instanceof Error ? err.message : String(err)}`);
+      throw stepFailure(`Failed to reload scripts: ${err instanceof Error ? err.message : String(err)}`);
     }
     return;
   }
@@ -1410,8 +1429,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   if (command.match(/^(watch\s+acc(ount)?|wa)(\s|$)/)) {
     const interactiveError = checkInteractiveMode();
     if (interactiveError) {
-      adapter.printError(interactiveError);
-      return;
+      throw stepFailure(interactiveError);
     }
 
     const { hasAllFlag } = parseAllFlag(command);
@@ -1419,14 +1437,12 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (hasAllFlag) {
       const accounts = getAllConnectedAccounts();
       if (accounts.length === 0) {
-        adapter.printError('No accounts connected');
-        return;
+        throw stepFailure('No accounts connected');
       }
       startWatchAccountMultiAccount(accounts, rlInstance!);
     } else {
       if (!session.currentExchange) {
-        adapter.printError('Not connected to any exchange');
-        return;
+        throw stepFailure('Not connected to any exchange');
       }
       startWatchAccount(session.currentExchange as Exchange, rlInstance!);
     }
@@ -1438,8 +1454,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   if (command.match(/^(watch\s+pos(?:ition)?s?|wp)(\s|$)/)) {
     const interactiveError = checkInteractiveMode();
     if (interactiveError) {
-      adapter.printError(interactiveError);
-      return;
+      throw stepFailure(interactiveError);
     }
 
     const { hasAllFlag } = parseAllFlag(command);
@@ -1447,14 +1462,12 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (hasAllFlag) {
       const accounts = getAllConnectedAccounts();
       if (accounts.length === 0) {
-        adapter.printError('No accounts connected');
-        return;
+        throw stepFailure('No accounts connected');
       }
       startWatchTableMultiAccount(accounts, rlInstance!, 'positions', 'Positions');
     } else {
       if (!session.currentExchange) {
-        adapter.printError('Not connected to any exchange');
-        return;
+        throw stepFailure('Not connected to any exchange');
       }
       startWatchTable(session.currentExchange as Exchange, rlInstance!, 'positions', 'Positions');
     }
@@ -1466,8 +1479,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   if (command.match(/^(watch\s+ord(?:er)?s?|wo)(\s|$)/)) {
     const interactiveError = checkInteractiveMode();
     if (interactiveError) {
-      adapter.printError(interactiveError);
-      return;
+      throw stepFailure(interactiveError);
     }
 
     const { hasAllFlag } = parseAllFlag(command);
@@ -1475,14 +1487,12 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (hasAllFlag) {
       const accounts = getAllConnectedAccounts();
       if (accounts.length === 0) {
-        adapter.printError('No accounts connected');
-        return;
+        throw stepFailure('No accounts connected');
       }
       startWatchTableMultiAccount(accounts, rlInstance!, 'orders', 'Orders');
     } else {
       if (!session.currentExchange) {
-        adapter.printError('Not connected to any exchange');
-        return;
+        throw stepFailure('Not connected to any exchange');
       }
       startWatchTable(session.currentExchange as Exchange, rlInstance!, 'orders', 'Orders');
     }
@@ -1494,8 +1504,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   if (command.match(/^(watch\s+(margin|balance|bal)|wm)(\s|$)/)) {
     const interactiveError = checkInteractiveMode();
     if (interactiveError) {
-      adapter.printError(interactiveError);
-      return;
+      throw stepFailure(interactiveError);
     }
 
     const { hasAllFlag } = parseAllFlag(command);
@@ -1503,14 +1512,12 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (hasAllFlag) {
       const accounts = getAllConnectedAccounts();
       if (accounts.length === 0) {
-        adapter.printError('No accounts connected');
-        return;
+        throw stepFailure('No accounts connected');
       }
       startWatchTableMultiAccount(accounts, rlInstance!, 'margin', 'Margin');
     } else {
       if (!session.currentExchange) {
-        adapter.printError('Not connected to any exchange');
-        return;
+        throw stepFailure('Not connected to any exchange');
       }
       startWatchTable(session.currentExchange as Exchange, rlInstance!, 'margin', 'Margin');
     }
@@ -1526,8 +1533,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (hasAllFlag) {
       const accounts = getAllConnectedAccounts();
       if (accounts.length === 0) {
-        adapter.printError('No accounts connected');
-        return;
+        throw stepFailure('No accounts connected');
       }
       // Reuse same table format as watch positions
       const output = formatMultiAccountPositionsTable(accounts);
@@ -1546,8 +1552,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (hasAllFlag) {
       const accounts = getAllConnectedAccounts();
       if (accounts.length === 0) {
-        adapter.printError('No accounts connected');
-        return;
+        throw stepFailure('No accounts connected');
       }
       // Reuse same table format as watch orders
       const output = formatMultiAccountOrdersTable(accounts);
@@ -1566,8 +1571,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (hasAllFlag) {
       const accounts = getAllConnectedAccounts();
       if (accounts.length === 0) {
-        adapter.printError('No accounts connected');
-        return;
+        throw stepFailure('No accounts connected');
       }
       // Reuse same table format as watch margin
       const output = formatMultiAccountMarginTable(accounts);
@@ -1586,8 +1590,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (hasAllFlag) {
       const accounts = getAllConnectedAccounts();
       if (accounts.length === 0) {
-        adapter.printError('No accounts connected');
-        return;
+        throw stepFailure('No accounts connected');
       }
       const output = formatMultiAccountMarginTable(accounts);
       console.log(output);
@@ -1595,8 +1598,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     } else {
       // Single account margin
       if (!session.currentExchange) {
-        adapter.printError('Not connected to any exchange');
-        return;
+        throw stepFailure('Not connected to any exchange');
       }
       const output = formatMarginTable(session.currentExchange as Exchange);
       console.log(output);
@@ -1612,8 +1614,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     if (hasAllFlag) {
       const accounts = getAllConnectedAccounts();
       if (accounts.length === 0) {
-        adapter.printError('No accounts connected');
-        return;
+        throw stepFailure('No accounts connected');
       }
       const output = formatMultiAccountSpotTable(accounts);
       console.log(output);
@@ -1621,8 +1622,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     } else {
       // Single account spot
       if (!session.currentExchange) {
-        adapter.printError('Not connected to any exchange');
-        return;
+        throw stepFailure('Not connected to any exchange');
       }
       const output = formatSpotTable(session.currentExchange as Exchange);
       console.log(output);
@@ -1634,12 +1634,10 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   if (command.startsWith('watch chart') || command.startsWith('watch c ')) {
     const interactiveError = checkInteractiveMode();
     if (interactiveError) {
-      adapter.printError(interactiveError);
-      return;
+      throw stepFailure(interactiveError);
     }
     if (!session.currentExchange) {
-      adapter.printError('Not connected to any exchange');
-      return;
+      throw stepFailure('Not connected to any exchange');
     }
 
     // Parse chart args (remove 'watch' prefix and parse like regular chart command).
@@ -1657,8 +1655,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     const params = chartCommand.parseChartParams(chartCtx, chartCtx.args._);
 
     if ('error' in params) {
-      adapter.printError(params.error);
-      return;
+      throw stepFailure(params.error);
     }
 
     await startWatchChart(
@@ -1675,8 +1672,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
   if (command === 'watch chase' || command.startsWith('watch chase ')) {
     const interactiveError = checkInteractiveMode();
     if (interactiveError) {
-      adapter.printError(interactiveError);
-      return;
+      throw stepFailure(interactiveError);
     }
     startWatchChase(rlInstance!);
     return;
@@ -1786,11 +1782,14 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
     // Support both single accountName and multiple accountNames
     const names = accountNames || (accountName ? [accountName] : []);
 
+    // Every named account is tried; any failure then fails the step once.
+    let accountFailed = false;
     for (const name of names) {
       const accountConfig = adapter.getAccount(name);
 
       if (!accountConfig) {
         adapter.printError(`Account "${name}" not found`);
+        accountFailed = true;
         continue;
       }
 
@@ -1808,6 +1807,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
             adapter.printError(
               `Failed to enable account "${name}": ${error instanceof Error ? error.message : String(error)}`,
             );
+            accountFailed = true;
           }
         }
       } else if (action === 'disable') {
@@ -1827,10 +1827,12 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
             adapter.printError(
               `Failed to disable account "${name}": ${error instanceof Error ? error.message : String(error)}`,
             );
+            accountFailed = true;
           }
         }
       }
     }
+    if (accountFailed) throw Object.assign(new Error('account command failed'), { alreadyReported: true });
   }
 
   // Handle task actions (TWAP, chaser, DCA)
@@ -1845,14 +1847,14 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
       // under above.
       const exchange = effectiveExchange as Exchange;
       if (!exchange) {
-        adapter.printError('Not connected to exchange');
+        throw stepFailure('Not connected to exchange');
       } else {
         try {
           // Get market for the symbol
           const symbol = params.symbol as string;
           const market = exchange.store.markets.find((m: Market) => m.symbol === symbol);
           if (!market) {
-            adapter.printError(`Market not found for symbol ${symbol}`);
+            throw stepFailure(`Market not found for symbol ${symbol}`);
           } else {
             // Extract TWAP params (with optional twap-chase fields)
             const twapParams = params.params as {
@@ -1907,12 +1909,14 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
             adapter.printSuccess(`TWAP started [${twapInstance.id.slice(0, 8)}]`);
           }
         } catch (error) {
-          adapter.printError(`Failed to start TWAP: ${error instanceof Error ? error.message : String(error)}`);
+          if ((error as Error & { alreadyReported?: boolean }).alreadyReported) throw error;
+          throw stepFailure(`Failed to start TWAP: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
     } else if (action === 'stop' && type === 'twap') {
       // Stop TWAP(s)
       const idsToStop = taskIds || (taskId ? [taskId] : []);
+      let unknownTwap = false;
       for (const id of idsToStop) {
         const twap = twapManager.getById(id);
         if (twap) {
@@ -1920,8 +1924,10 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
           adapter.printSuccess(`TWAP [${id.slice(0, 8)}] stopped`);
         } else {
           adapter.printError(`TWAP [${id.slice(0, 8)}] not found`);
+          unknownTwap = true;
         }
       }
+      if (unknownTwap) throw Object.assign(new Error('TWAP not found'), { alreadyReported: true });
     }
   }
 
@@ -1932,7 +1938,7 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
 
   // Unknown command
   const cmdName = command.split(/\s+/)[0];
-  adapter.printError(`Unknown command: ${cmdName}. Type 'help' for available commands.`);
+  throw stepFailure(`Unknown command: ${cmdName}. Type 'help' for available commands.`);
 }
 
 /**
@@ -1950,14 +1956,33 @@ async function processSingleCommand(command: string, captureTo?: string): Promis
  * (stripped + one warning per invocation) for backwards compatibility;
  * users should migrate to `&`.
  */
-export function processCommand(commandString: string, options: { drainFinalInFlight?: boolean } = {}): Promise<void> {
-  return runInStorageSession(() => processCommandInSession(commandString, options));
-}
-
-async function processCommandInSession(
+export async function processCommand(
   commandString: string,
   options: { drainFinalInFlight?: boolean } = {},
 ): Promise<void> {
+  await runInStorageSession(() => processCommandInSession(commandString, options));
+}
+
+/** `processCommand` for one-shot runs, whose exit code needs the chain's outcome. */
+function processCommandSucceeded(
+  commandString: string,
+  options: { drainFinalInFlight?: boolean } = {},
+): Promise<boolean> {
+  return runInStorageSession(() => processCommandInSession(commandString, options));
+}
+
+/**
+ * Steps whose failure stops the rest of their chain. Filled by
+ * `reportStepError`, so every arm of `runStep` and `runScriptStep` reports
+ * into it without each returning a status. `set ec` steps never enter it.
+ */
+const failedSteps = new WeakSet<object>();
+
+/** Resolves false when the chain was refused or any non-`ec` step failed. */
+async function processCommandInSession(
+  commandString: string,
+  options: { drainFinalInFlight?: boolean } = {},
+): Promise<boolean> {
   const ownerSession = captureStorageSession();
   // Per-call overrides from the listener's `cmd:exec` handler. When a
   // web tab dispatches a command with `account`/`symbol` set, scope the
@@ -1977,7 +2002,7 @@ async function processCommandInSession(
     const bodyRefusal = webhookBodyRefusal(commandString);
     if (bodyRefusal) {
       adapter.printError(bodyRefusal);
-      return;
+      return false;
     }
   }
 
@@ -1991,7 +2016,7 @@ async function processCommandInSession(
     });
   } catch (e) {
     adapter.printError(e instanceof Error ? e.message : String(e));
-    return;
+    return false;
   }
 
   for (const w of result.warnings) {
@@ -2002,7 +2027,7 @@ async function processCommandInSession(
     const chainRefusal = webhookChainRefusal(result.steps);
     if (chainRefusal) {
       adapter.printError(chainRefusal);
-      return;
+      return false;
     }
   }
 
@@ -2012,19 +2037,29 @@ async function processCommandInSession(
   // dispatching it, so `close all; buy $1000` waits for the close to
   // finish before buying. `&` steps don't drain. block/retry/capture
   // steps are awaited inline as before (pacing / capture ordering).
+  // A failed step stops the chain at the next step that would run after
+  // it, so `lev 50; buy $500` never buys at the leverage it failed to set.
   //
   // The whole chain runs under one audit correlation id (TSBUG-107
   // slice 3) so every write — including a `repeat`'s expanded steps and
   // a script's internal orders — shares a `runId`. The id flows via
   // AsyncLocalStorage, so even `&`/default steps that settle after this
   // function returns still carry it (they were spawned inside the scope).
+  const dispatched: object[] = [];
+  const anyFailed = () => dispatched.some((step) => failedSteps.has(step));
   await runWithAuditRunId(newRunId(), async () => {
     const inFlight: Array<Promise<unknown>> = [];
-    for (const step of result.steps) {
+    for (const [index, step] of result.steps.entries()) {
       if (step.awaitPrior && inFlight.length > 0) {
         await Promise.allSettled(inFlight.splice(0));
       }
+      if (anyFailed()) {
+        const skipped = result.steps.slice(index).map((later) => later.command);
+        adapter.printError(`Chain stopped after a failed step. Not run: ${skipped.join('; ')}`);
+        break;
+      }
       ownerSession.assertCurrent();
+      dispatched.push(step);
       const p = runStep(step);
       if (step.block || step.retry !== undefined || step.captureTo !== undefined) {
         await p;
@@ -2036,6 +2071,7 @@ async function processCommandInSession(
       await Promise.allSettled(inFlight.splice(0));
     }
   });
+  return !anyFailed();
 }
 
 async function runStep(step: import('@tealstreet/cli-core').PreprocessedStep): Promise<void> {
@@ -2079,12 +2115,27 @@ async function runStep(step: import('@tealstreet/cli-core').PreprocessedStep): P
   // retry / capture / error-mode semantics as regular commands. The
   // arm lives in `runStep` (not `processSingleCommand`) so the retry
   // loop can preflight idempotency before user code runs.
+  // Script steps are not counted by `stepErrors`: a script owns its own failure, by
+  // throwing, and may print errors it has handled.
   if (resolvedCommand.startsWith('script:')) {
     await runScriptStep(resolvedCommand, step);
     return;
   }
 
-  const fire = () => processSingleCommand(resolvedCommand, step.captureTo);
+  const fire = () => {
+    const printed = { printed: 0 };
+    return stepErrors.run(printed, async () => {
+      await processSingleCommand(resolvedCommand, step.captureTo);
+      if (printed.printed > 0) {
+        // Outcome unknown: the step may also have placed something (one symbol of a
+        // multi-symbol chase, some of `close all`), so `retry` must never repeat it.
+        throw Object.assign(new Error(`"${resolvedCommand}" reported an error`), {
+          alreadyReported: true,
+          outcome: 'unknown',
+        });
+      }
+    });
+  };
 
   // Sleep — block the chain.
   if (step.block) {
@@ -2128,8 +2179,14 @@ async function runStep(step: import('@tealstreet/cli-core').PreprocessedStep): P
 function reportStepError(step: import('@tealstreet/cli-core').PreprocessedStep, err: Error): void {
   if (!isStorageSessionCurrent()) return;
   if (step.errorMode === 'continue') {
-    adapter.printWarning(`(continue-on-error) ${err.message}`);
-  } else if (!(err as Error & { alreadyReported?: boolean }).alreadyReported) {
+    // A failure that printed itself is not printed again as a warning.
+    if (!(err as Error & { alreadyReported?: boolean }).alreadyReported) {
+      adapter.printWarning(`(continue-on-error) ${err.message}`);
+    }
+    return;
+  }
+  failedSteps.add(step);
+  if (!(err as Error & { alreadyReported?: boolean }).alreadyReported) {
     adapter.printError(`Error in command: ${err.message}`);
   }
 }
@@ -2301,8 +2358,9 @@ export async function startRepl(accountName?: string, options: StartReplOptions 
     await queued;
   };
 
-  // Pin the top status-line region BEFORE any banner/connect output so that
-  // output flows into rows 2..N below it (no after-the-fact cursor fight).
+  // Reserve the alert bar's row above the footer BEFORE any banner/connect output
+  // so that output flows into the region from row 1 (no after-the-fact cursor
+  // fight, and scrolled-off lines reach the scrollback — TEAL-53).
   // No-op on non-TTY; torn down via process 'exit' (see status-line.ts).
   enableStatusLine();
 
@@ -2666,7 +2724,9 @@ export async function executeCommandWithCapture(command: string): Promise<string
   try {
     await processSingleCommand(command);
   } catch (error) {
-    adapter.printError(`Error: ${error instanceof Error ? error.message : String(error)}`);
+    if (!(error as Error & { alreadyReported?: boolean }).alreadyReported) {
+      adapter.printError(`Error: ${error instanceof Error ? error.message : String(error)}`);
+    }
   } finally {
     // Restore console.log
     console.log = originalLog;
@@ -2766,11 +2826,11 @@ export async function runSingleCommand(
 
   const twapsBeforeCommand = new Set(twapManager.runningTwaps.keys());
   const settleChases = watchOneShotChases(session.currentExchange);
-  await processCommand(commandString, { drainFinalInFlight: true });
+  const chainSucceeded = await processCommandSucceeded(commandString, { drainFinalInFlight: true });
   await waitForTwapsStartedByCommand(twapsBeforeCommand);
   const chaseProblem = await settleChases();
   if (chaseProblem) adapter.printError(chaseProblem.error);
-  await teardownOneShot(session.currentExchange, chaseProblem ? 1 : 0);
+  await teardownOneShot(session.currentExchange, chaseProblem || !chainSucceeded ? 1 : 0);
 }
 
 /**
@@ -2845,8 +2905,9 @@ async function runSingleCommandJson(commandString: string, accountName?: string,
         const twapsBeforeCommand = new Set(twapManager.runningTwaps.keys());
         const settleChases = watchOneShotChases(session.currentExchange);
         let chaseProblem: Awaited<ReturnType<typeof settleChases>>;
+        let chainSucceeded = true;
         try {
-          await processCommand(commandString, { drainFinalInFlight: true });
+          chainSucceeded = await processCommandSucceeded(commandString, { drainFinalInFlight: true });
           await waitForTwapsStartedByCommand(twapsBeforeCommand);
           chaseProblem = await settleChases();
         } catch (error) {
@@ -2858,7 +2919,7 @@ async function runSingleCommandJson(commandString: string, accountName?: string,
           ? { ok: false, ...chaseProblem }
           : lateRejection
             ? { ok: false, code: 'KEY_REJECTED' as const, error: lateRejection }
-            : summarizeOneShot(output.slice(commandStart), threw, exchangeDuring);
+            : summarizeOneShot(output.slice(commandStart), threw, exchangeDuring, chainSucceeded);
         output.push(...exchangeDuring);
         await emitJson(result(summary.ok, summary.code, summary.error));
         await teardownOneShot(session.currentExchange, summary.ok ? 0 : 1);

@@ -64,8 +64,7 @@ mapped `Order` in the table above. It never writes the store. The base version
 scans `fetchOrders([symbol])`, which lists OPEN orders only and on several
 venues returns the store on failure, so its miss is `definitive: false`: it
 cannot tell an order never placed from one already filled or cancelled. A venue
-override that asks about closed orders too returns `definitive: true` only when
-the venue RETURNED the order as refused. A venue that refuses caller IDs always misses without a
+override that asks about closed orders too is still never definitive (below). A venue that refuses caller IDs always misses without a
 request. A venue fetch that fails can throw (Backpack) — treat that as "could
 not check". A match is returned with its status, which may already be filled
 or cancelled, so read `order.status` rather than assuming it is open. Crypto.com and Backpack drop the ID from their mapped orders, so their
@@ -82,19 +81,24 @@ and no query-visibility guarantee. So **OKX** (+EU, demo; `GET
 a lookup never toasts "Order does not exist"), **Phemex** (an empty
 `/api-data/g-futures/orders/by-order-id`) and **Paradex** (an empty open+history
 scan) all answer a miss with `definitive: false`. Each still uses the primary
-key. What stays definitive is a found refusal row: Binance `REJECTED` or
-unfilled `EXPIRED`/`EXPIRED_IN_MATCH`, Phemex rejected or unfilled expired,
-Paradex rejected/expired or a non-user cancel with nothing filled, Hyperliquid
-and GRVT rejected. Bybit is not definitive either: its order history lags, so a
-just-filled order can be missing from both endpoints. **Hyperliquid** asks
-`orderStatus` by cloid, which sees filled and cancelled orders and never writes
-the store (its `fetchOrders` would); the venue accepts a nonce up to two days
-old, so nothing bounds when a send still in flight can land.
+key. **A found refusal row is not definitive either (TEAL-43, follow-up).** No
+venue keeps a client ID unique for good: Binance and GRVT only among open
+orders, OKX returns "only the latest" order for a reused `clOrdId`, Phemex and
+Paradex leave the scope undocumented, and a caller may supply its own ID. A
+live capture (2026-12-01) showed Hyperliquid resting two open orders under one
+cloid and answering `orderStatus` with a third, `badAloPxRejected`, send under
+it. So Binance `REJECTED`/unfilled `EXPIRED*`, Phemex unfilled
+rejected/expired/cancelled, Paradex refused or non-user-cancelled unfilled,
+Hyperliquid `*Rejected` and GRVT `REJECTED` rows all answer
+`{found: false, definitive: false}`. Bybit is not definitive either: its order
+history lags, so a just-filled order can be missing from both endpoints.
+**Hyperliquid** asks `orderStatus` by cloid, which sees filled and cancelled
+orders and never writes the store (its `fetchOrders` would); the venue accepts a
+nonce up to two days old, so nothing bounds when a send still in flight can land.
 
-Callers that want "never placed" therefore get it only from a refusal row, and
-otherwise tell the user to check open orders — the web resolver's rule is in
-`apps/web/src/order/CLAUDE.md`, and the TWAP restore re-places a slice only on a
-definitive miss.
+No venue therefore answers "never placed": callers tell the user to check open
+orders — the web resolver's rule is in `apps/web/src/order/CLAUDE.md`, and the
+TWAP restore re-places a slice only on a definitive miss, which no venue gives.
 
 ## Gaps this leaves
 

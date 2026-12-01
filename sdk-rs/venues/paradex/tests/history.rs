@@ -1128,17 +1128,21 @@ fn a_market_unlisted_at_admission_keeps_its_native_empty_answers() {
             .any(|r| r.url.contains("/orders-history") || r.url.contains("/orders?"))
     );
 }
+// Paradex calls client_id only "Unique client assigned ID" (DUPLICATED_CLIENT_ID, scope
+// undocumented) and a busted trade returns an order "to their pre-trade state"
+// (https://docs.paradex.trade/risk/trade-busts), so a refused row may be another send's
+// and is never proof the lost one was not placed (TEAL-43).
 #[test]
 fn a_lookup_says_placed_only_for_an_order_the_venue_took() {
     let unfilled = ORDER.replace(r#""remaining_size":"0.5""#, r#""remaining_size":"2""#);
     for (row, expected) in [
         (
             unfilled.replace("USER_CANCELED", "POST_ONLY_WOULD_CROSS"),
-            r#"{"found":false,"definitive":true}"#,
+            r#"{"found":false,"definitive":false}"#,
         ),
         (
             unfilled.replace(r#""status":"CLOSED""#, r#""status":"REJECTED""#),
-            r#"{"found":false,"definitive":true}"#,
+            r#"{"found":false,"definitive":false}"#,
         ),
         (
             unfilled.replace("USER_CANCELED", ""),

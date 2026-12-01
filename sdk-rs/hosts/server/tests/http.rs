@@ -123,11 +123,12 @@ async fn health_and_capabilities_answer_without_venue_io() {
 async fn capability_discovery_is_scoped_to_the_requested_account_venue() {
     let address = server().await;
     for route in ["/capabilities", "/account/capabilities"] {
-        // Hyro is now hosted; retain an explicit unhosted venue and unknown-name control.
+        // Hyro and Bitrue are hosted; Weex has no hosted REST origin, so it stays the unhosted control.
         for (venue, supported) in [
             ("binance", true),
             ("hyrotrader", true),
-            ("bitrue", false),
+            ("bitrue", true),
+            ("weex", false),
             ("unknown", false),
         ] {
             let (status, body) = get(&address, &format!("{route}?exchangeName={venue}")).await;

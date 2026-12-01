@@ -1,6 +1,8 @@
 //! Rare reads return JSON; no history rows enter the live store.
 use crate::{Hyperliquid, Pending, account::side, wire::*};
-use safe_cex_engine::history::{Completion, HistoryRows, ReadCompletion, ReadCursorHistory};
+use safe_cex_engine::history::{
+    Completion, HistoryRows, IncompleteReason, ReadCompletion, ReadCursorHistory,
+};
 use safe_cex_engine::model::{OrderSide, OrderStatus, OrderType};
 use safe_cex_engine::paging::{CursorPage, CursorStep, CursorWalk, Stall};
 use safe_cex_engine::request_context::{
@@ -38,6 +40,10 @@ pub struct Request {
     newest: f64,
     added: usize,
     raw_count: u32,
+    /// Oldest status time among this page's order rows; `historicalOrders`
+    /// returns only the most recent 2000, so this is how far back the page reaches.
+    /// NaN once any row has no usable time: how far the page reaches is then unknown.
+    oldest_status: f64,
     seen: HashSet<String>,
     valid: bool,
 }
@@ -223,7 +229,7 @@ impl Hyperliquid {
                 }
                 Query::Fills { .. } | Query::OrderHistory { .. } | Query::Income { .. } => {
                     completion.incomplete(
-                        safe_cex_engine::history::IncompleteReason::NoNativeRead,
+                        IncompleteReason::NoNativeRead,
                         "history is INCOMPLETE: Hyperliquid spot adapter has no native history read",
                     );
                     HistoryRows::<()>::new(completion, |rows| {
@@ -307,6 +313,7 @@ impl Hyperliquid {
             newest: from,
             added: 0,
             raw_count: 0,
+            oldest_status: f64::INFINITY,
             seen: HashSet::new(),
             valid: true,
         };
@@ -508,6 +515,17 @@ impl Hyperliquid {
                     return;
                 };
                 let wire = &row.order;
+                // A status time is never earlier than creation, so creation stands in for a
+                // missing one; with neither, the page's reach is unknown, never "covered".
+                let reached = [row.status_timestamp, wire.timestamp]
+                    .into_iter()
+                    .find(|t| t.is_finite() && *t > 0.0)
+                    .unwrap_or(f64::NAN);
+                read.oldest_status = if reached.is_nan() || read.oldest_status.is_nan() {
+                    f64::NAN
+                } else {
+                    read.oldest_status.min(reached)
+                };
                 if !["A", "B"].contains(&wire.side.as_ref()) || wire.timestamp <= 0.0 {
                     return;
                 }
@@ -617,9 +635,10 @@ impl Hyperliquid {
                         return Err("Malformed Hyperliquid order lookup status".into());
                     }
                     let row = row.order.ok_or("Missing lookup order")?;
-                    // A rejection was never placed; an unknown status cannot say either way.
+                    // HL keeps no cloid unique, even among open orders, and answers with the
+                    // latest order: a rejected row can hide an earlier live one (TEAL-43).
                     if row.status == "rejected" || row.status.ends_with("Rejected") {
-                        return Ok("{\"found\":false,\"definitive\":true}".into());
+                        return Ok("{\"found\":false,\"definitive\":false}".into());
                     }
                     let cancelled =
                         row.status.ends_with("anceled") || row.status == "scheduledCancel";
@@ -667,10 +686,22 @@ impl Hyperliquid {
             2000
         };
         let inclusive_gap = ranged && read.added == 0 && read.raw_count >= cap;
+        // A full order page covers the window only when its oldest update is strictly
+        // before the window start: a tie may cut a same-millisecond group, and an undated
+        // row leaves the reach unknown, so both keep the marker (TEALSTREET-NEXT-EKE).
         let gap = if inclusive_gap {
-            Some("Hyperliquid history stalled on a full inclusive page; requested range may be incomplete".to_owned())
-        } else if read.kind == Kind::Orders && read.raw_count >= 2000 {
-            Some("Hyperliquid order history reached its rolling retention limit".to_owned())
+            Some((
+                IncompleteReason::CoverageGap,
+                "Hyperliquid history stalled on a full inclusive page; requested range may be incomplete".to_owned(),
+            ))
+        } else if read.kind == Kind::Orders
+            && read.raw_count >= 2000
+            && (read.oldest_status.is_nan() || read.oldest_status >= read.from)
+        {
+            Some((
+                IncompleteReason::RetentionLimit,
+                "Hyperliquid order history reached its rolling retention limit".to_owned(),
+            ))
         } else {
             None
         };
@@ -682,7 +713,7 @@ impl Hyperliquid {
         let Ok(mut page) = read.history.admit(cx, leg) else {
             return;
         };
-        let step = page.advance_with_coverage(
+        let step = page.advance_with_incomplete(
             CursorPage {
                 next,
                 rows: read.raw_count as usize,
@@ -695,6 +726,7 @@ impl Hyperliquid {
             read.cursor = read.newest;
             read.added = 0;
             read.raw_count = 0;
+            read.oldest_status = f64::INFINITY;
             read.leg = None;
             self.history_page(cx, read);
             return;
@@ -714,6 +746,7 @@ impl Hyperliquid {
             read.added = 0;
             read.seen.clear();
             read.raw_count = 0;
+            read.oldest_status = f64::INFINITY;
             read.leg = None;
             self.history_page(cx, read);
             return;

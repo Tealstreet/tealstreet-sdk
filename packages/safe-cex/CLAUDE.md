@@ -1325,6 +1325,23 @@ moves command deadlines nor retries writes, rebuilds the engine or reloads the
 chart. Its self-rescheduling timeout keeps one handle and stops on disposal.
 Regression: `rust.socket-health.test.ts`.
 
+The engine's one-per-outage `ws.public_unavailable` notice (`PublicFeedWatch`, 20 s on the
+engine clock) re-arms instead of firing when the engine saw no event for more than
+`SUSPENDED_MS` (120 s): the host was suspended and the feed had no time to reconnect
+(TEALSTREET-NEXT-ECK/EDX noticed it in the same second as the wake). **Keep that threshold
+well above a failing feed's own event spacing**: a blackholed feed's only events are its
+timers, up to 45 s apart (Kraken's public connect timeout, 30 s backoff caps), and a hidden
+tab's timers run once a minute. At 20 s each of those gaps read as a wake and the notice
+never fired. A sleep under 120 s can still notice on wake. A feed still failing a full wait
+after resuming is noticed, at error level, as before.
+
+A soft-shape read (`[]` plus `commandError`) is downgraded to a warning tagged
+`kind: 'network'` only for the transport causes that mean no answer arrived:
+`disconnect`, `direct-fetch` and `timeout`. `response-decode`, `tunnel`, `unknown`,
+`aborted` and `disposed` keep their error report. The page candle source counts a
+`network` read as unanswered (no `succeeded()`, no reset of its timeout run) but not
+as a wedged engine; only `timeout` counts toward the rebuild.
+
 `store.latency` is nullable: null means no measurement, including on reset.
 STATUS keeps its fixed layout and uses `LATENCY_MEASURED` to distinguish an
 actual zero sample; positive legacy samples remain readable. Frame-fed engines
@@ -1408,18 +1425,17 @@ SDK.
   IDs only — except where the venue's canonical ID already is the client ID
   (GRVT, Binance PM).
 - **`findOrderByClientOrderId(symbol, id)` finds an order whose placement
-  response was lost.** A miss carries `definitive`, which is true only when the
-  venue returned the order as refused (rejected, or expired or cancelled with
-  nothing filled where the venue says why). A "does not exist" answer is never
-  definitive, on any venue (TEAL-43); never treat a non-definitive miss as "not
-  placed". See [`CLIENT_ORDER_IDS.md`](CLIENT_ORDER_IDS.md) → Lookup.
+  response was lost.** A miss carries `definitive`, which no venue sets true
+  (TEAL-43): a "does not exist" answer has no visibility bound, and a found
+  refusal row may belong to another send that reused the client ID. Never treat
+  a non-definitive miss as "not placed". See [`CLIENT_ORDER_IDS.md`](CLIENT_ORDER_IDS.md) → Lookup.
 - **A cancel+replace `updateOrder` may resolve to `ReplacementOrderIds`** —
   still a `string[]`, plus `clientOrderId`, the generated ID the replacement
   went out with (`replacementClientOrderIdOf`). Hyperliquid does this, because
   its positional TP/SL replacement answers with no order ID at all.
 - **`updateOrder` never moves a caller ID to a different native order.** A
   native amend keeps the venue order and so its client ID (Bybit `REPLACE_ORDER`,
-  OKX amend, Crypto.com, KuCoin Spot, WOO, Orderly, Paradex, BingX, Bitunix,
+  OKX amend, Binance USD-M/COIN-M limit modify, Crypto.com, KuCoin Spot, WOO, Orderly, Paradex, BingX, Bitunix,
   Coinbase). Hyperliquid's passive limit modify moves the order to a new oid
   that keeps the cloid (live capture, TEAL-29). HL's `orderStatus` by that cloid
   then answers with the cancelled original, so the SDK answers lookups from the
@@ -1931,6 +1947,10 @@ the startup write wait are timeout/notSent refusals with no command and stay unt
 failure classified `rateLimited` rejects to its caller, is marked reported and leaves one
 `candle read rate limited` warning breadcrumb. The caller owns the pacing (the venue's local
 kline pause, the web chart's shared `historyRateLimitGate`) and any visible failure.
+**An unsupported candle read is not reported either** (TEALSTREET-NEXT-EM8): a symbol the venue
+does not list — another venue's id leaking into its chart, or a market delisted mid-session —
+rejects to its caller with one `candle read unavailable` warning breadcrumb. Bybit refuses it
+before sending once its catalogue has loaded, and types its native `Symbol Is Invalid` the same way.
 Other candle failures, and rate limits on every other op, keep their normal report.
 
 ## Proxy & Tunnel Architecture
@@ -2607,9 +2627,12 @@ is rebuilt on the shared backoff; an answered read clears the run. Without this,
 source failed every read at 20 s for hours and outlived account reloads (ECB/ED8).
 OKX's soft shape answers a failed candle read with an attributed `commandError` then `[]`; the
 host tags that array's non-enumerable `commandError` (`kind: 'timeout'` for the engine's fixed
-"Request timed out" text, the one text match: `Notice::CommandError` carries no kind), the
-source counts it as unanswered, and the timeout is logged once as a warning, not re-reported
-at error level (E95). Other soft failures keep their error report.
+"Request timed out" text, `kind: 'network'` for the host's closed `HTTP transport request failed
+(cause: …)` text; the only text matches, since `Notice::CommandError` carries no kind), the
+source counts a timeout as unanswered, and either is logged once as a warning, not re-reported
+at error level (E95; ECC/EK6 for Binance and Bitget candle reads during a tunnel drop or an
+offline device). Other soft failures keep their error report. Chromium's
+`Failed to fetch (<host>)` classifies as `direct-fetch`, like the bare text.
 
 A detached bridge fails pending reads with `WORKER_STOPPED`. Reads name the
 read interruption; uncertain writes retain their existing code, reconciliation
@@ -2619,7 +2642,12 @@ using its existing 30-second attachment bound. No write is replayed. Tests in
 page routing, replacement replies, the bound and zero write replay.
 
 Relay-failure notices strip URL queries from upstream error messages before
-reporting reconnect state. Request configs and signed dispatch bytes are retained
+reporting reconnect state. A tunnel expiry carrying `frozenMs` (the page was frozen past
+its deadline, TEALSTREET-NEXT-E48) raises no notice and logs one warning instead: the relay
+never had a chance to answer. The request still fails, and the next on-time expiry reports.
+All three relay-failure sites (managed `beforeRelease`, legacy/opaque dispatch and prepare
+failure) go through `reportRelayFailure`, and each has its own test. Lateness is wall
+clock, so a forward clock step of `FROZEN_EXPIRY_MS` or more also reads as frozen. Request configs and signed dispatch bytes are retained
 unchanged; the web Sentry hooks provide independent diagnostic redaction.
 
 Unsigned Bybit mainnet market responses with HTTP 429 or native `retCode`

@@ -38,6 +38,7 @@ import {
 } from '../accessToken';
 import { getBybitSiteHeaders, isBybitSiteIdExchange } from '../exchanges/bybit/bybit.site';
 import { SECONDARY_READ_KEYS_ENABLED } from '../secondaryReadKeys';
+import { diagnosticConsole } from '../utils/diagnosticRedaction';
 import { WsDirectFallback } from '../utils/wsDirectFallback';
 import { sharedBinanceCatalogue } from './binanceCatalogue';
 import { observeBybitPublicRateLimit } from './bybitPublicRateLimitTelemetry';
@@ -554,6 +555,22 @@ const directUnreachable = (exchange: ExchangeName, proxy: boolean) =>
 const relayFailed = (exchange: ExchangeName, error: Error) =>
   `[${exchange}] The connection to the Tealstreet relay failed (${stripDiagnosticUrlQueries(error.message)}); this account's requests through it fail and keep retrying until it reconnects`;
 
+/**
+ * A relay request with no answer raises the outage notice, unless it expired only because the
+ * page was frozen (a sleeping laptop, TEALSTREET-NEXT-E48): the relay never had a chance to
+ * answer. The request still fails, and the next one reports a relay that is really down.
+ */
+const reportRelayFailure = (exchange: ExchangeName, error: unknown, notice: ProxyAuthorizationNotice | undefined) => {
+  const failure = error instanceof Error ? error : new Error(String(error));
+  if (failure instanceof TradeTunnelTimeoutError && failure.frozenMs !== undefined) {
+    diagnosticConsole.warn(
+      `[${exchange}] A relay request expired while the page was frozen for ${Math.round(failure.frozenMs / 1000)} s; not a relay outage`,
+    );
+    return;
+  }
+  notice?.failed(relayFailed(exchange, failure));
+};
+
 const httpTransport = (
   exchange: ExchangeName,
   options: ExchangeOptions,
@@ -809,7 +826,7 @@ const httpTransport = (
         return result;
       } catch (error) {
         cancel();
-        if (error instanceof TradeTunnelTimeoutError) proxyAuthorization?.failed(relayFailed(exchange, error));
+        if (error instanceof TradeTunnelTimeoutError) reportRelayFailure(exchange, error, proxyAuthorization);
         if (intent !== undefined && error instanceof TradeTunnelTimeoutError)
           throw timeoutError();
         throw error;
@@ -1285,10 +1302,7 @@ const httpTransport = (
                     const report = (): never => {
                       const calledOff = disposed || request.signal?.aborted || packet.signal?.aborted;
                       // No answer through the relay, and nobody called it off: the relay is down.
-                      if (tunnelAdapter && !calledOff)
-                        proxyAuthorization?.failed(
-                          relayFailed(exchange, error instanceof Error ? error : new Error(String(error))),
-                        );
+                      if (tunnelAdapter && !calledOff) reportRelayFailure(exchange, error, proxyAuthorization);
                       if (!calledOff && failoverRoute && directFailoverEligible(request, intent)) {
                         if (failoverRoute.proxied) publicProxyFailed = false;
                         else if (isFetchNetworkFailure(error) && publicProxyAnswers === answersAtFailure)
@@ -1387,7 +1401,7 @@ const httpTransport = (
             `[${exchange}] Local catalogue coordination failed; the public catalogue request was not sent`,
             'catalogue_coordination',
           );
-        else proxyAuthorization?.failed(relayFailed(exchange, error instanceof Error ? error : new Error(String(error))));
+        else reportRelayFailure(exchange, error, proxyAuthorization);
       }
       if (intent !== undefined && error instanceof TradeTunnelTimeoutError) throw timeoutError();
       throw error;

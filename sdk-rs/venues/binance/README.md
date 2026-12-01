@@ -11,7 +11,8 @@ and individual symbol book tickers as real time. An open book's ticker therefore
 stays level with its independently streamed depth book during a price move. Both
 streams deliver that symbol, so a quote older than the last applied update id
 (`u`) is ignored. That id is kept per symbol across book unsubscribe and
-resubscribe. A REST seed carries the same id as `lastUpdateId`: a seed older than
+resubscribe and resets when the public socket reopens, in case the new
+connection restarts the sequence. A REST seed carries the same id as `lastUpdateId`: a seed older than
 the applied stream quote keeps that quote, and a newer one moves the id with it. See [Binance's public stream documentation](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public).
 
 PM streamed every market's own book ticker until AGT-175. That came to about 950
@@ -46,7 +47,7 @@ write with the engine's shared `stop_entry_legs_refusal` copy (AGT-115).
 | Maximum-quantity splitting | `binancespot.exchange.ts:535`, `binance.exchange.ts:1830`, `binanceinverse.exchange.ts:915`, `binancepm.exchange.ts:902` | TS-partial |
 | Batch chunks | `binance.exchange.ts:1970`, `binanceinverse.exchange.ts:928`, `binancespot.exchange.ts:576`, `binancepm.exchange.ts:1005` | TS-partial |
 | Separate TP/SL children | `binance.exchange.ts:1851`, `binanceinverse.exchange.ts:887`, `binancespot.exchange.ts:550`, `binancepm.exchange.ts:916` | TS-partial |
-| Cancel-replace | `binance.exchange.ts:1597`, `binanceinverse.exchange.ts:794`, `binancespot.exchange.ts:445`, `binancepm.exchange.ts:817` | TS-partial |
+| Cancel-replace | `binance.exchange.ts:1597`, `binanceinverse.exchange.ts:794`, `binancespot.exchange.ts:445`, `binancepm.exchange.ts:817` | TS-partial; USD-M/COIN-M limits now modify (see Limit amends) |
 
 Reference files live under `packages/safe-cex/src/__tests__/reference/binance/`.
 The PM Algo Service migration at `274a20d5e` changes its conditional route while
@@ -117,6 +118,53 @@ also pins an accepted batch followed by a mixed refused/accepted batch, then HTT
 503. The caller retains the complete 16-row journal and native accepted IDs,
 including five Unknown dispatched rows and the final unissued row. The engine's
 canonical unknown-after-refusal message remains unchanged.
+
+## Limit amends
+
+A USD-M or COIN-M LIMIT amend is one native modify, `PUT /fapi/v1/order` or
+`PUT /dapi/v1/order` (symbol, orderId, side, the order's whole quantity and
+price). This deliberately departs from the TypeScript reference's cancel-replace
+(TEAL-30). Binance documents that a modify failing PRICE_FILTER, PERCENT_FILTER or
+LOT_SIZE "will be rejected and the order will stay as it is". A cancel-replace
+there loses the order whenever the venue refuses the replacement, as AsterDEX
+did in Sentry TEALSTREET-NEXT-ENF.
+
+- A refusal reports `Your <symbol> order was not changed: <venue text>`
+  (Rejected), and nothing else is sent. The modify-count limit (-5026 USD-M,
+  -4198 COIN-M; "less than 10000" per order) says so plainly, and so does an
+  order Binance no longer has (-2011/-2013). Neither falls back to cancel-replace.
+  -2011, -2013 and -4000 (INVALID_ORDER_STATUS) also refresh open orders, since
+  the row may have filled or been cancelled. USD-M -5043 (a modification already
+  pending) says another change is still pending and asks the user to check first.
+  A reduce-only refusal (-2022) carries the engine's one reduce-only reason.
+  Every other modify code in Binance's futures error tables is a refusal that
+  keeps the order: -5024/-4199 (symbol not trading), -5025/-4196 (LIMIT only),
+  -5028/-4188 (outside the matching engine's recvWindow), -5029 (modified
+  notional), -5047 (reduceOnly inconsistent with the order), and the filter codes.
+  -1000, -1006 and -1007 stay Unknown. Codes come from the documentation; no live
+  capture was taken.
+- SAME_ORDER (-5027 USD-M, -4197 COIN-M) completes the amend: the order already
+  has that price and size.
+- A 200 whose row names this order is applied to it. NEW, PARTIALLY_FILLED and
+  FILLED moved it; CANCELED, EXPIRED, EXPIRED_IN_MATCH and REJECTED report that
+  it ended instead of moving and mark the row. Anything else, a row for another
+  order or symbol, a 408/5xx, a 429 or no answer stays Unknown and is never resent.
+- Binance cancels the order instead of modifying it in two cases. A size at or
+  below the filled amount is refused locally before any request. A post-only
+  (GTX) order whose new price would execute immediately cannot be checked
+  locally; its -5022 answer reports the order cancelled and refreshes open orders.
+- A reduce-only USD-M limit sends `reduceOnly=true`, so Binance skips the notional
+  minimum as it does at placement. COIN-M documents no such parameter, and hedge
+  mode refuses it (Binance marks hedge-mode closes reduce-only), so neither sends
+  it. No local notional or lot check is added: Binance validates the modify and
+  keeps the order.
+- An `AMENDMENT` push moves the row's price and size, including on a partly filled
+  order, so a lost modify answer still leaves the row right.
+
+PM keeps cancel-replace for limits, although Binance publishes `PUT /papi/v1/um/order`.
+Spot and Options have no modify. Every stop, take-profit and trailing stop is an algo
+order, which the modify endpoint does not accept. None of these yet checks
+PERCENT_PRICE before its cancel.
 
 ## Bounded fill and order history
 

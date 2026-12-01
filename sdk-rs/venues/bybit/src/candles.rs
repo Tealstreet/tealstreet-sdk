@@ -61,6 +61,13 @@ impl BybitLinear {
             let _ = cx.fail_context(&context, refused(interval.unsupported("Bybit")));
             return;
         };
+        // A loaded catalogue without the symbol (another venue's id, a delisting) has no klines.
+        // Before it loads the venue decides: the candle server reads during slow startups.
+        if cx.store.loaded().markets && cx.store.market(symbol).is_none() {
+            let message = format!("Bybit klines: {symbol} is not a listed Bybit market");
+            let _ = cx.fail_context(&context, refused(message));
+            return;
+        }
         let query = Query::new()
             .str("category", self.paths.category)
             .str("symbol", symbol)
@@ -151,6 +158,10 @@ impl BybitLinear {
                 format!("Bybit klines: {message}"),
             );
             let mut error = failure.error;
+            // A symbol delisted since the catalogue loaded: the same venue fact as the gate above.
+            if message.contains("Symbol Is Invalid") {
+                error = error.kind(ErrorKind::Unsupported);
+            }
             let pause = crate::venue_rate_limit_pause_ms(response, cx.protocol_now());
             if error.kind == Some(ErrorKind::RateLimited) && pause > 0.0 {
                 self.candles_paused_until = self.candles_paused_until.max(cx.now + pause);
