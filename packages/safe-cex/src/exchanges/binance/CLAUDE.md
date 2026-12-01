@@ -737,7 +737,8 @@ re-thrown so the caller cannot mistake a partial cancel for full success.
 The Rust engine modifies a USD-M or COIN-M LIMIT order in place with `PUT /fapi/v1/order` /
 `PUT /dapi/v1/order`, so a refused move leaves the order resting; see
 `sdk-rs/venues/binance/README.md` "Limit amends" (TEAL-30). PM, Spot and Options limits and
-every stop keep the cancel-and-recreate pattern the reference `updateOrder()` uses:
+every stop keep the cancel-and-recreate pattern the reference `updateOrder()` uses. Rust
+refuses a PM or Spot limit amend past PERCENT_PRICE before step 3; the reference has no such check:
 
 1. Builds a new order payload from the existing order with updated price/amount.
 2. Preserves `tpTriggerType` and `slTriggerType` if present (futures and PM).
