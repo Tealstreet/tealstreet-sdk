@@ -204,3 +204,14 @@ store row is invented. On USD-M and COIN-M the stand-in carries the numeric id, 
 -2011 records the same native evidence as for a listed row (`note_unknown_cancels`:
 the id counts as gone until later snapshots keep listing it); Spot and PM record
 none. The chaser then reads the venue's fills.
+
+## PM algo cancel read-back
+
+PM answers `DELETE /papi/v1/um/algo/order` with `{"complete":true}` and applies the
+cancel about 1.1 s later (seen live, TEAL-187), so the cancel is proven only by a
+targeted `um/algo/algoOrder` read showing `CANCELED` with no triggered child. A
+read that still shows our order `NEW` is read again every 500 ms, up to eight
+more times (about 4 s), before the cancel ends Unknown ("could not be
+confirmed"). Only the read repeats: the cancel is never resent. A read error, a
+foreign or triggered proof, or a target the store shows filled or rebound ends
+Unknown at once. Each read still needs 20 s left in the command's bound.

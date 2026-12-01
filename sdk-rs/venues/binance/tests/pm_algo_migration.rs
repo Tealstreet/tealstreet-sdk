@@ -219,6 +219,7 @@ fn a_settling_pm_algo_cancel_is_read_again_until_binance_applies_it() {
 fn a_pm_algo_cancel_still_new_after_the_bounded_reads_is_unknown_and_never_resent() {
     let mut h = ready();
     cancel_then_read_back(&mut h);
+    let started = h.now;
     let mut reads = 0;
     while h.result(7).is_none() {
         let query = h.take("/papi/v1/um/algo/algoOrder");
@@ -227,7 +228,7 @@ fn a_pm_algo_cancel_still_new_after_the_bounded_reads_is_unknown_and_never_resen
         h.advance(500.);
     }
     assert_eq!(reads, 9, "one read, then eight more 500 ms apart");
-    assert!(h.now <= 5_000., "settled within about 4 s");
+    assert!(h.now - started <= 4_500., "settled within about 4 s");
     assert_unknown_no_create(&h, "still new");
     assert!(
         h.result(7)
@@ -247,7 +248,12 @@ fn a_pm_algo_cancel_read_error_while_settling_is_unknown_at_once() {
     h.reply(query.id, 200, "", &proof("NEW").to_string());
     h.advance(500.);
     let query = h.take("/papi/v1/um/algo/algoOrder");
-    h.reply(query.id, 400, "", r#"{"code":-2013,"msg":"Order does not exist."}"#);
+    h.reply(
+        query.id,
+        400,
+        "",
+        r#"{"code":-2013,"msg":"Order does not exist."}"#,
+    );
     assert_unknown_no_create(&h, "read error");
     assert!(!h.has_request("/papi/v1/um/algo/algoOrder"));
     assert!(!h.requests.iter().any(|r| r.method == Method::Delete));
@@ -342,7 +348,12 @@ fn malformed_or_negative_complete_ack_never_admits_query_or_create() {
 }
 #[test]
 fn filled_or_rebound_target_cannot_be_replaced_by_a_late_valid_proof() {
-    for rebound in [false, true] {
+    for (rebound, status) in [
+        (false, "CANCELED"),
+        (true, "CANCELED"),
+        (false, "NEW"),
+        (true, "NEW"),
+    ] {
         let mut h = ready();
         amend(&mut h);
         let cancel = cancel(&mut h);
@@ -355,8 +366,10 @@ fn filled_or_rebound_target_cannot_be_replaced_by_a_late_valid_proof() {
             rows[0].filled = 0.005;
             h.engine.store_mut().set_orders(rows);
         }
-        h.reply(query.id, 200, "", &proof("CANCELED").to_string());
+        h.reply(query.id, 200, "", &proof(status).to_string());
         assert_unknown_no_create(&h, if rebound { "rebound" } else { "filled" });
+        // Such a target can never be proven cancelled, so NEW is not read again.
+        assert!(!h.has_request("/papi/v1/um/algo/algoOrder"));
     }
 }
 
@@ -550,6 +563,12 @@ fn canceled_stream_requires_explicit_zero_actual_quantity() {
             "a stream observation never bypasses the targeted proof read"
         );
         h.reply(query.id, 200, "", &proof("NEW").to_string());
+        // Each bounded settle read still says NEW (TEAL-187).
+        while h.result(7).is_none() {
+            h.advance(500.);
+            let query = h.take("/papi/v1/um/algo/algoOrder");
+            h.reply(query.id, 200, "", &proof("NEW").to_string());
+        }
         assert_unknown_no_create(&h, "stream alone is not cancellation proof");
     }
 }
