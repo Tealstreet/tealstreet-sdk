@@ -1931,6 +1931,10 @@ the startup write wait are timeout/notSent refusals with no command and stay unt
 failure classified `rateLimited` rejects to its caller, is marked reported and leaves one
 `candle read rate limited` warning breadcrumb. The caller owns the pacing (the venue's local
 kline pause, the web chart's shared `historyRateLimitGate`) and any visible failure.
+**An unsupported candle read is not reported either** (TEALSTREET-NEXT-EM8): a symbol the venue
+does not list — another venue's id leaking into its chart, or a market delisted mid-session —
+rejects to its caller with one `candle read unavailable` warning breadcrumb. Bybit refuses it
+before sending once its catalogue has loaded, and types its native `Symbol Is Invalid` the same way.
 Other candle failures, and rate limits on every other op, keep their normal report.
 
 ## Proxy & Tunnel Architecture
