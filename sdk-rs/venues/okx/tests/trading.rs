@@ -1233,7 +1233,7 @@ fn cancel_all_includes_acknowledged_entries_and_brackets_before_any_stream_rows(
     );
     // TEAL-19: the entry is read back, and legs this command already cancels stay untouched.
     let mut out = prepared(&mut e, 9.0);
-    let link = entry_client.strip_suffix('e').unwrap().to_owned();
+    let link = entry_client.strip_suffix('B').unwrap().to_owned();
     for (path, row) in [
         (
             "/api/v5/trade/order?",
@@ -1244,13 +1244,13 @@ fn cancel_all_includes_acknowledged_entries_and_brackets_before_any_stream_rows(
         (
             "algoClOrdId=",
             format!(
-                r#"{{"instId":"BTC-USDT-SWAP","algoId":"stop","algoClOrdId":"{link}s","state":"live"}}"#
+                r#"{{"instId":"BTC-USDT-SWAP","algoId":"stop","algoClOrdId":"{link}s","state":"live","side":"sell","reduceOnly":"true"}}"#
             ),
         ),
         (
             "algoClOrdId=",
             format!(
-                r#"{{"instId":"BTC-USDT-SWAP","algoId":"profit","algoClOrdId":"{link}t","state":"live"}}"#
+                r#"{{"instId":"BTC-USDT-SWAP","algoId":"profit","algoClOrdId":"{link}t","state":"live","side":"sell","reduceOnly":"true"}}"#
             ),
         ),
     ] {

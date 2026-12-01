@@ -196,21 +196,29 @@ and nothing is retried. Pins: `tests/cancel_partial.rs`.
 ## Entry-cancel TP/SL cascade (TEAL-19)
 
 OKX keeps attached TP/SL as standalone `order-algo` writes, so cancelling only
-the entry used to leave its legs live. A single-lot bracket now shares one
-client ID stem: the entry `clOrdId` is `<broker><random>e` and its legs'
-`algoClOrdId` end `s` (stop-loss) and `t` (take-profit), 32 characters in all.
+the entry used to leave its legs live.
 
-A cancel reads back each entry that is linked with no fill known, and each
-entry known only from its placement acknowledgement. The same command then:
+**The link.** A single-lot bracket shares one client ID stem: the broker code,
+`L`, then random characters, 31 in all.
+- The entry's `clOrdId` adds one character naming the legs it was placed with:
+  `B` (both), `S` (stop-loss) or `T` (take-profit).
+- Each leg's `algoClOrdId` adds `s` or `t`.
+- A caller-supplied client ID in that shape is refused, so nothing else can read
+  as a link.
+
+**The cascade.** A cancel reads back each entry that is linked with no fill
+known, and each entry known only from its placement acknowledgement. The same
+command then:
 
 1. cancels the entry as before;
 2. reads the entry back (`GET /api/v5/trade/order`). An unlinked `clOrdId`
    ends the cascade there;
 3. if that row says `canceled` (or `mmp_canceled`) with `accFillSz` 0, reads
-   each possible leg by its linked `algoClOrdId` (`GET /api/v5/trade/order-algo`);
-4. cancels each leg OKX reports `live` or `partially_effective`, unless this
-   command already cancels it. OKX's `51603` "Order does not exist" means that
-   leg was never placed.
+   each leg the entry names, by its linked `algoClOrdId`
+   (`GET /api/v5/trade/order-algo`);
+4. cancels a leg only if OKX reports it `live` or `partially_effective`, it
+   carries the exact linked ID, is reduce-only and is on the entry's opposite
+   side, and this command doesn't already cancel it.
 
 Legs come from OKX, not the store, so a cancel sent before the private stream
 delivers the rows still finds them. It works the same from any client: web,
@@ -218,22 +226,25 @@ mobile/hosted or CLI.
 
 A partly filled entry keeps its legs for the filled part, whether the fill was
 already in the store or only shows up in the read-back. Nothing is left open
-silently:
+silently. Each of these ends the command naming what may stay open:
+- a refused leg cancel;
+- an entry not confirmed cancelled, or a failed read;
+- a named leg OKX has no record of yet (`51603`), since its placement may still
+  be in flight;
+- a leg row that fails the checks above;
+- a lost leg cancel, which also keeps its Unknown outcome.
 
-- a refused leg cancel names `take-profit leg <id> of cancelled entry <id>`;
-- an entry that isn't confirmed cancelled, or a failed read, names the entry
-  whose TP/SL stay open;
-- a lost leg cancel keeps its Unknown outcome and names that leg, plus every
-  cascade call the command didn't get to.
+Every terminal path also carries the earlier unresolved legs and every cascade
+call left unsent.
 
 Entries placed before this change, and entries split into several lots, have
 no link. They keep the old behaviour: their legs stay open after the entry is
 cancelled.
 
-Live check (team key, 2026-12-01, DOGE-USDT-SWAP):
-- a full bracket and an SL-only bracket each lost every leg when only the
-  entry was cancelled;
-- a cancel sent before the take-profit row reached the store also cancelled it;
+**Live check** (team key, 2026-12-01, DOGE-USDT-SWAP):
+- a full bracket and an SL-only bracket each lost every leg when only the entry
+  was cancelled;
+- a cancel sent before either leg row reached the store also cancelled both;
 - each result was confirmed in a fresh process;
 - a control run on the unchanged build left both `_sl` and `_tp` open.
 

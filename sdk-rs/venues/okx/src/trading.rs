@@ -228,6 +228,9 @@ struct Cascade {
     inst_id: String,
     /// Native algo ids this command cancels anyway.
     cancelling: Vec<String>,
+    /// From the entry's read-back: its link stem and side.
+    link: String,
+    side: String,
 }
 /// Each cascade call, resolved from OKX itself so a lagging store never hides a leg.
 #[derive(Clone, Copy)]
@@ -301,6 +304,16 @@ impl CancelReport {
                 .push(format!("{name}: {} (code {})", ack.s_msg, ack.s_code));
         }
     }
+    /// Diagnostics a terminal failure must still carry, drained once.
+    fn notes(&mut self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if !self.left.is_empty() {
+            notes.push(format!("OKX left open: {}", self.left.join_with("; ")));
+        }
+        notes.append(&mut self.unconfirmed);
+        self.left.clear();
+        notes
+    }
     /// The terminal refusal when any target was definitively refused.
     fn refusal(&mut self, status: u16) -> Option<VenueError> {
         if self.left.is_empty() && self.unconfirmed.is_empty() {
@@ -319,6 +332,8 @@ impl CancelReport {
             .chain(self.unconfirmed.iter().cloned())
             .collect::<Vec<_>>()
             .join_with(". ");
+        self.left.clear();
+        self.unconfirmed.clear();
         self.note = Some(message.clone());
         let mut error = rejection(message, self.first_code.as_deref(), status);
         error.elements = Some(Box::new(ElementOutcomes(std::mem::take(
@@ -893,9 +908,11 @@ impl Okx {
                 .market(&o.symbol)
                 .ok_or_else(|| format!("Market {} not found on OKX", o.symbol))?;
             if let Some(id) = &o.client_order_id {
+                // A caller ID shaped as a bracket link would cascade to foreign legs.
                 if id.is_empty()
                     || id.len() > 32
                     || !id.bytes().all(|c| c.is_ascii_alphanumeric())
+                    || entry_link(self.broker_tag(), Some(id)).is_some()
                     || !seen.insert(id)
                 {
                     return Err(format!("Invalid or duplicated OKX client order ID {id}"));
@@ -963,7 +980,15 @@ impl Okx {
                 .then(|| bracket_link(cx, self.broker_tag()))
                 .transpose()?;
             if let (Some(link), Some(entry)) = (&link, regular.last_mut()) {
-                entry.cl_ord_id = Some(format!("{link}{ENTRY_MARK}"));
+                let legs: Vec<_> = [
+                    (OrderType::StopLoss, o.stop_loss),
+                    (OrderType::TakeProfit, o.take_profit),
+                ]
+                .into_iter()
+                .filter(|(_, price)| price.is_some_and(|v| v != 0.0))
+                .map(|(kind, _)| kind)
+                .collect();
+                entry.cl_ord_id = Some(format!("{link}{}", entry_mark(&legs)));
             }
             if bracket {
                 // Legacy TS derives full-input protection after formatting all entry lots.
@@ -1335,7 +1360,8 @@ impl Okx {
                 Some(entry)
                     if !is_algo(entry.kind)
                         && entry.filled == 0.0
-                        && entry_link(entry.client_order_id.as_deref()).is_some() =>
+                        && entry_link(self.broker_tag(), entry.client_order_id.as_deref())
+                            .is_some() =>
                 {
                     cx.store
                         .market(&entry.symbol)
@@ -1364,6 +1390,8 @@ impl Okx {
                 entry: id.clone(),
                 inst_id,
                 cancelling: cancelling.clone(),
+                link: String::new(),
+                side: String::new(),
             });
         }
         let mut result = job(steps, Finish::Empty);
@@ -1873,6 +1901,7 @@ impl Okx {
         response: Response<'_>,
         at: CascadeStep,
     ) {
+        let broker = self.broker_tag().to_owned();
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
@@ -1906,7 +1935,7 @@ impl Okx {
                     if row.ord_id != cascade.entry || row.inst_id != cascade.inst_id {
                         return Err("foreign order row".into());
                     }
-                    let Some(link) = entry_link(Some(row.cl_ord_id)) else {
+                    let Some((link, legs)) = entry_link(&broker, Some(row.cl_ord_id)) else {
                         return Ok(None);
                     };
                     let filled = row
@@ -1916,14 +1945,19 @@ impl Okx {
                         .filter(|n| n.is_finite())
                         .ok_or("unreadable fill size")?;
                     match (row.state, filled == 0.0) {
-                        ("canceled" | "mmp_canceled", true) => Ok(Some(link.to_owned())),
+                        ("canceled" | "mmp_canceled", true) => {
+                            Ok(Some((link.to_owned(), legs, row.side.to_owned())))
+                        }
                         (_, false) => Ok(None),
                         (state, true) => Err(format!("its state is {state}")),
                     }
                 });
                 match decided {
-                    Ok(Some(link)) => {
-                        for kind in [OrderType::StopLoss, OrderType::TakeProfit] {
+                    Ok(Some((link, legs, side))) => {
+                        job.cascade[index].link = link.clone();
+                        job.cascade[index].side = side;
+                        let cascade = &job.cascade[index];
+                        for &kind in legs {
                             let mut read = match step("/api/v5/trade/order-algo", &(), 0, false) {
                                 Ok(read) => read,
                                 Err(error) => {
@@ -1953,14 +1987,23 @@ impl Okx {
             }
             CascadeStep::Leg(index, kind) => {
                 let cascade = &job.cascade[index];
+                let expected = format!("{}{}", cascade.link, leg_mark(kind));
                 let live = rows.and_then(|rows| match rows.as_slice() {
-                    [] => Ok(None),
-                    [row] if row.inst_id == cascade.inst_id && !row.algo_id.is_empty() => {
+                    // The entry names this leg, so absence may be a placement still in flight.
+                    [] => Err("OKX has no record of it yet".to_owned()),
+                    [row]
+                        if row.inst_id == cascade.inst_id
+                            && !row.algo_id.is_empty()
+                            && row.algo_cl_ord_id == expected
+                            && row.reduce_only
+                            && !row.side.is_empty()
+                            && row.side != cascade.side =>
+                    {
                         Ok(matches!(row.state, "live" | "partially_effective")
                             .then(|| row.algo_id.to_owned())
                             .filter(|algo| !cascade.cancelling.contains(algo)))
                     }
-                    _ => Err("unexpected leg row".to_owned()),
+                    _ => Err("its row doesn’t match the entry".to_owned()),
                 });
                 match live {
                     Ok(Some(algo)) => {
@@ -2805,14 +2848,10 @@ impl Okx {
                 )
             })
         {
-            let mut message = vec![format!(
+            error = VenueError::new(format!(
                 "OKX cancelled the order, but a follow-up check failed: {}",
                 error.message
-            )];
-            if let Some(refusal) = job.cancel_report.refusal(0) {
-                message.insert(0, refusal.message);
-            }
-            error = VenueError::new(message.join_with(". "));
+            ));
             uncertain = false;
         }
         self.end(cx, request.command, None, error, uncertain);
@@ -2866,8 +2905,10 @@ impl Okx {
         let Some(mut job) = self.trading.jobs.remove(&command) else {
             return;
         };
-        // Every cascade call left unsent or unproven names what may stay open (TEAL-19).
-        let notes = cascade_notes(&job);
+        // Every unresolved leg, and every cascade call left unsent or unproven,
+        // names what may stay open (TEAL-19).
+        let mut notes = job.cancel_report.notes();
+        notes.extend(cascade_notes(&job));
         if !notes.is_empty() {
             error.message = format!("{}. {}", error.message, notes.join_with(". "));
             error.presents = true;
@@ -3407,7 +3448,7 @@ fn generated_order_id(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, Stri
 /// A bracket's client ID stem: the broker code and random characters, one short
 /// of OKX's 32 so each order appends its own mark.
 fn bracket_link(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
-    let wanted = 31usize
+    let wanted = 30usize
         .checked_sub(broker.len())
         .filter(|n| *n >= 8)
         .ok_or("OKX broker code leaves no room for a bracket link")?;
@@ -3418,9 +3459,19 @@ fn bracket_link(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
         })?);
     }
     stem.truncate(wanted);
-    Ok(format!("{broker}{stem}"))
+    Ok(format!("{broker}{LINK_TAG}{stem}"))
 }
-const ENTRY_MARK: char = 'e';
+/// Follows the broker code in every bracket link, so no plain generated or
+/// caller ID reads as one.
+const LINK_TAG: char = 'L';
+/// The entry's last character names the legs it was placed with.
+fn entry_mark(legs: &[OrderType]) -> char {
+    match legs {
+        [OrderType::StopLoss] => 'S',
+        [OrderType::TakeProfit] => 'T',
+        _ => 'B',
+    }
+}
 fn leg_name(kind: OrderType) -> &'static str {
     if kind == OrderType::StopLoss {
         "stop-loss"
@@ -3435,11 +3486,25 @@ fn leg_mark(kind: OrderType) -> char {
         't'
     }
 }
-/// A linked entry's client ID stem, from the entry's own `clOrdId`.
-fn entry_link(client: Option<&str>) -> Option<&str> {
-    client
-        .filter(|id| id.len() == 32)
-        .and_then(|id| id.strip_suffix(ENTRY_MARK))
+/// A linked entry's client ID stem and the legs it was placed with.
+fn entry_link<'a>(
+    broker: &str,
+    client: Option<&'a str>,
+) -> Option<(&'a str, &'static [OrderType])> {
+    let id = client.filter(|id| id.len() == 32 && id.is_ascii())?;
+    if !id
+        .strip_prefix(broker)
+        .is_some_and(|rest| rest.starts_with(LINK_TAG))
+    {
+        return None;
+    }
+    let legs: &'static [OrderType] = match id.as_bytes()[31] {
+        b'S' => &[OrderType::StopLoss],
+        b'T' => &[OrderType::TakeProfit],
+        b'B' => &[OrderType::StopLoss, OrderType::TakeProfit],
+        _ => return None,
+    };
+    Some((&id[..31], legs))
 }
 fn trailing_step(symbol: &str, payload: &TrailingOrder) -> Result<Step, String> {
     let mut write = step("/api/v5/trade/order-algo", payload, 1, true)?;

@@ -9,7 +9,7 @@ use safe_cex_venue_okx::Okx;
 use support::*;
 
 const OWNER: u32 = 19;
-const LINK: &str = "4415b2ef965e42BCAbCdEfGhIjKlMnO";
+const LINK: &str = "4415b2ef965e42BCLbCdEfGhIjKlMnO";
 
 fn order(id: &str, kind: OrderType, client: Option<String>, filled: f64) -> Order {
     let leg = kind != OrderType::Limit;
@@ -43,7 +43,7 @@ fn bracket(filled: f64) -> Engine<Okx> {
     store.upsert_order(order(
         "1",
         OrderType::Limit,
-        Some(format!("{LINK}e")),
+        Some(format!("{LINK}B")),
         filled,
     ));
     store.upsert_order(order(
@@ -114,7 +114,7 @@ fn entry_state(e: &mut Engine<Okx>, out: &[Action], state: &str, filled: &str) -
         r.url
     );
     let row = format!(
-        r#"{{"instId":"BTC-USDT-SWAP","ordId":"1","clOrdId":"{LINK}e","state":"{state}","accFillSz":"{filled}","sz":"1","side":"buy","ordType":"limit"}}"#
+        r#"{{"instId":"BTC-USDT-SWAP","ordId":"1","clOrdId":"{LINK}B","state":"{state}","accFillSz":"{filled}","sz":"1","side":"buy","ordType":"limit"}}"#
     );
     let action = Action::Http(r.clone());
     reply(e, &action, &envelope(&row), 6.);
@@ -160,7 +160,8 @@ fn a_bracket_entry_and_its_legs_share_one_link() {
         serde_json::from_str(request(&out).body.as_deref().unwrap()).unwrap();
     let entry_id = entry[0]["clOrdId"].as_str().unwrap().to_owned();
     assert_eq!(entry_id.len(), 32);
-    let link = entry_id.strip_suffix('e').expect("entry marker");
+    let link = entry_id.strip_suffix('B').expect("entry names both legs");
+    assert!(link.starts_with("4415b2ef965e42BCL"), "{link}");
     let action = Action::Http(request(&out).clone());
     reply(
         &mut e,
@@ -203,7 +204,7 @@ fn leg_read(
     );
     let body = match live {
         Some(algo) => envelope(&format!(
-            r#"{{"instId":"BTC-USDT-SWAP","algoId":"{algo}","algoClOrdId":"{LINK}{mark}","state":"live","ordType":"conditional","side":"sell"}}"#
+            r#"{{"instId":"BTC-USDT-SWAP","algoId":"{algo}","algoClOrdId":"{LINK}{mark}","state":"live","ordType":"conditional","side":"sell","reduceOnly":"true"}}"#
         )),
         None => r#"{"code":"51603","msg":"Order does not exist","data":[]}"#.into(),
     };
@@ -268,7 +269,9 @@ fn legs_and_entry_the_store_has_not_seen_are_found_from_okx() {
     let out = leg_read(&mut e, &out, 's', Some("2"), 6.);
     assert!(cancels_algo(&out, "2"));
     let out = ok_cancel(&mut e, &out, 7.);
-    let out = leg_read(&mut e, &out, 't', None, 7.);
+    let out = leg_read(&mut e, &out, 't', Some("3"), 7.);
+    assert!(cancels_algo(&out, "3"));
+    let out = ok_cancel(&mut e, &out, 8.);
     assert!(done(&out), "{out:?}");
 }
 
@@ -405,4 +408,104 @@ fn a_lost_fill_read_names_the_legs_it_keeps() {
         message.contains("entry 1") && message.contains("stop-loss or take-profit"),
         "{message}"
     );
+}
+
+#[test]
+fn an_expected_leg_okx_has_not_seen_yet_is_named() {
+    let mut e = bracket(0.);
+    let out = cancel(&mut e, &["1"]);
+    let out = ok_cancel(&mut e, &out, 6.);
+    let out = entry_state(&mut e, &out, "canceled", "0");
+    let out = leg_read(&mut e, &out, 's', Some("2"), 6.);
+    let out = ok_cancel(&mut e, &out, 7.);
+    let out = leg_read(&mut e, &out, 't', None, 7.);
+    let message = failed(&out).expect("a possibly in-flight leg is named");
+    assert!(
+        message.contains("take-profit of cancelled entry 1"),
+        "{message}"
+    );
+    assert!(!message.contains("stop-loss"), "{message}");
+}
+
+#[test]
+fn a_leg_row_that_isnt_the_entrys_protection_is_never_cancelled() {
+    for row in [
+        // Same side as the entry, so it cannot protect it.
+        r#"{"instId":"BTC-USDT-SWAP","algoId":"2","algoClOrdId":"LINKs","state":"live","side":"buy","reduceOnly":"true"}"#,
+        // Not reduce-only.
+        r#"{"instId":"BTC-USDT-SWAP","algoId":"2","algoClOrdId":"LINKs","state":"live","side":"sell","reduceOnly":"false"}"#,
+        // A different client ID than the link names.
+        r#"{"instId":"BTC-USDT-SWAP","algoId":"2","algoClOrdId":"other","state":"live","side":"sell","reduceOnly":"true"}"#,
+    ] {
+        let mut e = bracket(0.);
+        let out = cancel(&mut e, &["1"]);
+        let out = ok_cancel(&mut e, &out, 6.);
+        let out = entry_state(&mut e, &out, "canceled", "0");
+        let r = request(&out).clone();
+        reply(
+            &mut e,
+            &Action::Http(r),
+            &envelope(&row.replace("LINK", LINK)),
+            6.,
+        );
+        let out = prepared(&mut e, 6.);
+        assert!(!cancels_algo(&out, "2"), "{row}");
+        let out = leg_read(&mut e, &out, 't', Some("3"), 6.);
+        let out = ok_cancel(&mut e, &out, 7.);
+        let message = failed(&out).expect("the unverified leg is named");
+        assert!(
+            message.contains("stop-loss of cancelled entry 1"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn an_earlier_unresolved_leg_survives_a_later_lost_cancel() {
+    let mut e = bracket(0.);
+    let out = cancel(&mut e, &["1"]);
+    let out = ok_cancel(&mut e, &out, 6.);
+    let out = entry_state(&mut e, &out, "canceled", "0");
+    let r = request(&out).clone();
+    reply(
+        &mut e,
+        &Action::Http(r),
+        r#"{"code":"50001","msg":"Service temporarily unavailable","data":[]}"#,
+        6.,
+    );
+    let out = prepared(&mut e, 6.);
+    let out = leg_read(&mut e, &out, 't', Some("3"), 6.);
+    let write = request(&out).clone();
+    e.handle(
+        7.,
+        Event::HttpFailed {
+            request: write.id,
+            error: "connection reset",
+        },
+    );
+    let out = prepared(&mut e, 7.);
+    let message = failed(&out).expect("a visible failure");
+    assert!(
+        message.contains("stop-loss of cancelled entry 1")
+            && message.contains("take-profit of cancelled entry 1"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_caller_id_shaped_as_a_link_is_refused() {
+    let mut e = trading_engine();
+    e.handle(
+        5.,
+        Event::Command(Command::PlaceOrders {
+            command: OWNER,
+            orders: vec![serde_json::from_str(&format!(
+                r#"{{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":38000,"clientOrderId":"{LINK}B"}}"#
+            ))
+            .unwrap()],
+        }),
+    );
+    let out = prepared(&mut e, 5.);
+    assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
+    assert!(failed(&out).is_some());
 }
