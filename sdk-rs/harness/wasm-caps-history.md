@@ -2587,3 +2587,15 @@ ceil((measured + 10 KiB) / 1 KiB) KiB for each; every other family keeps its cap
 
 Merged with master after #3923, whose 18317312-byte combined cap is below this
 raise; the combined cap stays at 18330624 pending the merged tree's measurement.
+
+## 2026-12-01 — #3946 merged with master raises the combined cap
+
+At #3946 head `8ed51ce0` (master merged in at `ec87181c`, carrying #3923), Rust SDK run
+46668712263 fails `replay combined consumers` (job 142718858732):
+`combined wasm 18331316 exceeds 18330624 bytes`. `wasm family (binance)` passes under
+its cap. Rule 17 gives ceil((18331316 + 10 KiB) / 1 KiB) KiB = 18341888; every family
+keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18331316 | 18330624 | 18341888 |
