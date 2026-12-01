@@ -1198,6 +1198,13 @@ impl Venue for BitgetFutures {
                                 self.trading
                                     .min_order_value
                                     .insert(row.symbol.to_string(), row.min_trade_usdt.get());
+                                self.trading.price_limits.insert(
+                                    row.symbol.to_string(),
+                                    (
+                                        row.buy_limit_price_ratio.get(),
+                                        row.sell_limit_price_ratio.get(),
+                                    ),
+                                );
                                 let mut mapped = market(&row);
                                 if self.inverse() {
                                     if row.min_lever.get() == 0.0 {

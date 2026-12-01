@@ -12,6 +12,14 @@ fence remains authoritative. Unknown never triggers a retry or protective put-ba
 Definite refusals retain the TS behavior; an already-terminal perp cancellation
 can still proceed to replacement.
 
+A cancel-then-replace amend's replacement and its put-back are placements: their
+legs and journal rows classify as `Place`, so HL's documented place refusals
+(post-only would match, margin, minimum value, …) settle the replacement as
+declined, with HL's text, not Unknown. Its cancel leg stays `Amend`, as does a
+native modify (TEALSTREET-NEXT-EKA). The failure then has no top-level outcome:
+its journal holds the applied cancel and the `notSent` replacement, and nothing
+is fenced. A native modify's lost order reports Unknown instead.
+
 Protective put-back kept per Sam's decision, SPLIT_PLAN_INVARIANT.md exception 2
 (doc #3355). After a definite full-position replacement refusal, master's existing
 policy attempts the captured original protection once with a fresh identity.

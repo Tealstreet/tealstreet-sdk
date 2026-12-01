@@ -734,7 +734,10 @@ re-thrown so the caller cannot mistake a partial cancel for full success.
 
 ### Order Updates
 
-All variants use cancel-and-recreate pattern (no native edit endpoint used). The `updateOrder()` method:
+The Rust engine modifies a USD-M or COIN-M LIMIT order in place with `PUT /fapi/v1/order` /
+`PUT /dapi/v1/order`, so a refused move leaves the order resting; see
+`sdk-rs/venues/binance/README.md` "Limit amends" (TEAL-30). PM, Spot and Options limits and
+every stop keep the cancel-and-recreate pattern the reference `updateOrder()` uses:
 
 1. Builds a new order payload from the existing order with updated price/amount.
 2. Preserves `tpTriggerType` and `slTriggerType` if present (futures and PM).
@@ -1223,7 +1226,7 @@ Contract: `packages/safe-cex/CLAUDE.md` → "Client order ID contract" (honor ve
 
 - **USD-M** sends `newClientOrderId`, rule `^[.A-Z:/a-z0-9_-]{1,36}$`; **PM** the same charset capped at 32. **Spot's documented legal range is narrower**, `^[A-Za-z0-9_-]{1,36}$` — `.`, `:` and `/` that USD-M accepts are rejected by Spot, so it has its own rule.
 - A caller ID replaces the generated `x-s3vFFRQp…` ID outright; no broker prefix is composed. PM and Spot return `newClientOrderId` as the order ID, so the placement result is the caller's ID there.
-- `updateOrder` is cancel+replace on all three; the replacement gets a generated ID (Spot refuses a reused ID until the old order fills).
+- A USD-M or COIN-M limit `updateOrder` modifies the same order, which keeps its client ID. PM and Spot, and every futures stop, cancel and replace; the replacement gets a generated ID (Spot refuses a reused ID until the old order fills).
 
 
 ## Rust client-ID lookup

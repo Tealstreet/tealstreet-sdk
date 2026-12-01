@@ -64,6 +64,8 @@ pub type RequestParts = (String, Vec<(&'static str, String)>, Option<String>);
 
 /// Native public transport bytes, shared with managed unsigned intent. API-key
 /// and signature material are deliberately absent from this static declaration.
+/// Only a POST has a body: BingX binds a DELETE that declares JSON from its empty
+/// body and answers 109400 (TEALSTREET-NEXT-EK1), so bodyless methods declare none.
 pub fn unsigned_headers(method: Method) -> &'static [(&'static str, &'static str)] {
     if method == Method::Post {
         &[
@@ -71,10 +73,7 @@ pub fn unsigned_headers(method: Method) -> &'static [(&'static str, &'static str
             ("Content-Type", "application/json"),
         ]
     } else {
-        &[
-            ("X-SOURCE-KEY", "Tealstreet"),
-            ("Content-Type", "application/json; charset=utf-8"),
-        ]
+        &[("X-SOURCE-KEY", "Tealstreet")]
     }
 }
 
@@ -144,8 +143,12 @@ impl Params {
         path: &str,
         mut headers: Vec<(&'static str, String)>,
     ) -> RequestParts {
-        let public = unsigned_headers(method);
-        headers.push((public[1].0, public[1].1.into()));
+        headers.extend(
+            unsigned_headers(method)
+                .iter()
+                .filter(|(name, _)| *name == "Content-Type")
+                .map(|&(name, value)| (name, value.into())),
+        );
         let url = format!("{}{path}", crate::paths::REST);
         if method == Method::Post {
             let body = (!self.0.is_empty())
@@ -193,16 +196,19 @@ mod wire_tests {
     use super::*;
 
     #[test]
-    fn non_post_requests_use_a_valid_json_media_type() {
+    fn bodyless_requests_declare_no_content_type() {
         for method in [Method::Get, Method::Put, Method::Delete] {
             assert_eq!(
                 unsigned_headers(method),
-                &[
-                    ("X-SOURCE-KEY", "Tealstreet"),
-                    ("Content-Type", "application/json; charset=utf-8"),
-                ],
+                &[("X-SOURCE-KEY", "Tealstreet")],
                 "{method:?}"
             );
+            let (_, headers, body) =
+                Params::new()
+                    .str("orderId", "1")
+                    .render(method, "/x", Vec::new());
+            assert!(headers.is_empty(), "{method:?}: {headers:?}");
+            assert!(body.is_none());
         }
     }
 

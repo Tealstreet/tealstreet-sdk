@@ -69,6 +69,8 @@ const samples = [
   ['timeout', () => named('TradeTunnelReadinessError')],
   ['disconnect', () => named('TradeTunnelError', { originalError: 'TradeTunnel connection lost, reconnecting...' })],
   ['direct-fetch', () => new TypeError('Failed to fetch')],
+  // Chromium names the host it failed to reach (TEALSTREET-NEXT-EK6); only the closed label survives.
+  ['direct-fetch', () => new TypeError('Failed to fetch (api.bitget.com)')],
   ['direct-fetch', () => new TypeError('fetch failed')],
   ['direct-fetch', () => new TypeError('Load failed')],
   ['direct-fetch', () => new TypeError('NetworkError when attempting to fetch resource.')],
