@@ -158,7 +158,11 @@ describe('recordWriteOp', () => {
     mod.setAuditEnabled(true);
     mod.recordWriteOp('marginmode ETHUSDT', 'acct', handled());
     mod.recordWriteOp('mmode isolated ETHUSDT', 'acct', handled());
-    expect(mod.readAuditTail(10).map((entry) => entry.command)).toEqual(['mmode isolated ETHUSDT']);
+    mod.recordWriteOp('marginmode "cross" ETHUSDT', 'acct', handled());
+    expect(mod.readAuditTail(10).map((entry) => entry.command)).toEqual([
+      'mmode isolated ETHUSDT',
+      'marginmode "cross" ETHUSDT',
+    ]);
   });
 
   it('records a `be` that moves a stop', () => {

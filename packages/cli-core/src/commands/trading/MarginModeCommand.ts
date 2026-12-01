@@ -53,6 +53,10 @@ export class MarginModeCommand extends TradingBaseCommand {
 
     if (!mode) return this.printMarginMode(ctx, exchange, symbol);
 
+    // Engines settle a spot switch locally without a request (Hyperliquid merged spot).
+    if (exchange.store?.markets?.find((market) => market.symbol === symbol)?.isSpot) {
+      return this.error(`${symbol} is a spot market, which has no margin mode. Nothing was changed.`);
+    }
     const metadata = metadataFor(exchange.name);
     if (metadata && !metadata.marginTypes.includes(mode)) {
       return this.error(

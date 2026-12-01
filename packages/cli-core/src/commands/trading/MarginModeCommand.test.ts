@@ -182,6 +182,16 @@ describe('MarginModeCommand', () => {
       expect(ex.changeMarginType).not.toHaveBeenCalled();
     });
 
+    it('refuses a spot market, which the engine would settle as a no-op', async () => {
+      const ex = makeExchange({ name: 'hyperliquid' });
+      ex.store!.markets!.push({ symbol: 'HFUN/USDC', base: 'HFUN', quote: 'USDC', isSpot: true } as never);
+      ex.store!.tickers!.push({ symbol: 'HFUN/USDC', last: 1 } as never);
+      const r = await cmd.execute(ctx(['marginmode', 'isolated', 'HFUN/USDC'], ex));
+      expect(r.success).toBe(false);
+      expect(r.error).toBe('HFUN/USDC is a spot market, which has no margin mode. Nothing was changed.');
+      expect(ex.changeMarginType).not.toHaveBeenCalled();
+    });
+
     it('refuses when the exchange has no margin-mode setter', async () => {
       const ex = makeExchange();
       delete (ex as { changeMarginType?: unknown }).changeMarginType;

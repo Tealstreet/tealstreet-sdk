@@ -16,6 +16,7 @@ import {
   writeFileSync,
 } from 'fs';
 import { join } from 'path';
+import { parseArgs } from '@tealstreet/cli-core';
 import { logger } from './logger';
 
 /**
@@ -371,7 +372,7 @@ export function recordWriteOp(
   result: { handled?: boolean; success?: boolean; error?: string; data?: { orderIds?: string[] } },
 ): void {
   if (!result.handled || !isAuditEnabled()) return;
-  const [head = '', mode = ''] = command.trim().toLowerCase().split(/\s+/);
+  const [head = '', mode = ''] = parseArgs(command.trim())._.map((token) => token.toLowerCase());
   if (!AUDIT_WRITE_HEADS.has(head)) return;
   // `marginmode [SYMBOL]` is a read; only a named mode switches.
   if ((head === 'marginmode' || head === 'mmode') && mode !== 'cross' && mode !== 'isolated') return;
