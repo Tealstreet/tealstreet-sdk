@@ -730,8 +730,37 @@ fn a_tick_refresh_after_the_cancel_never_sends_a_price_outside_the_band() {
     );
     assert!(!h.has_request(SPOT_ORDER), "no out-of-band replacement");
     let error = h.result(91).unwrap().clone().unwrap_err();
-    assert!(
-        error.contains("no price on its new tick size fits"),
-        "{error}"
+    assert_eq!(
+        error,
+        "Your BTCUSDT order was cancelled and its replacement was declined: no price on its new tick size fits Binance's price band"
     );
+}
+
+#[test]
+fn pm_replacement_stays_inside_the_mark_band_across_a_tick_refresh() {
+    // 100.05 × 1.03 = 103.0515: 103.05 on a 0.01 tick, but 103.1 once re-rounded on 0.1.
+    let premium = r#"[{"symbol":"BTCUSDT","markPrice":"100.05","indexPrice":"100","lastFundingRate":"0.0001","nextFundingTime":1700000000000}]"#;
+    let fine = PM_EXCHANGE_INFO.replace(r#""tickSize":"0.10""#, r#""tickSize":"0.01""#);
+    assert_ne!(fine, PM_EXCHANGE_INFO);
+    let mut h = pm_with(&fine.replace(r#"]}]}"#, r#"]},{"symbol":7}]}"#), premium);
+    amend(&mut h, 91, "maker", Some(103.05), None);
+    let cancel = h.take(PM_ORDER);
+    assert_eq!(cancel.method, Method::Delete);
+    while !h.has_request("/fapi/v1/exchangeInfo") {
+        h.advance(1_000.0);
+    }
+    h.respond("/fapi/v1/exchangeInfo", 200, PM_EXCHANGE_INFO);
+    h.reply(
+        cancel.id,
+        200,
+        "",
+        r#"{"symbol":"BTCUSDT","orderId":12,"clientOrderId":"maker","origQty":"7","executedQty":"0","status":"CANCELED"}"#,
+    );
+    let replacement = h.take(PM_ORDER);
+    assert_eq!(replacement.method, Method::Post);
+    let price = replacement
+        .url
+        .split(['?', '&'])
+        .find_map(|field| field.strip_prefix("price="));
+    assert_eq!(price, Some("103"), "{}", replacement.url);
 }
