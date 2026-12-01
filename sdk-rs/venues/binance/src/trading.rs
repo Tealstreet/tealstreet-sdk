@@ -1742,6 +1742,12 @@ impl BinanceFutures {
             actual_price: String,
             trigger_time: u64,
         }
+        // Live, the read right after the ack has also answered -2013 for our own algo.
+        let not_yet_queryable = response
+            .as_ref()
+            .ok()
+            .and_then(venue_error)
+            .is_some_and(|(code, _)| code == NO_SUCH_ORDER);
         let proof = response
             .ok()
             .filter(|r| (200..300).contains(&r.status) && venue_error(r).is_none())
@@ -1754,13 +1760,14 @@ impl BinanceFutures {
                 .order(&target.id)
                 .is_none_or(|order| order.filled == 0.0 && order.status != OrderStatus::Closed);
         let settling = current
-            && proof.as_ref().is_some_and(|p| {
-                p.algo_id > 0
-                    && target.native == Some(p.algo_id)
-                    && p.client_algo_id == target.id
-                    && p.symbol == target.symbol
-                    && p.algo_status == "NEW"
-            });
+            && (not_yet_queryable
+                || proof.as_ref().is_some_and(|p| {
+                    p.algo_id > 0
+                        && target.native == Some(p.algo_id)
+                        && p.client_algo_id == target.id
+                        && p.symbol == target.symbol
+                        && p.algo_status == "NEW"
+                }));
         let valid = current
             && proof.is_some_and(|p| {
                 // Execution requires a triggered child: all three never-triggered fields prove zero fills.

@@ -215,6 +215,42 @@ fn a_settling_pm_algo_cancel_is_read_again_until_binance_applies_it() {
     assert!(h.failures.is_empty());
     assert!(!h.requests.iter().any(|r| r.method == Method::Delete));
 }
+const NOT_YET: &str = r#"{"code":-2013,"msg":"Order does not exist."}"#;
+#[test]
+fn a_pm_algo_not_yet_queryable_after_the_ack_is_read_again() {
+    // Live, the read right after the ack has answered -2013, then CANCELED (TEAL-187).
+    let mut h = ready();
+    cancel_then_read_back(&mut h);
+    let new = proof("NEW").to_string();
+    let canceled = proof("CANCELED").to_string();
+    for (status, answer) in [
+        (400, NOT_YET),
+        (200, new.as_str()),
+        (200, canceled.as_str()),
+    ] {
+        let query = h.take("/papi/v1/um/algo/algoOrder");
+        h.reply(query.id, status, "", answer);
+        h.advance(500.);
+    }
+    assert!(h.result(7).unwrap().is_ok(), "{:?}", h.result(7));
+    assert!(!h.requests.iter().any(|r| r.method == Method::Delete));
+}
+#[test]
+fn a_pm_algo_never_queryable_within_the_bounded_reads_is_unknown_and_never_resent() {
+    // -2013 alone is never success.
+    let mut h = ready();
+    cancel_then_read_back(&mut h);
+    let mut reads = 0;
+    while h.result(7).is_none() {
+        let query = h.take("/papi/v1/um/algo/algoOrder");
+        reads += 1;
+        h.reply(query.id, 400, "", NOT_YET);
+        h.advance(500.);
+    }
+    assert_eq!(reads, 9);
+    assert_unknown_no_create(&h, "never queryable");
+    assert!(!h.requests.iter().any(|r| r.method == Method::Delete));
+}
 #[test]
 fn a_pm_algo_cancel_still_new_after_the_bounded_reads_is_unknown_and_never_resent() {
     let mut h = ready();
@@ -252,7 +288,7 @@ fn a_pm_algo_cancel_read_error_while_settling_is_unknown_at_once() {
         query.id,
         400,
         "",
-        r#"{"code":-2013,"msg":"Order does not exist."}"#,
+        r#"{"code":-1000,"msg":"An unknown error occurred."}"#,
     );
     assert_unknown_no_create(&h, "read error");
     assert!(!h.has_request("/papi/v1/um/algo/algoOrder"));

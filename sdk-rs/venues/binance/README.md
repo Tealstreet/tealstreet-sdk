@@ -210,8 +210,10 @@ none. The chaser then reads the venue's fills.
 PM answers `DELETE /papi/v1/um/algo/order` with `{"complete":true}` and applies the
 cancel about 1.1 s later (seen live, TEAL-187), so the cancel is proven only by a
 targeted `um/algo/algoOrder` read showing `CANCELED` with no triggered child. A
-read that still shows our order `NEW` is read again every 500 ms, up to eight
-more times (about 4 s), before the cancel ends Unknown ("could not be
-confirmed"). Only the read repeats: the cancel is never resent. A read error, a
-foreign or triggered proof, or a target the store shows filled or rebound ends
-Unknown at once. Each read still needs 20 s left in the command's bound.
+read that still shows our order `NEW`, or answers `-2013` (seen live in the same
+window, before `CANCELED`), is read again every 500 ms, up to eight more times
+(about 4 s), before the cancel ends Unknown ("could not be confirmed"). `-2013`
+alone is never success. Only the read repeats: the cancel is never resent. Any
+other read error, a foreign or triggered proof, or a target the store shows
+filled or rebound ends Unknown at once. Each read still needs 20 s left in the
+command's bound.
