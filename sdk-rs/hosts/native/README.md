@@ -214,6 +214,53 @@ identities its own clients placed, read through `AccountHandle::placements`
 - **Triggered children.** A venue's `Notice::OrderTriggered` adds one (an OKX
   stop's `ordId`, a Binance futures algo's `ALGO_UPDATE.ai`) when the algo it
   names, by id or client id, is already recorded.
+- **Joined orders** (AGT-333). OKX completes a full-position leg that joins a
+  held algo with that algo's id, and the joined `oco` then carries two logins'
+  legs under one `algoId`; a triggered child names only that id, never which leg
+  fired. So neither login claims a cross-login joined algo's children (both are
+  notified):
+  - The joiner: a completion id naming a row already open on its symbol at
+    dispatch, and not this login's, records nothing (`held_rows`). A held leg
+    row (`{algoId}_sl`) matches its native id; that only ever withholds.
+  - The placer: whenever order rows change, `observe_legs` notes the leg rows
+    of this login's own orders, known by native id, client id or parent (an
+    OKX algo whose ack was lost is known only by its receipt's `algoClOrdId`). A leg new since the last look, added while no
+    own command on that symbol was in flight, makes the order joint; one added
+    during an own command is settled by it (`settle`: its completion must name
+    the order, and the order must have been joinable at dispatch; one the
+    command created that grew in flight is joint). Each id a placement records
+    keeps what each native order that placement sent on its symbol could carry
+    (`leg_kinds`: one order's stop/take-profit/trailing kind and its non-zero attached
+    SL/TP, or a full-position (`amount: 0`) SL and TP on one side, which OKX
+    merges into one `oco`).
+    An order's first look, whenever it comes, is joint unless all its legs fit
+    one of those; a full-position SL/TP row fits only a full order's (one
+    without attached legs; BloFin's attached ones are never full rows) on its
+    side, and several such legs only the merged pair. OKX `_sl`/`_tp` and
+    BloFin `__stop_loss`/`__take_profit` both read as SL/TP.
+    Amends record nothing. A placement that joins an order it could join at dispatch
+    (`joinable`) expects that new leg for a minute, when its ack comes before
+    the row. A joint order's triggered children link to nobody, by its native
+    id or by its rows' client ids and parents, for as long as it stays
+    recorded. A venue that re-keys a row's leg on its own fails open the same way.
+    A reduce-only OKX `trigger` may read as either leg. Not detected: a login
+    whose view lags another login's join of the same algo (both at once, or
+    while its socket reconnects) joins it too; OKX re-prices that leg, and the
+    later joiner, whose ack expects the leg, claims its children. Nor a leg
+    another login swaps for one of the same kind (deleting this login's TP,
+    then joining its own) while this login's view lags both steps: the rows
+    look unchanged, so the order stays this login's. A leg lost while an own
+    join is still provisional makes the order joint, and a join of an order
+    already holding both legs, or one that then loses a leg, expects none. Not
+    detected: a join applied before this login's own in-flight delete of that
+    leg kind, the delete seen before the ack; the next leg anyone adds within
+    a minute counts as this login's. Failing open instead (own claims lost):
+    an own replacement of a full SL/TP leg sent while its own delete is in
+    flight, whose ack lands before that delete's push; and an ack-first own
+    join whose other leg is deleted before the new leg is seen.
+- **OKX TP/SL legs** placed with an order are their own `order-algo` writes,
+  never `attachAlgoOrds`, so each leg's `algoId` is in its completion and the
+  child its trigger creates links as above (`tests/own_placements_okx.rs`).
 
 Every identity is keyed by its symbol (venue ids repeat across symbols) and
 expires 24 hours after it was last recorded (`own_placements::RETENTION`); a

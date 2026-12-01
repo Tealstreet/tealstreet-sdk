@@ -49,9 +49,10 @@ When the web app's CLI tab targets `listener`, it opens
    per browser-tab namespace; max 64 chars. `label` is an optional human
    string for the trust prompt.
 3. **Trust check.** The CLI looks up `clientId` in
-   `~/.tealstreet/trusted-clients.json`. Known clients pass through silently.
-   Unknown clients pause the WS handshake and trigger a REPL prompt asking
-   the operator to approve or deny.
+   `~/.tealstreet/trusted-clients.json`. Paired clients pass through
+   silently. Unknown clients, and entries approved before pairing, pause the
+   WS handshake and trigger a REPL prompt asking the operator to approve or
+   deny.
 4. **Accept or reject.** On approval the CLI replies
    `{ t: 'welcome', listenerId, pairingProof?, user: { email } }`. `pairingProof`
    answers the hello's `challenge` (current browsers send one in every hello). On rejection it replies
@@ -145,12 +146,14 @@ All under `~/.tealstreet/`. Override the directory with the
 | ---------------------- | ----------------------------------------------------------------- | --------------------------------- |
 | `listener.json`        | `{ listenerId, createdAt }`                                       | no                                |
 | `pairing.json`         | `{ pairingSecret, createdAt }`                                    | **yes — owner-only (0600)**       |
-| `trusted-clients.json` | `{ clients: [{ clientId, label, origin, approvedAt }] }`          | owner-only (0600)                 |
+| `trusted-clients.json` | `{ clients: [{ clientId, label, origin, approvedAt, paired }] }`  | owner-only (0600)                 |
 | `hooks.json`           | `{ hooks: [{ id, name, secret, command, account?, createdAt }] }` | **yes — contains shared secrets** |
 
-Older files are tightened to 0600 at startup. A `pairing.json` that others
-can read and that the CLI cannot tighten (for example, one written by `sudo`)
-is replaced with a new secret, never used.
+Older `listener.json`, `trusted-clients.json` and `pairing.json` files in your
+profile are tightened to 0600 at startup (not on Windows, which has no such
+file modes). A `pairing.json` that others can read and that the CLI cannot
+tighten (for example, one written by `sudo`) is replaced with a new secret,
+never used.
 
 See [Config files](./config-files.md) for the full per-file map.
 
@@ -192,7 +195,10 @@ The check-in also registers a private pairing secret for this CLI with your acco
 web connects only to a listener that proves it holds the
 secret your logged-in CLI registered, so another program listening on the same port can't
 receive your accounts. Each computer you run the CLI on registers its own
-secret, so running it on a second computer never disconnects the first. If a browser says it couldn't prove this is your logged-in CLI, update the
+secret, and those secrets coexist: up to ten installs per platform that have
+checked in within 30 days. Beyond that, a new install's check-in is refused
+(HTTP 409) until an unused one expires; an install that paired before is
+never locked out. If a browser says it couldn't prove this is your logged-in CLI, update the
 CLI, restart it while logged in, then reload the page.
 
 **First-run experience**: launch the CLI once. On the next web page

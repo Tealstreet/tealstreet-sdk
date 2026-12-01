@@ -254,7 +254,7 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
   commands (vars + aliases + reserved `binds`).
 - `listener.json` — Persistent `listenerId` UUID (web clients pin it; webhook claims route by it)
 - `pairing.json` — Owner-only `pairingSecret` the startup checkin registers; `welcome` answers a browser's challenge with an HMAC under it, never the secret itself. One readable by others that cannot be chmodded is replaced, never registered; state files are written through a fresh exclusive temp file
-- `trusted-clients.json` — Approved web `clientId` → `{label, origin, approvedAt}`
+- `trusted-clients.json` — Approved web `clientId` → `{label, origin, approvedAt, paired}`. An entry without `paired` predates pairing and is approved once more before it is trusted (`isTrusted`)
 - `hooks.json` — Webhook registry (id + secret + command). **Contains shared secrets.**
 - `scripts/` — User-authored custom scripts (one `.ts` file per script) plus three seeded files: `tsconfig.json` (only-if-missing), `types.d.ts` (regenerated on every CLI launch so ambient types stay in sync with the running binary's script-API surface — content comes from `@tealstreet/script-authoring`'s `script-types-bundle.ts`, see Phase 6 gotcha below), `hello.ts` (only-if-missing example). Loaded via dynamic `import()` by `src/scripts-store.ts`; the directory IS the registry (no JSON manifest). Invoked via the `script:<name>` REPL prefix — see SPEC §6.1 + `apps/documentation/cli/reference/commands.md#scripts`. REPL `script reload` re-scans. Phase 5's dispatcher arm in `repl.ts:runStep` awaits `awaitScriptsLoaded()` so a cold-REPL `script:foo` doesn't race the fire-and-forget initial load.
 - `cli.log` — User-scoped log file (appended on startup)
@@ -357,10 +357,12 @@ Contract:
 - `src/checkin.ts:fireCheckin()` — module-level latch (at most one
   POST per CLI process). It never throws and never prints: it runs for
   every subcommand. `checkinOutcome()` resolves to `ok`,
-  `not-logged-in`, `rejected-login` (HTTP 401: an expired token, which a
-  restart would only resend, so the warning says to run `login`),
-  `unsupported-platform` or `failed` (any other non-2xx status or network
-  error, with the reason).
+  `not-logged-in`, `rejected-login` (HTTP 401, an expired token, or 403, a
+  token the CLI's own `login` did not mint; a restart would only resend it,
+  so the warning says to run `login`), `too-many-installs` (HTTP 409: the
+  account already pairs the most installs allowed on this platform in 30
+  days), `unsupported-platform` or `failed` (any other non-2xx status or
+  network error, with the reason).
 - **A bad outcome is printed by the REPL listener** (`listener/index.ts`,
   via `describeCheckinProblem`) as a warning naming the cause and the way
   out. It used to be swallowed, and the server answered 500 to every
