@@ -2638,3 +2638,16 @@ lands alone and #3966 closes.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | phemex | 2332673 | 2336768 | 2343936 |
+
+## 2026-12-01 — rule-17 reserve restored for coinbase (from bot #3973)
+
+#3940's Coinbase drb label window leaves the coinbase family within 10 KiB of its
+cap. The sealed `wasm-family-coinbase` artifact measures 2546659 B on master
+`24777398` (Rust SDK run 46737318042, which the wasm-caps bot used for #3973).
+Rule 17 gives ceil((2546659 + 10 KiB) / 1 KiB) KiB = 2556928. The bot PR cannot go
+green (its rebuilds start at attempt 2), so the raise lands here. #3973's later
+binance value is covered by #3946's 2526208.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| coinbase | 2546659 | 2554880 | 2556928 |
