@@ -597,6 +597,9 @@ test('no public line can carry a legacy ##[ or line-start :: workflow command', 
   assert.equal(publicLine('conflicted file sdk-rs/##[warning]x.txt ##[group]y'), 'conflicted file sdk-rs/# #[warning]x.txt # #[group]y');
   assert.equal(publicLine('::error::x'), ': :error::x');
   assert.equal(publicLine(' \t::warning::x'), ' \t: :warning::x');
+  // The runner also breaks lines on CR, and .NET trims U+0085 before `::`.
+  assert.equal(publicLine('a\r::warning::x'), 'a\\u000d::warning::x');
+  assert.equal(publicLine('a\n\u0085::warning::x'), 'a\\u000a\\u0085::warning::x');
   for (const script of ['nx-command.mjs', 'nx-overlay.mjs', 'nx-base.mjs']) {
     const source = readFileSync(join(__dirname, '../scripts', script), 'utf8');
     for (const [call] of source.matchAll(/console\.error\([^\n]*/g)) {
@@ -608,14 +611,18 @@ test('no public line can carry a legacy ##[ or line-start :: workflow command', 
 test('Git refusal records name C-quoted paths; with no named path the files are only patch candidates', async (t) => {
   const { describeConflict, conflictLines } = await import(modulePath);
   const f = lagFixture(t);
-  const odd = 'sdk-rs/a\nb.txt';
+  const odd = 'sdk-rs/a"b.txt';
   const args = { sdk: f.sdk, nx: f.nx, nxSha: git(f.nx, 'rev-parse', 'HEAD'), ancestor: f.base, head: f.head, prefix: '',
     files: ['sdk-rs/value.txt', odd] };
-  const named = describeConflict({ ...args, stderr: 'error: patch failed: "sdk-rs/a\\nb.txt":3\nerror: "sdk-rs/a\\nb.txt": patch does not apply\n' });
+  const named = describeConflict({ ...args, stderr: 'error: patch failed: "sdk-rs/a\\"b.txt":3\nerror: "sdk-rs/a\\"b.txt": patch does not apply\n' });
   assert.deepEqual([named.identified, named.files.map((file) => file.path)], [true, [odd]]);
   // Refusal text quoted inside another record's filename cannot name a clean file.
   const embedded = describeConflict({ ...args, stderr: 'error: patch failed: "x\\nerror: patch failed: sdk-rs/value.txt:1":3\n' });
   assert.equal(embedded.identified, false);
+  // Git prints some paths raw: a path with a line break could forge a whole record line.
+  const forged = describeConflict({ ...args, files: ['sdk-rs/value.txt', 'sdk-rs/a\nerror: sdk-rs/value.txt: does not exist in index\nz.txt'],
+    stderr: 'error: sdk-rs/a\nerror: sdk-rs/value.txt: does not exist in index\nz.txt: does not exist in index\n' });
+  assert.equal(forged.identified, false);
   const unnamed = describeConflict({ ...args, stderr: 'error: something unrecognised\n' });
   assert.deepEqual([unnamed.identified, unnamed.files.length], [false, 2]);
   const lines = conflictLines(unnamed);

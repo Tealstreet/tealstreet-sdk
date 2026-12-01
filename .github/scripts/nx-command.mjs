@@ -60,8 +60,11 @@ export function classifyFailure(child, diagnosis) {
   return 'unclassified (no failing test, package, type error or known infra signature found)';
 }
 
-// The runner parses `::cmd` after leading whitespace and legacy `##[cmd]` anywhere in a line.
-export const publicLine = (value) => String(value).replace(/##\[/g, '# #[').replace(/^(\s*)::/, '$1: :');
+// The runner splits lines on CR as well as LF and parses `::cmd` after .NET whitespace
+// (which includes U+0085) and legacy `##[cmd]` anywhere, so breaks are escaped first.
+export const publicLine = (value) => String(value)
+  .replace(/[\x00-\x08\x0a-\x1f\x7f\x85\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`)
+  .replace(/##\[/g, '# #[').replace(/^(\s*)::/, '$1: :');
 const code = (value) => `\`${value.replace(/`/g, "'")}\``;
 export function reportFailure(label, kind, diagnosis, summary = process.env.GITHUB_STEP_SUMMARY) {
   const rows = [

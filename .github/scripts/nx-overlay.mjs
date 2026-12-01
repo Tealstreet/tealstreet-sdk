@@ -50,7 +50,9 @@ export function describeConflict({ sdk, nx, nxSha, ancestor, head, prefix, files
   const refused = (path) => [...(/[\n\t"\\]/.test(path) ? [] : [path]), quoted(path)].some((name) => [`error: patch failed: ${name}:`,
     `error: ${name}: patch does not apply`, `error: ${name}: does not exist in index`, `error: ${name}: already exists in index`]
     .some((record) => records.has(record)));
-  const named = files.filter((file) => (unmerged.size ? unmerged.has(mapped(file)) : refused(mapped(file))));
+  // Git prints some paths raw, so a path with a line break can forge another path's record.
+  const forgeable = files.some((file) => /[\x00-\x1f\x7f\x85\u2028\u2029]/.test(file));
+  const named = files.filter((file) => (unmerged.size ? unmerged.has(mapped(file)) : !forgeable && refused(mapped(file))));
   const trailer = text(nx, 'log', '-1', '--first-parent', '--format=%(trailers:key=SdkMirror-RevId,valueonly)',
     '--grep=^SdkMirror-RevId: ', nxSha).split('\n').map((line) => line.trim()).find((line) => /^[a-f0-9]{40}$/.test(line));
   const nxImport = trailer && spawnSync('git', ['cat-file', '-e', `${trailer}^{commit}`], { cwd: sdk }).status === 0 ? trailer : null;
