@@ -225,12 +225,13 @@ identities its own clients placed, read through `AccountHandle::placements`
     the order, and the order must have been joinable at dispatch; one the
     command created that grew in flight is joint). Each id a placement records
     keeps what each native order that placement sent on its symbol could carry
-    (`leg_kinds`: one order's stop/take-profit kind and attached SL/TP, or a
-    full-position SL and TP on one side, which OKX merges into one `oco`). An
-    order's first look, whenever it comes, is joint unless all its legs fit one
-    of those (a full-position order's several legs only the merged pair on
-    its side); OKX
-    `_sl`/`_tp` and BloFin `__stop_loss`/`__take_profit` both read as SL/TP.
+    (`leg_kinds`: one order's stop/take-profit kind and its non-zero attached
+    SL/TP; a full-position (`amount: 0`) stop or take-profit's own leg alone;
+    or a full-position SL and TP on one side, which OKX merges into one `oco`).
+    An order's first look, whenever it comes, is joint unless all its legs fit
+    one of those; a full-position SL/TP row fits only a full order's on its
+    side, and several such legs only the merged pair. OKX `_sl`/`_tp` and
+    BloFin `__stop_loss`/`__take_profit` both read as SL/TP.
     Amends record nothing. A placement that joins an order it could join at dispatch
     (`joinable`) expects that new leg for a minute, when its ack comes before
     the row. A joint order's triggered children link to nobody, by its native

@@ -109,16 +109,26 @@ pub fn leg_kinds(orders: &[safe_cex_engine::model::PlaceOrderOpts]) -> LegKinds 
             OrderType::TrailingStopLoss => Some("tsl"),
             _ => None,
         };
+        // A zero attached price is no leg (`has_attached_legs`).
+        let attached = |price: Option<f64>, kind| price.filter(|price| *price != 0.0).map(|_| kind);
         let attached = [
-            order.stop_loss.map(|_| "sl"),
-            order.take_profit.map(|_| "tp"),
+            attached(order.stop_loss, "sl"),
+            attached(order.take_profit, "tp"),
         ];
-        let kinds: Vec<_> = std::iter::once(kind).chain(attached).flatten().collect();
-        if !kinds.is_empty() {
-            let full = (matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
-                && order.amount == 0.0)
-                .then_some(order.side);
-            groups.push((order.symbol.clone(), LegGroup { kinds, full }));
+        let full = (matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit)
+            && order.amount == 0.0)
+            .then_some(order.side);
+        // A full order's own leg is its group alone (Review I): any attached
+        // leg is a sized order of its own.
+        let kinds: Vec<Vec<_>> = match (full, kind) {
+            (Some(_), Some(kind)) => vec![vec![kind], attached.into_iter().flatten().collect()],
+            _ => vec![std::iter::once(kind).chain(attached).flatten().collect()],
+        };
+        for (index, kinds) in kinds.into_iter().enumerate() {
+            if !kinds.is_empty() {
+                let full = full.filter(|_| index == 0);
+                groups.push((order.symbol.clone(), LegGroup { kinds, full }));
+            }
         }
         // A reduce-only OKX `trigger` row reads as a stop or take-profit by
         // where its price sits: either one leg, never both.
@@ -1163,6 +1173,7 @@ mod tests {
     const FULL_SL: &str =
         r#"{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":36000}"#;
     const FULL_TP: &str = r#"{"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":0,"price":45000}"#;
+    const FULL_SL_ZERO_TP: &str = r#"{"symbol":"BTCUSDT","type":"stop_market","side":"sell","amount":0,"price":36000,"takeProfit":0}"#;
     const SHORT_FULL_SL: &str =
         r#"{"symbol":"BTCUSDT","type":"stop_market","side":"buy","amount":0,"price":45000}"#;
     const SHORT_FULL_TP: &str =
@@ -1185,6 +1196,8 @@ mod tests {
             // Review E (3a49471a), hedged: the short side's SL and TP merge,
             // the long side's SL `77` stays alone.
             format!("[{FULL_SL},{SHORT_FULL_SL},{SHORT_FULL_TP}]"),
+            // Review I (6983697a): a zero attached TP is no leg.
+            format!("[{FULL_SL_ZERO_TP}]"),
         ];
         for (command, late) in commands.iter().flat_map(|c| [(c, false), (c, true)]) {
             let mut placements = OwnPlacements::default();
