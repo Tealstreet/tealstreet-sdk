@@ -388,11 +388,8 @@ impl Row {
             .client_id
             .as_ref()
             .and_then(|field| field.as_ref()?.text()?.trim().parse::<u32>().ok());
-        let client_reported = match &wire.client_id {
-            Some(None) => true,
-            Some(Some(field)) => field.text().is_some(),
-            None => false,
-        };
+        // Only an explicit null or a valid uint32 says whether a link exists.
+        let client_reported = matches!(wire.client_id, Some(None)) || client.is_some();
         Some(Self {
             id,
             client,

@@ -1238,7 +1238,7 @@ impl Backpack {
             &VenueError::new("Backpack write awaiting response").outcome(Outcome::Unknown),
         );
         job.waiting = true;
-        if job.cascade.is_some() {
+        if job.cascade.is_some() || !job.missed.is_empty() {
             if let (
                 Some(cascade),
                 Step::Cancel {
@@ -2174,6 +2174,14 @@ impl Backpack {
                 record_failure(&mut job.write_plan, &job.elements[request.write], &error);
             }
             error = job.write_plan.attach(error);
+            // A cascade composes its own detail; a plain cancel still names
+            // entries whose link only their reply revealed.
+            if job.cascade.is_none() && !job.missed.is_empty() {
+                error = with_note(error, Some(&job.missed.join(". ")));
+                if let Some(managed) = &request.managed {
+                    let _ = cx.override_plan_failure_message(&managed.plan, &error.message);
+                }
+            }
         }
         if error.outcome == Some(Outcome::Unknown) {
             if let Some(managed) = &request.managed {

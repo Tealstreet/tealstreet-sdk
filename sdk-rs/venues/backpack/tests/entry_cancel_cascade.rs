@@ -671,3 +671,53 @@ fn an_engine_sealed_leg_cancel_names_the_legs_and_the_unattempted_cancels_once()
         "{rows:?}"
     );
 }
+
+#[test]
+fn a_malformed_client_id_in_the_reply_does_not_rule_a_link_out() {
+    for client in [r#""not-a-number""#, "4294967296"] {
+        let (mut e, _) = ready_orders(&format!("[{}]", entry_row(None, "0")));
+        cancel(&mut e, &["100"]);
+        let r = next(&mut e);
+        let body = cancel_reply("100", 0, "Cancelled", "0")
+            .replace(r#""clientId":0"#, &format!(r#""clientId":{client}"#));
+        reply(&mut e, &r, 200, &body);
+        let error = finished(&idle(&mut e)).unwrap_err();
+        assert!(
+            error.message.contains("didn’t report its client ID"),
+            "{}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn a_revealed_link_survives_a_later_unknown_cancel_in_a_plain_command() {
+    let (mut e, _) = ready_orders(&format!(
+        "[{},{}]",
+        entry_row(None, "0"),
+        entry_row(Some(42), "0").replace(r#""id":"100""#, r#""id":"300""#),
+    ));
+    cancel(&mut e, &["100", "300"]);
+    let first = next(&mut e);
+    assert!(is_cancel(&first, "100"));
+    reply(
+        &mut e,
+        &first,
+        200,
+        &cancel_reply("100", ENTRY, "Cancelled", "0"),
+    );
+    let second = next(&mut e);
+    assert!(is_cancel(&second, "300"));
+    reply(
+        &mut e,
+        &second,
+        400,
+        r#"{"code":"INVALID_ORDER","message":"nope"}"#,
+    );
+    let error = finished(&actions(&mut e)).unwrap_err();
+    assert!(
+        error.message.contains("Entry 100 was cancelled"),
+        "{}",
+        error.message
+    );
+}
