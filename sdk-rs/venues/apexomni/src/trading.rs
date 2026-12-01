@@ -39,12 +39,26 @@ const APEX: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::RateLimited),
             only: None,
         },
+        // Read from the envelope's `key` (`reduce_only_refusal`): code 3 is shared.
+        Row {
+            key: Key::Text(REDUCE_ONLY_KEY),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
     ],
     success: &[Key::Int(0)],
     unlisted: Verdict::Unknown(None),
     status: &[],
 };
 use std::collections::{HashSet, VecDeque};
+
+/// A reduce-only order with nothing to reduce, captured from a flat account
+/// (tests/fixtures/reduce-only-refusal.json): code 3 under this key.
+const REDUCE_ONLY_CODE: i64 = 3;
+const REDUCE_ONLY_KEY: &str = "ORDER_WITH_THIS_PRICE_CANNOT_REDUCE_POSITION_ONLY";
+fn reduce_only_refusal(code: Option<i64>, envelope: &crate::Envelope<'_>) -> bool {
+    code == Some(REDUCE_ONLY_CODE) && envelope.key() == Some(REDUCE_ONLY_KEY)
+}
 
 #[derive(Clone)]
 enum Accepted {
@@ -1905,14 +1919,25 @@ impl ApexOmni {
                 .as_ref()
                 .is_some_and(|e| e.code.is_none() || code == Some(0));
         if !succeeded || !(200..300).contains(&response.status) {
+            let reduce_only = envelope
+                .as_ref()
+                .is_some_and(|e| reduce_only_refusal(code, e));
             let native = envelope.as_ref().map(|e| Native {
-                code: code.map_or(NativeCode::None, NativeCode::Int),
+                code: match code {
+                    _ if reduce_only => NativeCode::Text(REDUCE_ONLY_KEY),
+                    Some(code) => NativeCode::Int(code),
+                    None => NativeCode::None,
+                },
                 message: e.msg.as_ref(),
             });
             let message = envelope
                 .as_ref()
                 .map_or("ApeX Omni’s reply couldn’t be read", |e| e.msg.as_ref());
-            let message = crate::failure_text(code.unwrap_or(i64::from(response.status)), message);
+            let message = if reduce_only {
+                safe_cex_engine::error::REDUCE_ONLY_REFUSED.to_owned()
+            } else {
+                crate::failure_text(code.unwrap_or(i64::from(response.status)), message)
+            };
             let Ok(fact) = cx.classify_write(&delivery.context, &APEX, native.as_ref(), message)
             else {
                 return;

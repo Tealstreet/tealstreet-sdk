@@ -1,5 +1,6 @@
 //! Aster order entry uses sequential individual requests. Conditional orders
-//! share the ordinary order endpoint; amendments cancel before replacing.
+//! share the ordinary order endpoint. V3 limit amendments modify in place; every
+//! other amendment cancels before replacing.
 use crate::account::{V1_ROUTE_RETIRED, venue_error};
 use crate::sign::{Query, Version};
 use crate::{AsterDex, Options, Pending};
@@ -46,6 +47,7 @@ impl Request {
         let data = match &self.call {
             Call::Place { symbol, .. } => format!("place:{symbol}"),
             Call::Cancel { id, .. } => format!("cancel:{id}"),
+            Call::Modify { id, .. } => format!("modify:{id}"),
             Call::CancelSymbol(symbol) => format!("cancel-all:{symbol}"),
             _ => "setting".to_owned(),
         };
@@ -67,7 +69,8 @@ impl Request {
             Call::Cancel {
                 filled_at_amend: Some(_),
                 ..
-            } => Intent::Amend,
+            }
+            | Call::Modify { .. } => Intent::Amend,
             Call::Cancel { .. } | Call::CancelSymbol(_) => Intent::Cancel,
             _ => Intent::Setting,
         }
@@ -299,6 +302,11 @@ enum Call {
         id: String,
         filled_at_amend: Option<f64>,
     },
+    /// V3 `PUT order`: a refusal leaves the original order resting.
+    Modify {
+        id: String,
+        symbol: String,
+    },
     /// Reaches orders the store has not seen; their rows follow from the stream.
     CancelSymbol(String),
     Leverage(String, f64),
@@ -523,6 +531,12 @@ enum Id {
     Text(String),
 }
 impl Id {
+    fn matches(&self, id: &str) -> bool {
+        match self {
+            Self::Number(n) => n.to_string() == id,
+            Self::Text(s) => s == id,
+        }
+    }
     fn text(self) -> String {
         match self {
             Self::Number(n) => n.to_string(),
@@ -546,6 +560,16 @@ struct PlaceData {
 struct CancelAck {
     executed_qty: Option<String>,
     status: Option<String>,
+}
+/// Aster's modify answer is the whole order row.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModifyAck {
+    order_id: Option<Id>,
+    status: Option<String>,
+    price: Option<String>,
+    orig_qty: Option<String>,
+    executed_qty: Option<String>,
 }
 /// Aster documents the sweep's success as
 /// `{"code": "200", "msg": "The operation of cancel all open order is done."}`.
@@ -1103,14 +1127,22 @@ impl AsterDex {
         let was_place = matches!(call, Call::Place { .. });
         let was_cancel = matches!(call, Call::Cancel { .. });
         let was_sweep = matches!(call, Call::CancelSymbol(_));
+        let modifying = match call {
+            Call::Modify { symbol, .. } => Some(symbol.clone()),
+            _ => None,
+        };
+        // A modify answer that names the order and its state; an unreadable one is unproven.
+        let mut modify_proven = false;
+        let mut ended = None;
         let cancelled = match &request.call {
             Call::Cancel { id, .. } => vec![id.clone()],
             _ => vec![],
         };
         let transport_error = response.as_ref().err().cloned();
         let transport = transport_error.is_some();
-        let applied = match &request.call {
+        let mut applied = match &request.call {
             Call::Cancel { id, .. } => Some((AppliedEffect::Cancel, Some(id.clone()), None)),
+            Call::Modify { id, .. } => Some((AppliedEffect::Amend, Some(id.clone()), None)),
             Call::CancelSymbol(symbol) => Some((AppliedEffect::Cancel, None, Some(symbol.clone()))),
             Call::Leverage(symbol, _) | Call::Margin(symbol, _) => {
                 Some((AppliedEffect::Settings, None, Some(symbol.clone())))
@@ -1259,6 +1291,58 @@ impl AsterDex {
                     Ok(())
                 }
             }
+            (Call::Modify { id, symbol }, Ok(body)) => {
+                let ack = serde_json::from_str::<ModifyAck>(body)
+                    .ok()
+                    .filter(|ack| ack.order_id.as_ref().is_some_and(|own| own.matches(&id)));
+                match ack.as_ref().and_then(|ack| ack.status.as_deref()) {
+                    Some("NEW" | "PARTIALLY_FILLED" | "FILLED") => {
+                        modify_proven = true;
+                        let ack = ack.as_ref().expect("a status implies its answer");
+                        if let Some(mut order) = cx.store.order(&id).cloned() {
+                            let read = |text: &Option<String>| {
+                                text.as_deref()
+                                    .and_then(|s| s.parse::<f64>().ok())
+                                    .filter(|n| n.is_finite() && *n >= 0.0)
+                            };
+                            if let Some(price) = read(&ack.price).filter(|p| *p > 0.0) {
+                                order.price = price;
+                            }
+                            if let Some(amount) = read(&ack.orig_qty).filter(|q| *q > 0.0) {
+                                order.amount = amount;
+                            }
+                            order.filled = read(&ack.executed_qty)
+                                .unwrap_or(order.filled)
+                                .max(order.filled);
+                            order.remaining = (order.amount - order.filled).max(0.0);
+                            order.last_update = cx.now;
+                            cx.store.upsert_order(order);
+                        }
+                        self.account.order_revision = self.account.order_revision.wrapping_add(1);
+                        self.request_refresh_orders(cx);
+                        Ok(())
+                    }
+                    // Aster answered, and the order ended rather than moved.
+                    Some(status @ ("CANCELED" | "EXPIRED" | "REJECTED")) => {
+                        modify_proven = true;
+                        let state = match status {
+                            "CANCELED" => "was cancelled",
+                            "EXPIRED" => "expired",
+                            _ => "was rejected",
+                        };
+                        let message = format!("Your {symbol} order {state} instead of moving");
+                        let mut error = VenueError::new(message.clone());
+                        error.presents = true;
+                        ended = Some(error);
+                        applied = Some((AppliedEffect::Cancel, Some(id.clone()), None));
+                        self.trading.acknowledged.remove(&id);
+                        self.mark_order_canceled(cx, &id);
+                        self.request_refresh_orders(cx);
+                        Err((0, message))
+                    }
+                    _ => Err((0, "Aster modify answer was unreadable".into())),
+                }
+            }
             (Call::Leverage(symbol, leverage), Ok(_)) => {
                 self.invalidate_position_settings();
                 cx.store.update_setting(&symbol, |s| s.leverage = leverage);
@@ -1329,6 +1413,7 @@ impl AsterDex {
             let _ = match &outcome {
                 _ if replied
                     && !(was_place && placed.is_none())
+                    && !(modifying.is_some() && !modify_proven)
                     && !(was_sweep && outcome.is_err()) =>
                 {
                     cx.http_write_fact(
@@ -1347,7 +1432,7 @@ impl AsterDex {
                             .unwrap_or(message),
                     };
                     let native = (*code != 0 && !retired).then_some(&native);
-                    let told = match self
+                    let gone = self
                         .trading
                         .jobs
                         .get(&command)
@@ -1359,9 +1444,15 @@ impl AsterDex {
                                         && protective_failure(*code, message.clone()).outcome
                                             == Some(Outcome::Unknown),
                             )
-                        }) {
-                        Some(gone) => safe_cex_engine::error::with_detail(&gone, message),
-                        None => message.clone(),
+                        });
+                    // A refused modify leaves the order where it was.
+                    let unchanged = modifying
+                        .as_ref()
+                        .map(|symbol| format!("Your {symbol} order was not changed"));
+                    let detail = refusal_text(*code, message);
+                    let told = match gone.or(unchanged) {
+                        Some(text) => safe_cex_engine::error::with_detail(&text, &detail),
+                        None => detail,
                     };
                     let table = if retired {
                         &ASTER_V1_RETIRED
@@ -1460,7 +1551,9 @@ impl AsterDex {
                 Ok(()) => job.successes += 1,
                 Err((code, message)) => {
                     cx.command_error(command, message.clone());
-                    let mut error = transport_error
+                    let mut error = ended
+                        .take()
+                        .or(transport_error)
                         .or(classified_error)
                         .unwrap_or_else(|| failure(*code, message.clone()));
                     if unproven || transport && error.outcome != Some(Outcome::NotSent) {
@@ -1490,19 +1583,17 @@ impl AsterDex {
                         error.protection =
                             (!unknown).then_some(safe_cex_engine::error::Protection::Unprotected);
                         error.presents = true;
-                        // A status-only refusal already carries the gone text it was classified with.
-                        let detail = if rate_limited {
-                            message
-                        } else {
-                            &error.message
-                        };
-                        error.message = safe_cex_engine::error::with_detail(&gone, detail);
+                        // The venue's own words; a classified message already carries gone text.
+                        error.message = safe_cex_engine::error::with_detail(
+                            &gone,
+                            &refusal_text(*code, message),
+                        );
                     }
                     job.error = Some(error);
                 }
             }
             if let (Some(index), Some(journal)) = (request.write, &mut job.journal) {
-                let result = if outcome.is_ok() || cancel_applied {
+                let result = if outcome.is_ok() || cancel_applied || modify_proven {
                     if let Some(id) = &placed {
                         ElementResult::Placed {
                             order_ids: vec![id.clone()],
@@ -1632,6 +1723,9 @@ impl AsterDex {
         if order.status != OrderStatus::Open {
             return Err(format!("Aster order {id} is no longer open"));
         }
+        if self.version == Version::V3 && order.kind == OrderType::Limit {
+            return self.plan_modify(cx, order, price, amount);
+        }
         let conditional = matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit);
         // Hedge rows report reduceOnly=false, so re-deriving the leg could open the opposite side.
         let position_side = if cx.store.hedged() {
@@ -1741,6 +1835,80 @@ impl AsterDex {
         job.steps.extend(place.steps);
         job.replacing_stop = conditional.then(|| (order.symbol.clone(), order.side, order.kind));
         job.replacing_order = (!conditional).then(|| order.symbol.clone());
+        Ok(job)
+    }
+    /// One native modify: Aster keeps the original when it refuses the new price or
+    /// size (PRICE_FILTER, PERCENT_PRICE, LOT_SIZE), so nothing is lost to a refusal.
+    fn plan_modify(
+        &self,
+        cx: &Cx<'_, Pending>,
+        order: &Order,
+        price: Option<f64>,
+        amount: Option<f64>,
+    ) -> Result<Job, String> {
+        let unchanged = format!("Your {} order was not changed", order.symbol);
+        let market = cx
+            .store
+            .market(&order.symbol)
+            .ok_or_else(|| format!("Market {} not found", order.symbol))?;
+        // Aster's quantity is the order's whole size, fills included.
+        let quantity = num::adjust(amount.unwrap_or(order.amount), market.precision.amount);
+        if !quantity.is_finite() || quantity <= order.filled {
+            return Err(format!(
+                "{unchanged}: its size must exceed the {} already filled",
+                order.filled
+            ));
+        }
+        let max = num::adjust(market.limits.amount.max, market.precision.amount);
+        if max > 0.0 && quantity > max {
+            return Err(format!(
+                "{unchanged}: its size can be at most {}",
+                num::format(max)
+            ));
+        }
+        let tick = self
+            .market_rules
+            .get(&order.symbol)
+            .map_or(market.precision.price, |rule| rule.tick_size);
+        let price = Some(price.unwrap_or(order.price))
+            .filter(|price| price.is_finite())
+            .map(|price| num::adjust(price, tick))
+            .filter(|price| *price > 0.0)
+            .ok_or_else(|| format!("{unchanged}: its price must be positive"))?;
+        let minimum = self
+            .market_rules
+            .get(&order.symbol)
+            .map_or(0.0, |r| r.min_notional);
+        let value = (quantity - order.filled) * price;
+        if !order.reduce_only && value < minimum {
+            return Err(format!(
+                "{unchanged}: its remaining value {} is below the {minimum} minimum",
+                num::format(value)
+            ));
+        }
+        let query = Query::new()
+            .str("symbol", &order.symbol)
+            .str("orderId", &order.id)
+            .str(
+                "side",
+                if order.side == OrderSide::Buy {
+                    "BUY"
+                } else {
+                    "SELL"
+                },
+            )
+            .str("quantity", &num::format(quantity))
+            .str("price", &num::format(price));
+        let mut job = single(
+            Method::Put,
+            "order",
+            query,
+            Call::Modify {
+                id: order.id.clone(),
+                symbol: order.symbol.clone(),
+            },
+        );
+        job.result = Some(serde_json::to_string(&[&order.id]).unwrap_or_default());
         Ok(job)
     }
     fn plan_place(&self, cx: &Cx<'_, Pending>, orders: &[PlaceOrderOpts]) -> Result<Job, String> {
@@ -2146,7 +2314,23 @@ fn protective_failure(code: i64, message: String) -> VenueError {
 }
 /// A trading failure classified by its Aster code; code 0 is a transport
 /// failure, a non-JSON HTTP error or an unproven acknowledgement.
+/// REDUCE_ONLY_REJECT: nothing on the order's side to reduce.
+const REDUCE_ONLY_REJECT: i64 = -2022;
+
+/// The user's words for a native refusal. A reduce-only refusal reads as the
+/// engine's one text on every venue; Aster's own words stay the venue message.
+fn refusal_text(code: i64, message: &str) -> String {
+    if code == REDUCE_ONLY_REJECT {
+        safe_cex_engine::error::REDUCE_ONLY_REFUSED.into()
+    } else {
+        message.to_owned()
+    }
+}
+
 fn failure(code: i64, message: String) -> VenueError {
+    if code == REDUCE_ONLY_REJECT {
+        return VenueError::reduce_only_refused(message).venue_code(code.to_string());
+    }
     let (kind, outcome) = match code {
         RETIRED_ROUTE => (Some(ErrorKind::AuthInvalid), Outcome::Rejected),
         -1000 if refusal_1000(&message) == Some(DEVICE_TIME) => {

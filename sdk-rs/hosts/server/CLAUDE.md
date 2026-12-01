@@ -199,7 +199,19 @@ the account's mode under the holders lock and is refused with `mode_released`. T
 tabs stay attached and hear `actualMode: cosigned`. A signature in flight (an algo mid-sign)
 refuses the switch with transient `mode_transition_busy`: that work finishes under the
 resident alone and the bar is not set. `park` and `resume` skip a holder the switch
-detached, so a DELEGATED device can never take signing on the COSIGNED account. From
+detached (`Holders::detached_sockets`), so a DELEGATED device can never take signing on
+the COSIGNED account; a detached socket that holds again (a COSIGNED rejoin with its own
+proof) is an ordinary holder and parks normally, and its one close consumes the entry.
+The joiner's own other DELEGATED labels are detached too, and a label detached from a
+socket that keeps another alias loses `holds_label` (`Holders::detached_labels`). An
+AGT-79 dispose decided before the switch rechecks the mode under the accounts lock
+(`dispose_departed_delegated`): a returned account that is still held is kept. Holds
+report the locked decision (`HoldOutcome`). Every path that drops a join releases its
+hold too (`Session::drop_unconfirmed_join`, like a closed socket): a DELEGATED confirm that
+did not commit (released, or its token expired during the join) and a refused or released
+post-join hold (`commit_join_hold`). A last DELEGATED holder leaving then arms retention, or
+evicts an already stopped account, instead of pinning the key past its bound. A resume never passes the bar, even with
+`claimDelegated` (`delegated_bar_set`). From
 then on the ordinary COSIGNED lifecycle applies (60 s resume window, 15 s signature
 timeout). An account built DELEGATED (no link) is still released and rebuilt as above
 until slice 2. A proved DELEGATED join upgrades
@@ -248,9 +260,9 @@ mappings reject `signingKey` and empty signing secrets. The canonical registry
 setup validates the material before the unchanged private-startup proof. There
 is no fallback to the old scalar-in-init layout.
 
-The existing Bybit identity-sharing namespace and remote `keyId` scheme remain
-unchanged in both modes. Other hosted venues retain their current account-label
-identity; that distinction does not gate DELEGATED or COSIGNED admission.
+Bybit keeps its published identity digest and remote `keyId` in both modes.
+Other hosted venues key private accounts by canonical public identity (see Hosted
+private identity); identity does not gate DELEGATED or COSIGNED admission.
 
 Private COSIGNED admissions require possession proof independently of
 DELEGATED hosted eligibility. The COSIGNED proof-ready catalog does not restrict
@@ -767,3 +779,19 @@ drain refusals settle notSent (a drained start still keeps its pre-existing
 interrupted receipt); accepted edits keep the existing unknown algo receipt and
 reconcile through account events/state. Exact units/limits and mobile event
 names live in docs/plans/callers/delegated-action-frames.md.
+
+## Hosted private identity
+
+Private hosted registry keys use the verified user and canonical public credential
+within its venue/network/site namespace and native product; account names remain
+per-connection labels. Sibling products share credential scope, but have separate
+actors and TWAP owners. GRVT login-key and provider-captured API passphrase changes
+use explicit settings replacement, compared through process-salted digests.
+Wallet public fields bind that credential; Lighter keeps its label identity because
+its registered-key admission owns that read. Paradex keys on `subkeyAddress`.
+DELEGATED construction derives the signer or Stark key from the sealed secret and
+refuses a differing claim (`identity::check_sealed_signer`). This does not enable a venue or replace its
+possession proof. See `docs/plans/callers/hosted-account-identity.md` for the host
+fields and NEEDS-NX requirements. Existing public-only identities remain unchanged.
+The non-Bybit TWAP owner moved from uid to actor digest; roll that release only
+through the pre-roll check in `DESIGN.md` under "Drain and roll".

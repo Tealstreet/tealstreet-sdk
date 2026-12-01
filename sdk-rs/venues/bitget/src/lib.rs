@@ -601,7 +601,21 @@ impl BitgetFutures {
         })
     }
 
-    fn public_message(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
+    /// Bitget's planned-maintenance notice: retire the socket and redial it
+    /// under the supervisor's backoff. A reconnect that fails still reports.
+    pub(crate) fn planned_reconnect(&mut self, cx: &mut Cx<'_, Pending>, index: usize) {
+        cx.notice(
+            Level::Info,
+            code::WS_DISCONNECTED,
+            "Bitget is upgrading its service; reconnecting",
+        );
+        if let Some(socket) = self.sockets[index].socket {
+            cx.close(socket);
+        }
+        self.disconnected(cx, index);
+    }
+
+    fn public_message(&mut self, cx: &mut Cx<'_, Pending>, index: usize, text: &str) {
         let message = match serde_json::from_str::<PublicMessage<'_>>(text) {
             Ok(message) => message,
             Err(error) => {
@@ -632,6 +646,9 @@ impl BitgetFutures {
             }
         };
         if message.event == "error" {
+            if wire::planned_reconnect(&message.msg) {
+                return self.planned_reconnect(cx, index);
+            }
             let topic = (
                 message.arg.channel.to_string(),
                 message.arg.inst_id.to_string(),
@@ -1142,7 +1159,7 @@ impl Venue for BitgetFutures {
             self.private_message(cx, text);
             self.account_mode_event(cx);
         } else {
-            self.public_message(cx, text);
+            self.public_message(cx, index, text);
         }
     }
     #[inline]
@@ -1198,6 +1215,13 @@ impl Venue for BitgetFutures {
                                 self.trading
                                     .min_order_value
                                     .insert(row.symbol.to_string(), row.min_trade_usdt.get());
+                                self.trading.price_limits.insert(
+                                    row.symbol.to_string(),
+                                    (
+                                        row.buy_limit_price_ratio.get(),
+                                        row.sell_limit_price_ratio.get(),
+                                    ),
+                                );
                                 let mut mapped = market(&row);
                                 if self.inverse() {
                                     if row.min_lever.get() == 0.0 {

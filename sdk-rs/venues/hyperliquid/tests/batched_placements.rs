@@ -172,6 +172,54 @@ fn one_refused_row_fails_only_itself() {
     assert_eq!(elements[2]["orderIds"], json!(["13"]));
 }
 
+/// The engine's one reduce-only refusal, keeping Hyperliquid's words.
+fn assert_reduce_only_refused(error: &Value) {
+    assert_eq!(
+        error["message"],
+        safe_cex_engine::error::REDUCE_ONLY_REFUSED,
+        "{error}"
+    );
+    assert_eq!(error["kind"], "rejected", "{error}");
+    assert_eq!(error["outcome"], "rejected", "{error}");
+    assert!(
+        error["venueMessage"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Reduce only order would increase position.")),
+        "{error}"
+    );
+}
+
+// The live row carries a suffix; by its stable text it reads as the engine's one
+// reduce-only refusal, on the command and on the row the app prints.
+#[test]
+fn a_reduce_only_refusal_says_there_is_no_position_to_reduce() {
+    let trace = drive(burst(1), |_, _| {
+        statuses(vec![
+            json!({"error":"Reduce only order would increase position. asset=1"}),
+        ])
+    });
+    let error = trace.failed.expect("a refused placement");
+    assert_reduce_only_refused(&error);
+    let elements = error["elements"].as_array().expect("the order's row");
+    assert_eq!(elements[0]["status"], "notSent");
+    assert_reduce_only_refused(&elements[0]["error"]);
+}
+
+#[test]
+fn a_reduce_only_row_refused_beside_a_placed_one_names_its_reason() {
+    let trace = drive(burst(2), |_, _| {
+        statuses(vec![
+            json!({"resting":{"oid":11}}),
+            json!({"error":"Reduce only order would increase position. asset=1"}),
+        ])
+    });
+    let error = trace.failed.expect("partial command reports its rows");
+    let elements = error["elements"].as_array().expect("per-order outcomes");
+    assert_eq!(elements[0]["status"], "placed");
+    assert_eq!(elements[1]["status"], "notSent");
+    assert_reduce_only_refused(&elements[1]["error"]);
+}
+
 #[test]
 fn unlisted_row_error_is_unknown_only_for_that_row() {
     let trace = drive(burst(3), |_, _| {

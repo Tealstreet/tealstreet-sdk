@@ -658,13 +658,16 @@ async fn an_unconfirmed_delegated_hold_is_detached_and_told_at_the_switch() {
             let registry = tests::registry();
             let f = upgraded(&registry);
             let (tablet_out, tablet) = capture();
-            assert!(f.account.hold_registration(
-                12,
-                tablet_out.clone(),
-                None,
-                &f.account.name,
-                Delegated,
-            ));
+            assert_eq!(
+                f.account.hold_registration(
+                    12,
+                    tablet_out.clone(),
+                    None,
+                    &f.account.name,
+                    Delegated,
+                ),
+                HoldOutcome::Held
+            );
             let (joined, browser) = cosigned_join(&registry, &init(true), 9).await;
             let joined = joined.unwrap();
             assert!(!registry.holds(&joined, 12), "detached before it confirms");
@@ -688,8 +691,9 @@ async fn a_delegated_hold_committed_after_the_switch_is_refused() {
             let (joined, browser) = cosigned_join(&registry, &init(true), 9).await;
             let joined = joined.unwrap();
             let (tablet_out, tablet) = capture();
-            assert!(
-                !joined.hold_registration(12, tablet_out, None, &joined.name, Delegated),
+            assert_eq!(
+                joined.hold_registration(12, tablet_out, None, &joined.name, Delegated),
+                HoldOutcome::Released,
                 "a DELEGATED hold commits only while the account is DELEGATED"
             );
             assert!(!registry.holds(&joined, 12));
@@ -714,15 +718,18 @@ async fn a_delegated_resume_completing_after_the_switch_is_refused() {
             let (joined, browser) = cosigned_join(&registry, &init(true), 9).await;
             let joined = joined.unwrap();
             let (phone_out, phone) = capture();
-            assert!(!joined.hold_requested(
-                20,
-                Live {
-                    outbox: phone_out,
-                    token: Some(("synthetic-valid-token".into(), u64::MAX)),
-                },
-                &joined.name,
-                Some(Delegated),
-            ));
+            assert_eq!(
+                joined.hold_requested(
+                    20,
+                    Live {
+                        outbox: phone_out,
+                        token: Some(("synthetic-valid-token".into(), u64::MAX)),
+                    },
+                    &joined.name,
+                    Some(Delegated),
+                ),
+                HoldOutcome::Released
+            );
             assert!(!registry.holds(&joined, 20));
             assert_eq!(tests::signing_holder(&joined), Some(9));
             assert!(registry.delegated_barred("A", &delegated_reinit("phone")));
@@ -749,6 +756,400 @@ async fn the_switch_revokes_the_key_even_while_another_owner_holds_it() {
                 "the switch revokes, not only drops, the key"
             );
             registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// Review A on #3906 (056b86ab): a detached DELEGATED socket that rejoins as COSIGNED with
+// its own proof is an ordinary holder again; its close must park it like any other.
+#[tokio::test]
+async fn a_detached_socket_that_rejoins_cosigned_parks_normally_when_it_closes() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let (joined, _) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            assert!(!registry.holds(&joined, 7));
+            let (rejoined, _) = cosigned_join(&registry, &init(false), 7).await;
+            let rejoined = rejoined.unwrap();
+            assert!(Arc::ptr_eq(&rejoined, &joined));
+            assert_eq!(tests::signing_holder(&joined), Some(7), "newest init signs");
+
+            registry.park("tab-resume".into(), "A", vec![(joined.clone(), 7)]);
+            assert!(
+                !joined.live_holders_besides(9).contains(&7),
+                "the closed socket is no longer a live holder"
+            );
+            assert!(
+                joined.has_parked_holders(),
+                "it parks like any COSIGNED holder"
+            );
+            assert_eq!(
+                tests::signing_holder(&joined),
+                Some(9),
+                "signing hands over to the live browser"
+            );
+            assert_eq!(f.link.socket(), 9);
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// CodeRabbit on #3906 (9ceded33): the joining socket's own other DELEGATED label must not
+// survive the switch just because it shares the joiner's socket.
+#[tokio::test]
+async fn the_joining_sockets_other_delegated_label_is_detached_and_told() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let (alias_out, alias) = capture();
+            assert_eq!(
+                f.account
+                    .hold_registration(9, alias_out.clone(), None, "alias-d", Delegated),
+                HoldOutcome::Held
+            );
+            f.account
+                .confirm_signing_mode(9, "alias-d", Delegated, alias_out, Some("alias-d"));
+            let (joined, _) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            assert_eq!(joined.labels(9), vec![joined.name.clone()]);
+            assert!(mode_released(&alias), "the sibling DELEGATED label is told");
+            assert!(!registry.holds_label(&joined, 9, "alias-d"));
+            assert!(registry.holds_label(&joined, 9, &joined.name));
+            assert!(
+                !joined
+                    .holders
+                    .lock()
+                    .unwrap()
+                    .delegated_holds
+                    .contains(&(9, "alias-d".into()))
+            );
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// CodeRabbit on #3906 (outside the diff): a socket keeping a COSIGNED alias must not keep
+// command authority for its detached DELEGATED alias on the now-COSIGNED account.
+#[tokio::test]
+async fn a_detached_delegated_alias_loses_authority_while_its_socket_keeps_another() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let (alias_out, _) = capture();
+            assert_eq!(
+                f.account
+                    .hold_registration(8, alias_out.clone(), None, "alias-d", Delegated),
+                HoldOutcome::Held
+            );
+            assert_eq!(
+                f.account
+                    .hold_registration(8, alias_out, None, &f.account.name, Cosigned),
+                HoldOutcome::Held
+            );
+            let (joined, _) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            assert!(
+                registry.holds(&joined, 8),
+                "the COSIGNED alias keeps the socket"
+            );
+            assert!(registry.holds_label(&joined, 8, &joined.name));
+            assert!(
+                !registry.holds_label(&joined, 8, "alias-d"),
+                "the detached DELEGATED alias has no authority on the COSIGNED account"
+            );
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// CodeRabbit on #3906 (outside the diff): a DELEGATED holder's close decided "last holder,
+// dispose" before an in-place return; the dispose must not tear down the returned account.
+#[tokio::test]
+async fn a_delegated_dispose_decided_before_the_switch_spares_the_returned_account() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let mut f = upgraded(&registry);
+            let (joined, _) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            // The stale AGT-79 decision's disposal, reaching the accounts lock after the return.
+            registry.dispose_departed_delegated(&joined, Disposal::PageDisposed);
+            assert!(
+                registry.holds(&joined, 9),
+                "the joining browser still holds it"
+            );
+            assert!(joined.handle.disposal_cause().is_none());
+            assert!(f.inbox.try_recv().is_err(), "its algos keep running");
+            assert!(Arc::ptr_eq(
+                &registry.accounts.lock().unwrap()
+                    [&("A".to_owned(), joined.registry_name().to_owned())],
+                &joined
+            ));
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_delegated_dispose_with_no_return_still_stops_the_account() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let mut f = upgraded(&registry);
+            registry.dispose_departed_delegated(&f.account, Disposal::PageDisposed);
+            assert!(matches!(
+                f.inbox.try_recv(),
+                Ok(crate::algos::AlgoInput::Dispose { .. })
+            ));
+            assert!(
+                f.account
+                    .delegated()
+                    .unwrap()
+                    .provider()
+                    .can_sign(&f.resident_key, Algorithm::HmacSha256)
+                    == Capability::Unsupported
+            );
+        })
+        .await;
+}
+
+// CodeRabbit on #3906: a refused hold reports the decision it took under the lock.
+#[tokio::test]
+async fn a_hold_on_a_stopped_delegated_account_is_refused_not_released() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            f.account.holders.lock().unwrap().disposed = true;
+            let (out, _) = capture();
+            assert_eq!(
+                f.account
+                    .hold_registration(12, out, None, &f.account.name, Delegated),
+                HoldOutcome::Refused
+            );
+            f.account.holders.lock().unwrap().disposed = false;
+            registry.dispose(&f.account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// CodeRabbit on #3906: a DELEGATED confirm that did not commit says so, so a resume
+// reports no key status and replays nothing for an account it no longer holds.
+#[tokio::test]
+async fn a_delegated_confirm_after_the_switch_reports_it_did_not_commit() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let (tablet_out, _) = capture();
+            assert!(f.account.hold_label(
+                12,
+                Live {
+                    outbox: tablet_out.clone(),
+                    token: None,
+                },
+                &f.account.name,
+            ));
+            let (joined, browser_out) = cosigned_join(&registry, &init(true), 9).await;
+            let joined = joined.unwrap();
+            assert!(!joined.confirm_signing_mode(12, &joined.name, Delegated, tablet_out, None));
+            let (out, _) = capture();
+            assert!(joined.confirm_signing_mode(9, &joined.name, Cosigned, out, None));
+            drop(browser_out);
+            registry.dispose(&joined, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// CodeRabbit on #3906: `claimDelegated` exempts only a fresh verified claim from the bar,
+// never a resume, which carries no possession proof.
+#[tokio::test]
+async fn a_barred_resume_carrying_claim_delegated_is_still_told_mode_released() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let resume = InitPayload {
+                resume: Some(true),
+                claim_delegated: Some(true),
+                resume_proof: Some("synthetic-proof".into()),
+                ..delegated_reinit("phone")
+            };
+            registry.bar_for_test("A", &resume);
+            let (out, mut sent, _) = crate::out::Out::channel(64);
+            let mut session = crate::session::Session::new(
+                registry.clone(),
+                Arc::new(crate::state::Metrics::default()),
+                crate::session::Identity {
+                    user: Some("A".into()),
+                    chat_handle: None,
+                    token: Some(("synthetic-valid-token".into(), u64::MAX / 1000)),
+                    resume_from: Some("phone-resume".into()),
+                    resumable: true,
+                },
+                out,
+            );
+            // `resume`, `claimDelegated` and `resumeProof` are connection-local: never
+            // serialized from `InitPayload`, so the wire frame carries them explicitly.
+            let mut frame = json!(resume);
+            frame["resume"] = json!(true);
+            frame["claimDelegated"] = json!(true);
+            frame["resumeProof"] = json!("synthetic-proof");
+            session
+                .handle(&json!({"t": "init", "d": frame}).to_string())
+                .await
+                .unwrap();
+            let mut reasons = Vec::new();
+            while let Ok(frame) = sent.try_recv() {
+                let frame: Value = serde_json::from_str(&frame).unwrap();
+                reasons.push(frame["d"]["data"][1]["reason"].clone());
+            }
+            assert_eq!(
+                reasons,
+                vec![json!("mode_released")],
+                "a barred resume is permanent, claim or not"
+            );
+        })
+        .await;
+}
+
+// Review A on #3906 (8ea1160a): a DELEGATED resume whose token expires during
+// `join().await` does not confirm. Dropping only the join left its hold live forever, so
+// the last-holder retention clock never armed and the key outlived its retention bound.
+#[tokio::test]
+async fn a_delegated_resume_whose_token_expires_mid_join_releases_its_hold_and_arms_retention() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            registry.park("phone-resume".into(), "A", vec![(f.account.clone(), 7)]);
+            registry.bind_resume_proof("phone-resume", "synthetic-proof");
+            let (out, _sent, _) = crate::out::Out::channel(256);
+            let mut session = crate::session::Session::new(
+                registry.clone(),
+                Arc::new(crate::state::Metrics::default()),
+                crate::session::Identity {
+                    user: Some("A".into()),
+                    chat_handle: None,
+                    token: Some(("synthetic-valid-token".into(), u64::MAX / 1000)),
+                    resume_from: Some("phone-resume".into()),
+                    resumable: true,
+                },
+                out,
+            );
+            session.open().await;
+            let socket = session.socket;
+            // The token lapses once the resume holds the account, while it awaits the join.
+            let account = f.account.clone();
+            let lapsed = tokio::task::spawn_local(async move {
+                loop {
+                    {
+                        let mut holders = account.holders.lock().unwrap();
+                        if let Some(Some(live)) = holders
+                            .labels
+                            .get_mut(&socket)
+                            .and_then(|labels| labels.get_mut(&account.name))
+                        {
+                            live.token = Some(("synthetic-valid-token".into(), 1));
+                            break;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            });
+            let mut frame = json!(delegated_reinit("phone"));
+            frame["resume"] = json!(true);
+            frame["resumeProof"] = json!("synthetic-proof");
+            session
+                .handle(&json!({"t": "init", "d": frame}).to_string())
+                .await
+                .unwrap();
+            assert!(
+                lapsed.is_finished(),
+                "the resume held the account and its token lapsed"
+            );
+            assert!(
+                !registry.holds(&f.account, socket),
+                "the unconfirmed resume leaves no hold behind"
+            );
+            assert!(
+                f.account.holders.lock().unwrap().retention.is_some(),
+                "the last DELEGATED holder gone arms the retention clock"
+            );
+            assert!(
+                f.account.delegated().is_some(),
+                "retention keeps the key until its deadline"
+            );
+            registry.dispose(&f.account, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+// Review B on #3906 (8ea1160a): a hard stop between obtain's hold and the session's own
+// `hold_registration` returned Refused and dropped the join, but left obtain's hold live,
+// so the stopped account was never evicted by its last holder leaving.
+#[tokio::test]
+async fn a_refused_post_join_hold_releases_obtains_hold_and_the_stopped_account_is_evicted() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let f = upgraded(&registry);
+            let (out, mut sent, _) = crate::out::Out::channel(64);
+            let mut session = crate::session::Session::new(
+                registry.clone(),
+                Arc::new(crate::state::Metrics::default()),
+                crate::session::Identity {
+                    user: Some("A".into()),
+                    chat_handle: None,
+                    token: Some(("synthetic-valid-token".into(), u64::MAX / 1000)),
+                    resume_from: None,
+                    resumable: true,
+                },
+                out,
+            );
+            let name = f.account.name.clone();
+            let out = session.out_for_test(&name);
+            // Obtain's hold for this socket, then the phone leaves: this join is the last.
+            assert_eq!(
+                f.account.hold_registration(
+                    session.socket,
+                    out.outbox(),
+                    None,
+                    &name,
+                    Delegated
+                ),
+                HoldOutcome::Held
+            );
+            registry.release(&f.account, 7, Disposal::SocketClosed);
+            // A hard stop (as proxy-token expiry makes) keeps live holders for final notices.
+            registry.stop(&f.account, "proxy-token-expired", None, DisposalCause::Stopped, None);
+            assert!(registry.holds(&f.account, session.socket));
+
+            assert!(!session.commit_join_hold(&f.account, &out, &name, Delegated));
+            assert!(
+                !registry.holds(&f.account, session.socket),
+                "the refused join releases obtain's hold"
+            );
+            assert!(
+                registry.accounts.lock().unwrap().get(&(
+                    "A".to_owned(),
+                    f.account.registry_name().to_owned()
+                )).is_none(),
+                "its last holder gone, the stopped account is evicted (a stopped account never re-arms retention)"
+            );
+            let mut refusals = Vec::new();
+            while let Ok(frame) = sent.try_recv() {
+                let frame: Value = serde_json::from_str(&frame).unwrap();
+                refusals.push(frame["d"]["data"].clone());
+            }
+            assert!(
+                refusals.iter().any(|data| data.as_str() == Some("account stopped")
+                    || data[0] == "account stopped"),
+                "the refusal is told: {refusals:?}"
+            );
         })
         .await;
 }

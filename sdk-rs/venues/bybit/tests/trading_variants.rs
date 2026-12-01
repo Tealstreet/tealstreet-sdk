@@ -4294,20 +4294,24 @@ fn hyro_recv_window_refusal_resend_uses_bybit_clock() {
     );
 }
 
-/// An order the store has lost is still cancelled, by the id and symbol given.
+fn cancel_named(h: &mut Harness, command: u32, id: &str, symbol: &str, own_orders: bool) {
+    h.command(Command::CancelOrdersWithSymbols {
+        command,
+        orders: vec![safe_cex_engine::model::CancelOrderRef {
+            id: id.into(),
+            symbol: symbol.into(),
+        }],
+        own_orders,
+    });
+}
+
+/// An algo's own order the store has lost is still cancelled, by the id and symbol given.
 #[test]
 fn cancel_orders_with_symbols_cancels_an_order_the_store_has_lost() {
     for variant in [Variant::Linear, Variant::Hyrotrader] {
         let mut h = ready(variant);
         h.requests.clear();
-        h.command(Command::CancelOrdersWithSymbols {
-            command: 130,
-            orders: vec![safe_cex_engine::model::CancelOrderRef {
-                id: "any".into(),
-                symbol: "BTCUSDT".into(),
-            }],
-            own_orders: false,
-        });
+        cancel_named(&mut h, 130, "any", "BTCUSDT", true);
         assert!(
             h.requests.iter().any(|r| r.url.contains("/v5/order/cancel")
                 && r.body
@@ -4316,6 +4320,51 @@ fn cancel_orders_with_symbols_cancels_an_order_the_store_has_lost() {
             "{variant:?}: {:?}",
             h.paths()
         );
+    }
+}
+
+/// Only an algo naming its own order proves the symbol (TEAL-25). Any other caller
+/// could name the wrong one, and 110001 there would read as cancelled while the order
+/// rests on its real symbol, so a rowless id is refused before sending. HyroTrader
+/// shares the plan.
+#[test]
+fn a_rowless_id_another_caller_names_is_refused_unsent() {
+    for variant in [Variant::Linear, Variant::Hyrotrader] {
+        let mut h = ready(variant);
+        h.requests.clear();
+        cancel_named(&mut h, 131, "stranger", "BTCUSDT", false);
+        assert!(!h.has_request("/v5/order/cancel"), "{variant:?}");
+        let refusal = h.result(131).unwrap().as_ref().unwrap_err();
+        assert!(refusal.contains("Order stranger not found"), "{refusal}");
+        assert_eq!(
+            outcome(&h, 131),
+            Some(safe_cex_engine::Outcome::NotSent),
+            "{variant:?}"
+        );
+    }
+}
+
+/// A listed row's own symbol routes its cancel, whoever names it.
+#[test]
+fn a_named_cancel_of_a_listed_row_goes_by_that_row() {
+    let row = r#"{"category":"linear","symbol":"BTCUSDT","orderId":"live","orderStatus":"New","orderType":"Limit","side":"Buy","price":"100","qty":"1","cumExecQty":"0","leavesQty":"1"}"#;
+    for variant in [Variant::Linear, Variant::Hyrotrader] {
+        for own_orders in [true, false] {
+            let mut h = ready(variant);
+            h.message(
+                "/v5/private",
+                &format!(r#"{{"topic":"order","data":[{row}]}}"#),
+            );
+            assert!(h.engine.store().order("live").is_some(), "{variant:?}");
+            h.requests.clear();
+            cancel_named(&mut h, 132, "live", "ETHUSDT", own_orders);
+            let cancel = h.take("/v5/order/cancel");
+            let body = cancel.body.as_deref().unwrap_or_default();
+            assert!(
+                body.contains("live") && body.contains("BTCUSDT") && !body.contains("ETHUSDT"),
+                "{variant:?} {own_orders}: {body}"
+            );
+        }
     }
 }
 

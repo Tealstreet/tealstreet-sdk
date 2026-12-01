@@ -97,7 +97,9 @@ const CODES: CodeTable = CodeTable {
         refused(Key::Int(152409), ErrorKind::AuthInvalid),
         // Seen live inside a 200 on refused placements (deaws2 capture).
         refused(Key::Int(102016), ErrorKind::Rejected),
-        refused(Key::Int(102123), ErrorKind::Rejected),
+        // Price band: min/max buy, min/max sell ("Order maximum sell price is
+        // 302,471 USDT"), each with order ID 0 (live capture 2026-12-01).
+        refused(Key::Range(102122, 102125), ErrorKind::Rejected),
         // Internal error: proves nothing.
         Row {
             key: Key::Int(103013),

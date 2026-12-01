@@ -104,7 +104,8 @@ while Rust retains the refusal and acknowledged partial identities in its termin
 error (`kind=rejected`, with no outcome after partial success). Legacy TS resolves
 with the collected IDs instead. This terminal-classification parity exception is
 pending Sam's decision; the current pins deliberately retain the Rust result.
-Native amend rejection still releases its cancel/replace fallback. A rejected
+A native amend refusal releases its cancel/replace fallback only for 40922 (see
+[Refused native modifies](#refused-native-modifies-teal-31)). A rejected
 UTA protective replacement still attempts the original stop once; a refused
 restore ends the sequence. A row that rounds below one lot is not sent, and the
 rest of the batch is. PARITY-EXCEPTION: legacy TS (`bitget.exchange.ts:1997,2003`)
@@ -114,6 +115,13 @@ terminal error ("Order size … is below Bitget's smallest order step of …",
 action needs a visible outcome. When every row is below its minimum, the engine
 refuses the command before it reaches Bitget (`engine/src/order_minimum.rs`).
 These rules add no whole-plan sizing gate or tail rebalancing.
+
+`CancelOrdersWithSymbols` cancels an id the store holds no row for only when the
+command carries `own_orders`: the chaser or a TWAP naming an order it placed, so
+the symbol is proven. Any other caller's rowless id is refused NotSent before
+sending (TEAL-25): a Classic batch cancel answering 24056 (not existed) on a wrong
+symbol would count as done while the order rests on its real one. A listed row's
+own symbol routes its cancel.
 
 Classic entry presets expose no documented trigger selector; their default is
 UNPROVEN without a DEMO capture. Explicit selections refuse before send, and
@@ -140,6 +148,15 @@ form, while preserving the order identity, quantity and trigger reference.
 Unknown or malformed execution evidence stays refused; it never borrows a live
 price. Version-1 frames still lack this evidence and require re-placing the stop.
 See [Classic modify TPSL](https://www.bitget.com/docs/catalog/classic-contract-plan/classic-contract-plan).
+
+## Planned maintenance reconnect
+
+Bitget announces deployments on a live socket with "Service upgrade in progress.
+Connection reset imminent. Please reconnect." (no documented code). Either socket
+treats it as a planned reconnect: an Info `ws.disconnected` notice, then the socket
+is retired and redialled under the supervisor's backoff. It is never a
+subscription or login rejection; only a reconnect that then fails reports an error
+(`ws.public_unavailable` or the private stream's own failures).
 
 ## Account and close diagnostics
 
@@ -205,3 +222,33 @@ Stop, take-profit and trailing payloads (Classic `algo_payload`, UTA `strategy_p
 never carry the order's own legs; they are position TP/SL or trailing closes. Such an entry
 with an attached stop-loss/take-profit used to place without it (live, 2026-11-21); the
 whole command now refuses in `preflight` before any I/O with the engine's shared `stop_entry_legs_refusal` copy.
+
+## Refused native modifies (TEAL-31)
+
+A Classic plain limit amends with one `modify-order`. When Bitget refuses it, only
+`40922` ("Only work order modifications are allowed": the order is no longer a `live`,
+untouched limit) falls back to cancel-then-place, because it says nothing about a fresh
+placement at the new price. The replacement is the new size less the store's fill, so the
+fallback runs only when the store already holds a fill and it is still the fill the
+replacement was sized from. Otherwise the fill behind the 40922 has not reached the store,
+and the replacement would place it again, so the amend ends "not changed" with no cancel.
+A fill landing between the 40922 and the cancel is the cancel-replace race every such
+path shares. Every other explicit refusal ends the amend `Rejected` with
+`Your <symbol> order was not changed: Bitget <code>: <message>` and no further write:
+price limits and bands (43008/43009/43039/43040, 40815/40816, 22006–22009), size, value
+and balance (43006/43007, 45110–45114, 40762), tick (45115), fills above the new size
+(70218), a gone or finalized order (43001, 45031), preset TP/SL (43024), no change
+(40923), and any other code, documented or not. Codes the table marks ambiguous
+(40010, 40725, 45001, busy, timeout) and 408/429/5xx stay Unknown and are never resent. PARITY-EXCEPTION: legacy TS fell back to cancel/replace after any
+modify error. None of these codes is captured live; the only team key is reserved.
+
+Before any amend write of a limit (native modify, the 40922 fallback, UTA and Classic
+legged cancel-replace), the new price is checked against the catalogue's
+`buyLimitPriceRatio`/`sellLimitPriceRatio` ([contract config](https://www.bitget.com/docs/catalog/classic-contract-market/classic-contract-market)).
+Bitget does not name the band's reference price, so a buy above `(1 + ratio)` times, or a
+sell below `(1 - ratio)` times, any live mark, last or index price is refused `NotSent`
+with the order untouched. Without a published ratio or a live price nothing is guessed.
+Stop triggers are not checked. An accepted native modify is itself cancel-then-create
+on Bitget's side ("Modifying size and price will cancel the old order; then create a new
+order asynchronously"), so an asynchronous create failure can still end the order; the
+band check narrows that before the write.

@@ -1,6 +1,7 @@
 //! Order entry. Each command becomes a job of sequential steps; a step's
 //! requests go out together and the next step starts when they all answer.
-//! Stops, take-profits and trailing stops use the Algo Order API.
+//! Stops, take-profits and trailing stops use the Algo Order API. USD-M and
+//! COIN-M limit amends modify in place; every other amend cancels, then replaces.
 use crate::account::{PmOrderSource, venue_error};
 use crate::sign::Query;
 use crate::wire::{BatchItem, PlacedOrder};
@@ -35,6 +36,10 @@ const BROKER_PREFIX: &str = "x-s3vFFRQp";
 /// Errors callers handle themselves; they are not shown to the user.
 const SILENT_CODES: [i64; 4] = [-2011, -2013, -4059, -5022];
 const UNKNOWN_ORDER: i64 = -2011;
+const NO_SUCH_ORDER: i64 = -2013;
+const INVALID_ORDER_STATUS: i64 = -4000;
+/// USD-M Existing_Pending_Modification: an earlier modify of this order has not finished.
+const PENDING_MODIFICATION: i64 = -5043;
 const UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
 
@@ -70,6 +75,8 @@ fn is_stop_kind(kind: OrderType) -> bool {
 const MARGIN_TYPE_ALREADY_SET: i64 = -4046;
 const POSITION_MODE_ALREADY_SET: i64 = -4059;
 const POST_ONLY_REJECTED: i64 = -5022;
+/// REDUCE_ONLY_REJECT: nothing on the order's side to reduce.
+const REDUCE_ONLY_REJECT: i64 = -2022;
 
 pub struct Request {
     command: CommandId,
@@ -107,6 +114,11 @@ enum Call {
     },
     VerifyPmAlgo {
         target: CancelTarget,
+    },
+    /// USD-M/COIN-M `PUT order`: a refusal leaves the original order resting.
+    Modify {
+        target: CancelTarget,
+        post_only: bool,
     },
     Leverage {
         symbol: String,
@@ -181,6 +193,8 @@ struct Job {
     stop: bool,
     planning_error: Option<VenueError>,
     amendment: Option<Amendment>,
+    /// The order a native modify is moving.
+    modifying: Option<String>,
     /// An amend's cancel landed and this stop's replacement is next: any refusal
     /// now leaves the position without it.
     replacing_stop: Option<(String, OrderSide, OrderType)>,
@@ -1155,6 +1169,13 @@ impl BinanceFutures {
         let mut reported_rows = Vec::new();
         let mut known_cancel_effects = false;
         let mut restore_planned = false;
+        // A modify answer that moved the order, or one that proves it ended instead.
+        let mut modified = None;
+        let mut ended = None;
+        let modify_symbol = match &call {
+            Call::Modify { target, .. } => Some(target.symbol.clone()),
+            _ => None,
+        };
         let error = match (call, outcome) {
             (Call::PlaceOne { .. }, Ok(body)) if self.is_options() => {
                 if let Some(id) = crate::options::placed_id(body) {
@@ -1263,9 +1284,12 @@ impl BinanceFutures {
                                         .msg
                                         .as_deref()
                                         .unwrap_or("Binance batch order rejected");
-                                    let mut detail = VenueError::new(message)
-                                        .venue_code(code.to_string())
-                                        .venue_message(message);
+                                    let mut detail = if code == REDUCE_ONLY_REJECT {
+                                        VenueError::reduce_only_refused(message)
+                                    } else {
+                                        VenueError::new(message).venue_message(message)
+                                    }
+                                    .venue_code(code.to_string());
                                     detail.kind = BINANCE
                                         .verdict(
                                             &Native {
@@ -1410,6 +1434,44 @@ impl BinanceFutures {
                 cx.hold_setting(SettingKey::Hedged);
                 None
             }
+            (Call::Modify { target, .. }, Ok(body)) => {
+                match self.apply_modify_answer(cx, &target, body) {
+                    Some(Ok(())) => {
+                        modified = Some(target.id);
+                        None
+                    }
+                    Some(Err(error)) => {
+                        ended = Some(error);
+                        None
+                    }
+                    None => Some((0, "Binance’s modify reply couldn’t be read".into())),
+                }
+            }
+            // The order already has this price and size.
+            (Call::Modify { target, .. }, Err((code, _)))
+                if !unproven && code == self.same_order_code() =>
+            {
+                modified = Some(target.id);
+                None
+            }
+            // Binance cancels a post-only order whose new price would execute at once.
+            (
+                Call::Modify {
+                    target,
+                    post_only: true,
+                },
+                Err((POST_ONLY_REJECTED, _)),
+            ) if !unproven => {
+                ended = Some(VenueError {
+                    presents: true,
+                    ..VenueError::new(format!(
+                        "Your {} post-only order was cancelled: its new price would have filled immediately",
+                        target.symbol
+                    ))
+                });
+                self.schedule_orders_refresh(cx);
+                None
+            }
             (Call::VerifyPmAlgo { .. }, _) => unreachable!("read handled before write facts"),
             (_, Err(error)) => Some(error),
         };
@@ -1450,10 +1512,11 @@ impl BinanceFutures {
                     .jobs
                     .get(&command)
                     .and_then(|job| job.restoring.clone());
+                let detail = refusal_text(code, &message);
                 let told = match (&gone, &restoring) {
                     (Some(gone), Some(refusal)) if refused => safe_cex_engine::error::with_detail(
                         gone,
-                        &format!("{refusal}; putting it back failed too: {message}"),
+                        &format!("{refusal}; putting it back failed too: {detail}"),
                     ),
                     // The replacement was declined; only the put-back may have landed.
                     (Some(gone), Some(refusal)) => {
@@ -1466,12 +1529,22 @@ impl BinanceFutures {
                         safe_cex_engine::error::restore_unconfirmed_text(
                             &safe_cex_engine::error::with_detail(&declined, refusal),
                             gone,
-                            &message,
+                            &detail,
                         )
                     }
-                    (Some(gone), None) => safe_cex_engine::error::with_detail(gone, &message),
-                    _ => message.clone(),
+                    (Some(gone), None) => safe_cex_engine::error::with_detail(gone, &detail),
+                    _ => match &modify_symbol {
+                        Some(symbol) if refused => self.modify_refusal_text(symbol, code, &detail),
+                        _ => detail,
+                    },
                 };
+                // Binance says the order can no longer change: read what it became.
+                if modify_symbol.is_some()
+                    && refused
+                    && matches!(code, UNKNOWN_ORDER | NO_SUCH_ORDER | INVALID_ORDER_STATUS)
+                {
+                    self.schedule_orders_refresh(cx);
+                }
                 // Only a proven refusal of a stop's replacement puts the old stop back, once;
                 // an unknown one may have landed, and a second protective order is never added.
                 if gone.is_some() && refused {
@@ -1616,6 +1689,10 @@ impl BinanceFutures {
             }
             report.record(resend.elements, reported_rows, error);
         }
+        if let Some(error) = ended {
+            job.planning_error = Some(error);
+        }
+        job.ids.extend(modified);
         job.ids.extend(ids);
         job.outstanding = job.outstanding.saturating_sub(1);
         if job.outstanding == 0 {
@@ -1686,6 +1763,123 @@ impl BinanceFutures {
         job.outstanding = job.outstanding.saturating_sub(1);
         if job.outstanding == 0 {
             self.advance(cx, request.command);
+        }
+    }
+
+    /// Ok when a modify answer proves the order moved, Err with what ended it instead,
+    /// None when the answer proves neither for this order.
+    fn apply_modify_answer(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        target: &CancelTarget,
+        body: &str,
+    ) -> Option<Result<(), VenueError>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Answer {
+            #[serde(deserialize_with = "crate::options::native_id")]
+            order_id: u64,
+            symbol: String,
+            status: String,
+            price: String,
+            orig_qty: String,
+            executed_qty: String,
+        }
+        if !body.trim_start().starts_with('{') {
+            return None;
+        }
+        let answer = serde_json::from_str::<Answer>(body).ok()?;
+        if answer.order_id == 0
+            || target.native != Some(answer.order_id)
+            || answer.symbol != target.symbol
+        {
+            return None;
+        }
+        let price = answer
+            .price
+            .parse::<f64>()
+            .ok()
+            .filter(|price| price.is_finite() && *price > 0.0);
+        let ack = CancelAck {
+            order_id: answer.order_id,
+            symbol: answer.symbol,
+            status: answer.status,
+            orig_qty: answer.orig_qty,
+            executed_qty: answer.executed_qty,
+            client_order_id: None,
+            orig_client_order_id: None,
+        };
+        let (amount, filled) = cancel_quantities(&ack)?;
+        let ended = match ack.status.as_str() {
+            "NEW" | "PARTIALLY_FILLED" | "FILLED" => None,
+            "CANCELED" => Some("was cancelled"),
+            "EXPIRED" | "EXPIRED_IN_MATCH" => Some("expired"),
+            "REJECTED" => Some("was rejected"),
+            _ => return None,
+        };
+        if let Some(ended) = ended {
+            self.apply_cancel_ack(cx, target, &ack);
+            self.fence_order_snapshots(cx);
+            return Some(Err(VenueError {
+                presents: true,
+                ..VenueError::new(format!(
+                    "Your {} order {ended} instead of moving",
+                    target.symbol
+                ))
+            }));
+        }
+        let price = price?;
+        let closed = ack.status == "FILLED" || filled >= amount;
+        let mut final_filled = filled.max(self.known_native_filled(&ack.symbol, ack.order_id));
+        if self.cancel_target_is_current(cx, target, false) {
+            let now = cx.now;
+            let inverse = self.is_inverse();
+            cx.store.update_order(&target.id, |order| {
+                order.price = price;
+                order.amount = amount;
+                order.filled = order.filled.max(final_filled);
+                final_filled = order.filled;
+                order.remaining = (amount - order.filled).max(0.0);
+                if inverse {
+                    order
+                        .extra
+                        .get_or_insert_with(Default::default)
+                        .remaining_native = Some(order.remaining);
+                }
+                if closed {
+                    order.status = OrderStatus::Closed;
+                }
+                order.last_update = now;
+            });
+        }
+        if closed {
+            self.observe_native_terminal(cx, &ack.symbol, ack.order_id, final_filled);
+        }
+        self.fence_order_snapshots(cx);
+        Some(Ok(()))
+    }
+
+    /// SAME_ORDER: the modify asked for the price and size the order already has.
+    fn same_order_code(&self) -> i64 {
+        if self.is_inverse() { -4197 } else { -5027 }
+    }
+
+    /// What a refused modify tells the user; the order is still where it was.
+    fn modify_refusal_text(&self, symbol: &str, code: i64, message: &str) -> String {
+        let unchanged = format!("Your {symbol} order was not changed");
+        let modify_limit = if self.is_inverse() { -4198 } else { -5026 };
+        if code == modify_limit {
+            format!(
+                "{unchanged}: Binance allows each order fewer than 10,000 changes. Cancel it and place a new one."
+            )
+        } else if matches!(code, UNKNOWN_ORDER | NO_SUCH_ORDER) {
+            format!("{unchanged}: it is no longer open")
+        } else if code == PENDING_MODIFICATION && !self.is_inverse() {
+            format!(
+                "{unchanged}: another change to it is still pending. Check your open orders before trying again."
+            )
+        } else {
+            safe_cex_engine::error::with_detail(&unchanged, message)
         }
     }
 
@@ -2453,7 +2647,8 @@ impl BinanceFutures {
         Ok((regular, algo))
     }
 
-    /// Binance has no amend for these orders: cancel, then place the replacement.
+    /// USD-M and COIN-M modify LIMIT orders natively. Spot, Options and PM limits, and
+    /// every stop, cancel and then place the replacement.
     fn plan_amend(
         &self,
         cx: &mut Cx<'_, Pending>,
@@ -2462,9 +2657,11 @@ impl BinanceFutures {
         amount: Option<f64>,
     ) -> Result<Job, String> {
         if self.trading.jobs.values().any(|job| {
-            job.amendment
-                .as_ref()
-                .is_some_and(|amendment| amendment.id == id)
+            job.modifying.as_deref() == Some(id)
+                || job
+                    .amendment
+                    .as_ref()
+                    .is_some_and(|amendment| amendment.id == id)
         }) {
             return Err("An amendment is already pending for this order".into());
         }
@@ -2475,6 +2672,9 @@ impl BinanceFutures {
             .ok_or_else(|| format!("Order {id} not found"))?;
         if order.status != OrderStatus::Open {
             return Err("Only an open order can be amended".into());
+        }
+        if self.native_modify() && order.kind == OrderType::Limit {
+            return self.plan_modify(cx, &order, price, amount);
         }
         // Its put-back restores the native callback rate exactly, never one recomputed
         // from the current last price (or from a row price Binance may leave empty).
@@ -2559,6 +2759,64 @@ impl BinanceFutures {
             position_side: self.order_position_side(id),
             trailing,
         });
+        Ok(job)
+    }
+
+    /// Only USD-M and COIN-M are routed to `PUT order`.
+    fn native_modify(&self) -> bool {
+        !self.is_spot() && !self.is_options() && !self.options.portfolio_margin
+    }
+
+    /// One native modify: Binance keeps the original when the new price or size fails
+    /// PRICE_FILTER, PERCENT_PRICE or LOT_SIZE, so a refusal never loses the order.
+    fn plan_modify(
+        &self,
+        cx: &Cx<'_, Pending>,
+        order: &Order,
+        price: Option<f64>,
+        amount: Option<f64>,
+    ) -> Result<Job, String> {
+        let unchanged = format!("Your {} order was not changed", order.symbol);
+        let market = cx
+            .store
+            .market(&order.symbol)
+            .ok_or_else(|| format!("Market {} not found", order.symbol))?;
+        // Binance's quantity is the order's whole size, fills included. It cancels a
+        // partly filled order modified to a quantity at or below what has filled.
+        let quantity = num::adjust(amount.unwrap_or(order.amount), market.precision.amount);
+        if !quantity.is_finite() || quantity <= 0.0 || quantity <= order.filled {
+            return Err(if order.filled > 0.0 {
+                format!(
+                    "{unchanged}: its size must exceed the {} already filled",
+                    number(order.filled)
+                )
+            } else {
+                format!("{unchanged}: its size must be positive")
+            });
+        }
+        let price = positive_price(Some(price.unwrap_or(order.price)), market.precision.price)
+            .map_err(|_| format!("{unchanged}: its price must be positive"))?;
+        let target = self.cancel_target(order);
+        let native = target
+            .native
+            .ok_or_else(|| format!("{unchanged}: its Binance order id is not known"))?;
+        let mut query = Query::new()
+            .str("symbol", &order.symbol)
+            .str("orderId", &native.to_string())
+            .str("side", side_text(order.side))
+            .str("quantity", &number(quantity))
+            .str("price", &number(price));
+        // USD-M skips the notional minimum for a reduce-only order only when asked;
+        // COIN-M documents no such parameter, and hedge mode refuses it, as at placement.
+        if order.reduce_only && !self.is_inverse() && !cx.store.hedged() {
+            query = query.str("reduceOnly", "true");
+        }
+        let call = Call::Modify {
+            target,
+            post_only: order.time_in_force == Some(TimeInForce::PostOnly),
+        };
+        let mut job = single(Method::Put, self.paths.order, query, call);
+        job.modifying = Some(order.id.clone());
         Ok(job)
     }
 
@@ -2935,6 +3193,16 @@ impl BinanceFutures {
 /// supported for this endpoint. Please use the Algo Order API endpoints instead."
 const ALGO_ONLY_TYPE: i64 = -4120;
 
+/// The user's words for a native refusal. A reduce-only refusal reads as the
+/// engine's one text on every venue; Binance's own words stay the venue message.
+fn refusal_text(code: i64, message: &str) -> String {
+    if code == REDUCE_ONLY_REJECT {
+        safe_cex_engine::error::REDUCE_ONLY_REFUSED.into()
+    } else {
+        message.to_owned()
+    }
+}
+
 fn algo_only_refusal(code: i64, message: String) -> String {
     if code != ALGO_ONLY_TYPE {
         return message;
@@ -3045,11 +3313,18 @@ pub(crate) const BINANCE: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::InsufficientBalance),
             only: None,
         },
-        // Order rules the order itself broke: UNABLE_TO_FILL,
-        // ORDER_WOULD_IMMEDIATELY_TRIGGER and REDUCE_ONLY_REJECT.
+        // Order rules the order itself broke: UNABLE_TO_FILL and
+        // ORDER_WOULD_IMMEDIATELY_TRIGGER.
         Row {
-            key: Key::Range(-2022, -2020),
+            key: Key::Range(-2021, -2020),
             verdict: Verdict::Refused(ErrorKind::InvalidInput),
+            only: None,
+        },
+        // REDUCE_ONLY_REJECT is the account's state, not the order's input: the
+        // engine's one reduce-only refusal (`VenueError::reduce_only_refused`).
+        Row {
+            key: Key::Int(REDUCE_ONLY_REJECT),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
         // FOK_ORDER_REJECT and GTX_ORDER_REJECT (post-only): the book was against

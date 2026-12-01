@@ -346,7 +346,7 @@ fn a_4120_batch_element_gets_the_same_refusal() {
     );
 }
 
-/// Master's bytes for an ordinary COIN-M limit placement and amend.
+/// Master's bytes for an ordinary COIN-M limit placement; its amend is one native modify.
 #[test]
 fn an_ordinary_limit_is_unchanged() {
     let mut h = ready();
@@ -366,22 +366,12 @@ fn an_ordinary_limit_is_unchanged() {
         price: Some(9100.0),
         amount: None,
     }));
-    let cancel = h.take("/dapi/v1/order");
+    let modify = h.take("/dapi/v1/order");
     assert_eq!(
-        format!("{} {}", cancel.method.as_str(), cancel.url),
-        "DELETE https://dapi.binance.com/dapi/v1/order?symbol=BTCUSD_PERP&orderId=12&timestamp=1000&recvWindow=20000&signature=42a8e2dedf1da41966e6617094d7718670a699b029a319cf6fbce6e71282843b"
+        format!("{} {}", modify.method.as_str(), modify.url),
+        "PUT https://dapi.binance.com/dapi/v1/order?symbol=BTCUSD_PERP&orderId=12&side=BUY&quantity=7&price=9100&timestamp=1000&recvWindow=20000&signature=76cafa2120246e7be6df66762e8c907bab2352c42b8a2b5b80b3e1372bafb326"
     );
-    h.reply(
-        cancel.id,
-        200,
-        "",
-        r#"{"symbol":"BTCUSD_PERP","orderId":12,"clientOrderId":"cancel-request","origClientOrderId":"maker","origQty":"7","executedQty":"0","status":"CANCELED"}"#,
-    );
-    let replacement = h.take("/dapi/v1/order");
-    assert_eq!(
-        format!("{} {}", replacement.method.as_str(), replacement.url),
-        "POST https://dapi.binance.com/dapi/v1/order?symbol=BTCUSD_PERP&positionSide=BOTH&side=BUY&type=LIMIT&workingType=MARK_PRICE&price=9100&timeInForce=GTC&quantity=7&newClientOrderId=x-s3vFFRQpj7sHRjFY3nmpX4uRVHBu&timestamp=1000&recvWindow=20000&signature=36ee5df57d02fc0698c861e3049ecdc200a8e4976380ec12891debeab7e07000"
-    );
+    assert!(!h.has_request("/dapi/v1/order"));
 }
 
 /// A frame-fed COIN-M engine (no sockets, no account reads) fed `source`'s snapshot:

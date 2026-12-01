@@ -1489,6 +1489,8 @@ impl Venue for Polymarket {
                     cx.clear_timer(t);
                 }
             }
+            // Any caller may name a rowless id: Polymarket cancels by order id alone, so the
+            // named market is never sent and cannot misroute the cancel (TEAL-25).
             Command::CancelOrdersWithSymbols {
                 command, orders, ..
             } => self.trading_command(

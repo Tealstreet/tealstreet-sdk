@@ -19,11 +19,11 @@ function fakeBinance({ startupOrders = [], losePlacement = false, failAmend = fa
   const calls = [], sockets = [], orders = new Map(startupOrders.map((o) => [String(o.orderId), o]));
   let next = 1000;
   let remoteLeverage = 20;
-  const notify = (row, status) => {
+  const notify = (row, status, execution = status === 'NEW' ? 'NEW' : 'CANCELED') => {
     setImmediate(() => {
       const event = { e: 'ORDER_TRADE_UPDATE', E: Date.now(), T: Date.now(), o: {
         s: row.symbol, c: row.clientOrderId, S: 'BUY', o: 'LIMIT', f: row.timeInForce, q: row.origQty,
-        p: row.price, ap: '0', sp: '0', x: status === 'NEW' ? 'NEW' : 'CANCELED', X: status,
+        p: row.price, ap: '0', sp: '0', x: execution, X: status,
         i: row.orderId, l: '0', z: '0', L: '0', N: 'USDT', n: '0', T: Date.now(), t: 0,
         b: '0', a: '0', m: false, R: false, wt: 'CONTRACT_PRICE', ot: 'LIMIT', ps: 'BOTH', cp: false, rp: '0',
       } };
@@ -75,7 +75,6 @@ function fakeBinance({ startupOrders = [], losePlacement = false, failAmend = fa
       else if (path.endsWith('/openAlgoOrders')) body = [];
       else if (path.endsWith('/depth')) body = { lastUpdateId: 100, E: Date.now(), T: Date.now(), bids: [['99999.9', '1']], asks: [['100000', '1']] };
       else if (path.endsWith('/order') && request.method === 'POST') {
-        if (failAmend && next > 1000) return { status: 400, body: new TextEncoder().encode('{"code":-1013,"msg":"fake amendment failure"}') };
         const row = { symbol: p.get('symbol'), orderId: ++next, status: 'NEW', clientOrderId: p.get('newClientOrderId'),
           price: p.get('price'), origQty: p.get('quantity'), executedQty: '0', avgPrice: '0',
           type: 'LIMIT', origType: 'LIMIT', side: 'BUY', positionSide: 'BOTH', reduceOnly: false, closePosition: false,
@@ -83,6 +82,13 @@ function fakeBinance({ startupOrders = [], losePlacement = false, failAmend = fa
         orders.set(String(row.orderId), row); notify(row, 'NEW'); body = row;
         if (delayPlacementMs) await new Promise((resolve) => setTimeout(resolve, delayPlacementMs));
         if (losePlacement) throw new Error('fake lost acknowledgement');
+      } else if (path.endsWith('/order') && request.method === 'PUT') {
+        // A USD-M limit amend is one native modify (TEAL-30); a refusal leaves the order as it was.
+        const row = orders.get(p.get('orderId'));
+        if (!row) return { status: 400, body: new TextEncoder().encode('{"code":-2013,"msg":"Order does not exist."}') };
+        if (failAmend) return { status: 400, body: new TextEncoder().encode('{"code":-4016,"msg":"fake amendment failure"}') };
+        Object.assign(row, { price: p.get('price'), origQty: p.get('quantity'), updateTime: Date.now() });
+        notify(row, 'NEW', 'AMENDMENT'); body = row;
       } else if (path.endsWith('/order') && request.method === 'DELETE') {
         const row = orders.get(p.get('orderId'));
         if (!row) return { status: 400, body: new TextEncoder().encode('{"code":-2011,"msg":"Unknown order"}') };
@@ -110,7 +116,7 @@ const profile = liveSmokeProfile('binance', 'testnet', {
 const run = async (fake, records, signal, Engine = WasmEngine) => runLiveSmoke({ venue: venueOf('binance'), profile,
   transport: fencedTransport(fake.transport, profile), write: (row) => records.push(row), symbol: 'BTCUSDT', timeoutMs: 2000, WasmEngine: Engine, signal });
 
-test('real Wasm scripted lifecycle replays every command and protocol through TS and Rust', async () => {
+test('real Wasm scripted lifecycle replays every command and protocol through Rust', async () => {
   const fake = fakeBinance(), records = [];
   const result = await run(fake, records);
   assert.equal(result.ok, true, JSON.stringify(result));
@@ -138,7 +144,9 @@ test('real Wasm scripted lifecycle replays every command and protocol through TS
     // divergences can only be declared by its exact SHA in the single manifest.
     const proof = assertLiveSmokeComplete(records);
     const venue = venueOf('binance');
-    for (const impl of ['ts', 'rust']) {
+    // Rust amends this USD-M limit with one native modify (TEAL-30), so the capture
+    // holds no cancel-replace answers for TS; the fixture case above keeps that parity.
+    for (const impl of ['rust']) {
       const out = join(directory, `${impl}.json`);
       const replay = spawnSync('corepack', ['yarn', '-s', 'rust:replay', '--impl', impl,
         '--venue', 'binance', '--tape', tape, '--books', proof.symbol, '--out', out],

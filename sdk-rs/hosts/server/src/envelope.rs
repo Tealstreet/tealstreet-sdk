@@ -87,6 +87,14 @@ pub struct InitPayload {
     pub enable_spot_markets: Option<bool>,
     pub enable_inverse_markets: Option<bool>,
     pub enable_option_markets: Option<bool>,
+    /// The client's OKX sub-broker code, untrusted: `engine_options` sends only a valid
+    /// OKX `tag`, on OKX venues, and a malformed one never fails the init.
+    #[serde(
+        default,
+        deserialize_with = "lenient_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub okx_broker_id: Option<String>,
     /// Diagnostics only; excluded from the init fingerprint.
     #[serde(skip_serializing)]
     pub verbose: Option<bool>,
@@ -112,6 +120,16 @@ fn text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Stri
                 &"a string",
             ));
         }
+    })
+}
+
+/// A string, or nothing for any other JSON value.
+fn lenient_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::String(text) => Some(text),
+        _ => None,
     })
 }
 

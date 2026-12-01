@@ -2477,3 +2477,51 @@ reserve and is unchanged; no cap is lowered.
 | txflow | 2347106 | 2354176 | 2358272 | **2358272** (+4096) | 11166 |
 | weex | 2228777 | 2235392 | 2239488 | **2239488** (+4096) | 10711 |
 | woo | 2990775 | 2997248 | 3001344 | **3001344** (+4096) | 10569 |
+
+## 2026-11-30 — #3912 AsterDEX V3 native modify raises the combined cap
+
+#3912 amends AsterDEX V3 limit orders with one native `PUT /fapi/v3/order`
+instead of cancel-then-replace (Sentry TEALSTREET-NEXT-ENF). At PR head
+`4496e411`, Rust SDK run 46403189874 fails `combined consumers` (job
+141795470379): `combined wasm 18260575 exceeds 18259968 bytes`. Later commits
+on the branch change tests and harness inputs only. A combined package over its
+cap is not uploaded, so this rule-17 raise applies the `nextWasmCap` rule to
+that logged size. Every family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18260575 | 18259968 | 18271232 |
+
+## 2026-11-30 — #3921 Hyperliquid native modify raises the hyperliquid and combined caps
+
+#3921 amends a passive Hyperliquid limit with one native `batchModify` instead of
+cancel-then-replace (TEAL-33). At PR head `198c5438`, Rust SDK run 46494650631
+fails `wasm family (hyperliquid)` (job 142117474039) and both Hyperliquid replay
+measurements: `venue wasm 2519353 exceeds 2516992 bytes`. `combined consumers`
+(job 142117473766) fails with `combined wasm 18275160 exceeds 18271232 bytes`.
+The hyperliquid family itself grew, so its cap rises; every other family keeps
+its cap. A package over its cap is not uploaded, so this rule-17 raise applies
+the `nextWasmCap` rule to the logged sizes. The follow-up `992837bc` adds one
+post-only refusal and is covered by the reserve.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| hyperliquid | 2519353 | 2516992 | 2530304 |
+| combined | 18275160 | 18271232 | 18285568 |
+
+## 2026-12-01 — #3914 Binance native modify raises the binance and combined caps
+
+#3914 amends USD-M and COIN-M limit orders with one native `PUT /fapi/v1/order` /
+`PUT /dapi/v1/order` instead of cancel-then-replace (TEAL-30), and maps every
+documented modify refusal. At PR head `afd0bf5b`, Rust SDK run 46527936204 fails
+`wasm family (binance)` (job 142234734022) and the five Binance replay measurements:
+`venue wasm 2497281 exceeds 2496512 bytes` (web and Node modules both 2497281 B in
+the retained PR artifact). `replay combined consumers` (job 142234734058) fails with
+`combined wasm 18288944 exceeds 18285568 bytes`. The binance family itself grew, so
+its cap rises; every other family keeps its cap. This rule-17 raise applies the
+`nextWasmCap` rule to the logged sizes.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| binance | 2497281 | 2496512 | 2507776 |
+| combined | 18288944 | 18285568 | 18299904 |

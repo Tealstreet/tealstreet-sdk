@@ -14,7 +14,7 @@ const exchanges: RustEngineExchange[] = [];
 const opts = { symbol: 'BTCUSDT', interval: '15m' as const, from: 1_700_000_000_000, to: 1_700_000_900_000 };
 const candles = [{ timestamp: 1_700_000_000, open: 1, high: 2, low: 1, close: 2, volume: 1 }];
 
-type CandleRead = 'answers' | 'venueTimeout' | 'softTimeout';
+type CandleRead = 'answers' | 'venueTimeout' | 'softTimeout' | 'softNetwork';
 
 /**
  * A mirror whose page candle sources are fake engines: `health` decides, per construction,
@@ -99,6 +99,17 @@ const fixture = (
           if (read === 'softTimeout') {
             return JSON.stringify([
               { op: 'commandError', command: command.command, message: 'Request timed out' },
+              { op: 'done', command: command.command, result: '[]' },
+            ]);
+          }
+          // Binance/Bitget soft shape after a request that never reached the venue.
+          if (read === 'softNetwork') {
+            return JSON.stringify([
+              {
+                op: 'commandError',
+                command: command.command,
+                message: 'HTTP transport request failed (cause: disconnect)',
+              },
               { op: 'done', command: command.command, result: '[]' },
             ]);
           }
@@ -190,6 +201,16 @@ it('soft-shape candle timeouts count as unanswered, so the source is rebuilt', a
   await vi.advanceTimersByTimeAsync(2_000);
   expect(await settle(exchange.fetchOHLCV(opts))).toEqual({ value: candles });
   expect(built).toHaveLength(2);
+});
+
+// Review of #3922: a network-tagged [] was never answered, so it must not clear the timeout run.
+it('a soft-shape network failure is unanswered: it neither clears the timeout run nor counts as wedged', async () => {
+  vi.useFakeTimers();
+  const { exchange, built } = fixture(['ok', 'ok'], [['softTimeout', 'softNetwork', 'softNetwork', 'softTimeout']]);
+  for (let read = 0; read < 3; read++) expect(await settle(exchange.fetchOHLCV(opts))).toEqual({ value: [] });
+  expect(built[0].freed).not.toHaveBeenCalled();
+  expect(await settle(exchange.fetchOHLCV(opts))).toEqual({ value: [] });
+  expect(built[0].freed).toHaveBeenCalled();
 });
 
 it('an answered candle read clears the timeout run, so isolated slow reads keep the source', async () => {

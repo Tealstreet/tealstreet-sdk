@@ -4219,6 +4219,87 @@ fn listed_refusals_leave_no_uncertain_lock() {
     }
 }
 
+// 11011 TE_REDUCE_ONLY_ABORT reads as the engine's one reduce-only refusal.
+#[test]
+fn a_reduce_only_abort_reads_as_the_engine_reason() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    let mut e = engine();
+    let a = command(
+        &mut e,
+        Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts("first")],
+        },
+    );
+    let a = raw(
+        &mut e,
+        &writes(&a)[0],
+        r#"{"code":11011,"msg":"TE_REDUCE_ONLY_ABORT","data":null}"#,
+    );
+    let error = failure(&a);
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(
+        (error.kind, error.outcome),
+        (
+            Some(safe_cex_engine::ErrorKind::Rejected),
+            Some(safe_cex_engine::Outcome::Rejected)
+        )
+    );
+    assert_eq!(error.venue_code.as_deref(), Some("11011"));
+    assert_eq!(error.venue_message.as_deref(), Some("TE_REDUCE_ONLY_ABORT"));
+}
+
+// Phemex's own words are kept, suffix and all.
+#[test]
+fn a_reduce_only_abort_keeps_the_venue_words() {
+    let mut e = engine();
+    let a = command(
+        &mut e,
+        Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts("first")],
+        },
+    );
+    let a = raw(
+        &mut e,
+        &writes(&a)[0],
+        r#"{"code":11011,"msg":"TE_REDUCE_ONLY_ABORT: no reducible quantity","data":null}"#,
+    );
+    let error = failure(&a);
+    assert_eq!(error.message, safe_cex_engine::error::REDUCE_ONLY_REFUSED);
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("TE_REDUCE_ONLY_ABORT: no reducible quantity")
+    );
+}
+
+// The abort's text under an unlisted code (19999 is REQUEST_IS_DUPLICATED) proves no
+// refusal: the placement stays unknown, never a definitive reduce-only rejection.
+#[test]
+fn a_reduce_only_text_under_an_unlisted_code_stays_unknown() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    let mut e = engine();
+    let a = command(
+        &mut e,
+        Command::PlaceOrders {
+            command: 1,
+            orders: vec![opts("first")],
+        },
+    );
+    let a = raw(
+        &mut e,
+        &writes(&a)[0],
+        r#"{"code":19999,"msg":"TE_REDUCE_ONLY_ABORT","data":null}"#,
+    );
+    let error = failure(&a);
+    assert_ne!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(
+        error.outcome,
+        Some(safe_cex_engine::Outcome::Unknown),
+        "{error:?}"
+    );
+}
+
 #[test]
 fn a_never_touched_symbol_reads_its_mode_then_trades() {
     let mut e = engine();

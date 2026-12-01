@@ -1402,7 +1402,10 @@ impl Trading {
         } = &request.kind
         {
             let result = crate::success(response)
-                .map_err(|error| write_failure(response.status, error))
+                .map_err(|error| {
+                    reduce_only_refusal(response.status, response.body)
+                        .unwrap_or_else(|| write_failure(response.status, error))
+                })
                 .and_then(|()| decode_placement(response.body, expected, *batch).map_err(unproven));
             let result = match result {
                 Ok(PlacementResult {
@@ -2548,6 +2551,30 @@ fn answer_failure(status: u16, message: String) -> VenueError {
         400..=499 => rejected(error, ErrorKind::Rejected),
         _ => error.outcome(Outcome::Unknown),
     }
+}
+
+/// A definitive 4xx REDUCE_ONLY_NO_POSITION reads as the engine's one reduce-only
+/// reason; the venue's code and words stay on the error.
+fn reduce_only_refusal(status: u16, body: &str) -> Option<VenueError> {
+    #[derive(Deserialize)]
+    struct Refusal {
+        error: String,
+        #[serde(default)]
+        message: String,
+    }
+    if !(400..500).contains(&status) || matches!(status, 408 | 429) {
+        return None;
+    }
+    let refusal: Refusal = serde_json::from_str(body).ok()?;
+    if refusal.error != "REDUCE_ONLY_NO_POSITION" {
+        return None;
+    }
+    let words = if refusal.message.is_empty() {
+        refusal.error.clone()
+    } else {
+        format!("{}: {}", refusal.error, refusal.message)
+    };
+    Some(VenueError::reduce_only_refused(words).venue_code(refusal.error))
 }
 
 /// Legacy dispatched writes do not pass the engine's HTTP proof boundary.

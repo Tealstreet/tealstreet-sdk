@@ -1,7 +1,8 @@
 # Hyperliquid write outcomes
 
 Hyperliquid writes follow the legacy TS serial/grouping behavior, except that
-plain placements within one command are batched (see Batched placements). The
+plain placements within one command are batched (see Batched placements) and a
+passive plain limit amends with one native modify (see Native limit amends). The
 shared WritePlan records outcomes and has no validation or dispatch authority.
 
 Stop-after-UNKNOWN is a recorded parity exception (Sean/daxx, 2026-11-08;
@@ -10,6 +11,14 @@ including replacement after an uncertain cancellation. The engine duplicate-writ
 fence remains authoritative. Unknown never triggers a retry or protective put-back.
 Definite refusals retain the TS behavior; an already-terminal perp cancellation
 can still proceed to replacement.
+
+A cancel-then-replace amend's replacement and its put-back are placements: their
+legs and journal rows classify as `Place`, so HL's documented place refusals
+(post-only would match, margin, minimum value, …) settle the replacement as
+declined, with HL's text, not Unknown. Its cancel leg stays `Amend`, as does a
+native modify (TEALSTREET-NEXT-EKA). The failure then has no top-level outcome:
+its journal holds the applied cancel and the `notSent` replacement, and nothing
+is fenced. A native modify's lost order reports Unknown instead.
 
 Protective put-back kept per Sam's decision, SPLIT_PLAN_INVARIANT.md exception 2
 (doc #3355). After a definite full-position replacement refusal, master's existing
@@ -60,6 +69,80 @@ nothing is resent. One action takes one nonce, so signing is unchanged.
 Separate commands are not batched together: each owns its own engine Plan, and one
 physical request cannot settle several owners (`docs/plans/RUST_EXECUTION_GROUPS.md`).
 
+## Native limit amends
+
+A resting plain limit amends with one `batchModify` row (TEAL-33). TS amended by
+cancel-then-replace; this is a deliberate departure. The action never carries
+`always_place`. The row keeps the order's client ID when it has one. An order
+without one (placed elsewhere) is modified without one, never given an invented
+client ID; HL echoes the cloid on `frontendOpenOrders` and `orderUpdates` rows of
+every order placed with one. The fresh `orderStatus` sizing read still runs first,
+so a partly filled order modifies only what is left.
+
+Live mainnet captures (TEAL-29, `tests/fixtures/hyperliquid-batch-modify.json`)
+show that HL cancels the original first, then places the new order:
+
+- **Accepted** (`resting`/`filled`): HL returns a new oid and cancels the original.
+  The answer echoes the cloid (`{"resting":{"oid":N,"cloid":C}}`). The original row is
+  retired and suppressed, and the new oid takes its place under the same client ID,
+  resting as ALO. A `filled` answer leaves no open row and refreshes the position.
+  The result names the new oid.
+- **`Error placing new order during modify: …`**: HL cancelled the original before
+  the new order failed, so nothing rests. This reports the same lost-order outcome
+  as a refused cancel-then-replace replacement: the outcome is Unknown, the order
+  is noted as cancelled with its replacement declined, and nothing is resent. The
+  recorded cancel (a known effect) retires and suppresses the row, so a lagging read
+  cannot restore it.
+- **Refused in validation** (`Price must be divisible by tick size.`, `Cannot modify
+  canceled or filled order`), or a top-level `status: "err"`: the cancel never ran.
+  The outcome is Rejected: "Your X order was not changed". `Cannot modify canceled or
+  filled order` also schedules order and position reads, because the order has
+  ended without saying how.
+- **Any other refusal**, a reply that is not one readable order row, an HTTP failure
+  or a lost response: Unknown, fenced until a settled order read, never resent.
+  An immediate `orderStatus` was seen to lag an accepted modify, so a single read
+  is never taken as proof.
+
+A modify that does not apply restores the client ID's previous placement record,
+so a later frame for the unchanged order never adopts the refused price or ALO.
+
+**Client IDs.** `orderStatus` by cloid answered with the *cancelled* original after an
+accepted modify, while the new oid held the cloid. So nothing after a modify is read
+by cloid. Every check is keyed by oid, and a client-ID lookup is answered from the
+held successor. HL also accepts a cloid already on a live order. A placement whose
+caller client ID is already on an open order is therefore refused `notSent` before
+any write. Only a modify carries a cloid forward; a cancel-then-replace replacement
+always mints a fresh one.
+
+Modify is used only where the new price cannot take liquidity. HL rests the new
+order as ALO, and an ALO that would cross fails after the cancel, losing the
+order. So the modify path takes only a limit on the passive side of the mid (the
+mark when there is no mid). The caller's time in force decides what happens
+otherwise, not the ALO HL rests a modified order with: a GTC modified once is
+still GTC to the next amend. These keep cancel-then-replace:
+
+- a GTC limit priced at or through the mid, so that it may fill as asked;
+- a GTC amend with no reference price;
+- stop and take-profit edits, which HL's modify rejects without `always_place`.
+
+A post-only amend at or through the mid, or with no reference price, is refused
+`notSent` ("a post-only order can't move through the market; cancel it and place a
+new order"). Sending it would lose the order, and switching it to GTC could fill
+it. The caller's GTC intent is held only in memory, so after a reload a modified
+GTC rests as ALO with no known intent and is treated as post-only: never sent as a
+crossing modify, never switched to GTC.
+
+The check runs again when the modify is prepared, after the queue wait and sizing
+read. A GTC price that has become executable is refused `notSent` ("the market
+reached its new price before it was sent"), and a retry plans cancel-then-replace;
+a post-only one gets the post-only refusal.
+
+Compared with cancel-then-replace, this removes the second request and with it
+the gap between cancel and place. A tick-size refusal now leaves the order intact,
+and the client ID stays with the order. It does not protect against every
+placement refusal: margin or minimum-value failures still lose the order, and they
+are reported as such.
+
 ## Confirmed fill reconciliation
 
 A confirmed perp `filled` reply schedules a `clearinghouseState` read for its
@@ -91,6 +174,13 @@ publication; one correlated event retains the actual Unknown indices and placed 
 store effects and empty created IDs, and pins journal, terminal guidance and
 diagnostics independently with the Unknown row first, middle and last. Confirmed
 and already-gone cancellations remain successful without Unknown diagnostics.
+
+`CancelOrdersWithSymbols` cancels an id the store holds no row for only when the
+command carries `own_orders`: the chaser or a TWAP naming an order it placed, so
+the asset is proven. Any other caller's rowless id is refused NotSent before
+sending (TEAL-25): on perps "Order was never placed, already canceled, or filled"
+on a wrong asset is already-gone, so it would read as cancelled while the order
+rests on its real asset. A listed row's own asset routes its cancel.
 
 ## Protective-edit mark freshness
 
