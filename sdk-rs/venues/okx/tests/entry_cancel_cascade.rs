@@ -695,3 +695,24 @@ fn a_ladder_too_long_to_count_is_refused_before_any_write() {
     let message = failed(&out).expect("refused");
     assert!(message.contains("smaller groups"), "{message}");
 }
+
+#[test]
+fn any_caller_id_in_the_link_namespace_is_refused_as_invalid() {
+    for id in ["4415b2ef965e42BCLK00abcdefghijkB", "4415b2ef965e42BCLKx"] {
+        let mut e = trading_engine();
+        e.handle(
+            5.,
+            Event::Command(Command::PlaceOrders {
+                command: OWNER,
+                orders: vec![serde_json::from_str(&format!(
+                    r#"{{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":38000,"clientOrderId":"{id}"}}"#
+                ))
+                .unwrap()],
+            }),
+        );
+        let out = prepared(&mut e, 5.);
+        assert!(!out.iter().any(|a| matches!(a, Action::Http(_))), "{id}");
+        let message = failed(&out).expect("refused");
+        assert!(message.contains("client order ID"), "{id}: {message}");
+    }
+}

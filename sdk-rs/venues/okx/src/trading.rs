@@ -917,7 +917,7 @@ impl Okx {
                 if id.is_empty()
                     || id.len() > 32
                     || !id.bytes().all(|c| c.is_ascii_alphanumeric())
-                    || entry_link(self.broker_tag(), Some(id)).is_some()
+                    || reserved_link_id(self.broker_tag(), id)
                     || !seen.insert(id)
                 {
                     return Err(format!("Invalid or duplicated OKX client order ID {id}"));
@@ -3611,6 +3611,11 @@ fn leg_mark(kind: OrderType) -> char {
     } else {
         't'
     }
+}
+/// The whole `<broker>LK` namespace belongs to bracket links, sealed or not.
+fn reserved_link_id(broker: &str, id: &str) -> bool {
+    id.strip_prefix(broker)
+        .is_some_and(|rest| rest.starts_with(LINK_TAG))
 }
 /// A linked entry's client ID stem, the legs it was placed with, and how long
 /// after its creation one of them may still be in flight.

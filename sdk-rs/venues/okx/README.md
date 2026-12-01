@@ -206,7 +206,7 @@ bracket loses its link.
 - The entry's `clOrdId` adds one character naming the legs it was placed with:
   `B` (both), `S` (stop-loss) or `T` (take-profit).
 - Each leg's `algoClOrdId` adds `s` or `t`.
-- A caller-supplied client ID in that shape is refused, and new plain
+- A caller-supplied client ID starting with the broker code and `LK` is refused, and new plain
   generated IDs never start with `L`.
 - A plain ID placed before this change matches the shape about once in 80,000.
   For such an ID, the leg checks below find no leg, so nothing extra is
