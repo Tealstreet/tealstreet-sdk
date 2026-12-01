@@ -253,6 +253,8 @@ pub struct Trading {
     min_order_value: HashMap<String, f64>,
     /// tradingRules limit-price ratios by contract id, with their receipt time.
     price_bands: HashMap<String, (PriceBand, f64)>,
+    /// Bracket entries this client placed, by native id (TEAL-179).
+    links: cascade::Links,
 }
 
 #[derive(Deserialize)]
@@ -590,7 +592,7 @@ impl Trading {
             return false;
         }
         let cascades = matches!(&command, Command::CancelOrders { ids, .. }
-            if cascade::any_linked(cx.store, ids));
+            if cascade::any_linked(cx.store, &self.links, ids));
         let Some(entry) = Entry::begin(cx, credentials, cascades) else {
             return true;
         };
@@ -1423,6 +1425,10 @@ impl Trading {
                 }
             }
         }
+        if let (Call::Place, Ok([id])) = (&request.call, result.as_deref()) {
+            self.links
+                .remember(id, request.params.text_value("clientOrderId"));
+        }
         match result {
             Ok(ids) => run.native_ids.extend(ids),
             Err(_) if leg_refused => {}
@@ -1847,7 +1853,7 @@ impl Trading {
     /// A user's cancel: an unfilled linked entry also takes its legs (TEAL-179).
     fn cancel_orders(&self, cx: &Cx<'_, Pending>, ids: &[String]) -> Result<Job, String> {
         let mut job = self.cancel(cx, ids)?;
-        cascade::attach(cx, &mut job, ids);
+        cascade::attach(cx, &self.links, &mut job, ids);
         Ok(job)
     }
     fn cancel_all(&self, cx: &Cx<'_, Pending>, symbol: &str) -> Result<Job, String> {

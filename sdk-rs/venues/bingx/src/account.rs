@@ -1524,6 +1524,9 @@ impl Account {
                     .cloned()
                     .collect();
                 let kept_ids: Vec<String> = kept.iter().map(|order| order.id.clone()).collect();
+                for row in &mut rows {
+                    keep_client_order_id(row, cx.store.order(&row.id));
+                }
                 let fresh: Vec<Order> = rows.clone();
                 rows.extend(kept);
                 // Rows and venue-side order state change together, only for the
@@ -2007,6 +2010,7 @@ impl Account {
         }
         if order.status == OrderStatus::Open && order.kind != OrderType::Market {
             let existing = cx.store.order(&order.id);
+            keep_client_order_id(&mut order, existing);
             if !self.terminal_orders.contains_key(&order.id)
                 && !existing
                     .is_some_and(|o| o.status != OrderStatus::Open || o.filled > order.filled)
@@ -2233,6 +2237,14 @@ fn original_protection(native: &NativeOrder<'_>) -> Option<crate::trading::prote
         price_protect: scalar(native.price_protect)?,
         position_id: scalar(native.position_id)?,
     })
+}
+
+/// A BingX order's client ID never changes, so a row that omits the optional
+/// field keeps the one already known; a bracket entry's link lives there (TEAL-179).
+fn keep_client_order_id(order: &mut Order, known: Option<&Order>) {
+    if order.client_order_id.is_none() {
+        order.client_order_id = known.and_then(|o| o.client_order_id.clone());
+    }
 }
 
 pub(crate) fn map_order(native: &NativeOrder<'_>, cx: &Cx<'_, Pending>) -> Option<Order> {

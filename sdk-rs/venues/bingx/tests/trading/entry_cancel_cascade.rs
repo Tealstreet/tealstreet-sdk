@@ -364,3 +364,37 @@ fn a_hedge_mode_leg_closes_through_the_entry_position_side() {
     assert!(h.requests.is_empty());
     assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
 }
+
+/// Codex FINDINGS on 9453540b: a store row whose update omitted the client ID
+/// still cascades, because this client remembers the links it placed.
+#[test]
+fn an_entry_this_client_placed_cascades_after_its_row_lost_the_client_id() {
+    let mut h = Harness::new(None);
+    h.place(vec![PlaceOrderOpts {
+        stop_loss: Some(90.0),
+        ..opts()
+    }]);
+    let client = serde_json::from_str::<serde_json::Value>(h.body()).unwrap()["clientOrderId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{ENTRY}}}}}"#));
+    h.reply(r#"{"code":0,"data":{"orderId":701}}"#);
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+    h.engine.store_mut().set_orders(vec![Order {
+        client_order_id: None,
+        ..order()
+    }]);
+    h.command(Command::CancelOrders {
+        command: 2,
+        ids: vec![ENTRY.into()],
+    });
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace(&format!("{STEM}eb"), &client),
+    ));
+    assert!(
+        url(&h).contains(&format!("clientOrderId={}s", &client[..36])),
+        "{}",
+        url(&h)
+    );
+}

@@ -82,15 +82,42 @@ fn entry_link(client: Option<&str>) -> Option<(&str, &'static [OrderType])> {
     };
     Some((&id[..STEM_LEN], legs))
 }
-fn linked_entry(order: &Order) -> Option<(&str, &'static [OrderType])> {
-    (matches!(order.kind, OrderType::Limit | OrderType::Market) && order.filled == 0.0)
-        .then(|| entry_link(order.client_order_id.as_deref()))
-        .flatten()
+/// The links this client placed, by native ID: a store row whose update omitted
+/// the client ID still finds its legs. Bounded; a row never seen ages out.
+#[derive(Default)]
+pub(super) struct Links(VecDeque<(String, String)>);
+impl Links {
+    const CAP: usize = 256;
+    pub(super) fn remember(&mut self, id: &str, client: Option<&str>) {
+        let Some(client) = client.filter(|client| entry_link(Some(client)).is_some()) else {
+            return;
+        };
+        self.0.retain(|(known, _)| known != id);
+        if self.0.len() == Self::CAP {
+            self.0.pop_front();
+        }
+        self.0.push_back((id.to_owned(), client.to_owned()));
+    }
+    fn get(&self, id: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .find(|(known, _)| known == id)
+            .map(|(_, client)| client.as_str())
+    }
+}
+fn linked_entry<'a>(order: &'a Order, links: &'a Links) -> Option<(&'a str, &'static [OrderType])> {
+    if !matches!(order.kind, OrderType::Limit | OrderType::Market) || order.filled != 0.0 {
+        return None;
+    }
+    entry_link(order.client_order_id.as_deref()).or_else(|| entry_link(links.get(&order.id)))
 }
 /// Decided before admission: a cascade's reads need the preflight's read role.
-pub(super) fn any_linked(store: &safe_cex_engine::Store, ids: &[String]) -> bool {
-    ids.iter()
-        .any(|id| store.order(id).is_some_and(|o| linked_entry(o).is_some()))
+pub(super) fn any_linked(store: &safe_cex_engine::Store, links: &Links, ids: &[String]) -> bool {
+    ids.iter().any(|id| {
+        store
+            .order(id)
+            .is_some_and(|o| linked_entry(o, links).is_some())
+    })
 }
 
 #[derive(PartialEq)]
@@ -154,7 +181,7 @@ pub(super) struct Cascade {
 
 /// Links each unfilled linked entry's cancel to its legs. The command then runs
 /// as one serial Plan, so the cascade's reads and cancels can follow each entry.
-pub(super) fn attach(cx: &Cx<'_, Pending>, job: &mut Job, ids: &[String]) {
+pub(super) fn attach(cx: &Cx<'_, Pending>, links: &Links, job: &mut Job, ids: &[String]) {
     let mut cascade = Cascade {
         cancelling: ids.to_vec(),
         ..Cascade::default()
@@ -167,7 +194,7 @@ pub(super) fn attach(cx: &Cx<'_, Pending>, job: &mut Job, ids: &[String]) {
             continue;
         };
         let (Some((stem, legs)), Some(market)) =
-            (linked_entry(order), cx.store.market(&order.symbol))
+            (linked_entry(order, links), cx.store.market(&order.symbol))
         else {
             continue;
         };

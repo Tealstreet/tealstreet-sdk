@@ -134,6 +134,11 @@ calls, and its preflight carries a read role. After each linked entry's cancel:
    either `reduceOnly` or the entry's hedge position side, and this command does
    not already cancel it.
 
+The link is read from the entry's store row. A BingX client ID never changes,
+so an order update or snapshot row that omits the optional field keeps the
+known one, and this client also remembers the links it placed (the last 256),
+so a row that arrived without its client ID still cascades.
+
 Legs come from BingX, not the store, so a cancel from any client (web,
 mobile/hosted, CLI) finds them, including before the stream delivers their rows.
 Hosted bracket submits carry no caller ID (`trigger_refuses_caller_id`), so they
