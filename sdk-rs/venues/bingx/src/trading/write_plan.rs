@@ -29,6 +29,7 @@ fn elements(step: &Step, start: usize) -> Vec<Element> {
             } else {
                 client.clone()
             },
+            role: step.role,
         })
         .collect()
 }
@@ -135,19 +136,6 @@ impl Journals {
         self.next += count(&step.call);
         self.record_failure(start, &step.call, unknown(UNKNOWN_WORDS));
         start
-    }
-
-    pub(super) fn restore(&mut self, step: &Step) {
-        let rows = self.plan.outcomes();
-        let mut all = rows
-            .iter()
-            .map(|row| row.element.clone())
-            .collect::<Vec<_>>();
-        all.extend(elements(step, all.len()));
-        self.plan = WritePlan::new(all);
-        for row in rows {
-            let _ = self.plan.record(row.element.index, row.result);
-        }
     }
 
     pub(super) fn settle(

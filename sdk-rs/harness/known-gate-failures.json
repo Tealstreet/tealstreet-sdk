@@ -139,9 +139,13 @@
       "ciRun": 41423920329,
       "ciHead": "0dd6d7cbbe1",
       "url": "https://github.com/Tealstreet/tealstreet-sdk/actions/runs/41423920329",
-      "note": "#2831 makes a Rust symbol cancel also sweep the venue (Kraken cancelallorders, Bitunix cancel_all_orders); TS does not. Both private tapes now answer that sweep with an impl:rust record, so each transport audits only its own writes. Kraken rehashed 2bf4d2df.. -> 8142c148..; Bitunix e8d90eda.. -> fc56199e... The declared paths are unchanged: every failure line is identical locally on the new hashes."    },
+      "note": "#2831 makes a Rust symbol cancel also sweep the venue (Kraken cancelallorders, Bitunix cancel_all_orders); TS does not. Both private tapes now answer that sweep with an impl:rust record, so each transport audits only its own writes. Kraken rehashed 2bf4d2df.. -> 8142c148..; Bitunix e8d90eda.. -> fc56199e... The declared paths are unchanged: every failure line is identical locally on the new hashes."
+    },
     "apexomniZeroBoundSignature20261121": {
       "note": "AGT-75 removes ApeX's signed-read legacy resend. Live read-only checks showed ApeX accepts the primary signature over a zero time bound and refuses the legacy one, so the private tape now accepts the zero-bound fills read first instead of refusing it and accepting a resend. ApeX rehashed d851f4fb.. -> 8899fbc5..; the declared paths are unchanged."
+    },
+    "okxBrokerCode20261130": {
+      "note": "SDK #3892 moves OKX attribution to broker code 4415b2ef965e42BC, and the OKX private-tape generator now mints that prefix. The four tapes differ from their predecessors only in that string (byte-identical after substituting it). Rehashed okx ee671476.. -> 28514e23.., okxeu c1012ef3.. -> ecf0b37b.., okxdemo 24f0e9b6.. -> cc6fd9a3.., okxeudemo 551bd79f.. -> c51a1bd4..; the declared paths are unchanged."
     }
   },
   "failures": [
@@ -314,7 +318,7 @@
     },
     {
       "venue": "asterdex",
-      "tapeSha256": "a872dbb008f36ca38d09b0912fd32ba0173d4ecd1b044e31928579bddb4e63e7",
+      "tapeSha256": "640f2c41b533279f49a3cdc91341491e30ed3105f44f80221f2a9b649c2ba644",
       "tape": "sdk-rs/harness/tapes/asterdex-v3-private.jsonl",
       "diagnostics": [
         {
@@ -323,29 +327,22 @@
             "account orders[0].timeInForce",
             "account orders[1].timeInForce",
             "account orders[2].timeInForce",
-            "account orders[3].timeInForce",
             "checkpoint 0 account.orders[0].timeInForce",
             "checkpoint 1 account.orders[0].timeInForce",
             "checkpoint 2 account.orders[0].timeInForce",
             "checkpoint 2 account.orders[1].timeInForce",
             "checkpoint 3 account.orders[0].timeInForce",
-            "checkpoint 3 account.orders[1].timeInForce",
             "checkpoint 4 account.orders[0].timeInForce",
             "checkpoint 4 account.orders[1].timeInForce",
-            "checkpoint 4 account.orders[2].timeInForce",
             "checkpoint 5 account.orders[0].timeInForce",
             "checkpoint 5 account.orders[1].timeInForce",
-            "checkpoint 5 account.orders[2].timeInForce",
             "checkpoint 6 account.orders[0].timeInForce",
             "checkpoint 6 account.orders[1].timeInForce",
-            "checkpoint 6 account.orders[2].timeInForce",
             "checkpoint 7 account.orders[0].timeInForce",
             "checkpoint 7 account.orders[1].timeInForce",
-            "checkpoint 7 account.orders[2].timeInForce",
             "checkpoint 8 account.orders[0].timeInForce",
             "checkpoint 8 account.orders[1].timeInForce",
-            "checkpoint 8 account.orders[2].timeInForce",
-            "checkpoint 8 account.orders[3].timeInForce"
+            "checkpoint 8 account.orders[2].timeInForce"
           ]
         },
         {
@@ -354,36 +351,61 @@
             "account orders[0].clientOrderId",
             "account orders[1].clientOrderId",
             "account orders[2].clientOrderId",
-            "account orders[3].clientOrderId",
             "checkpoint 0 account.orders[0].clientOrderId",
             "checkpoint 1 account.orders[0].clientOrderId",
             "checkpoint 2 account.orders[0].clientOrderId",
             "checkpoint 2 account.orders[1].clientOrderId",
             "checkpoint 3 account.orders[0].clientOrderId",
-            "checkpoint 3 account.orders[1].clientOrderId",
             "checkpoint 4 account.orders[0].clientOrderId",
             "checkpoint 4 account.orders[1].clientOrderId",
-            "checkpoint 4 account.orders[2].clientOrderId",
             "checkpoint 5 account.orders[0].clientOrderId",
             "checkpoint 5 account.orders[1].clientOrderId",
-            "checkpoint 5 account.orders[2].clientOrderId",
             "checkpoint 6 account.orders[0].clientOrderId",
             "checkpoint 6 account.orders[1].clientOrderId",
-            "checkpoint 6 account.orders[2].clientOrderId",
             "checkpoint 7 account.orders[0].clientOrderId",
             "checkpoint 7 account.orders[1].clientOrderId",
-            "checkpoint 7 account.orders[2].clientOrderId",
             "checkpoint 8 account.orders[0].clientOrderId",
             "checkpoint 8 account.orders[1].clientOrderId",
-            "checkpoint 8 account.orders[2].clientOrderId",
-            "checkpoint 8 account.orders[3].clientOrderId"
+            "checkpoint 8 account.orders[2].clientOrderId"
           ]
         },
         {
-          "divergence": "Open-order lifecycle, bracket shape, terminal retention or economic fields differ at this boundary.",
+          "divergence": "AsterDEX V3 amend (Sentry TEALSTREET-NEXT-ENF): Rust modifies order 1002 in place with PUT /fapi/v3/order and keeps its id; the legacy TS reference cancels it and places replacement 1003. The amend result, the moved and replacement rows, and the two impl-tagged amend frames differ; every other record is shared.",
           "keys": [
-            "checkpoint 3 account.orders[1].status",
-            "checkpoint 5 account.orders[2].status"
+            "account orders.length",
+            "account orders[1].price",
+            "account orders[2].amount",
+            "account orders[2].id",
+            "account orders[2].price",
+            "account orders[2].remaining",
+            "account orders[2].status",
+            "account orders[3]",
+            "checkpoint 3 account.orders.length",
+            "checkpoint 3 account.orders[1]",
+            "checkpoint 4 account.orders.length",
+            "checkpoint 4 account.orders[1].price",
+            "checkpoint 4 account.orders[1].status",
+            "checkpoint 4 account.orders[2]",
+            "checkpoint 4 recordIndex",
+            "checkpoint 5 account.orders.length",
+            "checkpoint 5 account.orders[1].price",
+            "checkpoint 5 account.orders[2]",
+            "checkpoint 5 recordIndex",
+            "checkpoint 6 account.orders.length",
+            "checkpoint 6 account.orders[1].price",
+            "checkpoint 6 account.orders[2]",
+            "checkpoint 7 account.orders.length",
+            "checkpoint 7 account.orders[1].price",
+            "checkpoint 7 account.orders[2]",
+            "checkpoint 8 account.orders.length",
+            "checkpoint 8 account.orders[1].price",
+            "checkpoint 8 account.orders[2].amount",
+            "checkpoint 8 account.orders[2].id",
+            "checkpoint 8 account.orders[2].price",
+            "checkpoint 8 account.orders[2].remaining",
+            "checkpoint 8 account.orders[2].status",
+            "checkpoint 8 account.orders[3]",
+            "command results[1].ok[0]"
           ]
         }
       ]
@@ -1055,23 +1077,42 @@
     },
     {
       "venue": "binance",
-      "tapeSha256": "710a58aa511ed26bfe55bad1fef6b67a2544e5a119178560763261675d8862bf",
+      "tapeSha256": "1babd1a669a6a5c6215c8ce7164e52e374bfcb70c8ff1e5ee8c867189e42e4be",
       "tape": "sdk-rs/harness/fixtures/binance-scripted-lifecycle-private.jsonl",
       "diagnostics": [
         {
           "divergence": "Native/caller client ID is missing or differs between the actual TS receiver and Rust frame.",
           "keys": [
             "account orders[0].clientOrderId",
-            "account orders[1].clientOrderId",
             "checkpoint 3 account.orders[0].clientOrderId",
             "checkpoint 4 account.orders[0].clientOrderId",
-            "checkpoint 4 account.orders[1].clientOrderId",
             "checkpoint 5 account.orders[0].clientOrderId",
-            "checkpoint 5 account.orders[1].clientOrderId",
             "checkpoint 6 account.orders[0].clientOrderId",
-            "checkpoint 6 account.orders[1].clientOrderId",
-            "checkpoint 7 account.orders[0].clientOrderId",
-            "checkpoint 7 account.orders[1].clientOrderId"
+            "checkpoint 7 account.orders[0].clientOrderId"
+          ]
+        },
+        {
+          "divergence": "TEAL-30: Rust amends USD-M limit 1001 in place with one native modify; the legacy TS reference cancels it and places replacement 1002. Order rows, prices, statuses, the amend result id and the cancel command's tagged record differ by design.",
+          "keys": [
+            "account orders.length",
+            "account orders[0].price",
+            "account orders[1]",
+            "checkpoint 3 account.orders[0].price",
+            "checkpoint 3 account.orders[0].status",
+            "checkpoint 4 account.orders.length",
+            "checkpoint 4 account.orders[0].price",
+            "checkpoint 4 account.orders[1]",
+            "checkpoint 4 recordIndex",
+            "checkpoint 5 account.orders.length",
+            "checkpoint 5 account.orders[0].price",
+            "checkpoint 5 account.orders[1]",
+            "checkpoint 6 account.orders.length",
+            "checkpoint 6 account.orders[0].price",
+            "checkpoint 6 account.orders[1]",
+            "checkpoint 7 account.orders.length",
+            "checkpoint 7 account.orders[0].price",
+            "checkpoint 7 account.orders[1]",
+            "command results[1].ok[0]"
           ]
         }
       ]
@@ -39045,7 +39086,7 @@
     },
     {
       "venue": "okx",
-      "tapeSha256": "ee67147610af9e7027fe4f9bbe8bff84ee90c046654a20f983e30edfd55d145a",
+      "tapeSha256": "28514e233bdde7872635cc7c5698ef735f431f7221299ddcb740529091b96546",
       "tape": "sdk-rs/harness/tapes/okx-private.jsonl",
       "diagnostics": [
         {
@@ -39301,7 +39342,7 @@
     },
     {
       "venue": "okxdemo",
-      "tapeSha256": "24f0e9b69933d6959dabf689d5008584c7f20aa7c8b757ac08b5e78c5ae285fd",
+      "tapeSha256": "cc6fd9a3e72965b85c3407fe93f2dcc4e7ddccfb549e428527dd2d54d7bb66af",
       "tape": "sdk-rs/harness/tapes/okxdemo-private.jsonl",
       "diagnostics": [
         {
@@ -39557,7 +39598,7 @@
     },
     {
       "venue": "okxeu",
-      "tapeSha256": "c1012ef3433fb78a2faa1604bfdc28d1fc0121f5bd3ab9b2ac4f2e017d0ceb0a",
+      "tapeSha256": "ecf0b37bd60af96bab998ff62bd5c2cf28a036ea7a09dbc86d9971c1aab99b62",
       "tape": "sdk-rs/harness/tapes/okxeu-private.jsonl",
       "diagnostics": [
         {
@@ -39971,7 +40012,7 @@
     },
     {
       "venue": "okxeudemo",
-      "tapeSha256": "551bd79f10955800128c2cd3f5bcd7345cb791a88f00ffa40117b15d94cfdcd8",
+      "tapeSha256": "c51a1bd400388be425a13b642dd5515b6d99f0edce551e31bbc635ae45896874",
       "tape": "sdk-rs/harness/tapes/okxeudemo-private.jsonl",
       "diagnostics": [
         {
@@ -42398,7 +42439,7 @@
           ]
         },
         {
-          "divergence": "TS retains canceled caller and batch orders 1001/2001/2002 at checkpoints 10\u201313 while native reconciliation omits them; commands, taped boundaries and write sequences agree.",
+          "divergence": "TS retains canceled caller and batch orders 1001/2001/2002 at checkpoints 10–13 while native reconciliation omits them; commands, taped boundaries and write sequences agree.",
           "keys": [
             "checkpoint 10 account.orders[1]",
             "checkpoint 10 account.orders[2]",

@@ -405,15 +405,14 @@ fn runtime_lost_reply_is_unknown() {
 
 #[test]
 fn runtime_server_failure_retains_complete_journal() {
-    // Engine-sealed HTTP503 retains halt/journal/canonical-message pins.
-    // Telemetry for this path awaits the engine hook approved by the lead.
+    // The engine hook now publishes the retained prefix and Unknown indices.
     runtime_failure_suffix(
         vec![separator(), order(3.), separator()],
         503,
         "service unavailable",
         "unknown",
         false,
-        false,
+        true,
     );
 }
 
@@ -620,6 +619,18 @@ fn mixed_native_group_retains_placed_applied_refused_and_unsent_rows() {
     assert_eq!(elements[2]["error"]["outcome"], "rejected");
     assert_eq!(elements[3]["status"], "notSent");
     assert!(elements[3].get("error").is_none());
+    // AGT-214: the grouped bracket names each leg, so the app can say "Entry and
+    // stop-loss placed. Take-profit not sent"; the plain order after it names none.
+    let roles: Vec<_> = elements.iter().map(|row| row.get("role")).collect();
+    assert_eq!(
+        roles,
+        [
+            Some(&json!("entry")),
+            Some(&json!("stopLoss")),
+            Some(&json!("takeProfit")),
+            None
+        ]
+    );
 }
 
 #[test]

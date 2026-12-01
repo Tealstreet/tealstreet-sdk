@@ -891,6 +891,13 @@ fn candle(row: &CandleRow) -> Candle {
 }
 
 impl Venue for BitgetFutures {
+    fn display_name(&self) -> Option<&str> {
+        Some("Bitget")
+    }
+    /// `on_command` plans or refuses `CancelOrdersWithSymbols` itself.
+    fn answers_cancel_with_symbols(&self) -> bool {
+        true
+    }
     fn http_release_veto(
         &self,
         store: &safe_cex_engine::Store,
@@ -1191,6 +1198,13 @@ impl Venue for BitgetFutures {
                                 self.trading
                                     .min_order_value
                                     .insert(row.symbol.to_string(), row.min_trade_usdt.get());
+                                self.trading.price_limits.insert(
+                                    row.symbol.to_string(),
+                                    (
+                                        row.buy_limit_price_ratio.get(),
+                                        row.sell_limit_price_ratio.get(),
+                                    ),
+                                );
                                 let mut mapped = market(&row);
                                 if self.inverse() {
                                     if row.min_lever.get() == 0.0 {
@@ -1465,7 +1479,7 @@ impl Venue for BitgetFutures {
             } => {
                 let _ = cx.finish_http_context(&context);
                 if generation == self.account.generation {
-                    self.account_sign_failed(cx, request, &error.message);
+                    self.account_sign_failed(cx, request, error);
                     self.wake_trading(cx);
                 }
             }

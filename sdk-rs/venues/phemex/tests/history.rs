@@ -544,15 +544,17 @@ fn direct_client_id_lookup_covers_closed_orders_without_mutating_store() {
         }
     }
 }
+// An empty data-service search is a miss, never absence: Phemex documents no
+// bound on when an accepted order becomes visible to it (TEAL-43).
 #[test]
-fn only_successful_exact_client_id_search_can_report_definitive_absence() {
+fn an_empty_exact_client_id_search_is_only_a_nondefinitive_miss() {
     for streamed in [false, true] {
         let mut e = engine(true);
         let a = query(&mut e, lookup("caller"));
         respond(&mut e, &a, "[]", streamed);
         assert_eq!(
             result(&mut e).unwrap(),
-            r#"{"found":false,"definitive":true}"#
+            r#"{"found":false,"definitive":false}"#
         );
         for body in [
             format!("[{ORDER}]"),
@@ -906,7 +908,7 @@ fn secondary_reads_never_change_definitive_lookup_identity_or_routing() {
     respond(&mut e, &a, "[]", false);
     assert_eq!(
         result(&mut e).unwrap(),
-        r#"{"found":false,"definitive":true}"#
+        r#"{"found":false,"definitive":false}"#
     );
 }
 #[test]

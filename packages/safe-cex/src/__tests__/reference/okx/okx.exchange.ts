@@ -137,7 +137,8 @@ export class OKXExchange extends BaseExchange {
     mint: () => `${BROKER_ID}${uuid()}`.slice(0, 32),
   });
 
-  // Order details see filled and cancelled orders too, so OKX can say an ID was never placed.
+  // Order details see filled and cancelled orders too, but 51603 is still only a miss: OKX bounds
+  // when an accepted order reaches this read only by an `expTime` we don't send (TEAL-43).
   findOrderByClientOrderId = async (symbol: string, clientOrderId: string): Promise<ClientOrderLookup> => {
     const inStore = this.store.orders.find(
       (order) => order.symbol === symbol && orderCarriesClientOrderId(order, clientOrderId),
@@ -159,7 +160,7 @@ export class OKXExchange extends BaseExchange {
       if (!order) return { found: false, definitive: false };
       return { found: true, order: { ...order, status: OKX_LOOKUP_STATUS[row.state] ?? order.status } };
     } catch (error: any) {
-      if (error?.response?.data?.code === OKX_ORDER_DOES_NOT_EXIST) return { found: false, definitive: true };
+      if (error?.response?.data?.code === OKX_ORDER_DOES_NOT_EXIST) return { found: false, definitive: false };
       throw error;
     }
   };

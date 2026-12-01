@@ -75,7 +75,8 @@ for (const secondary of [false, true])
         assert.deepEqual(replay.protocolErrors, []);
         assert.equal(replay.commands.length, 15);
         assert.deepEqual(replay.commands[0], { ok: ['1002'] });
-        assert.deepEqual(replay.commands[1], { ok: ['1003'] });
+        // A V3 limit amend modifies 1002 in place; no replacement order exists.
+        assert.deepEqual(replay.commands[1], { ok: ['1002'] });
         assert.deepEqual(replay.commands[2], { ok: [] });
         const fills = replay.commands[3].ok;
         assert.deepEqual(

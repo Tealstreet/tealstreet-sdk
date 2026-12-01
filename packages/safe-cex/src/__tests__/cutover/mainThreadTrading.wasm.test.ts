@@ -121,7 +121,8 @@ const venue = (positionRead?: (closes: number) => { status: number; body: string
         const { status, body } = positionRead?.(closes) ?? { status: 200, body: positionRisk('0') };
         return { status, headers: '', body: new TextEncoder().encode(body) };
       }
-      // A single cancel is acknowledged with the cancelled order, as Binance USD-M does.
+      // A single cancel is acknowledged with the cancelled order, and a modify with the
+      // moved order, as Binance USD-M does.
       const body =
         method === 'DELETE' && name === 'order'
           ? JSON.stringify({
@@ -131,7 +132,16 @@ const venue = (positionRead?: (closes: number) => { status: number; body: string
               origQty: '0.01',
               executedQty: '0',
             })
-          : RESPONSES[name];
+          : method === 'PUT' && name === 'order'
+            ? JSON.stringify({
+                orderId: Number(parsed.searchParams.get('orderId')),
+                symbol: parsed.searchParams.get('symbol'),
+                status: 'NEW',
+                price: parsed.searchParams.get('price'),
+                origQty: parsed.searchParams.get('quantity'),
+                executedQty: '0',
+              })
+            : RESPONSES[name];
       return { status: body ? 200 : 404, headers: '', body: new TextEncoder().encode(body ?? '{}') };
     },
     setTimeout: (fn, ms) => setTimeout(fn, ms),
@@ -238,13 +248,13 @@ describe('main-thread Rust exchange trades through the worker engine', () => {
       expect(placed).toEqual({ orderIds: ['4242'], clientOrderId: 'main-thread-01' });
       expect(tape.writes()[1]).toContain('newClientOrderId=main-thread-01');
 
-      // Binance USD-M has no amend: the engine cancels, then places the replacement.
+      // A Binance USD-M limit amend is one native modify of the same order (TEAL-30).
       const amended = store.orders.find((order) => order.id === '777')!;
       const beforeAmend = tape.writes().length;
-      expect([...(await main!.updateOrder({ order: amended, update: { price: 91.5 } }))]).toEqual(['4242']);
+      expect([...(await main!.updateOrder({ order: amended, update: { price: 91.5 } }))]).toEqual(['777']);
       const amend = tape.writes().slice(beforeAmend);
-      expect(amend[0]).toMatch(/^DELETE .*\/fapi\/v1\/order\?.*orderId=777/);
-      expect(amend.at(-1)).toMatch(/^POST .*\/fapi\/v1\/order\?.*price=91\.5/);
+      expect(amend).toHaveLength(1);
+      expect(amend[0]).toMatch(/^PUT .*\/fapi\/v1\/order\?.*orderId=777.*price=91\.5/);
 
       const cancelled = store.orders.find((order) => order.id === '778')!;
       const beforeCancel = tape.writes().length;

@@ -118,6 +118,14 @@ struct Job {
     best_effort: bool,
     authority: Option<Authority>,
     identity: Option<Identity>,
+    unknown_reporting: UnknownReporting,
+}
+
+// Reporting follows the existing job owner and never controls dispatch or retries.
+#[derive(Default)]
+struct UnknownReporting {
+    attempt_id: Option<safe_cex_engine::RequestId>,
+    issued: usize,
 }
 #[derive(Default)]
 pub struct Trading {
@@ -287,6 +295,7 @@ impl Cryptocom {
             best_effort: true,
             authority: None,
             identity: None,
+            unknown_reporting: UnknownReporting::default(),
         })
     }
 
@@ -331,6 +340,7 @@ impl Cryptocom {
                         best_effort: true,
                         authority: None,
                         identity: None,
+                        unknown_reporting: UnknownReporting::default(),
                     }),
                 )
             }
@@ -647,6 +657,7 @@ impl Cryptocom {
         };
         let job = self.trading.jobs.get_mut(&command).unwrap();
         job.steps.pop_front();
+        job.unknown_reporting.issued += 1;
         let identity = job.identity.clone().expect("admitted primary");
         if let Call::Place(Some(receipt)) = &step.call {
             cx.command_progress(command, vec![receipt.clone()]);
@@ -677,7 +688,8 @@ impl Cryptocom {
             request.step.params.clone(),
             &url,
         );
-        if let Err((Pending::Trade(request), error)) = cx.request_signed_managed(
+        let command = request.command;
+        match cx.request_signed_managed(
             request.context().clone(),
             None,
             safe_cex_engine::Method::Post,
@@ -686,7 +698,15 @@ impl Cryptocom {
             Box::new(recipe),
             Pending::Trade(request),
         ) {
-            self.trade_reject(cx, request, error.venue_error());
+            Ok(request) => {
+                if let Some(job) = self.trading.jobs.get_mut(&command) {
+                    job.unknown_reporting.attempt_id = Some(request);
+                }
+            }
+            Err((Pending::Trade(request), error)) => {
+                self.trade_reject(cx, request, error.venue_error());
+            }
+            Err(_) => {}
         }
     }
     pub(crate) fn trade_reject(
@@ -946,6 +966,11 @@ impl Cryptocom {
                     Ok(None)
                 }
             }
+            // 1110 REDUCE_ONLY_REJECTED reads as the engine's one reduce-only reason;
+            // the code and venue words still ride the native evidence.
+            Ok(envelope) if envelope.code == 1110 => {
+                Err(safe_cex_engine::error::REDUCE_ONLY_REFUSED.to_owned())
+            }
             Ok(envelope) => Err(format!(
                 "Crypto.com API Error {}: {}",
                 envelope.code, envelope.message
@@ -1011,6 +1036,17 @@ impl Cryptocom {
             Err(_) => return,
         }
         if unknown {
+            // Failing the plan below seals it, so this is the job's only native Unknown.
+            let event = self.trading.jobs.get(&request.command).and_then(|job| {
+                let reporting = &job.unknown_reporting;
+                Some(crate::unknown_outcome::event(
+                    request.command,
+                    reporting.attempt_id?,
+                    Some(response.status),
+                    &job.ids,
+                    std::iter::once(reporting.issued.saturating_sub(1)),
+                ))
+            });
             self.report_unknown(cx, &request);
             let mut error = VenueError::new(format!(
                 "{}. We couldn’t confirm this change. Check your open orders before trying again.",
@@ -1018,7 +1054,11 @@ impl Cryptocom {
             ))
             .outcome(Outcome::Unknown);
             error.presents = true;
-            let _ = cx.fail_plan(plan, error);
+            if cx.fail_plan(plan, error).is_ok()
+                && let Some(event) = event
+            {
+                cx.event(event.level, event.code, event.message, event.fields);
+            }
             return;
         }
         if let Some(message) = diagnostic {
@@ -1165,6 +1205,7 @@ fn single(step: Step) -> Job {
         best_effort: false,
         authority: None,
         identity: None,
+        unknown_reporting: UnknownReporting::default(),
     }
 }
 fn not_sent(message: impl Into<String>) -> VenueError {

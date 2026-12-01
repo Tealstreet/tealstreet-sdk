@@ -167,7 +167,7 @@ fn control_a_placement_behind_an_in_flight_cancel_all_keeps_the_conflict_refusal
     let errors = failures(&actions, 2);
     assert_eq!(errors.len(), 1, "{actions:?}");
     assert_eq!(errors[0].legacy_text(), CONFLICT_MESSAGE);
-    assert_eq!(errors[0].outcome, None);
+    assert_eq!(errors[0].outcome, Some(crate::Outcome::NotSent));
 }
 
 #[test]
@@ -186,7 +186,7 @@ fn control_a_conflict_at_the_cap_keeps_the_conflict_refusal() {
     let errors = failures(&actions, 65);
     assert_eq!(errors.len(), 1, "{actions:?}");
     assert_eq!(errors[0].legacy_text(), CONFLICT_MESSAGE);
-    assert_eq!(errors[0].outcome, None);
+    assert_eq!(errors[0].outcome, Some(crate::Outcome::NotSent));
 }
 
 #[test]
@@ -241,7 +241,7 @@ fn control_an_amend_behind_an_in_flight_cancel_of_its_order_keeps_the_conflict_r
     let errors = failures(&actions, 2);
     assert_eq!(errors.len(), 1, "{actions:?}");
     assert_eq!(errors[0].legacy_text(), CONFLICT_MESSAGE);
-    assert_eq!(errors[0].outcome, None);
+    assert_eq!(errors[0].outcome, Some(crate::Outcome::NotSent));
 }
 
 #[test]

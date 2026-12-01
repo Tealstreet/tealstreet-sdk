@@ -66,13 +66,28 @@ the workspace dependencies with Yarn.
 
 # Shared TWAP outcomes and legacy parity
 
-TWAP releases one scheduled child at a time. Quantity, price and notional rules
-remain delegated to native writes. A definite refusal leaves later distinct
-children scheduled, as in legacy TS. This includes a fully known native partial:
+TWAP releases one scheduled child at a time. Price and notional rules remain
+delegated to native writes. A definite refusal leaves later distinct children
+scheduled, as in legacy TS, until `REFUSALS_BEFORE_PAUSE` (five) definite
+refusals in a row pause the TWAP with a `Log` naming the last reason
+(`TWAP <symbol> paused after 5 refused slices: <reason>`, AGT-286); a
+placed slice resets the count, as does a known partial failure that kept accepted
+orders. A refused slice chaser pauses with the chaser runtime's own reason. Resume
+continues the remaining plan. This includes a fully known native partial:
 a placed prefix plus definitive refusal with no Unknown element. Its native
 journal, IDs and refusal text are retained, even without an aggregate outcome.
 Only actual uncertainty in the aggregate or native journal halts the action.
-There is no new whole-plan admission gate.
+One whole-plan admission gate exists (AGT-286, Sam): a new start whose smallest
+slice (the worst draw randomness allows, floored to the step as `whole_steps` sends
+it, as the web preflight checks) is below the
+larger of the amount step and `limits.amount.min` is refused with `TWAP <symbol>
+rejected: a slice is below the market minimum; use fewer slices or a larger size`.
+The text is static and the step and minimum share one `amount_rules` market read
+because every venue's wasm carries this code; the web preflight names the numbers.
+A 1000-slice plan of sub-step slices used to start and refuse, and toast, every
+slice. The market metadata carries no minimum notional, so notional is still left
+to the venue. Restores and amendments are not gated; their sub-step slices take
+the run-time path below.
 
 A slice is floored to the market's amount step, and the fraction it loses rides
 on the next slice. A slice below one whole step is the exception (AGT-144): it is
@@ -143,3 +158,72 @@ KNOWN-ISSUE (legacy TS also partial-places): a valid prefix can land before a
 later native-rule refusal. The earlier full-plan validator, notional sidecars and
 dispatch-controlling helper adoption were reverted. The reporting helper cannot
 veto dispatch; TWAP's explicit Unknown policy decides the action's stop.
+
+# Limit slices end with their TWAP
+
+A `useLimitOrders` slice rests at the bid (buy) or ask (sell). Legacy TS only
+listed these ids (`currentOrderIds`) and never cancelled them, so every end
+(stop, finish, account disposal on a web reload, nuke, a restore) left unfilled
+slices resting with nothing managing them. This port deliberately departs from
+legacy here (lead decision, 2026-11-28): every end that is the TWAP's own emits
+`TwapEffect::CancelSlices` for each slice it still holds, including a slice
+whose placement lands after the stop.
+
+The slices persist in `TwapState.limitSlices` (`orderIds`, `price`, `size`), so a
+restored TWAP still owns and cancels them, and a row in its last interval
+(no sizes left, slices held) is restorable. Finishing does not complete when
+the last slice is placed: the TWAP stays `running` for one slice interval after
+that placement settles (its timer and the saved `nextOrderAt` share that deadline),
+then cancels what still rests. If every slice ends first, it completes then rather
+than saving a row with nothing left, which a restore would refuse.
+
+A slice that ends is forgotten when it ends: the factory subscribes to the
+account's changes and drops any slice order the store shows `Closed` or
+`Canceled`, so a normal finish with filled slices sends and says nothing, even
+after a snapshot has dropped their rows. It reads order status, not summed fills,
+because fill amounts are not in slice units on every venue. It checks again after
+each placement answers (a fill frame can arrive first, while the id is unknown) and
+when its driver starts, for slices a restored TWAP finds already ended.
+
+At the end the factory cancels only slices not known to have ended. Rows the store
+lists go in one cancel in the venue's own form (`cancel_command`). A lost row (no
+store row, never seen ending) goes in its own cancel, never beside a resting slice:
+a by-id cancel naming it is refused whole before sending by Binance, Bybit,
+Hyperliquid and OKX, which would strand the slices beside it. It goes by symbol
+only where the engine cancels such a row (bybit*, hyrotrader, hyperliquid*,
+bitget*, binance*, grvt, phemex, txflow, krakenspot, polymarket, and
+`cancel_with_symbols` venues: the chaser's list), and by id elsewhere, where that
+refusal is toasted as unconfirmed. It carries `own_orders`, the proof Binance,
+Phemex, Bybit/HyroTrader, Bitget and Hyperliquid need to cancel an id with no row;
+any other caller's is refused (TEAL-23, TEAL-25). TxFlow, Kraken Spot and
+Polymarket need no proof: an unknown id there is a refusal, never a cancel. Other venues never plan `CancelOrdersWithSymbols`;
+the engine refuses it NotSent before it takes an order lock (`Venue::answers_cancel_with_symbols`),
+because on OKX an unanswered one held the lock and blocked cancel-all. Each cancel is bounded by
+`CANCEL_BOUND_MS` (8 s) and counted in `placements_settled`, so disposal and nuke
+wait for it, never forever. Each disposal or nuke (`terminate_all`) opens its own window
+for the TWAPs then in the book: their cancels, including one for a slice that lands
+later, expire by that start plus 8 s, or at once if that has passed. Both hosts assert 8 s is under their 10 s
+shutdown deadline, so an unanswered cancel names its slices before the scope is
+disposed, provided its slice's placement answered inside that deadline; a later
+answer finds the scope gone. A TWAP started afterwards, by any path, is in no window.
+
+No refusal proves an order gone. A venue's own not-found or already-filled answer
+makes its cancel succeed: Bybit 110001/170213 and OKX 51400 are `Satisfied(Cancel)`
+in their code tables, Hyperliquid treats "never placed, already canceled, or
+filled" as success, and Binance marks an ordinary order cancelled on -2011. Every
+order a failed cancel left uncancelled and not seen ending is toasted, naming it,
+per element: refused, or with the standard check-your-orders wording when
+unconfirmed. A lost row's refusal is always unconfirmed. Never resent.
+
+An Unknown halt still issues no write (#3355 above). Instead it names each
+resting slice by side, size, price and order id, as do a refused restore and an
+owner change, which may not write for another owner.
+A limit slice whose placement answers after an owner change is named the same
+way, never cancelled. So is a slice whose `CancelSlices` an owner change
+drops from the same effect batch. On a restore, the TS wrapper adopts an in-flight slice it
+finds by client id into `limitSlices`, and a restore the user stops while it
+waits for its lock is still sent (paused, then stopped) when it holds slices or
+is placing one, so the algos cancel them. That stop intent is persisted on the row
+(`stopped`, never sent to the algos), so a reload before the lock is taken keeps
+it. An order found during an owner change is named, not adopted. `inFlight` carries
+the slice's price, because some venues report a found order without one.

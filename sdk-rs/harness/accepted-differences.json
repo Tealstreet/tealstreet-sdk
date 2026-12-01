@@ -10568,7 +10568,7 @@
     {
       "venue": "okx",
       "tape": "sdk-rs/harness/tapes/okx-private.jsonl",
-      "tapeSha256": "ee67147610af9e7027fe4f9bbe8bff84ee90c046654a20f983e30edfd55d145a",
+      "tapeSha256": "28514e233bdde7872635cc7c5698ef735f431f7221299ddcb740529091b96546",
       "diagnostics": [
         {
           "failures": [
@@ -10671,7 +10671,7 @@
     {
       "venue": "okxdemo",
       "tape": "sdk-rs/harness/tapes/okxdemo-private.jsonl",
-      "tapeSha256": "24f0e9b69933d6959dabf689d5008584c7f20aa7c8b757ac08b5e78c5ae285fd",
+      "tapeSha256": "cc6fd9a3e72965b85c3407fe93f2dcc4e7ddccfb549e428527dd2d54d7bb66af",
       "diagnostics": [
         {
           "failures": [
@@ -10774,7 +10774,7 @@
     {
       "venue": "okxeu",
       "tape": "sdk-rs/harness/tapes/okxeu-private.jsonl",
-      "tapeSha256": "c1012ef3433fb78a2faa1604bfdc28d1fc0121f5bd3ab9b2ac4f2e017d0ceb0a",
+      "tapeSha256": "ecf0b37bd60af96bab998ff62bd5c2cf28a036ea7a09dbc86d9971c1aab99b62",
       "diagnostics": [
         {
           "failures": [
@@ -10932,7 +10932,7 @@
     {
       "venue": "okxeudemo",
       "tape": "sdk-rs/harness/tapes/okxeudemo-private.jsonl",
-      "tapeSha256": "551bd79f10955800128c2cd3f5bcd7345cb791a88f00ffa40117b15d94cfdcd8",
+      "tapeSha256": "c51a1bd400388be425a13b642dd5515b6d99f0edce551e31bbc635ae45896874",
       "diagnostics": [
         {
           "failures": [
@@ -11296,7 +11296,7 @@
     {
       "venue": "asterdex",
       "tape": "sdk-rs/harness/tapes/asterdex-v3-private.jsonl",
-      "tapeSha256": "a872dbb008f36ca38d09b0912fd32ba0173d4ecd1b044e31928579bddb4e63e7",
+      "tapeSha256": "640f2c41b533279f49a3cdc91341491e30ed3105f44f80221f2a9b649c2ba644",
       "diagnostics": [
         {
           "failures": [

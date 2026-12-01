@@ -4,6 +4,9 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { collectBitgetOracle, BitgetOracleChanged, assertBitgetOracleUnchanged } from './bitget-paired-oracle.mjs';
+import { isolateGitEnvironment } from './git-fixture-isolation.mjs';
+
+isolateGitEnvironment();
 
 const output = (max = 1100000, cpuMs = 100) => JSON.stringify({ impl: 'ts',
   markets: [{ symbol: 'BTCUSDT', limits: { amount: { max } } }], tickers: [], books: {},

@@ -174,7 +174,9 @@ its `process.platform`. The web mounts its loopback worker if
 1. It already has a `trustedListenerId` for this device (from a prior
    successful pairing).
 2. The current web platform (`darwin`/`win32`/`linux`) has a fresh
-   checkin (< 14 days) in `users_app_settings.settings.cli.checkins`.
+   check-in (< 14 days) for your account. The web reads it on page load
+   and again whenever the tab regains focus, so a CLI started after the
+   page loaded is found the next time you switch back to the tab.
 
 Mobile browsers and the iPad desktop-mode UA are hard-skipped — they
 can't reach loopback anyway.
@@ -183,6 +185,12 @@ can't reach loopback anyway.
 load, the gate flips on and the pairing flow runs as documented in
 [Pairing](./pairing.md). After that the trustedListenerId fast-path
 takes over and the worker stays live across reloads.
+
+If the check-in fails, the CLI says so at the prompt with the reason,
+for example `listener: not logged in` or `listener: could not tell
+Tealstreet this CLI is running (HTTP 503)`. Until it succeeds, a browser
+or desktop app that has not paired before will not offer to connect;
+see [Troubleshooting](./troubleshooting.md#the-web-app-never-offers-to-connect-to-the-cli).
 
 For the end-to-end web ↔ standalone setup, see [Pairing](./pairing.md). For
 the current webhook status and local hook primitives, see

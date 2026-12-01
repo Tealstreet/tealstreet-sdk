@@ -382,6 +382,24 @@ fn ready(variant: Variant) -> (Harness, Arc<Gate>) {
 fn ready_options(options: Options) -> (Harness, Arc<Gate>) {
     let variant = options.variant;
     let (engine, gate) = engine(options);
+    (ready_engine(variant, engine), gate)
+}
+/// A ready account whose signer refuses every signature once `refuse` is set.
+fn ready_refusing(variant: Variant) -> (Harness, Arc<std::sync::atomic::AtomicBool>) {
+    let (venue, inner) = options(variant, false, None).build();
+    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut engine = safe_cex_engine::test_support::seeded_engine(venue);
+    engine
+        .set_signer(Some(Arc::new(
+            safe_cex_engine::test_support::RefusingSigner {
+                inner,
+                refuse: refuse.clone(),
+            },
+        )))
+        .unwrap();
+    (ready_engine(variant, engine), refuse)
+}
+fn ready_engine(variant: Variant, engine: Engine<BybitLinear>) -> Harness {
     let mut h = Harness::started_engine(engine);
     if h.has_request("/v5/account/info") {
         h.respond("/v5/account/info", 200, support::ACCOUNT_INFO);
@@ -436,7 +454,7 @@ fn ready_options(options: Options) -> (Harness, Arc<Gate>) {
         assert!(h.engine.store().loaded().orders);
     }
     h.requests.clear();
-    (h, gate)
+    h
 }
 fn order() -> PlaceOrderOpts {
     PlaceOrderOpts {
@@ -1115,6 +1133,73 @@ fn hyro_host_failure_never_resends_and_reconciles_its_link() {
     assert!(error.message.contains(&link));
     assert!(!error.message.contains("dispatch-secret"));
     assert!(h.engine.store().orders().is_empty());
+}
+
+/// A released 10004/10002 grants one resend; when its signature is then refused,
+/// the engine journal alone seals the create Unknown, reported once in total.
+#[test]
+fn a_refused_resend_signature_after_a_signature_rejection_reports_unknown_once() {
+    let unknown_events = |h: &Harness| -> Vec<safe_cex_engine::LogEvent> {
+        h.notices
+            .iter()
+            .filter_map(|notice| match notice {
+                Notice::Event(event) if event.code == "order.outcome_unknown" => {
+                    Some(event.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    for variant in [Variant::Spot, Variant::Hyrotrader] {
+        for (code, message) in [(10004, "error sign"), (10002, "recv_window rejection")] {
+            for refusing in [false, true] {
+                let (mut h, refuse) = ready_refusing(variant);
+                h.command(Command::PlaceOrders {
+                    command: 42,
+                    orders: vec![order()],
+                });
+                let write = h.take("/v5/order/create");
+                refuse.store(refusing, Ordering::SeqCst);
+                let body = format!(r#"{{"retCode":{code},"retMsg":"{message}","result":{{}}}}"#);
+                h.reply(write.id, 200, &body);
+                h.advance(200.);
+                let label = format!("{variant:?} {code}");
+                if !refusing {
+                    let resend = h.take("/v5/order/create");
+                    assert_eq!(resend.body, write.body, "{label}: the control resends");
+                    assert!(h.result(42).is_none(), "{label}: the resend decides");
+                    continue;
+                }
+                assert!(
+                    !h.has_request("/v5/order/create"),
+                    "{label}: the resend was refused unsigned"
+                );
+                let outcomes: Vec<_> = h.outcomes.iter().filter(|(c, _)| *c == 42).collect();
+                assert_eq!(
+                    outcomes,
+                    [&(42, Some(Outcome::Unknown))],
+                    "{label}: one Unknown terminal"
+                );
+                let events = unknown_events(&h);
+                assert_eq!(events.len(), 1, "{label}: {events:?}");
+                let fields = &events[0].fields;
+                assert!(
+                    fields.contains(&("request", write.id.0.to_string().into())),
+                    "{label}: {fields:?}"
+                );
+                assert!(
+                    fields.contains(&("status", 200u16.into())),
+                    "{label}: {fields:?}"
+                );
+                h.advance(30_000.);
+                assert_eq!(
+                    unknown_events(&h).len(),
+                    1,
+                    "{label}: reported exactly once"
+                );
+            }
+        }
+    }
 }
 
 fn sent_link(request: &HttpRequest) -> String {

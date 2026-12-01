@@ -461,8 +461,23 @@ impl ContextRegistry {
                 .get_or_insert(super::unknown_outcome::UnknownOutcomeSource {
                     request: delivery.attempt.request,
                     status,
+                    journal: false,
                 });
         }
+    }
+
+    /// Retain a released mutation's complete reply status for telemetry only.
+    pub(super) fn note_response_status(&mut self, delivery: &Delivery, status: u16) {
+        if delivery.context.operation() == Operation::Mutation
+            && let Ok(owner) = self.command_mut(&delivery.context)
+            && let Some(writes) = owner.writes.as_mut()
+        {
+            writes.note_status(delivery.attempt.request, status);
+        }
+    }
+
+    pub(super) fn owns_command(&self, command: CommandId) -> bool {
+        self.commands.contains_key(&command)
     }
 
     pub(super) fn engine_unknown(
@@ -1419,7 +1434,16 @@ impl ContextRegistry {
         let error = error
             .unwrap_or_else(|| VenueError::new("Command writes are not all confirmed accepted"));
         match writes.fail(error) {
-            Ok(error) => Seal::Failure(error, writes.reports().map(str::to_owned).collect()),
+            Ok(error) => {
+                if let Some(owner) = self.commands.get_mut(&command) {
+                    super::unknown_outcome::UnknownOutcomeSource::retain_journal(
+                        &mut owner.engine_unknown,
+                        &writes,
+                        &error,
+                    );
+                }
+                Seal::Failure(error, writes.reports().map(str::to_owned).collect())
+            }
             Err(_) => Seal::Stale,
         }
     }

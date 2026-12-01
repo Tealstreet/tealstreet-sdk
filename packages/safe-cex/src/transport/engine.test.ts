@@ -208,6 +208,62 @@ describe('engine HTTP routing at the raw transport boundary', () => {
     } finally { routed.dispose!(); }
   });
 
+  it('raises no relay outage for a request that expired while the page was frozen (TEALSTREET-NEXT-E48)', async () => {
+    const url = 'https://api-demo.bybit.com/v5/market/instruments-info';
+    const frozen = new TradeTunnelTimeoutError('HTTP tunnel was not ready within 30 s', {
+      config: {}, method: 'GET', url, frozenMs: 28_395_935,
+      route: { selectedRegion: 'JA', tunnelHost: 'tokyo' },
+    });
+    mocks.adapter.mockRejectedValueOnce(frozen);
+    const reports: string[] = [];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const routed = createEngineTransport('bybitdemo', options({ tealstreetTunnel: true }), makeRaw(), undefined, (message) => reports.push(message));
+    try {
+      await expect(routed.request(request(url))).rejects.toBe(frozen);
+      expect(reports).toEqual([]);
+      expect(String(warn.mock.lastCall?.[0])).toContain('frozen for 28396 s');
+      // The next on-time expiry is a relay that is really down.
+      const onTime = new TradeTunnelTimeoutError('HTTP tunnel was not ready within 30 s', {
+        config: {}, method: 'GET', url, route: { selectedRegion: 'JA', tunnelHost: 'tokyo' },
+      });
+      mocks.adapter.mockRejectedValueOnce(onTime);
+      await expect(routed.request(request(url))).rejects.toBe(onTime);
+      expect(reports).toHaveLength(1);
+      expect(reports[0]).toContain('The connection to the Tealstreet relay failed');
+    } finally { warn.mockRestore(); routed.dispose!(); }
+  });
+
+  // Review of #3922: the managed path (`beforeRelease`, which writes take) reports through the same rule.
+  it('raises no relay outage when a managed tunnel bind expired while the page was frozen', async () => {
+    const url = 'https://api.bybit.com/v5/order/create';
+    const expired = (frozenMs?: number) =>
+      new TradeTunnelTimeoutError('HTTP tunnel was not ready within 30 s', {
+        config: {}, method: 'POST', url, ...(frozenMs === undefined ? {} : { frozenMs }),
+        route: { selectedRegion: 'JA', tunnelHost: 'tokyo' },
+      });
+    let failure = expired(28_395_935);
+    Reflect.set(mocks.adapter, 'prepare', vi.fn(async () => ({ bind: () => { throw failure; }, cancel: vi.fn() })));
+    const reports: string[] = [];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const routed = createEngineTransport('bybit', options({ tealstreetTunnel: true }), makeRaw(), undefined, (message) => reports.push(message));
+    const packet = { ...request(url), request: 77, headers: {}, intent: 'primary' as const };
+    try {
+      const frozen = await routed.prepareHttp!(packet);
+      expect(() => frozen.bind(packet)).toThrow();
+      expect(reports).toEqual([]);
+      expect(String(warn.mock.lastCall?.[0])).toContain('frozen for 28396 s');
+      failure = expired();
+      const onTime = await routed.prepareHttp!(packet);
+      expect(() => onTime.bind(packet)).toThrow();
+      expect(reports).toHaveLength(1);
+      expect(reports[0]).toContain('The connection to the Tealstreet relay failed');
+    } finally {
+      warn.mockRestore();
+      routed.dispose!();
+      Reflect.deleteProperty(mocks.adapter, 'prepare');
+    }
+  });
+
   it.each(['coinbase', 'coinbasespot'] as const)('preserves %s venue JWT separately from REST proxy authorization', async (exchange) => {
     const raw = makeRaw();
     const opts = options({ tealstreetProxy: true, tealstreetTunnel: false });
@@ -751,6 +807,40 @@ describe('engine socket routing at the raw transport boundary', () => {
     raw.connect.mock.lastCall![1].onMessage('pong');
     connect();
     expect(raw.connect.mock.lastCall?.[0]).toBe('wss://bybit-proxy-ja.tealstreet.io/v5/private');
+  });
+
+  // A dial the engine gave up on before it opened (its 10 s connect timeout) is a route
+  // failure, not silence: two of them took 20 s, as long as the public-feed notice waits.
+  it('one connect the engine abandons before it opens selects the fallback', () => {
+    const raw = makeRaw();
+    const routed = createEngineTransport('bybit', options({ tealstreetProxy: false }), raw);
+    const url = 'wss://stream.bybit.com/v5/public/linear';
+    routed.connect(url, handlers('public')).close();
+    routed.connect(url, handlers('public'));
+    expect(raw.connect.mock.calls.map(([target]) => target)).toEqual([
+      url,
+      'wss://bybit-proxy-ja.tealstreet.io/v5/public/linear',
+    ]);
+  });
+
+  it('a private connect abandoned before it opens keeps the two-silent-connect rule', () => {
+    const raw = makeRaw();
+    const routed = createEngineTransport('bybit', options({ tealstreetProxy: false }), raw);
+    const url = 'wss://stream.bybit.com/v5/private';
+    routed.connect(url, handlers('private')).close();
+    routed.connect(url, handlers('private'));
+    expect(raw.connect.mock.lastCall?.[0]).toBe(url);
+  });
+
+  it('a local close after the socket opened keeps the two-silent-connect rule', () => {
+    const raw = makeRaw();
+    const routed = createEngineTransport('bybit', options({ tealstreetProxy: false }), raw);
+    const url = 'wss://stream.bybit.com/v5/public/linear';
+    const socket = routed.connect(url, handlers('public'));
+    raw.connect.mock.lastCall![1].onOpen();
+    socket.close();
+    routed.connect(url, handlers('public'));
+    expect(raw.connect.mock.lastCall?.[0]).toBe(url);
   });
 
   it('tracks channel fallback lifetimes separately even when upstream URLs match', () => {
@@ -2145,6 +2235,18 @@ describe('managed engine HTTP preparation', () => {
     expect(probe.prepareHttp.mock.lastCall![0].url).toBe(original.url);
     expect(mocks.token).not.toHaveBeenCalled();
     prepared.cancel!();
+    routed.dispose!();
+  });
+
+  it('cancels a prepared request with the typed engine reason', async () => {
+    const probe = managedRaw();
+    const routed = createEngineTransport('bybit', options({ transport: directTransport }), probe.raw);
+    const prepared = await routed.prepareHttp!(packet());
+    const signal = probe.prepareHttp.mock.lastCall![0].signal!;
+    prepared.cancel!();
+    expect(signal.aborted).toBe(true);
+    expect(signal.reason).toBeInstanceOf(DOMException);
+    expect(signal.reason).toMatchObject({ name: 'AbortError', message: 'HTTP request cancelled by the engine' });
     routed.dispose!();
   });
 

@@ -38,6 +38,36 @@ handover is admitted. Replies use that init's current `instanceId`; clients
 without one retain the existing envelope format. Restored TWAPs use the existing
 interruption pause and explicit-resume guard. No key, algo state, or deadline is
 persisted by this module, and chases are never automatically restored.
+Unheard algo outcomes are in memory too: a restart, drain or lease move loses
+the replay a suspended device would have got, and it reads its chase as lost.
+
+An explicit Cosigned choice (`releaseDelegated`) erases the key and bars the account
+from DELEGATED for this same 48-hour window. **That bar is memory-only and does not
+survive a restart or a move to another box.** After either, the box has neither the
+key nor the bar, so it asks for the key again: a device still set to Delegated that
+missed its `mode_released` notice (parked, backgrounded or offline at the release)
+can hand the key over on its next connect, reverting the Cosigned choice without a
+user action. A device whose saved choice is Cosigned never offers Delegated, since
+its init asks for Cosigned. Persisting the bar is out of scope (lead decision,
+2026-11-28).
+
+Two more cases let such a device hand the key over again on the same box:
+
+- **The bar lapses after 48 hours.** A device that returns later (a phone offline for
+  three days) is not refused.
+- **A Cosigned choice sets no bar when this box holds no DELEGATED resident for the
+  account.** That covers no account at all, a COSIGNED one, or one stopped earlier by
+  a signer failure, proxy-token expiry or a settings rebuild that erased the key.
+  There is no key to release, so there is nothing to bar.
+
+The TWAP ids a release stopped (those listed when it ran, plus any its `Dispose` stops)
+are kept, each for 48 hours from the release that stopped it; a client's saved copy of
+one is answered `twap:complete` instead of being restored. The record is bounded (64
+ids per account, the soonest to lapse dropped first; 4096 accounts per box; ids over
+128 bytes are not kept), and whatever it drops restores like any saved copy. Like the bar, this record is memory-only: a box restart or a
+user move to another box loses it, and so does the 48 h lapse. After any of those a
+device's saved copy of a released TWAP restores as running, unless a router
+interruption marker happens to cover that id, which restores it paused.
 
 Retained running or paused jobs continue to refuse idle release after the session
 resume grace ends. Drain and router-lease fences remain authoritative throughout
@@ -119,6 +149,36 @@ never from a snapshot or a rejoin replay:
   IOC or capped market order whose remainder was cancelled in the fill's own
   batch, and a full fill whose row the venue removed in that batch. It collapses per order through an
   opaque hash; order ids, prices and sizes stay on the box.
+  **Each fill carries a placement claim (AGT-196).** Two Tealstreet users can
+  connect the same venue account; each gets its own resident and both private
+  streams carry every fill on it. The box reports every fill, as before, plus
+  `fillKey` and `placedHere`. `fillKey` is a domain-separated hash of the
+  venue account, venue, symbol and the venue's own order id: the same on every
+  resident of that venue account and on no other, so per-symbol order ids
+  (Binance USDⓈ-M) cannot collide across unrelated accounts. Binance spot and
+  portfolio margin, and GRVT, key orders by a reusable client id, so there the key uses
+  the native id their fill frames carry (`Notice::OrderNativeId`): two orders
+  reusing `desk` never share a key. The venue account (`accounts::identity::venue_account`) hashes the
+  venue, network, Bybit site, subaccount, vault and API key, never the
+  Tealstreet user; a second API key on the same venue account is another
+  digest, so its fills stay unclaimed there. No id or key leaves the box. A key the venue-account hash cannot read
+  falls back to that login's own account and logs `cause=unreadable_key`, so
+  its fills fail open. `placedHere` is true when the native host's per-actor
+  ledger (`safe_cex_native::own_placements`: engine-generated dispatch receipts
+  and completion ids of this actor's placements, proven legs of a failed batch,
+  and amends only of orders it already holds; never a caller-chosen client id,
+  only the native id a proven placement's ack names) names exactly the order id, or the row's client order id or
+  parent, on the fill's symbol. A triggered child is linked at fill time from
+  the venue's frame (`Notice::OrderTriggered`), so it is claimed even when it
+  filled before any row was stored: OKX by `algoId` or `algoClOrdId`; Binance
+  USDⓈ-M and COIN-M by `ALGO_UPDATE.ai`; BloFin by `algoId`/`tpslId`, unverified live.
+  False means "not known here", never "someone else's": the ledger is
+  memory-only (4096 newest identities, each for 24 hours), so orders from
+  before a box roll, older resting orders, the venue UI, bots, liquidations and
+  ADL are all unclaimed, as are Binance portfolio-margin triggered
+  children and Bybit/BingX attached TP/SL, which carry no link. The gateway
+  withholds a fill only when ANOTHER user's resident claimed the same key;
+  unclaimed fills reach every login on the account exactly as before.
 - `orderRejected`: a chase or TWAP placement the venue refused outright
   (`Outcome::Rejected`). Client writes, exec and nuke legs use the untapped
   port and never emit; unknown and not-sent outcomes never emit. At most one

@@ -902,6 +902,9 @@ pub(crate) fn success(response: Response<'_>) -> Result<(), String> {
 }
 
 impl Venue for Bingx {
+    fn display_name(&self) -> Option<&str> {
+        Some("BingX")
+    }
     /// Its native trigger kind decides, and it refuses a trigger that fires before canceling.
     fn judges_protective_amend(
         &self,
@@ -1800,8 +1803,8 @@ impl Venue for Bingx {
                 let params = Params::new()
                     .str("symbol", &market.id)
                     .str("interval", interval.as_str())
-                    .num("startTime", start)
-                    .num("endTime", end);
+                    .time("startTime", start)
+                    .time("endTime", end);
                 let pending = Pending::Candles {
                     command,
                     rows: Vec::new(),

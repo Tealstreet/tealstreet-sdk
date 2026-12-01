@@ -42,6 +42,11 @@ fn classic_startup_signs_and_structural_login_subscribes_all_channels() {
         (balance.used, balance.free, balance.total, balance.upnl),
         (110.0, 900.0, 1000.0, 10.0)
     );
+    // AGT-391 control: linear PnL is already quote-valued, so it is published unchanged with no native coin PnL.
+    let store = h.engine.store();
+    assert_eq!(store.positions()[0].unrealized_pnl, 10.0);
+    assert_eq!(store.public_unrealized_pnl(0), Some(10.0));
+    assert_eq!(store.position_output_extras(0).unwrap()[1], None);
     assert_eq!(h.engine.store().setting("BTCUSDT").unwrap().leverage, 20.0);
 }
 
@@ -1314,4 +1319,71 @@ fn an_invalid_uta_settings_reply_is_not_optional_leverage_absence() {
         assert!(h.engine.store().setting("BTCUSDT").is_none());
         assert!(h.engine.store().loaded().balance);
     }
+}
+
+/// A relay/tunnel that never prepares an account read is a transport timeout,
+/// not a refusal: its `request.failed` event keeps the engine's typed kind so
+/// hosts can treat it as a transient read (Sentry TEALSTREET-NEXT-E4E).
+#[test]
+fn an_account_read_preparation_timeout_keeps_its_timeout_kind() {
+    use safe_cex_engine::log::Level;
+    use safe_cex_engine::request_context::{Error, HttpAction};
+    use safe_cex_engine::{Action, ErrorKind, Notice, Response, VenueError};
+    let mut h = Harness::private_started();
+    let settings = h.take("/account/settings");
+    h.engine.handle(
+        h.now,
+        Event::HttpResponse {
+            request: settings.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: r#"{"code":"40084","msg":"Classic Account mode","data":null}"#,
+            },
+        },
+    );
+    h.engine.prepare_dispatch(h.now);
+    let preparation = h
+        .engine
+        .drain_actions()
+        .find_map(|action| match action {
+            Action::ManagedHttp(http) => match *http {
+                HttpAction::Prepare {
+                    preparation,
+                    request,
+                    ..
+                } if request.url.contains("/account/accounts") => Some(preparation),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("managed account balance preparation");
+    // As the wasm host's `preparation_failure("timedOut")` reports it.
+    h.engine.http_preparation_failed(
+        h.now,
+        preparation,
+        Error::TimedOut,
+        VenueError::new("Relay or network request timed out").kind(ErrorKind::Timeout),
+    );
+    let event = h
+        .engine
+        .drain_actions()
+        .find_map(|action| match action {
+            Action::Notice(Notice::Event(event))
+                if event.code == "request.failed"
+                    && event
+                        .message
+                        .starts_with("Relay or network request timed out") =>
+            {
+                Some(event)
+            }
+            _ => None,
+        })
+        .expect("the failed account read is reported");
+    assert_eq!(event.level, Level::Error);
+    assert!(
+        event.fields.contains(&("kind", "timeout".into())),
+        "typed kind dropped: {:?}",
+        event.fields
+    );
 }

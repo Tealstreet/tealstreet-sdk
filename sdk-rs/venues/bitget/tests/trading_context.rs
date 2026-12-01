@@ -473,15 +473,56 @@ fn ambiguous_codes_are_unknown_and_never_resent() {
     }
 }
 
-#[test]
-fn an_order_the_store_has_lost_is_cancelled_by_its_id_and_symbol() {
-    let mut h = Harness::classic();
+fn cancel_named(h: &mut Harness, id: &str, symbol: &str, own_orders: bool) {
     h.command(Command::CancelOrdersWithSymbols {
         command: 1,
         orders: vec![safe_cex_engine::model::CancelOrderRef {
-            id: "77".into(),
-            symbol: "BTCUSDT".into(),
+            id: id.into(),
+            symbol: symbol.into(),
         }],
+        own_orders,
     });
+}
+
+/// An algo's own order the store has lost is still cancelled by its id and symbol.
+#[test]
+fn an_order_the_store_has_lost_is_cancelled_by_its_id_and_symbol() {
+    let mut h = Harness::classic();
+    cancel_named(&mut h, "77", "BTCUSDT", true);
     assert_eq!(count(&h, "cancel"), 1, "{:?}", h.done);
+}
+
+/// Only an algo naming its own order proves the symbol (TEAL-25). Any other caller
+/// could name the wrong one, and 24056 there would read as cancelled while the order
+/// rests on its real symbol, so a rowless id is refused before sending.
+#[test]
+fn a_rowless_id_another_caller_names_is_refused_unsent() {
+    let mut h = Harness::classic();
+    h.requests.clear();
+    cancel_named(&mut h, "77", "BTCUSDT", false);
+    assert_eq!(count(&h, "cancel"), 0, "{:?}", h.done);
+    let error = failure(&h, 1);
+    assert!(
+        error.message.contains("Order 77 not found"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+}
+
+/// A listed row's own symbol routes its cancel, whoever names it.
+#[test]
+fn a_named_cancel_of_a_listed_row_goes_by_that_row() {
+    for own_orders in [true, false] {
+        let mut h = Harness::classic();
+        assert!(h.engine.store().order("1").is_some());
+        h.requests.clear();
+        cancel_named(&mut h, "1", "ETHUSDT", own_orders);
+        let cancel = h.take("cancel");
+        let body = cancel.body.as_deref().unwrap_or_default();
+        assert!(
+            body.contains("BTCUSDT") && !body.contains("ETHUSDT"),
+            "{own_orders}: {body}"
+        );
+    }
 }

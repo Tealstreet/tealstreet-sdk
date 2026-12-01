@@ -1028,7 +1028,11 @@ impl From<CommandIn> for Command {
             CommandIn::CancelOrders { command, ids } => Self::CancelOrders { command, ids },
             #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
             CommandIn::CancelOrdersWithSymbols { command, orders } => {
-                Self::CancelOrdersWithSymbols { command, orders }
+                Self::CancelOrdersWithSymbols {
+                    command,
+                    orders,
+                    own_orders: false,
+                }
             }
             CommandIn::AmendOrder {
                 command,
@@ -1644,6 +1648,25 @@ mod tests {
             }
         );
     }
+    /// No wire client can claim an algo's own orders (TEAL-23): a venue would then
+    /// cancel a rowless id by a symbol nothing proves.
+    #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
+    #[test]
+    fn a_wire_cancel_never_claims_own_orders() {
+        for extra in ["", r#","own_orders":true"#, r#","ownOrders":true"#] {
+            let json = format!(
+                r#"{{"op":"cancelOrdersWithSymbols","command":80,"orders":[{{"id":"7","symbol":"BTC-USDT"}}]{extra}}}"#
+            );
+            match decode_command(&json) {
+                Ok(Command::CancelOrdersWithSymbols { own_orders, .. }) => {
+                    assert!(!own_orders, "{json}")
+                }
+                Ok(other) => panic!("{json} decoded as {other:?}"),
+                Err(_) => assert!(!extra.is_empty(), "{json}"),
+            }
+        }
+    }
+
     #[test]
     fn symbol_context_commands_follow_the_compiled_parser_features() {
         for op in ["getAccount", "fetchAccount"] {
@@ -1663,10 +1686,17 @@ mod tests {
             ))
         );
         if let Ok(cancel) = cancel {
-            let Command::CancelOrdersWithSymbols { command, orders } = cancel else {
+            let Command::CancelOrdersWithSymbols {
+                command,
+                orders,
+                own_orders,
+            } = cancel
+            else {
                 panic!("symbol-scoped cancellation changed its command mapping");
             };
             assert_eq!(command, 78);
+            // Only an algo's own lost-row cancel proves its symbols (TEAL-23).
+            assert!(!own_orders);
             assert_eq!(
                 orders,
                 vec![crate::model::CancelOrderRef {

@@ -3,7 +3,7 @@ use super::JsNumberOutput;
 
 impl JsNumberOutput for safe_cex_types::ExchangeOptionsExtra {
     fn check_number_output(&self) {
-        crate::js_number_output!(self, struct { hyrotrader_mode, tick_interval, rust_command_timeout_ms, recv_window, asterdex_api_version, aster_builder_address, aster_builder_fee_rate_maker, aster_builder_fee_rate_taker, lighter_builder_fee_mode, lighter_integrator_account_index, lighter_stop_slippage_pct, kucoin_broker });
+        crate::js_number_output!(self, struct { hyrotrader_mode, tick_interval, rust_command_timeout_ms, recv_window, asterdex_api_version, aster_builder_address, aster_builder_fee_rate_maker, aster_builder_fee_rate_taker, lighter_builder_fee_mode, lighter_integrator_account_index, lighter_stop_slippage_pct, kucoin_broker, okx_broker_id });
     }
 }
 

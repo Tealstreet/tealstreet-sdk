@@ -25,6 +25,10 @@ struct Job {
     canceled_ids: Vec<String>,
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
+    telemetry_request: Option<safe_cex_engine::RequestId>,
+    telemetry_status: Option<u16>,
+    telemetry_managed: bool,
+    telemetry_native_response: bool,
 }
 #[derive(Clone)]
 enum Step {
@@ -288,6 +292,10 @@ impl Kraken {
                         ids: Vec::new(),
                         canceled_ids: Vec::new(),
                         effective: false,
+                        telemetry_request: None,
+                        telemetry_status: None,
+                        telemetry_managed: false,
+                        telemetry_native_response: false,
                     });
                     self.trading_pump(cx);
                 }
@@ -731,6 +739,18 @@ impl Kraken {
             return;
         }
     }
+    pub(crate) fn note_trading_request(
+        &mut self,
+        request: safe_cex_engine::RequestId,
+        managed: bool,
+    ) {
+        if let Some(job) = self.trading.active.as_mut() {
+            job.telemetry_request = Some(request);
+            job.telemetry_status = None;
+            job.telemetry_managed = managed;
+            job.telemetry_native_response = false;
+        }
+    }
     pub(crate) fn trading_http(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -744,6 +764,10 @@ impl Kraken {
             .as_ref()
             .map_or(0, |job| job.ids.len() + job.canceled_ids.len());
         let ok = (200..300).contains(&response.status);
+        if let Some(job) = self.trading.active.as_mut() {
+            job.telemetry_status = Some(response.status);
+            job.telemetry_native_response = true;
+        }
         let leverage_read = request.step.is_read();
         let intent = match &request.step {
             Step::Place(_) => Intent::Place,
@@ -911,6 +935,11 @@ impl Kraken {
                     "placed" | "partiallyFilled" | "filled"
                 ) || status.order_id.is_empty()
                 {
+                    // A documented refusal, read as the engine's one reduce-only reason.
+                    if status.status == "wouldNotReducePosition" {
+                        return Err(VenueError::reduce_only_refused(status.status.as_str())
+                            .venue_code(status.status.as_str()));
+                    }
                     return Err(status_failure(
                         format!("Kraken placement rejected or incomplete: {}", status.status),
                         &status.status,
@@ -1134,6 +1163,20 @@ impl Kraken {
                         cx.placement_resolved(job.command);
                     }
                     let unknown = error.outcome == Some(Outcome::Unknown);
+                    // Managed transport failures emit through the engine hook; only a
+                    // native response belongs to this emitter on the managed lane.
+                    if unknown
+                        && (!job.telemetry_managed || job.telemetry_native_response)
+                        && let Some(request) = job.telemetry_request
+                    {
+                        let event = crate::unknown_outcome::native(
+                            job.command,
+                            request,
+                            job.telemetry_status,
+                            &job.ids,
+                        );
+                        cx.event(event.level, event.code, event.message, event.fields);
+                    }
                     fail_job(cx, &job, error);
                     if unknown {
                         // Admission preceded this uncertainty; never pump those

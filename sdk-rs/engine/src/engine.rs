@@ -333,6 +333,44 @@ pub enum Notice {
         command: CommandId,
         receipts: Vec<OrderIdentityReceipt>,
     },
+    /// A venue order that an algo order's trigger created (an OKX stop's
+    /// child), with every identity the venue gave that algo: its id and client
+    /// id. Sent with the child's fills, so a host can tie them to whoever placed
+    /// the algo even when no row for the child was ever stored (AGT-196).
+    /// Both are on `symbol`: venue ids can repeat across symbols. Native hosts
+    /// only: a page needs no claim, so WASM bundles carry none of it.
+    #[cfg(not(target_arch = "wasm32"))]
+    OrderTriggered {
+        symbol: String,
+        order_id: String,
+        by: Vec<String>,
+    },
+    /// A client-keyed venue's order and the venue's own id for it, sent with
+    /// its fills. Binance spot and portfolio margin key orders by the caller's
+    /// client id, which a later order may reuse; a fill's claim keys on the
+    /// native id so two orders sharing one client id never share a claim
+    /// (AGT-196). Native hosts only, like `OrderTriggered`.
+    /// `fill_id` is the fill's own `Fill::id`, so a host can tell apart two
+    /// orders' fills under one client id inside one batch of frames.
+    #[cfg(not(target_arch = "wasm32"))]
+    OrderNativeId {
+        symbol: String,
+        order_id: String,
+        native_id: String,
+        fill_id: Option<String>,
+    },
+    /// The venue acknowledged `command`'s order placed under the caller's
+    /// `client_order_id` with its own `native_id`. A reusable client id never
+    /// claims an order: the placing host claims this native id instead
+    /// (AGT-196). Sent by venues that key orders by client id, whose
+    /// completions carry the client id. Native hosts only.
+    #[cfg(not(target_arch = "wasm32"))]
+    PlacementNativeId {
+        command: CommandId,
+        symbol: String,
+        client_order_id: String,
+        native_id: String,
+    },
     /// Startup cannot complete without intervention (bad configuration or an
     /// account the venue refuses); hosts fail `start` with it.
     StartupFailed {
@@ -751,6 +789,9 @@ pub enum Command {
     CancelOrdersWithSymbols {
         command: CommandId,
         orders: Vec<CancelOrderRef>,
+        /// Set only by an algo naming orders it placed, so each symbol is proven: a venue
+        /// may cancel an id it holds no row for on that symbol. The wire never sets it (TEAL-23).
+        own_orders: bool,
     },
     /// Change an open order's price or amount.
     AmendOrder {
@@ -1940,6 +1981,10 @@ struct IoCore {
     websocket_write_issuer: u64,
     write_failure_text: Option<fn(&VenueError) -> String>,
     unknown_outcome_telemetry: Option<crate::UnknownOutcomeTelemetry>,
+    /// Journal-only Unknowns, published at drain unless their venue reported.
+    journal_unknowns: Vec<(CommandId, LogEvent)>,
+    /// Commands whose venue emitted `order.outcome_unknown`, pruned at drain.
+    venue_unknown_reports: Vec<CommandId>,
     command_failure_summary: fn(&VenueError) -> Option<String>,
     startup_causes: crate::startup_causes::Causes,
     startup_delivery: crate::startup_causes::Delivery,
@@ -2249,6 +2294,8 @@ impl Default for IoCore {
             websocket_write_issuer: 0,
             write_failure_text: None,
             unknown_outcome_telemetry: None,
+            journal_unknowns: Vec::new(),
+            venue_unknown_reports: Vec::new(),
             command_failure_summary: |_| None,
             #[cfg(feature = "address-nonce")]
             address_setup: Default::default(),
@@ -3254,6 +3301,93 @@ impl<P> Cx<'_, P> {
         self.core().command_progress(command, receipts)
     }
 
+    /// `Notice::PlacementNativeId`; nothing is sent when an identity is empty.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn placement_native_id(
+        &mut self,
+        command: CommandId,
+        symbol: &str,
+        client_order_id: &str,
+        native_id: &str,
+    ) {
+        if !symbol.is_empty() && !client_order_id.is_empty() && !native_id.is_empty() {
+            self.io
+                .core
+                .actions
+                .push(Action::Notice(Notice::PlacementNativeId {
+                    command,
+                    symbol: symbol.to_owned(),
+                    client_order_id: client_order_id.to_owned(),
+                    native_id: native_id.to_owned(),
+                }));
+        }
+    }
+
+    /// `Notice::OrderNativeId`: `order_id` (a client id) is the venue's order
+    /// `native_id`. Nothing is sent when they are equal or either is empty.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn order_native_id(
+        &mut self,
+        symbol: &str,
+        order_id: &str,
+        native_id: &str,
+        fill_id: Option<&str>,
+    ) {
+        if !symbol.is_empty()
+            && !order_id.is_empty()
+            && !native_id.is_empty()
+            && order_id != native_id
+        {
+            self.io
+                .core
+                .actions
+                .push(Action::Notice(Notice::OrderNativeId {
+                    symbol: symbol.to_owned(),
+                    order_id: order_id.to_owned(),
+                    native_id: native_id.to_owned(),
+                    fill_id: fill_id.map(str::to_owned),
+                }));
+        }
+    }
+
+    /// `Notice::OrderTriggered`; empty identities are dropped, and nothing is
+    /// sent when none remain. A no-op on WASM, which has no such notice.
+    #[cfg(target_arch = "wasm32")]
+    #[inline(always)]
+    pub fn order_triggered<'a>(
+        &mut self,
+        _symbol: &str,
+        _order_id: &str,
+        _by: impl IntoIterator<Item = &'a str>,
+    ) {
+    }
+
+    /// `Notice::OrderTriggered`; empty identities are dropped, and nothing is
+    /// sent when none remain.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn order_triggered<'a>(
+        &mut self,
+        symbol: &str,
+        order_id: &str,
+        by: impl IntoIterator<Item = &'a str>,
+    ) {
+        let by: Vec<String> = by
+            .into_iter()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .collect();
+        if !symbol.is_empty() && !order_id.is_empty() && !by.is_empty() {
+            self.io
+                .core
+                .actions
+                .push(Action::Notice(Notice::OrderTriggered {
+                    symbol: symbol.to_owned(),
+                    order_id: order_id.to_owned(),
+                    by,
+                }));
+        }
+    }
+
     #[inline]
     pub fn command_error(&mut self, command: CommandId, message: impl Into<String>) {
         self.core().command_error(command, message)
@@ -3837,6 +3971,18 @@ impl crate::engine::CoreCx<'_> {
         if code == log_code::AUTH_REJECTED {
             count_auth_failure(self.io.core, None);
         }
+        if code == unknown_outcome::OUTCOME_UNKNOWN
+            && let Some(command) =
+                unknown_outcome::reported_command(&fields).or_else(|| {
+                    match self.io.core.http_delivery.as_ref()?.context.owner() {
+                        crate::request_context::Owner::Command { id, .. } => Some(id),
+                        _ => None,
+                    }
+                })
+            && !self.io.core.venue_unknown_reports.contains(&command)
+        {
+            self.io.core.venue_unknown_reports.push(command);
+        }
         push_event(
             &mut self.io.core.actions,
             &mut self.io.core.health,
@@ -4062,16 +4208,25 @@ impl crate::engine::CoreCx<'_> {
             engine_unknown,
             self.io.core.unknown_outcome_telemetry,
         ) {
-            (Notice::CommandFailed { error, .. }, Some(source), Some(telemetry))
-                if error.outcome == Some(crate::Outcome::Unknown) =>
+            (Notice::CommandFailed { error, .. }, Some(source), telemetry)
+                if error.outcome == Some(crate::Outcome::Unknown)
+                    && (source.journal || telemetry.is_some()) =>
             {
-                Some(telemetry(&crate::EngineUnknownOutcome {
+                let facts = crate::EngineUnknownOutcome {
                     now: self.now,
                     command,
                     request: source.request,
                     status: source.status,
                     error,
-                }))
+                };
+                let event = telemetry.unwrap_or(unknown_outcome::closed_event)(&facts);
+                if source.journal {
+                    // The venue saw a definite terminal and may report it itself.
+                    self.io.core.journal_unknowns.push((command, event));
+                    None
+                } else {
+                    Some(event)
+                }
             }
             _ => None,
         };
@@ -4136,6 +4291,7 @@ struct PublicFeedWatch {
     serial: u64,
     seen_serial: u64,
     last_attempt: f64,
+    last_check: Option<f64>,
     deadline: Option<f64>,
     noticed: bool,
 }
@@ -4143,6 +4299,10 @@ impl PublicFeedWatch {
     const WAIT_MS: f64 = 20_000.;
     /// Longer than any public feed's backoff, so a feed retired on purpose stays quiet.
     const STILL_TRYING_MS: f64 = 17_000.;
+    /// A silence this long is a suspension. A failing feed's own events can be 45 s apart
+    /// (Kraken's public connect timeout; 30 s backoff caps) and a hidden tab's timers run once
+    /// a minute, so anything shorter mistook a real outage for a wake and re-armed forever.
+    const SUSPENDED_MS: f64 = 120_000.;
 
     fn attempted(&mut self, socket: SocketId) {
         self.attempts.insert(socket);
@@ -4161,10 +4321,20 @@ impl PublicFeedWatch {
         if !now.is_finite() {
             return false;
         }
+        // A silence longer than any failing feed's own event spacing means the engine was
+        // suspended (a sleeping laptop): the feed has had no time to recover.
+        let suspended = self
+            .last_check
+            .is_some_and(|last| now - last > Self::SUSPENDED_MS);
+        self.last_check = Some(now);
+        if suspended && self.deadline.is_some() {
+            self.deadline = Some(now + Self::WAIT_MS);
+        }
         if self.serial != self.seen_serial {
             self.seen_serial = self.serial;
             self.last_attempt = now;
-            if self.deadline.is_none() && !self.noticed {
+            // Attempts made outside `handle` reach here late; one that already opened arms nothing.
+            if self.deadline.is_none() && !self.noticed && !self.attempts.is_empty() {
                 self.deadline = Some(now + Self::WAIT_MS);
             }
         }
@@ -4174,6 +4344,101 @@ impl PublicFeedWatch {
         self.deadline = None;
         self.noticed = !self.attempts.is_empty() || now - self.last_attempt < Self::STILL_TRYING_MS;
         self.noticed
+    }
+}
+
+#[cfg(test)]
+mod public_feed_watch_tests {
+    use super::{PublicFeedWatch, SocketId};
+
+    /// TEALSTREET-NEXT-ECW: `handle_command` and `start` open sockets without `is_due`,
+    /// so the first `is_due` can follow that socket's own open. A later connect must
+    /// still get the full wait rather than the remainder of that stale deadline.
+    #[test]
+    fn a_connect_that_opened_before_the_first_check_arms_no_deadline() {
+        let mut watch = PublicFeedWatch::default();
+        watch.attempted(SocketId(1));
+        watch.opened(SocketId(1));
+        assert!(!watch.is_due(300.));
+        watch.attempted(SocketId(2));
+        assert!(!watch.is_due(19000.));
+        assert!(
+            !watch.is_due(20500.),
+            "socket 2 had been connecting for 1.5 s"
+        );
+        assert!(!watch.is_due(38900.));
+        assert!(
+            watch.is_due(39000.),
+            "socket 2 never opened in the full wait"
+        );
+    }
+
+    #[test]
+    fn a_connect_that_never_opens_is_noticed_once_after_the_wait() {
+        let mut watch = PublicFeedWatch::default();
+        watch.attempted(SocketId(1));
+        assert!(!watch.is_due(0.));
+        assert!(!watch.is_due(19900.));
+        assert!(watch.is_due(20000.));
+        watch.attempted(SocketId(1));
+        assert!(!watch.is_due(45000.), "one notice per outage");
+        watch.opened(SocketId(1));
+        watch.attempted(SocketId(1));
+        assert!(!watch.is_due(50000.));
+        assert!(
+            watch.is_due(70000.),
+            "a fresh outage after recovery is noticed again"
+        );
+    }
+
+    /// TEALSTREET-NEXT-ECK/EDX: a laptop asleep past the wait woke and noticed the feed in
+    /// the same second, before its reconnect had run. A silence longer than the wait means
+    /// the engine was not running, so the feed gets the full wait after it resumes.
+    #[test]
+    fn a_wait_that_elapsed_while_the_engine_was_suspended_starts_again() {
+        let mut watch = PublicFeedWatch::default();
+        watch.attempted(SocketId(1));
+        assert!(!watch.is_due(0.));
+        assert!(!watch.is_due(8_000.));
+        let woke = 8_000. + 8. * 3_600_000.;
+        assert!(!watch.is_due(woke), "the wait ran out while suspended");
+        assert!(!watch.is_due(woke + 19_900.));
+        assert!(
+            watch.is_due(woke + 20_000.),
+            "still failing a full wait after waking"
+        );
+
+        let mut recovered = PublicFeedWatch::default();
+        recovered.attempted(SocketId(1));
+        assert!(!recovered.is_due(0.));
+        assert!(!recovered.is_due(woke));
+        recovered.opened(SocketId(1));
+        assert!(
+            !recovered.is_due(woke + 20_000.),
+            "reconnected after waking"
+        );
+    }
+
+    /// A blackholed feed's only events are its own timers. Review of #3922: when they are
+    /// further apart than the wait (Kraken's 45 s public connect timeout, a 22.5-30 s capped
+    /// backoff, a hidden tab's once-a-minute timers) each one looked like a wake.
+    #[test]
+    fn a_feed_whose_own_events_are_slower_than_the_wait_is_still_noticed() {
+        for spacing in [45_000., 25_000., 60_000.] {
+            let mut watch = PublicFeedWatch::default();
+            let mut now = 0.;
+            let mut noticed = false;
+            for socket in 1..=10 {
+                watch.attempted(SocketId(socket));
+                noticed |= watch.is_due(now);
+                now += spacing;
+                noticed |= watch.is_due(now);
+                now += 10.;
+                watch.closed(SocketId(socket));
+                noticed |= watch.is_due(now);
+            }
+            assert!(noticed, "events {spacing} ms apart were never noticed");
+        }
     }
 }
 
@@ -4546,6 +4811,12 @@ pub trait Venue {
     fn guard_order_mutations(&self) -> bool {
         false
     }
+    /// `on_command` answers `CancelOrdersWithSymbols`, planning or refusing it. A
+    /// venue that would drop it unanswered gets it refused before it takes a lock:
+    /// a dropped one held the order lock, blocking cancel-all until restart (#3850).
+    fn answers_cancel_with_symbols(&self) -> bool {
+        self.capabilities().cancel_with_symbols
+    }
     /// `guard_order_mutations` for one command, for a venue that serializes only
     /// the mutations whose own steps (such as a cancel-then-replace) must not overlap.
     fn guards_order_mutation(&self, _store: &Store, _command: &Command) -> bool {
@@ -4598,6 +4869,21 @@ pub trait Venue {
     /// a position, so such a close passes the uncertain-placement fence.
     fn enforces_reduce_only(&self, _store: &Store, _symbol: &str) -> bool {
         false
+    }
+
+    /// The venue's name in refusals the engine words for it ("below Bybit's minimum").
+    fn display_name(&self) -> Option<&str> {
+        None
+    }
+
+    /// The smallest order on `market`, in this venue's order-amount units. The
+    /// engine refuses a placement or amend whose rounded size is below it.
+    fn order_minimum(
+        &self,
+        market: &crate::model::Market,
+        _kind: crate::model::OrderType,
+    ) -> crate::order_minimum::OrderMinimum {
+        crate::order_minimum::OrderMinimum::of_market(market)
     }
 
     /// What this venue answers beyond the common commands; the engine gates
@@ -6068,21 +6354,22 @@ impl<V: Venue> Engine<V> {
         let delivery = request
             .and_then(|request| self.io.core.managed_http.get(&request))
             .map(|managed| managed.delivery());
-        let released_unknown = (V::unknown_outcome_telemetry().is_some()
-            && matches!(event, Event::HttpFailed { .. }))
-        .then_some(delivery.as_ref())
-        .flatten()
-        .filter(|delivery| {
-            delivery.context.operation() == crate::request_context::Operation::Mutation
-                && request.is_some_and(|request| {
-                    self.io
-                        .core
-                        .managed_http
-                        .get(&request)
-                        .is_some_and(|managed| managed.released_delivery(delivery))
-                })
-        })
-        .is_some();
+        // Recorded with or without a venue hook: it is the engine-owned
+        // source, and only its publication needs the hook.
+        let released_unknown = matches!(event, Event::HttpFailed { .. })
+            .then_some(delivery.as_ref())
+            .flatten()
+            .filter(|delivery| {
+                delivery.context.operation() == crate::request_context::Operation::Mutation
+                    && request.is_some_and(|request| {
+                        self.io
+                            .core
+                            .managed_http
+                            .get(&request)
+                            .is_some_and(|managed| managed.released_delivery(delivery))
+                    })
+            })
+            .is_some();
         if let Event::HttpFailed { error, .. } = &event
             && let Some(delivery) = delivery.as_ref()
             && delivery.context.operation() == crate::request_context::Operation::Mutation
@@ -6478,6 +6765,16 @@ impl<V: Venue> Engine<V> {
             {
                 cx.refuse_before_entry(command, UNSUPPORTED_VENUE_ACTION);
             }
+            Event::Command(Command::CancelOrdersWithSymbols { command, .. })
+                if !self.venue.answers_cancel_with_symbols() =>
+            {
+                cx.refuse_before_entry(
+                    command,
+                    VenueError::new("symbol-routed cancellation is unsupported by this venue")
+                        .kind(ErrorKind::Unsupported)
+                        .outcome(crate::Outcome::NotSent),
+                );
+            }
             Event::Command(Command::AmendOrderWithSymbol { command, .. })
                 if !self.venue.capabilities().amend_with_symbol =>
             {
@@ -6533,6 +6830,53 @@ impl<V: Venue> Engine<V> {
                         VenueError::new(crate::model::REDUCE_ONLY_LEGS_REFUSAL)
                             .outcome(crate::Outcome::NotSent),
                     );
+                    return;
+                }
+                let minimum =
+                    |market: &crate::model::Market, kind| self.venue.order_minimum(market, kind);
+                let below_minimum = match &command {
+                    Command::PlaceOrders { command, orders } => {
+                        crate::order_minimum::placement_refusal(
+                            cx.store,
+                            orders,
+                            minimum,
+                            self.venue.display_name(),
+                        )
+                        .map(|reason| (*command, reason))
+                    }
+                    Command::AmendOrder {
+                        command,
+                        id,
+                        amount,
+                        ..
+                    } => crate::order_minimum::amend_refusal(
+                        cx.store,
+                        id,
+                        None,
+                        *amount,
+                        minimum,
+                        self.venue.display_name(),
+                    )
+                    .map(|reason| (*command, reason)),
+                    Command::AmendOrderWithSymbol {
+                        command,
+                        id,
+                        symbol,
+                        amount,
+                        ..
+                    } => crate::order_minimum::amend_refusal(
+                        cx.store,
+                        id,
+                        Some(symbol),
+                        *amount,
+                        minimum,
+                        self.venue.display_name(),
+                    )
+                    .map(|reason| (*command, reason)),
+                    _ => None,
+                };
+                if let Some((command, reason)) = below_minimum {
+                    cx.refuse_before_entry(command, crate::order_minimum::refused(reason));
                     return;
                 }
                 #[cfg(feature = "order-locks")]
@@ -6592,7 +6936,11 @@ impl<V: Venue> Engine<V> {
                                     cx.io.core.fence_hold.as_deref(),
                                 )
                             }
-                            _ => "Order amendment or cancellation is already in flight".into(),
+                            // Refused before entry, so nothing went out (EKT).
+                            _ => VenueError::new(
+                                "Order amendment or cancellation is already in flight",
+                            )
+                            .outcome(crate::Outcome::NotSent),
                         };
                         let (crate::order_locks::Refusal::Conflict(id)
                         | crate::order_locks::Refusal::Capacity(id)
@@ -7953,7 +8301,21 @@ impl<V: Venue> Engine<V> {
             self.arm_socket_continuations(self.io.core.dispatch_now);
             self.io.assert_actions_safe();
         }
+        self.flush_journal_unknowns();
         self.io.core.actions.drain(..)
+    }
+
+    /// Publish each journal-only Unknown its venue did not report, exactly once.
+    fn flush_journal_unknowns(&mut self) {
+        let core = &mut self.io.core;
+        for (command, event) in std::mem::take(&mut core.journal_unknowns) {
+            if !core.venue_unknown_reports.contains(&command) {
+                push_event(&mut core.actions, &mut core.health, core.min_level, event);
+            }
+        }
+        let contexts = &core.request_contexts;
+        core.venue_unknown_reports
+            .retain(|command| contexts.owns_command(*command));
     }
 
     pub fn has_actions(&self) -> bool {
@@ -9028,6 +9390,9 @@ mod streaming_tests {
     }
 
     impl Venue for StreamVenue {
+        fn answers_cancel_with_symbols(&self) -> bool {
+            true
+        }
         fn guard_pending_placements(&self) -> bool {
             self.scoped
         }
@@ -9247,6 +9612,7 @@ mod streaming_tests {
                         id: "x".into(),
                         symbol: symbol.into(),
                     }],
+                    own_orders: false,
                 }),
             );
         }

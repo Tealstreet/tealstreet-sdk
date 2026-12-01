@@ -298,6 +298,9 @@ mod serial_call_auth {
     }
     impl Venue for Probe {
         type Pending = Pending;
+        fn answers_cancel_with_symbols(&self) -> bool {
+            true
+        }
         fn guard_order_mutations(&self) -> bool {
             true
         }
@@ -799,6 +802,7 @@ mod serial_call_auth {
             Command::CancelOrdersWithSymbols {
                 command: 7,
                 orders: vec![],
+                own_orders: false,
             },
             None,
         )
@@ -871,6 +875,7 @@ mod serial_call_auth {
             Command::CancelOrdersWithSymbols {
                 command: 8,
                 orders: vec![],
+                own_orders: false,
             },
             None,
         )
@@ -1077,6 +1082,7 @@ mod serial_call_auth {
             Command::CancelOrdersWithSymbols {
                 command: 8,
                 orders: vec![],
+                own_orders: false,
             },
             None,
         )
