@@ -5,6 +5,7 @@ use safe_cex_engine::{
     Action, Command, Engine, Event, HttpRequest, Notice, Query, Response, TimerId,
 };
 mod support;
+use safe_cex_engine::log::code;
 use safe_cex_venue_asterdex::{AsterDex, sign::Version};
 use serde_json::{Value, json};
 use support::Options;
@@ -15,6 +16,7 @@ struct Harness {
     requests: Vec<HttpRequest>,
     timers: Vec<(TimerId, f64)>,
     done: Vec<(u32, Result<String, String>)>,
+    events: Vec<(&'static str, String)>,
 }
 
 impl Harness {
@@ -42,6 +44,7 @@ impl Harness {
             requests: Vec::new(),
             timers: Vec::new(),
             done: Vec::new(),
+            events: Vec::new(),
         }
     }
     fn collect(&mut self) {
@@ -55,6 +58,9 @@ impl Harness {
                 }
                 Action::Notice(Notice::CommandFailed { command, error }) => {
                     self.done.push((command, Err(error.legacy_text())))
+                }
+                Action::Notice(Notice::Event(event)) => {
+                    self.events.push((event.code, event.message))
                 }
                 _ => {}
             }
@@ -907,6 +913,113 @@ fn refusal(query: Query, endpoint: &str, rows: Vec<Value>) -> String {
     h.result(1).expect_err("a refused row fails the read")
 }
 
+// TEALSTREET-NEXT-EMD: one LIQUIDATION row refused the whole allOrders page,
+// so that account's order history stopped being collected.
+#[test]
+fn a_liquidation_row_reads_as_a_filled_limit_and_keeps_its_page() {
+    let good = order_row(1, 1_699_000_000_000);
+    let liquidation = edited(order_row(2, 1_699_000_001_000), |r| {
+        r.insert("type".into(), json!("LIQUIDATION"));
+        r.insert("origType".into(), json!("LIQUIDATION"));
+        r.insert("status".into(), json!("FILLED"));
+        r.insert(
+            "clientOrderId".into(),
+            json!("autoclose-1596107620040000020"),
+        );
+        r.insert("side".into(), json!("SELL"));
+        r.insert("timeInForce".into(), json!("IOC"));
+        r.insert("avgPrice".into(), json!("0.03400"));
+        r.insert("executedQty".into(), json!("253"));
+    });
+    let typed_only = edited(order_row(3, 1_699_000_002_000), |r| {
+        r.insert("type".into(), json!("LIQUIDATION"));
+        r.remove("origType");
+    });
+    let mut h = Harness::new();
+    h.query(1, order_history());
+    let request = h.take("/allOrders");
+    h.reply(
+        request,
+        200,
+        &json!([good, liquidation, typed_only]).to_string(),
+    );
+    let rows = h.result(1).expect("a liquidation row is a known order");
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1]["id"], "2");
+    assert_eq!(rows[1]["type"], "limit");
+    assert_eq!(rows[1]["status"], "closed");
+    assert_eq!(rows[1]["side"], "sell");
+    assert_eq!(rows[1]["filled"], 253.0);
+    assert_eq!(rows[0]["type"], "limit");
+    assert!(!h.events.iter().any(|(code, _)| *code == code::ROW_SKIPPED));
+}
+
+#[test]
+fn an_order_type_newer_than_the_parser_is_skipped_with_one_warning() {
+    let good = order_row(1, 1_699_000_000_000);
+    let unknown = |id| {
+        edited(order_row(id, 1_699_000_000_000 + id * 1000), |r| {
+            r.insert("type".into(), json!("AUTO_CLOSE"));
+            r.insert("origType".into(), json!("AUTO_CLOSE"));
+        })
+    };
+    let mut h = Harness::new();
+    h.query(1, order_history());
+    let request = h.take("/allOrders");
+    h.reply(
+        request,
+        200,
+        &json!([good, unknown(2), unknown(3)]).to_string(),
+    );
+    let rows = h
+        .result(1)
+        .expect("an unknown type does not refuse the page");
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["id"], "1");
+    let skipped: Vec<_> = h
+        .events
+        .iter()
+        .filter(|(code, _)| *code == code::ROW_SKIPPED)
+        .map(|(_, message)| message.as_str())
+        .collect();
+    assert_eq!(
+        skipped,
+        ["Aster skipped 2 order history rows of unknown type AUTO_CLOSE"]
+    );
+}
+
+#[test]
+fn a_skipped_row_still_counts_toward_a_full_order_window() {
+    let mut h = Harness::v3();
+    let from = 1_699_000_000_000.0;
+    h.query(
+        1,
+        Query::OrderHistory {
+            symbol: None,
+            from_ms: Some(from),
+            to_ms: Some(from + 7.0 * 86_400_000.0),
+            limit: None,
+        },
+    );
+    let request = h.take("/allOrders");
+    let mut rows: Vec<Value> = (0..999)
+        .map(|i| order_row(465_900_000 + i, 1_699_000_000_000 + i * 600))
+        .collect();
+    rows.push(edited(order_row(1, 1_699_000_000_000), |r| {
+        r.insert("type".into(), json!("AUTO_CLOSE"));
+        r.insert("origType".into(), json!("AUTO_CLOSE"));
+    }));
+    h.reply(request, 200, &Value::from(rows).to_string());
+    let rows = h.result(1).expect("a full page is a partial success");
+    assert_eq!(rows.as_array().unwrap().len(), 999);
+    assert!(
+        h.events
+            .iter()
+            .any(|(code, _)| *code == code::HISTORY_INCOMPLETE)
+    );
+}
+
 fn edited(mut row: Value, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Value {
     edit(row.as_object_mut().unwrap());
     row
@@ -923,13 +1036,6 @@ fn a_refused_history_row_names_its_axis_and_closed_cause_without_row_values() {
                 r.insert("status".into(), json!("NEW_ADL"));
             }),
             "Malformed Aster order history response: unknown status NEW_ADL",
-        ),
-        (
-            edited(good.clone(), |r| {
-                r.insert("type".into(), json!("LIQUIDATION"));
-                r.insert("origType".into(), json!("LIQUIDATION"));
-            }),
-            "Malformed Aster order history response: unknown type LIQUIDATION",
         ),
         (
             edited(good.clone(), |r| {

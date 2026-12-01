@@ -55,8 +55,15 @@ authenticates the private socket. A generic WS HMAC login remains refused.
 
 A history row the parser refuses fails the whole read as `Malformed Aster
 <axis> history response: <cause>`. The cause is closed: a field name and its
-JSON kind, an unmapped `type`/`status` venue code, or the bounded-fills rule the
+JSON kind, an unmapped `status` venue code, or the bounded-fills rule the
 row broke. Row values never enter it (Sentry TEALSTREET-NEXT-EDM).
+
+Order history reads a `LIQUIDATION` row (Aster's forced close, a limit IOC at
+the bankruptcy price) as a `limit` order, as Binance and Lighter do. A well-formed
+order row of any other unmapped `type` is left out with one `ROW_SKIPPED` warning
+per page naming the first such code, and still counts toward the full-page
+`PageFull` check. Unknown statuses, missing fields and bad decimals still refuse
+the read (Sentry TEALSTREET-NEXT-EMD).
 
 A V3 LIMIT amend is one native `PUT /fapi/v3/order` (symbol, orderId, side, the
 order's whole quantity and price). Aster documents that a modify failing
