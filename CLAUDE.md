@@ -78,6 +78,11 @@ A refused Bitget Classic `modify-order` falls back to cancel-then-place only on 
 `live` limit) over a fill the store already holds; every other refusal leaves the order untouched. Every limit amend first checks
 the published `buy/sellLimitPriceRatio` band (TEAL-31). See `sdk-rs/venues/bitget/README.md`.
 
+Phemex moves a plain limit's price with one native `/g-orders/replace`, which keeps the order id;
+the command reports that id, so a DELEGATED receipt settles applied, not Unknown (TEAL-212). Its
+private frame reports the replaced version as `ReplaceToCanceled`/Canceled before the same id
+`ReAdded`: that row never ends the order (`OrderRow::replaced_out`). Taken as terminal, it hid live orders.
+
 MEXC has no regular-limit modify. A limit amend that would cancel first reads the live band
 (`maxBidPrice`/`minAskPrice` from the contract ticker) and refuses `NotSent` past it or when it
 cannot be read; computing it from cached quotes failed live (TEAL-29).
@@ -169,6 +174,10 @@ diagnostics. They add no pagination, retry or write authority.
 Cancelling an unfilled single-lot BingX bracket entry also cancels its linked TP/SL legs
 (TEAL-179), as on OKX; a partly filled entry keeps them. Link and failure rules:
 `sdk-rs/venues/bingx/README.md` "Entry-cancel TP/SL cascade".
+
+Cancelling an unfilled single-lot WOO bracket entry also cancels its linked positional
+TP/SL (TEAL-182), unless a position on that side is open; a partly filled entry keeps it.
+Link and failure rules: `sdk-rs/venues/woo/README.md` "Entry-cancel TP/SL cascade".
 
 BingX sent cancel/amend invalid-input diagnostics carry only closed request shape;
 its bounds and replacement-provenance semantics live in `sdk-rs/venues/bingx/README.md`.

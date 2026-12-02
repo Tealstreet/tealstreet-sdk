@@ -310,9 +310,29 @@ fn explicit_false_margin_mode_retains_placement_and_amendment() {
             amount: Some(0.02),
         }),
     );
-    let body: Value = serde_json::from_str(write(&mut e).body.as_deref().unwrap()).unwrap();
+    let r = write(&mut e);
+    let body: Value = serde_json::from_str(r.body.as_deref().unwrap()).unwrap();
     assert_eq!(body["action"]["type"], "modify2");
     assert_eq!(body["action"]["order"]["s"], "0.02");
+    ack(
+        &mut e,
+        &r,
+        200,
+        r#"{"status":"ok","confirm":"executed","code":0,"data":{"type":"Modify2","data":{"statuses":["success"]}}}"#,
+    );
+    // TEAL-215: a DELEGATED receipt settles applied only on the amended order's id.
+    let observed = e.drain_plain().collect::<Vec<_>>();
+    let results: Vec<_> = observed
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::CommandDone {
+                command: 706,
+                result,
+            }) => Some(result.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, [r#"["99"]"#], "{observed:?}");
 }
 #[test]
 fn every_order_without_a_caller_id_gets_a_distinct_native_cloid() {

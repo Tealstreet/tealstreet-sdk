@@ -707,7 +707,8 @@ fn quantity_amend_keeps_id_and_requires_matching_acknowledgement() {
     h.reply(
         r#"{"code":0,"data":{"orderId":"9223372036854775806","symbol":"BTC-USDT","quantity":"2"}}"#,
     );
-    assert!(h.done[0].is_ok());
+    // TEAL-215: a DELEGATED receipt settles applied only on the amended order's id.
+    assert_eq!(h.done[0].as_ref().unwrap(), r#"["9223372036854775806"]"#);
     assert_eq!(h.engine.store().orders()[0].amount, 1.0);
     let mut h = Harness::new(Some((order(), "LIMIT")));
     h.command(Command::AmendOrder {
