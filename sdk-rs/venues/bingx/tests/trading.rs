@@ -621,6 +621,44 @@ fn brackets_have_no_client_id_and_use_opposite_side() {
     assert_eq!(h.done[0].as_ref().unwrap(), "[\"1\",\"2\",\"3\"]");
 }
 #[test]
+fn close_market_order_reduces_the_held_position_in_either_mode() {
+    // `close` only reduces (engine `order_minimum::closing`); a hedged close sent
+    // as LONG opens a second position and BingX answers 101204 for its margin.
+    for (hedged, side, native) in [
+        (true, OrderSide::Sell, "LONG"),
+        (true, OrderSide::Buy, "SHORT"),
+        (false, OrderSide::Sell, "BOTH"),
+    ] {
+        let mut h = Harness::new(None);
+        h.engine.store_mut().set_hedged(hedged);
+        let mut held = position();
+        held.side = if side == OrderSide::Sell {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        h.engine.store_mut().set_positions(vec![held]);
+        h.place(vec![PlaceOrderOpts {
+            kind: OrderType::Market,
+            side,
+            amount: 2.0,
+            price: None,
+            close: Some(true),
+            ..opts()
+        }]);
+        let body: serde_json::Value = serde_json::from_str(h.body()).expect("payload");
+        assert_eq!(body["type"], "MARKET", "{hedged}");
+        assert_eq!(body["positionSide"], native, "{hedged} {side:?}");
+        assert_eq!(body["quantity"], 2.0);
+        assert!(body.get("closePosition").is_none());
+        if hedged {
+            assert!(body.get("reduceOnly").is_none(), "{body}");
+        } else {
+            assert_eq!(body["reduceOnly"], true, "{body}");
+        }
+    }
+}
+#[test]
 fn full_position_stop_has_reconciled_quantity_and_close_flag_without_reduce_only() {
     let mut h = Harness::new(None);
     h.engine.store_mut().set_positions(vec![position()]);

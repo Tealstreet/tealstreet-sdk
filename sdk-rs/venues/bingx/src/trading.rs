@@ -1485,7 +1485,9 @@ impl Trading {
         }
         let stop = matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit);
         let full = stop && (o.close == Some(true) || amount == 0.0);
-        let closing = stop || o.kind == OrderType::TrailingStopLoss || o.reduce_only == Some(true);
+        // `close` only reduces, as the engine reads it; a hedged one must name the held side.
+        let reducing = o.reduce_only == Some(true) || o.close == Some(true);
+        let closing = stop || o.kind == OrderType::TrailingStopLoss || reducing;
         let pside = position_side(cx.store.hedged(), o.side, closing);
         let opposite = if o.side == OrderSide::Sell {
             PositionSide::Long
@@ -1578,7 +1580,7 @@ impl Trading {
         }
         if full {
             params = params.str("closePosition", "true");
-        } else if !cx.store.hedged() && (kind == "TRIGGER_MARKET" || o.reduce_only == Some(true)) {
+        } else if !cx.store.hedged() && (kind == "TRIGGER_MARKET" || reducing) {
             params = params.boolean("reduceOnly", true);
         }
         let size = if full {
