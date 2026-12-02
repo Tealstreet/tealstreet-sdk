@@ -55,6 +55,8 @@ test('command owner fence follows native ownership without timing attribution, i
   }
 });
 
+// No command is pending here. Timeout evidence (#4023) asks the owner only while a timed
+// command is pending; hostcommandtimeout.test.mjs pins that an untimed one asks nothing.
 test('unguarded HTTP retains its existing path without an extra native owner query', async () => {
   const r = rig(() => ({ bind: () => ({ ready: () => true, dispatch: () => Promise.resolve({ status: 200, body: new Uint8Array() }) }) }));
   r.host.engine.httpCommandOwner = () => { assert.fail('unnecessary owner query'); };
