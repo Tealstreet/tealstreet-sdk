@@ -726,7 +726,9 @@ impl Lighter {
         if let Some(timer) = self.trading.proof_timer.take() {
             cx.clear_timer(timer);
         }
-        if outcome.is_err() || deferred_census {
+        if deferred_census {
+            self.refresh_orders_after_write(cx);
+        } else if outcome.is_err() {
             self.refresh_orders(cx);
         }
         let job = self.trading.active.as_mut().unwrap();

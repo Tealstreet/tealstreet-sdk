@@ -1053,6 +1053,12 @@ impl Lighter {
         self.account.orders_again |= self.account.orders_inflight && !cx.reconcile_reask();
         self.refresh_orders(cx);
     }
+    /// A census that must read the state after a write: one already in flight may
+    /// predate it, so another follows once that settles, answered or failed.
+    pub(crate) fn refresh_orders_after_write(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.orders_again |= self.account.orders_inflight;
+        self.refresh_orders(cx);
+    }
     fn orders_settled(&mut self, cx: &mut Cx<'_, Pending>) {
         self.account.orders_inflight = false;
         if std::mem::take(&mut self.account.orders_again) {

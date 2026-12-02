@@ -118,7 +118,9 @@ since planning predates; without one the row moves only if its fill is unchanged
 since planning. A fill the store has not yet seen when the proof arrives cannot be
 counted (the tx read-back carries no fill), so the total is short by it while
 remaining (the size the modify left) is exact; the edit's own frame, stamped at the
-tx, and the census the proof asks both carry the venue's total. A plain modify asks
+tx, and the census the proof asks both carry the venue's total. A census already
+in flight when the proof concludes predates the move, so the proof's own follows
+once it settles, answered or failed. A plain modify asks
 its order census once the proof concludes, not
 at the ACK: a census answered before the tx read-back cannot be ordered against it
 and would block the move. The census asked after it is assumed to read the state
