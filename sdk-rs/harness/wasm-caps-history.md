@@ -2713,3 +2713,17 @@ family keeps its cap.
 | --- | ---: | ---: | ---: |
 | bingx | 2421637 | 2403328 | 2432000 |
 | combined | 18383721 | 18369536 | 18394112 |
+
+## 2026-12-02 — #3964 carried onto #3953 raises the combined cap
+
+At #3964 head `b28e69bf` (#3953 `b6705f99` merged in at `3a3738b6`), Rust SDK run
+46773608512 fails `combined consumers` (job 143094342772) and `replay combined
+consumers` (job 143094342831) with `combined wasm 18427386 exceeds 18402304 bytes`;
+`required coverage` fails only because of them, and the bingx and okx family jobs
+pass. The growth is the TEAL-179 BingX cascade on top of #3953's OKX cascade, whose
+own raise set 18402304. Rule 17 gives ceil((18427386 + 10 KiB) / 1 KiB) KiB =
+18438144. To be re-checked against the baseline once #3974 and #3953 land.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18427386 | 18402304 | 18438144 |
