@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
+import { EngineHost, ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import { BaseExchange } from '../../exchanges/base';
 import { PAGE_MARKETS_MISSING, RustEngineExchange, setWasmEngineLoader } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
@@ -102,6 +102,62 @@ describe('RustEngineExchange command reports', () => {
     ],
   ])('reports %s, a timeout refusal with no command, untagged', (_name, message) => {
     rust(undefined).reportCommandError(timeout(message));
+    expect(reportedTags()).not.toHaveProperty('transient_read_op');
+    expect(exchangeErrorLogged()).toBe(true);
+  });
+});
+
+// Sentry TEALSTREET-NEXT-EQV/EQZ: the page engine's host rejects a read whose request was never
+// answered with its closed transport text. It must classify like the worker path, so a listed read
+// is tagged for the sink's EGZ policy while an order or cancel keeps its untagged error report.
+describe('RustEngineExchange page-engine transport failures', () => {
+  const pageEngine = (message: string) => {
+    const engine = {
+      // The engine's CommandFailed wire shape: legacy text plus an untyped VenueError detail.
+      command: (json: string) =>
+        JSON.stringify([{ op: 'done', command: JSON.parse(json).command, error: message, detail: { message } }]),
+    };
+    const host = new EngineHost(
+      engine as never,
+      { now: () => 0, setTimeout: () => 0, clearTimeout: () => {} } as never,
+      {},
+      { commandTimeoutMs: 1_000 },
+    );
+    setWasmEngineLoader(() => new Promise(() => {}));
+    const value = new RustEngineExchange('okx', { key: '', secret: '', publicDataOnly: true }, new FrameStore());
+    exchanges.push(value);
+    Object.assign(value as unknown as Record<string, unknown>, {
+      capabilityRecord: JSON.parse(engineCapabilities('okx')),
+      host: { command: (command: unknown) => host.command(command as never), dispose: () => {}, flush: () => {} },
+    });
+    return value as unknown as { command: (command: { op: string }) => Promise<unknown> };
+  };
+
+  it.each([
+    ['HTTP transport request failed (cause: disconnect)', 'network'],
+    ['HTTP transport request failed (cause: direct-fetch)', 'network'],
+    ['Request timed out', 'timeout'],
+  ])('tags a candle read failing with %s as a transient read', async (message, kind) => {
+    await expect(pageEngine(message).command({ op: 'fetchCandles' })).rejects.toMatchObject({ message, kind });
+    expect(reportedTags()).toMatchObject({ transient_read_op: 'fetchCandles', error_kind: kind });
+    expect(exchangeErrorLogged()).toBe(false);
+  });
+
+  it.each(['placeOrders', 'cancelOrders'])('reports a %s transport failure untagged, at error level', async (op) => {
+    const message = 'HTTP transport request failed (cause: disconnect)';
+    const error = await pageEngine(message)
+      .command({ op })
+      .catch((reason: unknown) => reason);
+    expect(error).toMatchObject({ message, command: op });
+    expect(error).not.toHaveProperty('kind');
+    expect(reportedTags()).not.toHaveProperty('transient_read_op');
+    expect(reportedTags()).not.toHaveProperty('error_kind');
+    expect(exchangeErrorLogged()).toBe(true);
+  });
+
+  it('reports an answered candle read failure untagged, at error level', async () => {
+    const message = 'HTTP transport request failed (cause: response-decode)';
+    await expect(pageEngine(message).command({ op: 'fetchCandles' })).rejects.toThrow(message);
     expect(reportedTags()).not.toHaveProperty('transient_read_op');
     expect(exchangeErrorLogged()).toBe(true);
   });
