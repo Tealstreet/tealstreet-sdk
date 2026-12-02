@@ -62,6 +62,12 @@ fn auth_refusal(reply: AuthReply, frame: &str) -> VenueError {
         }) => {
             "invalid signature"
         }
+        _ if serde_json::from_str::<AuthMessage>(frame).is_ok_and(|reply| {
+            matches!(reply.message, Some(AuthValue::Text(message)) if message == "timestamp invalid")
+        }) =>
+        {
+            "timestamp rejected (check this device's clock)"
+        }
         _ => "unclassified auth refusal",
     };
     let mut message = "WOO X private websocket authentication failed".to_owned();
