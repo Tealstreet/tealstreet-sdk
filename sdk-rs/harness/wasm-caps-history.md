@@ -2750,3 +2750,19 @@ against #3974's 18373632 baseline if that lands first.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18391254 | 18369536 | 18402304 |
+
+## 2026-12-02 — #3994 raises the WOO family and combined caps
+
+At #3994 head `d724c841` (master `4ac77af6` merged in), Rust SDK run 46793578289 fails
+`wasm family (woo)` (job 143162566809) and `replay measurement (woo)` (job 143162567840)
+with `venue wasm 3033281 exceeds 3005440 bytes`, and `combined consumers` (job
+143162566761) and `replay combined consumers` (job 143162566811) with `combined wasm
+18427489 exceeds 18402304 bytes`. The growth is the TEAL-182 WOO entry-cancel TP/SL
+cascade only: against master `4ac77af6` (run 46793377692) the woo family grows from
+2994726 B (+38555 B) and combined from 18395187 B (job 143161953734, +32302 B). This
+rule-17 raise applies `nextWasmCap` to those logged sizes; every other family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| woo | 3033281 | 3005440 | 3044352 |
+| combined | 18427489 | 18402304 | 18438144 |
