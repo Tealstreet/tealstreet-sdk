@@ -453,6 +453,13 @@ impl Cryptocom {
         }
         self.reconcile(cx);
     }
+    /// A row written outside the stream (a proven amend) counts as the newest write.
+    pub(crate) fn order_written(&mut self, id: &str) {
+        self.account.revision += 1;
+        self.account
+            .order_versions
+            .insert(id.to_owned(), self.account.revision);
+    }
     pub(crate) fn reconcile(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.account.busy {
             return;
@@ -1037,11 +1044,20 @@ impl Cryptocom {
                         self.account.advanced_orders.insert(id(row.order_id));
                     }
                     let order = row.order(cx.now, cx.store.order(&id(row.order_id)));
-                    if cx
+                    if let Some(stored) = cx
                         .store
                         .order(&order.id)
-                        .is_some_and(|o| o.last_update > order.last_update)
+                        .filter(|o| o.last_update > order.last_update)
                     {
+                        // Older than the stored row: only its fill, which never runs
+                        // backwards, is taken (TEAL-226).
+                        if order.filled > stored.filled {
+                            let filled = order.filled;
+                            cx.store.update_order(&order.id, |stored| {
+                                stored.filled = filled;
+                                stored.remaining = (stored.amount - filled).max(0.0);
+                            });
+                        }
                         return;
                     }
                     if self.account.terminal.contains(&order.id)

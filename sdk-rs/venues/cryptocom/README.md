@@ -69,6 +69,33 @@ authorize another physical attempt of that write or release its uncertainty
 fence. Documented signature refusals at non-ambiguous statuses keep their bounded
 retry; account and prerequisite read retries are unchanged.
 
+## Amend read-back (TEAL-226)
+
+Crypto.com documents an amend ack as "simply a confirmation of the request", and
+says `amend-order` "performs cancel and then create behind the scene". So the ack
+alone never moves the stored row. The command still succeeds at the ack; only the
+row waits.
+
+When the ack names the amended `order_id`, the order is read back by id:
+`private/get-order-detail` for a limit, `private/advanced/get-order-detail` for a
+trigger order. An ack naming another order proves nothing about this one; it
+sends no read and asks for a census. The row moves to the read's own row, stamped
+with its `update_time`, only if all of these hold:
+
+- the read rests and shows the requested `limit_price` (or `ref_price`) and `quantity`;
+- the stored row still reads the (price, amount) it read when the amend was planned;
+- the stored row is not newer than the read: its `last_update`, the venue time of
+  the last frame, census row or proof, is at or before the read's.
+
+A failed, refused, unconfirming or untimed read moves nothing and asks for a
+census. So does a confirming read whose row changed since planning to anything
+but what it shows, such as an earlier in-flight edit's proof. A row the stream
+already shows as the read takes the read's time, so older frames stay out.
+
+The existing frame guard does the fencing. A frame older than the stored row's
+`last_update` moves no price or size; it now still advances a larger fill. A read
+keeps a larger fill the store already holds.
+
 ## Unknown-outcome telemetry
 
 Crypto.com opts into the engine's immutable Unknown-outcome hook. Native-decoded
