@@ -869,7 +869,9 @@ fn a_reserved_client_id_that_isnt_an_entry_link_is_read_back() {
 }
 
 /// The lone `order.outcome_unknown` event's `request` and `status` fields.
-fn unknown_telemetry(actions: &[Action]) -> (safe_cex_engine::Value, Option<safe_cex_engine::Value>) {
+fn unknown_telemetry(
+    actions: &[Action],
+) -> (safe_cex_engine::Value, Option<safe_cex_engine::Value>) {
     let events: Vec<_> = actions
         .iter()
         .filter_map(|a| match a {
