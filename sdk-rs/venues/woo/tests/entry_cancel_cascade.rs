@@ -587,7 +587,9 @@ fn a_lost_entry_read_keeps_the_legs_with_an_unknown_outcome() {
 
 #[test]
 fn an_unlinked_entry_cancels_as_before() {
-    for client in [None, Some("123"), Some("8000000000004562")] {
+    // TEAL-182 review: a row with no client ID at all is now read back for its
+    // link (an_entry_never_seen_with_its_client_id_is_read_back_for_its_link).
+    for client in [Some("123"), Some("8000000000004562")] {
         let mut e = engine();
         e.store_mut().set_orders(vec![entry(client)]);
         let a = cancel(&mut e, &[ENTRY]);
@@ -686,4 +688,97 @@ fn a_failed_entry_cancel_names_its_tp_sl() {
     let error = done(&a).unwrap().unwrap_err();
     assert!(error.contains("Order has been terminated"), "{error}");
     assert!(error.contains("may still be open"), "{error}");
+}
+
+#[test]
+fn a_position_row_without_its_symbol_keeps_the_legs() {
+    // Codex review of 1123889f3: an unreadable row may be this symbol's open position.
+    let mut e = linked();
+    let a = cancelled_unfilled(&mut e);
+    let r = only(&a, Method::Get, "/v3/positions");
+    let a = answer(
+        &mut e,
+        &r,
+        200,
+        &positions(r#"{"holding":0.02,"positionSide":"BOTH"}"#),
+    );
+    assert!(http(&a).is_empty(), "no leg read or cancel: {a:?}");
+    assert!(done(&a).unwrap().unwrap_err().contains("may still be open"));
+}
+
+#[test]
+fn a_nested_refusal_of_the_algo_cancel_is_not_success() {
+    let mut e = linked();
+    let a = cancelled_unfilled(&mut e);
+    let r = only(&a, Method::Get, "/v3/positions");
+    let a = answer(&mut e, &r, 200, FLAT);
+    let r = legs_read(&a);
+    let a = answer(
+        &mut e,
+        &r,
+        200,
+        &algos(&[algo_row("8000000000004562", "SELL", "CLOSE_POSITION")]),
+    );
+    let r = only(&a, Method::Delete, "/v3/algo/order/13093753");
+    let a = answer(
+        &mut e,
+        &r,
+        200,
+        r#"{"success":true,"data":{"success":false}}"#,
+    );
+    let error = done(&a).unwrap().unwrap_err();
+    assert!(
+        error.contains(ROOT) && error.contains("may still be open"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_entry_never_seen_with_its_client_id_is_read_back_for_its_link() {
+    // Codex review of 1123889f3: a fresh client whose row omitted the client ID.
+    let mut e = engine();
+    e.store_mut().set_orders(vec![entry(None)]);
+    let a = cancel(&mut e, &[ENTRY]);
+    let r = only(&a, Method::Delete, "/v1/order");
+    let a = answer(&mut e, &r, 200, CANCEL_SENT);
+    let r = only(&a, Method::Get, ENTRY_PATH);
+    let a = answer(&mut e, &r, 200, &read_back("CANCELLED", 0.0, ENTRY_LINK));
+    let r = only(&a, Method::Get, "/v3/positions");
+    let a = answer(&mut e, &r, 200, FLAT);
+    let r = legs_read(&a);
+    let a = answer(
+        &mut e,
+        &r,
+        200,
+        &algos(&[algo_row("8000000000004562", "SELL", "CLOSE_POSITION")]),
+    );
+    only(&a, Method::Delete, "/v3/algo/order/13093753");
+
+    // Read back plain, it cancels as before; a lost read names what may be open.
+    let mut e = engine();
+    e.store_mut().set_orders(vec![entry(None)]);
+    let a = cancel(&mut e, &[ENTRY]);
+    let r = only(&a, Method::Delete, "/v1/order");
+    let a = answer(&mut e, &r, 200, CANCEL_SENT);
+    let r = only(&a, Method::Get, ENTRY_PATH);
+    let a = answer(&mut e, &r, 200, &read_back("CANCELLED", 0.0, "null"));
+    assert!(http(&a).is_empty());
+    assert_eq!(done(&a).unwrap(), Ok("[]".into()));
+
+    let mut e = engine();
+    e.store_mut().set_orders(vec![entry(None)]);
+    let a = cancel(&mut e, &[ENTRY]);
+    let r = only(&a, Method::Delete, "/v1/order");
+    let a = answer(&mut e, &r, 200, CANCEL_SENT);
+    let r = only(&a, Method::Get, ENTRY_PATH);
+    e.handle(
+        2000.0,
+        Event::HttpFailed {
+            request: r.id,
+            error: "socket closed",
+        },
+    );
+    let a: Vec<_> = e.drain_actions().collect();
+    let a = settle(&mut e, a);
+    assert!(failure(&a).message.contains("may still be open"));
 }
