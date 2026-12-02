@@ -247,7 +247,8 @@ pub struct Acknowledged {
     inst_id: String,
     algo: bool,
     /// The full `clOrdId` of a bracket-linked entry, so its cancel reads it back
-    /// and holds the read-back to this exact link (TEAL-19).
+    /// and holds the read-back to this exact link (TEAL-19), or a split lot's
+    /// unlinked marker, so its cancel warns (TEAL-185).
     link: Option<String>,
     pub version: u64,
 }
@@ -272,6 +273,10 @@ struct Job {
     effective: bool,
     /// Linked unfilled entries whose legs follow their cancellation (TEAL-19).
     cascade: Vec<Cascade>,
+    /// Split brackets this cancel touches: their legs follow only every lot.
+    brackets: Vec<Bracket>,
+    /// Native ids of every regular order this command cancels, cascade read or not.
+    cancelling_regular: Vec<String>,
 }
 /// An entry cancelled with zero fill takes its standalone TP/SL legs with it.
 struct Cascade {
@@ -288,6 +293,135 @@ struct Cascade {
     side: String,
     pos_side: String,
     settled: bool,
+    /// Its read-back has been answered.
+    read: bool,
+}
+/// A split bracket's lots share one stop-loss and one take-profit sized to the
+/// whole amount, so its legs are cancelled only once every lot is confirmed
+/// cancelled with zero fill. A live or filled lot keeps them (TEAL-185).
+struct Bracket {
+    /// The legs' stem.
+    stem: String,
+    /// Any lot's client ID: each sibling's differs only in its index.
+    lot: String,
+    total: usize,
+    legs: &'static [OrderType],
+    /// Lots confirmed cancelled with zero fill, by index (1-based).
+    confirmed: Vec<bool>,
+    /// A lot keeps the legs, or couldn't be confirmed: no leg is touched.
+    stopped: bool,
+    legs_read: bool,
+    /// The first cancelled lot confirmed: its read-back carries the side and
+    /// window the legs are checked against, and names them.
+    cascade: Option<usize>,
+}
+impl Bracket {
+    fn lot_id(&self, index: usize) -> String {
+        with_lot_index(&self.lot, index)
+    }
+    fn lot_unknown(&self, entry: &str, index: usize, name: &str, reason: &str) -> String {
+        format!(
+            "OKX couldn’t confirm {name}, part {index} of {} of the same split entry as {entry}, was cancelled unfilled ({reason}), so the stop-loss or take-profit attached to them may still be open. Cancel them if you no longer want them",
+            self.total
+        )
+    }
+}
+/// The bracket a split lot belongs to, added on first sight.
+fn bracket_for(job: &mut Job, link: EntryLink, lot: String) -> usize {
+    if let Some(found) = job.brackets.iter().position(|b| b.stem == link.stem) {
+        return found;
+    }
+    let (_, total) = link.lot.expect("a split lot");
+    job.brackets.push(Bracket {
+        stem: link.stem,
+        lot,
+        total,
+        legs: link.legs,
+        confirmed: vec![false; total + 1],
+        stopped: false,
+        legs_read: false,
+        cascade: None,
+    });
+    job.brackets.len() - 1
+}
+/// The next read a split bracket needs: a sibling lot not yet confirmed and not
+/// read by its own entry step, or, once every lot is confirmed, its legs.
+fn advance(job: &mut Job, cx: &Cx<'_, Pending>, b: usize) -> Vec<Step> {
+    let bracket = &job.brackets[b];
+    let Some(owner) = bracket
+        .cascade
+        .filter(|_| !bracket.stopped && !bracket.legs_read)
+    else {
+        return Vec::new();
+    };
+    let open: Vec<usize> = (1..=bracket.total)
+        .filter(|lot| !bracket.confirmed[*lot])
+        .collect();
+    if open.is_empty() {
+        job.brackets[b].legs_read = true;
+        let legs = job.brackets[b].legs;
+        return leg_reads(job, cx, owner, legs);
+    }
+    // A lot this command cancelled is decided by its own read-back.
+    let pending = |id: &str| job.cascade.iter().any(|c| !c.read && c.known == id);
+    let Some(lot) = open.into_iter().find(|lot| !pending(&bracket.lot_id(*lot))) else {
+        return Vec::new();
+    };
+    let query = format!(
+        "instId={}&clOrdId={}",
+        safe_cex_engine::url::encode_component(&job.cascade[owner].inst_id),
+        safe_cex_engine::url::encode_component(&bracket.lot_id(lot))
+    );
+    match step("/api/v5/trade/order", &(), 0, false) {
+        Ok(mut read) => {
+            read.query = Some(query);
+            read.cascade = Some(CascadeStep::Lot(b, lot));
+            vec![read]
+        }
+        Err(error) => {
+            let name = format!("the order with client ID {}", bracket.lot_id(lot));
+            let message = bracket.lot_unknown(&job.cascade[owner].entry, lot, &name, &error);
+            job.cancel_report.unconfirmed.push(message);
+            job.brackets[b].stopped = true;
+            Vec::new()
+        }
+    }
+}
+/// Reads each leg a confirmed-cancelled entry names, by its linked `algoClOrdId`,
+/// skipping a leg this command already cancels.
+fn leg_reads(
+    job: &mut Job,
+    cx: &Cx<'_, Pending>,
+    index: usize,
+    legs: &'static [OrderType],
+) -> Vec<Step> {
+    let mut reads = Vec::new();
+    let cascade = &job.cascade[index];
+    for &kind in legs {
+        let expected = format!("{}{}", cascade.link, leg_mark(kind));
+        if cx.store.orders().iter().any(|o| {
+            o.client_order_id.as_deref() == Some(expected.as_str())
+                && cascade.cancelling.iter().any(|c| c == native_id(&o.id))
+        }) {
+            continue;
+        }
+        let mut read = match step("/api/v5/trade/order-algo", &(), 0, false) {
+            Ok(read) => read,
+            Err(error) => {
+                job.cancel_report
+                    .unconfirmed
+                    .push(cascade.leg_unknown(kind, &error));
+                continue;
+            }
+        };
+        read.query = Some(format!(
+            "algoClOrdId={}",
+            safe_cex_engine::url::encode_component(&expected)
+        ));
+        read.cascade = Some(CascadeStep::Leg(index, kind));
+        reads.push(read);
+    }
+    reads
 }
 /// Each cascade call, resolved from OKX itself so a lagging store never hides a leg.
 #[derive(Clone, Copy)]
@@ -296,6 +430,8 @@ enum CascadeStep {
     Entry(usize),
     /// One possible leg, read by its linked `algoClOrdId`.
     Leg(usize, OrderType),
+    /// A split bracket's sibling lot this command didn't cancel, by its index.
+    Lot(usize, usize),
     /// The cancel of one live leg.
     Cancel(usize, OrderType),
 }
@@ -353,16 +489,24 @@ fn cascade_notes(job: &Job) -> Vec<String> {
         .iter()
         .filter_map(|step| step.cascade)
         // An ID-less entry not yet read back is no known bracket: nothing to name.
-        .filter(|step| {
-            let (CascadeStep::Entry(index)
+        .filter(|step| match *step {
+            CascadeStep::Entry(index)
             | CascadeStep::Leg(index, _)
-            | CascadeStep::Cancel(index, _)) = *step;
-            job.cascade[index].bracket()
+            | CascadeStep::Cancel(index, _) => job.cascade[index].bracket(),
+            CascadeStep::Lot(..) => true,
         })
         .map(|step| match step {
             CascadeStep::Entry(index) => job.cascade[index].unconfirmed("not checked"),
             CascadeStep::Leg(index, kind) | CascadeStep::Cancel(index, kind) => {
                 job.cascade[index].leg_unknown(kind, "not confirmed")
+            }
+            CascadeStep::Lot(bracket, lot) => {
+                let bracket = &job.brackets[bracket];
+                let entry = bracket
+                    .cascade
+                    .map_or("", |c| job.cascade[c].entry.as_str());
+                let name = format!("the order with client ID {}", bracket.lot_id(lot));
+                bracket.lot_unknown(entry, lot, &name, "not checked")
             }
         })
         .collect()
@@ -1076,6 +1220,7 @@ impl Okx {
                 o.stop_loss.is_some_and(|v| v != 0.0) || o.take_profit.is_some_and(|v| v != 0.0);
             let mut remaining = amount;
             let mut count = 0;
+            let first_lot = regular.len();
             while remaining > 0.0 {
                 let size = remaining.min(max);
                 let mut payload = self.order_payload(cx, &o, size)?;
@@ -1089,21 +1234,34 @@ impl Okx {
                     "Caller client order ID requires exactly one plain native order".into(),
                 );
             }
-            // A single-lot entry shares its client ID stem with its legs, so its
-            // cancel can find them from any client (TEAL-19).
-            let link = (bracket && count == 1)
-                .then(|| bracket_link(cx, self.broker_tag()))
+            // A bracket's lots share their client ID stem with its legs, so a
+            // cancel can find them from any client (TEAL-19, TEAL-185).
+            let link = (bracket && count <= MAX_LINKED_LOTS)
+                .then(|| bracket_link(cx, self.broker_tag(), count))
                 .transpose()?;
-            if let (Some(link), Some(entry)) = (&link, regular.last_mut()) {
-                let legs: Vec<_> = [
-                    (OrderType::StopLoss, o.stop_loss),
-                    (OrderType::TakeProfit, o.take_profit),
-                ]
-                .into_iter()
-                .filter(|(_, price)| price.is_some_and(|v| v != 0.0))
-                .map(|(kind, _)| kind)
-                .collect();
-                entry.cl_ord_id = Some(format!("{link}{}", entry_mark(&legs)));
+            let legs: Vec<_> = [
+                (OrderType::StopLoss, o.stop_loss),
+                (OrderType::TakeProfit, o.take_profit),
+            ]
+            .into_iter()
+            .filter(|(_, price)| price.is_some_and(|v| v != 0.0))
+            .map(|(kind, _)| kind)
+            .collect();
+            let unlinked = bracket && link.is_none();
+            let mark = entry_mark(&legs, count > 1);
+            for (index, lot) in regular[first_lot..].iter_mut().enumerate() {
+                if let Some(link) = &link {
+                    let id = format!("{link}{mark}");
+                    lot.cl_ord_id = Some(if count > 1 {
+                        with_lot_index(&id, index + 1)
+                    } else {
+                        id
+                    });
+                } else if unlinked {
+                    // Too many lots to link: the marker lets their cancel warn.
+                    let stem = bracket_link(cx, self.broker_tag(), 1)?;
+                    lot.cl_ord_id = Some(unlinked_lot_id(&stem));
+                }
             }
             if bracket {
                 // Legacy TS derives full-input protection after formatting all entry lots.
@@ -1177,41 +1335,52 @@ impl Okx {
     ) -> Result<(), String> {
         let at = LINK_COUNT_AT;
         let batches = regular.len().div_ceil(20);
+        // A split bracket's lots all carry its first lot's count, the largest,
+        // so each lot's bound stays an upper bound (TEAL-185).
+        let mut sealed: Vec<(String, String)> = Vec::new();
         for (row, entry) in regular.iter_mut().enumerate() {
             // Still unsealed: the count after the tag is the `00` placeholder.
             let Some(stem) = entry
                 .cl_ord_id
                 .as_deref()
                 .filter(|id| {
-                    id.len() == 32 && id.get(LINK_TAG_AT..LINK_COUNT_AT + 2) == Some("LK00")
+                    id.len() == 32
+                        && id.get(LINK_TAG_AT..LINK_COUNT_AT + 2) == Some("LK00")
+                        && !unlinked_lot(id)
                 })
-                .map(|id| id[..31].to_owned())
+                .map(leg_stem)
             else {
                 continue;
             };
-            let legs = |write: &AlgoWrite| {
-                matches!(write, AlgoWrite::Place(leg)
-                    if leg.algo_cl_ord_id.as_deref().is_some_and(|id| id.starts_with(&stem)))
+            let digit = if let Some((_, digit)) = sealed.iter().find(|(s, _)| *s == stem) {
+                digit.clone()
+            } else {
+                let legs = |write: &AlgoWrite| {
+                    matches!(write, AlgoWrite::Place(leg)
+                        if leg.algo_cl_ord_id.as_deref().is_some_and(|id| id.starts_with(&stem)))
+                };
+                let digit = algos
+                    .iter()
+                    .rposition(legs)
+                    .map(|last| batches - row / 20 + last)
+                    .and_then(write_count)
+                    .ok_or(TOO_MANY_BRACKETS)?;
+                for write in algos.iter_mut() {
+                    let AlgoWrite::Place(leg) = write else {
+                        continue;
+                    };
+                    let Some(id) = leg
+                        .algo_cl_ord_id
+                        .as_mut()
+                        .filter(|id| id.starts_with(&stem))
+                    else {
+                        continue;
+                    };
+                    id.replace_range(at..at + 2, &digit);
+                }
+                sealed.push((stem, digit.clone()));
+                digit
             };
-            let digit = algos
-                .iter()
-                .rposition(legs)
-                .map(|last| batches - row / 20 + last)
-                .and_then(write_count)
-                .ok_or(TOO_MANY_BRACKETS)?;
-            for write in algos.iter_mut() {
-                let AlgoWrite::Place(leg) = write else {
-                    continue;
-                };
-                let Some(id) = leg
-                    .algo_cl_ord_id
-                    .as_mut()
-                    .filter(|id| id.starts_with(&stem))
-                else {
-                    continue;
-                };
-                id.replace_range(at..at + 2, &digit);
-            }
             let id = entry.cl_ord_id.as_mut().expect("linked entry");
             id.replace_range(at..at + 2, &digit);
         }
@@ -1488,6 +1657,10 @@ impl Okx {
                 });
             }
         }
+        let cancelling_regular: Vec<String> = regular
+            .iter()
+            .filter_map(|c| c.ord_id.map(str::to_owned))
+            .collect();
         let mut steps = Vec::new();
         for batch in regular.chunks(20) {
             steps.push(step(
@@ -1523,7 +1696,32 @@ impl Okx {
             .map(|id| native_id(id).to_owned())
             .collect();
         let mut cascade = Vec::new();
+        let mut unlinked = Vec::new();
         for id in &ids {
+            // A lot of a bracket too large to link: its legs stay, so say so.
+            let client = self.trading.link(id).map(str::to_owned).or_else(|| {
+                cx.store.order(id).map_or_else(
+                    || {
+                        self.trading
+                            .acknowledged
+                            .get(id)
+                            .and_then(|a| a.link.clone())
+                    },
+                    |o| o.client_order_id.clone(),
+                )
+            });
+            if client.as_deref().is_some_and(unlinked_lot) {
+                if cx
+                    .store
+                    .order(id)
+                    .is_none_or(|o| o.filled == 0.0 && !is_algo(o.kind))
+                {
+                    unlinked.push(format!(
+                        "Entry {id} is one part of an order split into more than {MAX_LINKED_LOTS} parts, which OKX can’t link to its stop-loss and take-profit, so they may still be open. Cancel them if you no longer want them"
+                    ));
+                }
+                continue;
+            }
             // The link this client placed outranks the store's, which a later
             // update may have dropped or changed; the read-back must then match it.
             let stored_link = |entry: &Order| {
@@ -1595,12 +1793,15 @@ impl Okx {
                 side: String::new(),
                 pos_side: String::new(),
                 settled: false,
+                read: false,
             });
         }
         let mut result = job(steps, Finish::Empty);
         result.optimistic = optimistic;
         result.continue_cancel_errors = true;
         result.cascade = cascade;
+        result.cancelling_regular = cancelling_regular;
+        result.cancel_report.unconfirmed = unlinked;
         Ok(result)
     }
 
@@ -2130,8 +2331,10 @@ impl Okx {
         let mut follow = Vec::new();
         match at {
             CascadeStep::Entry(index) => {
+                job.cascade[index].read = true;
                 let cascade = &job.cascade[index];
                 let mut cancelled = false;
+                let mut read_client = String::new();
                 let decided = rows.and_then(|rows| {
                     let [row] = rows.as_slice() else {
                         return Err("expected exactly one order row".to_owned());
@@ -2140,6 +2343,7 @@ impl Okx {
                         return Err("foreign order row".into());
                     }
                     cancelled = matches!(row.state, "canceled" | "mmp_canceled");
+                    read_client = row.cl_ord_id.to_owned();
                     // An entry read back only because its row had no client ID: no
                     // client ID (an OKX-UI order) or a plain one is not a bracket.
                     let unidentified = cascade.known.is_empty();
@@ -2160,31 +2364,34 @@ impl Okx {
                     if filled > 0.0 {
                         return Ok(None);
                     }
+                    if unlinked_lot(row.cl_ord_id) {
+                        return Err(format!(
+                            "it is one part of an order split into more than {MAX_LINKED_LOTS} parts, which OKX can’t link"
+                        ));
+                    }
                     // This entry is known linked: a row that can't name the link proves
                     // nothing, so its legs are named as possibly open (ruling 6a).
-                    let Some((link, legs, window)) = entry_link(Some(row.cl_ord_id)) else {
+                    let Some(link) = entry_link(Some(row.cl_ord_id)) else {
                         return Err("OKX didn’t report its link".to_owned());
                     };
                     // Another stem or leg mark would read the wrong legs, or too few.
                     if !unidentified && row.cl_ord_id != cascade.known {
                         return Err("its link doesn’t match the one placed".to_owned());
                     }
-                    match (row.state, filled == 0.0) {
-                        ("canceled" | "mmp_canceled", true) => {
+                    match row.state {
+                        "canceled" | "mmp_canceled" => {
                             // An unreadable creation time is treated as recent.
                             let settled = row
                                 .c_time
                                 .parse::<f64>()
-                                .is_ok_and(|created| protocol_now - created > window);
+                                .is_ok_and(|created| protocol_now - created > link.window);
                             Ok(Some((
-                                link.to_owned(),
-                                legs,
+                                link,
                                 (row.side.to_owned(), row.pos_side.to_owned()),
                                 settled,
                             )))
                         }
-                        (_, false) => Ok(None),
-                        (state, true) => Err(format!("its state is {state}")),
+                        state => Err(format!("its state is {state}")),
                     }
                 });
                 // OKX just proved the entry cancelled: a later terminal never reverts it to open.
@@ -2192,45 +2399,104 @@ impl Okx {
                     let entry = cascade.entry.clone();
                     job.optimistic.retain(|(id, _)| *id != entry);
                 }
+                // A split lot's bracket, from the link placed or else the one read back.
+                let known = cascade.known.clone();
+                let split = [known.as_str(), read_client.as_str()]
+                    .into_iter()
+                    .find_map(|id| {
+                        entry_link(Some(id))
+                            .filter(|l| l.lot.is_some())
+                            .map(|l| (l, id.to_owned()))
+                    });
+                let bracket = split.map(|(link, id)| bracket_for(job, link, id));
                 match decided {
-                    Ok(Some((link, legs, (side, pos_side), settled))) => {
-                        job.cascade[index].link = link.clone();
-                        job.cascade[index].side = side;
-                        job.cascade[index].pos_side = pos_side;
-                        job.cascade[index].settled = settled;
-                        let cascade = &job.cascade[index];
-                        for &kind in legs {
-                            let expected = format!("{}{}", cascade.link, leg_mark(kind));
-                            if cx.store.orders().iter().any(|o| {
-                                o.client_order_id.as_deref() == Some(expected.as_str())
-                                    && cascade.cancelling.iter().any(|c| c == native_id(&o.id))
-                            }) {
-                                continue;
+                    Ok(Some((link, (side, pos_side), settled))) => {
+                        let cascade = &mut job.cascade[index];
+                        cascade.link = link.stem;
+                        cascade.side = side;
+                        cascade.pos_side = pos_side;
+                        cascade.settled = settled;
+                        match (bracket, link.lot) {
+                            (Some(b), Some((lot, _))) => {
+                                job.brackets[b].confirmed[lot] = true;
+                                job.brackets[b].cascade.get_or_insert(index);
+                                follow = advance(job, cx, b);
                             }
-                            let mut read = match step("/api/v5/trade/order-algo", &(), 0, false) {
-                                Ok(read) => read,
-                                Err(error) => {
-                                    job.cancel_report
-                                        .unconfirmed
-                                        .push(cascade.leg_unknown(kind, &error));
-                                    continue;
-                                }
-                            };
-                            read.query = Some(format!(
-                                "algoClOrdId={}",
-                                safe_cex_engine::url::encode_component(&format!(
-                                    "{link}{}",
-                                    leg_mark(kind)
-                                ))
-                            ));
-                            read.cascade = Some(CascadeStep::Leg(index, kind));
-                            follow.push(read);
+                            _ => follow = leg_reads(job, cx, index, link.legs),
                         }
                     }
-                    Ok(None) => {}
+                    Ok(None) => {
+                        if let Some(b) = bracket {
+                            job.brackets[b].stopped = true;
+                        }
+                    }
                     Err(reason) => {
-                        let message = cascade.unconfirmed(&reason);
+                        let message = job.cascade[index].unconfirmed(&reason);
                         job.cancel_report.unconfirmed.push(message);
+                        if let Some(b) = bracket {
+                            job.brackets[b].stopped = true;
+                        }
+                    }
+                }
+            }
+            CascadeStep::Lot(b, lot) => {
+                let owner = job.brackets[b]
+                    .cascade
+                    .expect("a sibling is read only after a lot of its bracket");
+                let expected = job.brackets[b].lot_id(lot);
+                let cascade = &job.cascade[owner];
+                let decided = rows.and_then(|rows| {
+                    let [row] = rows.as_slice() else {
+                        return Err("expected exactly one order row".to_owned());
+                    };
+                    if row.cl_ord_id != expected
+                        || row.inst_id != cascade.inst_id
+                        || row.side != cascade.side
+                    {
+                        return Err("its row doesn’t match the entry".to_owned());
+                    }
+                    let filled = row
+                        .acc_fill_sz
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|n| n.is_finite() && *n >= 0.0)
+                        .ok_or("unreadable fill size")?;
+                    // A fill keeps its protection; a live lot still uses the legs.
+                    if filled > 0.0 {
+                        return Ok(false);
+                    }
+                    // A lot this command cancels is confirmed only once it reads
+                    // cancelled; `live` there is its cancel still landing.
+                    let cancelling = job.cancelling_regular.iter().any(|id| id == row.ord_id);
+                    match row.state {
+                        "canceled" | "mmp_canceled" => Ok(true),
+                        "live" if cancelling => {
+                            Err("it still reads live after its cancel".to_owned())
+                        }
+                        "live" => Ok(false),
+                        state => Err(format!("its state is {state:?}")),
+                    }
+                });
+                match decided {
+                    Ok(true) => {
+                        job.brackets[b].confirmed[lot] = true;
+                        follow = advance(job, cx, b);
+                    }
+                    Ok(false) => job.brackets[b].stopped = true,
+                    Err(reason) => {
+                        let name = cx
+                            .store
+                            .orders()
+                            .iter()
+                            .find(|o| o.client_order_id.as_deref() == Some(expected.as_str()))
+                            .map_or_else(
+                                || format!("the order with client ID {expected}"),
+                                |o| format!("order {}", o.id),
+                            );
+                        let bracket = &job.brackets[b];
+                        let message = bracket.lot_unknown(&cascade.entry, lot, &name, &reason);
+                        job.cancel_report.unconfirmed.push(message);
+                        job.brackets[b].stopped = true;
                     }
                 }
             }
@@ -2687,7 +2953,7 @@ impl Okx {
                     let link = identity
                         .cl_ord_id
                         .clone()
-                        .filter(|id| entry_link(Some(id)).is_some());
+                        .filter(|id| entry_link(Some(id)).is_some() || unlinked_lot(id));
                     TradingState::remember_link(&mut self.trading.links, id, link.as_deref());
                     self.trading.acknowledged.insert(
                         id.into(),
@@ -3785,10 +4051,13 @@ fn generated_order_id(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, Stri
 }
 /// A bracket's client ID stem: the broker code, random characters, `LK` and the
 /// write count, one short of OKX's 32 so each order appends its own mark. The
-/// tag sits at a fixed offset, so any broker code reads the same link.
-fn bracket_link(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
+/// tag sits at a fixed offset, so any broker code reads the same link. A split
+/// bracket's last two random characters are the lot index (`0` on its legs) and
+/// the lot total (TEAL-185).
+fn bracket_link(cx: &Cx<'_, Pending>, broker: &str, lots: usize) -> Result<String, String> {
+    let lot_digits = if lots > 1 { 2 } else { 0 };
     let wanted = LINK_TAG_AT
-        .checked_sub(broker.len())
+        .checked_sub(broker.len() + lot_digits)
         .filter(|n| *n >= 8)
         .ok_or("OKX broker code leaves no room for a bracket link")?;
     let mut stem = String::new();
@@ -3798,6 +4067,10 @@ fn bracket_link(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
         })?);
     }
     stem.truncate(wanted);
+    if lots > 1 {
+        stem.push('0');
+        stem.push(char::from(COUNT_DIGITS.as_bytes()[lots]));
+    }
     // The write count is sealed once the Plan's order is known.
     Ok(format!("{broker}{stem}{LINK_TAG}00"))
 }
@@ -3807,6 +4080,12 @@ fn bracket_link(cx: &Cx<'_, Pending>, broker: &str) -> Result<String, String> {
 const LINK_TAG: &str = "LK";
 const LINK_TAG_AT: usize = 27;
 const LINK_COUNT_AT: usize = LINK_TAG_AT + LINK_TAG.len();
+/// A split lot's index, then the lot total, just before the tag.
+const LOT_INDEX_AT: usize = LINK_TAG_AT - 2;
+/// The most lots a split bracket links. Each cancel reads its lots back one at
+/// a time; a larger bracket places unlinked, as before, and its cancel warns
+/// that the legs may still be open (TEAL-185, lead ruling).
+pub(crate) const MAX_LINKED_LOTS: usize = 20;
 /// The link's two-digit write count, in base 62: how many writes can follow
 /// the entry's batch up to its last leg (1–3,843).
 const COUNT_DIGITS: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -3825,13 +4104,28 @@ const WRITE_BOUND_MS: f64 = 40_000.0;
 /// OKX refuses a request timestamp more than 30 s from its own clock, so a
 /// cancelling client's age reading of an entry is off by no more than this.
 const CLOCK_TOLERANCE_MS: f64 = 30_000.0;
-/// The entry's last character names the legs it was placed with.
-fn entry_mark(legs: &[OrderType]) -> char {
-    match legs {
-        [OrderType::StopLoss] => 'S',
-        [OrderType::TakeProfit] => 'T',
-        _ => 'B',
+/// The entry's last character names the legs it was placed with; a split lot
+/// uses its own letters, which a single-lot reader doesn't recognise.
+fn entry_mark(legs: &[OrderType], split: bool) -> char {
+    match (legs, split) {
+        ([OrderType::StopLoss], false) => 'S',
+        ([OrderType::TakeProfit], false) => 'T',
+        (_, false) => 'B',
+        ([OrderType::StopLoss], true) => 'Y',
+        ([OrderType::TakeProfit], true) => 'Z',
+        (_, true) => 'X',
     }
+}
+/// A lot of a bracket split past [`MAX_LINKED_LOTS`]: the tag with count `00`,
+/// which no link carries, and this mark. Its legs are unlinked.
+const UNLINKED_LOT_MARK: char = 'U';
+fn unlinked_lot_id(stem: &str) -> String {
+    format!("{}{UNLINKED_LOT_MARK}", &stem[..31])
+}
+fn unlinked_lot(id: &str) -> bool {
+    reserved_link_id(id)
+        && id.get(LINK_COUNT_AT..LINK_COUNT_AT + 2) == Some("00")
+        && id.ends_with(UNLINKED_LOT_MARK)
 }
 fn leg_name(kind: OrderType) -> &'static str {
     if kind == OrderType::StopLoss {
@@ -3852,27 +4146,66 @@ fn leg_mark(kind: OrderType) -> char {
 fn reserved_link_id(id: &str) -> bool {
     id.len() == 32 && id.get(LINK_TAG_AT..LINK_COUNT_AT) == Some(LINK_TAG)
 }
-/// A linked entry's client ID stem, the legs it was placed with, and how long
-/// after its creation one of them may still be in flight.
-fn entry_link(client: Option<&str>) -> Option<(&str, &'static [OrderType], f64)> {
+/// The stem a linked entry's legs carry: a split lot's index becomes `0`.
+fn leg_stem(id: &str) -> String {
+    if matches!(id.as_bytes()[31], b'X' | b'Y' | b'Z') {
+        with_lot_index(&id[..31], 0)
+    } else {
+        id[..31].to_owned()
+    }
+}
+/// A parsed bracket link.
+struct EntryLink {
+    /// What each leg's `algoClOrdId` adds its mark to.
+    stem: String,
+    legs: &'static [OrderType],
+    /// How long after its creation one of the legs may still be in flight.
+    window: f64,
+    /// A split lot's index and the bracket's lot total.
+    lot: Option<(usize, usize)>,
+}
+/// A split lot's client ID with its index replaced: a sibling's, or `0` for the legs.
+fn with_lot_index(id: &str, index: usize) -> String {
+    let mut id = id.to_owned();
+    id.replace_range(
+        LOT_INDEX_AT..=LOT_INDEX_AT,
+        &char::from(COUNT_DIGITS.as_bytes()[index]).to_string(),
+    );
+    id
+}
+/// A linked entry's link: its legs' stem, the legs it was placed with, how long
+/// one of them may still be in flight, and a split lot's place.
+fn entry_link(client: Option<&str>) -> Option<EntryLink> {
     let id = client.filter(|id| id.is_ascii() && reserved_link_id(id))?;
-    let mut count = id[LINK_COUNT_AT..].chars();
-    let writes = COUNT_DIGITS.find(count.next()?)? * COUNT_DIGITS.len()
-        + COUNT_DIGITS.find(count.next()?)?;
+    let digit = |at: usize| COUNT_DIGITS.find(char::from(id.as_bytes()[at]));
+    let writes = digit(LINK_COUNT_AT)? * COUNT_DIGITS.len() + digit(LINK_COUNT_AT + 1)?;
     if writes == 0 {
         return None;
     }
-    let legs: &'static [OrderType] = match id.as_bytes()[31] {
-        b'S' => &[OrderType::StopLoss],
-        b'T' => &[OrderType::TakeProfit],
-        b'B' => &[OrderType::StopLoss, OrderType::TakeProfit],
+    let (legs, split): (&'static [OrderType], bool) = match id.as_bytes()[31] {
+        b'S' => (&[OrderType::StopLoss], false),
+        b'T' => (&[OrderType::TakeProfit], false),
+        b'B' => (&[OrderType::StopLoss, OrderType::TakeProfit], false),
+        b'Y' => (&[OrderType::StopLoss], true),
+        b'Z' => (&[OrderType::TakeProfit], true),
+        b'X' => (&[OrderType::StopLoss, OrderType::TakeProfit], true),
         _ => return None,
     };
-    Some((
-        &id[..31],
+    let lot = if split {
+        let (index, total) = (digit(LOT_INDEX_AT)?, digit(LOT_INDEX_AT + 1)?);
+        if !(2..=MAX_LINKED_LOTS).contains(&total) || !(1..=total).contains(&index) {
+            return None;
+        }
+        Some((index, total))
+    } else {
+        None
+    };
+    Some(EntryLink {
+        stem: leg_stem(id),
         legs,
-        (writes as f64 + 1.0) * WRITE_BOUND_MS + CLOCK_TOLERANCE_MS,
-    ))
+        window: (writes as f64 + 1.0) * WRITE_BOUND_MS + CLOCK_TOLERANCE_MS,
+        lot,
+    })
 }
 fn trailing_step(symbol: &str, payload: &TrailingOrder) -> Result<Step, String> {
     let mut write = step("/api/v5/trade/order-algo", payload, 1, true)?;
@@ -3902,6 +4235,8 @@ fn job(steps: Vec<Step>, finish: Finish) -> Job {
         trailing: None,
         lookup: None,
         cascade: Vec::new(),
+        brackets: Vec::new(),
+        cancelling_regular: Vec::new(),
     }
 }
 /// `Some(true)` when cancelling `order`, the SL leg of a two-leg OKX algo whose
