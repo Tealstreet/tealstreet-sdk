@@ -539,3 +539,45 @@ fn a_fractional_tx_time_still_proves_the_modify() {
     assert!(matches!(terminal(&out, 8), Some(Ok(_))), "{out:?}");
     assert_eq!(row(&e).0, 95.0);
 }
+
+/// Codex review on #4024 at 367e635: an untimed frame landing after the edit was
+/// planned cannot be ordered against the tx, even one back at the planned value.
+#[test]
+fn an_untimed_frame_since_planning_blocks_the_move_even_at_the_planned_value() {
+    let (mut e, socket, mut timers) = ready_live();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xmodify");
+    message(&mut e, socket, NOW + 1.0, &order_frame("90", "2", "0"));
+    prove_at(&mut e, &mut timers, &out, "0xmodify", T1);
+    assert_eq!(row(&e).0, 90.0);
+}
+
+/// The census asked at the ACK, answered before the proof with `row`'s price.
+fn census_before_proof(row_fields: &str) -> (Engine<Lighter>, f64) {
+    let (mut e, _, mut timers) = ready_live();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xmodify");
+    let census = find(&out, "accountActiveOrders").expect("the ACK asks a census");
+    let body = OPEN.replace(r#""price":"90""#, &format!(r#""price":"92"{row_fields}"#));
+    reply(&mut e, &census, 200, &body);
+    drain(&mut e, &mut timers);
+    assert_eq!(row(&e).0, 92.0, "the census landed");
+    prove_at(&mut e, &mut timers, &out, "0xmodify", T1);
+    let price = row(&e).0;
+    (e, price)
+}
+
+/// Codex review on #4024 at 367e635: a census row carries no edit order unless it
+/// names its own `transaction_time`, so an untimed one since planning blocks the move.
+#[test]
+fn a_census_since_planning_orders_the_move_only_by_its_rows_transaction_time() {
+    assert_eq!(census_before_proof("").1, 92.0, "an untimed census row");
+    assert_eq!(
+        census_before_proof(&format!(r#","transaction_time":{T2}"#)).1,
+        92.0,
+        "a census row stamped after the tx is newer"
+    );
+    assert_eq!(
+        census_before_proof(&format!(r#","transaction_time":{T0}"#)).1,
+        95.0,
+        "a census row stamped before the tx is older"
+    );
+}
