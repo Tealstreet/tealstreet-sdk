@@ -336,8 +336,7 @@ impl KrakenSpot {
                 observed,
                 target,
                 ..
-            } => Some((id.clone(), Some((*observed, *target)))),
-            Step::Cancel { id } => Some((id.clone(), None)),
+            } => Some((id.clone(), *observed, *target)),
             _ => None,
         };
         let r = (|| {
@@ -382,14 +381,8 @@ impl KrakenSpot {
         })();
         match r {
             Ok(()) => {
-                match proven {
-                    Some((id, Some((observed, target)))) => {
-                        self.apply_proven_amend(cx, &id, observed, target)
-                    }
-                    Some((id, None)) => {
-                        self.account.amend_fences.remove(&id);
-                    }
-                    None => {}
+                if let Some((id, observed, target)) = proven {
+                    self.apply_proven_amend(cx, &id, observed, target);
                 }
                 self.account.revision += 1;
                 self.trade_next(cx)

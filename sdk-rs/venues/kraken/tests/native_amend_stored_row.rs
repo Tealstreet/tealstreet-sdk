@@ -155,7 +155,11 @@ fn a_frame_sent_before_the_edit_shows_until_the_edits_own_event() {
         r#"{"order_id":"O-100","symbol":"BTC/USD","side":"buy","order_type":"limit","order_qty":2,"cum_qty":0.7,"last_qty":0.2,"last_price":99,"exec_id":"T-1","exec_type":"trade","limit_price":99,"timestamp":"2023-11-14T22:13:05Z"}"#,
     );
     assert_eq!(row(&e, "O-100"), (99., 2., 0.7, 1.3));
-    amended(&mut e, s, 98.5, 3., 6);
+    frame(
+        &mut e,
+        s,
+        r#"{"order_id":"O-100","symbol":"BTC/USD","side":"buy","order_type":"limit","order_qty":3,"cum_qty":0.7,"exec_type":"amended","limit_price":98.5,"post_only":true,"timestamp":"2023-11-14T22:13:06Z"}"#,
+    );
     assert_eq!(row(&e, "O-100"), (98.5, 3., 0.7, 2.3));
 }
 
@@ -240,7 +244,8 @@ fn a_census_after_the_proof_is_authoritative() {
             _ => None,
         })
         .expect("the census throttle");
-    assert_eq!(row(&e, "O-100"), (98.5, 2., 0.5, 1.5));
+    // A frame sent before the edit shows until the census (or a later frame).
+    assert_eq!(row(&e, "O-100"), (99., 2., 0.5, 1.5));
     e.handle(NOW + 1000., Event::TimerFired { timer });
     let read = requests(&mut e)
         .into_iter()

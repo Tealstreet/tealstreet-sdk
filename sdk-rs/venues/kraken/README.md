@@ -155,16 +155,14 @@ amount) it read when the amend was sent moves: a frame that changed it meanwhile
 is newer than the proof. The comparison is taken at send, not when the amend was
 queued, because a frame landing while it waited is older than the amend. Refused and unproven amends move nothing.
 
-Kraken's execution frames carry no per-order edit sequence (their `timestamp` is
-venue time, and the amend ack carries none), so the guard against a stale frame is
-not a sequence. It is not BloFin's value fence either: every user amend
-reports exactly one `amended` execution event. Until a row's proven amends have
-all reported, any other update was sent before the latest edit: it keeps the
-row's price and size and only advances fill progress. That also holds when
-amending back to an earlier price. A snapshot, a terminal frame, a REST cancel,
-the private socket's close, and a census no longer reading as proven end the
-fence. An external amend's event counts as one owed event, which errs towards
-showing a frame rather than hiding it.
+Nothing orders a frame against the ack: the `amended` execution event carries no
+`amend_id`, Kraken documents no per-order edit sequence, and the ack carries no
+time. So no frame is held back. A frame the socket sent before the edit (an
+earlier fill, an external amend's event) shows when it arrives, and the frames
+behind it on the same socket, ending with the edit's own `amended` event, put the
+row right; if the socket drops first, the next `OpenOrders` census does. An
+earlier count of owed `amended` events was dropped on #4024's review: an external
+amend's event could pay it, and a lost event left later updates held back.
 
 ## Position liquidation prices
 

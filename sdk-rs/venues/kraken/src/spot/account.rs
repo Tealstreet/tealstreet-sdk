@@ -68,22 +68,6 @@ pub struct Account {
     wallet_valuation_warnings: u8,
     /// `coin:`/`order:` + key of rows already logged as skipped.
     skip_logged: RowReports<String>,
-    /// Proven native amends whose own `amended` frames have not all arrived, by txid.
-    pub(super) amend_fences: HashMap<String, AmendFence>,
-}
-/// A stored row a proven amend moved before the socket reported it (TEAL-219).
-/// Kraken frames carry no per-order edit sequence and the amend ack no time, but
-/// every user amend reports one `amended` event: until this row's owed events
-/// arrive, any other update was sent before the latest edit and keeps no price or size.
-pub(super) struct AmendFence {
-    owed: u32,
-    /// The (price, amount) the latest proof left.
-    after: (f64, f64),
-}
-impl AmendFence {
-    fn holds(&self, order: &Order) -> bool {
-        near(order.price, self.after.0) && near(order.amount, self.after.1)
-    }
 }
 fn near(got: f64, want: f64) -> bool {
     (got - want).abs() <= want.abs() * 1e-9 + 1e-12
@@ -442,8 +426,6 @@ impl KrakenSpot {
         }
         self.account.connection.socket = None;
         self.account.connection.open = false;
-        // Frames sent before the close can no longer arrive to undo a proven amend.
-        self.account.amend_fences.clear();
         self.account.revision += 1;
         self.account.balance_revision += 1;
         true
@@ -703,11 +685,6 @@ impl KrakenSpot {
             }
             self.account.provenance = provenance;
             rows.retain(|o| !self.account.terminal.contains(&o.id));
-            // A fence stands only while its row still reads as proven.
-            self.account.amend_fences.retain(|id, fence| {
-                rows.iter()
-                    .any(|o| o.id == *id && o.status == OrderStatus::Open && fence.holds(o))
-            });
             cx.store.set_orders(rows);
             if clean {
                 cx.orders_fence_held(None);
@@ -939,7 +916,6 @@ impl KrakenSpot {
         false
     }
     pub(super) fn terminal(&mut self, id: &str) {
-        self.account.amend_fences.remove(id);
         if self.account.terminal.insert(id.into()) {
             self.account.terminal_fifo.push_back(id.into());
             if self.account.terminal_fifo.len() > 4096
@@ -1135,24 +1111,6 @@ impl KrakenSpot {
             } else {
                 None
             };
-            if let Some(fence) = self.account.amend_fences.get_mut(&o.id) {
-                let current = if snapshot {
-                    true
-                } else if e.exec_type == "amended" {
-                    fence.owed = fence.owed.saturating_sub(1);
-                    fence.owed == 0
-                } else {
-                    false
-                };
-                if current {
-                    self.account.amend_fences.remove(&o.id);
-                } else if let Some(existing) = existing {
-                    // Sent before the latest proven amend: only fill progress is taken.
-                    o.price = existing.price;
-                    o.amount = existing.amount;
-                    o.remaining = (o.amount - o.filled).max(0.);
-                }
-            }
             times.insert(e.order_id.to_string(), time);
             if e.exec_type == "filled" || o.remaining == 0. {
                 o.status = OrderStatus::Closed;
@@ -1298,16 +1256,6 @@ impl KrakenSpot {
             o.remaining = (amount - o.filled).max(0.);
             o.last_update = now;
         });
-        let fence = self
-            .account
-            .amend_fences
-            .entry(id.to_owned())
-            .or_insert(AmendFence {
-                owed: 0,
-                after: (price, amount),
-            });
-        fence.owed += 1;
-        fence.after = (price, amount);
     }
     /// Logs a skipped execution row once per order and records its id in `orders`.
     fn execution_rejected(
