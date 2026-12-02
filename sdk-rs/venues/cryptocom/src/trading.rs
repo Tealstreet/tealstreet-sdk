@@ -971,6 +971,16 @@ impl Cryptocom {
             Ok(envelope) if envelope.code == 1110 => {
                 Err(safe_cex_engine::error::REDUCE_ONLY_REFUSED.to_owned())
             }
+            // 43005 POST_ONLY_REJ ends with the engine's post-only reason when it is
+            // definitive; at an ambiguous status it is unproven and keeps its plain text.
+            Ok(envelope)
+                if envelope.code == 43005 && !matches!(response.status, 408 | 429 | 500..) =>
+            {
+                Err(safe_cex_engine::error::post_only_refused_text(&format!(
+                    "Crypto.com API Error {}: {}",
+                    envelope.code, envelope.message
+                )))
+            }
             Ok(envelope) => Err(format!(
                 "Crypto.com API Error {}: {}",
                 envelope.code, envelope.message
