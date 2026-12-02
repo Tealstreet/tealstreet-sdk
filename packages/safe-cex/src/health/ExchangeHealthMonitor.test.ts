@@ -86,6 +86,18 @@ describe('ExchangeHealthMonitor', () => {
       blofinMonitor.dispose();
     });
 
+    it('classifies the post-only refusal and auto-cancel suffix as an order warning', () => {
+      const paradexMonitor = new ExchangeHealthMonitor('paradex');
+      expect(
+        paradexMonitor.processMessage(
+          'Paradex order rejected: POST_ONLY_WOULD_CROSS: the post-only order would have taken liquidity',
+          true,
+          { kind: 'rejected', outcome: 'rejected' },
+        ),
+      ).toBe('order_warning');
+      paradexMonitor.dispose();
+    });
+
     it('keeps a lost stop whose replacement ended in the reduce-only refusal an error', () => {
       const asterMonitor = new ExchangeHealthMonitor('asterdex');
       // The engine's stop_gone_text with AsterDEX's normalised -2022 detail (native probe, m6t1w9).
