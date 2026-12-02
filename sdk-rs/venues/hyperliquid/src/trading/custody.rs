@@ -2,6 +2,7 @@
 #[cfg(test)]
 mod tests;
 use super::*;
+use std::borrow::Cow;
 use safe_cex_engine::CredentialSlot;
 use safe_cex_engine::credential_selection::CredentialRole;
 use safe_cex_engine::request_context::{
@@ -580,12 +581,13 @@ const fn place_refusal(message: &'static str) -> safe_cex_engine::classify::Row 
     }
 }
 /// The user's words for a row refusal. A reduce-only refusal reads as the engine's
-/// one text on every venue; Hyperliquid's own words stay the venue message.
-pub(super) fn refusal_text(error: &str) -> &str {
-    if table_message(error) == REDUCE_ONLY {
-        safe_cex_engine::error::REDUCE_ONLY_REFUSED
-    } else {
-        error
+/// one text on every venue; Hyperliquid's own words stay the venue message. A post-only
+/// refusal keeps its words and ends with the engine's post-only reason.
+pub(super) fn refusal_text(error: &str) -> Cow<'_, str> {
+    match table_message(error) {
+        REDUCE_ONLY => Cow::Borrowed(safe_cex_engine::error::REDUCE_ONLY_REFUSED),
+        POST_ONLY => Cow::Owned(safe_cex_engine::error::post_only_refused_text(error)),
+        _ => Cow::Borrowed(error),
     }
 }
 /// The fixed text of a venue message: it appends " asset=N" and embeds live values.
@@ -1144,7 +1146,7 @@ impl Hyperliquid {
                 if message.is_empty() {
                     refusal_text(error)
                 } else {
-                    message
+                    Cow::Borrowed(message)
                 },
             )?;
             let unknown = matches!(fact.verdict(), Verdict::Unknown(_));
