@@ -867,3 +867,101 @@ fn a_reserved_client_id_that_isnt_an_entry_link_is_read_back() {
     assert!(http(&a).is_empty());
     assert!(done(&a).unwrap().unwrap_err().contains("may still be open"));
 }
+
+/// The lone `order.outcome_unknown` event's `request` and `status` fields.
+fn unknown_telemetry(actions: &[Action]) -> (safe_cex_engine::Value, Option<safe_cex_engine::Value>) {
+    let events: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown" => {
+                Some(event)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(events.len(), 1, "{actions:?}");
+    let field = |name| {
+        events[0]
+            .fields
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.clone())
+    };
+    (field("request").unwrap(), field("status"))
+}
+
+#[test]
+fn a_lost_cascade_call_names_its_own_request() {
+    // TEAL-200: the entry cancel succeeded, so the unknown operation is the cascade
+    // call that was lost (or answered without proof), never the entry cancel.
+    let lose = |e: &mut TestEngine, r: &HttpRequest, how: Option<u16>| -> Vec<Action> {
+        match how {
+            Some(status) => answer(
+                e,
+                r,
+                status,
+                r#"{"success":false,"code":-1000,"message":"The server encountered an internal error"}"#,
+            ),
+            None => {
+                e.handle(
+                    2000.0,
+                    Event::HttpFailed {
+                        request: r.id,
+                        error: "socket closed",
+                    },
+                );
+                let a = e.drain_actions().collect();
+                settle(e, a)
+            }
+        }
+    };
+    let check = |a: &[Action], r: &HttpRequest, status: Option<u16>| {
+        assert!(http(a).is_empty());
+        assert_eq!(failure(a).outcome, Some(safe_cex_engine::Outcome::Unknown));
+        let (request, reported) = unknown_telemetry(a);
+        assert_eq!(request, r.id.0.to_string().into(), "{}", path(r));
+        assert_eq!(reported, status.map(|s| u32::from(s).into()), "{}", path(r));
+    };
+    for step in 0..4 {
+        let mut e = linked();
+        let a = cancel(&mut e, &[ENTRY]);
+        let entry_cancel = only(&a, Method::Delete, "/v1/order");
+        let mut a = answer(&mut e, &entry_cancel, 200, CANCEL_SENT);
+        let mut r = only(&a, Method::Get, ENTRY_PATH);
+        if step > 0 {
+            a = answer(&mut e, &r, 200, &read_back("CANCELLED", 0.0, ENTRY_LINK));
+            r = only(&a, Method::Get, "/v3/positions");
+        }
+        if step > 1 {
+            a = answer(&mut e, &r, 200, FLAT);
+            r = legs_read(&a);
+        }
+        if step > 2 {
+            a = answer(
+                &mut e,
+                &r,
+                200,
+                &algos(&[algo_row("8000000000004562", "SELL", "CLOSE_POSITION")]),
+            );
+            r = only(&a, Method::Delete, "/v3/algo/order/13093753");
+        }
+        assert_ne!(r.id, entry_cancel.id);
+        let a = lose(&mut e, &r, None);
+        check(&a, &r, None);
+    }
+    // An algo cancel answered without proof is Unknown too, and names its status.
+    let mut e = linked();
+    let a = cancelled_unfilled(&mut e);
+    let r = only(&a, Method::Get, "/v3/positions");
+    let a = answer(&mut e, &r, 200, FLAT);
+    let r = legs_read(&a);
+    let a = answer(
+        &mut e,
+        &r,
+        200,
+        &algos(&[algo_row("8000000000004562", "SELL", "CLOSE_POSITION")]),
+    );
+    let r = only(&a, Method::Delete, "/v3/algo/order/13093753");
+    let a = lose(&mut e, &r, Some(500));
+    check(&a, &r, Some(500));
+}
