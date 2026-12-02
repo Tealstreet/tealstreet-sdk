@@ -142,6 +142,8 @@ pub struct Account {
     position_revision: HashMap<String, u64>,
     position_source: HashMap<String, (f64, bool)>,
     order_source: HashMap<String, f64>,
+    /// The venue time (ms) a proven modify executed at, by order id (TEAL-219).
+    modify_executed: HashMap<String, f64>,
     order_revision: HashMap<String, u64>,
     settings_revision: HashMap<String, u64>,
     suppressed: HashSet<String>,
@@ -297,6 +299,16 @@ struct PositionWire<'a> {
     allocated_margin: Option<Num>,
     #[serde(default, alias = "maintenanceMarginFraction")]
     maintenance_margin_fraction: Option<Num>,
+    #[serde(default, alias = "updatedAt")]
+    updated_at: Option<Num>,
+    #[serde(default)]
+    timestamp: Option<Num>,
+    #[serde(default)]
+    transaction_time: Option<Num>,
+}
+/// An order row's own venue times, read when its frame carries none.
+#[derive(Deserialize)]
+struct RowTimes {
     #[serde(default, alias = "updatedAt")]
     updated_at: Option<Num>,
     #[serde(default)]
@@ -1083,6 +1095,7 @@ impl Lighter {
         self.account.suppressed.contains(id)
     }
     pub(crate) fn record_cancel(&mut self, id: &str, _now: f64) {
+        self.account.modify_executed.remove(id);
         self.protection.originals.remove(id);
         self.protection.complex.remove(id);
         self.account.revision += 1;
@@ -1104,10 +1117,10 @@ impl Lighter {
             .insert(id.into(), self.account.revision);
     }
     /// A proven modify of `id` executed at venue time `at` (ms): an order frame
-    /// stamped earlier was sent before it and is stale (TEAL-219).
+    /// carrying an earlier venue time was sent before it and is stale (TEAL-219).
     pub(crate) fn record_modify_executed(&mut self, id: &str, at: f64) {
-        let source = self.account.order_source.entry(id.into()).or_insert(at);
-        *source = source.max(at);
+        let executed = self.account.modify_executed.entry(id.into()).or_insert(at);
+        *executed = executed.max(at);
     }
     pub(crate) fn record_placement(&mut self, order: Order) {
         self.account.revision += 1;
@@ -2687,10 +2700,28 @@ impl Lighter {
         if let Some(raw) = payload.orders {
             let result = each_row(raw, |row: &RawValue, hint| {
                 if let Ok(Some(mut order)) = self.account_map_order(cx, row, hint) {
-                    if let Some(time) =
-                        event_time(frame.timestamp.as_ref(), frame.transaction_time.as_ref())
-                    {
+                    let frame_time =
+                        event_time(frame.timestamp.as_ref(), frame.transaction_time.as_ref());
+                    if let Some(time) = frame_time {
                         order.last_update = time;
+                    }
+                    // Only a venue time orders a frame against a proven modify; an untimed
+                    // frame's local receipt time is another clock and is never compared.
+                    let venue_time = frame_time.or_else(|| {
+                        let times = serde_json::from_str::<RowTimes>(row.get()).ok()?;
+                        event_time(
+                            times.updated_at.as_ref().or(times.timestamp.as_ref()),
+                            times.transaction_time.as_ref(),
+                        )
+                    });
+                    if let (Some(time), Some(&executed)) =
+                        (venue_time, self.account.modify_executed.get(&order.id))
+                        && time < executed
+                    {
+                        return;
+                    }
+                    if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                        self.account.modify_executed.remove(&order.id);
                     }
                     if self
                         .account
