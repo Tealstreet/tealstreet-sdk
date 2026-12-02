@@ -108,6 +108,12 @@ to the read's own rows only if all of these hold:
   since the send, or a read without a time after any write since the send, blocks the move too.
 
 A failed, refused or unconfirming read moves nothing and re-reads the orders.
+So does a confirming read whose row changed since the send to something other
+than what it shows, such as an earlier in-flight edit's proof. A row already
+showing the read, or a newer write, needs no re-read.
+
+Clearing an attached leg (`stopLoss`/`takeProfit` amended to `0`) is an amend too.
+The leg goes only once the read shows it gone, not on the ack.
 
 After the move, a resting-order frame stamped before the read's `updatedTime`
 moves no price or size. It only advances the fill, which never runs backwards,

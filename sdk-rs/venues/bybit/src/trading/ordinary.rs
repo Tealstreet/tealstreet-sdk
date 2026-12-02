@@ -574,7 +574,7 @@ impl BybitLinear {
                 Call::TradingStop => LegIntent::Setting,
                 Call::Amend if amend_virtual => LegIntent::Setting,
                 Call::PartialStop { .. } | Call::RestorePartialStop { .. } => LegIntent::Setting,
-                Call::CancelPartialStop { .. } | Call::ClearAttachedLeg { .. } => {
+                Call::CancelPartialStop { .. } | Call::ClearAttachedLeg => {
                     LegIntent::ProtectionCancel
                 }
                 _ => LegIntent::Command,
@@ -892,7 +892,7 @@ impl BybitLinear {
             socket: self.private.socket,
             snapshot: self.account.orders_snapshot_version,
         });
-        let read_back = matches!(leg.planned.call, Call::Amend)
+        let read_back = matches!(leg.planned.call, Call::Amend | Call::ClearAttachedLeg)
             .then(|| {
                 super::amend_read_back::plan(
                     cx.store,
@@ -2475,7 +2475,7 @@ impl BybitLinear {
         // amend's target (an attached TP/SL's parent).
         let own_target = match &planned.call {
             Call::CancelPartialStop { id, .. } => Some(id.clone()),
-            Call::Amend | Call::ClearAttachedLeg { .. } => fields(&planned.body).order_id,
+            Call::Amend | Call::ClearAttachedLeg => fields(&planned.body).order_id,
             _ => None,
         };
         // A whole answer with item rows or native IDs contradicts itself; an
@@ -2975,7 +2975,7 @@ impl BybitLinear {
                 }
                 decision
             }
-            Call::ClearAttachedLeg { leg } => {
+            Call::ClearAttachedLeg => {
                 let Some(target) = fields(&planned.body).order_id else {
                     return Self::unproven(cx, context, "Bybit amend has no target", &[]);
                 };
@@ -2990,7 +2990,10 @@ impl BybitLinear {
                 if !Self::accepted(cx, context, Vec::new()) {
                     return Decision::Lost;
                 }
-                cx.store.remove_orders(&[leg.as_str()]);
+                // The leg goes once its read-back shows it cleared (TEAL-226).
+                if let Some(read) = active.read_back.take() {
+                    self.send_amend_read_back(cx, read);
+                }
                 Decision::Next(Vec::new())
             }
             Call::Amend => {

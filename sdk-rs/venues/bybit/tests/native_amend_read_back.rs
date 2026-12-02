@@ -640,7 +640,9 @@ fn acked_amend(h: &mut Harness, command: u32, price: f64) {
 #[test]
 fn a_confirming_read_that_loses_its_compare_asks_for_the_orders_again() {
     for variant in [Variant::Linear, Variant::Demo] {
-        let mut h = ready(variant);
+        let mut h = ready_keep(variant);
+        settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, ""));
+        h.requests.clear();
         h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
         // Both edits go out before either read-back answers.
         acked_amend(&mut h, 7, 101.0);

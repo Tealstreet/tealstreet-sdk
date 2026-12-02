@@ -74,9 +74,7 @@ enum Call {
     },
     Amend,
     /// Clears an attached TP/SL, a field of its parent, by amending the field to 0.
-    ClearAttachedLeg {
-        leg: String,
-    },
+    ClearAttachedLeg,
     Cancel {
         ids: Vec<String>,
     },
@@ -1730,9 +1728,7 @@ impl BybitLinear {
                         .str("orderId", parent)
                         .str(field, "0")
                         .finish(),
-                    call: Call::ClearAttachedLeg {
-                        leg: leg.id.clone(),
-                    },
+                    call: Call::ClearAttachedLeg,
                 }],
             });
         }

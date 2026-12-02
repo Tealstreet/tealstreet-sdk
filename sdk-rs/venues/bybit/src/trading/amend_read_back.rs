@@ -28,6 +28,8 @@ struct ProvenRow {
     /// The price or level the amend asked for, and the size.
     price: Option<f64>,
     amount: Option<f64>,
+    /// An attached leg the amend clears (its level set to 0).
+    cleared: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -64,28 +66,31 @@ pub(super) fn plan(store: &Store, body: &str, spot: bool, mark: u64) -> Option<R
     let price = parse(&input.price).or(parse(&input.trigger_price));
     let amount = parse(&input.qty);
     let mut rows = Vec::new();
-    let mut push = |order: &Order, price: Option<f64>, amount: Option<f64>| {
+    let mut push = |order: &Order, price: Option<f64>, amount: Option<f64>, cleared: bool| {
         rows.push(ProvenRow {
             id: order.id.clone(),
             observed: (order.price, order.amount),
             price,
             amount,
+            cleared,
         });
     };
     let order = store.order(&input.order_id)?;
     let filter = spot.then(|| spot_order_filter(order.kind));
     if price.is_some() || amount.is_some() {
-        push(order, price, amount);
+        push(order, price, amount, false);
     }
     for (suffix, level) in [
-        (STOP_LOSS_SUFFIX, parse(&input.stop_loss)),
-        (TAKE_PROFIT_SUFFIX, parse(&input.take_profit)),
+        (STOP_LOSS_SUFFIX, &input.stop_loss),
+        (TAKE_PROFIT_SUFFIX, &input.take_profit),
     ] {
+        let cleared = level.as_deref().and_then(|v| v.parse::<f64>().ok()) == Some(0.0);
+        let level = parse(level);
         // A leg moves with a size edit; the parent's size is what is checked.
-        if (level.is_some() || amount.is_some())
+        if (cleared || level.is_some() || amount.is_some())
             && let Some(leg) = store.order(&format!("{}{suffix}", input.order_id))
         {
-            push(leg, level, None);
+            push(leg, level, None, cleared);
         }
     }
     (!rows.is_empty()).then_some(ReadBack {
@@ -103,13 +108,17 @@ impl ReadBack {
         &self.order_id
     }
 
-    /// Whether the read shows every requested value on a still-resting order.
+    /// Whether the read shows every requested value, and no cleared leg, on a
+    /// still-resting order.
     fn confirmed_by(&self, read: &Mapped) -> bool {
         read.orders[0].status == OrderStatus::Open
             && self.rows.iter().all(|row| {
-                read.orders.iter().any(|order| {
-                    order.id == row.id
-                        && row.price.is_none_or(|price| near(order.price, price))
+                let shown = read.orders.iter().find(|order| order.id == row.id);
+                if row.cleared {
+                    return shown.is_none();
+                }
+                shown.is_some_and(|order| {
+                    row.price.is_none_or(|price| near(order.price, price))
                         && row.amount.is_none_or(|amount| near(order.amount, amount))
                 })
             })
@@ -131,8 +140,8 @@ impl BybitLinear {
     }
 
     /// A read that confirms the edit moves each row still as sent to the read's
-    /// own row. A failed, refused or unconfirming read moves nothing; the census
-    /// it asks for corrects the row.
+    /// own row. A failed, refused or unconfirming read moves nothing, and nor does
+    /// one a row changed under since the send; the census each asks for corrects it.
     pub(crate) fn on_amend_read_back(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -159,30 +168,49 @@ impl BybitLinear {
         let Some(mapped) = mapped.filter(|mapped| read.confirmed_by(mapped)) else {
             return self.refresh_order_source(cx);
         };
+        // A newer write already stands; it needs no correcting.
+        if self
+            .account
+            .newer_write_since(&read.order_id, read.mark, mapped.updated)
+        {
+            return;
+        }
         let now = cx.now;
-        let mut moved = false;
+        let (mut moved, mut behind) = (false, false);
         for row in &read.rows {
-            let still_as_sent = cx.store.order(&row.id).is_some_and(|order| {
+            let shown = mapped.orders.iter().find(|order| order.id == row.id);
+            let stored = cx.store.order(&row.id);
+            let already = match (stored, shown) {
+                (None, None) => true,
+                (Some(stored), Some(shown)) => reads(stored, (shown.price, shown.amount)),
+                _ => false,
+            };
+            let as_sent = stored.is_some_and(|order| {
                 order.status == OrderStatus::Open && reads(order, row.observed)
             });
-            if !still_as_sent
-                || self
-                    .account
-                    .newer_write_since(&read.order_id, read.mark, mapped.updated)
-            {
+            if already {
                 continue;
             }
-            if let Some(order) = mapped.orders.iter().find(|order| order.id == row.id) {
-                cx.store.upsert_order(Order {
+            // Changed since the send, e.g. by an earlier edit's proof: re-read.
+            if !as_sent {
+                behind = true;
+                continue;
+            }
+            match shown {
+                Some(order) => cx.store.upsert_order(Order {
                     last_update: now,
                     ..order.clone()
-                });
-                moved = true;
+                }),
+                None => cx.store.remove_orders(&[row.id.as_str()]),
             }
+            moved = true;
         }
         if moved {
             self.account
                 .note_amend_proven(&read.order_id, mapped.updated);
+        }
+        if behind {
+            self.refresh_order_source(cx);
         }
     }
 }
