@@ -869,3 +869,50 @@ fn a_hyro_snapshot_newer_than_a_read_back_is_not_overwritten() {
     read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
     assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.0, 1.0));
 }
+
+#[test]
+fn a_stale_census_row_keeps_the_proven_row_but_advances_its_fill() {
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, ""));
+    h.requests.clear();
+    h.now += 1.0;
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    h.now += 1.0;
+    reconnect(&mut h);
+    settle_startup_reads(&mut h, &listed("100", "1", "0.4", 1_500, ""));
+    assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.4, 0.6));
+}
+
+#[test]
+fn a_conflicting_frame_at_the_reads_own_time_keeps_the_row_and_re_reads() {
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, ""));
+    h.requests.clear();
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    // A delayed pre-edit frame stamped in the same millisecond.
+    h.message("/v5/private", &row("100", "1", "0", 2_000, ""));
+    assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.0, 1.0));
+    assert!(
+        h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT"),
+        "{:?}",
+        h.paths()
+    );
+    // The same state at the same time is no conflict.
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    h.message("/v5/private", &row("100", "1", "0.2", 1_000, ""));
+    assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.2, 0.8));
+}
+
+#[test]
+fn a_venue_time_far_ahead_of_the_clock_never_freezes_the_row() {
+    let mut h = ready(Variant::Linear);
+    let ahead = h.now as u64 + 24 * 3_600_000;
+    h.message("/v5/private", &row("100", "1", "0", ahead, ""));
+    h.message("/v5/private", &row("102", "1", "0", 1_000, ""));
+    assert_eq!(shape(&h, "o1"), (102.0, 1.0, 0.0, 1.0));
+}
