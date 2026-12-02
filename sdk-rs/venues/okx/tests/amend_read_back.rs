@@ -509,3 +509,119 @@ fn a_census_started_before_the_proof_does_not_restore_the_pre_edit_row() {
     answer(&mut e, census, &order("38000", "4", "0", 1_000, ""), 7.5);
     assert_eq!(row(&e, "123").price, 38500.0);
 }
+
+#[test]
+fn a_delayed_older_frame_cannot_hide_a_newer_one_from_the_read_back() {
+    for newer in [
+        order("38000", "4", "0", 3_000, ""),
+        order("38000", "4", "0", 0, "").replace(r#","uTime":"0""#, ""),
+    ] {
+        let (mut e, private, _) = live();
+        frame(&mut e, private, &order("38000", "4", "0", 1_000, ""), 5.0);
+        let write = amend(&mut e, "123", Some(38500.0), None, 6.0);
+        let out = answer_with(&mut e, &write, 200, &ord_ack(), 7.0);
+        frame(&mut e, private, &newer, 7.1);
+        frame(&mut e, private, &order("38000", "4", "0", 1_500, ""), 7.2);
+        let read = read_request(&out).expect("a read-back");
+        answer_with(
+            &mut e,
+            &read,
+            200,
+            &envelope(&order("38500", "4", "0", 2_000, "")),
+            7.5,
+        );
+        assert_eq!(row(&e, "123").price, 38000.0, "{newer}");
+    }
+}
+
+#[test]
+fn a_frame_older_than_the_read_back_still_advances_the_fill() {
+    let (mut e, private, _) = live();
+    frame(&mut e, private, &order("38000", "4", "0", 1_000, ""), 5.0);
+    let write = amend(&mut e, "123", Some(38500.0), Some(5.0), 6.0);
+    ack_and_read(
+        &mut e,
+        &write,
+        &ord_ack(),
+        &order("38500", "5", "0", 2_000, ""),
+        7.0,
+    );
+    frame(&mut e, private, &order("38000", "4", "2", 1_500, ""), 8.0);
+    let kept = row(&e, "123");
+    assert_eq!((kept.price, kept.amount), (38500.0, 5.0));
+    assert!((kept.filled - 0.02).abs() < 1e-12, "{kept:?}");
+    assert!((kept.remaining - 0.03).abs() < 1e-12, "{kept:?}");
+    frame(&mut e, private, &order("38000", "4", "1", 1_600, ""), 9.0);
+    assert!((row(&e, "123").filled - 0.02).abs() < 1e-12);
+}
+
+#[test]
+fn a_read_back_older_than_an_earlier_proof_moves_nothing() {
+    let (mut e, private, _) = live();
+    frame(&mut e, private, &order("38000", "4", "0", 1_000, ""), 5.0);
+    let write = amend(&mut e, "123", Some(38500.0), None, 6.0);
+    ack_and_read(
+        &mut e,
+        &write,
+        &ord_ack(),
+        &order("38500", "4", "0", 3_000, ""),
+        7.0,
+    );
+    let write = amend(&mut e, "123", Some(38000.0), None, 8.0);
+    ack_and_read(
+        &mut e,
+        &write,
+        &ord_ack(),
+        &order("38000", "4", "0", 1_000, ""),
+        9.0,
+    );
+    assert_eq!(row(&e, "123").price, 38500.0);
+    frame(&mut e, private, &order("38000", "4", "0", 2_000, ""), 10.0);
+    assert_eq!(row(&e, "123").price, 38500.0);
+}
+
+#[test]
+fn a_confirming_read_that_loses_its_compare_asks_for_the_orders_again() {
+    let (mut e, private, _) = live();
+    frame(&mut e, private, &order("38000", "4", "0", 1_000, ""), 5.0);
+    let first = amend(&mut e, "123", Some(38500.0), None, 6.0);
+    let first_out = answer_with(&mut e, &first, 200, &ord_ack(), 6.5);
+    e.handle(
+        7.0,
+        Event::Command(Command::AmendOrder {
+            command: 3,
+            id: "123".into(),
+            price: Some(38600.0),
+            amount: None,
+        }),
+    );
+    let second = prepared(&mut e, 7.0)
+        .into_iter()
+        .find(|a| matches!(a, Action::Http(r) if r.method == Method::Post))
+        .expect("the second amend");
+    let second_out = answer_with(&mut e, &second, 200, &ord_ack(), 7.5);
+    let first_read = read_request(&first_out).expect("first read-back");
+    answer_with(
+        &mut e,
+        &first_read,
+        200,
+        &envelope(&order("38500", "4", "0", 2_000, "")),
+        8.0,
+    );
+    assert_eq!(row(&e, "123").price, 38500.0);
+    let second_read = read_request(&second_out).expect("second read-back");
+    let out = answer_with(
+        &mut e,
+        &second_read,
+        200,
+        &envelope(&order("38600", "4", "0", 3_000, "")),
+        9.0,
+    );
+    let census: Vec<Action> = out
+        .into_iter()
+        .filter(|a| matches!(a, Action::Http(r) if r.url.contains("orders-pending")))
+        .collect();
+    assert!(!census.is_empty(), "a census follows");
+    answer(&mut e, census, &order("38600", "4", "0", 3_000, ""), 10.0);
+    assert_eq!(row(&e, "123").price, 38600.0);
+}
