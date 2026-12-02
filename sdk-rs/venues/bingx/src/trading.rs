@@ -595,8 +595,10 @@ impl Trading {
         ) {
             return false;
         }
+        // A cascade, or an unidentified entry's open-orders check, signs reads.
         let cascades = matches!(&command, Command::CancelOrders { ids, .. }
-            if cascade::any_linked(cx.store, &self.links, ids));
+            if cascade::any_linked(cx.store, &self.links, ids)
+                || !cascade::unidentified(cx, &self.links, ids).is_empty());
         let Some(entry) = Entry::begin(cx, credentials, cascades) else {
             return true;
         };
@@ -1432,7 +1434,14 @@ impl Trading {
                 &run.job.unidentified,
             )
         {
-            run.job.missed.push(note);
+            match note {
+                cascade::Missed::Revealed(note) => run.job.missed.push(note),
+                // Its symbol's one open-orders read follows every cancel.
+                cascade::Missed::Unidentified => match run.job.cascade.as_mut() {
+                    Some(cascade) => run.job.steps.extend(cascade.probe(&ids[0])),
+                    None => run.job.missed.push(cascade::unreported(&ids[0])),
+                },
+            }
         }
         let mut leg_refused = false;
         if let (
@@ -1454,6 +1463,8 @@ impl Trading {
                     // A refused leg cancel is named in the cascade's terminal detail.
                     leg_refused = result.is_err() && !uncertain;
                 }
+                // A probe is a read, never a cancel.
+                cascade::Link::Probe(_) => {}
             }
         }
         if let (Call::Place, Ok([id])) = (&request.call, result.as_deref()) {
@@ -1889,8 +1900,9 @@ impl Trading {
     /// A user's cancel: an unfilled linked entry also takes its legs (TEAL-179).
     fn cancel_orders(&self, cx: &Cx<'_, Pending>, ids: &[String]) -> Result<Job, String> {
         let mut job = self.cancel(cx, ids)?;
-        cascade::attach(cx, &self.links, &mut job, ids);
-        job.unidentified = cascade::unidentified(cx, &self.links, ids);
+        let unidentified = cascade::unidentified(cx, &self.links, ids);
+        cascade::attach(cx, &self.links, &mut job, ids, &unidentified);
+        job.unidentified = unidentified;
         Ok(job)
     }
     fn cancel_all(&self, cx: &Cx<'_, Pending>, symbol: &str) -> Result<Job, String> {
