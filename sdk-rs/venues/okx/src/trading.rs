@@ -275,6 +275,8 @@ struct Job {
     cascade: Vec<Cascade>,
     /// Split brackets this cancel touches: their legs follow only every lot.
     brackets: Vec<Bracket>,
+    /// Native ids of every regular order this command cancels, cascade read or not.
+    cancelling_regular: Vec<String>,
 }
 /// An entry cancelled with zero fill takes its standalone TP/SL legs with it.
 struct Cascade {
@@ -1655,6 +1657,10 @@ impl Okx {
                 });
             }
         }
+        let cancelling_regular: Vec<String> = regular
+            .iter()
+            .filter_map(|c| c.ord_id.map(str::to_owned))
+            .collect();
         let mut steps = Vec::new();
         for batch in regular.chunks(20) {
             steps.push(step(
@@ -1794,6 +1800,7 @@ impl Okx {
         result.optimistic = optimistic;
         result.continue_cancel_errors = true;
         result.cascade = cascade;
+        result.cancelling_regular = cancelling_regular;
         result.cancel_report.unconfirmed = unlinked;
         Ok(result)
     }
@@ -2460,7 +2467,7 @@ impl Okx {
                     }
                     // A lot this command cancels is confirmed only once it reads
                     // cancelled; `live` there is its cancel still landing.
-                    let cancelling = job.cascade.iter().any(|c| c.entry == row.ord_id);
+                    let cancelling = job.cancelling_regular.iter().any(|id| id == row.ord_id);
                     match row.state {
                         "canceled" | "mmp_canceled" => Ok(true),
                         "live" if cancelling => {
@@ -4229,6 +4236,7 @@ fn job(steps: Vec<Step>, finish: Finish) -> Job {
         lookup: None,
         cascade: Vec::new(),
         brackets: Vec::new(),
+        cancelling_regular: Vec::new(),
     }
 }
 /// `Some(true)` when cancelling `order`, the SL leg of a two-leg OKX algo whose
