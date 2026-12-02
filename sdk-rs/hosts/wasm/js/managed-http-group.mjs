@@ -100,8 +100,9 @@ function claimGroup(manager, group) {
             const sendBefore = bounds[i];
             if (!Number.isFinite(rawNow) || !Number.isFinite(sendBefore) || rawNow >= sendBefore) entry.failed = true;
             else {
+              // Before dispatch: a dispatch that throws may already have handed the request off.
+              try { host.noteSend('http', entry.resource.cause); } catch { /* Evidence cannot change the claim. */ }
               entry.response = observeResponse(entry.resource.bound.dispatch());
-              try { host.noteSend('http', entry.resource.cause); } catch { /* Evidence cannot fail a released send. */ }
             }
           } catch (error) { entry.failed = true; entry.error = error; }
         }

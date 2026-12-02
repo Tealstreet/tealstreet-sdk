@@ -251,3 +251,36 @@ test('a stale group member re-prepared outside the command stays the command’s
   assert.deepEqual(error.timeoutEvidence, { stage: 'accepted', ownedSent: true, unattributedSend: false, socketSend: false });
   r.host.dispose();
 });
+
+test('a dispatch that throws after handing the request off still counts as an owned send', async () => {
+  const r = rig({
+    onCommand: () => [prepare(7)],
+    prepareHttp: async () => ({ bind: () => ({ ready: () => true, dispatch: () => { throw new Error('instrumentation after handoff'); } }) }),
+  });
+  const { onStage } = stages();
+  const error = await timedOut(r, { op: 'cancelOrders', ids: ['1'] }, { onStage });
+  assert.equal(error.timeoutEvidence.ownedSent, true);
+  assert.equal(error.outcome, 'unknown');
+  r.host.dispose();
+});
+
+test('a group member whose dispatch throws after handoff still counts as an owned send', async () => {
+  const groupTokens = [7, 8].map((id) => `p1:${id}:1:1`);
+  const groupPermit = 'g1;r1:7:1:1:1;r1:8:1:2:1';
+  const binding = { op: 'managedHttp', phase: 'bindGroup', permit: groupPermit, members: groupTokens.map((preparation, i) => ({ preparation, packet: packet(7 + i) })) };
+  let prepared = 0;
+  const r = rig({
+    onCommand: () => groupTokens.map((preparation, i) => ({ op: 'managedHttp', phase: 'prepare', preparation, intent: 'primary', packet: packet(7 + i) })),
+    prepareHttp: async () => ({ bind: () => ({ ready: () => true, dispatch: () => { throw new Error('instrumentation after handoff'); } }) }),
+  });
+  Object.assign(r.engine, {
+    httpPreparationPending: (value) => groupTokens.includes(value),
+    httpGroupPending: (value) => value === groupPermit,
+    httpPrepared: () => (++prepared === 2 ? JSON.stringify([binding]) : ''),
+    httpClaimGroup: (_, __, bounds) => { bounds.fill(1000); return 1; },
+  });
+  const { onStage } = stages();
+  const error = await timedOut(r, { op: 'placeOrders', orders: [] }, { onStage });
+  assert.equal(error.timeoutEvidence.ownedSent, true);
+  r.host.dispose();
+});

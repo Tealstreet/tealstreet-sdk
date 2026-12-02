@@ -62,9 +62,9 @@ export function bingxWriteShapeFromError(value: unknown): BingxWriteShapeDetail 
 export interface CommandTimeoutEvidence {
   /** The furthest stage the command's own work reached. */
   stage: 'accepted' | 'signed' | 'sent' | 'response';
-  /** An HTTP request the command started reached the transport. */
+  /** An HTTP request the command started was handed to the transport, even one whose dispatch threw. */
   ownedSent: boolean;
-  /** An HTTP request no command started reached the transport while it was pending. */
+  /** An HTTP request no command started was handed to the transport while it was pending. */
   unattributedSend: boolean;
   /** Any socket frame was handed to a socket while it was pending, even one whose send threw. */
   socketSend: boolean;

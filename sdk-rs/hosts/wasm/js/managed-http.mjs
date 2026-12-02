@@ -289,9 +289,10 @@ export class ManagedHttp {
       this.notePreparation(token, resource, 'sent');
       resource.phase = 'released';
       this.assertCurrent(resource);
+      // Before dispatch: a dispatch that throws may already have handed the request off.
+      try { host.noteSend('http', resource.cause); } catch { /* Evidence cannot change the claim. */ }
       response = observeResponse(resource.bound.dispatch()); // Synchronous transport API handoff.
       host.stage(host.stageCauses.get(`http:${request}`), 'sent');
-      try { host.noteSend('http', resource.cause); } catch { /* Evidence cannot fail a released send. */ }
     } catch (error) {
       if (resource.phase === 'released' && this.live(token, resource)) {
         const message = transportFailureMessage(error);
