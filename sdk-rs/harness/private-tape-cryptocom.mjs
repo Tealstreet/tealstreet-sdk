@@ -53,6 +53,8 @@ const placed = order('1003', 'BTCUSD-PERP', 'BUY', '0.0021', '90500.04', { clien
 ws(PRIVATE, message('user.order', [placed]));
 command({ op: 'amendOrder', id: '1003', price: 90510 });
 post('private/amend-order', { order_id: '1003', instrument_name: 'BTCUSD-PERP', new_quantity: '0.0021', new_price: '90510' }, { order_id: '1003' });
+// Rust reads an acknowledged amend back before moving its row (TEAL-226).
+post('private/get-order-detail', { order_id: '1003' }, { ...placed, limit_price: '90510', update_time: 1610000005000 });
 ws(PRIVATE, message('user.order', [{ ...placed, limit_price: '90510', update_time: 1610000005000 }]));
 command({ op: 'cancelOrders', ids: ['1003'] });
 post('private/cancel-order', { instrument_name: 'BTCUSD-PERP', order_id: '1003' }, {});

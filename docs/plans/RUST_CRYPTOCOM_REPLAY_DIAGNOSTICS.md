@@ -8,7 +8,9 @@ Development branch: `test/rust-cryptocom-replay-diagnostics`.
 Crypto.com has nine current protocol declaration keys, more than any remaining
 untouched candidate. Binance Spot has four; WOO and GRVT already belong to
 parked #1944 and #1998. The current private tape hash is
-`4f8906f32518d5ef67894073bc93b78897dda4aa6a66cb5e9738b8e41e6894fd`.
+`4dbab7406cf0baab51f45ad1a7208a70e7a980b582f02bebc565d9058c00b796`, after TEAL-226
+recorded the amend's `get-order-detail` read-back (previously
+`4f8906f32518d5ef67894073bc93b78897dda4aa6a66cb5e9738b8e41e6894fd`).
 Its 69 keys include 25 execution fields, nine hedge-mode fields, 26 caller client
 identities and nine missing-subscription diagnostics: four TS channels and five
 Rust channels, whose contract additionally requires `user.trade`.
