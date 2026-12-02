@@ -4,7 +4,7 @@ import { bingxWriteShapeFromError } from './bingx-write-shape.mjs';
 export { bingxWriteShapeOf, bingxWriteShapeFromError } from './bingx-write-shape.mjs';
 import { historyDecodeOf } from './history-decode.mjs';
 export { historyDecodeOf } from './history-decode.mjs';
-import { COMMAND_TIMEOUT_STAGES, commandTimeoutEvidenceOf } from './command-timeout-evidence.mjs';
+import { commandTimeoutEvidenceOf } from './command-timeout-evidence.mjs';
 export { commandTimeoutEvidenceOf, commandTimeoutEvidenceFromError } from './command-timeout-evidence.mjs';
 import { ENGINE_CANCEL_REASON, ManagedHttp, prepareFetch } from './managed-http.mjs';
 import { transportFailureMessage } from './request-failure.mjs';
@@ -715,27 +715,38 @@ export class EngineHost {
 
   /** Stamps a timed command's stage; observers cannot change the command. */
   stage(command, name) {
-    const pending = command === undefined ? undefined : this.commands.get(command);
-    const evidence = pending?.evidence;
-    if (evidence && COMMAND_TIMEOUT_STAGES.indexOf(name) > COMMAND_TIMEOUT_STAGES.indexOf(evidence.stage)) evidence.stage = name;
-    const onStage = pending?.onStage;
+    const onStage = command === undefined ? undefined : this.commands.get(command)?.onStage;
     if (!onStage) return;
     try { onStage(name); } catch { /* Timing is diagnostic only. */ }
   }
 
+  /** Whether any pending command keeps timeout evidence (it is timed). */
+  timeoutEvidencePending() {
+    for (const pending of this.commands.values()) if (pending.evidence) return true;
+    return false;
+  }
+
   /**
    * Records a physical send on every pending timed command's timeout evidence:
-   * `cause` (the command that started it, if any) owns an HTTP send; a send no
-   * command started is unattributed. Socket sends carry no attribution at all.
+   * `owner` (the command that owns the request, if any) owns an HTTP send; one
+   * no command owns is unattributed. Socket sends carry no owner at all.
    */
-  noteSend(kind, cause) {
+  noteSend(kind, owner) {
     for (const [id, pending] of this.commands) {
       const evidence = pending.evidence;
       if (!evidence) continue;
       if (kind === 'socket') evidence.socketSend = true;
-      else if (id === cause) evidence.ownedSent = true;
-      else if (cause === undefined) evidence.unattributedSend = true;
+      else if (id === owner) {
+        evidence.ownedSent = true;
+        if (evidence.stage === 'accepted') evidence.stage = 'sent';
+      } else if (owner === undefined) evidence.unattributedSend = true;
     }
+  }
+
+  /** A response arrived for a request `owner` owns. */
+  noteResponse(owner) {
+    const evidence = owner === undefined ? undefined : this.commands.get(owner)?.evidence;
+    if (evidence) evidence.stage = 'response';
   }
 
   /** Records that the running timed command owns `key` (a sign, request or preparation). */
@@ -1631,9 +1642,9 @@ export class EngineHost {
         this.managedHttp.execute(action);
         break;
       case 'http': {
-        const cause = this.ownStage(`http:${action.request}`);
-        this.stage(cause, 'sent');
-        this.noteSend('http', cause);
+        this.stage(this.ownStage(`http:${action.request}`), 'sent');
+        // The engine names no owner for a legacy request, and the running command is not one.
+        this.noteSend('http');
         void this.request(action);
         break;
       }

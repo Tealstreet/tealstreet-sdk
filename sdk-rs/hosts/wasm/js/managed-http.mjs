@@ -182,16 +182,7 @@ export class ManagedHttp {
       }
       this.cancel(token); return;
     }
-    if (action.phase === 'prepare') {
-      const { host } = this;
-      const started = host.ownStage(`prepare:${token}`);
-      // A re-prepared request (denied or stale claim) keeps the timed command that first started it.
-      const key = `request:${action.packet?.request}`;
-      const cause = host.stageCauses.get(key) ?? started;
-      if (cause !== undefined && host.commands.get(cause)?.onStage) host.stageCauses.set(key, cause);
-      void this.prepare(action, cause);
-      return;
-    }
+    if (action.phase === 'prepare') { this.host.ownStage(`prepare:${token}`); void this.prepare(action); return; }
     if (action.phase !== 'bind') throw new Error('Invalid managed HTTP phase');
     const resource = this.resources.get(token);
     if (!resource || resource.phase !== 'prepared') return;
@@ -208,14 +199,13 @@ export class ManagedHttp {
     this.claim(token, resource, action.permit, action.packet.request);
   }
 
-  /** `cause`: the command whose work emitted this preparation, if any (timeout evidence). */
-  async prepare(action, cause) {
+  async prepare(action) {
     if (this.groupHandoff) throw new Error('HTTP group handoff cannot be interrupted');
     const { host } = this;
     const token = action.preparation;
     if (this.resources.has(token) || host.disposed
       || !host.invoke(host.engine.httpPreparationPending, token)) return;
-    const resource = { readClass: 'normal', controller: new AbortController(), phase: 'preparing', cause,
+    const resource = { readClass: 'normal', controller: new AbortController(), phase: 'preparing',
       diagnostic: requestFailureFields(action.packet), request: action.packet.request,
       startedAt: host.transport.now(), stageAt: host.transport.now(), preparationStage: 'route_resolve',
       prepareMs: 0, budgetWaitMs: 0, budgetMs: action.packet.timeoutMs,
@@ -229,6 +219,7 @@ export class ManagedHttp {
         throw new HttpPreparationError('invalid');
       }
       resource.assertCurrent = host.commandAdmissions?.get(resource.command);
+      resource.owner = this.evidenceOwner(action.packet.request, resource.command);
       this.assertCurrent(resource);
       const nativeReadClass = typeof host.engine.httpReadClass === 'function'
         ? host.invoke(host.engine.httpReadClass, action.packet.request) : 0;
@@ -252,6 +243,23 @@ export class ManagedHttp {
       const id = String(++this.next);
       host.runFor(host.stageCauses.get(`prepare:${token}`), host.invoke(host.engine.httpPrepared, token, id, prepared.expiresAt, host.transport.now()));
     } catch (error) { this.fail(token, resource, preparationReason(error, 'network'), error); }
+  }
+
+  /**
+   * The command the engine says owns `request`, for timeout evidence only: queried
+   * only while a timed command is pending, and stable across re-preparation, unlike
+   * the running stage cause. Unknown (an older engine, a failed lookup) is no owner.
+   */
+  evidenceOwner(request, known) {
+    const { host } = this;
+    if (known !== undefined) return known;
+    try {
+      if (!host.timeoutEvidencePending() || typeof host.engine.httpCommandOwner !== 'function') return undefined;
+      const owner = host.invoke(host.engine.httpCommandOwner, request);
+      return Number.isSafeInteger(owner) && owner >= 0 ? owner : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   claim(token, resource, permit, request, admitted = false) {
@@ -290,7 +298,7 @@ export class ManagedHttp {
       resource.phase = 'released';
       this.assertCurrent(resource);
       // Before dispatch: a dispatch that throws may already have handed the request off.
-      try { host.noteSend('http', resource.cause); } catch { /* Evidence cannot change the claim. */ }
+      try { host.noteSend('http', resource.owner); } catch { /* Evidence cannot change the claim. */ }
       response = observeResponse(resource.bound.dispatch()); // Synchronous transport API handoff.
       host.stage(host.stageCauses.get(`http:${request}`), 'sent');
     } catch (error) {
@@ -323,6 +331,7 @@ export class ManagedHttp {
     const { host } = this;
     try {
       const value = await response;
+      try { host.noteResponse(resource.owner); } catch { /* Evidence cannot change a response. */ }
       if (this.live(token, resource)) await host.receive(request, value, () => {
         this.assertCurrent(resource);
         return this.live(token, resource);

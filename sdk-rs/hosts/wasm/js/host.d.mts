@@ -56,15 +56,16 @@ export function bingxWriteShapeFromError(value: unknown): BingxWriteShapeDetail 
 
 /**
  * What a timed command had reached when the host's caller deadline fired. Closed
- * fields only; diagnostic evidence that never changes the outcome. `ownedSent: false`
- * is not proof that nothing was sent: socket and unattributed sends carry no owner.
+ * fields only; diagnostic evidence that never changes the outcome. A managed request's
+ * owner is the command the engine names (`httpCommandOwner`). `ownedSent: false` is not
+ * proof that nothing was sent: socket, legacy and ownerless sends carry no owner.
  */
 export interface CommandTimeoutEvidence {
-  /** The furthest stage the command's own work reached. */
-  stage: 'accepted' | 'signed' | 'sent' | 'response';
-  /** An HTTP request the command started was handed to the transport, even one whose dispatch threw. */
+  /** The furthest stage the command's own managed requests reached. */
+  stage: 'accepted' | 'sent' | 'response';
+  /** A managed request the command owns was handed to the transport, even one whose dispatch threw. */
   ownedSent: boolean;
-  /** An HTTP request no command started was handed to the transport while it was pending. */
+  /** A legacy or ownerless HTTP request was handed to the transport while it was pending. */
   unattributedSend: boolean;
   /** Any socket frame was handed to a socket while it was pending, even one whose send threw. */
   socketSend: boolean;

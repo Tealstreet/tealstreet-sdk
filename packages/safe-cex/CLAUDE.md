@@ -1110,10 +1110,10 @@ action, dispose the engine or retry a write. `COMMAND_TIMEOUT` and
 known caller client IDs. Native-generated identity receipts are tracked by the
 bridge-fixes plan; caller IDs alone do not establish complete attribution.
 A timed command's `COMMAND_TIMEOUT` also carries closed `timeoutEvidence`
-(furthest stage, owned HTTP send, unattributed HTTP send, any socket send while
-pending), tagged `timeout_*` through `exchangeErrorTags` (TEALSTREET-NEXT-ES4).
-It is diagnostic only: the outcome stays unknown, and `ownedSent: false` is not
-proof of notSent, because socket and unattributed sends carry no owner.
+(furthest stage, a managed send the engine says it owns, a legacy or ownerless HTTP
+send, any socket send while pending), tagged `timeout_*` through `exchangeErrorTags`
+(TEALSTREET-NEXT-ES4). It is diagnostic only: the outcome stays unknown, and
+`ownedSent: false` is not proof of notSent, because those other sends carry no owner.
 Native rejections retain known partial-order results. SDK worker and outer CLI
 executor error boundaries copy an explicit allowlist of command fields, including IDs and
 partial counts, instead of flattening them or copying arbitrary error objects.

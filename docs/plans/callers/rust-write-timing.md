@@ -24,16 +24,23 @@ The JS host (`EngineHost.command` option `onStage`) attributes the signatures,
 requests and managed preparations a command starts back to that command. Bound
 HTTP groups are not attributed: they report no `sent`/`response`.
 
-**Timeout evidence.** The same attribution gives a timed command's
-`CommandTimeoutError` a closed `timeoutEvidence` record: the furthest stage, whether
-a request it started (legacy, managed or a bound group member) was handed to the
-transport (counted before the synchronous dispatch, so one that throws still counts),
-whether an HTTP request no command started was, and whether any socket
-frame was handed to a socket while it was pending. A request re-prepared after a
-denied or stale claim keeps the command that first prepared it. A bound group member
-counts as an owned send but still reports no `sent`. No URL, body or identifier enters it; `exchangeErrorTags`
-emits `timeout_stage`, `timeout_owned_sent`, `timeout_unattributed_send` and
-`timeout_socket_send`. Untimed commands carry none, and the outcome never changes.
+**Timeout evidence.** A timed command's `CommandTimeoutError` carries a closed
+`timeoutEvidence` record. It does NOT reuse the stage attribution above, which follows
+the running command: the engine drains global work inside any command's run, so that
+command need not own a request it re-prepares.
+- `ownedSent`: a managed request (single or bound group member) the engine names this
+  command as owner of (`httpCommandOwner`, asked at preparation only while a timed
+  command is pending) was handed to the transport, counted before the synchronous
+  dispatch so one that throws still counts. Ownership survives re-preparation.
+- `stage`: `accepted`, then `sent` on an owned send, then `response` when an owned
+  request was answered.
+- `unattributedSend`: a legacy request (the engine names no owner for one) or an
+  ownerless managed request was handed to the transport while it was pending.
+- `socketSend`: any frame was handed to a socket while it was pending.
+
+No URL, body or identifier enters it; `exchangeErrorTags` emits `timeout_stage`,
+`timeout_owned_sent`, `timeout_unattributed_send` and `timeout_socket_send`. Untimed
+commands carry none and ask no owner, and the outcome never changes.
 
 **First-call variance.** The breakdown separates the candidate causes:
 - capability resolution (`placeOrders` awaits `capabilitiesFor`; a mirror's

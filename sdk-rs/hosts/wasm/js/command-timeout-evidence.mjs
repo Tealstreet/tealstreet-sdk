@@ -1,7 +1,7 @@
 // What a timed command had reached when the host's caller deadline fired: closed
 // fields only, never a URL, body or identifier (TEALSTREET-NEXT-ES4). Diagnostic
 // evidence: it never changes the outcome, and `ownedSent: false` is not proof of notSent.
-export const COMMAND_TIMEOUT_STAGES = Object.freeze(['accepted', 'signed', 'sent', 'response']);
+export const COMMAND_TIMEOUT_STAGES = Object.freeze(['accepted', 'sent', 'response']);
 const FIELDS = ['stage', 'ownedSent', 'unattributedSend', 'socketSend'];
 
 /** A frozen copy of exactly the closed record, or undefined. */
