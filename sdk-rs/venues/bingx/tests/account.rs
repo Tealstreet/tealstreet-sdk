@@ -4541,3 +4541,89 @@ fn trigger_market_keeps_native_guarantee_flags_on_its_replacement() {
 
 #[path = "account/protective_reference.rs"]
 mod protective_reference;
+
+/// TEAL-179: a BingX client ID never changes, and a bracket entry's link lives in
+/// it, so a stream update or snapshot row that omits the field keeps the known one.
+#[test]
+fn an_update_without_a_client_id_keeps_the_known_one() {
+    let mut h = Harness::ready();
+    assert_eq!(
+        h.engine
+            .store()
+            .order(ORDER_ID)
+            .unwrap()
+            .client_order_id
+            .as_deref(),
+        Some("client")
+    );
+    h.message(r#"{"e":"ORDER_TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH"}}"#);
+    assert_eq!(
+        h.engine
+            .store()
+            .order(ORDER_ID)
+            .unwrap()
+            .client_order_id
+            .as_deref(),
+        Some("client")
+    );
+    // Claude FINDINGS on 122f49eb: an empty client ID doesn't overwrite it either.
+    h.message(r#"{"e":"ORDER_TRADE_UPDATE","E":1002,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","c":""}}"#);
+    assert_eq!(
+        h.engine
+            .store()
+            .order(ORDER_ID)
+            .unwrap()
+            .client_order_id
+            .as_deref(),
+        Some("client")
+    );
+    h.poll_late(26000.0);
+    h.respond(
+        ORDERS,
+        200,
+        &OPEN.replace(r#","clientOrderId":"client""#, ""),
+    );
+    assert_eq!(
+        h.engine
+            .store()
+            .order(ORDER_ID)
+            .unwrap()
+            .client_order_id
+            .as_deref(),
+        Some("client")
+    );
+}
+
+/// CodeRabbit on 63bab11d: the amendment metadata copy keeps the client ID the
+/// store restored, so an update omitting it still allows an exact amendment.
+#[test]
+fn an_update_without_a_client_id_still_allows_an_amendment() {
+    for stream in [true, false] {
+        let mut h = Harness::ready();
+        if stream {
+            h.message(r#"{"e":"ORDER_TRADE_UPDATE","E":1001,"o":{"i":8389765519993909000,"s":"BTC-USDT","o":"LIMIT","S":"BUY","X":"NEW","q":"0.2","z":"0","p":"59000","ps":"BOTH","f":"GTC"}}"#);
+        } else {
+            h.poll_late(26000.0);
+            h.respond(
+                ORDERS,
+                200,
+                &OPEN.replace(r#","clientOrderId":"client""#, ""),
+            );
+        }
+        h.event(Event::Command(Command::AmendOrder {
+            command: 89,
+            id: ORDER_ID.into(),
+            price: None,
+            amount: Some(0.3),
+        }));
+        assert!(
+            !h.failures.iter().any(|(command, _)| *command == 89),
+            "stream {stream}: {:?}",
+            h.failures
+        );
+        assert!(
+            h.requests.iter().any(|r| r.url.contains("/trade/amend")),
+            "stream {stream}"
+        );
+    }
+}
