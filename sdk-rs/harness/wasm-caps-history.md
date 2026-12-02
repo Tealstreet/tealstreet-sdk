@@ -2783,3 +2783,18 @@ own raise set 18402304. Rule 17 gives ceil((18427386 + 10 KiB) / 1 KiB) KiB =
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18427386 | 18402304 | 18438144 |
+
+## 2026-12-02 — #4008 raises the BingX family cap
+
+At #4008 head `25ffda463` (PR merge ref), Rust SDK run 46798660100 fails `wasm
+family (bingx)` (job 143179795238) and `replay measurement (bingx)`: the sealed
+`wasm-family-bingx` artifact measures 2435745 B (web and Node), over 2432000. #3964's
+own head `195423c41` measures 2426767 B in run 46796060854, so this PR's growth is
+8978 B: TEAL-196's open-orders read for entries with no known client ID (the probe,
+its row reader and its notes). The seal binds the merge ref's tree, so
+`update-wasm-caps.mjs` refuses HEAD; the row applies `nextWasmCap` to the sealed
+size. Every other cap is unchanged.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bingx | 2435745 | 2432000 | 2446336 |
