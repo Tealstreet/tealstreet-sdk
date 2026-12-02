@@ -281,7 +281,8 @@ silently. Each of these ends the command naming what may stay open:
 Every terminal path also carries the earlier unresolved legs and every cascade
 call left unsent. When that detail would overflow the roughly 4 KB terminal
 text budget, the terminal lists every linked entry the cancel covered instead,
-ending in "and N more" if even the list won't fit.
+and every unlinked split lot (below), ending in "and N more" if even the list
+won't fit.
 
 Entries placed before this change have no link and keep the old behaviour:
 their legs stay open after the entry is cancelled.
@@ -306,6 +307,12 @@ whole amount, so the legs protect every lot together.
 - OKX keeps a cancelled, unfilled order for about two hours. Cancel the last lot
   later than that and its siblings read as "no record", so the cancel warns
   instead of cascading.
+- A lot OKX rejected at placement also reads as "no record", so cancelling the
+  rest of that bracket always warns instead of cancelling its legs. This is
+  deliberate: "no record" can't be told apart from a placement still in flight,
+  so cascading on it could cancel legs a live lot still needs (TEAL-199).
+- A lost sibling read is a failed follow-up read, not an unknown write outcome:
+  the lot cancels already settled, and the unread sibling is named.
 - **Boundary: `MAX_LINKED_LOTS` (20).** A bracket that splits into more lots
   still places, unlinked, with its legs as before (lead ruling). Each of its
   lots carries a marker in the link namespace (count `00`, which no link has,
