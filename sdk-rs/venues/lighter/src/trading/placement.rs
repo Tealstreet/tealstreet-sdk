@@ -38,8 +38,9 @@ pub(super) struct ModifyTarget {
     pub observed: (f64, f64),
     /// The modify's native price in store units.
     pub price: f64,
-    /// A size edit: filled plus the native size left, in store units.
-    pub size: Option<f64>,
+    /// A size edit: the filled amount when planned, the native size the modify
+    /// leaves and its step, in store units.
+    pub size: Option<(f64, f64, f64)>,
     /// The account's unordered-write count when the edit was planned.
     pub planned: u64,
 }
@@ -602,10 +603,20 @@ impl Lighter {
         if !movable {
             return;
         }
+        // Every write since planning predates the tx, so the row's filled amount is
+        // the one it executed against; without a tx time only planning's is known.
+        let total = target.size.map(|(planned_filled, left, step)| {
+            let filled = if executed_at.is_some() {
+                before.filled
+            } else {
+                planned_filled
+            };
+            num::adjust(filled + left, step)
+        });
         let now = cx.now;
         cx.store.update_order(id, |order| {
             order.price = target.price;
-            if let Some(amount) = target.size {
+            if let Some(amount) = total {
                 order.amount = amount;
                 order.remaining = num::decimal_subtract(amount, order.filled).max(0.0);
             }
