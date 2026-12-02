@@ -589,3 +589,85 @@ fn timestamp_invalid_has_a_closed_reason() {
     );
     assert!(event.fields.iter().all(|(key, _)| *key != "venueCode"));
 }
+
+fn stream_unavailable(actions: &[Action]) -> Vec<&safe_cex_engine::LogEvent> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Notice(safe_cex_engine::Notice::Event(event))
+                if event.code == safe_cex_engine::log::code::STREAM_UNAVAILABLE =>
+            {
+                Some(event)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// TEAL-192: an auth refusal no closed reason covers means WOO changed something
+/// under us. It is reported once at error level, with closed fields only, so it
+/// can't go silent again; a key problem with a closed reason stays `auth.rejected`.
+#[test]
+fn an_unclassified_auth_refusal_is_reported_once_at_error_level() {
+    let (mut e, mut socket, mut now, _) = started();
+    let unknown = r#"{"event":"auth","success":false,"errorMsg":"something new secret-marker"}"#;
+    let mut reports = 0;
+    for round in 0..2 {
+        now += 1.0;
+        e.handle(
+            now,
+            Event::WsMessage {
+                socket,
+                text: unknown,
+            },
+        );
+        let actions: Vec<_> = e.drain_actions().collect();
+        let events = stream_unavailable(&actions);
+        for event in &events {
+            assert_eq!(event.level, safe_cex_engine::Level::Error);
+            assert!(!event.message.contains("secret-marker"));
+            assert!(
+                event.fields.contains(&("kind", "internal".into())),
+                "{:?}",
+                event.fields
+            );
+            assert!(
+                event
+                    .fields
+                    .iter()
+                    .all(|(_, value)| !format!("{value:?}").contains("secret-marker"))
+            );
+        }
+        reports += events.len();
+        if round == 1 {
+            break;
+        }
+        let (retry, at) = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::SetTimer { timer, at_ms } if *at_ms > now => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .expect("retry");
+        e.handle(at, Event::TimerFired { timer: retry });
+        socket = e
+            .drain_actions()
+            .find_map(|a| match a {
+                Action::WsConnect {
+                    socket,
+                    channel: Some(SocketChannel::Private),
+                    ..
+                } => Some(socket),
+                _ => None,
+            })
+            .expect("private retry");
+        now = at + 1.0;
+        e.handle(now, Event::WsOpened { socket });
+        e.drain_actions().for_each(drop);
+    }
+    assert_eq!(reports, 1);
+
+    let actions =
+        auth_reply_actions(r#"{"event":"auth","success":false,"errorMsg":"signature error"}"#);
+    assert!(stream_unavailable(&actions).is_empty());
+}
