@@ -591,3 +591,90 @@ fn order(id: &str) -> Order {
         extra: None,
     }
 }
+
+/// TEAL-179: a CancelOrders covering a linked bracket entry runs as one serial Plan.
+/// When a call can't be signed and the command ends early, every cancel it never
+/// attempted comes back not cancelled, with the cause, in its row and its text.
+#[test]
+fn a_cascade_ended_by_an_unsigned_call_reports_every_unattempted_cancel() {
+    use safe_cex_engine::write_plan::ElementResult;
+    const LINKED: &str = "tslk0123456789abcdef0123456789abcdefeb";
+    let start = || {
+        let mut h = Harness::new();
+        let linked = Order {
+            client_order_id: Some(LINKED.into()),
+            ..order("one")
+        };
+        h.engine.store_mut().set_orders(vec![linked, order("two")]);
+        h.command(Command::CancelOrders {
+            command: 42,
+            ids: vec!["one".into(), "two".into()],
+        });
+        assert_eq!(h.signs.len(), 1, "a cascade cancels one call at a time");
+        h
+    };
+    let unattempted = |error: &VenueError| {
+        assert!(
+            error.message.contains("Not cancelled") && error.message.contains(": two"),
+            "{}",
+            error.message
+        );
+        let elements = error.elements.as_ref().expect("both cancel outcomes");
+        assert_eq!(elements.len(), 2);
+        assert!(
+            matches!(&elements[1].result, ElementResult::NotSent { error: Some(e) }
+                if e.message.contains("Not attempted")
+                    && e.message.contains(&SignError::Refused.venue_error().message)),
+            "{:?}",
+            elements[1].result
+        );
+    };
+
+    // The entry's own cancel is never signed.
+    let mut h = start();
+    h.refuse(SignError::Refused);
+    let error = h.error().clone();
+    unattempted(&error);
+    assert!(matches!(
+        &error.elements.as_ref().unwrap()[0].result,
+        ElementResult::NotSent { error: Some(_) }
+    ));
+
+    // Codex FINDINGS on 507bf193: an engine-sealed 503 on the entry cancel
+    // still reports the later cancel as not attempted, with the cause.
+    let mut h = start();
+    h.release();
+    h.reply_status(503, "upstream unavailable");
+    let error = h.error().clone();
+    assert!(
+        error.message.contains("Not cancelled") && error.message.contains(": two"),
+        "{}",
+        error.message
+    );
+    let elements = error.elements.as_ref().expect("both cancel outcomes");
+    assert!(
+        matches!(&elements[1].result, ElementResult::NotSent { error: Some(e) }
+            if e.message.contains("Not attempted")),
+        "{:?}",
+        elements[1].result
+    );
+
+    // The entry is cancelled, then its first leg read can't be signed.
+    let mut h = start();
+    h.release();
+    h.reply(&format!(
+        r#"{{"code":0,"data":{{"order":{{"symbol":"BTC-USDT","orderId":"one","side":"BUY","positionSide":"BOTH","type":"LIMIT","executedQty":"0","status":"CANCELLED","time":1000,"updateTime":900000,"clientOrderId":"{LINKED}"}}}}}}"#
+    ));
+    h.refuse(SignError::Refused);
+    let error = h.error().clone();
+    unattempted(&error);
+    for leg in ["stop-loss", "take-profit"] {
+        assert!(
+            error
+                .message
+                .contains(&format!("{leg} of cancelled entry one may still be open")),
+            "{}",
+            error.message
+        );
+    }
+}

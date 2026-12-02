@@ -166,6 +166,10 @@ Bybit's closed later-page read diagnostics and owning-result completeness bridge
 are documented in `sdk-rs/venues/bybit/README.md` under Later-page history failure
 diagnostics. They add no pagination, retry or write authority.
 
+Cancelling an unfilled single-lot BingX bracket entry also cancels its linked TP/SL legs
+(TEAL-179), as on OKX; a partly filled entry keeps them. Link and failure rules:
+`sdk-rs/venues/bingx/README.md` "Entry-cancel TP/SL cascade".
+
 Cancelling an unfilled single-lot WOO bracket entry also cancels its linked positional
 TP/SL (TEAL-182), unless a position on that side is open; a partly filled entry keeps it.
 Link and failure rules: `sdk-rs/venues/woo/README.md` "Entry-cancel TP/SL cascade".

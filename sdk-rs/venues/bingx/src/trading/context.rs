@@ -194,9 +194,11 @@ pub(super) enum Entry {
     Terminal(Context),
 }
 impl Entry {
+    /// `reads`: the command may sign follow-up reads, such as a TP/SL cascade's.
     pub(super) fn begin(
         cx: &mut Cx<'_, Pending>,
         credentials: Option<&Credentials>,
+        reads: bool,
     ) -> Option<Self> {
         if let Some(credentials) = credentials {
             let credential = Credential {
@@ -205,7 +207,7 @@ impl Entry {
             };
             cx.begin_preflight(PreflightPolicy {
                 purpose: PreflightPurpose::WriteAfterReads,
-                read_credential: None,
+                read_credential: reads.then(|| credential.clone()),
                 write_credential: Some(credential.clone()),
             })
             .ok()
