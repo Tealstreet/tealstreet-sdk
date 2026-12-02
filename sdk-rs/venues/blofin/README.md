@@ -31,7 +31,8 @@ current total counts as no resize) is edited in place with one
 `order-detail`; it is never cancelled first (TEAL-29). Live 2026-12-01 on
 DOGE-USDT: in-band moves kept the orderId; a move past the band (`102123`) and a
 matching post-only move (`102060`, Rejected for amends only) left the order
-resting unchanged. BloFin does not say whether `newSize` counts fills, and a row
+resting unchanged; that refusal's message ends with the engine's
+`POST_ONLY_REFUSED` (TEAL-209). BloFin does not say whether `newSize` counts fills, and a row
 can omit `filledSize`, so every resize, and any entry with attached TP/SL, keeps
 the guarded cancel and re-place.
 

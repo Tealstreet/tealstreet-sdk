@@ -547,6 +547,51 @@ fn native_reject_is_definitive_but_unlisted_codes_and_loss_are_unknown() {
     }
 }
 #[test]
+fn a_post_only_reject_keeps_its_text_and_ends_with_the_engine_reason() {
+    use safe_cex_engine::error::POST_ONLY_REFUSED;
+    let mut e = engine();
+    let mut order = opts();
+    order.time_in_force = Some(TimeInForce::PostOnly);
+    let r = place(&mut e, order);
+    assert_eq!(packet(&r)["params"]["reject_post_only"], true);
+    // docs.deribit.com/articles/errors: 11054 post_only_reject.
+    let body = json!({"jsonrpc":"2.0","id":packet(&r)["id"],
+        "error":{"code":11054,"message":"post_only_reject"}})
+    .to_string();
+    e.handle(
+        1001.,
+        Event::HttpResponse {
+            request: r.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: &body,
+            },
+        },
+    );
+    let a = prepared_now(&mut e);
+    let error = a
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(error.clone()),
+            _ => None,
+        })
+        .expect("the post-only refusal");
+    assert!(
+        error.message.ends_with(POST_ONLY_REFUSED),
+        "{}",
+        error.message
+    );
+    assert!(error.message.starts_with("drb RPC refusal/error 11054"));
+    assert_eq!(
+        (error.kind, error.outcome),
+        (
+            Some(safe_cex_engine::ErrorKind::Rejected),
+            Some(Outcome::Rejected)
+        )
+    );
+}
+#[test]
 fn unknown_outcome_reads_back_by_label_without_replaying_write() {
     let mut e = engine();
     let r = place(&mut e, opts());
