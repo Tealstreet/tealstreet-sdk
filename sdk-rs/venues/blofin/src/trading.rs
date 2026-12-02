@@ -1521,7 +1521,10 @@ impl Blofin {
         let mut fields = Vec::new();
         let mut rows = Vec::new();
         let mut leg_edit = None;
-        let proven_size = size.map(|size| (crate::account::clean(size * contract), size));
+        // A size edit leaves the total asked for; `size` is what is left of it.
+        let proven_size = amount
+            .zip(size)
+            .map(|(total, size)| (crate::account::clean(total * contract), size));
         let (path, read, key) = if leg && !source.tpsl_id.is_empty() {
             // A standalone TP/SL order: its legs and size.
             if let Some(trigger) = trigger {
