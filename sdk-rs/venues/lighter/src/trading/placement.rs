@@ -183,8 +183,8 @@ struct TxReply {
     event_info: String,
     #[serde(default)]
     message: String,
-    /// The sequencer's time for the tx in µs, the clock order frames are stamped
-    /// with. Read leniently: it only orders frames and must never fail the proof.
+    /// The sequencer's time for the tx (µs; units detected as for frames), the clock
+    /// order frames are stamped with. Read leniently: it must never fail the proof.
     #[serde(default)]
     transaction_time: Option<serde_json::Value>,
 }
@@ -510,8 +510,8 @@ impl Lighter {
                                 serde_json::Value::String(s) => s.parse().ok(),
                                 _ => None,
                             })
-                            .filter(|micros| micros.is_finite() && *micros > 0.0)
-                            .map(|micros| micros / 1000.0);
+                            .filter(|time| time.is_finite() && *time > 0.0)
+                            .map(crate::account::venue_millis);
                         proof.verdicts.insert(id, Verdict::Live);
                     }
                     _ => {}
@@ -583,6 +583,9 @@ impl Lighter {
         let (price, amount) = target.observed;
         let as_planned = crate::account::near(before.price, price)
             && crate::account::near(before.amount, amount);
+        if before.status != OrderStatus::Open {
+            return;
+        }
         let movable = match executed_at {
             Some(at) => {
                 let movable = self.modify_movable(id, at, target.planned);
@@ -591,7 +594,7 @@ impl Lighter {
             }
             None => as_planned,
         };
-        if before.status != OrderStatus::Open || !movable {
+        if !movable {
             return;
         }
         let now = cx.now;

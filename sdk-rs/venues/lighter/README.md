@@ -114,26 +114,32 @@ size edit the amount (filled plus the native base amount left, converted from th
 venue's integer units) and remaining. A successful proof runs no refresh, so with
 the private socket down nothing else would. A failed or unproven modify leaves the
 row. The tx read-back carries the sequencer's `transaction_time` (µs), the clock
-order frames' `transaction_time` uses (checked against mainnet: a trade's
-`transaction_time` equals its tx read-back's). With it, the row moves only if
-every write to it since the edit was planned is stamped before the tx:
+an order frame's frame-level `transaction_time` (the tx that sent it) uses —
+checked against mainnet: a trade's `transaction_time` equals its tx read-back's;
+the existing per-order source guard already orders frames by it. With it, the row
+moves only if every write to it since the edit was planned is a frame stamped
+before the tx:
 
-- an applied frame or census row stamped at or after the tx is newer than the
-  proof, so the row it left stands, even one back at the planned value;
-- a write since planning that carries no `transaction_time` (an untimed frame, or
-  a census row without one) cannot be ordered, so it blocks the move too;
-- a row last set by writes stamped before the tx moves (an edit made elsewhere
+- a frame stamped at or after the tx is newer than the proof, so the row it left
+  stands, even one back at the planned value;
+- a write since planning that no frame-level time orders (an untimed frame, a
+  frame with only row-level times, or any census row) blocks the move, and the
+  row waits for the next frame or census;
+- a row last set by frames stamped before the tx moves (an edit made elsewhere
   that the modify then overrode);
 - a later frame stamped before the tx is stale and dropped, including an edit made
   elsewhere the store never saw and both older frames after an edit away and back.
 
-Only `transaction_time` is compared: `updated_at` is whole seconds and an untimed
-frame's receipt time is the local clock, so such frames are never dropped by the
-proof. Without a time on the read-back, only a row still reading the (price,
-amount) it read when the edit was planned moves, and no frame is dropped. A dropped
-older frame takes its fill progress with it; the edit's own frame or the next census
-carries the cumulative fill. The records end with the order (terminal frame, REST
-cancel, or a census that no longer lists it).
+Only a frame-level `transaction_time` is compared: `updated_at` is whole seconds,
+an untimed frame's receipt time is the local clock, and nothing shows that an
+order row's own `transaction_time` advances on every change, so none of those
+ever drops a frame or orders a write. Without a time on the read-back, only a row
+still reading the (price, amount) it read when the edit was planned moves and no
+frame is dropped; there an untimed frame back at the planned value can be
+overwritten until the next frame or census. A dropped older frame takes its fill
+progress with it; the edit's own frame or the next census carries the cumulative
+fill. The records end with the order (terminal frame, REST cancel, or a census
+that no longer lists it).
 
 **A failed or unproven transaction resyncs the nonce.** A failed tx did not
 take its nonce, so continuing the local sequence made the next write fail

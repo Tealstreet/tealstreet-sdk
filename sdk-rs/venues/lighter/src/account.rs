@@ -311,12 +311,6 @@ struct PositionWire<'a> {
     #[serde(default)]
     transaction_time: Option<Num>,
 }
-/// An order row's own `transaction_time`, read when its frame carries none.
-#[derive(Deserialize)]
-struct RowTransactionTime {
-    #[serde(default)]
-    transaction_time: Option<Num>,
-}
 /// The latest venue `transaction_time` (ms) among an order's applied writes, and
 /// the `unordered_writes` count at its latest write carrying none.
 #[derive(Default)]
@@ -685,7 +679,7 @@ fn normalized(text: &str) -> String {
     text.to_ascii_uppercase().replace(['-', ' '], "_")
 }
 /// Seconds, milliseconds or microseconds to milliseconds.
-fn venue_millis(time: f64) -> f64 {
+pub(crate) fn venue_millis(time: f64) -> f64 {
     if time >= 100_000_000_000_000.0 {
         time / 1000.0
     } else {
@@ -2277,22 +2271,19 @@ impl Lighter {
             self.census_follow_up(cx, census.started);
             return;
         }
-        for (order, raw) in &census.originals {
-            let applied = !refused.contains(&order.symbol)
+        // A census row carries no time that orders it against a proven modify.
+        for (order, _) in &census.originals {
+            if !refused.contains(&order.symbol)
                 && self
                     .account
                     .order_revision
                     .get(&order.id)
                     .copied()
                     .unwrap_or(0)
-                    <= revision;
-            if applied && cx.store.order(&order.id).is_some() {
-                let venue_time = serde_json::from_str::<RowTransactionTime>(raw)
-                    .ok()
-                    .and_then(|times| times.transaction_time)
-                    .filter(|n| n.0 > 0.0)
-                    .map(|n| venue_millis(n.0));
-                self.note_order_write(&order.id, venue_time);
+                    <= revision
+                && cx.store.order(&order.id).is_some()
+            {
+                self.note_order_write(&order.id, None);
             }
         }
         for (order, raw) in census.originals {
@@ -2763,18 +2754,13 @@ impl Lighter {
                     if let Some(time) = frame_time {
                         order.last_update = time;
                     }
-                    // Only `transaction_time` shares a proven modify's clock and resolution;
-                    // `updated_at` is whole seconds and an untimed frame's receipt time is local.
-                    let row_time = || {
-                        serde_json::from_str::<RowTransactionTime>(row.get())
-                            .ok()?
-                            .transaction_time
-                    };
+                    // Only the frame's `transaction_time` (the tx that sent it) orders it
+                    // against a proven modify: `updated_at` is whole seconds, a row's own
+                    // time is not shown to advance on every change, and receipt time is local.
                     let venue_time = frame
                         .transaction_time
                         .as_ref()
                         .map(|n| n.0)
-                        .or_else(|| row_time().map(|n| n.0))
                         .filter(|&time| time > 0.0)
                         .map(venue_millis);
                     if let (Some(time), Some(&executed)) =
