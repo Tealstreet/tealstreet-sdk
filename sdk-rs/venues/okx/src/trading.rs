@@ -2903,8 +2903,20 @@ impl Okx {
         // A refused envelope with no failing rows is one whole native failure.
         if !matches!(envelope.code, "0" | "2") && acks.iter().all(|a| matches!(a.s_code, "" | "0"))
         {
+            // A placement row naming the order it created contradicts the refusal.
+            let placing = self
+                .trading
+                .jobs
+                .get(&request.command)
+                .and_then(|job| job.steps.front())
+                .is_some_and(|step| step.collect_ids);
+            let accepted = placing
+                && acks
+                    .iter()
+                    .any(|a| !a.ord_id.is_empty() || !a.algo_id.is_empty());
             let message = write_failure_message(&envelope);
-            return self.failure(cx, request, Some(envelope.code), message, response.status);
+            let code = Some(envelope.code);
+            return self.failure_with(cx, request, code, message, response.status, !accepted);
         }
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
@@ -3370,16 +3382,44 @@ impl Okx {
         message: String,
         status: u16,
     ) {
+        self.failure_with(cx, request, code, message, status, true);
+    }
+
+    /// `refusable` is false when a row contradicts the failure, so it ends Unknown.
+    fn failure_with(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        code: Option<&str>,
+        message: String,
+        status: u16,
+        refusable: bool,
+    ) {
         let evidence = code
             .filter(|code| !code.is_empty())
             .map(|code| native(code, &message));
-        let failure = cx.http_write_failure(
-            &request.context,
-            &CODES,
-            evidence.as_ref(),
-            message.clone(),
-            None,
-        );
+        let failure = if refusable {
+            cx.http_write_failure(
+                &request.context,
+                &CODES,
+                evidence.as_ref(),
+                message.clone(),
+                None,
+            )
+        } else {
+            // A contradicting row weakens the classified fact; it never proves a refusal.
+            cx.classify_write(&request.context, &CODES, evidence.as_ref(), message.clone())
+                .and_then(|fact| {
+                    let fact = fact.unproven();
+                    let verdict = fact.verdict();
+                    let failed = WriteFact::Failed {
+                        fact,
+                        known_effects: false,
+                    };
+                    let grant = cx.http_write_fact(&request.context, failed, None)?;
+                    Ok((verdict, grant))
+                })
+        };
         let (verdict, grant) = match failure {
             Ok((verdict, grant)) => (Ok(verdict), grant),
             Err(error) => (Err(error), None),

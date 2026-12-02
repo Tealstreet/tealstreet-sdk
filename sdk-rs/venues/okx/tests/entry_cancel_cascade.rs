@@ -4,7 +4,7 @@
 mod support;
 
 use safe_cex_engine::model::*;
-use safe_cex_engine::{Action, Command, Engine, Event, Method, Notice};
+use safe_cex_engine::{Action, Command, Engine, Event, Method, Notice, Outcome};
 use safe_cex_venue_okx::Okx;
 use support::*;
 
@@ -1293,10 +1293,32 @@ fn a_leg_okx_refused_at_placement_is_absent_not_unknown() {
         5.6,
     );
     let out = prepared(&mut e, 5.6);
+    let error = out
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 7, error }) => Some(error.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the refused leg ends the placement: {out:?}"));
+    // The engine itself reports both take-profits as not placed.
+    let legs: Vec<_> = error
+        .elements
+        .iter()
+        .flat_map(|elements| elements.0.iter())
+        .filter(|leg| {
+            leg.element
+                .client_order_id
+                .as_deref()
+                .is_some_and(|id| id.ends_with('t'))
+        })
+        .collect();
+    assert_eq!(legs.len(), 2, "{error:?}");
     assert!(
-        out.iter()
-            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 7, .. }))),
-        "the refused leg ends the placement: {out:?}"
+        legs.iter().all(|leg| matches!(
+            leg.result,
+            safe_cex_engine::write_plan::ElementResult::NotSent { .. }
+        )),
+        "{error:?}"
     );
     let out = cancel_ladder_with_absent_legs(&mut e, &entries);
     assert!(failed(&out).is_none(), "{:?}", failed(&out));
@@ -1305,34 +1327,67 @@ fn a_leg_okx_refused_at_placement_is_absent_not_unknown() {
 
 #[test]
 fn a_leg_placed_or_lost_and_not_yet_seen_is_still_named() {
-    // Control: an accepted leg OKX doesn't show yet, or a placement whose answer
-    // was lost, may still be open.
-    for accepted in [true, false] {
+    // Control: an accepted leg OKX doesn't show yet, a placement whose answer was
+    // lost, or one a rate limit (50011) answered without proving it refused, may
+    // still be open.
+    for case in ["accepted", "lost", "rate limited"] {
         let mut e = trading_engine();
         let (entries, out) = take_profit_ladder(&mut e, &["38000"]);
         let r = request(&out).clone();
-        if accepted {
-            reply(
+        match case {
+            "accepted" => reply(
                 &mut e,
                 &Action::Http(r),
                 &envelope(r#"{"algoId":"11","sCode":"0","sMsg":""}"#),
                 5.6,
-            );
-        } else {
-            e.handle(
+            ),
+            "lost" => e.handle(
                 5.6,
                 Event::HttpFailed {
                     request: r.id,
                     error: "connection lost",
                 },
-            );
+            ),
+            _ => reply(
+                &mut e,
+                &Action::Http(r),
+                r#"{"code":"50011","msg":"Rate limit reached","data":[]}"#,
+                5.6,
+            ),
         }
         prepared(&mut e, 5.6);
         let out = cancel_ladder_with_absent_legs(&mut e, &entries);
         let message = failed(&out).expect("a leg that may exist is named");
         assert!(
             message.contains("take-profit of cancelled entry 1"),
-            "{accepted}: {message}"
+            "{case}: {message}"
         );
     }
+}
+
+#[test]
+fn a_refusal_whose_row_names_the_created_leg_is_unknown_not_absent() {
+    // A refused envelope over a row accepting the leg with its algoId contradicts
+    // itself: the leg may exist, so the placement is Unknown and its cancel names it.
+    let mut e = trading_engine();
+    let (entries, out) = take_profit_ladder(&mut e, &["38000"]);
+    let r = request(&out).clone();
+    reply(
+        &mut e,
+        &Action::Http(r),
+        r#"{"code":"51000","msg":"Parameter error","data":[{"algoId":"11","sCode":"0","sMsg":""}]}"#,
+        5.6,
+    );
+    let out = prepared(&mut e, 5.6);
+    let outcome = out.iter().find_map(|a| match a {
+        Action::Notice(Notice::CommandFailed { command: 7, error }) => Some(error.outcome),
+        _ => None,
+    });
+    assert_eq!(outcome, Some(Some(Outcome::Unknown)), "{out:?}");
+    let out = cancel_ladder_with_absent_legs(&mut e, &entries);
+    let message = failed(&out).expect("a leg that may exist is named");
+    assert!(
+        message.contains("take-profit of cancelled entry 1"),
+        "{message}"
+    );
 }
