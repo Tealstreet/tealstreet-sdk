@@ -207,6 +207,19 @@ struct Step {
     /// This step's part in an entry-cancel TP/SL cascade (TEAL-19).
     cascade: Option<CascadeStep>,
 }
+/// The bracket-linked `algoClOrdId` a leg placement step would create.
+fn placed_leg_link(step: &Step) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Leg {
+        algo_cl_ord_id: String,
+    }
+    if step.path != "/api/v5/trade/order-algo" || step.query.is_some() {
+        return None;
+    }
+    let id = serde_json::from_str::<Leg>(&step.body).ok()?.algo_cl_ord_id;
+    reserved_link_id(&id).then_some(id)
+}
 impl Step {
     fn cancels(&self) -> bool {
         self.leg_delete
@@ -225,8 +238,24 @@ pub struct TradingState {
     /// acknowledgement, and may omit or change the client ID. Kept until the
     /// order is terminal, so no later placement evicts a live entry's (TEAL-19).
     links: HashMap<String, String>,
+    /// Linked leg `algoClOrdId`s this client proved OKX never created: refused
+    /// with a 51xxx, or never sent after the command stopped. Oldest first.
+    absent_legs: VecDeque<String>,
 }
+/// Past this an evicted leg reads as possibly in flight again, which fails closed.
+const ABSENT_LEGS_KEPT: usize = 256;
 impl TradingState {
+    /// Every linked leg placement this ended job never created: the steps it left
+    /// unsent, and its current one when that was refused or never sent.
+    fn remember_absent_legs(&mut self, steps: &VecDeque<Step>, current_absent: bool) {
+        let skip = usize::from(!current_absent);
+        for id in steps.iter().skip(skip).filter_map(placed_leg_link) {
+            if self.absent_legs.len() == ABSENT_LEGS_KEPT {
+                self.absent_legs.pop_front();
+            }
+            self.absent_legs.push_back(id);
+        }
+    }
     /// Takes only the links, so it can run while a job is borrowed.
     fn remember_link(links: &mut HashMap<String, String>, id: &str, link: Option<&str>) {
         if let Some(link) = link {
@@ -2306,6 +2335,7 @@ impl Okx {
         at: CascadeStep,
     ) {
         let protocol_now = cx.protocol_now();
+        let absent_legs = &self.trading.absent_legs;
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
@@ -2505,8 +2535,9 @@ impl Okx {
                 let expected = format!("{}{}", cascade.link, leg_mark(kind));
                 let live = rows.and_then(|rows| match rows.as_slice() {
                     // The entry names this leg, so absence on a recent entry may be a
-                    // placement still in flight; on an older one it was never placed.
-                    [] if cascade.settled => Ok(None),
+                    // placement still in flight; on an older one it was never placed,
+                    // as it wasn't when this client saw it refused or never sent.
+                    [] if cascade.settled || absent_legs.contains(&expected) => Ok(None),
                     [] => Err("OKX has no record of it yet".to_owned()),
                     [row]
                         if row.inst_id == cascade.inst_id
@@ -3490,6 +3521,11 @@ impl Okx {
         let Some(mut job) = self.trading.jobs.remove(&command) else {
             return;
         };
+        // Read before an earlier effect clears the outcome: a refused leg is still absent.
+        let current_absent =
+            !uncertain && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent));
+        self.trading
+            .remember_absent_legs(&job.steps, current_absent);
         // Every unresolved leg, and every cascade call left unsent or unproven,
         // names what may stay open (TEAL-19).
         let mut notes = job.cancel_report.notes();

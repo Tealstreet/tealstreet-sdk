@@ -1209,3 +1209,130 @@ fn a_retry_after_a_conflicting_read_back_still_fails_closed() {
         );
     }
 }
+
+/// Places one take-profit-only bracket per price in a single command, accepts
+/// the entry batch as ordIds `1..`, and returns the entries' client IDs with the
+/// actions asking for the first leg write.
+fn take_profit_ladder(e: &mut Engine<Okx>, prices: &[&str]) -> (Vec<String>, Vec<Action>) {
+    e.handle(
+        5.,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: prices
+                .iter()
+                .map(|price| {
+                    serde_json::from_str(&format!(
+                        r#"{{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":{price},"takeProfit":45000}}"#
+                    ))
+                    .unwrap()
+                })
+                .collect(),
+        }),
+    );
+    let out = prepared(e, 5.);
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(request(&out).body.as_deref().unwrap()).unwrap();
+    let entries: Vec<String> = rows
+        .iter()
+        .map(|row| row["clOrdId"].as_str().unwrap().to_owned())
+        .collect();
+    let acks: Vec<_> = (1..=prices.len())
+        .map(|n| serde_json::json!({"ordId": n.to_string(), "sCode": "0", "sMsg": ""}))
+        .collect();
+    let action = Action::Http(request(&out).clone());
+    reply(
+        e,
+        &action,
+        &serde_json::json!({"code":"0","data":acks}).to_string(),
+        5.5,
+    );
+    (entries, prepared(e, 5.5))
+}
+
+/// Cancels the ladder's entries, answering each entry read as cancelled unfilled
+/// and each leg read with OKX's "Order does not exist", all inside the window.
+fn cancel_ladder_with_absent_legs(e: &mut Engine<Okx>, entries: &[String]) -> Vec<Action> {
+    let ids: Vec<String> = (1..=entries.len()).map(|n| n.to_string()).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let out = cancel(e, &ids);
+    let mut out = ok_cancel(e, &out, 6.);
+    while let Some(r) = out.iter().find_map(|a| match a {
+        Action::Http(r) if r.method == Method::Get && !r.url.contains("orders-pending") => {
+            Some(r.clone())
+        }
+        _ => None,
+    }) {
+        let body = if r.url.contains("/api/v5/trade/order?") {
+            let id = r.url.split("ordId=").nth(1).unwrap();
+            let client = &entries[id.parse::<usize>().unwrap() - 1];
+            envelope(&format!(
+                r#"{{"instId":"BTC-USDT-SWAP","ordId":"{id}","clOrdId":"{client}","state":"canceled","accFillSz":"0","side":"buy"}}"#
+            ))
+        } else {
+            assert!(r.url.contains("/api/v5/trade/order-algo?"), "{}", r.url);
+            r#"{"code":"51603","msg":"Order does not exist","data":[]}"#.into()
+        };
+        reply(e, &Action::Http(r), &body, 6.);
+        out = prepared(e, 6.);
+    }
+    out
+}
+
+#[test]
+fn a_leg_okx_refused_at_placement_is_absent_not_unknown() {
+    // TEALSTREET-NEXT-ES8: a take-profit ladder whose first leg OKX refused, then
+    // cancelled at once. The refused leg and the one never sent after it can't exist.
+    let mut e = trading_engine();
+    let (entries, out) = take_profit_ladder(&mut e, &["38000", "37000"]);
+    let r = request(&out).clone();
+    assert!(r.url.ends_with("/api/v5/trade/order-algo"), "{}", r.url);
+    reply(
+        &mut e,
+        &Action::Http(r),
+        r#"{"code":"1","msg":"","data":[{"algoId":"","sCode":"51279","sMsg":"TP trigger price cannot be lower than the last price"}]}"#,
+        5.6,
+    );
+    let out = prepared(&mut e, 5.6);
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 7, .. }))),
+        "the refused leg ends the placement: {out:?}"
+    );
+    let out = cancel_ladder_with_absent_legs(&mut e, &entries);
+    assert!(failed(&out).is_none(), "{:?}", failed(&out));
+    assert!(done(&out), "{out:?}");
+}
+
+#[test]
+fn a_leg_placed_or_lost_and_not_yet_seen_is_still_named() {
+    // Control: an accepted leg OKX doesn't show yet, or a placement whose answer
+    // was lost, may still be open.
+    for accepted in [true, false] {
+        let mut e = trading_engine();
+        let (entries, out) = take_profit_ladder(&mut e, &["38000"]);
+        let r = request(&out).clone();
+        if accepted {
+            reply(
+                &mut e,
+                &Action::Http(r),
+                &envelope(r#"{"algoId":"11","sCode":"0","sMsg":""}"#),
+                5.6,
+            );
+        } else {
+            e.handle(
+                5.6,
+                Event::HttpFailed {
+                    request: r.id,
+                    error: "connection lost",
+                },
+            );
+        }
+        prepared(&mut e, 5.6);
+        let out = cancel_ladder_with_absent_legs(&mut e, &entries);
+        let message = failed(&out).expect("a leg that may exist is named");
+        assert!(
+            message.contains("take-profit of cancelled entry 1"),
+            "{accepted}: {message}"
+        );
+    }
+}

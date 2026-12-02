@@ -271,7 +271,12 @@ silently. Each of these ends the command naming what may stay open:
   flight. Each write takes at most two 20 s attempts and the extra write covers
   the entry's own call. The 30 s is OKX's request-time tolerance, which bounds
   the cancelling client's clock error. On an older entry the leg was never
-  placed;
+  placed. Inside the bound, a leg this client saw OKX refuse (`51xxx`), or
+  never sent because its placement command stopped first, is also absent
+  (TEALSTREET-NEXT-ES8: a take-profit ladder whose first leg was refused, then
+  cancelled at once). OKX alone can't tell such a leg from one still in flight,
+  so a leg placed from another client or session, accepted, or lost in transit
+  is still named. The client keeps the last 256 such legs;
 - a leg row that fails the checks above, or in a state that is neither active
   nor proven terminal (`effective`, `canceled`, `order_failed`,
   `partially_failed`);
