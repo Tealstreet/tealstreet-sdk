@@ -118,22 +118,22 @@ Risk Profile estimates up OR down, not up AND down, meaning it shows what happen
 - **∼** - Estimated or Approximate
 - **Σ** - Sigma or Total or Sum
 - **Δ** - Delta or Change
-- **Price Direction** - ◆ is the center. Price either goes up (▲) or down (▼) from here. In Dynamic mode, the center ◆ is Last Price. In Static mode, the center ◆ is your Entry Price.
+- **Price** - ◆ is the center. Price either goes up (▲) or down (▼) from here. In Dynamic mode, the center ◆ is Last Price. In Static mode, the center ◆ is your Entry Price. The percent in brackets is this price's distance from your entry (from Last Price when you have no position).
 - **Event** - VERY IMPORTANT - What happens at this price based on your orders / position. An event could be a take profit, stop loss, add size, new position, etc.
-- **Order Size** - Size of this order (if an order) and how much it will increase (+) or decrease (-) your position.
+- **Order Size** - Size of this order (if an order) and how much it will increase (+) or decrease (-) your position. For a full-position TP/SL this is the amount it actually closes, and 0 if nothing is left to close (see below).
 - **Pos. Size** - Size of your position. This size is after the order fills, if an order event.
 - **Avg. Entry** - Avg. entry at this event. Calculated based on prior fills up to this point (event).
-- **∼Lev.** - Expected leverage at this event (for the current market only).
-- **∼Unrl. PnL** - Unrealized PnL at this price. Based on orders being filled and position changes up until this point (event).
-- **∼Real PnL Δ** - Realized pnl at this event.
-- **∼Σ Real PnL** - Total cumulative realized PnL up to this event.
-- **∼Σ PnL** - Total cumulative PnL up to this event.<br /><code>Σ PnL = Unrl. Pnl + Σ Real PnL</code>
-- **∼Σ Margin** - Total margin at this event.<br /><code>Σ Margin = Prior Σ Margin + Σ PnL</code>
-- **∼Margin Δ** - Margin change percentage at this event.<br /><code>Margin Δ = (Current Σ Margin - Prior Σ Margin) / Prior Σ Margin</code>
-- **∼Σ Margin Δ** - Total cumulative margin change percentage from the starting ◆ margin to this event. Resets at position close. Change is from Σ PnL.<br /><code>Σ Margin Δ = (Current Margin - Starting Margin) / Starting Margin</code>
-- **∼Σ Balance** - Total balance at this event.<br /><code>Σ Balance = Current Balance + Σ Real PnL</code>
-- **∼Balance Δ** - Balance change percentage at this event. Change is from Realized PnL.<br /><code>Balance Δ = (Current Σ Balance - Prior Σ Balance) / Prior Σ Balance</code>
-- **∼Σ Balance Δ** - Total cumulative balance change percentage from the starting ◆ balance to this event. Resets at position close. Change is from Realized PnL.<br /><code>Σ Balance Δ = (Current Balance - Starting Balance) / Starting Balance</code>
+- **Lev (Pick/∼Eff)** - The leverage you picked, then the estimated effective leverage at this event (for the current market only).<br /><code>∼Eff = Position Notional / Σ Margin</code>
+- **∼UPnL** - Unrealized PnL at this price. Based on orders being filled and position changes up until this point (event).
+- **∼RPnL Δ** - Realized PnL at this event.
+- **∼Σ RPnL** - Total cumulative realized PnL from the starting ◆ to this event.
+- **∼Σ PnL** - Total cumulative PnL up to this event.<br /><code>Σ PnL = UPnL + Σ RPnL</code>
+- **∼Σ Margin** - Total margin at this event.<br /><code>Σ Margin = Starting Balance + Σ PnL</code>
+- **∼Margin Δ** - Margin change percentage at this event, compared with the row before it.<br /><code>Margin Δ = (Current Σ Margin - Prior Σ Margin) / Prior Σ Margin</code>
+- **∼Σ Balance** - Total balance at this event.<br /><code>Σ Balance = Starting Balance + Σ RPnL</code>
+- **∼Σ Balance Δ** - Total cumulative balance change percentage from the starting ◆ balance to this event. Change is from realized PnL, so it carries down every row after a fill, including rows with no fill of their own.<br /><code>Σ Balance Δ = (Current Σ Balance - Starting Balance) / Starting Balance</code>
+
+A full-position TP/SL (one set to close the whole position, so it carries no size of its own) closes whatever is left of its leg when price reaches it. Orders that fill before it on the way there are subtracted first. A buy closes the remaining short and a sell closes the remaining long, in one-way and hedge mode. If earlier orders have already closed that leg, the row shows Order Size 0 and realizes nothing.
 
 :::note
 Not all functionality is identical across all exchanges. For example the Realized PNL is sent from the exchange itself, some exchanges do not provide this data so the column will be blank.
