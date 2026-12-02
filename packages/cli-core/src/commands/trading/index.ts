@@ -20,6 +20,7 @@ export { StopCommand } from './StopCommand';
 export { BreakevenCommand } from './BreakevenCommand';
 export { TrailCommand } from './TrailCommand';
 export { LeverageCommand } from './LeverageCommand';
+export { MarginModeCommand } from './MarginModeCommand';
 export { MaxCommand } from './MaxCommand';
 export { SwarmCommand } from './SwarmCommand';
 
