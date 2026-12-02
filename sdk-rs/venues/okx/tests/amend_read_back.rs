@@ -580,8 +580,10 @@ fn a_read_back_older_than_an_earlier_proof_moves_nothing() {
     assert_eq!(row(&e, "123").price, 38500.0);
 }
 
+/// CodeRabbit on #4026: a census here could answer from a replica still at the
+/// first edit and leave the row behind with nothing to retry it.
 #[test]
-fn a_confirming_read_that_loses_its_compare_asks_for_the_orders_again() {
+fn a_timed_read_newer_than_every_write_applies_though_its_row_moved_since_planning() {
     let (mut e, private, _) = live();
     frame(&mut e, private, &order("38000", "4", "0", 1_000, ""), 5.0);
     let first = amend(&mut e, "123", Some(38500.0), None, 6.0);
@@ -617,12 +619,8 @@ fn a_confirming_read_that_loses_its_compare_asks_for_the_orders_again() {
         &envelope(&order("38600", "4", "0", 3_000, "")),
         9.0,
     );
-    let census: Vec<Action> = out
-        .into_iter()
-        .filter(|a| matches!(a, Action::Http(r) if r.url.contains("orders-pending")))
-        .collect();
-    assert!(!census.is_empty(), "a census follows");
-    answer(&mut e, census, &order("38600", "4", "0", 3_000, ""), 10.0);
+    // Ordered after every write the order took, the read is the newest state there is.
+    let _ = out;
     assert_eq!(row(&e, "123").price, 38600.0);
 }
 
@@ -772,4 +770,108 @@ fn an_untimed_write_that_blocks_a_proof_asks_for_a_census() {
             .any(|a| matches!(a, Action::Http(r) if r.url.contains("orders-pending"))),
         "{out:?}"
     );
+}
+
+#[test]
+fn a_read_the_stream_already_showed_still_takes_its_larger_fill() {
+    let (mut e, private, _) = live();
+    frame(&mut e, private, &order("38000", "4", "0", 1_000, ""), 5.0);
+    let write = amend(&mut e, "123", Some(38500.0), None, 6.0);
+    let out = answer_with(&mut e, &write, 200, &ord_ack(), 7.0);
+    frame(&mut e, private, &order("38500", "4", "0", 1_800, ""), 7.1);
+    let read = read_request(&out).expect("a read-back");
+    answer_with(
+        &mut e,
+        &read,
+        200,
+        &envelope(&order("38500", "4", "2", 2_000, "")),
+        7.5,
+    );
+    let kept = row(&e, "123");
+    assert!((kept.filled - 0.02).abs() < 1e-12, "{kept:?}");
+    assert!((kept.remaining - 0.02).abs() < 1e-12, "{kept:?}");
+}
+
+#[test]
+fn a_stale_census_row_keeps_the_proven_row_but_advances_its_fill() {
+    let (mut e, private, _) = live();
+    frame(&mut e, private, &order("38000", "4", "0", 1_000, ""), 5.0);
+    let write = amend(&mut e, "123", Some(38500.0), None, 6.0);
+    ack_and_read(
+        &mut e,
+        &write,
+        &ord_ack(),
+        &order("38500", "4", "0", 2_000, ""),
+        7.0,
+    );
+    // A later edit's read fails, so a census goes out; it answers from before the proof.
+    e.handle(
+        8.0,
+        Event::Command(Command::AmendOrder {
+            command: 3,
+            id: "123".into(),
+            price: Some(38600.0),
+            amount: None,
+        }),
+    );
+    let second = prepared(&mut e, 8.0)
+        .into_iter()
+        .find(|a| matches!(a, Action::Http(r) if r.method == Method::Post))
+        .expect("the second amend");
+    let out = answer_with(&mut e, &second, 200, &ord_ack(), 8.5);
+    let read = read_request(&out).expect("a read-back");
+    let out = answer_with(&mut e, &read, 500, "gateway", 9.0);
+    let census: Vec<Action> = out
+        .into_iter()
+        .filter(|a| matches!(a, Action::Http(r) if r.url.contains("orders-pending")))
+        .collect();
+    answer(&mut e, census, &order("38000", "4", "2", 1_500, ""), 10.0);
+    let kept = row(&e, "123");
+    assert_eq!(kept.price, 38500.0);
+    assert!((kept.filled - 0.02).abs() < 1e-12, "{kept:?}");
+}
+
+#[test]
+fn a_conflicting_frame_at_the_reads_own_time_keeps_the_row_and_asks_for_a_census() {
+    let (mut e, private, _) = live();
+    frame(&mut e, private, &order("38000", "4", "0", 1_000, ""), 5.0);
+    let write = amend(&mut e, "123", Some(38500.0), None, 6.0);
+    ack_and_read(
+        &mut e,
+        &write,
+        &ord_ack(),
+        &order("38500", "4", "0", 2_000, ""),
+        7.0,
+    );
+    e.handle(
+        8.0,
+        Event::WsMessage {
+            socket: private,
+            text: &format!(
+                r#"{{"arg":{{"channel":"orders"}},"data":[{}]}}"#,
+                order("38000", "4", "0", 2_000, "")
+            ),
+        },
+    );
+    let out = prepared(&mut e, 8.0);
+    assert_eq!(row(&e, "123").price, 38500.0);
+    assert!(
+        out.iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.contains("orders-pending"))),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_venue_time_far_ahead_of_the_clock_never_freezes_the_row() {
+    let (mut e, private, _) = live();
+    frame(&mut e, private, &order("38000", "4", "0", 1_000, ""), 5.0);
+    frame(
+        &mut e,
+        private,
+        &order("38000", "4", "0", 86_400_000, ""),
+        6.0,
+    );
+    frame(&mut e, private, &order("39000", "4", "0", 2_000, ""), 7.0);
+    assert_eq!(row(&e, "123").price, 39000.0);
 }
