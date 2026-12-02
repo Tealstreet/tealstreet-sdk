@@ -113,10 +113,17 @@ pub struct Trading {
     /// Bracket link stems this client placed, by native entry ID, so a row that
     /// arrives without its client ID still cascades. Dropped once terminal.
     links: HashMap<String, u64>,
+    /// Ordinary orders seen in a row that carried `client_order_id`, null included,
+    /// so their store row's ID (or its absence) is WOO's word on any link.
+    identified: HashSet<String>,
 }
 impl Trading {
     pub(crate) fn forget_link(&mut self, id: &str) {
         self.links.remove(id);
+        self.identified.remove(id);
+    }
+    pub(crate) fn identified(&mut self, id: &str) {
+        self.identified.insert(id.to_owned());
     }
 }
 #[derive(Serialize)]
@@ -907,6 +914,12 @@ impl Woo {
                             .as_deref()
                             .and_then(cascade::entry_link)
                     })
+                    .map(Some)
+                    // Never seen with its client ID: the read-back tells whether it's linked.
+                    .or_else(|| {
+                        (order.client_order_id.is_none() && !self.trading.identified.contains(&id))
+                            .then_some(None)
+                    })
                     .filter(|_| order.filled == 0.0);
                 let follow = link.map(|stem| cascade::Cascade {
                     entry: id.clone(),
@@ -1382,7 +1395,7 @@ impl Woo {
             // Earlier cascade findings, and every linked entry whose cascade never ran.
             job.notes
                 .extend(job.steps.iter().filter_map(|step| match step {
-                    Step::Cascade(call) => Some(call.pending()),
+                    Step::Cascade(call) => call.pending(),
                     _ => None,
                 }));
             if !job.notes.is_empty() {

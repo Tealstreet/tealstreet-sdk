@@ -50,7 +50,8 @@ pub(super) struct Cascade {
     pub entry: String,
     pub symbol: String,
     pub native: String,
-    pub stem: u64,
+    /// `None` for an entry never seen with its client ID, until the read-back says.
+    pub stem: Option<u64>,
     pub side: OrderSide,
     pub hedged: bool,
     /// Algo parents this command cancels itself.
@@ -135,13 +136,14 @@ impl Call {
         }
     }
     /// What this call, still queued when the command stopped, leaves open.
-    pub(super) fn pending(&self) -> (String, bool) {
+    /// An entry not yet known to be linked names nothing; its own failure shows.
+    pub(super) fn pending(&self) -> Option<(String, bool)> {
         let c = self.cascade();
         let note = match self {
             Call::Entry(..) => c.unconfirmed("not checked"),
             _ => c.leg_unknown("not checked"),
         };
-        (note, false)
+        c.stem.is_some().then_some((note, false))
     }
 }
 
@@ -298,7 +300,7 @@ impl Woo {
             }
         });
         match call {
-            Call::Entry(c, attempt) => {
+            Call::Entry(mut c, attempt) => {
                 let row = match body.and_then(|_| parsed::<EntryRow>(response.body)) {
                     Ok(row) => row,
                     Err(error) => return Next::Note(c.unconfirmed(&error), false),
@@ -306,7 +308,15 @@ impl Woo {
                 if row.order_id != c.entry || row.symbol != c.native {
                     return Next::Note(c.unconfirmed("its read-back is another order"), false);
                 }
-                if row.client_order_id != entry_id(c.stem).to_string() {
+                let stem = match c.stem {
+                    Some(stem) => stem,
+                    // WOO's row names its link, or proves it plain.
+                    None => match entry_link(&row.client_order_id) {
+                        Some(stem) => *c.stem.insert(stem),
+                        None => return Next::Done,
+                    },
+                };
+                if row.client_order_id != entry_id(stem).to_string() {
                     return Next::Note(c.unconfirmed("its read-back carries another link"), false);
                 }
                 let Some(executed) = row.executed.filter(|n| n.is_finite() && *n >= 0.0) else {
@@ -349,6 +359,9 @@ impl Woo {
                     Ok(data) => data.positions,
                     Err(error) => return Next::Note(kept(&error), false),
                 };
+                if rows.iter().any(|r| r.symbol.is_empty()) {
+                    return Next::Note(kept("a position row has no symbol"), false);
+                }
                 for row in rows.iter().filter(|r| r.symbol == c.native) {
                     let Some(holding) = row.holding.filter(|n| n.is_finite()) else {
                         return Next::Note(kept("a holding is unreadable"), false);
@@ -383,7 +396,10 @@ impl Woo {
                 if data.meta.total != data.rows.len() as u64 {
                     return Next::Note(c.leg_unknown("the algo list is incomplete"), false);
                 }
-                let link = leg_id(c.stem).to_string();
+                let Some(stem) = c.stem else {
+                    return Next::Note(c.leg_unknown("its link is unknown"), false);
+                };
+                let link = leg_id(stem).to_string();
                 let linked: Vec<&AlgoRow> = data
                     .rows
                     .iter()
@@ -405,7 +421,19 @@ impl Woo {
                     None => Next::Note(c.leg_unknown("its TP/SL doesn’t match the entry"), false),
                 }
             }
-            Call::Cancel(c, root) => match body {
+            Call::Cancel(c, root) => match body.and_then(|envelope| {
+                #[derive(Deserialize)]
+                struct Ack {
+                    success: Option<bool>,
+                }
+                // As the ordinary mutation path: a nested `success: false` is a refusal.
+                match envelope.data.map(|data| parsed::<Ack>(data.get())) {
+                    Some(Ok(Ack {
+                        success: Some(false),
+                    })) => Err("WOO mutation was not accepted".to_owned()),
+                    _ => Ok(envelope),
+                }
+            }) {
                 Ok(_) => {
                     cx.store.invalidate_order_snapshots();
                     self.account_refresh(cx);

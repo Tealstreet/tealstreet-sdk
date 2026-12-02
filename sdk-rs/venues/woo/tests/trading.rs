@@ -2506,6 +2506,15 @@ fn cancel_fanout_unknown_lists_no_cancelled_target_as_placed() {
             1010.0,
             r#"{"success":true,"status":"CANCEL_SENT"}"#,
         );
+        // TEAL-182: a store row with no client ID that ingestion never saw with one is
+        // read back for a TP/SL link after its cancel; this plain one has none.
+        let probe = req(&a, Method::Get, "/v1/order/777");
+        let a = reply(
+            &mut e,
+            &probe,
+            1012.0,
+            r#"{"success":true,"symbol":"PERP_BTC_USDT","status":"CANCELLED","order_id":777,"executed":0,"client_order_id":null}"#,
+        );
         let mut a = a;
         if !a.iter().any(|a| matches!(a, Action::Http(_))) {
             a = tick(&mut e, &a);
