@@ -161,7 +161,8 @@ fn sibling_read(e: &mut Engine<Okx>, out: &[Action], index: char, body: &str) ->
     assert_eq!(r.method, Method::Get);
     assert!(
         r.url.contains("/api/v5/trade/order?")
-            && r.url.ends_with(&format!("clOrdId={}", lot_id(index, '3', 'X'))),
+            && r.url
+                .ends_with(&format!("clOrdId={}", lot_id(index, '3', 'X'))),
         "{}",
         r.url
     );
@@ -253,7 +254,11 @@ fn every_lot_of_a_split_bracket_and_its_legs_share_one_link() {
         assert_eq!(&id[27..29], "LK", "{id}");
         assert!(id.ends_with('X'), "a split lot naming both legs: {id}");
         assert_eq!(id[..25], ids[0][..25]);
-        assert_eq!(id[27..31], ids[0][27..31], "every lot carries one write count");
+        assert_eq!(
+            id[27..31],
+            ids[0][27..31],
+            "every lot carries one write count"
+        );
     }
     assert_ne!(&ids[0][29..31], "00", "sealed");
     let stem = format!("{}0{}", &ids[0][..25], &ids[0][26..31]);
@@ -334,7 +339,11 @@ fn a_live_sibling_keeps_the_legs_without_a_warning() {
 
 #[test]
 fn a_filled_sibling_keeps_the_legs() {
-    for (state, filled) in [("canceled", "200"), ("partially_filled", "1"), ("filled", "1000")] {
+    for (state, filled) in [
+        ("canceled", "200"),
+        ("partially_filled", "1"),
+        ("filled", "1000"),
+    ] {
         let mut e = split('X');
         let out = cancel(&mut e, &["1"]);
         let out = ok_cancel(&mut e, &out, 6.);
@@ -358,15 +367,19 @@ fn a_partly_filled_cancelled_lot_keeps_the_legs() {
 #[test]
 fn a_lot_filled_in_the_store_keeps_the_legs_when_the_rest_are_cancelled() {
     let mut e = split('X');
-    e.store_mut()
-        .upsert_order(order("1", OrderType::Limit, Some(lot_id('1', '3', 'X')), 0.5));
+    e.store_mut().upsert_order(order(
+        "1",
+        OrderType::Limit,
+        Some(lot_id('1', '3', 'X')),
+        0.5,
+    ));
     let out = cancel(&mut e, &["2", "3"]);
     let out = ok_cancel(&mut e, &out, 6.);
     let out = entry_read(&mut e, &out, "2", '2', "canceled", "0");
-    let out = entry_read(&mut e, &out, "3", '3', "canceled", "0");
-    // The filled lot is read back from OKX, never trusted absent.
+    // The filled lot is read back from OKX, and its fill ends the cascade.
     let out = sibling_read(&mut e, &out, '1', &sibling('1', "partially_filled", "0.5"));
-    assert!(!calls(&out));
+    let out = entry_read(&mut e, &out, "3", '3', "canceled", "0");
+    assert!(!calls(&out), "legs are never read");
     assert!(done(&out), "{out:?}");
 }
 
@@ -454,7 +467,7 @@ fn split_lots_the_store_has_not_seen_are_found_from_okx() {
         ),
         6.,
     );
-    let out = prepared(&mut e, 6.);
+    let mut out = prepared(&mut e, 6.);
     for (algo, at) in [("14", 7.), ("15", 8.)] {
         let action = Action::Http(request(&out).clone());
         reply(
@@ -463,7 +476,7 @@ fn split_lots_the_store_has_not_seen_are_found_from_okx() {
             &envelope(&format!(r#"{{"algoId":"{algo}","sCode":"0","sMsg":""}}"#)),
             at,
         );
-        let _ = prepared(&mut e, at);
+        out = prepared(&mut e, at);
     }
     let out = cancel(&mut e, &["13"]);
     let out = ok_cancel(&mut e, &out, 9.);
@@ -488,7 +501,11 @@ fn split_lots_the_store_has_not_seen_are_found_from_okx() {
         out = prepared(&mut e, 9.);
     }
     let r = request(&out).clone();
-    assert!(r.url.ends_with(&format!("algoClOrdId={stem}s")), "{}", r.url);
+    assert!(
+        r.url.ends_with(&format!("algoClOrdId={stem}s")),
+        "{}",
+        r.url
+    );
 }
 
 #[test]
@@ -517,7 +534,7 @@ fn a_bracket_above_the_lot_cap_places_unlinked_and_its_cancel_warns() {
     assert!(!calls(&out), "nothing is read or cancelled for its legs");
     let message = failed(&out).expect("a visible warning");
     assert!(
-        message.contains("entry 1")
+        message.contains("Entry 1")
             && message.contains("stop-loss")
             && message.contains("may still be open"),
         "{message}"

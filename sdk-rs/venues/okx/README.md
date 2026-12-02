@@ -283,9 +283,34 @@ call left unsent. When that detail would overflow the roughly 4 KB terminal
 text budget, the terminal lists every linked entry the cancel covered instead,
 ending in "and N more" if even the list won't fit.
 
-Entries placed before this change, and entries split into several lots
-(larger than OKX's maximum order size), have no link. They keep the old
-behaviour: their legs stay open after the entry is cancelled.
+Entries placed before this change have no link and keep the old behaviour:
+their legs stay open after the entry is cancelled.
+
+**Split entries (TEAL-185).** An entry larger than OKX's maximum order size is
+placed as several lots with ONE stop-loss and ONE take-profit, each sized to the
+whole amount, so the legs protect every lot together.
+- Each lot carries the bracket link with its index and the lot total, one
+  base-62 digit each, in the two characters before `LK`. The legs carry index
+  `0`. A lot ends in `X` (both legs), `Y` (stop-loss) or `Z` (take-profit), so
+  any lot's ID gives every sibling's and both legs'. A build that only knows
+  `B`/`S`/`T` reads a split lot as unlinked and keeps the old behaviour.
+- Every lot carries the first lot's write count, the largest, so each lot's
+  bound above stays an upper bound.
+- Cancelling any lot reads back each lot the command cancelled, then reads each
+  other lot by `clOrdId`, one at a time. The legs are read and cancelled only
+  when every lot is `canceled` or `mmp_canceled` with zero fill.
+- A lot that is still live, or any lot with a fill, keeps the legs with no
+  warning: a live lot still needs them and a fill stays protected. A lot that
+  can't be confirmed (failed read, no record, a row that isn't that lot, an
+  unexpected state) is named as "may still be open", and no leg is touched.
+- OKX keeps a cancelled, unfilled order for about two hours. Cancel the last lot
+  later than that and its siblings read as "no record", so the cancel warns
+  instead of cascading.
+- **Boundary: `MAX_LINKED_LOTS` (20).** A bracket that splits into more lots
+  still places, unlinked, with its legs as before (lead ruling). Each of its
+  lots carries a marker in the link namespace (count `00`, which no link has,
+  and mark `U`). Cancelling an unfilled marked lot ends with a warning that its
+  stop-loss and take-profit may still be open; those legs are never cancelled.
 
 **Residual.** A plain order with a 32-character caller ID crafted as
 `…LK<count>S|T|B`, placed before this change, reads as linked.
