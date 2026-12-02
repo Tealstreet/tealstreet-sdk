@@ -9,7 +9,6 @@ pub(crate) mod codes;
 mod lot_tests;
 pub(crate) mod ordinary;
 mod partial;
-mod proven_amend;
 
 use crate::sign::Body;
 use crate::wire::*;
@@ -288,8 +287,6 @@ pub struct TradingState {
     unlisted_timer: Option<safe_cex_engine::TimerId>,
     pub(crate) hyro: crate::hyro::State,
     gone_before_cancel: std::collections::HashSet<String>,
-    /// Proven mainnet amends no frame has shown yet, by store id (TEAL-219).
-    amend_fences: HashMap<String, proven_amend::AmendFence>,
 }
 
 fn side_text(side: OrderSide) -> &'static str {

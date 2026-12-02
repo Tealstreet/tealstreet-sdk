@@ -1139,7 +1139,7 @@ impl Wallet {
     }
 }
 
-pub(crate) fn inverse_remaining(native: f64, price: f64) -> f64 {
+fn inverse_remaining(native: f64, price: f64) -> f64 {
     if price > 0.0 {
         num::round_half_up(native / price * 1e8) / 1e8
     } else {
@@ -1300,7 +1300,6 @@ impl BybitLinear {
         self.account.revision = self.account.revision.wrapping_add(1);
         for id in ids {
             self.remember_terminal_order(id);
-            self.end_amend_fences(id);
         }
     }
 
@@ -2573,11 +2572,6 @@ impl BybitLinear {
         if self.stale_terminal_snapshot(&mapped) {
             return;
         }
-        if matches!(status, "New" | "Untriggered" | "PartiallyFilled")
-            && self.stale_amend_frame(cx, &mapped)
-        {
-            return;
-        }
         self.note_position_bound(&mapped);
         if mapped.terminal {
             let ids = mapped
@@ -3432,7 +3426,6 @@ impl BybitLinear {
             merged,
             &unproven,
         );
-        self.census_amend_fences(cx.store);
         if let Some(refused) = committed {
             let refused_id = |id: &String| {
                 route_symbols

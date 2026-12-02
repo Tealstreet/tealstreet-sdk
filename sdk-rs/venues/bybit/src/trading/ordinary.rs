@@ -144,8 +144,6 @@ struct Active {
     context: Context,
     leg: Leg,
     local: Option<LocalWrite>,
-    /// A mainnet amend's rows as sent, moved once Bybit acknowledges it (TEAL-219).
-    amend: Option<super::proven_amend::ProvenAmend>,
     results: Option<Vec<ElementResult>>,
     create_peers: Vec<String>,
 }
@@ -893,9 +891,6 @@ impl BybitLinear {
             socket: self.private.socket,
             snapshot: self.account.orders_snapshot_version,
         });
-        let amend = (local.is_none() && matches!(leg.planned.call, Call::Amend))
-            .then(|| super::proven_amend::plan(cx.store, &leg.planned.body))
-            .flatten();
         match (&entry.hyro, leg.lot) {
             (Some(call), Some(lot)) => self.hyro_leg_sent(cx, id, call, lot, &leg.planned.receipts),
             _ => cx.command_progress(id, leg.planned.receipts.clone()),
@@ -926,7 +921,6 @@ impl BybitLinear {
             context: context.clone(),
             leg,
             local,
-            amend,
             results: None,
             create_peers,
         });
@@ -2118,7 +2112,6 @@ impl BybitLinear {
                 context,
                 leg,
                 local: None,
-                amend: None,
                 results: None,
                 create_peers: Vec::new(),
             });
@@ -2985,7 +2978,6 @@ impl BybitLinear {
                     return Decision::Lost;
                 }
                 cx.store.remove_orders(&[leg.as_str()]);
-                self.trading.amend_fences.remove(leg);
                 Decision::Next(Vec::new())
             }
             Call::Amend => {
@@ -3005,8 +2997,6 @@ impl BybitLinear {
                 }
                 if let Some(local) = &active.local {
                     self.apply_local_write(cx, local, response.body);
-                } else if let Some(amend) = &active.amend {
-                    self.apply_proven_amend(cx, amend);
                 }
                 Decision::Next(vec![target])
             }
