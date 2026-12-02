@@ -1944,6 +1944,10 @@ write command, outcome not `unknown`). The host's Sentry sink is the one layer t
 demotes or escalates on that tag (TEALSTREET-NEXT-EGZ; NX #10534); safe-cex never drops
 the report. **Never infer a read from a missing write command**: PAGE_MARKETS_MISSING and
 the startup write wait are timeout/notSent refusals with no command and stay untagged.
+A page engine's host rejection with no typed kind (the engine's `CommandFailed` detail, or older
+message-only text) gets that kind only for a `fetch*`/`refresh*` op whose text is an unanswered
+request (`Request timed out`, transport `disconnect`/`direct-fetch`/`timeout`), as the soft shape
+does. A typed kind stands, and writes stay unclassified (TEALSTREET-NEXT-EQV/EQZ).
 
 **An edit or cancel of an order the venue says is already filled or cancelled carries
 `cause_code: ORDER_GONE`** (engine `ErrorCause::OrderGone`, set through
