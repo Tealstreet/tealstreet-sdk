@@ -974,10 +974,11 @@ fn a_post_only_send_status_keeps_its_text_and_ends_with_the_engine_reason() {
 }
 
 #[test]
-fn a_post_only_edit_cancel_stays_unknown_and_ends_with_the_engine_reason() {
+fn a_post_only_edit_cancel_stays_unknown_without_the_post_only_reason() {
     use safe_cex_engine::Outcome;
     use safe_cex_engine::error::POST_ONLY_REFUSED;
-    // Kraken cancels the resting order when the edit would take liquidity.
+    // Kraken cancels the resting order when the edit would take liquidity: a loss, so it
+    // must not read as the harmless post-only refusal.
     for provider in [false, true] {
         let (mut e, _) = if provider { ready_provider() } else { ready() };
         inject(&mut e, "old", OrderType::Limit, None);
@@ -1000,13 +1001,14 @@ fn a_post_only_edit_cancel_stays_unknown_and_ends_with_the_engine_reason() {
         );
         let [error] = failures(&mut e).try_into().unwrap();
         assert!(
-            error.message.ends_with(POST_ONLY_REFUSED),
+            !error.message.contains(POST_ONLY_REFUSED),
             "{}",
             error.message
         );
-        assert!(error.message.starts_with(
-            "Kraken didn’t confirm this change: Kraken amendment rejected or identity mismatch: postWouldExecute. Check your open orders before trying again"
-        ));
+        assert_eq!(
+            error.message,
+            "Kraken didn’t confirm this change: Kraken amendment rejected or identity mismatch: postWouldExecute. Check your open orders before trying again."
+        );
         // The provider lane's write fact types the documented status; the edit stays Unknown.
         let kind = provider.then_some(safe_cex_engine::ErrorKind::Rejected);
         assert_eq!((error.kind, error.outcome), (kind, Some(Outcome::Unknown)));

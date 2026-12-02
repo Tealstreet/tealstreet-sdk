@@ -1700,10 +1700,10 @@ impl BinanceFutures {
             ) if !unproven => {
                 ended = Some(VenueError {
                     presents: true,
-                    ..VenueError::new(safe_cex_engine::error::post_only_refused_text(&format!(
+                    ..VenueError::new(format!(
                         "Your {} post-only order was cancelled: its new price would have filled immediately",
                         target.symbol
-                    )))
+                    ))
                 });
                 self.schedule_orders_refresh(cx);
                 None

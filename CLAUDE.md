@@ -56,7 +56,9 @@ retains the original signing host and owner; it does not activate any server ven
 A venue's post-only refusal or post-only auto-cancel keeps the words it always read and ends
 with `POST_ONLY_REFUSED` (`VenueError::post_only_refused`, TEAL-209), on the command error and the
 `order.rejected` notice alike; consumers test `ends_with`, like `REDUCE_ONLY_REFUSED`, and a message
-naming a replacement stays an error. SDK-side NotSent post-only pre-checks carry no suffix.
+naming a replacement stays an error. An amend whose post-only refusal cancelled the resting order
+(Kraken edit `postWouldExecute`, Binance GTX native modify) is a loss and carries no suffix, nor do
+SDK-side NotSent post-only pre-checks.
 
 A reduce-only or `close` order carrying a non-zero stop-loss or take-profit is refused
 `NotSent` by the engine, for every venue, before any lock, fence or venue sees it

@@ -706,13 +706,18 @@ fn a_post_only_refusal_says_binance_cancelled_the_order() {
         assert_eq!(
             error.message,
             format!(
-                "Your {} post-only order was cancelled: its new price would have filled immediately: {}",
-                symbol(variant),
-                safe_cex_engine::error::POST_ONLY_REFUSED
+                "Your {} post-only order was cancelled: its new price would have filled immediately",
+                symbol(variant)
             ),
             "{variant:?}"
         );
         assert_ne!(error.outcome, Some(Outcome::Rejected));
+        // The resting order is gone, so it carries no harmless post-only reason (TEAL-209).
+        assert!(
+            !error
+                .message
+                .ends_with(safe_cex_engine::error::POST_ONLY_REFUSED)
+        );
         // No row proof came back: the open-orders snapshot settles it.
         h.requests.clear();
         h.advance(10_001.0);

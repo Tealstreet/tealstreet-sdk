@@ -98,6 +98,28 @@ describe('ExchangeHealthMonitor', () => {
       paradexMonitor.dispose();
     });
 
+    it('keeps a post-only amend that cancelled the resting order out of the order warnings', () => {
+      // Binance's GTX native modify (-5022) and Kraken's editorder postWouldExecute both cancel the order.
+      const binanceMonitor = new ExchangeHealthMonitor('binance');
+      expect(
+        binanceMonitor.processMessage(
+          'Your BTCUSDT post-only order was cancelled: its new price would have filled immediately',
+          true,
+        ),
+      ).not.toBe('order_warning');
+      binanceMonitor.dispose();
+      const krakenMonitor = new ExchangeHealthMonitor('kraken');
+      expect(
+        krakenMonitor.processMessage(
+          'Kraken didn’t confirm this change: Kraken amendment rejected or identity mismatch: postWouldExecute. ' +
+            'Check your open orders before trying again.',
+          true,
+          { kind: 'rejected', outcome: 'unknown' },
+        ),
+      ).not.toBe('order_warning');
+      krakenMonitor.dispose();
+    });
+
     it('keeps a lost stop whose replacement ended in the reduce-only refusal an error', () => {
       const asterMonitor = new ExchangeHealthMonitor('asterdex');
       // The engine's stop_gone_text with AsterDEX's normalised -2022 detail (native probe, m6t1w9).
