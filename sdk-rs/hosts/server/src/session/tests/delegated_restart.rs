@@ -480,3 +480,48 @@ async fn a_restore_drops_a_released_twap_and_reports_it_stopped() {
     assert_eq!(session.joined["acct"].account.running.counts(), (0, 1));
     session.close();
 }
+
+/// TEAL-206 through the production proof path: the waiting notice before the proof
+/// (`deliver_waiting_for_key`) and the one at completion (`verification_completed`).
+#[tokio::test]
+async fn per_device_restart_notice_reaches_every_opted_in_delegated_handover() {
+    for (per_device, heard) in [(true, [2, 2]), (false, [1, 0])] {
+        let f = fixture().await;
+        let at = crate::accounts::now_ms();
+        f.registry
+            .interruptions
+            .record(
+                "alice",
+                crate::interruption::Marker {
+                    reason: crate::interruption::Reason::WaitingForKey,
+                    from_box: "01".into(),
+                    at,
+                },
+            )
+            .unwrap();
+        for (device, expected) in heard.into_iter().enumerate() {
+            let (mut session, mut sent) = user_session(f.registry.clone(), "alice");
+            let mut done = session.take_verified();
+            let mut init = payload(&mut session, Some(&format!("device-{device}")));
+            init.server_notices_per_device = per_device.then_some(true);
+            session.init(init).await.unwrap();
+            finish(&mut session, &mut done).await;
+            assert!(f.registry.held("alice", "acct", session.socket).is_some());
+            let notices: Vec<Value> = std::iter::from_fn(|| sent.try_recv().ok())
+                .map(|frame| serde_json::from_str::<Value>(&frame).unwrap())
+                .filter(|frame| {
+                    frame["d"]["data"][1]["noticeCode"] == "server_interrupted_key_needed"
+                })
+                .collect();
+            assert_eq!(
+                notices.len(),
+                expected,
+                "per_device={per_device} device={device}"
+            );
+            for notice in notices {
+                assert_eq!(notice["d"]["data"][1]["noticeId"], at.to_string());
+            }
+            session.close();
+        }
+    }
+}
