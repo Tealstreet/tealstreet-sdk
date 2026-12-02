@@ -757,3 +757,30 @@ fn a_rest_partiallyfilled_leg_is_cancelled() {
     h.reply(&leg_cancelled(701));
     assert!(h.done[0].is_ok(), "{:?}", h.done);
 }
+
+/// Codex review of 8dfb8527: serde reads a derived struct from a JSON array
+/// positionally, so an array where a row belongs is no row and fails closed.
+#[test]
+fn a_positional_array_is_never_read_as_an_order_row() {
+    // A leg query answered with an array: the leg is named, never resolved.
+    let mut h = harness(vec![linked('s')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
+    ));
+    h.reply(r#"{"code":0,"msg":"","data":{"order":["701","BTC-USDT","SELL","BOTH","TRIGGER_MARKET","FILLED","0",""]}}"#);
+    assert!(h.requests.is_empty());
+    assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
+
+    // The same as the whole data of an ID-less entry's cancel reply: the
+    // acknowledgement decoder already refuses it, so it ends visibly Unknown.
+    let mut h = harness(vec![Order {
+        client_order_id: None,
+        ..order()
+    }]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&format!(
+        r#"{{"code":0,"msg":"","data":["{ENTRY}","BTC-USDT","BUY","BOTH","LIMIT","CANCELLED","0","plain"]}}"#
+    ));
+    assert!(h.done[0].is_err(), "{:?}", h.done);
+}

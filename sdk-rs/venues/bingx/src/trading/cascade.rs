@@ -365,10 +365,17 @@ struct Reply<'a> {
 /// A present `data.order` alone decides: an unreadable one yields no row (which
 /// fails closed), never the outer object's fields.
 fn row(data: Option<&serde_json::value::RawValue>) -> Option<Row> {
+    // Serde reads a derived struct from a JSON array positionally; only an
+    // object is an order row.
+    let object = |json: &str| json.trim_start().starts_with('{');
     let data = data?.get();
+    if !object(data) {
+        return None;
+    }
     let read = |json: &str| {
-        serde_json::from_str::<RawRow>(json)
-            .ok()
+        object(json)
+            .then(|| serde_json::from_str::<RawRow>(json).ok())
+            .flatten()
             .and_then(Row::read)
     };
     match serde_json::from_str::<Nested<'_>>(data) {
