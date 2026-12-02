@@ -96,6 +96,7 @@ const ORDER_COMMANDS = new Set([
   'nuke',
   'cancel',
   'leverage',
+  'marginmode',
   'kill',
 ]);
 /** A token parseArgs would drop, or that would make it drop the next one. */
