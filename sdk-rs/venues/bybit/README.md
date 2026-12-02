@@ -92,6 +92,23 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   and REST snapshots. A timeout/transport failure is not proof of a rejected
   order; retain the existing identity-based reconciliation before retrying.
 
+## Proven native amends (TEAL-219)
+
+On mainnet (Linear, Inverse, Spot, Option) a `/v5/order/amend` whose retCode-0 ack
+names its order moves the stored rows at once: price or trigger, a size edit's
+amount and remainder (inverse keeps native and coin units), and an attached leg's
+level, with legs resized beside their parent. With the private socket down no
+frame follows, so nothing else would. The rows are read when the amend is sent; a
+row moves only while it is live and still reads that (price, amount), so a frame
+that changed or ended it first wins. A socket closing in between does not drop the
+proof. Bybit documents the ack as "accepted", asynchronous; it is the only proof
+REST offers, and Demo, HyroTrader and Brazil keep their own `apply_local_write`.
+The ack carries no order `updatedTime` to order frames against, so this uses a
+value fence like BloFin's: until a frame shows the latest edit, a resting-order
+frame still reading a superseded pair is stale and only advances fill progress. Any
+other frame, a terminal frame, an acknowledged cancel or a census no longer reading
+as proven clears it. The engine also refuses an order census issued before the ack.
+
 ## Bybit REST write pacing
 
 Ordinary writes share the engine's mutation release domain across commands.

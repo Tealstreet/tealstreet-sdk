@@ -2357,8 +2357,10 @@ fn hyro_cancel_ack_fences_snapshot_started_after_dispatch() {
 }
 
 // https://bybit-exchange.github.io/docs/v5/order/amend-order
+// Rule 5 (TEAL-219): this pinned the mainnet ack leaving the row until the stream
+// confirmed it; the ack now moves the row at once (`trading/proven_amend.rs`).
 #[test]
-fn inverse_amend_ack_keeps_native_and_coin_units_until_stream_confirmation() {
+fn inverse_amend_ack_moves_native_and_coin_units_at_once() {
     let mut h = ready(Variant::Inverse);
     h.message("/v5/private", r#"{"topic":"order.inverse","data":[{"category":"inverse","symbol":"BTCUSD","orderId":"inverse-amend","orderStatus":"PartiallyFilled","orderType":"Limit","side":"Buy","price":"50000","qty":"1000","cumExecQty":"250","leavesQty":"750"}]}"#);
     h.command(Command::AmendOrder {
@@ -2377,12 +2379,12 @@ fn inverse_amend_ack_keeps_native_and_coin_units_until_stream_confirmation() {
         200,
         r#"{"retCode":0,"result":{"orderId":"inverse-amend"}}"#,
     );
-    let before = h.engine.store().order("inverse-amend").unwrap();
+    let acked = h.engine.store().order("inverse-amend").unwrap();
     assert_eq!(
-        (before.amount, before.filled, before.remaining),
-        (1000.0, 250.0, 0.015)
+        (acked.price, acked.amount, acked.filled, acked.remaining),
+        (40000.0, 1500.0, 250.0, 0.03125)
     );
-    assert_eq!(before.extra.as_ref().unwrap().remaining_native, Some(750.0));
+    assert_eq!(acked.extra.as_ref().unwrap().remaining_native, Some(1250.0));
     h.message("/v5/private", r#"{"topic":"order.inverse","data":[{"category":"inverse","symbol":"BTCUSD","orderId":"inverse-amend","orderStatus":"PartiallyFilled","orderType":"Limit","side":"Buy","price":"40000","qty":"1500","cumExecQty":"250","leavesQty":"1250"}]}"#);
     let after = h.engine.store().order("inverse-amend").unwrap();
     assert_eq!(
