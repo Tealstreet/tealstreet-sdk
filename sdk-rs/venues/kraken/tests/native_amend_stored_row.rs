@@ -138,58 +138,90 @@ fn a_frame_landing_between_plan_and_proof_is_newer_than_the_proof() {
     assert_eq!(row(&e, "O-100"), (97., 2.5, 0.5, 2.0));
 }
 
+/// Kraken frames carry nothing that orders them against an amend ack (no amend id,
+/// no edit sequence), so no frame is held back: one the socket sent before the edit
+/// shows until the frames behind it, ending with the edit's own event, arrive.
 #[test]
-fn a_stale_frame_after_the_proof_keeps_the_edit_but_advances_fills() {
+fn a_frame_sent_before_the_edit_shows_until_the_edits_own_event() {
     let (mut e, _, private) = ready(false);
     let s = private.unwrap();
     let r = amend(&mut e, 8, "O-100", Some(98.5), Some(3.));
     reply(&mut e, &r, ACK);
     assert!(finished(&mut e, 8));
     assert_eq!(row(&e, "O-100"), (98.5, 3., 0.5, 2.5));
-    // A fill the socket sent before the edit still reads the old price and size.
     frame(
         &mut e,
         s,
         r#"{"order_id":"O-100","symbol":"BTC/USD","side":"buy","order_type":"limit","order_qty":2,"cum_qty":0.7,"last_qty":0.2,"last_price":99,"exec_id":"T-1","exec_type":"trade","limit_price":99,"timestamp":"2023-11-14T22:13:05Z"}"#,
     );
+    assert_eq!(row(&e, "O-100"), (99., 2., 0.7, 1.3));
+    amended(&mut e, s, 98.5, 3., 6);
     assert_eq!(row(&e, "O-100"), (98.5, 3., 0.7, 2.3));
-    // The edit's own event lands, then a genuine later edit does too.
-    frame(
-        &mut e,
-        s,
-        r#"{"order_id":"O-100","symbol":"BTC/USD","side":"buy","order_type":"limit","order_qty":3,"cum_qty":0.7,"exec_type":"amended","limit_price":98.5,"post_only":true,"timestamp":"2023-11-14T22:13:06Z"}"#,
-    );
-    assert_eq!(row(&e, "O-100"), (98.5, 3., 0.7, 2.3));
-    frame(
-        &mut e,
-        s,
-        r#"{"order_id":"O-100","symbol":"BTC/USD","side":"buy","order_type":"limit","order_qty":2.5,"cum_qty":0.7,"exec_type":"amended","limit_price":97,"post_only":true,"timestamp":"2023-11-14T22:13:07Z"}"#,
-    );
-    assert_eq!(row(&e, "O-100"), (97., 2.5, 0.7, 1.8));
 }
 
+/// Codex review on #4024: an external amend sent before ours but delivered after
+/// the proof is not mistaken for ours; it shows until our own event follows it.
 #[test]
-fn editing_back_to_the_earlier_price_keeps_the_first_edits_frame_out() {
+fn a_delayed_external_amended_event_shows_until_our_own_event() {
     let (mut e, _, private) = ready(false);
     let s = private.unwrap();
     let r = amend(&mut e, 9, "O-100", Some(98.5), None);
     reply(&mut e, &r, ACK);
     assert!(finished(&mut e, 9));
-    let r = amend(&mut e, 10, "O-100", Some(99.), None);
+    amended(&mut e, s, 97., 2., 10);
+    assert_eq!(row(&e, "O-100"), (97., 2., 0.5, 1.5));
+    amended(&mut e, s, 98.5, 2., 11);
+    assert_eq!(row(&e, "O-100"), (98.5, 2., 0.5, 1.5));
+}
+
+/// Codex review on #4024: with two proven amends and one `amended` event lost, a
+/// census reading the proven value must not leave later updates' prices discarded.
+#[test]
+fn a_lost_amended_event_never_holds_back_later_updates() {
+    let (mut e, _, private) = ready(false);
+    let s = private.unwrap();
+    let r = amend(&mut e, 10, "O-100", Some(98.5), None);
     reply(&mut e, &r, ACK);
     assert!(finished(&mut e, 10));
-    assert_eq!(row(&e, "O-100"), (99., 2., 0.5, 1.5));
-    // The first edit's own event predates the second edit.
-    amended(&mut e, s, 98.5, 2., 10);
-    assert_eq!(row(&e, "O-100"), (99., 2., 0.5, 1.5));
-    amended(&mut e, s, 99., 2., 11);
-    assert_eq!(row(&e, "O-100"), (99., 2., 0.5, 1.5));
-    amended(&mut e, s, 97., 2., 12);
+    let r = amend(&mut e, 11, "O-100", Some(97.), None);
+    reply(&mut e, &r, ACK);
+    assert!(finished(&mut e, 11));
+    // The first amend's event never arrives; the second's does.
+    amended(&mut e, s, 97., 2., 10);
     assert_eq!(row(&e, "O-100"), (97., 2., 0.5, 1.5));
+    message(
+        &mut e,
+        s,
+        r#"{"channel":"executions","type":"update","data":[{"order_id":"O-100","symbol":"BTC/USD","side":"buy","order_type":"limit","order_qty":2,"cum_qty":0.5,"exec_type":"status","limit_price":97,"timestamp":"2023-11-14T22:13:11Z"}]}"#,
+    );
+    let timer = e
+        .drain_plain()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if at_ms == NOW + 1000. => Some(timer),
+            _ => None,
+        })
+        .expect("the census throttle");
+    e.handle(NOW + 1000., Event::TimerFired { timer });
+    let read = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.ends_with("OpenOrders"))
+        .expect("an order census");
+    reply(
+        &mut e,
+        &read,
+        &OPEN.replace(r#""price":"99""#, r#""price":"97""#),
+    );
+    assert_eq!(row(&e, "O-100").0, 97.);
+    frame(
+        &mut e,
+        s,
+        r#"{"order_id":"O-100","symbol":"BTC/USD","side":"buy","order_type":"limit","order_qty":2,"cum_qty":0.5,"exec_type":"status","limit_price":95,"timestamp":"2023-11-14T22:13:12Z"}"#,
+    );
+    assert_eq!(row(&e, "O-100").0, 95., "a later update lands");
 }
 
 #[test]
-fn a_census_reading_another_value_ends_the_fence() {
+fn a_census_after_the_proof_is_authoritative() {
     let (mut e, _, private) = ready(false);
     let s = private.unwrap();
     let r = amend(&mut e, 11, "O-100", Some(98.5), None);
@@ -220,7 +252,6 @@ fn a_census_reading_another_value_ends_the_fence() {
         &OPEN.replace(r#""price":"99""#, r#""price":"96""#),
     );
     assert_eq!(row(&e, "O-100"), (96., 2., 0.5, 1.5));
-    // With the fence gone, a status frame moves the row again.
     frame(
         &mut e,
         s,
@@ -267,4 +298,22 @@ fn a_queued_amend_compares_against_the_row_as_it_is_sent() {
     assert!(finished(&mut e, 13));
     // The amend was sent after that edit, so its proof is the newer one.
     assert_eq!(row(&e, "O-100"), (98.5, 2., 0.5, 1.5));
+}
+
+#[test]
+fn editing_back_to_the_earlier_price_ends_on_the_second_edits_event() {
+    let (mut e, _, private) = ready(false);
+    let s = private.unwrap();
+    let r = amend(&mut e, 14, "O-100", Some(98.5), None);
+    reply(&mut e, &r, ACK);
+    assert!(finished(&mut e, 14));
+    let r = amend(&mut e, 15, "O-100", Some(99.), None);
+    reply(&mut e, &r, ACK);
+    assert!(finished(&mut e, 15));
+    assert_eq!(row(&e, "O-100"), (99., 2., 0.5, 1.5));
+    // The first edit's own event shows until the second edit's follows it.
+    amended(&mut e, s, 98.5, 2., 10);
+    assert_eq!(row(&e, "O-100"), (98.5, 2., 0.5, 1.5));
+    amended(&mut e, s, 99., 2., 11);
+    assert_eq!(row(&e, "O-100"), (99., 2., 0.5, 1.5));
 }

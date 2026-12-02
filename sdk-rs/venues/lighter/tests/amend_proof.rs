@@ -324,31 +324,56 @@ fn a_frame_showing_another_edit_before_the_proof_is_not_overwritten() {
     assert_eq!(row(&e), (97.0, 2.0, 0.0, 2.0), "the newer frame wins");
 }
 
+/// Prove the acknowledged edit with an executed tx carrying its venue time (µs).
+fn prove_at(e: &mut Engine<Lighter>, timers: &mut Timers, out: &[Action], hash: &str, time: u64) {
+    let tx = find(out, &format!("/api/v1/tx?by=hash&value={hash}")).expect("tx status read");
+    reply(
+        e,
+        &tx,
+        200,
+        &format!(r#"{{"code":200,"hash":"{hash}","status":2,"transaction_time":{time}}}"#),
+    );
+    drain(e, timers);
+}
+/// An order frame stamped with the venue time (µs) of the tx it reflects.
+fn order_frame_at(price: &str, amount: &str, filled: &str, time: u64) -> String {
+    format!(
+        r#"{{"channel":"account_all_orders:718895","transaction_time":{time},"orders":{{"1":[{{"order_index":"42","market_id":1,"status":"open","type":"limit","initial_base_amount":"{amount}","filled_base_amount":"{filled}","price":"{price}"}}]}}}}"#
+    )
+}
+/// Venue times (µs) a few milliseconds apart.
+const T0: u64 = 1_796_213_362_250_877;
+const T1: u64 = T0 + 4_000;
+const T2: u64 = T0 + 8_000;
+const T3: u64 = T0 + 12_000;
+
 #[test]
-fn a_stale_frame_after_the_proof_keeps_only_its_fill_progress() {
+fn a_frame_older_than_the_proven_tx_is_stale() {
     let (mut e, socket, mut timers) = ready_live();
     let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), Some(3.0), "0xmodify");
-    prove(&mut e, &mut timers, &out, "0xmodify", 2);
+    prove_at(&mut e, &mut timers, &out, "0xmodify", T1);
     assert_eq!(row(&e), (95.0, 3.0, 0.0, 3.0));
-
-    // Sent before the edit: its price and size are superseded, its fill is not.
-    message(&mut e, socket, NOW + 1.0, &order_frame("90", "2", "0.5"));
-    assert_eq!(
-        row(&e),
-        (95.0, 3.0, 0.5, 2.5),
-        "a stale frame keeps only its fill"
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        &order_frame_at("90", "2", "0.5", T0),
     );
-    message(&mut e, socket, NOW + 2.0, &order_frame("90", "2", "0"));
-    assert_eq!(
-        row(&e),
-        (95.0, 3.0, 0.5, 2.5),
-        "and never runs it backwards"
+    assert_eq!(row(&e), (95.0, 3.0, 0.0, 3.0), "sent before the edit");
+    // The edit's own frame carries its tx time; a later frame lands too.
+    message(
+        &mut e,
+        socket,
+        NOW + 2.0,
+        &order_frame_at("95", "3", "0.5", T1),
     );
-
-    // The edit's own frame lands, then a later genuine edit does too.
-    message(&mut e, socket, NOW + 3.0, &order_frame("95", "3", "0.5"));
     assert_eq!(row(&e), (95.0, 3.0, 0.5, 2.5));
-    message(&mut e, socket, NOW + 4.0, &order_frame("90", "3", "0.5"));
+    message(
+        &mut e,
+        socket,
+        NOW + 3.0,
+        &order_frame_at("90", "3", "0.5", T2),
+    );
     assert_eq!(
         row(&e),
         (90.0, 3.0, 0.5, 2.5),
@@ -356,18 +381,63 @@ fn a_stale_frame_after_the_proof_keeps_only_its_fill_progress() {
     );
 }
 
+/// Codex review on #4024: an edit made elsewhere that the store never saw (90 → 92,
+/// its frame delayed) before this one executed (→ 95) must not roll the row back.
 #[test]
-fn editing_back_to_an_earlier_price_keeps_the_first_edits_frame_stale() {
+fn an_unseen_intermediate_edit_older_than_the_proof_is_stale() {
+    let (mut e, socket, mut timers) = ready_live();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xmodify");
+    prove_at(&mut e, &mut timers, &out, "0xmodify", T2);
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        &order_frame_at("92", "2", "0", T1),
+    );
+    assert_eq!(row(&e).0, 95.0);
+    message(
+        &mut e,
+        socket,
+        NOW + 2.0,
+        &order_frame_at("90", "2", "0", T0),
+    );
+    assert_eq!(row(&e).0, 95.0);
+}
+
+/// Claude review on #4024: after 90 → 95 → 90, a pre-edit frame reading 90 and
+/// the first edit's late 95 frame both predate the second edit.
+#[test]
+fn editing_back_to_an_earlier_price_keeps_every_older_frame_stale() {
     let (mut e, socket, mut timers) = ready_live();
     let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xup");
-    prove(&mut e, &mut timers, &out, "0xup", 2);
+    prove_at(&mut e, &mut timers, &out, "0xup", T1);
     let out = acknowledged_edit(&mut e, &mut timers, 9, Some(90.0), None, "0xback");
-    prove(&mut e, &mut timers, &out, "0xback", 2);
+    prove_at(&mut e, &mut timers, &out, "0xback", T2);
     assert_eq!(row(&e).0, 90.0);
-    // The first edit's own frame arrives late: it predates the second edit.
-    message(&mut e, socket, NOW + 1.0, &order_frame("95", "2", "0"));
+    message(
+        &mut e,
+        socket,
+        NOW + 0.5,
+        &order_frame_at("90", "2", "0", T0),
+    );
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        &order_frame_at("95", "2", "0", T1),
+    );
     assert_eq!(row(&e).0, 90.0, "the first edit's late frame is stale");
-    message(&mut e, socket, NOW + 2.0, &order_frame("90", "2", "0"));
-    message(&mut e, socket, NOW + 3.0, &order_frame("96", "2", "0"));
-    assert_eq!(row(&e).0, 96.0, "once shown, the fence is gone");
+    message(
+        &mut e,
+        socket,
+        NOW + 2.0,
+        &order_frame_at("90", "2", "0", T2),
+    );
+    message(
+        &mut e,
+        socket,
+        NOW + 3.0,
+        &order_frame_at("96", "2", "0", T3),
+    );
+    assert_eq!(row(&e).0, 96.0, "a later edit lands");
 }
