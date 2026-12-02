@@ -974,6 +974,33 @@ fn a_post_only_send_status_keeps_its_text_and_ends_with_the_engine_reason() {
 }
 
 #[test]
+fn a_post_only_refusal_after_an_accepted_sibling_is_unknown_without_the_post_only_reason() {
+    use safe_cex_engine::Outcome;
+    use safe_cex_engine::error::POST_ONLY_REFUSED;
+    // The batch changed something, so its open-orders guidance ends the message, as for reduce-only.
+    let (mut e, _) = ready();
+    let mut order = limit();
+    order.time_in_force = Some(TimeInForce::PostOnly);
+    place(&mut e, vec![order.clone(), order]);
+    let r = http(&mut e, "sendorder");
+    ack(&mut e, &r, "first", "placed");
+    let r = http(&mut e, "sendorder");
+    ack(&mut e, &r, "", "postWouldExecute");
+    let [error] = failures(&mut e).try_into().unwrap();
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    assert!(
+        !error.message.ends_with(POST_ONLY_REFUSED),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("postWouldExecute"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
 fn a_post_only_edit_cancel_stays_unknown_without_the_post_only_reason() {
     use safe_cex_engine::Outcome;
     use safe_cex_engine::error::POST_ONLY_REFUSED;

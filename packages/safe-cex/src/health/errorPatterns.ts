@@ -200,13 +200,14 @@ export const DEFAULT_ERROR_PATTERNS: ErrorPattern[] = [
   // own setting, so a yellow nudge.
   // A cancelled order whose replacement was refused (`stop_gone_text`, `order_gone_text`) can end in
   // the same refusal, but there a stop is gone, so any message naming a replacement stays an error.
+  // The post-only reason counts only as the suffix: mid-message, unconfirmed-change guidance follows it.
   {
     category: 'order_warning',
     severity: 'warning',
     patterns: [
       /^(?![\s\S]*\breplacement\b)[\s\S]*the reduce-only order would not reduce a position/i,
       'reduce-only orders are cancelled when there is no position to reduce',
-      /^(?![\s\S]*\breplacement\b)[\s\S]*the post-only order would have taken liquidity/i,
+      /^(?![\s\S]*\breplacement\b)[\s\S]*the post-only order would have taken liquidity$/i,
     ],
   },
 ];

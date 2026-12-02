@@ -117,6 +117,14 @@ describe('ExchangeHealthMonitor', () => {
           { kind: 'rejected', outcome: 'unknown' },
         ),
       ).not.toBe('order_warning');
+      expect(
+        krakenMonitor.processMessage(
+          'Kraken didn’t confirm this change: Kraken placement rejected or incomplete: postWouldExecute: ' +
+            'the post-only order would have taken liquidity. Check your open orders before trying again.',
+          true,
+          { kind: 'rejected', outcome: 'unknown' },
+        ),
+      ).not.toBe('order_warning');
       krakenMonitor.dispose();
     });
 
