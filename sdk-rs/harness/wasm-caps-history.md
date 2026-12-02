@@ -2882,6 +2882,19 @@ ceil((18440288 + 10 KiB) / 1 KiB) KiB = 18451456.
 | --- | ---: | ---: | ---: |
 | combined | 18440288 | 18438144 | 18451456 |
 
+## 2026-12-02 — #4017 raises the combined cap (TEAL-209)
+
+At #4017 head `50d83767` (merge ref `9537100d` with master), Rust SDK run 46866621360
+fails `combined consumers` (job 143411020337) and `replay combined consumers` (job
+143411020036) with `combined wasm 18475325 exceeds 18475008 bytes`. Master `f9c5d784`
+alone measures 18472676 (run 46865394601, job 143406131099), so this PR's own growth
+is 2649 B: the `POST_ONLY_REFUSED` reason mapped across nine venues. Rule 17 gives
+ceil((18475325 + 10 KiB) / 1 KiB) KiB = 18486272.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18475325 | 18475008 | 18486272 |
+
 ## 2026-12-02 — #4021 raises the combined cap (TEAL-216)
 
 At #4021 head `e5b93510`, Rust SDK run 46869195748 fails `replay combined consumers`

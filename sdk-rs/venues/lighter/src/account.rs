@@ -574,9 +574,10 @@ fn rejection_error(raw: &RawValue, order: &Order) -> Option<VenueError> {
     // Translate only the native post-only and reduce-only rejections, retaining
     // their typed diagnostics.
     Some(if reject_reason == Some(RejectReason::PostOnly) {
-        VenueError::new("Post-only order would execute immediately as taker; not placed.")
-            .kind(ErrorKind::Rejected)
-            .venue_message(native_message)
+        VenueError::post_only_refused(
+            "Post-only order would execute immediately as taker; not placed.",
+            native_message,
+        )
     } else if reject_reason == Some(RejectReason::ReduceOnly) {
         VenueError::reduce_only_cancelled("Lighter", order.side, &order.symbol, native_message)
     } else {

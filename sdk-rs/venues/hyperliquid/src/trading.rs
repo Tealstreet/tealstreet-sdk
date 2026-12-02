@@ -1584,7 +1584,7 @@ impl Hyperliquid {
         let errors = statuses
             .iter()
             .filter_map(|status| match status {
-                Status::Error { error } => Some(custody::refusal_text(error)),
+                Status::Error { error } => Some(custody::refusal_text(error).into_owned()),
                 _ => None,
             })
             .collect::<Vec<_>>();
