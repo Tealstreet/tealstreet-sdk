@@ -1756,6 +1756,20 @@ impl Blofin {
         let changed = |before: f64, after: f64| {
             (!crate::account::near(before, after)).then_some((before, after))
         };
+        // An attached leg row sees no frame of its own: its entry's frame moves only the
+        // source, so a source no longer reading as planned is newer than the proof.
+        if let Some((sl, observed, _)) = check.leg {
+            let (key, id) = (check.key.0, check.key.1.as_str());
+            if self.account.sources.values().any(|source| {
+                let named = match key {
+                    "tpslId" => source.tpsl_id == id,
+                    _ => source.order_id == id,
+                };
+                named && changed(if sl { source.sl } else { source.tp }, observed).is_some()
+            }) {
+                return;
+            }
+        }
         let now = cx.now;
         for row in &check.rows {
             let Some(before) = cx.store.order(&row.id).cloned() else {
@@ -1793,7 +1807,7 @@ impl Blofin {
             }
         }
         // The next edit reads its sibling trigger back from these sources.
-        if let Some((sl, observed, trigger)) = check.leg {
+        if let Some((sl, _, trigger)) = check.leg {
             let (key, id) = (check.key.0, check.key.1.as_str());
             for source in self
                 .account
@@ -1804,10 +1818,7 @@ impl Blofin {
                     _ => source.order_id == id,
                 })
             {
-                let slot = if sl { &mut source.sl } else { &mut source.tp };
-                if changed(*slot, observed).is_none() {
-                    *slot = trigger;
-                }
+                *if sl { &mut source.sl } else { &mut source.tp } = trigger;
             }
         }
         cx.store.invalidate_order_snapshots();
