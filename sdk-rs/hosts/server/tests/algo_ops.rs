@@ -1986,6 +1986,7 @@ async fn with_no_browser_the_stop_notice_is_kept_instead_of_sent() {
                         kind: "chase",
                         id: id.as_str().unwrap().to_owned(),
                     }),
+                    code: None,
                 }]
             );
             while let Ok(text) = algos.out.try_recv() {
