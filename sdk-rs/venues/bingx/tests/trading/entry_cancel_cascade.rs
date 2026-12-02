@@ -768,7 +768,12 @@ fn a_positional_array_is_never_read_as_an_order_row() {
     h.reply(&order_reply(
         &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
     ));
-    h.reply(r#"{"code":0,"msg":"","data":{"order":["701","BTC-USDT","SELL","BOTH","TRIGGER_MARKET","FILLED","0",""]}}"#);
+    // In RawRow's field order: orderId, orderID, symbol, side, positionSide, type,
+    // status, executedQty, clientOrderId, reduceOnly. Read positionally, this
+    // was a matching FILLED leg, resolved with no warning.
+    h.reply(&format!(
+        r#"{{"code":0,"msg":"","data":{{"order":["701","","BTC-USDT","SELL","BOTH","TRIGGER_MARKET","FILLED","0","{STEM}s",true]}}}}"#
+    ));
     assert!(h.requests.is_empty());
     assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
 
