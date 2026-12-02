@@ -322,3 +322,38 @@ fn editing_back_to_the_earlier_price_ends_on_the_second_edits_event() {
     amended(&mut e, s, 99., 2., 11);
     assert_eq!(row(&e, "O-100"), (99., 2., 0.5, 1.5));
 }
+
+/// CodeRabbit on #4024: Kraken quantities and prices are exact decimals, so a
+/// row a frame moved by less than a float tolerance has still changed.
+#[test]
+fn a_frame_moving_the_row_by_a_hair_is_newer_than_the_proof() {
+    let (mut e, _, private) = ready(false);
+    let s = private.unwrap();
+    let r = amend(&mut e, 16, "O-100", Some(98.5), None);
+    amended(&mut e, s, 99.00000001, 2., 10);
+    reply(&mut e, &r, ACK);
+    assert!(finished(&mut e, 16));
+    assert_eq!(row(&e, "O-100").0, 99.00000001);
+}
+
+/// CodeRabbit on #4024: a signature retry is a new send, so the comparison is
+/// taken again from the row as it is resent.
+#[test]
+fn a_signature_retry_compares_against_the_row_as_resent() {
+    let (mut e, _, private) = ready(false);
+    let s = private.unwrap();
+    let r = amend(&mut e, 17, "O-100", Some(98.5), None);
+    amended(&mut e, s, 97., 2., 10);
+    reply(
+        &mut e,
+        &r,
+        r#"{"error":["EAPI:Invalid signature"],"result":{}}"#,
+    );
+    let retry = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.ends_with("/AmendOrder"))
+        .expect("the AmendOrder is resent");
+    reply(&mut e, &retry, ACK);
+    assert!(finished(&mut e, 17));
+    assert_eq!(row(&e, "O-100").0, 98.5, "sent after that frame, so newer");
+}

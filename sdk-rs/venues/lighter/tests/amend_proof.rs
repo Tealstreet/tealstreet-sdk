@@ -712,3 +712,30 @@ fn a_fill_before_the_tx_counts_in_a_size_edits_total() {
     prove_at(&mut e, &mut timers, &out, "0xsize", T1);
     assert_eq!(row(&e), (90.0, 3.5, 0.5, 3.0));
 }
+
+/// CodeRabbit on #4024: without a tx time nothing says whether a fill landed
+/// before the modify executed, so a changed fill leaves a size edit for the census.
+#[test]
+fn an_untimed_proof_leaves_a_size_edit_whose_fill_changed() {
+    let (mut e, socket, mut timers) = ready_live();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, None, Some(3.0), "0xsize");
+    message(&mut e, socket, NOW + 1.0, &order_frame("90", "2", "0.5"));
+    prove(&mut e, &mut timers, &out, "0xsize", 2);
+    assert_eq!(row(&e), (90.0, 2.0, 0.5, 1.5));
+}
+
+/// CodeRabbit and Codex on #4024 at 3ca6a08: a price-only modify also sends the
+/// remaining size, so a fill before the tx makes its total that fill plus it.
+#[test]
+fn a_fill_before_the_tx_counts_in_a_price_edits_total() {
+    let (mut e, socket, mut timers) = ready_live();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xprice");
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        &order_frame_at("90", "2", "0.5", T0),
+    );
+    prove_at(&mut e, &mut timers, &out, "0xprice", T1);
+    assert_eq!(row(&e), (95.0, 2.5, 0.5, 2.0));
+}
