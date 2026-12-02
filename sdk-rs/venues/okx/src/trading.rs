@@ -458,10 +458,15 @@ impl Cascade {
 /// Terminal text is budgeted (about 4 KB): past that, every linked entry this
 /// cancel covered is named compactly instead, so none drops off the end.
 const NOTE_BUDGET: usize = 3_500;
-/// Without a cascade the detail is the plain cancel report, kept as before.
-fn bounded_notes(cascade: &[Cascade], notes: Vec<String>) -> String {
+/// Without a cascade or an unlinked lot the detail is the plain cancel report.
+fn bounded_notes(cascade: &[Cascade], unlinked: &[String], notes: Vec<String>) -> String {
     let detailed = notes.join_with(". ");
-    let cascade: Vec<&Cascade> = cascade.iter().filter(|c| c.bracket()).collect();
+    let cascade: Vec<&str> = cascade
+        .iter()
+        .filter(|c| c.bracket())
+        .map(|c| c.entry.as_str())
+        .chain(unlinked.iter().map(String::as_str))
+        .collect();
     if detailed.len() <= NOTE_BUDGET || cascade.is_empty() {
         return detailed;
     }
@@ -470,12 +475,12 @@ fn bounded_notes(cascade: &[Cascade], notes: Vec<String>) -> String {
         including the stop-loss and take-profit of entries"
         .to_owned();
     let mut listed = 0;
-    for cascade in &cascade {
-        if text.len() + cascade.entry.len() + 24 > NOTE_BUDGET {
+    for entry in &cascade {
+        if text.len() + entry.len() + 24 > NOTE_BUDGET {
             break;
         }
         text.push_str(if listed == 0 { " " } else { ", " });
-        text.push_str(&cascade.entry);
+        text.push_str(entry);
         listed += 1;
     }
     if listed < cascade.len() {
@@ -519,6 +524,8 @@ struct CancelReport {
     names: HashMap<String, String>,
     /// Legs left open because their entry's zero fill wasn't proven (TEAL-19).
     unconfirmed: Vec<String>,
+    /// Entries too large to link, whose legs stay: each counts against the budget.
+    unlinked: Vec<String>,
     outcomes: Vec<ElementOutcome>,
     left: Vec<String>,
     first_code: Option<String>,
@@ -577,7 +584,7 @@ impl CancelReport {
             .into_iter()
             .chain(self.unconfirmed.iter().cloned())
             .collect::<Vec<_>>();
-        let message = bounded_notes(cascade, notes);
+        let message = bounded_notes(cascade, &self.unlinked, notes);
         self.left.clear();
         self.unconfirmed.clear();
         self.note = Some(message.clone());
@@ -1697,6 +1704,7 @@ impl Okx {
             .collect();
         let mut cascade = Vec::new();
         let mut unlinked = Vec::new();
+        let mut unlinked_entries = Vec::new();
         for id in &ids {
             // A lot of a bracket too large to link: its legs stay, so say so.
             let client = self.trading.link(id).map(str::to_owned).or_else(|| {
@@ -1719,6 +1727,7 @@ impl Okx {
                     unlinked.push(format!(
                         "Entry {id} is one part of an order split into more than {MAX_LINKED_LOTS} parts, which OKX can’t link to its stop-loss and take-profit, so they may still be open. Cancel them if you no longer want them"
                     ));
+                    unlinked_entries.push(id.clone());
                 }
                 continue;
             }
@@ -1802,6 +1811,7 @@ impl Okx {
         result.cascade = cascade;
         result.cancelling_regular = cancelling_regular;
         result.cancel_report.unconfirmed = unlinked;
+        result.cancel_report.unlinked = unlinked_entries;
         Ok(result)
     }
 
@@ -3495,7 +3505,11 @@ impl Okx {
         let mut notes = job.cancel_report.notes();
         notes.extend(cascade_notes(&job));
         if !notes.is_empty() {
-            error.message = format!("{}. {}", error.message, bounded_notes(&job.cascade, notes));
+            error.message = format!(
+                "{}. {}",
+                error.message,
+                bounded_notes(&job.cascade, &job.cancel_report.unlinked, notes)
+            );
             error.presents = true;
         }
         if let (Some(writes), Some(index)) = (&mut job.writes, job.pending_write.take()) {
@@ -3693,7 +3707,11 @@ impl Okx {
             .chain(cascade_notes(job))
             .collect();
         if !notes.is_empty() {
-            evidence.note(&bounded_notes(&job.cascade, notes));
+            evidence.note(&bounded_notes(
+                &job.cascade,
+                &job.cancel_report.unlinked,
+                notes,
+            ));
         }
     }
 

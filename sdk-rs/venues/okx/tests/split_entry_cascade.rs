@@ -664,7 +664,9 @@ fn a_lost_sibling_read_is_a_failed_read_not_an_unknown_write() {
 #[test]
 fn many_unlinked_lots_stay_within_the_text_budget() {
     let mut e = trading_engine();
-    let ids: Vec<String> = (1..=30).map(|n| n.to_string()).collect();
+    let ids: Vec<String> = (1..=200)
+        .map(|n| format!("{}", 3_000_000_000_000_000_000u64 + n))
+        .collect();
     for id in &ids {
         e.store_mut().upsert_order(order(
             id,
@@ -675,24 +677,21 @@ fn many_unlinked_lots_stay_within_the_text_budget() {
     }
     let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
     let mut out = cancel(&mut e, &refs);
-    for at in [6., 7., 8.] {
+    for round in 0..20 {
         if !calls(&out) {
             break;
         }
-        out = ok_cancel(&mut e, &out, at);
+        out = ok_cancel(&mut e, &out, 6. + f64::from(round));
     }
     let message = failed(&out).expect("a visible warning");
     assert!(message.len() <= 4_000, "{} bytes: {message}", message.len());
-    assert!(message.contains("Entry") || message.contains("entries"), "{message}");
-    let listed = ids
-        .iter()
-        .filter(|id| message.contains(&format!(" {id},")) || message.contains(&format!(" {id} ")))
-        .count();
-    let more = message
-        .rsplit(" and ")
-        .next()
-        .and_then(|tail| tail.strip_suffix(" more"))
-        .map_or(0, |n| n.parse::<usize>().unwrap());
-    assert!(more > 0, "{message}");
-    assert!(listed + more >= 30, "{listed} listed + {more} more: {message}");
+    let (_, entries) = message.split_once("of entries ").expect("compact form");
+    let (listed, more) = entries.split_once(" and ").expect("a count of the rest");
+    let listed: Vec<&str> = listed.split(", ").collect();
+    assert!(
+        listed.iter().all(|id| ids.iter().any(|i| i == id)),
+        "{message}"
+    );
+    let more: usize = more.strip_suffix(" more").unwrap().parse().unwrap();
+    assert_eq!(listed.len() + more, 200, "{message}");
 }
