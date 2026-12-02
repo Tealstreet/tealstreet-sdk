@@ -38,9 +38,9 @@ pub(super) struct ModifyTarget {
     pub observed: (f64, f64),
     /// The modify's native price in store units.
     pub price: f64,
-    /// A size edit: the filled amount when planned, the native size the modify
-    /// leaves and its step, in store units.
-    pub size: Option<(f64, f64, f64)>,
+    /// The filled amount when planned, and the native size the modify leaves (every
+    /// plain modify sends one, a price-only edit too) and its step, in store units.
+    pub size: (f64, f64, f64),
     /// The account's unordered-write count when the edit was planned.
     pub planned: u64,
 }
@@ -165,6 +165,23 @@ struct OrderRow {
     #[serde(default)]
     filled_base_amount: Option<Amount>,
 }
+/// A tx time as a number or numeric text; anything else is ignored, not an error.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TxTime {
+    Number(f64),
+    Text(String),
+    Other(serde::de::IgnoredAny),
+}
+impl TxTime {
+    fn value(&self) -> Option<f64> {
+        match self {
+            Self::Number(n) => Some(*n),
+            Self::Text(text) => text.parse().ok(),
+            Self::Other(_) => None,
+        }
+    }
+}
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Amount {
@@ -192,7 +209,7 @@ struct TxReply {
     /// The sequencer's time for the tx (µs; units detected as for frames), the clock
     /// order frames are stamped with. Read leniently: it must never fail the proof.
     #[serde(default)]
-    transaction_time: Option<serde_json::Value>,
+    transaction_time: Option<TxTime>,
 }
 
 /// Refused through the engine's one reduce-only reason, not the words below.
@@ -513,11 +530,7 @@ impl Lighter {
                     Some(status) if proof.modify && executed(status) => {
                         proof.executed_at = reply
                             .as_ref()
-                            .and_then(|r| match r.transaction_time.as_ref()? {
-                                serde_json::Value::Number(n) => n.as_f64(),
-                                serde_json::Value::String(s) => s.parse().ok(),
-                                _ => None,
-                            })
+                            .and_then(|r| r.transaction_time.as_ref()?.value())
                             .filter(|time| time.is_finite() && *time > 0.0)
                             .map(crate::account::venue_millis);
                         proof.verdicts.insert(id, Verdict::Live);
@@ -594,34 +607,28 @@ impl Lighter {
         if before.status != OrderStatus::Open {
             return;
         }
+        let (planned_filled, left, step) = target.size;
         let movable = match executed_at {
             Some(at) => {
                 let movable = self.modify_movable(id, at, target.planned);
                 self.record_modify_executed(id, at);
                 movable
             }
-            None => as_planned,
+            // Without a tx time a changed fill may or may not predate the modify.
+            None => as_planned && before.filled == planned_filled,
         };
         if !movable {
             return;
         }
-        // Every write since planning predates the tx, so the row's filled amount is
-        // the one it executed against; without a tx time only planning's is known.
-        let total = target.size.map(|(planned_filled, left, step)| {
-            let filled = if executed_at.is_some() {
-                before.filled
-            } else {
-                planned_filled
-            };
-            num::adjust(filled + left, step)
-        });
+        // The modify left `left` unfilled: the total is that plus the filled amount it
+        // executed against, which every write since planning predates (or, untimed, is
+        // still planning's).
+        let total = num::adjust(before.filled + left, step);
         let now = cx.now;
         cx.store.update_order(id, |order| {
             order.price = target.price;
-            if let Some(amount) = total {
-                order.amount = amount;
-                order.remaining = num::decimal_subtract(amount, order.filled).max(0.0);
-            }
+            order.amount = total;
+            order.remaining = num::decimal_subtract(total, order.filled).max(0.0);
             let extra = order.extra.get_or_insert_with(OrderExtra::default);
             extra.remaining_native = Some(order.remaining);
             extra.remaining_notional = Some(order.remaining * order.price);

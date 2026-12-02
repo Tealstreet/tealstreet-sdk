@@ -748,7 +748,7 @@ impl Lighter {
                         placement::ModifyTarget {
                             observed: (old.price, old.amount),
                             price: unit(f64::from(modify.price), meta.price_decimals).0,
-                            size: amount.map(|_| (old.filled, left, step)),
+                            size: (old.filled, left, step),
                             planned: self.unordered_writes(),
                         }
                     });
