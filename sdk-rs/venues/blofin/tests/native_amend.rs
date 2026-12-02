@@ -1037,7 +1037,8 @@ fn a_parent_frame_showing_a_newer_attached_stop_keeps_the_proof_off_the_leg() {
     h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"57000","slOrderPrice":"-1"}]}"#);
     h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
     assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
-    assert_ne!(stored(&h, &sl).price, 56000.0, "the venue is at 57000");
+    // The venue is at 57000; the leg keeps what it read until the census re-derives it.
+    assert_eq!(stored(&h, &sl).price, 55000.0, "the proof stays off the leg");
 }
 
 /// Codex review on #4024 at f76e75d: an entry frame already showing this edit's
