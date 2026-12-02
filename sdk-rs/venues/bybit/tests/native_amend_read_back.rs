@@ -1,0 +1,535 @@
+//! TEAL-226: Bybit documents a `/v5/order/amend` ack as accepted, not applied
+//! ("confirm the order status on the websocket"), so the ack alone never moves the
+//! stored row. Once acknowledged, the order is read back by id, and the row moves
+//! only if that read shows the requested price and quantity.
+//! https://bybit-exchange.github.io/docs/v5/order/amend-order
+//! https://bybit-exchange.github.io/docs/v5/order/open-order
+mod support;
+use safe_cex_engine::model::OrderStatus;
+use safe_cex_engine::{Command, Event, HttpRequest};
+use safe_cex_venue_bybit::{Endpoints, Variant};
+use support::{Harness, Options};
+
+const EMPTY: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[],"nextPageCursor":""}}"#;
+const WALLET: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"accountType":"UNIFIED","totalEquity":"1000","totalWalletBalance":"1000","totalMarginBalance":"1000","totalAvailableBalance":"1000","totalInitialMargin":"0","totalMaintenanceMargin":"0","totalPerpUPL":"0","coin":[{"coin":"USDT","walletBalance":"1000","usdValue":"1000","equity":"1000","totalPositionIM":"0","totalOrderIM":"0","locked":"0"}]}]}}"#;
+/// The read-back's query names the order; the startup census names a settle coin.
+const READ_BACK: &str = "/v5/order/realtime?category=linear&symbol=BTCUSDT&orderId=";
+
+fn ready(variant: Variant) -> Harness {
+    let mut h = ready_keep(variant);
+    h.requests.clear();
+    h
+}
+
+fn ready_keep(variant: Variant) -> Harness {
+    let mut h = Harness::started(Options {
+        variant,
+        key: Some("key".into()),
+        secret: Some("secret".into()),
+        endpoints: variant.is_hyro().then(|| Endpoints {
+            rest: "https://hyro.example".into(),
+            public_ws: "wss://hyro.example/v5/public/linear".into(),
+            private_ws: "wss://hyro.example/v5/private".into(),
+        }),
+        ..Options::default()
+    });
+    if h.has_request("/v5/account/info") {
+        h.respond("/v5/account/info", 200, support::ACCOUNT_INFO);
+    }
+    if h.has_request("/v5/account/fee-rate") {
+        h.respond("/v5/account/fee-rate", 200, EMPTY);
+    }
+    if h.has_request("status=PreLaunch") {
+        h.respond("status=PreLaunch", 200, EMPTY);
+    }
+    let (mut instruments, mut tickers) =
+        (support::INSTRUMENTS.to_owned(), support::TICKERS.to_owned());
+    if variant.is_inverse() {
+        instruments = instruments
+            .replace("BTCUSDT", "BTCUSD")
+            .replace("ETHUSDT", "ETHUSD")
+            .replace("LinearPerpetual", "InversePerpetual")
+            .replace("\"USDT\"", "\"USD\"")
+            .replace("1190.000", "10")
+            .replace("0.001", "1");
+        tickers = tickers
+            .replace("BTCUSDT", "BTCUSD")
+            .replace("ETHUSDT", "ETHUSD");
+    }
+    h.respond("/v5/market/instruments-info", 200, &instruments);
+    h.respond("/v5/market/tickers", 200, &tickers);
+    let public: Vec<_> = h
+        .sockets
+        .iter()
+        .filter(|(_, url)| url.contains("/v5/public"))
+        .map(|(socket, _)| *socket)
+        .collect();
+    for socket in public {
+        h.event(Event::WsOpened { socket });
+    }
+    let socket = h.socket("/v5/private").unwrap();
+    h.event(Event::WsOpened { socket });
+    if variant.is_hyro() {
+        for op in ["auth", "subscribe"] {
+            let frame = h
+                .sent_on("/v5/private")
+                .into_iter()
+                .rev()
+                .find(|m| m.contains(&format!("\"op\":\"{op}\"")))
+                .unwrap();
+            #[derive(serde::Deserialize)]
+            struct Sent {
+                req_id: String,
+            }
+            let frame: Sent = serde_json::from_str(&frame).unwrap();
+            h.message(
+                "/v5/private",
+                &format!(
+                    r#"{{"op":"{op}","success":true,"req_id":"{}"}}"#,
+                    frame.req_id
+                ),
+            );
+        }
+        h.respond("/v5/order/realtime", 200, EMPTY);
+        h.respond("/v5/position/list", 200, EMPTY);
+        h.respond("/v5/account/wallet-balance", 200, WALLET);
+    } else {
+        h.message(
+            "/v5/private",
+            r#"{"success":true,"ret_msg":"","op":"auth","conn_id":"c"}"#,
+        );
+    }
+    if variant == Variant::Demo {
+        while h.has_request("/v5/order/realtime") {
+            h.respond("/v5/order/realtime", 200, EMPTY);
+        }
+        while h.has_request("/v5/position/list") {
+            h.respond("/v5/position/list", 200, EMPTY);
+        }
+        h.respond("/v5/account/wallet-balance", 200, WALLET);
+    }
+    h
+}
+
+/// One `o1` order row at venue time `updated`, as a frame or a read lists it.
+fn listed(price: &str, qty: &str, filled: &str, updated: u64, extra: &str) -> String {
+    let leaves = qty.parse::<f64>().unwrap() - filled.parse::<f64>().unwrap();
+    format!(
+        r#"{{"category":"linear","symbol":"BTCUSDT","orderId":"o1","orderStatus":"New","orderType":"Limit","side":"Buy","price":"{price}","qty":"{qty}","cumExecQty":"{filled}","leavesQty":"{leaves}","updatedTime":"{updated}"{extra}}}"#
+    )
+}
+
+fn row(price: &str, qty: &str, filled: &str, updated: u64, extra: &str) -> String {
+    frame(&listed(price, qty, filled, updated, extra))
+}
+
+fn frame(listed: &str) -> String {
+    format!(r#"{{"topic":"order","data":[{listed}]}}"#)
+}
+
+fn page(rows: &str) -> String {
+    format!(
+        r#"{{"retCode":0,"retMsg":"OK","result":{{"category":"linear","list":[{rows}],"nextPageCursor":""}}}}"#
+    )
+}
+
+fn amend(h: &mut Harness, id: &str, price: Option<f64>, amount: Option<f64>) -> HttpRequest {
+    h.command(Command::AmendOrder {
+        command: 7,
+        id: id.into(),
+        price,
+        amount,
+    });
+    if h.has_request("/v5/position/list") {
+        let symbol = h.engine.store().order(id).unwrap().symbol.clone();
+        h.respond(
+            "/v5/position/list",
+            200,
+            &format!(
+                r#"{{"retCode":0,"result":{{"list":[{{"symbol":"{symbol}","positionIdx":0}}]}}}}"#
+            ),
+        );
+    }
+    h.take("/v5/order/amend")
+}
+
+fn ack(h: &mut Harness, request: &HttpRequest, id: &str) {
+    h.reply(
+        request.id,
+        200,
+        &format!(r#"{{"retCode":0,"retMsg":"OK","result":{{"orderId":"{id}","orderLinkId":""}}}}"#),
+    );
+}
+
+/// The read-back the acknowledged amend sends, answered with `rows`.
+fn read_back(h: &mut Harness, id: &str, rows: &str) {
+    h.respond(&format!("{READ_BACK}{id}"), 200, &page(rows));
+}
+
+fn close_private(h: &mut Harness) {
+    let socket = h.socket("/v5/private").unwrap();
+    h.event(Event::WsClosed { socket, code: 1006 });
+}
+
+/// (price, amount, filled, remaining)
+fn shape(h: &Harness, id: &str) -> (f64, f64, f64, f64) {
+    let o = h.engine.store().order(id).unwrap();
+    (o.price, o.amount, o.filled, o.remaining)
+}
+
+#[test]
+fn the_ack_alone_moves_nothing_and_a_confirming_read_back_moves_the_row() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0.5", 1_000, ""));
+    close_private(&mut h);
+    let request = amend(&mut h, "o1", Some(101.0), Some(2.0));
+    ack(&mut h, &request, "o1");
+    assert!(h.result(7).unwrap().is_ok(), "{:?}", h.result(7));
+    assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.5, 0.5));
+    read_back(&mut h, "o1", &listed("101", "2", "0.5", 2_000, ""));
+    assert_eq!(shape(&h, "o1"), (101.0, 2.0, 0.5, 1.5));
+}
+
+#[test]
+fn a_read_back_still_showing_the_old_price_leaves_the_row() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    close_private(&mut h);
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("100", "1", "0", 1_000, ""));
+    assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.0, 1.0));
+}
+
+#[test]
+fn a_read_back_showing_only_part_of_the_edit_leaves_the_row() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    close_private(&mut h);
+    let request = amend(&mut h, "o1", Some(101.0), Some(2.0));
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.0, 1.0));
+}
+
+#[test]
+fn a_failed_or_empty_read_back_leaves_the_row_untouched() {
+    for (status, body) in [
+        (500, "upstream error".to_owned()),
+        (200, r#"{"retCode":10002,"retMsg":"timestamp"}"#.to_owned()),
+        (200, page("")),
+        (200, "not json".to_owned()),
+    ] {
+        let mut h = ready(Variant::Linear);
+        h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+        close_private(&mut h);
+        let request = amend(&mut h, "o1", Some(101.0), None);
+        ack(&mut h, &request, "o1");
+        let before = h.engine.store().order("o1").unwrap().clone();
+        h.respond(&format!("{READ_BACK}o1"), status, &body);
+        assert_eq!(h.engine.store().order("o1"), Some(&before), "{body}");
+        // The command answered at the ack; a failed read makes no second claim.
+        assert!(h.result(7).unwrap().is_ok(), "{body}");
+    }
+}
+
+#[test]
+fn a_read_back_of_an_ended_order_moves_nothing() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    close_private(&mut h);
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    read_back(
+        &mut h,
+        "o1",
+        &listed("101", "1", "1", 2_000, "").replace("\"New\"", "\"Filled\""),
+    );
+    assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.0, 1.0));
+}
+
+#[test]
+fn a_refused_or_unproven_amend_sends_no_read_back() {
+    for answer in [
+        r#"{"retCode":110001,"retMsg":"order not exists or too late to replace","result":{},"retExtInfo":{}}"#,
+        r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"someone-else","orderLinkId":""}}"#,
+        r#"{"retCode":0,"retMsg":"OK","result":{}}"#,
+    ] {
+        let mut h = ready(Variant::Linear);
+        h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+        close_private(&mut h);
+        let request = amend(&mut h, "o1", Some(101.0), Some(2.0));
+        h.reply(request.id, 200, answer);
+        assert!(!h.has_request(READ_BACK), "{answer}");
+        assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.0, 1.0), "{answer}");
+    }
+}
+
+#[test]
+fn a_socket_closing_between_send_and_read_back_does_not_drop_the_proof() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    close_private(&mut h);
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.0, 1.0));
+}
+
+#[test]
+fn a_frame_showing_another_edit_before_the_read_back_is_not_overwritten() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    h.message("/v5/private", &row("105", "1", "0", 3_000, ""));
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    assert_eq!(shape(&h, "o1"), (105.0, 1.0, 0.0, 1.0));
+}
+
+#[test]
+fn a_newer_frame_back_at_the_planned_value_is_not_overwritten() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    // An edit made elsewhere after ours put the order back at 100.
+    h.message("/v5/private", &row("100", "1", "0", 3_000, ""));
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.0, 1.0));
+}
+
+#[test]
+fn a_terminal_frame_before_the_read_back_keeps_the_order_ended() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    h.message(
+        "/v5/private",
+        &row("100", "1", "1", 1_500, "").replace("\"New\"", "\"Filled\""),
+    );
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    let o = h.engine.store().order("o1").unwrap();
+    assert_eq!((o.status, o.price), (OrderStatus::Closed, 100.0));
+}
+
+#[test]
+fn a_frame_older_than_the_read_back_cannot_move_the_row_back_but_keeps_its_fill() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), Some(2.0));
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("101", "2", "0", 2_000, ""));
+    // Stamped before the edit: its price and size are old, its fill is real.
+    h.message("/v5/private", &row("100", "1", "0.4", 1_500, ""));
+    assert_eq!(shape(&h, "o1"), (101.0, 2.0, 0.4, 1.6));
+    // A frame stamped at or after the read-back applies.
+    h.message("/v5/private", &row("101", "2", "0.4", 2_000, ""));
+    h.message("/v5/private", &row("100", "1", "0.4", 2_500, ""));
+    assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.4, 0.6));
+}
+
+#[test]
+fn an_untimed_frame_after_the_proof_is_never_dropped() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    h.message(
+        "/v5/private",
+        &row("103", "1", "0", 0, "").replace(r#","updatedTime":"0""#, ""),
+    );
+    assert_eq!(shape(&h, "o1"), (103.0, 1.0, 0.0, 1.0));
+}
+
+#[test]
+fn a_terminal_frame_after_the_proof_always_lands() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    h.message(
+        "/v5/private",
+        &row("100", "1", "0", 1_500, "").replace("\"New\"", "\"Cancelled\""),
+    );
+    assert_eq!(
+        h.engine.store().order("o1").unwrap().status,
+        OrderStatus::Canceled
+    );
+}
+
+#[test]
+fn a_proven_trigger_amend_moves_a_conditional_row() {
+    let stop = |trigger: &str, updated: u64| {
+        format!(
+            r#"{{"category":"linear","symbol":"BTCUSDT","orderId":"stop","orderStatus":"Untriggered","orderType":"Market","stopOrderType":"Stop","triggerPrice":"{trigger}","triggerBy":"MarkPrice","side":"Buy","price":"0","qty":"1","leavesQty":"1","triggerDirection":1,"updatedTime":"{updated}"}}"#
+        )
+    };
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &frame(&stop("60000", 1_000)));
+    close_private(&mut h);
+    let request = amend(&mut h, "stop", Some(61000.0), None);
+    assert!(
+        request
+            .body
+            .as_deref()
+            .unwrap()
+            .contains(r#""triggerPrice":"61000""#)
+    );
+    ack(&mut h, &request, "stop");
+    assert_eq!(h.engine.store().order("stop").unwrap().price, 60000.0);
+    read_back(&mut h, "stop", &stop("61000", 2_000));
+    assert_eq!(h.engine.store().order("stop").unwrap().price, 61000.0);
+}
+
+#[test]
+fn a_proven_attached_leg_amend_moves_the_leg_only_once_read_back() {
+    let legged = |level: &str, updated: u64| {
+        listed(
+            "100",
+            "1",
+            "0",
+            updated,
+            &format!(r#","stopLoss":"{level}","slTriggerBy":"MarkPrice""#),
+        )
+    };
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &frame(&legged("90", 1_000)));
+    close_private(&mut h);
+    let request = amend(&mut h, "o1__stop_loss", Some(85.0), None);
+    ack(&mut h, &request, "o1");
+    assert_eq!(h.engine.store().order("o1__stop_loss").unwrap().price, 90.0);
+    read_back(&mut h, "o1", &legged("90", 1_000));
+    assert_eq!(h.engine.store().order("o1__stop_loss").unwrap().price, 90.0);
+
+    let request = amend(&mut h, "o1__stop_loss", Some(85.0), None);
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &legged("85", 2_000));
+    assert_eq!(h.engine.store().order("o1__stop_loss").unwrap().price, 85.0);
+    assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.0, 1.0));
+}
+
+#[test]
+fn a_proven_size_amend_resizes_the_attached_legs_with_their_parent() {
+    let mut h = ready(Variant::Linear);
+    let tp = r#","takeProfit":"120","tpTriggerBy":"MarkPrice""#;
+    h.message("/v5/private", &row("100", "1", "0", 1_000, tp));
+    let request = amend(&mut h, "o1", None, Some(3.0));
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("100", "3", "0", 2_000, tp));
+    assert_eq!(shape(&h, "o1"), (100.0, 3.0, 0.0, 3.0));
+    let leg = h.engine.store().order("o1__take_profit").unwrap();
+    assert_eq!((leg.price, leg.amount, leg.remaining), (120.0, 3.0, 3.0));
+}
+
+#[test]
+fn a_proven_inverse_amend_keeps_native_and_coin_units() {
+    let inverse = |price: &str, updated: u64| {
+        format!(
+            r#"{{"category":"inverse","symbol":"BTCUSD","orderId":"inv","orderStatus":"PartiallyFilled","orderType":"Limit","side":"Buy","price":"{price}","qty":"1000","cumExecQty":"250","leavesQty":"750","updatedTime":"{updated}"}}"#
+        )
+    };
+    let mut h = ready(Variant::Inverse);
+    h.message(
+        "/v5/private",
+        &format!(
+            r#"{{"topic":"order.inverse","data":[{}]}}"#,
+            inverse("50000", 1_000)
+        ),
+    );
+    close_private(&mut h);
+    let request = amend(&mut h, "inv", Some(40000.0), None);
+    ack(&mut h, &request, "inv");
+    h.respond(
+        "/v5/order/realtime?category=inverse&symbol=BTCUSD&orderId=inv",
+        200,
+        &page(&inverse("40000", 2_000)),
+    );
+    let row = h.engine.store().order("inv").unwrap();
+    assert_eq!(
+        (row.price, row.amount, row.remaining),
+        (40000.0, 1000.0, 0.01875)
+    );
+    assert_eq!(row.extra.as_ref().unwrap().remaining_native, Some(750.0));
+}
+
+#[test]
+fn an_order_census_issued_before_the_proof_cannot_move_the_row_back() {
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, ""));
+    // The reconnect's census goes out before the amend is sent.
+    reconnect(&mut h);
+    while h.has_request("limit=200") {
+        h.respond("limit=200", 200, EMPTY);
+    }
+    h.now += 1.0;
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    answer_order_reads(&mut h, &listed("100", "1", "0", 1_000, ""));
+    assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.0, 1.0));
+}
+
+#[test]
+fn demo_and_hyro_move_an_amended_row_only_once_read_back() {
+    for variant in [Variant::Demo, Variant::Hyrotrader] {
+        let mut h = ready(variant);
+        h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+        let request = amend(&mut h, "o1", Some(101.0), Some(2.0));
+        ack(&mut h, &request, "o1");
+        assert!(h.result(7).unwrap().is_ok(), "{variant:?}");
+        assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.0, 1.0), "{variant:?}");
+        read_back(&mut h, "o1", &listed("100", "1", "0", 1_000, ""));
+        assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.0, 1.0), "{variant:?}");
+
+        let request = amend(&mut h, "o1", Some(101.0), Some(2.0));
+        ack(&mut h, &request, "o1");
+        read_back(&mut h, "o1", &listed("101", "2", "0", 2_000, ""));
+        assert_eq!(shape(&h, "o1"), (101.0, 2.0, 0.0, 2.0), "{variant:?}");
+    }
+}
+
+fn answer_order_reads(h: &mut Harness, usdt: &str) {
+    while h.has_request("settleCoin=USDT&limit=50") {
+        h.respond("settleCoin=USDT&limit=50", 200, &page(usdt));
+    }
+    while h.has_request("settleCoin=USDC&limit=50") {
+        h.respond("settleCoin=USDC&limit=50", 200, &page(""));
+    }
+}
+
+fn settle_startup_reads(h: &mut Harness, usdt: &str) {
+    answer_order_reads(h, usdt);
+    while h.has_request("/v5/position/list") {
+        h.respond("/v5/position/list", 200, EMPTY);
+    }
+    while h.has_request("/v5/account/wallet-balance") {
+        h.respond("/v5/account/wallet-balance", 200, WALLET);
+    }
+}
+
+/// A private reconnect: the new session's order census is issued now.
+fn reconnect(h: &mut Harness) {
+    let old = h.socket("/v5/private").unwrap();
+    h.event(Event::WsClosed {
+        socket: old,
+        code: 1006,
+    });
+    for _ in 0..50 {
+        if h.socket("/v5/private") != Some(old) {
+            break;
+        }
+        h.advance(200.0);
+    }
+    let socket = h.socket("/v5/private").unwrap();
+    assert_ne!(socket, old);
+    h.event(Event::WsOpened { socket });
+    h.message(
+        "/v5/private",
+        r#"{"success":true,"ret_msg":"","op":"auth","conn_id":"c"}"#,
+    );
+    h.message("/v5/private", r#"{"op":"subscribe","success":true}"#);
+}
