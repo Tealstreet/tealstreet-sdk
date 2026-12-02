@@ -441,3 +441,25 @@ fn editing_back_to_an_earlier_price_keeps_every_older_frame_stale() {
     );
     assert_eq!(row(&e).0, 96.0, "a later edit lands");
 }
+
+/// Codex review on #4024 at 990b465: a frame carrying no venue time cannot be
+/// ordered against the proof, so a local receipt time behind the venue clock must
+/// not drop it.
+#[test]
+fn an_untimed_frame_after_the_proof_is_never_dropped_by_it() {
+    let (mut e, socket, mut timers) = ready_live();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xmodify");
+    // The venue clock (T1) runs years ahead of the local one (NOW).
+    prove_at(&mut e, &mut timers, &out, "0xmodify", T1);
+    assert_eq!(row(&e).0, 95.0);
+    message(&mut e, socket, NOW + 2.0, &order_frame("97", "2", "0"));
+    assert_eq!(row(&e).0, 97.0, "an untimed later frame lands");
+    // A timed frame older than the proof is still stale.
+    message(
+        &mut e,
+        socket,
+        NOW + 3.0,
+        &order_frame_at("90", "2", "0", T0),
+    );
+    assert_eq!(row(&e).0, 97.0);
+}
