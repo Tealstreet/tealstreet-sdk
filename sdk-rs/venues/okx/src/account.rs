@@ -45,7 +45,7 @@ fn add(a: f64, b: f64) -> f64 {
     decimal_result(a, b, a + b)
 }
 
-fn subtract(a: f64, b: f64) -> f64 {
+pub(crate) fn subtract(a: f64, b: f64) -> f64 {
     decimal_result(a, b, a - b)
 }
 
@@ -323,6 +323,8 @@ pub struct AccountState {
     pub(crate) fresh_positions: safe_cex_engine::fresh_positions::FreshPositions,
     fresh_positions_timer: Option<TimerId>,
     census_follow_up: Option<TimerId>,
+    /// Proven native edits no frame has shown yet, by store id (TEAL-219).
+    amend_fences: HashMap<String, AmendFence>,
 }
 impl AccountState {
     pub(crate) fn order_final(&self, id: &str) -> bool {
@@ -330,6 +332,59 @@ impl AccountState {
             .get(id)
             .is_some_and(|(_, _, final_state)| *final_state)
     }
+    /// A proven edit moved stored row `id` from `before` to `after`; an earlier
+    /// unshown edit's pairs stay superseded too. (The store's read cover already
+    /// refuses a census that began before the row moved.)
+    pub(crate) fn fence_amend(&mut self, id: &str, before: (f64, f64), after: (f64, f64)) {
+        let fence = self
+            .amend_fences
+            .entry(id.to_owned())
+            .or_insert_with(|| AmendFence {
+                superseded: Vec::new(),
+                after,
+            });
+        for pair in [fence.after, before] {
+            if !reads_pair(pair, after) && !fence.superseded.iter().any(|&p| reads_pair(p, pair)) {
+                fence.superseded.push(pair);
+            }
+        }
+        fence.after = after;
+    }
+}
+
+/// The (price, amount) pairs a stored row showed before proven native edits
+/// (TEAL-219). The adapter keeps no per-order `uTime` and no amend ack carries a
+/// comparable one, so a frame still showing a superseded pair predates the edit.
+struct AmendFence {
+    superseded: Vec<(f64, f64)>,
+    after: (f64, f64),
+}
+impl AmendFence {
+    fn holds(&self, order: &Order) -> bool {
+        reads_pair((order.price, order.amount), self.after)
+    }
+    fn predates(&self, order: &Order) -> bool {
+        !self.holds(order)
+            && self
+                .superseded
+                .iter()
+                .any(|&pair| reads_pair((order.price, order.amount), pair))
+    }
+    /// After an edit back to an earlier pair, a frame showing it may be the
+    /// original one: only a different pair, an end or a census clears the fence.
+    fn cleared_by(&self, order: &Order) -> bool {
+        !self.holds(order)
+            || !self
+                .superseded
+                .iter()
+                .any(|&pair| reads_pair(pair, self.after))
+    }
+}
+pub(crate) fn near(got: f64, want: f64) -> bool {
+    (got - want).abs() <= want.abs() * 1e-9 + 1e-12
+}
+fn reads_pair((price, amount): (f64, f64), (p, a): (f64, f64)) -> bool {
+    near(price, p) && near(amount, a)
 }
 
 /// How soon `readPositions` tries again after a read a stream frame overrode.
@@ -1335,6 +1390,13 @@ impl Okx {
                     return;
                 }
                 cx.store.set_orders_loaded();
+                // A fence stands only while its row still reads as proven.
+                let stored = cx.store.orders();
+                self.account.amend_fences.retain(|id, fence| {
+                    stored
+                        .iter()
+                        .any(|order| order.id == *id && fence.holds(order))
+                });
                 unproven.extend(refused.iter().cloned());
                 cx.orders_reconciled_except(&unproven, epoch);
                 for (id, observed) in algos {
@@ -2207,6 +2269,36 @@ impl Okx {
         }
     }
 
+    /// A fenced frame's fill progress, against the proven stored size.
+    fn fenced_fill_progress(&self, cx: &mut Cx<'_, Pending>, orders: &[Order]) {
+        for order in orders {
+            let Some(filled_native) = order
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.filled_in_placement_units)
+            else {
+                continue;
+            };
+            let Some((left, remaining)) = cx.store.order(&order.id).and_then(|stored| {
+                let market = cx.store.market(&stored.symbol)?;
+                let left = subtract(stored.amount, filled_native).max(0.0);
+                (order.filled > stored.filled)
+                    .then(|| (left, self.contracts_to_base(cx, market, left, stored.price)))
+            }) else {
+                continue;
+            };
+            let (filled, now) = (order.filled, cx.now);
+            cx.store.update_order(&order.id, |stored| {
+                stored.filled = filled;
+                stored.remaining = remaining;
+                stored.last_update = now;
+                let extra = stored.extra.get_or_insert_with(OrderExtra::default);
+                extra.remaining_native = Some(left);
+                extra.filled_in_placement_units = Some(filled_native);
+            });
+        }
+    }
+
     pub(crate) fn private_message(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -2278,12 +2370,27 @@ impl Okx {
                     {
                         return;
                     }
+                    let orders = self.orders(cx, &row);
+                    // A row sent before a proven native edit moves no price or size back;
+                    // only its fill progress, which never runs backwards, is taken (TEAL-219).
+                    if !terminal
+                        && !triggered
+                        && row.amend_result != "-1"
+                        && orders.iter().any(|order| {
+                            self.account
+                                .amend_fences
+                                .get(&order.id)
+                                .is_some_and(|fence| fence.predates(order))
+                        })
+                    {
+                        self.fenced_fill_progress(cx, &orders);
+                        return;
+                    }
                     self.account.revision += 1;
                     self.account.order_versions.insert(
                         native_id.into(),
                         (self.account.revision, cx.now, terminal || triggered),
                     );
-                    let orders = self.orders(cx, &row);
                     if matches!(row.ord_type, "oco" | "conditional" | "trigger")
                         && row.state == "live"
                     {
@@ -2291,6 +2398,16 @@ impl Okx {
                     }
                     for mut order in orders {
                         keep_client_order_id(cx.store, &mut order);
+                        if terminal
+                            || triggered
+                            || self
+                                .account
+                                .amend_fences
+                                .get(&order.id)
+                                .is_some_and(|fence| fence.cleared_by(&order))
+                        {
+                            self.account.amend_fences.remove(&order.id);
+                        }
                         if terminal || triggered {
                             self.trading.algo_orders.remove(&order.id);
                         } else if matches!(
@@ -2581,9 +2698,51 @@ impl Okx {
             cx.store.remove_orders(&[&id]);
             self.trading.algo_orders.remove(&id);
             self.account.order_leverage.remove(&id);
+            self.account.amend_fences.remove(&id);
             self.account
                 .order_versions
                 .insert(id, (self.account.revision, cx.now, false));
+        }
+    }
+
+    /// What a native `trigger` algo at `price` is shown as: reduce-only ones are
+    /// a stop or take-profit by the side of their reference price they sit on.
+    pub(crate) fn trigger_kind(
+        &self,
+        cx: &Cx<'_, Pending>,
+        m: &Market,
+        order_side: OrderSide,
+        reduce_only: bool,
+        price: f64,
+        trigger: StopTriggerType,
+    ) -> OrderType {
+        let reference = cx.store.ticker(&m.symbol).map_or(0.0, |t| match trigger {
+            StopTriggerType::MarkPrice => {
+                if self.marks.contains(&m.id) {
+                    t.mark
+                } else {
+                    0.0
+                }
+            }
+            StopTriggerType::IndexPrice => {
+                if self.indexes.contains(&m.id) {
+                    t.index
+                } else {
+                    0.0
+                }
+            }
+            StopTriggerType::LastPrice => t.last,
+        });
+        if reduce_only && reference > 0.0 && price > 0.0 {
+            if (order_side == OrderSide::Sell && price > reference)
+                || (order_side == OrderSide::Buy && price < reference)
+            {
+                OrderType::TakeProfit
+            } else {
+                OrderType::StopLoss
+            }
+        } else {
+            OrderType::Conditional
         }
     }
 
@@ -2621,35 +2780,8 @@ impl Okx {
         match o.ord_type {
             "trigger" => {
                 let trigger = trigger(o.trigger_px_type);
-                let reference = cx.store.ticker(&m.symbol).map_or(0.0, |t| match trigger {
-                    StopTriggerType::MarkPrice => {
-                        if self.marks.contains(&m.id) {
-                            t.mark
-                        } else {
-                            0.0
-                        }
-                    }
-                    StopTriggerType::IndexPrice => {
-                        if self.indexes.contains(&m.id) {
-                            t.index
-                        } else {
-                            0.0
-                        }
-                    }
-                    StopTriggerType::LastPrice => t.last,
-                });
                 let price = num::parse(o.trigger_px);
-                let kind = if o.reduce_only && reference > 0.0 && price > 0.0 {
-                    if (o.side == "sell" && price > reference)
-                        || (o.side == "buy" && price < reference)
-                    {
-                        OrderType::TakeProfit
-                    } else {
-                        OrderType::StopLoss
-                    }
-                } else {
-                    OrderType::Conditional
-                };
+                let kind = self.trigger_kind(cx, m, side(o.side), o.reduce_only, price, trigger);
                 let suffix = match kind {
                     OrderType::StopLoss => "_sl",
                     OrderType::TakeProfit => "_tp",
