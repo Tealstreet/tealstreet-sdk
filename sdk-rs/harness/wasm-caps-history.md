@@ -2812,4 +2812,4 @@ growth still remaining over master is this PR's own +32092 B. Rule 17 applies
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined | 18463849 | 18438144 | 18474496 |
+| combined | 18463849 | 18438144 | 18475008 |
