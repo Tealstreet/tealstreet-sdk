@@ -675,6 +675,14 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
             failure(&h)
         );
     }
+    // Codex FINDINGS on a00898ba: an unreadable nested order (duplicate keys) is
+    // no proof, and never falls back to the outer object's plain client ID.
+    let mut h = harness(vec![id_less()]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&format!(
+        r#"{{"code":0,"msg":"","data":{{"orderId":{ENTRY},"clientOrderId":"plain","order":{{"orderId":{ENTRY},"status":"CANCELLED","executedQty":"0","clientOrderId":"{STEM}eb","clientOrderId":"{STEM}eb"}}}}}}"#
+    ));
+    assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
     // An already-gone entry is ruling 5's residual: no warning.
     let mut h = harness(vec![id_less()]);
     cancel(&mut h, &[ENTRY]);

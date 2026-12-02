@@ -299,9 +299,9 @@ struct RawRow {
     reduce_only: Option<Scalar>,
 }
 #[derive(Deserialize)]
-struct Nested {
-    #[serde(default)]
-    order: Option<RawRow>,
+struct Nested<'a> {
+    #[serde(default, borrow)]
+    order: Option<&'a serde_json::value::RawValue>,
 }
 impl Row {
     fn read(raw: RawRow) -> Option<Self> {
@@ -362,17 +362,20 @@ struct Reply<'a> {
     data: Option<&'a serde_json::value::RawValue>,
 }
 /// The order row of a cancel or query reply: `data.order`, or `data` itself.
+/// A present `data.order` alone decides: an unreadable one yields no row (which
+/// fails closed), never the outer object's fields.
 fn row(data: Option<&serde_json::value::RawValue>) -> Option<Row> {
     let data = data?.get();
-    serde_json::from_str::<Nested>(data)
-        .ok()
-        .and_then(|nested| nested.order)
-        .and_then(Row::read)
-        .or_else(|| {
-            serde_json::from_str::<RawRow>(data)
-                .ok()
-                .and_then(Row::read)
-        })
+    let read = |json: &str| {
+        serde_json::from_str::<RawRow>(json)
+            .ok()
+            .and_then(Row::read)
+    };
+    match serde_json::from_str::<Nested<'_>>(data) {
+        Ok(Nested { order: Some(order) }) if order.get() != "null" => read(order.get()),
+        Ok(_) => read(data),
+        Err(_) => None,
+    }
 }
 fn reply(status: u16, body: &str) -> Result<Reply<'_>, String> {
     if !(200..300).contains(&status) {
