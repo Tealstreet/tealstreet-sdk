@@ -143,12 +143,24 @@ The link is read from the entry's store row. A BingX client ID never changes,
 so an order update or snapshot row that omits the optional field keeps the
 known one, and this client also remembers the links it placed (the last 256),
 so a row that arrived without its client ID still cascades. A row that has never
-carried its ID can't be followed: when its cancel reply then shows a linked
-entry cancelled unfilled, or doesn't rule a link out, the command fails naming
-that entry's legs as "may still be open". Only the entry's own reply row with a
-plain client ID, or a proven fill, lets it succeed; a bare acknowledgement, an
-unreadable row or a missing client ID fails closed. An already-gone reply
-(80016/109421) is ruling 5's residual below.
+carried its ID can't be followed. When its cancel reply shows a linked entry
+cancelled unfilled, the command fails naming that entry's legs as "may still be
+open". The entry's own reply row with a plain client ID, or a proven fill, lets
+it succeed. Any other confirmed cancel (a bare acknowledgement, an unreadable row
+or a missing client ID, as for an order placed in the BingX app) is decided by
+ONE read of the symbol's open orders (`GET /openApi/swap/v2/trade/openOrders`,
+TEAL-196), queued after every cancel in the command and shared by every such
+entry on that symbol:
+- no conditional order open (every row `LIMIT` or `MARKET`, or one this command
+  cancels): no leg can be left, so the cancel succeeds with no warning;
+- any other order open, of any type: the warning stays, naming each candidate's
+  order ID, type and side;
+- a failed, lost or unreadable read, or any row without an order ID: the warning
+  stays.
+
+A command covering such an entry runs as the cascade's serial Plan, with the same
+not-attempted reporting. An already-gone reply (80016/109421) is ruling 5's
+residual below.
 
 Legs come from BingX, not the store, so a cancel from any client (web,
 mobile/hosted, CLI) finds them, including before the stream delivers their rows.
@@ -193,6 +205,10 @@ gets 80016/109421 with no row to read the link from, so the command succeeds and
 does not name the legs. The other client's cancel left them open, as it would
 without this change. Warning on every already-gone ID-less cancel, or reading
 each one back serially, was tried and dropped: both change ordinary cancels.
+
+A third residual (TEAL-196): the open-orders read can't see a leg whose placement
+is still in flight from another client, so an ID-less entry cancelled within that
+window can succeed while its leg is placed after the read.
 
 **Live check: not yet run.** No team BingX key is available (KYB pending), so this
 ships on fixture tests built from BingX's published Cancel Order and Query Order

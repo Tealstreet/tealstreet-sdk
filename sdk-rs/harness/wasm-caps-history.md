@@ -2906,3 +2906,44 @@ gives ceil((18478712 + 10 KiB) / 1 KiB) KiB = 18489344.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18478712 | 18475008 | 18489344 |
+
+## 2026-12-02 — #4008 raises the BingX family cap
+
+At #4008 head `25ffda463` (PR merge ref), Rust SDK run 46798660100 fails `wasm
+family (bingx)` (job 143179795238) and `replay measurement (bingx)`: the sealed
+`wasm-family-bingx` artifact measures 2435745 B (web and Node), over 2432000. #3964's
+own head `195423c41` measures 2426767 B in run 46796060854, so this PR's growth is
+8978 B: TEAL-196's open-orders read for entries with no known client ID (the probe,
+its row reader and its notes). The seal binds the merge ref's tree, so
+`update-wasm-caps.mjs` refuses HEAD; the row applies `nextWasmCap` to the sealed
+size. Every other cap is unchanged.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bingx | 2435745 | 2432000 | 2446336 |
+
+## 2026-12-02 — #4008 raises the combined cap
+
+At #4008 head `47af04c01` (PR merge ref), Rust SDK run 46799644375 fails `combined
+consumers` (job 143183523435) and `replay combined consumers` (job 143183523290) with
+`combined wasm 18440887 exceeds 18438144 bytes`. #3964's own head measures 18430656 B,
+so this PR adds 10231 B: TEAL-196's open-orders read for entries with no known client
+ID. The combined package carries no seal, so the row applies `nextWasmCap` to the
+logged size. Every other cap is unchanged.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18440887 | 18438144 | 18451456 |
+
+## 2026-12-02 — #4008 after master raises the combined cap
+
+At #4008 head `0f82120b` (master `f9c5d784` merged in), Rust SDK run 46865434741 fails
+`combined consumers` (job 143406271581) with `combined wasm 18481787 exceeds
+18475008 bytes`. Master `f9c5d784` alone measures 18472676 (run 46865394601, job
+143406131099), so this PR's own growth is 9111 B: the BingX entry-cancel read-back
+for entries without a known client ID. Rule 17 gives
+ceil((18481787 + 10 KiB) / 1 KiB) KiB = 18492416.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18481787 | 18475008 | 18492416 |
