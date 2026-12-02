@@ -28,6 +28,16 @@ pub(super) struct Proof {
     pub outcome: Option<Result<(), VenueError>>,
     /// A ModifyOrder: only its `tx` can prove it, and its receipt names the order.
     modify: bool,
+    target: Option<ModifyTarget>,
+}
+/// The stored row a proven plain limit modify leaves (TEAL-219).
+pub(super) struct ModifyTarget {
+    /// The (price, amount) the row read when the edit was planned.
+    pub observed: (f64, f64),
+    /// The modify's native price in store units.
+    pub price: f64,
+    /// A size edit: filled plus the native size left, in store units.
+    pub size: Option<f64>,
 }
 /// What a row's status can prove depends on how the order executes.
 #[derive(Clone, Copy)]
@@ -84,12 +94,14 @@ impl Proof {
             verdicts: HashMap::new(),
             outcome: None,
             modify: false,
+            target: None,
         }
     }
     pub(super) fn modify(
         receipt: PendingPlacement,
         id: String,
         hash: String,
+        target: Option<ModifyTarget>,
         deadline: f64,
         token: u64,
     ) -> Self {
@@ -105,6 +117,7 @@ impl Proof {
             verdicts: HashMap::new(),
             outcome: None,
             modify: true,
+            target,
         }
     }
     /// Orders already proven live, kept as evidence when the batch ends Unknown.
@@ -534,6 +547,36 @@ impl Lighter {
         self.proof_schedule(cx);
     }
 
+    /// A proven modify moves its stored row at once: a successful proof runs no
+    /// refresh, and with the private socket down no frame follows (TEAL-219).
+    /// Only a row still reading as planned moves; a frame since then is newer.
+    fn apply_proven_modify(&mut self, cx: &mut Cx<'_, Pending>, id: &str, target: &ModifyTarget) {
+        let Some(before) = cx.store.order(id).cloned() else {
+            return;
+        };
+        let (price, amount) = target.observed;
+        if before.status != OrderStatus::Open
+            || !crate::account::near(before.price, price)
+            || !crate::account::near(before.amount, amount)
+        {
+            return;
+        }
+        let now = cx.now;
+        cx.store.update_order(id, |order| {
+            order.price = target.price;
+            if let Some(amount) = target.size {
+                order.amount = amount;
+                order.remaining = num::decimal_subtract(amount, order.filled).max(0.0);
+            }
+            let extra = order.extra.get_or_insert_with(OrderExtra::default);
+            extra.remaining_native = Some(order.remaining);
+            extra.remaining_notional = Some(order.remaining * order.price);
+            order.last_update = now;
+        });
+        let after = (target.price, target.size.unwrap_or(amount));
+        self.fence_amend(id, (before.price, before.amount), after);
+    }
+
     /// Every placement proven: resolve or refuse the receipt and release the
     /// Plan. A mix of live and refused orders stays pending, hence Unknown.
     fn proof_conclude(&mut self, cx: &mut Cx<'_, Pending>, token: u64) -> bool {
@@ -554,6 +597,7 @@ impl Lighter {
         let ids = proof.ids.clone();
         let receipt = proof.receipt.take();
         let modify = proof.modify;
+        let target = proof.target.take();
         let outcome = if let (true, Some((_, native))) = (modify, refused.first()) {
             let error = VenueError::new(format!("Lighter order not changed: {native}"))
                 .kind(ErrorKind::Rejected)
@@ -594,6 +638,9 @@ impl Lighter {
             )))
         };
         if outcome.is_ok() {
+            if let (true, Some(target)) = (modify, &target) {
+                self.apply_proven_modify(cx, &ids[0], target);
+            }
             let job = self.trading.active.as_mut().unwrap();
             job.ids.extend(ids);
             job.effective = true;

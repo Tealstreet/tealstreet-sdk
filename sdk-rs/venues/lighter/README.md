@@ -109,6 +109,20 @@ the amend; a failed one (status 0) refuses it `Rejected`, "Lighter order not
 changed: <venue text>"; anything else is Unknown by the bound. Guarded
 protective modifies keep their own proofs.
 
+An executed modify moves the stored row at once (TEAL-219): the price, and for a
+size edit the amount (filled plus the native base amount left, converted from the
+venue's integer units) and remaining. A successful proof runs no refresh, so with
+the private socket down nothing else would. Only a row still open and reading the
+(price, amount) it read when the edit was planned moves; a frame that changed it
+meanwhile, such as an edit made elsewhere, is newer than the proof. A failed or
+unproven modify leaves the row. Frames carry `updated_at`/`transaction_time`, but
+the tx read-back gives no comparable time and a frame without one is stamped on
+arrival, so ordering cannot fence a late frame: until a frame shows the latest
+edit, an open frame still reading a (price, amount) the row held before an
+unshown proven edit is stale and only advances fill progress. A frame showing the
+edit or any other pair, a terminal frame, a REST cancel, or a census whose row no
+longer reads as proven clears the fence.
+
 **A failed or unproven transaction resyncs the nonce.** A failed tx did not
 take its nonce, so continuing the local sequence made the next write fail
 `21104 invalid nonce`. A status-0 transaction (placement or modify) and a proof
