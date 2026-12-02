@@ -1,6 +1,7 @@
 //! TEAL-226: an amend ack's sCode `0` is only "accepted", so the stored row moves
 //! once a read of the order or algo by id shows the edit. Rules and their
 //! reasons: the README's "Amend read-back".
+use crate::account::ReadOrder;
 use crate::wire::OrderRow;
 use crate::{Okx, Pending};
 use safe_cex_engine::model::{Order, OrderStatus};
@@ -16,8 +17,8 @@ pub struct ReadBack {
     fields: Vec<(&'static str, f64)>,
     /// Each stored row the edit moves, with the (price, amount) it showed.
     rows: Vec<(String, (f64, f64))>,
-    /// Where order writes and censuses stood when the amend was planned.
-    mark: (u64, u64),
+    /// Where the order write sequence stood when the amend was planned.
+    mark: u64,
 }
 
 fn near(got: f64, want: f64) -> bool {
@@ -50,7 +51,7 @@ impl ReadBack {
         algo: bool,
         fields: Vec<(&'static str, f64)>,
         rows: Vec<(String, (f64, f64))>,
-        mark: (u64, u64),
+        mark: u64,
     ) -> Option<Self> {
         (!fields.is_empty() && !rows.is_empty()).then(|| Self {
             inst_id: inst_id.into(),
@@ -118,9 +119,12 @@ impl Okx {
             return self.census(cx);
         };
         let at = venue_ms(row.u_time);
-        // A newer write already stands; it needs no correcting.
-        if self.account.newer_write_since(&read.native, read.mark, at) {
-            return;
+        match self.account.read_order(&read.native, read.mark, at) {
+            // A newer write already stands; older frames cannot move it back.
+            ReadOrder::Older => return,
+            // Nothing orders the read against an untimed write: re-read.
+            ReadOrder::Unordered => return self.census(cx),
+            ReadOrder::Current => {}
         }
         let mapped = self.orders(cx, row);
         let (mut moved, mut behind) = (Vec::new(), false);
@@ -148,9 +152,21 @@ impl Okx {
                 ..shown.clone()
             });
         }
-        if !moved.is_empty() {
-            self.apply_amend_rows(cx, row, &read.native, at, moved);
-        }
+        // A fill never runs backwards, whatever the read shows.
+        let fills: Vec<Order> = moved
+            .iter()
+            .filter_map(|order| {
+                let stored = cx.store.order(&order.id)?;
+                (stored.filled > order.filled).then(|| Order {
+                    filled: stored.filled,
+                    extra: stored.extra.clone(),
+                    ..order.clone()
+                })
+            })
+            .collect();
+        // Moved or already shown, the read's time joins the order's writes.
+        self.apply_amend_rows(cx, row, &read.native, at, moved);
+        self.advance_fill(cx, &fills);
         if behind {
             self.census(cx);
         }

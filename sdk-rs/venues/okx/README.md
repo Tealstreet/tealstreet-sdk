@@ -168,9 +168,9 @@ the read's own mapped rows only if all of these hold:
   which shares the algo's size;
 - the stored row still reads the (price, amount) it read when the edit was planned;
 - the read is not older than anything the order has taken: the newest `uTime` any
-  frame or earlier proof wrote is at or before the read's. An untimed frame since
-  planning, any committed census since planning, or a read with no time after a
-  write blocks the move too.
+  frame, census row or earlier proof wrote is at or before the read's. An untimed
+  write since planning, or a read with no time after a write, blocks the move and
+  asks for a census.
 
 A failed, refused or unconfirming read moves nothing and asks for a census. So does
 a confirming read whose row changed since planning to anything but what it shows,
@@ -179,11 +179,17 @@ reduce-only `trigger` whose new trigger flips it between stop-loss and take-prof
 A row already showing the read, or a newer write, needs no census. A frame-fed
 engine sends no read-back; its rows come from its data source.
 
-After a move, a resting-order frame stamped before the read's `uTime` keeps the
-proven price and size and only advances a larger fill. A terminal frame, an untimed
-one, and a frame whose `amendResult` is `-1` (an accepted amend that then failed)
-always apply. The proof records a new order version, so a census issued before it
-keeps the proven row.
+Every frame, census row and proof records the newest `uTime` the order has
+taken. A resting-order frame stamped before it moves no price or size, whether a
+proof or another frame set it. It only advances a larger fill and leaves
+`last_update` alone. A resting census row stamped before it keeps the stored rows.
+A terminal frame, an untimed one, and a frame whose `amendResult` is `-1` (an
+accepted amend that then failed) always apply.
+
+A confirming read keeps a larger fill the store already holds, and records its
+time even when the row already showed it. A read older than a recorded write moves
+nothing and needs no census, since the newer write already stands. The proof
+records a new order version, so a census issued before it keeps the proven row.
 
 Trailing edits (cancel and re-place) and leg joins and deletions through
 `amend-algos` (a cancel or placement, not an edit) take no read-back here.

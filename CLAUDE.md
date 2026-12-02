@@ -71,8 +71,8 @@ whose replacement would break PERCENT_PRICE is refused before its cancel. Answer
 the band check and the modify-count limit: `sdk-rs/venues/binance/README.md` "Limit amends" (TEAL-30).
 
 An OKX `amend-order`/`amend-algos` ack's sCode `0` is only "accepted": the stored row moves only once
-a read of the order or algo by id shows the edit, and frames stamped before that read keep only their
-fill (TEAL-226). See `sdk-rs/venues/okx/README.md` "Amend read-back".
+a read of the order or algo by id shows the edit, and a resting frame or census row stamped before the
+newest `uTime` the order took keeps only its fill (TEAL-226). See `sdk-rs/venues/okx/README.md` "Amend read-back".
 
 Hyperliquid amends a passive plain limit with one `batchModify` (TEAL-33). HL cancels
 first, so "Error placing new order during modify" is the lost-order outcome; only its

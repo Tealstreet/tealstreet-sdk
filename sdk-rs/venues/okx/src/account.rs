@@ -111,6 +111,8 @@ fn terminal_state(state: &str) -> bool {
 pub struct OrderMetadata {
     margins: HashMap<String, (f64, String)>,
     algos: HashMap<String, crate::trading::ObservedAlgo>,
+    /// Each resting row's native id and its `uTime` (TEAL-226).
+    times: Vec<(String, Option<u64>)>,
 }
 
 pub enum Request {
@@ -338,11 +340,16 @@ pub struct AccountState {
     /// can order itself against all of them (TEAL-226).
     order_writes: HashMap<String, OrderWrites>,
     order_write_seq: u64,
-    /// Committed order censuses: a read-back cannot order itself against one.
-    censuses: u64,
-    /// The read-back `uTime` of a proven amend: a resting-order frame stamped
-    /// before it predates the edit and keeps only its fill (TEAL-226).
-    amend_fences: HashMap<String, u64>,
+}
+/// Where a read-back stands against an order's writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadOrder {
+    /// Nothing written is newer, and every write since planning is ordered.
+    Current,
+    /// A write stamped after the read already stands.
+    Older,
+    /// A write since planning carries no time to order it by.
+    Unordered,
 }
 /// One order's writes: the sequence of the last, the sequence of the last
 /// untimed one, and the newest venue time any of them carried.
@@ -363,24 +370,29 @@ impl AccountState {
             None => writes.untimed = seq,
         }
     }
-    /// Where writes and censuses stand, for a read-back to compare against.
-    pub(crate) fn amend_mark(&self) -> (u64, u64) {
-        (self.order_write_seq, self.censuses)
+    /// Where the write sequence stands, for a read-back to compare against.
+    pub(crate) fn amend_mark(&self) -> u64 {
+        self.order_write_seq
     }
-    /// Whether a read at venue time `at` is older than anything written to the
-    /// order (an earlier proof included), or a write or census since `mark`
-    /// cannot be ordered against it.
-    pub(crate) fn newer_write_since(
-        &self,
-        id: &str,
-        (seq, censuses): (u64, u64),
-        at: Option<u64>,
-    ) -> bool {
-        self.censuses != censuses
-            || self.order_writes.get(id).is_some_and(|writes| match at {
-                Some(at) => writes.newest.is_some_and(|newest| newest > at) || writes.untimed > seq,
-                None => writes.last > seq,
-            })
+    /// Whether the order has taken a write stamped after venue time `at`.
+    pub(crate) fn written_after(&self, id: &str, at: u64) -> bool {
+        self.order_writes
+            .get(id)
+            .and_then(|writes| writes.newest)
+            .is_some_and(|newest| newest > at)
+    }
+    /// How a read at venue time `at` stands against what the order has taken
+    /// since `mark` (earlier proofs included).
+    pub(crate) fn read_order(&self, id: &str, mark: u64, at: Option<u64>) -> ReadOrder {
+        let Some(writes) = self.order_writes.get(id) else {
+            return ReadOrder::Current;
+        };
+        match at {
+            Some(at) if writes.newest.is_some_and(|newest| newest > at) => ReadOrder::Older,
+            Some(_) if writes.untimed > mark => ReadOrder::Unordered,
+            None if writes.last > mark => ReadOrder::Unordered,
+            _ => ReadOrder::Current,
+        }
     }
     pub(crate) fn order_final(&self, id: &str) -> bool {
         self.order_versions
@@ -498,9 +510,6 @@ impl Okx {
         rows: Vec<Order>,
     ) {
         self.account.note_order_write(native, at);
-        if let Some(at) = at {
-            self.account.amend_fences.insert(native.to_owned(), at);
-        }
         self.account.revision += 1;
         let version = (self.account.revision, cx.now, false);
         self.account
@@ -518,8 +527,9 @@ impl Okx {
         }
     }
 
-    /// A stale frame's larger fill, against the proven stored size.
-    fn advance_fill(&self, cx: &mut Cx<'_, Pending>, orders: &[Order]) {
+    /// A stale frame's larger fill, against the stored size. It leaves
+    /// `last_update` alone: the row is no fresher than before.
+    pub(crate) fn advance_fill(&self, cx: &mut Cx<'_, Pending>, orders: &[Order]) {
         for order in orders {
             let Some(filled_native) = order
                 .extra
@@ -536,11 +546,10 @@ impl Okx {
             }) else {
                 continue;
             };
-            let (filled, now) = (order.filled, cx.now);
+            let filled = order.filled;
             cx.store.update_order(&order.id, |stored| {
                 stored.filled = filled;
                 stored.remaining = remaining;
-                stored.last_update = now;
                 let extra = stored.extra.get_or_insert_with(OrderExtra::default);
                 extra.remaining_native = Some(left);
                 extra.filled_in_placement_units = Some(filled_native);
@@ -1022,6 +1031,15 @@ impl Okx {
                         self.reject_order(cx, rows, o.inst_id, o.ord_id, o.algo_id);
                         return;
                     }
+                    if !terminal_state(o.state) {
+                        let algo = matches!(
+                            o.ord_type,
+                            "trigger" | "conditional" | "oco" | "move_order_stop"
+                        );
+                        let native = if algo { o.algo_id } else { o.ord_id };
+                        let at = crate::amend_read_back::venue_ms(o.u_time);
+                        metadata.times.push((native.into(), at));
+                    }
                     for order in orders {
                         if let Some(native) = crate::trading::ObservedAlgo::new(&o, &order) {
                             metadata.algos.insert(order.id.clone(), native);
@@ -1399,7 +1417,11 @@ impl Okx {
                     return;
                 }
                 self.account.orders_in_flight = false;
-                let OrderMetadata { margins, algos } = *metadata;
+                let OrderMetadata {
+                    margins,
+                    algos,
+                    times,
+                } = *metadata;
                 let clean = rows.rejected() == 0;
                 let mapped: Vec<String> = rows
                     .rows()
@@ -1432,6 +1454,27 @@ impl Okx {
                         })
                         .cloned(),
                 );
+                // A resting row stamped before a write its order already took keeps
+                // the stored rows (TEAL-226).
+                let stale: HashSet<&str> = times
+                    .iter()
+                    .filter(|(native, at)| {
+                        at.is_some_and(|at| self.account.written_after(native, at))
+                    })
+                    .map(|(native, _)| native.as_str())
+                    .collect();
+                if !stale.is_empty() {
+                    let native = crate::trading::native_id;
+                    rows.retain(|o| !stale.contains(native(&o.id)));
+                    let kept: Vec<Order> = cx
+                        .store
+                        .orders()
+                        .iter()
+                        .filter(|o| stale.contains(native(&o.id)) && !rows.iter().any(|r| r.id == o.id))
+                        .cloned()
+                        .collect();
+                    rows.extend(kept);
+                }
                 for row in &mut rows {
                     keep_client_order_id(cx.store, row);
                 }
@@ -1486,7 +1529,11 @@ impl Okx {
                     return;
                 }
                 cx.store.set_orders_loaded();
-                self.account.censuses += 1;
+                for (native, at) in &times {
+                    if !stale.contains(native.as_str()) {
+                        self.account.note_order_write(native, *at);
+                    }
+                }
                 unproven.extend(refused.iter().cloned());
                 cx.orders_reconciled_except(&unproven, epoch);
                 for (id, observed) in algos {
@@ -1512,9 +1559,6 @@ impl Okx {
                 let natives: HashSet<_> = ids.iter().map(|id| crate::trading::native_id(id)).collect();
                 self.account
                     .order_writes
-                    .retain(|id, _| natives.contains(id.as_str()));
-                self.account
-                    .amend_fences
                     .retain(|id, _| natives.contains(id.as_str()));
                 self.recalculate(cx);
             }
@@ -2441,21 +2485,17 @@ impl Okx {
                         return;
                     }
                     let updated = crate::amend_read_back::venue_ms(row.u_time);
-                    // Stamped before a proven amend's read-back: it predates the edit,
-                    // and only its fill, which never runs backwards, is taken. A frame
-                    // reporting a failed amend is never stale.
+                    // Stamped before something the order already took (a frame, census
+                    // row or proven amend): it moves no price or size, and only its
+                    // fill, which never runs backwards, is taken. A frame reporting a
+                    // failed amend is never stale (TEAL-226).
                     if !terminal
                         && !triggered
                         && row.amend_result != "-1"
-                        && let (Some(&fence), Some(at)) =
-                            (self.account.amend_fences.get(native_id), updated)
-                        && at < fence
+                        && updated.is_some_and(|at| self.account.written_after(native_id, at))
                     {
                         let orders = self.orders(cx, &row);
                         return self.advance_fill(cx, &orders);
-                    }
-                    if terminal || triggered {
-                        self.account.amend_fences.remove(native_id);
                     }
                     self.account.note_order_write(native_id, updated);
                     self.account.revision += 1;
