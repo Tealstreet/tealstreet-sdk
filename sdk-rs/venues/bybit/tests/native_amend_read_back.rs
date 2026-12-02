@@ -617,3 +617,111 @@ fn a_read_back_older_than_an_earlier_proof_neither_moves_the_row_nor_lowers_its_
     h.message("/v5/private", &row("100", "1", "0", 2_000, ""));
     assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.0, 1.0));
 }
+
+/// Sends amend `command` and returns its write, already acknowledged.
+fn acked_amend(h: &mut Harness, command: u32, price: f64) {
+    h.command(Command::AmendOrder {
+        command,
+        id: "o1".into(),
+        price: Some(price),
+        amount: None,
+    });
+    if h.has_request("/v5/position/list") {
+        h.respond(
+            "/v5/position/list",
+            200,
+            r#"{"retCode":0,"result":{"list":[{"symbol":"BTCUSDT","positionIdx":0}]}}"#,
+        );
+    }
+    let request = h.take("/v5/order/amend");
+    ack(h, &request, "o1");
+}
+
+#[test]
+fn a_confirming_read_that_loses_its_compare_asks_for_the_orders_again() {
+    for variant in [Variant::Linear, Variant::Demo] {
+        let mut h = ready(variant);
+        h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+        // Both edits go out before either read-back answers.
+        acked_amend(&mut h, 7, 101.0);
+        acked_amend(&mut h, 8, 102.0);
+        let reads: Vec<_> = h
+            .requests
+            .iter()
+            .filter(|r| r.url.contains(&format!("{READ_BACK}o1")))
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(reads.len(), 2, "{variant:?}: {:?}", h.paths());
+        h.reply(reads[0], 200, &page(&listed("101", "1", "0", 2_000, "")));
+        assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.0, 1.0), "{variant:?}");
+        h.requests.retain(|r| r.id != reads[0]);
+        h.now += 1_000.0;
+        // The second read confirms 102 but the row no longer reads 100.
+        h.reply(reads[1], 200, &page(&listed("102", "1", "0", 3_000, "")));
+        h.requests.retain(|r| r.id != reads[1]);
+        assert!(
+            h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT"),
+            "{variant:?}: {:?}",
+            h.paths()
+        );
+        answer_order_reads(&mut h, &listed("102", "1", "0", 3_000, ""));
+        assert_eq!(shape(&h, "o1"), (102.0, 1.0, 0.0, 1.0), "{variant:?}");
+    }
+}
+
+#[test]
+fn a_cleared_attached_leg_goes_only_once_read_back() {
+    let legged = |updated: u64| {
+        listed(
+            "100",
+            "1",
+            "0",
+            updated,
+            r#","stopLoss":"90","slTriggerBy":"MarkPrice""#,
+        )
+    };
+    for variant in [Variant::Linear, Variant::Demo] {
+        let mut h = ready(variant);
+        h.message("/v5/private", &frame(&legged(1_000)));
+        let clear = |h: &mut Harness, command: u32| {
+            h.command(Command::CancelOrders {
+                command,
+                ids: vec!["o1__stop_loss".into()],
+            });
+            let request = h.take("/v5/order/amend");
+            assert!(
+                request
+                    .body
+                    .as_deref()
+                    .unwrap()
+                    .contains(r#""stopLoss":"0""#)
+            );
+            ack(h, &request, "o1");
+            assert!(h.result(command).unwrap().is_ok(), "{variant:?}");
+        };
+        clear(&mut h, 7);
+        assert!(
+            h.engine.store().order("o1__stop_loss").is_some(),
+            "{variant:?}"
+        );
+        // A read still showing the stop keeps the leg.
+        read_back(&mut h, "o1", &legged(1_000));
+        assert!(
+            h.engine.store().order("o1__stop_loss").is_some(),
+            "{variant:?}"
+        );
+
+        h.requests.clear();
+        clear(&mut h, 9);
+        read_back(
+            &mut h,
+            "o1",
+            &listed("100", "1", "0", 2_000, r#","stopLoss":"""#),
+        );
+        assert!(
+            h.engine.store().order("o1__stop_loss").is_none(),
+            "{variant:?}"
+        );
+        assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.0, 1.0), "{variant:?}");
+    }
+}
