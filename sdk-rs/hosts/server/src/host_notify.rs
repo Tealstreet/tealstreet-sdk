@@ -25,7 +25,7 @@ pub const WARNING_LEAD: Duration = Duration::from_secs(60 * 60);
 const ACCOUNT_DOMAIN: &[u8] = b"tealstreet/host-notify/account/v1";
 const FILL_DOMAIN: &[u8] = b"tealstreet/host-notify/fill/v1";
 /// TEAL-160 per-fill push token; the mobile client hashes the same input.
-pub const FILL_PUSH_DOMAIN: &[u8] = b"tealstreet/host-notify/fill-push/v1";
+pub const FILL_PUSH_DOMAIN: &[u8] = b"tealstreet/host-notify/fill-push/v2";
 /// A burst with more fills than this sends no tokens, so the phone shows its push.
 pub const MAX_FILL_TOKENS: usize = 16;
 const MAX_LABEL: usize = 64;
@@ -234,6 +234,18 @@ pub struct Scope {
     /// The venue account itself, the same for every user connected to it
     /// (`accounts::identity::venue_account`). Never sent; only `fill_key` uses it.
     pub venue_account: String,
+    /// TEAL-160: the init's exchange and account names, which the phone that toasts the
+    /// fill also knows. Without them a scope sends no fill push tokens.
+    pub push_account: Option<PushAccount>,
+}
+
+/// The account a fill push token is namespaced by, exactly as the client's init named it:
+/// order and execution ids repeat across venues and accounts (Binance spot client ids and
+/// USD-M order ids), so a token without it could pair one account's toast with another's push.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushAccount {
+    pub exchange: String,
+    pub account: String,
 }
 
 impl Scope {
@@ -247,7 +259,17 @@ impl Scope {
             )),
             venue: label(venue).unwrap_or_else(|| "unknown".to_owned()),
             venue_account: venue_account.to_owned(),
+            push_account: None,
         }
+    }
+
+    /// Namespaces this scope's fill push tokens by the init's exchange and account names.
+    pub fn with_push_account(mut self, exchange: &str, account: &str) -> Self {
+        self.push_account = Some(PushAccount {
+            exchange: exchange.to_owned(),
+            account: account.to_owned(),
+        });
+        self
     }
 }
 
@@ -385,18 +407,27 @@ pub fn fill_key(scope: &Scope, symbol: &str, order_id: &str) -> String {
     ))
 }
 
-/// One live fill exactly as its flush frame carries it, salted with the user:
-/// `sha256(domain, user, symbol, order id, event id, side, price bits, amount bits)`,
-/// first 16 bytes as hex. The phone derives the same token from the fill it decoded;
-/// the event id is the frame's (`safe_cex_engine` `fill_output::event_id`).
-pub fn fill_push_token(user: &str, fill: &Fill) -> String {
+/// One live fill exactly as its flush frame carries it, salted with the user and
+/// namespaced by the account: `sha256(domain, user, exchange, account, symbol, order id,
+/// event id, side, price bits, amount bits)`, first 16 bytes as hex. The phone derives the
+/// same token from the fill it decoded on that account; the event id is the frame's
+/// (`safe_cex_engine` `fill_output::event_id`).
+pub fn fill_push_token(user: &str, account: &PushAccount, fill: &Fill) -> String {
     let event_id = fill.id.as_deref().unwrap_or(&fill.order_id);
     let side = match fill.side {
         OrderSide::Buy => "buy",
         OrderSide::Sell => "sell",
     };
     let mut input = FILL_PUSH_DOMAIN.to_vec();
-    for part in [user, &fill.symbol, &fill.order_id, event_id, side] {
+    for part in [
+        user,
+        &account.exchange,
+        &account.account,
+        &fill.symbol,
+        &fill.order_id,
+        event_id,
+        side,
+    ] {
         input.extend_from_slice(&(part.len() as u64).to_be_bytes());
         input.extend_from_slice(part.as_bytes());
     }

@@ -32,7 +32,8 @@ fn tap_for(
     let notifier = HostNotifier::unstarted();
     let notify = AlgoNotify::new(
         notifier.clone(),
-        Scope::new(user, "bybit", "synthetic-main", "venue-account"),
+        Scope::new(user, "bybit", "synthetic-main", "venue-account")
+            .with_push_account("bybit", "synthetic-main"),
         Arc::new(move || delegated),
         Arc::new(AtomicBool::new(held)),
     );
@@ -962,6 +963,17 @@ fn tokens_of(notification: &Value) -> Vec<String> {
         .collect()
 }
 
+fn push_account(exchange: &str, account: &str) -> crate::host_notify::PushAccount {
+    crate::host_notify::PushAccount {
+        exchange: exchange.into(),
+        account: account.into(),
+    }
+}
+
+fn token(user: &str, fill: &Fill) -> String {
+    crate::host_notify::fill_push_token(user, &push_account("bybit", "synthetic-main"), fill)
+}
+
 /// TEAL-160: the token is the phone's, byte for byte. The mobile client pins the same vector.
 #[test]
 fn the_fill_push_token_matches_the_mobile_client() {
@@ -973,9 +985,10 @@ fn the_fill_push_token_matches_the_mobile_client() {
         price: 97_000.5,
         amount: 0.001,
     };
+    let main = push_account("bybit", "main");
     assert_eq!(
-        crate::host_notify::fill_push_token("auth0|u1", &fill),
-        "d3e26d1aa9be922942f58a1e02713bec"
+        crate::host_notify::fill_push_token("auth0|u1", &main, &fill),
+        "e863bfd8802f9797f8f6a2c89ba28ad9"
     );
     // A fill without its own id is framed under its order id, and hashed so.
     let order_only = Fill {
@@ -986,14 +999,42 @@ fn the_fill_push_token_matches_the_mobile_client() {
         id: Some("order-1".into()),
         ..fill.clone()
     };
-    assert_eq!(
-        crate::host_notify::fill_push_token("auth0|u1", &order_only),
-        crate::host_notify::fill_push_token("auth0|u1", &framed)
+    assert_eq!(token("auth0|u1", &order_only), token("auth0|u1", &framed));
+    assert_ne!(token("auth0|u2", &fill), token("auth0|u1", &fill));
+}
+
+/// Order and execution ids repeat across venues and accounts (Binance spot client ids
+/// and USD-M order ids): identical fill fields on two accounts are two tokens (review).
+#[test]
+fn identical_fills_on_two_accounts_or_venues_are_two_tokens() {
+    let fill = fill("7", 1.0);
+    let tokens = [
+        push_account("binance", "spot"),
+        push_account("binance", "futures"),
+        push_account("binancespot", "spot"),
+    ]
+    .map(|account| crate::host_notify::fill_push_token("auth0|u1", &account, &fill));
+    assert_ne!(tokens[0], tokens[1]);
+    assert_ne!(tokens[0], tokens[2]);
+    assert_ne!(tokens[1], tokens[2]);
+}
+
+/// A scope that never learned the init's account names sends no tokens, so its pushes show.
+#[tokio::test(start_paused = true)]
+async fn a_scope_without_the_init_account_sends_no_tokens() {
+    let notifier = HostNotifier::unstarted();
+    let notify = AlgoNotify::new(
+        notifier.clone(),
+        Scope::new("auth0|u1", "bybit", "synthetic-main", "venue-account"),
+        Arc::new(|| true),
+        Arc::new(AtomicBool::new(false)),
     );
-    assert_ne!(
-        crate::host_notify::fill_push_token("auth0|u2", &fill),
-        crate::host_notify::fill_push_token("auth0|u1", &fill)
-    );
+    let tap = Tap::new(notify, Placements::default());
+    tap.record_fills(&[fill("order-2", 0.1)], &store(Vec::new()));
+    tap.flush_fills(&store(Vec::new()), true);
+    let queued = sent(&notifier);
+    assert_eq!(queued.len(), 1);
+    assert!(queued[0].get("fillTokens").is_none(), "{}", queued[0]);
 }
 
 /// TEAL-160: a debounced burst lists one token per fill it covers, in order.
@@ -1007,10 +1048,7 @@ async fn a_debounced_burst_carries_one_push_token_per_fill() {
     tap.flush_fills(&store(Vec::new()), true);
     let sent = sent(&notifier);
     assert_eq!(sent.len(), 1);
-    let expected: Vec<String> = fills
-        .iter()
-        .map(|fill| crate::host_notify::fill_push_token("auth0|u1", fill))
-        .collect();
+    let expected: Vec<String> = fills.iter().map(|fill| token("auth0|u1", fill)).collect();
     assert_eq!(tokens_of(&sent[0]), expected);
 }
 

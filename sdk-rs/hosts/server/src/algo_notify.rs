@@ -313,13 +313,17 @@ impl Tap {
             // order), so a burst holding one sends none and its push always shows.
             let executed = fill.id.as_deref().is_some_and(|id| id != fill.order_id);
             if let Some(tokens) = &mut entry.tokens {
-                if executed && tokens.len() < crate::host_notify::MAX_FILL_TOKENS {
-                    tokens.push(crate::host_notify::fill_push_token(
-                        &self.notify.scope.user,
-                        fill,
-                    ));
-                } else {
-                    entry.tokens = None;
+                match &self.notify.scope.push_account {
+                    Some(account)
+                        if executed && tokens.len() < crate::host_notify::MAX_FILL_TOKENS =>
+                    {
+                        tokens.push(crate::host_notify::fill_push_token(
+                            &self.notify.scope.user,
+                            account,
+                            fill,
+                        ));
+                    }
+                    _ => entry.tokens = None,
                 }
             }
             if fill.amount.is_finite() && fill.amount > 0.0 {
