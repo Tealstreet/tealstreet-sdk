@@ -29,7 +29,7 @@ pub(super) struct Proof {
     /// A ModifyOrder: only its `tx` can prove it, and its receipt names the order.
     modify: bool,
     target: Option<ModifyTarget>,
-    /// The modify tx's venue `transaction_time` (ms), once read back executed.
+    /// The modify tx's venue `transaction_time` in ms (µs precision), once read back executed.
     executed_at: Option<f64>,
 }
 /// The stored row a proven plain limit modify leaves (TEAL-219).
@@ -181,9 +181,10 @@ struct TxReply {
     event_info: String,
     #[serde(default)]
     message: String,
-    /// The sequencer's time for the tx in µs, the clock order frames are stamped with.
+    /// The sequencer's time for the tx in µs, the clock order frames are stamped
+    /// with. Read leniently: it only orders frames and must never fail the proof.
     #[serde(default)]
-    transaction_time: Option<Number>,
+    transaction_time: Option<serde_json::Value>,
 }
 
 /// Refused through the engine's one reduce-only reason, not the words below.
@@ -502,9 +503,13 @@ impl Lighter {
                     Some(status) if proof.modify && executed(status) => {
                         proof.executed_at = reply
                             .as_ref()
-                            .and_then(|r| r.transaction_time.as_ref()?.integer())
-                            .filter(|&micros| micros > 0)
-                            .map(|micros| (micros / 1000) as f64);
+                            .and_then(|r| match r.transaction_time.as_ref()? {
+                                serde_json::Value::Number(n) => n.as_f64(),
+                                serde_json::Value::String(s) => s.parse().ok(),
+                                _ => None,
+                            })
+                            .filter(|micros| micros.is_finite() && *micros > 0.0)
+                            .map(|micros| micros / 1000.0);
                         proof.verdicts.insert(id, Verdict::Live);
                     }
                     _ => {}
@@ -561,8 +566,9 @@ impl Lighter {
 
     /// A proven modify moves its stored row at once: a successful proof runs no
     /// refresh, and with the private socket down no frame follows (TEAL-219).
-    /// Only a row still reading as planned moves; a frame since then is newer.
-    /// A frame stamped before the tx executed was sent before it and is stale.
+    /// With the tx's venue time, a frame stamped at or after it is newer and wins,
+    /// and only a row last set by an older frame (or untouched since planning)
+    /// moves. Without it, only a row still reading as planned moves.
     fn apply_proven_modify(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -570,17 +576,21 @@ impl Lighter {
         target: &ModifyTarget,
         executed_at: Option<f64>,
     ) {
-        if let Some(at) = executed_at {
-            self.record_modify_executed(id, at);
-        }
         let Some(before) = cx.store.order(id).cloned() else {
             return;
         };
         let (price, amount) = target.observed;
-        if before.status != OrderStatus::Open
-            || !crate::account::near(before.price, price)
-            || !crate::account::near(before.amount, amount)
-        {
+        let as_planned = crate::account::near(before.price, price)
+            && crate::account::near(before.amount, amount);
+        let movable = match executed_at {
+            Some(at) => {
+                let movable = self.modify_movable(id, at, &before, as_planned);
+                self.record_modify_executed(id, at);
+                movable
+            }
+            None => as_planned,
+        };
+        if before.status != OrderStatus::Open || !movable {
             return;
         }
         let now = cx.now;

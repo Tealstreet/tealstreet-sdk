@@ -112,20 +112,26 @@ protective modifies keep their own proofs.
 An executed modify moves the stored row at once (TEAL-219): the price, and for a
 size edit the amount (filled plus the native base amount left, converted from the
 venue's integer units) and remaining. A successful proof runs no refresh, so with
-the private socket down nothing else would. Only a row still open and reading the
-(price, amount) it read when the edit was planned moves; a frame that changed it
-meanwhile, such as an edit made elsewhere, is newer than the proof. A failed or
-unproven modify leaves the row. The tx read-back carries the sequencer's
-`transaction_time` (µs), the clock order frames are stamped with (checked against
-mainnet: a trade's `transaction_time` equals its tx read-back's). The proof records
-it per order, floored to the millisecond, and a frame whose own venue time (frame
-`transaction_time`/`timestamp`, else the row's) is earlier is dropped: that covers
-an edit made elsewhere the store never saw and both older frames after an edit away
-and back. A frame carrying no venue time is never compared, because its local
-receipt time is another clock. A frame stamped in the same millisecond still
-passes, as does any frame when the read-back carries no time. A dropped older frame
-takes its fill progress with it; the edit's own frame or the next census carries
-the cumulative fill. The record ends with the order (terminal frame or REST cancel).
+the private socket down nothing else would. A failed or unproven modify leaves the
+row. The tx read-back carries the sequencer's `transaction_time` (µs), the clock
+order frames' `transaction_time` uses (checked against mainnet: a trade's
+`transaction_time` equals its tx read-back's). With it:
+
+- an applied frame stamped at or after the tx is newer than the proof, so the row
+  it left stands, even one back at the planned value;
+- otherwise the row moves if it still reads as planned, or if the frame that last
+  set it was stamped before the tx (an edit made elsewhere that the modify then
+  overrode); a row last set by an untimed frame or a census is not moved;
+- a later frame stamped before the tx is stale and dropped, including an edit made
+  elsewhere the store never saw and both older frames after an edit away and back.
+
+Only `transaction_time` is compared: `updated_at` is whole seconds and an untimed
+frame's receipt time is the local clock, so such frames are never ordered against
+the proof. Without a time on the read-back, only a row still reading the (price,
+amount) it read when the edit was planned moves, and no frame is dropped. A dropped
+older frame takes its fill progress with it; the edit's own frame or the next census
+carries the cumulative fill. The records end with the order (terminal frame, REST
+cancel, or a census that no longer lists it).
 
 **A failed or unproven transaction resyncs the nonce.** A failed tx did not
 take its nonce, so continuing the local sequence made the next write fail

@@ -144,6 +144,8 @@ pub struct Account {
     order_source: HashMap<String, f64>,
     /// The venue time (ms) a proven modify executed at, by order id (TEAL-219).
     modify_executed: HashMap<String, f64>,
+    /// The venue `transaction_time`s of applied order frames, by order id (TEAL-219).
+    frame_times: HashMap<String, FrameTimes>,
     order_revision: HashMap<String, u64>,
     settings_revision: HashMap<String, u64>,
     suppressed: HashSet<String>,
@@ -306,15 +308,18 @@ struct PositionWire<'a> {
     #[serde(default)]
     transaction_time: Option<Num>,
 }
-/// An order row's own venue times, read when its frame carries none.
+/// An order row's own `transaction_time`, read when its frame carries none.
 #[derive(Deserialize)]
-struct RowTimes {
-    #[serde(default, alias = "updatedAt")]
-    updated_at: Option<Num>,
-    #[serde(default)]
-    timestamp: Option<Num>,
+struct RowTransactionTime {
     #[serde(default)]
     transaction_time: Option<Num>,
+}
+/// The latest venue `transaction_time` (ms) among an order's applied frames, and
+/// the (price, amount, time) the last applied frame left, if it carried one.
+#[derive(Default)]
+struct FrameTimes {
+    latest: f64,
+    last: Option<(f64, f64, f64)>,
 }
 #[derive(Default, Deserialize)]
 pub(crate) struct OrderWire<'a> {
@@ -1096,6 +1101,7 @@ impl Lighter {
     }
     pub(crate) fn record_cancel(&mut self, id: &str, _now: f64) {
         self.account.modify_executed.remove(id);
+        self.account.frame_times.remove(id);
         self.protection.originals.remove(id);
         self.protection.complex.remove(id);
         self.account.revision += 1;
@@ -1121,6 +1127,21 @@ impl Lighter {
     pub(crate) fn record_modify_executed(&mut self, id: &str, at: f64) {
         let executed = self.account.modify_executed.entry(id.into()).or_insert(at);
         *executed = executed.max(at);
+    }
+    /// Whether a modify executed at venue time `at` (ms) may move `row`: no applied
+    /// frame is stamped at or after it, and the row is as planned or was last set
+    /// by a frame stamped before it. An untimed frame or a census cannot be ordered.
+    pub(crate) fn modify_movable(&self, id: &str, at: f64, row: &Order, as_planned: bool) -> bool {
+        let times = self.account.frame_times.get(id);
+        if times.is_some_and(|times| times.latest >= at) {
+            return false;
+        }
+        as_planned
+            || times
+                .and_then(|times| times.last)
+                .is_some_and(|(price, amount, time)| {
+                    time < at && near(row.price, price) && near(row.amount, amount)
+                })
     }
     pub(crate) fn record_placement(&mut self, order: Order) {
         self.account.revision += 1;
@@ -2263,6 +2284,12 @@ impl Lighter {
         self.protection
             .complex
             .retain(|id| cx.store.order(id).is_some());
+        self.account
+            .modify_executed
+            .retain(|id, _| cx.store.order(id).is_some());
+        self.account
+            .frame_times
+            .retain(|id, _| cx.store.order(id).is_some());
         cx.store.set_orders_loaded();
         let active = cx
             .store
@@ -2705,15 +2732,20 @@ impl Lighter {
                     if let Some(time) = frame_time {
                         order.last_update = time;
                     }
-                    // Only a venue time orders a frame against a proven modify; an untimed
-                    // frame's local receipt time is another clock and is never compared.
-                    let venue_time = frame_time.or_else(|| {
-                        let times = serde_json::from_str::<RowTimes>(row.get()).ok()?;
-                        event_time(
-                            times.updated_at.as_ref().or(times.timestamp.as_ref()),
-                            times.transaction_time.as_ref(),
-                        )
-                    });
+                    // Only `transaction_time` shares a proven modify's clock and resolution;
+                    // `updated_at` is whole seconds and an untimed frame's receipt time is local.
+                    let row_time = || {
+                        serde_json::from_str::<RowTransactionTime>(row.get())
+                            .ok()?
+                            .transaction_time
+                    };
+                    let venue_time = frame
+                        .transaction_time
+                        .as_ref()
+                        .map(|n| n.0)
+                        .or_else(|| row_time().map(|n| n.0))
+                        .filter(|&time| time > 0.0)
+                        .map(venue_millis);
                     if let (Some(time), Some(&executed)) =
                         (venue_time, self.account.modify_executed.get(&order.id))
                         && time < executed
@@ -2722,6 +2754,7 @@ impl Lighter {
                     }
                     if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
                         self.account.modify_executed.remove(&order.id);
+                        self.account.frame_times.remove(&order.id);
                     }
                     if self
                         .account
@@ -2734,6 +2767,15 @@ impl Lighter {
                     self.account
                         .order_source
                         .insert(order.id.clone(), order.last_update);
+                    if !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                        let times = self
+                            .account
+                            .frame_times
+                            .entry(order.id.clone())
+                            .or_default();
+                        times.last = venue_time.map(|time| (order.price, order.amount, time));
+                        times.latest = times.latest.max(venue_time.unwrap_or(0.0));
+                    }
                     let client_index = client_order_index(row);
                     self.trade_order_observed(
                         cx,

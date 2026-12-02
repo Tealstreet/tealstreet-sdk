@@ -151,8 +151,8 @@ so remaining is the new total less the filled part; a size cut to the filled par
 or below, which Kraken answers by cancelling the remainder, moves nothing and waits
 for the frame or census. With the private socket down no frame follows and the
 next `OpenOrders` census is up to 10 s away. Only a row still reading the (price,
-amount) it read when the amend was sent moves: a frame that changed it meanwhile
-is newer than the proof. The comparison is taken at send, not when the amend was
+amount) it read when the amend was sent moves: a row a frame changed meanwhile is
+left as that frame set it, since nothing says which of the two is newer. The comparison is taken at send, not when the amend was
 queued, because a frame landing while it waited is older than the amend. Refused and unproven amends move nothing.
 
 Nothing orders a frame against the ack: the `amended` execution event carries no
