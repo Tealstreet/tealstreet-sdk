@@ -83,7 +83,10 @@ one, an algo row failing the checks, a refused or lost algo cancel, and a lost
 read (which keeps an Unknown outcome). A cancel that fails before its cascade
 runs names that entry's TP/SL too when its link is already known (an entry
 still to be read back has only the cancel's own failure), and past about 3.5 KB of detail the entries
-are listed with "and N more".
+are listed with "and N more". When a lost read or an unproven algo cancel makes
+the outcome Unknown, its `order.outcome_unknown` event names that cascade
+call's request (and the algo cancel's HTTP status), not the entry cancel, which
+succeeded (TEAL-200).
 
 Entries placed before this change, split entries (TEAL-185) and entries whose
 algo was replaced by a later standalone stop (the replacement has no link) keep

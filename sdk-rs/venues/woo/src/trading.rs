@@ -78,6 +78,8 @@ struct Job {
     split_report: Option<crate::split_report::SplitReport>,
     telemetry_write: Option<(safe_cex_engine::RequestId, Option<u16>)>,
     telemetry_unknown: Option<(safe_cex_engine::RequestId, Option<u16>)>,
+    /// The cascade call in flight, which a lost answer names (TEAL-200).
+    cascade_request: Option<safe_cex_engine::RequestId>,
     /// What the entry-cancel cascade left open, and whether a call was lost.
     notes: Vec<(String, bool)>,
 }
@@ -1131,6 +1133,7 @@ impl Woo {
                     split_report: None,
                     telemetry_write: None,
                     telemetry_unknown: None,
+                    cascade_request: None,
                     notes: Vec::new(),
                 });
                 self.trade_pump(cx);
@@ -1323,7 +1326,7 @@ impl Woo {
                         return;
                     }
                     let (method, path, params) = call.http();
-                    if let Err(error) = self.signed(
+                    let request = match self.signed(
                         cx,
                         method,
                         &path,
@@ -1334,15 +1337,19 @@ impl Woo {
                             step: step.clone(),
                         }),
                     ) {
-                        let note = call.unsent(&error);
-                        self.trading
-                            .active
-                            .as_mut()
-                            .unwrap()
-                            .notes
-                            .push((note, false));
-                        continue;
-                    }
+                        Ok(request) => request,
+                        Err(error) => {
+                            let note = call.unsent(&error);
+                            self.trading
+                                .active
+                                .as_mut()
+                                .unwrap()
+                                .notes
+                                .push((note, false));
+                            continue;
+                        }
+                    };
+                    self.trading.active.as_mut().unwrap().cascade_request = Some(request);
                     if call.write() {
                         self.trading.next_write = cx.now + 100.0;
                     }

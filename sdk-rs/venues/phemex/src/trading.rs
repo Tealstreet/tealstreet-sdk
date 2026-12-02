@@ -2743,6 +2743,14 @@ impl PhemexPerpetuals {
                         }
                     });
                     cx.store.invalidate_order_snapshots();
+                    // The edited order keeps its id; a DELEGATED receipt settles an
+                    // ID-less ordinary amend as Unknown (TEAL-212).
+                    if let Some(job) = request
+                        .command
+                        .and_then(|id| self.trading.jobs.get_mut(&id))
+                    {
+                        job.ids.push(before.id.clone());
+                    }
                 }
                 // Documented `"data":0`: a bare number that names no order.
                 // Code 0 is the acknowledgement; data is not a count (shown live).
