@@ -791,3 +791,66 @@ fn an_unseen_fill_before_the_tx_heals_from_the_proofs_census_and_own_frame() {
     );
     assert_eq!(row(&e), (90.0, 3.5, 0.5, 3.0));
 }
+
+/// Codex review on #4024 at 3648845: a census already in flight when the proof
+/// concludes predates the move, so the proof's own census follows once it settles,
+/// whether that census answers or fails.
+#[test]
+fn a_census_in_flight_at_the_proof_is_followed_by_the_proofs_own() {
+    for answer in [Some(OPEN), None] {
+        let (mut e, _, mut timers) = ready_live();
+        // A periodic census goes out and is still unanswered when the edit is made.
+        let (running, at) = (1..=12)
+            .find_map(|step| {
+                let at = NOW + f64::from(step) * 1_000.0;
+                find(&advance(&mut e, &mut timers, at), "accountActiveOrders").map(|r| (r, at))
+            })
+            .expect("a periodic census");
+        e.handle(
+            at,
+            Event::Command(Command::AmendOrder {
+                command: 8,
+                id: "42".into(),
+                price: Some(95.0),
+                amount: None,
+            }),
+        );
+        let mut out = drain_at(&mut e, &mut timers, at);
+        if let Some(nonce) = find(&out, "nextNonce") {
+            reply_at(&mut e, at, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+            out = drain_at(&mut e, &mut timers, at);
+        }
+        let modify = find(&out, "sendTx").expect("modify write");
+        reply_at(
+            &mut e,
+            at,
+            &modify,
+            200,
+            r#"{"code":200,"tx_hash":"0xmodify"}"#,
+        );
+        let out = drain_at(&mut e, &mut timers, at);
+        let tx = find(&out, "/api/v1/tx?by=hash&value=0xmodify").expect("tx status read");
+        reply_at(
+            &mut e,
+            at,
+            &tx,
+            200,
+            &format!(r#"{{"code":200,"hash":"0xmodify","status":2,"transaction_time":{T1}}}"#),
+        );
+        let out = drain_at(&mut e, &mut timers, at);
+        assert_eq!(row(&e).0, 95.0, "the proof moves the row");
+        assert!(
+            find(&out, "accountActiveOrders").is_none(),
+            "one census at a time"
+        );
+        match answer {
+            Some(body) => reply_at(&mut e, at, &running, 200, body),
+            None => reply_at(&mut e, at, &running, 500, ""),
+        }
+        let out = drain_at(&mut e, &mut timers, at);
+        assert!(
+            find(&out, "accountActiveOrders").is_some(),
+            "the proof's census follows: {answer:?}"
+        );
+    }
+}
