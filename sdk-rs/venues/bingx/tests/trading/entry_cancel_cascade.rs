@@ -504,6 +504,7 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
         &entry_row("CANCELLED", "0.0000", SETTLED)
             .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), ""),
     ));
+    answer_open_conditional(&mut h);
     assert!(h.requests.is_empty());
     let message = failure(&h);
     assert!(
@@ -522,6 +523,7 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
             "\"clientOrderId\":null",
         ),
     ));
+    answer_open_conditional(&mut h);
     assert!(h.requests.is_empty());
     assert!(
         failure(&h).contains("didn’t report its client ID"),
@@ -542,6 +544,7 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
                 .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), "")
                 .replace(from, to),
         ));
+        answer_open_conditional(&mut h);
         assert!(h.requests.is_empty());
         assert!(
             failure(&h).contains("may still be open"),
@@ -560,6 +563,7 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
     h.reply(&order_reply(
         &entry_row("CANCELLED", "0.0000", SETTLED).replace(&format!("{STEM}eb"), ""),
     ));
+    answer_open_conditional(&mut h);
     assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
 
     // Codex FINDINGS on 899f0068: an `orderID` alias, or an ack with no row at
@@ -575,6 +579,7 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
         let mut h = harness(vec![id_less()]);
         cancel(&mut h, &[ENTRY]);
         h.reply(&reply);
+        answer_open_conditional(&mut h);
         assert!(h.requests.is_empty());
         assert!(
             failure(&h).contains("may still be open"),
@@ -597,6 +602,7 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
                 .replace("\"status\":\"CANCELLED\",", status)
                 .replace(&format!("{STEM}eb"), &client),
         ));
+        answer_open_conditional(&mut h);
         assert!(h.requests.is_empty());
         assert!(
             failure(&h).contains("may still be open"),
@@ -627,6 +633,7 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
         &entry_row("CANCELLED", "0.0000", SETTLED)
             .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), ""),
     ));
+    answer_open_conditional(&mut h);
     assert!(
         failure(&h).contains("didn’t report its client ID"),
         "{}",
@@ -647,6 +654,7 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
         h.reply(&order_reply(
             &entry_row("CANCELLED", "0.0000", SETTLED).replace(&format!("{STEM}eb"), &reply),
         ));
+        answer_open_conditional(&mut h);
         assert!(h.requests.is_empty());
         assert!(
             failure(&h).contains("may still be open"),
@@ -668,6 +676,7 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
         h.reply(&order_reply(
             &entry_row("CANCELLED", "0.0000", SETTLED).replace(&format!("{STEM}eb"), &reply),
         ));
+        answer_open_conditional(&mut h);
         assert!(h.requests.is_empty());
         assert!(
             failure(&h).contains("may still be open"),
@@ -682,6 +691,7 @@ fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
     h.reply(&format!(
         r#"{{"code":0,"msg":"","data":{{"orderId":{ENTRY},"clientOrderId":"plain","order":{{"orderId":{ENTRY},"status":"CANCELLED","executedQty":"0","clientOrderId":"{STEM}eb","clientOrderId":"{STEM}eb"}}}}}}"#
     ));
+    answer_open_conditional(&mut h);
     assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
     // An already-gone entry is ruling 5's residual: no warning.
     let mut h = harness(vec![id_less()]);
@@ -813,6 +823,16 @@ fn a_null_nested_order_never_falls_back_to_the_outer_object() {
     );
 }
 
+/// Answers an ID-less entry's open-orders read, if one is pending, with an open
+/// conditional order: the warning then stays (TEAL-196).
+fn answer_open_conditional(h: &mut Harness) {
+    if h.requests
+        .first()
+        .is_some_and(|request| request.url.contains("/trade/openOrders"))
+    {
+        h.reply(&open_orders(&[open_row(701, "TRIGGER_MARKET", "SELL")]));
+    }
+}
 /// BingX's Current All Open Orders reply.
 fn open_orders(rows: &[String]) -> String {
     format!(
@@ -900,9 +920,15 @@ fn an_id_less_entry_whose_open_orders_read_fails_still_warns() {
     for reply in [
         Some((200, r#"{"code":100500,"msg":"internal error"}"#.to_owned())),
         Some((200, "not json".to_owned())),
-        Some((200, r#"{"code":0,"msg":"","data":{"orders":"x"}}"#.to_owned())),
+        Some((
+            200,
+            r#"{"code":0,"msg":"","data":{"orders":"x"}}"#.to_owned(),
+        )),
         // A row with no order id can't be ruled out.
-        Some((200, open_orders(&[r#"{"type":"TRIGGER_MARKET"}"#.to_owned()]))),
+        Some((
+            200,
+            open_orders(&[r#"{"type":"TRIGGER_MARKET"}"#.to_owned()]),
+        )),
         None,
     ] {
         let mut h = harness(vec![id_less()]);
