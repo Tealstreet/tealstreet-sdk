@@ -831,3 +831,99 @@ fn a_stale_entry_frame_keeps_the_proven_stop_for_a_later_replacement() {
         "56000"
     );
 }
+
+/// An order the venue ended keeps the row it ended with, whatever the fence holds.
+#[test]
+fn a_terminal_frame_applies_while_an_amend_is_fenced() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    prove_limit_amend(&mut h, "61000");
+    h.ws(&limit_frame("60000", "10", "filled"));
+    assert_eq!(
+        limit_status(&h),
+        safe_cex_engine::model::OrderStatus::Closed
+    );
+}
+
+/// A size-only edit fences the amount alone.
+#[test]
+fn a_stale_frame_never_moves_a_proven_size_back() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    let frame = |size: &str| {
+        format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","algoId":"78","orderType":"trigger","side":"buy","size":"{size}","triggerPrice":"61000","orderPrice":"60900","triggerPriceType":"mark","marginMode":"isolated","positionSide":"long","state":"live"}}]}}"#
+        )
+    };
+    h.ws(&frame("3"));
+    amend(&mut h, OrderType::Conditional, None, Some(2.0));
+    h.reply(
+        "amend-algo",
+        r#"{"code":"0","msg":"success","data":{"algoId":"78","code":"0","msg":null}}"#,
+    );
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[{"algoId":"78","triggerPrice":"61000","orderPrice":"60900","size":"2","state":"live"}]}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    let amount = |h: &Harness| stored(h, "78").amount;
+    h.ws(&frame("3"));
+    assert!((amount(&h) - 0.002).abs() < 1e-12, "stale: {}", amount(&h));
+    h.ws(&frame("2"));
+    h.ws(&frame("4"));
+    assert!((amount(&h) - 0.004).abs() < 1e-12, "newer: {}", amount(&h));
+}
+
+/// Fires the 2 s census a private frame schedules.
+fn fire_census(h: &mut Harness) {
+    let due = h.now + 2_000.0;
+    let timer = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == due => Some(*timer),
+            _ => None,
+        })
+        .expect("the frame's census timer");
+    h.now = due;
+    h.handle(due, Event::TimerFired { timer });
+    h.collect();
+}
+fn answer_census(h: &mut Harness, price: &str) {
+    h.reply("orders-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"{price}","state":"live"}}]}}"#));
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    for path in ["orders-tpsl-pending", "orders-algo-pending"] {
+        h.reply(path, r#"{"code":"0","data":[]}"#);
+    }
+}
+
+/// A census read before the edit cannot commit its old price; one read after it
+/// that shows the edit keeps the fence, so a stale frame still cannot move it back.
+#[test]
+fn a_census_from_before_the_amend_cannot_move_it_back() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    h.actions.clear();
+    h.ws(&limit_frame("60000", "0", "live"));
+    fire_census(&mut h);
+    prove_limit_amend(&mut h, "61000");
+    answer_census(&mut h, "60000");
+    assert_eq!(stored(&h, "12").price, 61000.0, "the pre-edit census");
+    h.actions.clear();
+    h.ws(&limit_frame("60000", "0", "live"));
+    assert_eq!(stored(&h, "12").price, 61000.0, "a stale frame");
+    fire_census(&mut h);
+    answer_census(&mut h, "61000");
+    assert_eq!(stored(&h, "12").price, 61000.0);
+    h.ws(&limit_frame("60000", "0", "live"));
+    assert_eq!(
+        stored(&h, "12").price,
+        61000.0,
+        "a census showing the edit keeps the fence"
+    );
+    // Control: a census read after the edit commits what it reads.
+    h.actions.clear();
+    h.ws(&limit_frame("61000", "0", "live"));
+    fire_census(&mut h);
+    answer_census(&mut h, "63000");
+    assert_eq!(stored(&h, "12").price, 63000.0, "a later census commits");
+}
