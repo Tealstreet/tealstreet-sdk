@@ -300,8 +300,15 @@ struct RawRow {
 }
 #[derive(Deserialize)]
 struct Nested<'a> {
-    #[serde(default, borrow)]
+    /// Present at all, even `null`, it alone decides the row.
+    #[serde(default, borrow, deserialize_with = "present")]
     order: Option<&'a serde_json::value::RawValue>,
+}
+/// Keeps a present `null` as a value rather than reading it as absent.
+fn present<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<&'de serde_json::value::RawValue>, D::Error> {
+    <&serde_json::value::RawValue>::deserialize(deserializer).map(Some)
 }
 impl Row {
     fn read(raw: RawRow) -> Option<Self> {
@@ -379,7 +386,7 @@ fn row(data: Option<&serde_json::value::RawValue>) -> Option<Row> {
             .and_then(Row::read)
     };
     match serde_json::from_str::<Nested<'_>>(data) {
-        Ok(Nested { order: Some(order) }) if order.get() != "null" => read(order.get()),
+        Ok(Nested { order: Some(order) }) => read(order.get()),
         Ok(_) => read(data),
         Err(_) => None,
     }

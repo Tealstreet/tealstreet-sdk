@@ -789,3 +789,26 @@ fn a_positional_array_is_never_read_as_an_order_row() {
     ));
     assert!(h.done[0].is_err(), "{:?}", h.done);
 }
+
+/// Codex FINDINGS on 16612c4d: a present `data.order: null` decides alone, as
+/// no row; the outer object never stands in for it.
+#[test]
+fn a_null_nested_order_never_falls_back_to_the_outer_object() {
+    let mut h = harness(vec![linked('s')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
+    ));
+    let outer = leg_row('s', 701, "SELL", "FILLED");
+    let reply = format!(
+        r#"{{"code":0,"msg":"","data":{},"order":null}}}}"#,
+        &outer[..outer.len() - 1]
+    );
+    h.reply(&reply);
+    assert!(h.requests.is_empty());
+    assert!(
+        failure(&h).contains("may still be open"),
+        "{reply}: {}",
+        failure(&h)
+    );
+}
