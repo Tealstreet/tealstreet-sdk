@@ -2,7 +2,6 @@
 #[cfg(test)]
 mod tests;
 use super::*;
-use std::borrow::Cow;
 use safe_cex_engine::CredentialSlot;
 use safe_cex_engine::credential_selection::CredentialRole;
 use safe_cex_engine::request_context::{
@@ -12,6 +11,7 @@ use safe_cex_engine::request_context::{
 };
 use safe_cex_engine::signing::{Algorithm, KeyUse, Need};
 use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, WritePlan};
+use std::borrow::Cow;
 
 const CANCEL_UNKNOWN: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";

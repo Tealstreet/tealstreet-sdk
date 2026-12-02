@@ -224,7 +224,8 @@ fn a_reduce_only_row_refused_beside_a_placed_one_names_its_reason() {
 // engine's post-only reason, on the command and on the row the app prints.
 #[test]
 fn a_post_only_refusal_keeps_its_words_and_ends_with_the_post_only_reason() {
-    const ROW: &str = "Post only order would have immediately matched, bbo was 2270.4@2270.5. asset=1";
+    const ROW: &str =
+        "Post only order would have immediately matched, bbo was 2270.4@2270.5. asset=1";
     let expected = format!("{ROW}: {}", safe_cex_engine::error::POST_ONLY_REFUSED);
     let trace = drive(burst(1), |_, _| statuses(vec![json!({ "error": ROW })]));
     let error = trace.failed.expect("a refused placement");

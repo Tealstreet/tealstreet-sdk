@@ -827,14 +827,16 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
         .then(|| o.price.as_deref().map(float))
         .flatten()
         .filter(|price| price.is_finite() && *price > 0.0);
-    let extra = (inverse || reject == Some(POST_ONLY_REJECT_REASON) || stop_limit.is_some())
-        .then(|| OrderExtra {
-            remaining_native: inverse.then_some(remaining),
-            remaining_notional: inverse.then_some(remaining),
-            reject_reason: (reject == Some(POST_ONLY_REJECT_REASON))
-                .then_some(RejectReason::PostOnly),
-            conditional_order_price: stop_limit,
-            ..OrderExtra::default()
+    let extra =
+        (inverse || reject == Some(POST_ONLY_REJECT_REASON) || stop_limit.is_some()).then(|| {
+            OrderExtra {
+                remaining_native: inverse.then_some(remaining),
+                remaining_notional: inverse.then_some(remaining),
+                reject_reason: (reject == Some(POST_ONLY_REJECT_REASON))
+                    .then_some(RejectReason::PostOnly),
+                conditional_order_price: stop_limit,
+                ..OrderExtra::default()
+            }
         });
     let id = o.order_id.to_string();
     let parent = Order {
