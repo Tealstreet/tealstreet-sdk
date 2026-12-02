@@ -1134,15 +1134,18 @@ impl Woo {
             };
             let Some(step) = job.steps.pop_front() else {
                 let mut job = self.trading.active.take().unwrap();
-                if job.errors.is_empty() && !job.notes.is_empty() {
-                    // The cancel itself took effect; only the cascade left something open.
-                    let unknown = job.notes.iter().any(|(_, lost)| *lost);
-                    let mut error = VenueError::new(cascade::bounded(&job.notes));
-                    error.outcome = unknown.then_some(Outcome::Unknown);
-                    let event = job.unknown_event(cx.now, &error);
-                    cx.fail(job.command, error);
-                    emit_unknown(cx, event);
-                } else if job.errors.is_empty() {
+                if !job.notes.is_empty() {
+                    // Whatever the cascade left open rides the command's failure; the
+                    // cancel itself took effect, so alone it carries no refusal.
+                    let mut note = VenueError::new(cascade::bounded(&job.notes));
+                    note.outcome = job
+                        .notes
+                        .iter()
+                        .any(|(_, lost)| *lost)
+                        .then_some(Outcome::Unknown);
+                    job.errors.push(note);
+                }
+                if job.errors.is_empty() {
                     cx.done(job.command, json(&job.ids).unwrap());
                 } else {
                     let unknown = job
@@ -1155,8 +1158,6 @@ impl Woo {
                         .map(|e| e.message.as_str())
                         .collect::<Vec<_>>()
                         .join_with("; ");
-                    let unknown = unknown || job.notes.iter().any(|(_, lost)| *lost);
-                    let message = cascade::with_notes(message, &job.notes);
                     // Keep the rate-limit fact even when another family failed first.
                     let index = job
                         .errors
@@ -1304,7 +1305,7 @@ impl Woo {
                         self.trading.timer = Some(cx.set_timer(ready - cx.now));
                         return;
                     }
-                    let (method, path, params) = call.request();
+                    let (method, path, params) = call.http();
                     if let Err(error) = self.signed(
                         cx,
                         method,

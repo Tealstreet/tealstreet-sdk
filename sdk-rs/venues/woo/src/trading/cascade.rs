@@ -3,11 +3,11 @@
 //! WOO, never the store, and anything not proven ends the command naming it.
 use super::{Pending, Step, answer_failure};
 use crate::Woo;
-use crate::wire::Envelope;
+use crate::wire::{Envelope, id, optional_number};
 use safe_cex_engine::model::OrderSide;
 use safe_cex_engine::text::JoinWith;
 use safe_cex_engine::{Cx, Method, Outcome, Response};
-use serde_json::Value;
+use serde::Deserialize;
 
 /// Link IDs are the 16-digit numbers starting with 8: a 15-digit stem plus a mark.
 /// The highest, 8_999_999_999_999_992, stays inside JavaScript's safe-integer range.
@@ -110,7 +110,7 @@ impl Call {
     pub(super) fn write(&self) -> bool {
         matches!(self, Call::Cancel(..))
     }
-    pub(super) fn request(&self) -> (Method, String, Vec<(String, String)>) {
+    pub(super) fn http(&self) -> (Method, String, Vec<(String, String)>) {
         match self {
             Call::Entry(c, _) => (Method::Get, format!("/v1/order/{}", c.entry), vec![]),
             Call::Positions(_) => (Method::Get, "/v3/positions".into(), vec![]),
@@ -185,14 +185,62 @@ pub(super) fn with_notes(message: String, notes: &[(String, bool)]) -> String {
     }
 }
 
-fn u64_of(v: &Value) -> Option<u64> {
-    v.as_u64()
-        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+/// `GET /v1/order/{id}`.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct EntryRow {
+    #[serde(deserialize_with = "id")]
+    order_id: String,
+    symbol: String,
+    status: String,
+    #[serde(deserialize_with = "optional_number")]
+    executed: Option<f64>,
+    #[serde(deserialize_with = "id")]
+    client_order_id: String,
 }
-fn f64_of(v: &Value) -> Option<f64> {
-    v.as_f64()
-        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-        .filter(|n| n.is_finite())
+/// `GET /v3/positions` data.
+#[derive(Deserialize)]
+struct Positions {
+    positions: Vec<PositionRow>,
+}
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PositionRow {
+    symbol: String,
+    #[serde(deserialize_with = "optional_number")]
+    holding: Option<f64>,
+}
+/// `GET /v3/algo/orders` data.
+#[derive(Deserialize)]
+struct Algos {
+    rows: Vec<AlgoRow>,
+    meta: Meta,
+}
+#[derive(Deserialize)]
+struct Meta {
+    total: u64,
+}
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct AlgoRow {
+    #[serde(deserialize_with = "id")]
+    algo_order_id: String,
+    #[serde(deserialize_with = "id")]
+    client_order_id: String,
+    #[serde(deserialize_with = "id")]
+    root_algo_order_id: String,
+    symbol: String,
+    algo_type: String,
+    algo_status: String,
+    side: String,
+    position_side: String,
+    reduce_only: Option<bool>,
+    #[serde(rename = "type")]
+    kind: String,
+    child_orders: Vec<AlgoRow>,
+}
+fn parsed<'a, T: Deserialize<'a>>(body: &'a str) -> Result<T, String> {
+    serde_json::from_str(body).map_err(|e| e.to_string())
 }
 
 enum Next {
@@ -242,35 +290,33 @@ impl Woo {
         call: Call,
         response: &Response<'_>,
     ) -> Next {
-        let body = Envelope::checked(response.body).and_then(|_| {
+        let body = Envelope::checked(response.body).and_then(|envelope| {
             if response.status >= 400 {
                 Err(format!("WOO HTTP {}", response.status))
             } else {
-                serde_json::from_str::<Value>(response.body).map_err(|e| e.to_string())
+                Ok(envelope)
             }
         });
         match call {
             Call::Entry(c, attempt) => {
-                let row = match body {
+                let row = match body.and_then(|_| parsed::<EntryRow>(response.body)) {
                     Ok(row) => row,
                     Err(error) => return Next::Note(c.unconfirmed(&error), false),
                 };
-                if row["order_id"].as_u64().map(|n| n.to_string()).as_deref() != Some(&c.entry)
-                    || row["symbol"].as_str() != Some(&c.native)
-                {
+                if row.order_id != c.entry || row.symbol != c.native {
                     return Next::Note(c.unconfirmed("its read-back is another order"), false);
                 }
-                if row["client_order_id"].as_u64() != Some(entry_id(c.stem)) {
+                if row.client_order_id != entry_id(c.stem).to_string() {
                     return Next::Note(c.unconfirmed("its read-back carries another link"), false);
                 }
-                let Some(executed) = f64_of(&row["executed"]).filter(|n| *n >= 0.0) else {
+                let Some(executed) = row.executed.filter(|n| n.is_finite() && *n >= 0.0) else {
                     return Next::Note(c.unconfirmed("its fill is unreadable"), false);
                 };
                 if executed > 0.0 {
                     // A partly filled entry keeps its TP/SL for the filled part.
                     return Next::Done;
                 }
-                match row["status"].as_str() {
+                match Some(row.status.as_str()).filter(|s| !s.is_empty()) {
                     Some("CANCELLED") => {
                         self.trading.forget_link(&c.entry);
                         Next::Call(Call::Positions(c))
@@ -296,18 +342,15 @@ impl Woo {
                         c.entry
                     )
                 };
-                let rows = match body {
-                    Ok(body) => match body["data"]["positions"].as_array() {
-                        Some(rows) => rows.clone(),
-                        None => return Next::Note(kept("no position list"), false),
-                    },
+                let rows = match body
+                    .and_then(|envelope| envelope.payload())
+                    .and_then(parsed::<Positions>)
+                {
+                    Ok(data) => data.positions,
                     Err(error) => return Next::Note(kept(&error), false),
                 };
-                for row in rows
-                    .iter()
-                    .filter(|r| r["symbol"].as_str() == Some(&c.native))
-                {
-                    let Some(holding) = f64_of(&row["holding"]) else {
+                for row in rows.iter().filter(|r| r.symbol == c.native) {
+                    let Some(holding) = row.holding.filter(|n| n.is_finite()) else {
                         return Next::Note(kept("a holding is unreadable"), false);
                     };
                     // WOO's positional TP/SL closes the whole position, so one on
@@ -330,19 +373,21 @@ impl Woo {
                 Next::Call(Call::Legs(c))
             }
             Call::Legs(c) => {
-                let body = match body {
-                    Ok(body) => body,
+                let data = match body
+                    .and_then(|envelope| envelope.payload())
+                    .and_then(parsed::<Algos>)
+                {
+                    Ok(data) => data,
                     Err(error) => return Next::Note(c.leg_unknown(&error), false),
                 };
-                let Some(rows) = body["data"]["rows"].as_array() else {
-                    return Next::Note(c.leg_unknown("no algo list"), false);
-                };
-                if body["data"]["meta"]["total"].as_u64() != Some(rows.len() as u64) {
+                if data.meta.total != data.rows.len() as u64 {
                     return Next::Note(c.leg_unknown("the algo list is incomplete"), false);
                 }
-                let linked: Vec<&Value> = rows
+                let link = leg_id(c.stem).to_string();
+                let linked: Vec<&AlgoRow> = data
+                    .rows
                     .iter()
-                    .filter(|r| u64_of(&r["clientOrderId"]) == Some(leg_id(c.stem)))
+                    .filter(|r| r.client_order_id == link)
                     .collect();
                 let [row] = linked[..] else {
                     return Next::Note(
@@ -380,27 +425,26 @@ impl Woo {
         }
     }
     /// The root ID of the entry's own positional TP/SL, only if every field says so.
-    fn cascade_own_leg(&self, c: &Cascade, row: &Value) -> Option<String> {
-        let root = u64_of(&row["algoOrderId"]).filter(|n| *n > 0)?;
-        let same = |v: &Value, s: &str| v.as_str() == Some(s);
-        let own = same(&row["symbol"], &c.native)
-            && same(&row["algoType"], "POSITIONAL_TP_SL")
-            && same(&row["algoStatus"], "NEW")
-            && same(&row["side"], c.closing())
-            && same(&row["positionSide"], c.position_side())
-            && row["reduceOnly"].as_bool() == Some(true)
-            && u64_of(&row["rootAlgoOrderId"]) == Some(root);
-        let children = row["childOrders"].as_array()?;
-        let legs_own = !children.is_empty()
-            && children.iter().all(|leg| {
-                same(&leg["symbol"], &c.native)
-                    && matches!(leg["algoType"].as_str(), Some("STOP_LOSS" | "TAKE_PROFIT"))
-                    && same(&leg["type"], "CLOSE_POSITION")
-                    && same(&leg["side"], c.closing())
-                    && same(&leg["positionSide"], c.position_side())
-                    && leg["reduceOnly"].as_bool() == Some(true)
-                    && u64_of(&leg["rootAlgoOrderId"]) == Some(root)
+    fn cascade_own_leg(&self, c: &Cascade, row: &AlgoRow) -> Option<String> {
+        let root = &row.algo_order_id;
+        let own = super::canonical_id(root)
+            && row.symbol == c.native
+            && row.algo_type == "POSITIONAL_TP_SL"
+            && row.algo_status == "NEW"
+            && row.side == c.closing()
+            && row.position_side == c.position_side()
+            && row.reduce_only == Some(true)
+            && row.root_algo_order_id == *root;
+        let legs_own = !row.child_orders.is_empty()
+            && row.child_orders.iter().all(|leg| {
+                leg.symbol == c.native
+                    && matches!(leg.algo_type.as_str(), "STOP_LOSS" | "TAKE_PROFIT")
+                    && leg.kind == "CLOSE_POSITION"
+                    && leg.side == c.closing()
+                    && leg.position_side == c.position_side()
+                    && leg.reduce_only == Some(true)
+                    && leg.root_algo_order_id == *root
             });
-        (own && legs_own).then(|| root.to_string())
+        (own && legs_own).then(|| root.clone())
     }
 }
