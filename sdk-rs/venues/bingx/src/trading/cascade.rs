@@ -8,6 +8,8 @@ use super::*;
 pub(super) const LINK_PREFIX: &str = "tslk";
 /// `tslk` and 32 lowercase hex digits.
 const STEM_LEN: usize = 36;
+/// Current All Open Orders, conditional orders included.
+const OPEN_ORDERS: &str = "/openApi/swap/v2/trade/openOrders";
 /// Terminal text is budgeted (about 4 KB); past this the entries are listed instead.
 const NOTE_BUDGET: usize = 3_500;
 
@@ -17,6 +19,8 @@ pub(super) enum Link {
     Entry(usize),
     /// One leg's read by its linked client ID, or its cancel.
     Leg(usize, OrderType),
+    /// One symbol's open-orders read for entries with no known client ID (TEAL-196).
+    Probe(usize),
 }
 
 /// A new bracket's stem; the entry appends `e` and its mark, each leg its own mark.
@@ -193,19 +197,58 @@ impl Linked {
     }
 }
 
+/// An entry whose client ID the store never knew, with where its legs would be.
+struct Unidentified {
+    id: String,
+    market: String,
+}
+/// One read of a symbol's open orders, deciding the confirmed cancels of its
+/// unidentified entries: no conditional order open means no leg can be left.
+struct Probe {
+    market: String,
+    entries: Vec<String>,
+    /// Queued or in flight; once read, any warning is in `notes`.
+    reading: bool,
+    warned: bool,
+}
+impl Probe {
+    fn note(&self, reason: &str) -> String {
+        missed_note(&self.entries, reason)
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Cascade {
     entries: Vec<Linked>,
+    unidentified: Vec<Unidentified>,
+    probes: Vec<Probe>,
     /// Native IDs this command cancels anyway.
     cancelling: Vec<String>,
     notes: Vec<String>,
 }
 
-/// Links each unfilled linked entry's cancel to its legs. The command then runs
-/// as one serial Plan, so the cascade's reads and cancels can follow each entry.
-pub(super) fn attach(cx: &Cx<'_, Pending>, links: &Links, job: &mut Job, ids: &[String]) {
+/// Links each unfilled linked entry's cancel to its legs, and notes each
+/// unidentified one for its symbol's open-orders read. The command then runs as
+/// one serial Plan, so the cascade's reads and cancels can follow each entry.
+pub(super) fn attach(
+    cx: &Cx<'_, Pending>,
+    links: &Links,
+    job: &mut Job,
+    ids: &[String],
+    unidentified: &[String],
+) {
     let mut cascade = Cascade {
         cancelling: ids.to_vec(),
+        unidentified: unidentified
+            .iter()
+            .filter_map(|id| {
+                let order = cx.store.order(id)?;
+                Some(Unidentified {
+                    id: id.clone(),
+                    market: cx.store.market(&order.symbol)?.id.clone(),
+                })
+            })
+            .collect(),
         ..Cascade::default()
     };
     for step in &mut job.steps {
@@ -236,7 +279,7 @@ pub(super) fn attach(cx: &Cx<'_, Pending>, links: &Links, job: &mut Job, ids: &[
             owed: Vec::new(),
         });
     }
-    if !cascade.entries.is_empty() {
+    if !cascade.entries.is_empty() || !cascade.unidentified.is_empty() {
         job.continue_on_error = false;
         job.continue_after_refusal = true;
         job.cascade = Some(cascade);
@@ -400,23 +443,80 @@ fn reply(status: u16, body: &str) -> Result<Reply<'_>, String> {
 fn absent(reply: &Reply<'_>) -> bool {
     reply.code == 80016 || context::missing_order(reply.code, &reply.msg)
 }
-fn read_step(entry: &Linked, link: Link) -> Step {
-    let params = Params::new().str("symbol", &entry.market);
-    let params = match link {
-        Link::Entry(_) => params.str("orderId", &entry.id),
-        Link::Leg(_, kind) => params.str("clientOrderId", &leg_id(&entry.stem, kind)),
-    };
+fn read_step(link: Link, params: Params) -> Step {
     Step {
         receipts: Vec::new(),
         method: Method::Get,
-        path: ORDER,
+        path: if matches!(link, Link::Probe(_)) {
+            OPEN_ORDERS
+        } else {
+            ORDER
+        },
         params,
         call: Call::Read { link },
         role: None,
     }
 }
+/// The rows of an open-orders reply: `data.orders`, or `data` itself. Any row
+/// this reader can't identify fails the whole read, so none is silently skipped.
+fn open_rows(data: Option<&serde_json::value::RawValue>) -> Result<Vec<Row>, String> {
+    #[derive(Deserialize)]
+    struct Orders<'a> {
+        #[serde(borrow)]
+        orders: Vec<&'a serde_json::value::RawValue>,
+    }
+    let data = data.map(|data| data.get()).unwrap_or_default();
+    let rows = if data.trim_start().starts_with('[') {
+        serde_json::from_str::<Vec<&serde_json::value::RawValue>>(data).ok()
+    } else {
+        serde_json::from_str::<Orders<'_>>(data)
+            .ok()
+            .map(|orders| orders.orders)
+    }
+    .ok_or("unreadable open orders")?;
+    rows.into_iter()
+        .map(|raw| {
+            raw.get()
+                .trim_start()
+                .starts_with('{')
+                .then(|| serde_json::from_str::<RawRow>(raw.get()).ok())
+                .flatten()
+                .and_then(Row::read)
+                .ok_or_else(|| "unreadable open order".to_owned())
+        })
+        .collect()
+}
 
 impl Cascade {
+    /// A confirmed cancel of an unidentified entry joins its symbol's one
+    /// open-orders read, queued after every cancel when it is the first.
+    pub(super) fn probe(&mut self, id: &str) -> Option<Step> {
+        let Some(entry) = self.unidentified.iter().find(|entry| entry.id == id) else {
+            // Never noted at admission: fail closed.
+            self.notes.push(unreported(id));
+            return None;
+        };
+        if let Some(probe) = self
+            .probes
+            .iter_mut()
+            .find(|probe| probe.reading && probe.market == entry.market)
+        {
+            probe.entries.push(entry.id.clone());
+            return None;
+        }
+        let index = self.probes.len();
+        self.probes.push(Probe {
+            market: entry.market.clone(),
+            entries: vec![entry.id.clone()],
+            reading: true,
+            warned: false,
+        });
+        Some(read_step(
+            Link::Probe(index),
+            Params::new().str("symbol", &entry.market),
+        ))
+    }
+
     pub(super) fn sent(&mut self, link: Link) {
         if let Link::Entry(index) = link {
             self.entries[index].sent = true;
@@ -427,6 +527,8 @@ impl Cascade {
     pub(super) fn not_sent(&mut self, link: Link, reason: &str) {
         match link {
             Link::Entry(index) => self.entries[index].state = State::Settled,
+            // Reads never come here; a probe left reading is named by `pending`.
+            Link::Probe(_) => {}
             Link::Leg(index, kind) => {
                 let entry = &mut self.entries[index];
                 let id = entry
@@ -463,7 +565,12 @@ impl Cascade {
         }
         for &kind in entry.legs {
             entry.owed.push((kind, None));
-            steps.push(read_step(entry, Link::Leg(index, kind)));
+            steps.push(read_step(
+                Link::Leg(index, kind),
+                Params::new()
+                    .str("symbol", &entry.market)
+                    .str("clientOrderId", &leg_id(&entry.stem, kind)),
+            ));
         }
         Ok(())
     }
@@ -500,7 +607,12 @@ impl Cascade {
                     None => {
                         let entry = &mut self.entries[index];
                         entry.state = State::Reading;
-                        steps.push(read_step(entry, Link::Entry(index)));
+                        steps.push(read_step(
+                            Link::Entry(index),
+                            Params::new()
+                                .str("symbol", &entry.market)
+                                .str("orderId", &entry.id),
+                        ));
                     }
                 }
             }
@@ -546,6 +658,40 @@ impl Cascade {
         let mut steps = Vec::new();
         let parsed = reply(status, body);
         match link {
+            Link::Probe(index) => {
+                let candidates = parsed.and_then(|reply| {
+                    if reply.code != 0 {
+                        return Err(format!("BingX {}: {}", reply.code, reply.msg));
+                    }
+                    open_rows(reply.data)
+                });
+                // Any order that isn't plain may be a leg; this command's own cancels aren't.
+                let candidates = candidates.map(|rows| {
+                    rows.into_iter()
+                        .filter(|row| {
+                            !matches!(row.kind.as_str(), "LIMIT" | "MARKET")
+                                && !self.cancelling.contains(&row.id())
+                        })
+                        .map(|row| format!("{} ({} {})", row.id(), row.kind, row.side))
+                        .collect::<Vec<_>>()
+                });
+                let probe = &mut self.probes[index];
+                probe.reading = false;
+                let note = match candidates {
+                    Ok(candidates) if candidates.is_empty() => None,
+                    Ok(candidates) => Some(probe.note(&format!(
+                        "{UNREPORTED}, and BingX reports these conditional orders open on the symbol: {}",
+                        listed(&candidates)
+                    ))),
+                    Err(reason) => Some(probe.note(&format!(
+                        "{UNREPORTED}, and its open orders couldn’t be checked ({reason})"
+                    ))),
+                };
+                if let Some(note) = note {
+                    probe.warned = true;
+                    self.notes.push(note);
+                }
+            }
             Link::Entry(index) => {
                 let decided = parsed.and_then(|reply| {
                     if reply.code != 0 {
@@ -640,6 +786,11 @@ impl Cascade {
                 notes.push(entry.leg_unknown(*kind, id.as_deref(), "not confirmed"));
             }
         }
+        for probe in self.probes.iter().filter(|probe| probe.reading) {
+            notes.push(probe.note(&format!(
+                "{UNREPORTED}, and its open orders weren’t checked"
+            )));
+        }
         notes
     }
 
@@ -657,17 +808,28 @@ impl Cascade {
             stop-loss and take-profit orders may still be open. Check your open orders, \
             including those of entries"
             .to_owned();
+        let ids: Vec<&str> = self
+            .entries
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .chain(
+                self.probes
+                    .iter()
+                    .filter(|probe| probe.reading || probe.warned)
+                    .flat_map(|probe| probe.entries.iter().map(String::as_str)),
+            )
+            .collect();
         let mut listed = 0;
-        for entry in &self.entries {
-            if text.len() + entry.id.len() + 24 > NOTE_BUDGET {
+        for id in &ids {
+            if text.len() + id.len() + 24 > NOTE_BUDGET {
                 break;
             }
             text.push_str(if listed == 0 { " " } else { ", " });
-            text.push_str(&entry.id);
+            text.push_str(id);
             listed += 1;
         }
-        if listed < self.entries.len() {
-            text.push_str(&format!(" and {} more", self.entries.len() - listed));
+        if listed < ids.len() {
+            text.push_str(&format!(" and {} more", ids.len() - listed));
         }
         Some(text)
     }
@@ -721,10 +883,46 @@ fn skipped_note(steps: &[&Step], cause: &str, budget: usize) -> Option<String> {
     }
     Some(text)
 }
+const UNREPORTED: &str = "BingX didn’t report its client ID";
+/// Candidate orders, named up to a bound and then counted.
+fn listed(names: &[String]) -> String {
+    const SHOWN: usize = 12;
+    let mut text = names
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > SHOWN {
+        text.push_str(&format!(" and {} more", names.len() - SHOWN));
+    }
+    text
+}
+fn missed_note(ids: &[String], reason: &str) -> String {
+    let (entries, were, it) = match ids {
+        [id] => (format!("Entry {id}"), "was", "it"),
+        ids => (format!("Entries {}", ids.join(", ")), "were", "them"),
+    };
+    format!(
+        "{entries} {were} cancelled, but any stop-loss or take-profit placed with {it} may still be open: {reason}. Check your open orders and cancel them if you no longer want them"
+    )
+}
+/// An unidentified entry with no open-orders read to decide it: fail closed.
+pub(super) fn unreported(id: &str) -> String {
+    missed_note(&[id.to_owned()], UNREPORTED)
+}
+/// A confirmed cancel whose legs this command can't follow.
+pub(super) enum Missed {
+    /// Its reply revealed a link the store didn't hold: its legs are named.
+    Revealed(String),
+    /// Its client ID is unknown: its symbol's open orders decide (TEAL-196).
+    Unidentified,
+}
 /// A cancelled entry the command can't follow: its reply reveals a link, or the
 /// store never knew its client ID. The latter succeeds only when its own reply
-/// row rules the link out with a plain client ID or a proven fill; any reply this
-/// reader can't interpret fails closed. An already-gone reply is ruling 5.
+/// row rules the link out with a plain client ID or a proven fill, or when its
+/// symbol's open-orders read finds no conditional order. An already-gone reply
+/// is ruling 5.
 pub(super) fn missed_link(
     store: &safe_cex_engine::Store,
     links: &Links,
@@ -732,7 +930,7 @@ pub(super) fn missed_link(
     ids: &[String],
     absent: bool,
     unidentified: &[String],
-) -> Option<String> {
+) -> Option<Missed> {
     let [id] = ids else { return None };
     let own = serde_json::from_str::<Reply<'_>>(body)
         .ok()
@@ -754,18 +952,18 @@ pub(super) fn missed_link(
     let ruled_out = own
         .as_ref()
         .is_some_and(|row| plain_id(&row.client_order_id));
-    let reason = if filled {
-        return None;
+    if filled {
+        None
     } else if revealed {
-        "BingX hadn’t reported its link yet"
+        Some(Missed::Revealed(missed_note(
+            ids,
+            "BingX hadn’t reported its link yet",
+        )))
     } else if unknown && !absent && !ruled_out {
-        "BingX didn’t report its client ID"
+        Some(Missed::Unidentified)
     } else {
-        return None;
-    };
-    Some(format!(
-        "Entry {id} was cancelled, but any stop-loss or take-profit placed with it may still be open: {reason}. Check your open orders and cancel them if you no longer want them"
-    ))
+        None
+    }
 }
 
 /// Room the skipped list always keeps to name its cause and count.
