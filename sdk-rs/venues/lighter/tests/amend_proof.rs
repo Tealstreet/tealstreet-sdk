@@ -739,3 +739,55 @@ fn a_fill_before_the_tx_counts_in_a_price_edits_total() {
     prove_at(&mut e, &mut timers, &out, "0xprice", T1);
     assert_eq!(row(&e), (95.0, 2.5, 0.5, 2.0));
 }
+
+/// Codex review on #4024 at 1624271: a fill the store has not seen when the proof
+/// arrives cannot be counted, since the tx read-back carries no fill. The row's
+/// remaining is exact (the size the modify left), its total short by the unseen
+/// fill until the edit's own frame or the census the proof asks carries it.
+#[test]
+fn an_unseen_fill_before_the_tx_heals_from_the_proofs_census_and_own_frame() {
+    let (mut e, socket, mut timers) = ready_live();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, None, Some(3.0), "0xsize");
+    let tx = find(&out, "/api/v1/tx?by=hash&value=0xsize").expect("tx status read");
+    reply(
+        &mut e,
+        &tx,
+        200,
+        &format!(r#"{{"code":200,"hash":"0xsize","status":2,"transaction_time":{T1}}}"#),
+    );
+    let out = drain(&mut e, &mut timers);
+    assert_eq!(row(&e), (90.0, 3.0, 0.0, 3.0), "remaining is the size left");
+    // The census the proof asks (all there is with the socket down) carries the fill.
+    let census = find(&out, "accountActiveOrders").expect("the proof asks a census");
+    let body = OPEN
+        .replace(
+            r#""initial_base_amount":"2""#,
+            r#""initial_base_amount":"3.5""#,
+        )
+        .replace(
+            r#""filled_base_amount":"0""#,
+            r#""filled_base_amount":"0.5""#,
+        )
+        .replace(
+            r#""remaining_base_amount":"2""#,
+            r#""remaining_base_amount":"3""#,
+        );
+    reply(&mut e, &census, 200, &body);
+    drain(&mut e, &mut timers);
+    assert_eq!(row(&e), (90.0, 3.5, 0.5, 3.0));
+    // The fill's own frame predates the tx and is stale; the edit's frame lands.
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        &order_frame_at("90", "2", "0.5", T0),
+    );
+    assert_eq!(row(&e), (90.0, 3.5, 0.5, 3.0));
+    message(
+        &mut e,
+        socket,
+        NOW + 2.0,
+        &order_frame_at("90", "3.5", "0.5", T1),
+    );
+    assert_eq!(row(&e), (90.0, 3.5, 0.5, 3.0));
+}

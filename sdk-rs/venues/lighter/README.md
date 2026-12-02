@@ -115,7 +115,11 @@ left (every plain modify sends one, a price-only edit too, converted from the
 venue's integer units) plus the filled amount it executed against, with remaining
 to match. With a tx time that is the filled amount at proof, which every write
 since planning predates; without one the row moves only if its fill is unchanged
-since planning. A plain modify asks its order census once the proof concludes, not
+since planning. A fill the store has not yet seen when the proof arrives cannot be
+counted (the tx read-back carries no fill), so the total is short by it while
+remaining (the size the modify left) is exact; the edit's own frame, stamped at the
+tx, and the census the proof asks both carry the venue's total. A plain modify asks
+its order census once the proof concludes, not
 at the ACK: a census answered before the tx read-back cannot be ordered against it
 and would block the move. The census asked after it is assumed to read the state
 the tx left; if Lighter's order read lagged its tx read, that census would show the
