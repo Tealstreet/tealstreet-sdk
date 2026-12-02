@@ -727,3 +727,113 @@ fn a_cleared_attached_leg_goes_only_once_read_back() {
         assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.0, 1.0), "{variant:?}");
     }
 }
+
+#[test]
+fn an_older_frame_never_overwrites_a_newer_stored_row() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    h.message("/v5/private", &row("105", "1", "0", 3_000, ""));
+    h.message("/v5/private", &row("100", "1", "0", 1_500, ""));
+    assert_eq!(shape(&h, "o1"), (105.0, 1.0, 0.0, 1.0));
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    assert_eq!(shape(&h, "o1"), (105.0, 1.0, 0.0, 1.0));
+}
+
+#[test]
+fn a_read_back_the_stream_already_showed_still_fences_older_frames() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    h.message("/v5/private", &row("101", "1", "0", 2_000, ""));
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    h.message("/v5/private", &row("100", "1", "0", 1_500, ""));
+    assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.0, 1.0));
+}
+
+#[test]
+fn a_read_back_keeps_a_larger_fill_the_store_already_holds() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    h.message("/v5/private", &row("100", "1", "0.4", 1_500, ""));
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.4, 0.6));
+}
+
+#[test]
+fn a_lagging_census_cannot_undo_a_proof() {
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, ""));
+    h.requests.clear();
+    h.now += 1.0;
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    // A census issued after the proof answers from before it.
+    h.now += 1.0;
+    reconnect(&mut h);
+    answer_order_reads(&mut h, &listed("100", "1", "0", 1_500, ""));
+    assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.0, 1.0));
+}
+
+#[test]
+fn a_stale_frames_fill_does_not_keep_a_newer_census_out() {
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, ""));
+    h.requests.clear();
+    h.now += 1.0;
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    h.now += 1.0;
+    reconnect(&mut h);
+    // The census is out; a stale frame's fill lands before it answers.
+    h.now += 1.0;
+    h.message("/v5/private", &row("100", "1", "0.4", 1_500, ""));
+    answer_order_reads(&mut h, &listed("102", "1", "0.4", 3_000, ""));
+    assert_eq!(shape(&h, "o1"), (102.0, 1.0, 0.4, 0.6));
+}
+
+#[test]
+fn an_untimed_write_that_blocks_a_proof_asks_for_the_orders_again() {
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, ""));
+    h.requests.clear();
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    h.message(
+        "/v5/private",
+        &row("100", "1", "0", 0, "").replace(r#","updatedTime":"0""#, ""),
+    );
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.0, 1.0));
+    assert!(
+        h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT"),
+        "{:?}",
+        h.paths()
+    );
+}
+
+#[test]
+fn a_hyro_snapshot_newer_than_a_read_back_is_not_overwritten() {
+    let mut h = ready(Variant::Hyrotrader);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    // A reconciliation snapshot lands before the read-back answers.
+    h.advance(5_000.0);
+    h.respond(
+        "settleCoin=USDT",
+        200,
+        &page(&listed("102", "1", "0", 3_000, "")),
+    );
+    h.respond("/v5/position/list", 200, EMPTY);
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    assert_eq!(shape(&h, "o1"), (102.0, 1.0, 0.0, 1.0));
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    assert_eq!(shape(&h, "o1"), (102.0, 1.0, 0.0, 1.0));
+}
