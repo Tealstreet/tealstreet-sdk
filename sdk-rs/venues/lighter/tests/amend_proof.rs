@@ -555,7 +555,15 @@ fn an_untimed_frame_since_planning_blocks_the_move_even_at_the_planned_value() {
 fn census_before_proof(row_fields: &str) -> (Engine<Lighter>, f64) {
     let (mut e, _, mut timers) = ready_live();
     let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xmodify");
-    let census = find(&out, "accountActiveOrders").expect("the ACK asks a census");
+    // A periodic census answered between planning and the proof.
+    let census = (1..=12)
+        .find_map(|step| {
+            find(
+                &advance(&mut e, &mut timers, NOW + f64::from(step) * 1_000.0),
+                "accountActiveOrders",
+            )
+        })
+        .expect("a census before the proof");
     let body = OPEN.replace(r#""price":"90""#, &format!(r#""price":"92"{row_fields}"#));
     reply(&mut e, &census, 200, &body);
     drain(&mut e, &mut timers);
@@ -644,4 +652,37 @@ fn a_stale_terminal_frame_keeps_the_newer_write_the_proof_checks() {
     assert_eq!(row(&e).0, 97.0, "the delayed cancel is stale");
     prove_at(&mut e, &mut timers, &out, "0xmodify", T1);
     assert_eq!(row(&e).0, 97.0, "the T3 write is newer than the tx");
+}
+
+/// Claude review on #4024 at e29be08: a census asked at the ACK usually answers
+/// before the tx read-back and would block the move, so a plain modify asks for its
+/// census once the proof concludes, when it reads the state the tx left.
+#[test]
+fn a_proven_modify_asks_its_census_after_the_proof() {
+    let (mut e, socket, mut timers) = ready_live();
+    e.handle(NOW, Event::WsClosed { socket, code: 1006 });
+    drain(&mut e, &mut timers);
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xmodify");
+    assert!(
+        find(&out, "accountActiveOrders").is_none(),
+        "no census at the ACK"
+    );
+    let tx = find(&out, "/api/v1/tx?by=hash&value=0xmodify").expect("tx status read");
+    reply(
+        &mut e,
+        &tx,
+        200,
+        &format!(r#"{{"code":200,"hash":"0xmodify","status":2,"transaction_time":{T1}}}"#),
+    );
+    let out = drain(&mut e, &mut timers);
+    assert_eq!(row(&e).0, 95.0, "the proof moves the row");
+    let census = find(&out, "accountActiveOrders").expect("the proof asks a census");
+    reply(
+        &mut e,
+        &census,
+        200,
+        &OPEN.replace(r#""price":"90""#, r#""price":"95""#),
+    );
+    drain(&mut e, &mut timers);
+    assert_eq!(row(&e).0, 95.0);
 }
