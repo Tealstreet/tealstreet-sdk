@@ -1038,7 +1038,11 @@ fn a_parent_frame_showing_a_newer_attached_stop_keeps_the_proof_off_the_leg() {
     h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
     assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
     // The venue is at 57000; the leg keeps what it read until the census re-derives it.
-    assert_eq!(stored(&h, &sl).price, 55000.0, "the proof stays off the leg");
+    assert_eq!(
+        stored(&h, &sl).price,
+        55000.0,
+        "the proof stays off the leg"
+    );
 }
 
 /// Codex review on #4024 at f76e75d: an entry frame already showing this edit's
