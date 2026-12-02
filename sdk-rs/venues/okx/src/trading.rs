@@ -5,6 +5,7 @@ use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Released, Row, SatisfiedIntent, Verdict,
     WriteFact,
 };
+use safe_cex_engine::error::ErrorCause;
 use safe_cex_engine::log::Level;
 use safe_cex_engine::model::*;
 use safe_cex_engine::request_context::plan::{SerialCall, SerialPolicy, Slot};
@@ -32,6 +33,10 @@ pub(crate) fn valid_broker_code(id: &str) -> bool {
 }
 const UNKNOWN_OUTCOME_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
+const UNKNOWN_LEVERAGE_TEXT: &str =
+    "We couldn’t confirm this leverage change. Check your leverage before trying again.";
+const UNKNOWN_MODE_TEXT: &str =
+    "We couldn’t confirm this position mode change. Check your position mode before trying again.";
 
 /// Every write is one call with its own 20 s bound; only a 50113 signature
 /// refusal, which executed nothing, is re-signed and sent once more.
@@ -70,6 +75,29 @@ pub(crate) const CODES: CodeTable = CodeTable {
         refused(50027, ErrorKind::AuthPermission),
         refused(54000, ErrorKind::Rejected),
         refused(59000, ErrorKind::Rejected),
+        // Settings refusals (docs-v5 "Error Code", Account): the leverage or
+        // account mode was left unchanged, e.g. 59669 while cross TP/SL orders rest.
+        refused(59001, ErrorKind::Rejected),
+        refused(59002, ErrorKind::Rejected),
+        refused(59101, ErrorKind::Rejected),
+        refused(59102, ErrorKind::InvalidInput),
+        refused(59104, ErrorKind::InvalidInput),
+        refused(59105, ErrorKind::InvalidInput),
+        refused(59107, ErrorKind::Rejected),
+        refused(59109, ErrorKind::InsufficientBalance),
+        refused(59112, ErrorKind::Rejected),
+        refused(59128, ErrorKind::InvalidInput),
+        refused(59132, ErrorKind::Rejected),
+        refused(59133, ErrorKind::InsufficientBalance),
+        refused(59134, ErrorKind::Rejected),
+        refused(59135, ErrorKind::Rejected),
+        refused(59136, ErrorKind::Rejected),
+        refused(59137, ErrorKind::Rejected),
+        refused(59138, ErrorKind::Rejected),
+        refused(59139, ErrorKind::Rejected),
+        refused(59668, ErrorKind::Rejected),
+        refused(59669, ErrorKind::Rejected),
+        refused(59670, ErrorKind::Rejected),
         // Balance and margin refusals (place, amend, and account-wide).
         refused(51008, ErrorKind::InsufficientBalance),
         refused(51119, ErrorKind::InsufficientBalance),
@@ -524,6 +552,16 @@ enum Finish {
     Empty,
     Leverage(String, f64),
     Mode(bool),
+}
+
+impl Finish {
+    fn unknown_text(&self) -> &'static str {
+        match self {
+            Finish::Leverage(..) => UNKNOWN_LEVERAGE_TEXT,
+            Finish::Mode(_) => UNKNOWN_MODE_TEXT,
+            _ => UNKNOWN_OUTCOME_TEXT,
+        }
+    }
 }
 
 impl Job {
@@ -2772,6 +2810,11 @@ impl Okx {
                     || (matches!(a.s_code, "" | "0")
                         && (!a.ord_id.is_empty() || !a.algo_id.is_empty()))
             });
+        // 51503 ("already filled or canceled") refusing an amend that changed nothing yet.
+        let order_gone = definitive
+            && !job.effective
+            && step.path == "/api/v5/trade/amend-order"
+            && first_code == Some("51503");
         let errors: Vec<_> = failed
             .map(|a| format!("{} (code {})", a.s_msg, a.s_code))
             .collect();
@@ -2905,6 +2948,9 @@ impl Okx {
                     response.status,
                 ))
             };
+            if order_gone {
+                error.cause_code = Some(ErrorCause::OrderGone);
+            }
             if step.cancels() {
                 error.elements = Some(Box::new(cancel_outcomes(&response, &acks, &requested)));
             }
@@ -2916,11 +2962,14 @@ impl Okx {
         }
         if !errors.is_empty() {
             if !continue_cancel_errors {
-                let error = refused(rejection(
+                let mut error = refused(rejection(
                     errors.join_with("; "),
                     first_code,
                     response.status,
                 ));
+                if order_gone {
+                    error.cause_code = Some(ErrorCause::OrderGone);
+                }
                 return self.end(cx, request.command, Some(&request), error, false);
             }
             for error in errors {
@@ -3053,8 +3102,19 @@ impl Okx {
                 return;
             }
         }
-        let error = rejection(message, code, status);
+        let mut error = rejection(message, code, status);
         if matches!(verdict, Ok(Verdict::Refused(_) | Verdict::RefusedResend(_))) {
+            // 51503 ("already filled or canceled") refusing an amend that changed nothing.
+            if code == Some("51503")
+                && request.path == "/api/v5/trade/amend-order"
+                && self
+                    .trading
+                    .jobs
+                    .get(&request.command)
+                    .is_some_and(|job| !job.effective)
+            {
+                error.cause_code = Some(ErrorCause::OrderGone);
+            }
             self.end(cx, request.command, Some(&request), error, false);
         } else {
             let error = error.outcome(Outcome::Unknown);
@@ -3121,8 +3181,14 @@ impl Okx {
         mut error: VenueError,
         uncertain: bool,
     ) {
+        let unknown_text = self
+            .trading
+            .jobs
+            .get(&command)
+            .map_or(UNKNOWN_OUTCOME_TEXT, |job| job.finish.unknown_text());
         if uncertain {
             error = unknown_outcome(error);
+            error.message = unknown_text.into();
         }
         if !uncertain
             && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent))
@@ -3250,8 +3316,8 @@ impl Okx {
             });
         }
         if uncertain && let Some(step) = job.steps.front().filter(|step| step.query.is_none()) {
-            cx.command_error(command, UNKNOWN_OUTCOME_TEXT);
-            let unknown = format!("{UNKNOWN_OUTCOME_TEXT}; unconfirmed request {}", step.body);
+            cx.command_error(command, unknown_text);
+            let unknown = format!("{unknown_text}; unconfirmed request {}", step.body);
             note = Some(match note {
                 Some(note) => format!("{note}; {unknown}"),
                 None => unknown,
@@ -3292,12 +3358,7 @@ impl Okx {
                     fields.push(("venueCode", code.to_string().into()));
                 }
             }
-            cx.event(
-                Level::Warn,
-                "order.outcome_unknown",
-                UNKNOWN_OUTCOME_TEXT,
-                fields,
-            );
+            cx.event(Level::Warn, "order.outcome_unknown", unknown_text, fields);
         }
         // A sibling rests: the caller must be told even though this call failed.
         if !job.ids.is_empty() {
@@ -3335,6 +3396,15 @@ impl Okx {
             (None, Some(preflight)) => cx.fail_preflight(preflight, error),
             (None, None) => Ok(()),
         };
+        // Settings are idempotent: re-read the venue's value so the shown
+        // leverage or mode is OKX's own, not the unconfirmed request.
+        if uncertain {
+            match &job.finish {
+                Finish::Leverage(symbol, _) => self.account_reread_setting(cx, Some(symbol)),
+                Finish::Mode(_) => self.account_reread_setting(cx, None),
+                _ => {}
+            }
+        }
     }
 
     pub(crate) fn trading_unproven_evidence(

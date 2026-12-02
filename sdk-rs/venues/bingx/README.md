@@ -14,6 +14,11 @@ the malformed fields without their values. Degraded rows do not authorize
 amendments or clear uncertainty fences; a clean snapshot restores metadata.
 Private execution frames retain their strict decoder.
 
+A placement with `close: true` reduces exactly as `reduceOnly` does: hedge mode
+names the held side (`SELL`/`LONG`, `BUY`/`SHORT`) and one-way mode sends
+`reduceOnly`. Sending it as opening would open a second position, and BingX
+refuses that for its margin (`101204`). Stops with `close` keep `closePosition`.
+
 Hosts connect directly to REST `open-api.bingx.com`, internal public WebSocket
 `ws-market-swap.qq-os.com`, and private WebSocket `open-api-swap.bingx.com`.
 Gzip/deflate frames are inflated by the browser/Worker/native transport before
