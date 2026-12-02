@@ -206,6 +206,9 @@ struct Step {
     roles: Vec<Option<LegRole>>,
     /// This step's part in an entry-cancel TP/SL cascade (TEAL-19).
     cascade: Option<CascadeStep>,
+    /// Its own single row refused it with a 51xxx and named no order: the only
+    /// reply that proves a placement created nothing.
+    refused_by_row: bool,
 }
 /// The bracket-linked `algoClOrdId` a leg placement step would create.
 fn placed_leg_link(step: &Step) -> Option<String> {
@@ -221,6 +224,16 @@ fn placed_leg_link(step: &Step) -> Option<String> {
     reserved_link_id(&id).then_some(id)
 }
 impl Step {
+    /// A placement: a row naming an order says this write created it, while an
+    /// amend or cancel row only echoes its target.
+    fn creates(&self) -> bool {
+        self.collect_ids
+            && self.query.is_none()
+            && matches!(
+                self.path,
+                "/api/v5/trade/batch-orders" | "/api/v5/trade/order-algo"
+            )
+    }
     fn cancels(&self) -> bool {
         self.leg_delete
             || matches!(
@@ -244,6 +257,8 @@ pub struct TradingState {
 }
 /// Past this an evicted leg reads as possibly in flight again, which fails closed.
 const ABSENT_LEGS_KEPT: usize = 256;
+const CONTRADICTED_PLACEMENT: &str =
+    "OKX refused this order but named its ID. Check your open orders before trying again.";
 impl TradingState {
     /// Every linked leg placement this ended job never created: the steps it left
     /// unsent, and its current one when that was refused or never sent.
@@ -2857,10 +2872,25 @@ impl Okx {
             let message = format!("OKX HTTP {}: {}", response.status, response.body);
             return self.unproven(cx, request, &message);
         }
+        // A placement row naming an order contradicts any failure around it.
+        let placing = self
+            .trading
+            .jobs
+            .get(&request.command)
+            .and_then(|job| job.steps.front())
+            .is_some_and(Step::creates);
+        let names_order = |data: Option<&serde_json::value::RawValue>| {
+            data.and_then(|data| serde_json::from_str::<Vec<Ack<'_>>>(data.get()).ok())
+                .is_some_and(|acks| {
+                    acks.iter()
+                        .any(|a| !a.ord_id.is_empty() || !a.algo_id.is_empty())
+                })
+        };
         if !(200..300).contains(&response.status) {
             let code = parsed.as_ref().ok().map(|reply| reply.code);
+            let named = placing && parsed.as_ref().is_ok_and(|reply| names_order(reply.data));
             let message = format!("OKX HTTP {}: {}", response.status, response.body);
-            return self.failure(cx, request, code, message, response.status);
+            return self.failure_with(cx, request, code, message, response.status, !named);
         }
         let envelope = match parsed {
             Ok(envelope) => envelope,
@@ -2900,28 +2930,30 @@ impl Okx {
             ack.s_code = "51400";
             ack.algo_id = &named.algo_id;
         }
+        // A placement row naming an order may have created it, whatever the codes
+        // around it say: such a failure is never a refusal.
+        let enveloped = matches!(envelope.code, "0" | "2");
+        let named = |a: &Ack<'_>| !a.ord_id.is_empty() || !a.algo_id.is_empty();
+        let contradicted = placing
+            && acks.iter().any(|a| {
+                named(a)
+                    && (matches!(a.s_code, "" | "0") || a.s_code.starts_with("51"))
+                    && (!enveloped || !matches!(a.s_code, "" | "0"))
+            });
         // A refused envelope with no failing rows is one whole native failure.
-        if !matches!(envelope.code, "0" | "2") && acks.iter().all(|a| matches!(a.s_code, "" | "0"))
-        {
-            // A placement row naming the order it created contradicts the refusal.
-            let placing = self
-                .trading
-                .jobs
-                .get(&request.command)
-                .and_then(|job| job.steps.front())
-                .is_some_and(|step| step.collect_ids);
-            let accepted = placing
-                && acks
-                    .iter()
-                    .any(|a| !a.ord_id.is_empty() || !a.algo_id.is_empty());
+        if !enveloped && (contradicted || acks.iter().all(|a| matches!(a.s_code, "" | "0"))) {
             let message = write_failure_message(&envelope);
             let code = Some(envelope.code);
-            return self.failure_with(cx, request, code, message, response.status, !accepted);
+            return self.failure_with(cx, request, code, message, response.status, !contradicted);
         }
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
         let step = job.steps.front_mut().expect("inflight step");
+        step.refused_by_row = step.creates()
+            && matches!(acks.as_slice(), [a] if a.s_code.starts_with("51")
+                && a.ord_id.is_empty()
+                && a.algo_id.is_empty());
         step.unknown_row = acks.iter().position(|ack| {
             (!matches!(ack.s_code, "" | "0")
                 && matches!(
@@ -2935,13 +2967,15 @@ impl Okx {
         if let (Some(writes), Some(index)) = (&mut job.writes, job.pending_write)
             && acks.len() == step.expected
         {
-            let recorded = placement_results(cx, &request.context, &acks).and_then(|results| {
-                results
-                    .into_iter()
-                    .enumerate()
-                    .try_for_each(|(offset, result)| writes.record(index + offset, result))
-                    .map_err(|error| VenueError::new(error.to_string()))
-            });
+            let recorded = placement_results(cx, &request.context, &acks, step.creates()).and_then(
+                |results| {
+                    results
+                        .into_iter()
+                        .enumerate()
+                        .try_for_each(|(offset, result)| writes.record(index + offset, result))
+                        .map_err(|error| VenueError::new(error.to_string()))
+                },
+            );
             if recorded.is_ok() {
                 job.pending_write = None;
             } else {
@@ -3017,9 +3051,11 @@ impl Okx {
             && acks.iter().any(|ack| {
                 matches!(ack.s_code, "" | "0") && ack.ord_id.is_empty() && ack.algo_id.is_empty()
             });
-        if missing_id || acks.iter().any(|ack| ack.s_code == "50004") {
+        if missing_id || contradicted || acks.iter().any(|ack| ack.s_code == "50004") {
             let message = if missing_id {
                 "OKX placement response missing order ID"
+            } else if contradicted {
+                CONTRADICTED_PLACEMENT
             } else {
                 "OKX didn’t confirm this change (50004). Check your open orders before trying again."
             };
@@ -3561,9 +3597,12 @@ impl Okx {
         let Some(mut job) = self.trading.jobs.remove(&command) else {
             return;
         };
-        // Read before an earlier effect clears the outcome: a refused leg is still absent.
-        let current_absent =
-            !uncertain && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent));
+        // The current leg is absent only when it was never sent, or its own row refused
+        // it; read before an earlier effect clears the outcome.
+        let current_absent = !uncertain
+            && (error.outcome == Some(Outcome::NotSent)
+                || (error.outcome == Some(Outcome::Rejected)
+                    && job.steps.front().is_some_and(|step| step.refused_by_row)));
         self.trading
             .remember_absent_legs(&job.steps, current_absent);
         // Every unresolved leg, and every cascade call left unsent or unproven,
@@ -3942,6 +3981,7 @@ fn placement_results(
     cx: &Cx<'_, Pending>,
     context: &Context,
     acks: &[Ack<'_>],
+    creates: bool,
 ) -> Result<Vec<ElementResult>, VenueError> {
     acks.iter()
         .map(|ack| {
@@ -3965,6 +4005,20 @@ fn placement_results(
                     ElementResult::Placed {
                         order_ids: vec![id.into()],
                     }
+                });
+            }
+            // A refused placement row that names an order may have created it; an
+            // amend row only echoes its target.
+            if creates
+                && ack.s_code.starts_with("51")
+                && (!ack.ord_id.is_empty() || !ack.algo_id.is_empty())
+            {
+                return Ok(ElementResult::Unknown {
+                    error: Box::new(unknown_outcome(
+                        VenueError::new(CONTRADICTED_PLACEMENT)
+                            .kind(ErrorKind::Internal)
+                            .outcome(Outcome::Unknown),
+                    )),
                 });
             }
             native_refusal(cx, context, ack)
@@ -4034,6 +4088,7 @@ fn step<T: Serialize + ?Sized>(
         leg_delete: false,
         roles: Vec::new(),
         cascade: None,
+        refused_by_row: false,
     })
 }
 

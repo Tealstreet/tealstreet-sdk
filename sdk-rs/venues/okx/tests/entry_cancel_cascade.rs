@@ -1367,27 +1367,79 @@ fn a_leg_placed_or_lost_and_not_yet_seen_is_still_named() {
 
 #[test]
 fn a_refusal_whose_row_names_the_created_leg_is_unknown_not_absent() {
-    // A refused envelope over a row accepting the leg with its algoId contradicts
-    // itself: the leg may exist, so the placement is Unknown and its cancel names it.
-    let mut e = trading_engine();
-    let (entries, out) = take_profit_ladder(&mut e, &["38000"]);
-    let r = request(&out).clone();
-    reply(
-        &mut e,
-        &Action::Http(r),
-        r#"{"code":"51000","msg":"Parameter error","data":[{"algoId":"11","sCode":"0","sMsg":""}]}"#,
-        5.6,
-    );
-    let out = prepared(&mut e, 5.6);
-    let outcome = out.iter().find_map(|a| match a {
-        Action::Notice(Notice::CommandFailed { command: 7, error }) => Some(error.outcome),
-        _ => None,
-    });
-    assert_eq!(outcome, Some(Some(Outcome::Unknown)), "{out:?}");
-    let out = cancel_ladder_with_absent_legs(&mut e, &entries);
-    let message = failed(&out).expect("a leg that may exist is named");
-    assert!(
-        message.contains("take-profit of cancelled entry 1"),
-        "{message}"
-    );
+    // A failure whose row names the leg's algoId contradicts itself, at any HTTP
+    // status and any row code: the leg may exist, so the placement is Unknown
+    // and its cancel names it.
+    for (status, body) in [
+        (
+            200,
+            r#"{"code":"51000","msg":"Parameter error","data":[{"algoId":"11","sCode":"0","sMsg":""}]}"#,
+        ),
+        (
+            400,
+            r#"{"code":"51000","msg":"Parameter error","data":[{"algoId":"11","sCode":"0","sMsg":""}]}"#,
+        ),
+        (
+            200,
+            r#"{"code":"1","msg":"","data":[{"algoId":"11","sCode":"51279","sMsg":"TP trigger price cannot be lower than the last price"}]}"#,
+        ),
+        (
+            200,
+            r#"{"code":"2","msg":"","data":[{"algoId":"11","sCode":"51279","sMsg":"TP trigger price cannot be lower than the last price"}]}"#,
+        ),
+    ] {
+        let mut e = trading_engine();
+        let (entries, out) = take_profit_ladder(&mut e, &["38000"]);
+        let r = request(&out).clone();
+        e.handle(
+            5.6,
+            Event::HttpResponse {
+                request: r.id,
+                response: safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body,
+                },
+            },
+        );
+        let out = prepared(&mut e, 5.6);
+        let outcome = out.iter().find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 7, error }) => Some(error.outcome),
+            _ => None,
+        });
+        assert_eq!(
+            outcome,
+            Some(Some(Outcome::Unknown)),
+            "{status} {body}: {out:?}"
+        );
+        let out = cancel_ladder_with_absent_legs(&mut e, &entries);
+        let message = failed(&out).expect("a leg that may exist is named");
+        assert!(
+            message.contains("take-profit of cancelled entry 1"),
+            "{status} {body}: {message}"
+        );
+    }
+}
+
+#[test]
+fn only_a_row_refusing_the_leg_proves_it_absent() {
+    // A whole-reply refusal with no row of its own for the leg proves nothing
+    // about that leg's existence, however the outcome is classified.
+    for body in [
+        r#"{"code":"51000","msg":"Parameter error","data":[{"sCode":"0","sMsg":""}]}"#,
+        r#"{"code":"51000","msg":"Parameter error","data":null}"#,
+        r#"{"code":"51000","msg":"Parameter error"}"#,
+    ] {
+        let mut e = trading_engine();
+        let (entries, out) = take_profit_ladder(&mut e, &["38000"]);
+        let r = request(&out).clone();
+        reply(&mut e, &Action::Http(r), body, 5.6);
+        prepared(&mut e, 5.6);
+        let out = cancel_ladder_with_absent_legs(&mut e, &entries);
+        let message = failed(&out).expect("a leg that may exist is named");
+        assert!(
+            message.contains("take-profit of cancelled entry 1"),
+            "{body}: {message}"
+        );
+    }
 }

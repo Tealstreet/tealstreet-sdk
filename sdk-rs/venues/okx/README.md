@@ -272,14 +272,15 @@ silently. Each of these ends the command naming what may stay open:
   the entry's own call. The 30 s is OKX's request-time tolerance, which bounds
   the cancelling client's clock error. On an older entry the leg was never
   placed. Inside the bound, a leg this client recorded as never created is also
-  absent: its placement was proven refused or not sent (a `51xxx` row, or a
-  whole reply OKX's code table proves refused), or it was never sent because
-  its placement command stopped first (TEALSTREET-NEXT-ES8: a take-profit
-  ladder whose first leg was refused, then cancelled at once). OKX alone can't
-  tell such a leg from one still in flight, so a leg placed from another client
-  or session, accepted, lost in transit, or answered Unknown (a rate limit, or
-  a refusal whose row names the created order) is still named. The client
-  keeps the last 256 such legs;
+  absent: its own single reply row refused it with a `51xxx` and named no
+  order, it was never sent (Not Sent), or its placement command stopped before
+  sending it (TEALSTREET-NEXT-ES8: a take-profit ladder whose first leg was
+  refused, then cancelled at once). OKX alone can't tell such a leg from one
+  still in flight, so a leg placed from another client or session, accepted,
+  lost in transit, refused only by the whole reply (no row of its own), or
+  answered Unknown is still named. A placement row naming an `ordId` or
+  `algoId` makes a failing reply Unknown at any HTTP status, envelope or row
+  code, since the order may exist. The client keeps the last 256 such legs;
 - a leg row that fails the checks above, or in a state that is neither active
   nor proven terminal (`effective`, `canceled`, `order_failed`,
   `partially_failed`);
