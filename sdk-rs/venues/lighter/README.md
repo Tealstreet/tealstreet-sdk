@@ -110,13 +110,18 @@ changed: <venue text>"; anything else is Unknown by the bound. Guarded
 protective modifies keep their own proofs.
 
 An executed modify moves the stored row when its proof concludes (TEAL-219), under
-the ordering rule below: the price, and for a size edit the amount (filled plus the
-native base amount left, converted from the venue's integer units; with a tx time
-the filled amount at proof, which every write since planning predates) and
-remaining. A plain modify asks its order census once the proof concludes, not at
-the ACK: a census answered before the tx read-back cannot be ordered against it
-and would block the move, while one asked after reads the state the tx left. A successful proof runs no refresh, so with
-the private socket down nothing else would. A failed or unproven modify leaves the
+the ordering rule below: the price, and the amount as the native size the modify
+left (every plain modify sends one, a price-only edit too, converted from the
+venue's integer units) plus the filled amount it executed against, with remaining
+to match. With a tx time that is the filled amount at proof, which every write
+since planning predates; without one the row moves only if its fill is unchanged
+since planning. A plain modify asks its order census once the proof concludes, not
+at the ACK: a census answered before the tx read-back cannot be ordered against it
+and would block the move. The census asked after it is assumed to read the state
+the tx left; if Lighter's order read lagged its tx read, that census would show the
+pre-tx row until the next frame or census. A frame-fed page never moves the row
+itself: its rows come from its source, which streams the edit. A failed or
+unproven modify leaves the
 row. The tx read-back carries the sequencer's `transaction_time` (µs), the clock
 an order frame's frame-level `transaction_time` (the tx that sent it) uses —
 checked against mainnet: a trade's `transaction_time` equals its tx read-back's;
@@ -142,8 +147,8 @@ still reading the (price, amount) it read when the edit was planned moves and no
 frame is dropped; there an untimed frame back at the planned value can be
 overwritten until the next frame or census. A dropped older frame takes its fill
 progress with it; the edit's own frame or the next census carries the cumulative
-fill. The records end with the order (terminal frame, REST cancel, or a census
-that no longer lists it).
+fill. The records end with the order (an accepted terminal frame, REST cancel, or
+a census that no longer lists it).
 
 **A failed or unproven transaction resyncs the nonce.** A failed tx did not
 take its nonce, so continuing the local sequence made the next write fail

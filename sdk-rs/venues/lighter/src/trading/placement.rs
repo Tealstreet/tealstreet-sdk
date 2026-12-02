@@ -587,8 +587,8 @@ impl Lighter {
         self.proof_schedule(cx);
     }
 
-    /// A proven modify moves its stored row at once: a successful proof runs no
-    /// refresh, and with the private socket down no frame follows (TEAL-219).
+    /// A proven modify moves its stored row when the proof concludes: with the
+    /// private socket down no frame follows (TEAL-219).
     /// With the tx's venue time, the row moves only if every write since planning
     /// is stamped before the tx. Without it, only a row still reading as planned moves.
     fn apply_proven_modify(
@@ -598,6 +598,11 @@ impl Lighter {
         target: &ModifyTarget,
         executed_at: Option<f64>,
     ) {
+        // A frame-fed page's rows come from its source, which records no write to
+        // order against the proof; the source streams the edit instead.
+        if cx.frame_fed() {
+            return;
+        }
         let Some(before) = cx.store.order(id).cloned() else {
             return;
         };
