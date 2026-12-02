@@ -45,7 +45,10 @@ stays below 2^53 − 1). Caller client IDs from 8000000000000000 to
 8999999999999999 are refused before any write, and nothing else in the SDK mints
 WOO client IDs. This client also remembers the links it placed, by native entry
 ID, until the entry's row turns terminal, so a row that arrives without its
-client ID still cascades.
+client ID still cascades. Ingestion marks every ordinary row that carried
+`client_order_id` (null or 0 for a plain order); an entry never seen with the
+field is read back after its cancel, and WOO's row names its link or proves it
+plain.
 
 **The cascade.** Only `CancelOrders` cascades; cancel-all already covers algos.
 For a linked entry with no fill in the store, the entry's cancel is followed, in
@@ -58,15 +61,17 @@ the same command, by:
 2. `GET /v3/positions`: WOO's positional TP/SL closes the whole position, and WOO
    allows only one per side and symbol, so one placed while a position was open
    protects that position too (ruling 6(b)). Any open position on the entry's
-   symbol keeps the algo, on the entry's side in hedge mode, and the command
-   says it was kept. So does a failed or lost read.
+   symbol keeps the algo, and the command says it was kept. In hedge mode only
+   a row whose `positionSide` and holding sign both name the other leg is let
+   through. A failed or lost read, or a row without its symbol, keeps it too.
 3. `GET /v3/algo/orders?symbol&algoType=POSITIONAL_TP_SL&status=INCOMPLETE`:
    exactly one row must carry the linked client ID. It is cancelled
    (`DELETE /v3/algo/order/{root}`) only if it is `NEW`, on the entry's symbol,
    reduce-only, on the closing side and the entry's position side, and every
    child is a reduce-only `CLOSE_POSITION` `STOP_LOSS`/`TAKE_PROFIT` on that side
    under the same root. An algo this command already cancels is not cancelled
-   again. WOO's by-client-ID algo read answers 500, so the list is used.
+   again. WOO's by-client-ID algo read answers 500, so the list is used. A
+   nested `success: false` on the cancel is a refusal, as for any WOO mutation.
 
 Nothing is left open silently. Each of these ends the command naming the entry
 or algo that "may still be open": an entry not proven cancelled unfilled, a

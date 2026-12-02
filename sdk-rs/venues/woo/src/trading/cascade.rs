@@ -206,11 +206,12 @@ struct Positions {
     positions: Vec<PositionRow>,
 }
 #[derive(Deserialize, Default)]
-#[serde(default)]
+#[serde(default, rename_all = "camelCase")]
 struct PositionRow {
     symbol: String,
     #[serde(deserialize_with = "optional_number")]
     holding: Option<f64>,
+    position_side: String,
 }
 /// `GET /v3/algo/orders` data.
 #[derive(Deserialize)]
@@ -368,11 +369,14 @@ impl Woo {
                     };
                     // WOO's positional TP/SL closes the whole position, so one on
                     // this side protects it too and stays (ruling 6(b)).
-                    let protects = match (c.hedged, c.side) {
-                        (false, _) => holding != 0.0,
-                        (true, OrderSide::Buy) => holding > 0.0,
-                        (true, OrderSide::Sell) => holding < 0.0,
-                    };
+                    // Hedged, only a row whose side and sign both say "the other leg"
+                    // lets the cascade go on.
+                    let other_leg = c.hedged
+                        && match c.side {
+                            OrderSide::Buy => row.position_side == "SHORT" && holding < 0.0,
+                            OrderSide::Sell => row.position_side == "LONG" && holding > 0.0,
+                        };
+                    let protects = holding != 0.0 && !other_leg;
                     if protects {
                         return Next::Note(
                             format!(
