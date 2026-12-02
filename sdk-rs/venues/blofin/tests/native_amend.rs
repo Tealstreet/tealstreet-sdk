@@ -355,6 +355,41 @@ fn a_post_only_move_that_would_match_is_refused_in_place() {
     assert!(!destructive(&h));
 }
 
+/// The 102060 refusal keeps its old text and ends with the engine's post-only reason.
+#[test]
+fn a_post_only_move_refusal_ends_with_the_engine_reason() {
+    use safe_cex_engine::error::POST_ONLY_REFUSED;
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "post_only");
+    amend(&mut h, OrderType::Limit, Some(70000.0), None);
+    let r = h.take("amend-order");
+    h.respond(
+        r,
+        r#"{"code":"102060","msg":"Post-only amend rejected, order would immediately match."}"#,
+    );
+    let error = failure(&h).expect("the post-only refusal");
+    assert!(
+        error.message.ends_with(POST_ONLY_REFUSED),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains(
+            "is unchanged: BloFin refused the edit (102060: Post-only amend rejected, order would immediately match.)"
+        ),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        (error.kind, error.outcome),
+        (
+            Some(safe_cex_engine::ErrorKind::Rejected),
+            Some(safe_cex_engine::Outcome::Rejected)
+        )
+    );
+    assert_eq!(error.venue_code.as_deref(), Some("102060"));
+}
+
 /// BloFin does not say whether `newSize` counts fills, and a row can omit
 /// `filledSize`: any resize keeps the guarded replacement rather than guess.
 #[test]

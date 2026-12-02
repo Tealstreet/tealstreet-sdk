@@ -946,6 +946,75 @@ fn a_reduce_only_send_status_reads_as_the_engine_reason() {
 }
 
 #[test]
+fn a_post_only_send_status_keeps_its_text_and_ends_with_the_engine_reason() {
+    use safe_cex_engine::error::POST_ONLY_REFUSED;
+    use safe_cex_engine::{ErrorKind, Outcome};
+    let (mut e, _) = ready();
+    let mut order = limit();
+    order.time_in_force = Some(TimeInForce::PostOnly);
+    place(&mut e, vec![order]);
+    let r = http(&mut e, "sendorder");
+    ack(&mut e, &r, "", "postWouldExecute");
+    let [error] = failures(&mut e).try_into().unwrap();
+    assert!(
+        error.message.ends_with(POST_ONLY_REFUSED),
+        "{}",
+        error.message
+    );
+    assert!(
+        error
+            .message
+            .starts_with("Kraken placement rejected or incomplete: postWouldExecute")
+    );
+    assert_eq!(
+        (error.kind, error.outcome),
+        (Some(ErrorKind::Rejected), Some(Outcome::Rejected))
+    );
+    assert_eq!(error.venue_code.as_deref(), Some("postWouldExecute"));
+}
+
+#[test]
+fn a_post_only_edit_cancel_stays_unknown_and_ends_with_the_engine_reason() {
+    use safe_cex_engine::Outcome;
+    use safe_cex_engine::error::POST_ONLY_REFUSED;
+    // Kraken cancels the resting order when the edit would take liquidity.
+    for provider in [false, true] {
+        let (mut e, _) = if provider { ready_provider() } else { ready() };
+        inject(&mut e, "old", OrderType::Limit, None);
+        command(
+            &mut e,
+            Command::AmendOrder {
+                command: 8,
+                id: "old".into(),
+                price: Some(101.0),
+                amount: Some(0.2),
+            },
+        );
+        let r = http(&mut e, "editorder");
+        reply(
+            &mut e,
+            &r,
+            200,
+            &json!({"result":"success","editStatus":{"orderId":"old","status":"postWouldExecute"}})
+                .to_string(),
+        );
+        let [error] = failures(&mut e).try_into().unwrap();
+        assert!(
+            error.message.ends_with(POST_ONLY_REFUSED),
+            "{}",
+            error.message
+        );
+        assert!(error.message.starts_with(
+            "Kraken didn’t confirm this change: Kraken amendment rejected or identity mismatch: postWouldExecute. Check your open orders before trying again"
+        ));
+        // The provider lane's write fact types the documented status; the edit stays Unknown.
+        let kind = provider.then_some(safe_cex_engine::ErrorKind::Rejected);
+        assert_eq!((error.kind, error.outcome), (kind, Some(Outcome::Unknown)));
+        assert_eq!(error.venue_code.as_deref(), Some("postWouldExecute"));
+    }
+}
+
+#[test]
 fn write_failures_preserve_definitive_refusals_and_explain_ambiguity() {
     use safe_cex_engine::{ErrorKind, Outcome};
     let rejected = |kind| (Some(kind), Some(Outcome::Rejected));

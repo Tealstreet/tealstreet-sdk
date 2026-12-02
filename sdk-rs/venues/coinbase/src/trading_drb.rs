@@ -1027,7 +1027,15 @@ impl Coinbase {
                                         "drb write outcome is unproven; read back before retrying"
                                             .into()
                                     },
-                                    |c| format!("drb RPC refusal/error {c}"),
+                                    |c| {
+                                        let message = format!("drb RPC refusal/error {c}");
+                                        // A proven 11054 post_only_reject ends with the engine reason.
+                                        if c == 11054 && matches!(f.verdict, Verdict::Refused(_)) {
+                                            safe_cex_engine::error::post_only_refused_text(&message)
+                                        } else {
+                                            message
+                                        }
+                                    },
                                 );
                                 if call.method.operation() == Operation::Mutation {
                                     let native = f.rpc_error.as_ref().map(|e| Native {

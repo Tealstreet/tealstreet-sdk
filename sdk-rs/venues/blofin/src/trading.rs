@@ -3554,6 +3554,11 @@ impl Blofin {
                     format!(
                         "Your {symbol} was already filled, triggered or canceled; nothing was edited"
                     )
+                } else if code == "102060" {
+                    // Post-only move that would match: the engine reason ends it (TEAL-209).
+                    safe_cex_engine::error::post_only_refused_text(&format!(
+                        "Your {symbol} is unchanged: BloFin refused the edit ({code}: {msg})"
+                    ))
                 } else {
                     format!("Your {symbol} is unchanged: BloFin refused the edit ({code}: {msg})")
                 };
