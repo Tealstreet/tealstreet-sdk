@@ -78,6 +78,11 @@ A refused Bitget Classic `modify-order` falls back to cancel-then-place only on 
 `live` limit) over a fill the store already holds; every other refusal leaves the order untouched. Every limit amend first checks
 the published `buy/sellLimitPriceRatio` band (TEAL-31). See `sdk-rs/venues/bitget/README.md`.
 
+Phemex moves a plain limit's price with one native `/g-orders/replace`, which keeps the order id;
+the command reports that id, so a DELEGATED receipt settles applied, not Unknown (TEAL-212). Its
+private frame reports the replaced version as `ReplaceToCanceled`/Canceled before the same id
+`ReAdded`: that row never ends the order (`OrderRow::replaced_out`). Taken as terminal, it hid live orders.
+
 MEXC has no regular-limit modify. A limit amend that would cancel first reads the live band
 (`maxBidPrice`/`minAskPrice` from the contract ticker) and refuses `NotSent` past it or when it
 cannot be read; computing it from cached quotes failed live (TEAL-29).
