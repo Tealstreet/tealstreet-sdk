@@ -2798,3 +2798,16 @@ size. Every other cap is unchanged.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | bingx | 2435745 | 2432000 | 2446336 |
+
+## 2026-12-02 — #4008 raises the combined cap
+
+At #4008 head `47af04c01` (PR merge ref), Rust SDK run 46799644375 fails `combined
+consumers` (job 143183523435) and `replay combined consumers` (job 143183523290) with
+`combined wasm 18440887 exceeds 18438144 bytes`. #3964's own head measures 18430656 B,
+so this PR adds 10231 B: TEAL-196's open-orders read for entries with no known client
+ID. The combined package carries no seal, so the row applies `nextWasmCap` to the
+logged size. Every other cap is unchanged.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18440887 | 18438144 | 18451456 |
