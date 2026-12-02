@@ -1,0 +1,814 @@
+//! TEAL-19 (option c), TEAL-179: cancelling an entry with zero fill also cancels the
+//! standalone TRIGGER_MARKET legs placed with it; a partly filled entry keeps them.
+//! Reply shapes follow BingX's Cancel Order and Query Order examples; no live key yet.
+use super::*;
+
+const STEM: &str = "tslk0123456789abcdef0123456789abcdef";
+const ENTRY: &str = "9223372036854775806";
+/// An entry created at 1 000 and cancelled long after.
+const SETTLED: u64 = 900_000;
+
+fn linked(mark: char) -> Order {
+    Order {
+        client_order_id: Some(format!("{STEM}e{mark}")),
+        ..order()
+    }
+}
+fn harness(orders: Vec<Order>) -> Harness {
+    let mut h = Harness::new(None);
+    h.engine.store_mut().set_orders(orders);
+    h
+}
+fn cancel(h: &mut Harness, ids: &[&str]) {
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: ids.iter().map(|id| id.to_string()).collect(),
+    });
+}
+fn entry_row(status: &str, filled: &str, update: u64) -> String {
+    format!(
+        r#"{{"symbol":"BTC-USDT","orderId":{ENTRY},"side":"BUY","positionSide":"BOTH","type":"LIMIT","origQty":"1.0000","price":"95.0","executedQty":"{filled}","avgPrice":"0.0","status":"{status}","time":1000,"updateTime":{update},"clientOrderId":"{STEM}eb","workingType":"MARK_PRICE"}}"#
+    )
+}
+fn order_reply(row: &str) -> String {
+    format!(r#"{{"code":0,"msg":"","data":{{"order":{row}}}}}"#)
+}
+fn leg_row(mark: char, id: u64, side: &str, status: &str) -> String {
+    format!(
+        r#"{{"symbol":"BTC-USDT","orderId":{id},"side":"{side}","positionSide":"BOTH","type":"TRIGGER_MARKET","origQty":"1.0000","price":"0.0","executedQty":"0.0000","stopPrice":"90.0","status":"{status}","time":1100,"updateTime":1100,"clientOrderId":"{STEM}{mark}","reduceOnly":true,"workingType":"MARK_PRICE"}}"#
+    )
+}
+fn leg_cancelled(id: u64) -> String {
+    order_reply(&format!(
+        r#"{{"symbol":"BTC-USDT","orderId":{id},"side":"SELL","positionSide":"BOTH","type":"TRIGGER_MARKET","executedQty":"0.0000","status":"CANCELLED"}}"#
+    ))
+}
+fn url(h: &Harness) -> &str {
+    &h.requests[0].url
+}
+fn failure(h: &Harness) -> &str {
+    &h.failures.last().expect("a visible failure").message
+}
+
+#[test]
+fn a_single_lot_bracket_links_both_legs_to_its_entry() {
+    let mut h = Harness::new(None);
+    h.place(vec![PlaceOrderOpts {
+        stop_loss: Some(90.0),
+        take_profit: Some(110.0),
+        ..opts()
+    }]);
+    let entry = serde_json::from_str::<serde_json::Value>(h.body()).unwrap()["clientOrderId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(entry.len(), 38, "{entry}");
+    assert!(
+        entry.starts_with("tslk") && entry.ends_with("eb"),
+        "{entry}"
+    );
+    assert!(
+        entry[4..36]
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    );
+    let stem = &entry[..36];
+    h.reply(r#"{"code":0,"data":{"orderId":1}}"#);
+    for (id, mark) in [(2, 's'), (3, 't')] {
+        assert!(h.body().contains("\"type\":\"TRIGGER_MARKET\""));
+        assert!(
+            h.body()
+                .contains(&format!("\"clientOrderId\":\"{stem}{mark}\""))
+        );
+        h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{id}}}}}"#));
+    }
+    assert_eq!(h.done[0].as_ref().unwrap(), "[\"1\",\"2\",\"3\"]");
+
+    let mut h = Harness::new(None);
+    h.place(vec![PlaceOrderOpts {
+        take_profit: Some(110.0),
+        ..opts()
+    }]);
+    assert!(h.body().contains("et\""), "{}", h.body());
+}
+
+#[test]
+fn a_split_entry_and_a_plain_order_stay_unlinked() {
+    let mut h = Harness::new(None);
+    h.place(vec![PlaceOrderOpts {
+        amount: 11.0,
+        stop_loss: Some(90.0),
+        ..opts()
+    }]);
+    // Lots 5, 5 and the remainder 1 (`split`), then the leg.
+    for id in 1..=3 {
+        assert!(h.body().contains("\"clientOrderId\":\"ts"));
+        assert!(!h.body().contains("tslk"), "{}", h.body());
+        h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{id}}}}}"#));
+    }
+    assert!(!h.body().contains("clientOrderId"), "{}", h.body());
+
+    let mut h = Harness::new(None);
+    h.place(vec![opts()]);
+    assert!(!h.body().contains("tslk"), "{}", h.body());
+}
+
+#[test]
+fn a_caller_id_in_the_link_namespace_is_refused_before_any_write() {
+    // Claude FINDINGS on e50fa2d5: padding must not slip a link past the refusal.
+    for id in [
+        "tslkmine".to_owned(),
+        format!(" {STEM}eb"),
+        format!("{STEM}eb\t"),
+    ] {
+        let mut h = Harness::new(None);
+        h.place(vec![PlaceOrderOpts {
+            client_order_id: Some(id.clone()),
+            ..opts()
+        }]);
+        assert!(h.requests.is_empty(), "{id:?}");
+        assert!(h.done[0].is_err(), "{id:?}");
+    }
+}
+
+#[test]
+fn cancelling_an_unfilled_linked_entry_cancels_both_legs_in_the_same_command() {
+    let mut h = harness(vec![linked('b')]);
+    cancel(&mut h, &[ENTRY]);
+    assert!(url(&h).contains(&format!("orderId={ENTRY}")));
+    h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+    for (mark, id) in [('s', 701), ('t', 702)] {
+        assert_eq!(h.requests[0].method, safe_cex_engine::Method::Get);
+        assert!(
+            url(&h).contains(&format!("clientOrderId={STEM}{mark}")),
+            "{}",
+            url(&h)
+        );
+        h.reply(&order_reply(&leg_row(mark, id, "SELL", "NEW")));
+        assert_eq!(h.requests[0].method, safe_cex_engine::Method::Delete);
+        assert!(url(&h).contains(&format!("orderId={id}")), "{}", url(&h));
+        h.reply(&leg_cancelled(id));
+    }
+    assert!(h.requests.is_empty());
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+}
+
+#[test]
+fn a_fill_already_in_the_store_keeps_the_legs_without_a_read() {
+    let mut h = harness(vec![Order {
+        filled: 0.4,
+        remaining: 0.6,
+        ..linked('b')
+    }]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(&entry_row("CANCELLED", "0.4000", SETTLED)));
+    assert!(h.requests.is_empty());
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+}
+
+#[test]
+fn a_fill_seen_only_in_the_cancel_reply_keeps_the_legs() {
+    let mut h = harness(vec![linked('b')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(&entry_row("CANCELLED", "0.4000", SETTLED)));
+    assert!(h.requests.is_empty());
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+}
+
+#[test]
+fn an_entry_already_gone_is_read_back_before_its_legs() {
+    let mut h = harness(vec![linked('s')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(r#"{"code":80016,"msg":"order does not exist"}"#);
+    assert_eq!(h.requests[0].method, safe_cex_engine::Method::Get);
+    assert!(url(&h).contains(&format!("orderId={ENTRY}")), "{}", url(&h));
+    let mut row = entry_row("CANCELLED", "0.0000", SETTLED);
+    row = row.replace(&format!("{STEM}eb"), &format!("{STEM}es"));
+    h.reply(&order_reply(&row));
+    assert!(
+        url(&h).contains(&format!("clientOrderId={STEM}s")),
+        "{}",
+        url(&h)
+    );
+    h.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
+    h.reply(&leg_cancelled(701));
+    assert!(h.requests.is_empty());
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+
+    // Filled elsewhere: the legs protect the position and stay.
+    let mut h = harness(vec![linked('s')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(r#"{"code":80016,"msg":"order does not exist"}"#);
+    h.reply(&order_reply(
+        &entry_row("FILLED", "1.0000", SETTLED).replace("eb\"", "es\""),
+    ));
+    assert!(h.requests.is_empty());
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+}
+
+#[test]
+fn a_refused_leg_cancel_ends_visibly_and_names_that_leg() {
+    let mut h = harness(vec![linked('b')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+    h.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
+    h.reply(&leg_cancelled(701));
+    h.reply(&order_reply(&leg_row('t', 702, "SELL", "NEW")));
+    h.reply(r#"{"code":101290,"msg":"scripted refusal"}"#);
+    assert!(h.requests.is_empty());
+    let message = failure(&h);
+    assert!(
+        message.contains(&format!("take-profit 702 of cancelled entry {ENTRY}")),
+        "{message}"
+    );
+    assert!(message.contains("may still be open"), "{message}");
+    assert!(message.contains("101290"), "{message}");
+    assert!(!message.contains("stop-loss 701"), "{message}");
+}
+
+#[test]
+fn a_lost_leg_read_names_that_leg_and_the_unchecked_one() {
+    let mut h = harness(vec![linked('b')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+    h.failed();
+    assert!(h.requests.is_empty());
+    let message = failure(&h);
+    assert!(
+        message.contains(&format!("stop-loss of cancelled entry {ENTRY}")),
+        "{message}"
+    );
+    assert!(
+        message.contains(&format!("take-profit of cancelled entry {ENTRY}")),
+        "{message}"
+    );
+    assert!(message.contains("may still be open"), "{message}");
+}
+
+#[test]
+fn a_lost_leg_cancel_stays_unknown_and_names_that_leg() {
+    let mut h = harness(vec![linked('s')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
+    ));
+    h.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
+    h.failed();
+    assert!(h.requests.is_empty());
+    let error = h.failures.last().unwrap();
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(
+        error
+            .message
+            .contains(&format!("stop-loss 701 of cancelled entry {ENTRY}")),
+        "{}",
+        error.message
+    );
+}
+
+/// Lead, after e2c76997: with no live check, BingX's not-found for a leg the
+/// entry names never proves it gone, at any entry age: the leg is named.
+#[test]
+fn a_named_leg_bingx_cannot_find_may_still_be_open_at_any_age() {
+    for (update, code) in [(20_000, 109421), (SETTLED, 109421), (SETTLED, 80016)] {
+        let mut h = harness(vec![linked('s')]);
+        cancel(&mut h, &[ENTRY]);
+        h.reply(&order_reply(
+            &entry_row("CANCELLED", "0.0000", update).replace("eb\"", "es\""),
+        ));
+        h.reply(&format!(r#"{{"code":{code},"msg":"order not exist"}}"#));
+        assert!(h.requests.is_empty());
+        let message = failure(&h);
+        assert!(
+            message.contains(&format!(
+                "stop-loss of cancelled entry {ENTRY} may still be open"
+            )),
+            "{update} {code}: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_leg_row_that_does_not_close_the_entry_is_left_and_named() {
+    let mut h = harness(vec![linked('s')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
+    ));
+    h.reply(&order_reply(&leg_row('s', 701, "BUY", "NEW")));
+    assert!(h.requests.is_empty());
+    let message = failure(&h);
+    assert!(
+        message.contains(&format!("stop-loss of cancelled entry {ENTRY}")),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_leg_this_command_already_cancels_is_not_cancelled_twice() {
+    let leg = Order {
+        id: "701".into(),
+        kind: OrderType::StopLoss,
+        side: OrderSide::Sell,
+        client_order_id: None,
+        ..order()
+    };
+    let mut h = harness(vec![linked('s'), leg]);
+    cancel(&mut h, &[ENTRY, "701"]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
+    ));
+    h.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
+    // Only the command's own cancel of 701 follows.
+    assert_eq!(h.requests.len(), 1);
+    assert!(url(&h).contains("orderId=701"));
+    h.reply(&leg_cancelled(701));
+    assert!(h.requests.is_empty());
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+}
+
+#[test]
+fn an_unlinked_entry_is_cancelled_alone() {
+    let mut h = harness(vec![order()]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace(&format!("{STEM}eb"), "original"),
+    ));
+    assert!(h.requests.is_empty());
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+}
+
+#[test]
+fn a_hedge_mode_leg_closes_through_the_entry_position_side() {
+    let hedged = |side: &str| {
+        leg_row('s', 701, "SELL", "NEW")
+            .replace(
+                "\"positionSide\":\"BOTH\"",
+                &format!("\"positionSide\":\"{side}\""),
+            )
+            .replace("\"reduceOnly\":true", "\"reduceOnly\":false")
+    };
+    let mut h = harness(vec![linked('s')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
+    ));
+    h.reply(&order_reply(&hedged("LONG")));
+    assert!(url(&h).contains("orderId=701"), "{}", url(&h));
+    h.reply(&leg_cancelled(701));
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+
+    // A SHORT sell opens a position: it is not this long entry's leg.
+    let mut h = harness(vec![linked('s')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
+    ));
+    h.reply(&order_reply(&hedged("SHORT")));
+    assert!(h.requests.is_empty());
+    assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
+}
+
+/// Codex FINDINGS on 9453540b: a store row whose update omitted the client ID
+/// still cascades, because this client remembers the links it placed.
+#[test]
+fn an_entry_this_client_placed_cascades_after_its_row_lost_the_client_id() {
+    let mut h = Harness::new(None);
+    h.place(vec![PlaceOrderOpts {
+        stop_loss: Some(90.0),
+        ..opts()
+    }]);
+    let client = serde_json::from_str::<serde_json::Value>(h.body()).unwrap()["clientOrderId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{ENTRY}}}}}"#));
+    h.reply(r#"{"code":0,"data":{"orderId":701}}"#);
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+    h.engine.store_mut().set_orders(vec![Order {
+        client_order_id: None,
+        ..order()
+    }]);
+    h.command(Command::CancelOrders {
+        command: 2,
+        ids: vec![ENTRY.into()],
+    });
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace(&format!("{STEM}eb"), &client),
+    ));
+    assert!(
+        url(&h).contains(&format!("clientOrderId={}s", &client[..36])),
+        "{}",
+        url(&h)
+    );
+}
+
+/// Codex FINDINGS on 507bf193: a row that never carried its client ID can't be
+/// followed, but the cancel reply reveals the link, so its legs are named.
+#[test]
+fn an_entry_whose_link_only_the_reply_reveals_names_its_legs() {
+    let mut h = harness(vec![Order {
+        client_order_id: None,
+        ..order()
+    }]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+    assert!(h.requests.is_empty());
+    let message = failure(&h);
+    assert!(
+        message.contains(&format!("Entry {ENTRY} was cancelled"))
+            && message.contains("may still be open"),
+        "{message}"
+    );
+
+    // A fill keeps the legs: nothing to name.
+    let mut h = harness(vec![Order {
+        client_order_id: None,
+        ..order()
+    }]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(&entry_row("CANCELLED", "0.4000", SETTLED)));
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+}
+
+/// Claude FINDINGS on 507bf193: the engine seals a 408/5xx on a cascade write
+/// itself, and its text is the plan's presentation words, which carry the report.
+#[test]
+fn an_engine_sealed_leg_cancel_still_names_every_leg_and_skipped_cancel() {
+    use safe_cex_engine::write_plan::ElementResult;
+    let plain = Order {
+        id: "555".into(),
+        client_order_id: Some("original".into()),
+        ..order()
+    };
+    let mut h = harness(vec![linked('b'), plain]);
+    cancel(&mut h, &[ENTRY, "555"]);
+    h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+    h.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
+    h.reply_status(503, "upstream unavailable");
+    assert!(h.requests.is_empty(), "{:?}", h.sent);
+    let error = h.failures.last().expect("a visible failure");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    for expected in [
+        format!("stop-loss 701 of cancelled entry {ENTRY} may still be open"),
+        format!("take-profit of cancelled entry {ENTRY} may still be open"),
+        "Not cancelled, because an earlier cancel failed".to_owned(),
+        ": 555".to_owned(),
+    ] {
+        assert!(
+            error.message.contains(&expected),
+            "{expected}: {}",
+            error.message
+        );
+    }
+    let elements = error.elements.as_ref().expect("both cancel outcomes");
+    assert!(
+        matches!(&elements[1].result, ElementResult::NotSent { error: Some(e) }
+            if e.message.contains("Not attempted")),
+        "{:?}",
+        elements[1].result
+    );
+
+    // A 503 on the entry's own cancel names its legs and the skipped cancel too.
+    let mut h = harness(vec![
+        linked('b'),
+        Order {
+            id: "555".into(),
+            ..order()
+        },
+    ]);
+    cancel(&mut h, &[ENTRY, "555"]);
+    h.reply_status(503, "upstream unavailable");
+    let error = h.failures.last().expect("a visible failure");
+    assert!(
+        error
+            .message
+            .contains(&format!("entry {ENTRY} was cancelled unfilled"))
+            && error.message.contains(": 555"),
+        "{}",
+        error.message
+    );
+}
+
+/// Lead, after e2c76997: a cancel reply without `clientOrderId`, for an entry
+/// the store never knew an ID for, can't rule out a link: its legs are named.
+#[test]
+fn a_cancel_reply_without_a_client_id_for_an_unknown_entry_fails_closed() {
+    let id_less = || Order {
+        client_order_id: None,
+        ..order()
+    };
+    let mut h = harness(vec![id_less()]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED)
+            .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), ""),
+    ));
+    assert!(h.requests.is_empty());
+    let message = failure(&h);
+    assert!(
+        message.contains(&format!("Entry {ENTRY} was cancelled"))
+            && message.contains("may still be open")
+            && message.contains("didn’t report its client ID"),
+        "{message}"
+    );
+
+    // Codex FINDINGS on 2cb98526: a null client ID is no more proof than an absent one.
+    let mut h = harness(vec![id_less()]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace(
+            &format!("\"clientOrderId\":\"{STEM}eb\""),
+            "\"clientOrderId\":null",
+        ),
+    ));
+    assert!(h.requests.is_empty());
+    assert!(
+        failure(&h).contains("didn’t report its client ID"),
+        "{}",
+        failure(&h)
+    );
+
+    // Codex FINDINGS on 122f49eb: a field of an unexpected type, here a numeric
+    // reduceOnly, or an unreadable fill no longer drops the row or the check.
+    for (from, to) in [
+        ("\"workingType\"", "\"reduceOnly\":0,\"workingType\""),
+        ("\"executedQty\":\"0.0000\",", ""),
+    ] {
+        let mut h = harness(vec![id_less()]);
+        cancel(&mut h, &[ENTRY]);
+        h.reply(&order_reply(
+            &entry_row("CANCELLED", "0.0000", SETTLED)
+                .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), "")
+                .replace(from, to),
+        ));
+        assert!(h.requests.is_empty());
+        assert!(
+            failure(&h).contains("may still be open"),
+            "{to}: {}",
+            failure(&h)
+        );
+    }
+
+    // Claude FINDINGS on 122f49eb: an empty client ID in the store is no more
+    // known than an absent one.
+    let mut h = harness(vec![Order {
+        client_order_id: Some(String::new()),
+        ..order()
+    }]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace(&format!("{STEM}eb"), ""),
+    ));
+    assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
+
+    // Codex FINDINGS on 899f0068: an `orderID` alias, or an ack with no row at
+    // all, can't rule the link out either.
+    for reply in [
+        order_reply(
+            &entry_row("CANCELLED", "0.0000", SETTLED)
+                .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), "")
+                .replace("\"orderId\"", "\"orderID\""),
+        ),
+        format!(r#"{{"code":0,"data":{{"orderId":{ENTRY}}}}}"#),
+    ] {
+        let mut h = harness(vec![id_less()]);
+        cancel(&mut h, &[ENTRY]);
+        h.reply(&reply);
+        assert!(h.requests.is_empty());
+        assert!(
+            failure(&h).contains("may still be open"),
+            "{reply}: {}",
+            failure(&h)
+        );
+    }
+    // Claude FINDINGS on 899f0068: a row with no status, or an empty one, proves
+    // nothing either, with or without the link in it.
+    for (status, client) in [
+        ("", String::new()),
+        ("\"status\":\"\",", String::new()),
+        ("", format!("{STEM}eb")),
+        ("\"status\":\"\",", format!("{STEM}eb")),
+    ] {
+        let mut h = harness(vec![id_less()]);
+        cancel(&mut h, &[ENTRY]);
+        h.reply(&order_reply(
+            &entry_row("CANCELLED", "0.0000", SETTLED)
+                .replace("\"status\":\"CANCELLED\",", status)
+                .replace(&format!("{STEM}eb"), &client),
+        ));
+        assert!(h.requests.is_empty());
+        assert!(
+            failure(&h).contains("may still be open"),
+            "{status} {client}: {}",
+            failure(&h)
+        );
+    }
+    // Claude P3 on 899f0068: the link reaching the store while the cancel is in
+    // flight names the legs too.
+    let mut h = harness(vec![id_less()]);
+    cancel(&mut h, &[ENTRY]);
+    h.engine.store_mut().set_orders(vec![linked('b')]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED)
+            .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), ""),
+    ));
+    assert!(
+        failure(&h).contains("hadn’t reported its link"),
+        "{}",
+        failure(&h)
+    );
+    // An ID-less entry is decided at admission: a snapshot dropping its row
+    // while the cancel is in flight can't hide it.
+    let mut h = harness(vec![id_less()]);
+    cancel(&mut h, &[ENTRY]);
+    h.engine.store_mut().set_orders(Vec::new());
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED)
+            .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), ""),
+    ));
+    assert!(
+        failure(&h).contains("didn’t report its client ID"),
+        "{}",
+        failure(&h)
+    );
+    // Codex FINDINGS on 774e27b8: a blank client ID is no plain ID, and a
+    // re-cased link is still a link; a blank stored ID is no known one either.
+    for (store, reply) in [
+        (None, "   ".to_owned()),
+        (None, format!("{STEM}eb").to_ascii_uppercase()),
+        (Some("  ".to_owned()), String::new()),
+    ] {
+        let mut h = harness(vec![Order {
+            client_order_id: store.clone(),
+            ..order()
+        }]);
+        cancel(&mut h, &[ENTRY]);
+        h.reply(&order_reply(
+            &entry_row("CANCELLED", "0.0000", SETTLED).replace(&format!("{STEM}eb"), &reply),
+        ));
+        assert!(h.requests.is_empty());
+        assert!(
+            failure(&h).contains("may still be open"),
+            "{store:?} {reply:?}: {}",
+            failure(&h)
+        );
+    }
+    // Codex FINDINGS on 864c4247: a malformed id in the reserved namespace, in
+    // the reply or in the store, is no plain id.
+    for (store, reply) in [
+        (None, format!("{STEM}e")),
+        (Some(format!("{STEM}e")), String::new()),
+    ] {
+        let mut h = harness(vec![Order {
+            client_order_id: store.clone(),
+            ..order()
+        }]);
+        cancel(&mut h, &[ENTRY]);
+        h.reply(&order_reply(
+            &entry_row("CANCELLED", "0.0000", SETTLED).replace(&format!("{STEM}eb"), &reply),
+        ));
+        assert!(h.requests.is_empty());
+        assert!(
+            failure(&h).contains("may still be open"),
+            "{store:?} {reply:?}: {}",
+            failure(&h)
+        );
+    }
+    // Codex FINDINGS on a00898ba: an unreadable nested order (duplicate keys) is
+    // no proof, and never falls back to the outer object's plain client ID.
+    let mut h = harness(vec![id_less()]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&format!(
+        r#"{{"code":0,"msg":"","data":{{"orderId":{ENTRY},"clientOrderId":"plain","order":{{"orderId":{ENTRY},"status":"CANCELLED","executedQty":"0","clientOrderId":"{STEM}eb","clientOrderId":"{STEM}eb"}}}}}}"#
+    ));
+    assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
+    // An already-gone entry is ruling 5's residual: no warning.
+    let mut h = harness(vec![id_less()]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(r#"{"code":80016,"msg":"order does not exist"}"#);
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+
+    // A plain client ID in the reply rules the link out.
+    let mut h = harness(vec![id_less()]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace(&format!("{STEM}eb"), "plain"),
+    ));
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+
+    // So does a client ID the store already holds.
+    let mut h = harness(vec![order()]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED)
+            .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), ""),
+    ));
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+}
+
+/// Codex FINDINGS on 5b53ef53: a stored link in another case is still the
+/// entry's link, so its cancel cascades (BingX lower-cases client IDs).
+#[test]
+fn a_re_cased_stored_link_still_cascades() {
+    let mut h = harness(vec![Order {
+        client_order_id: Some(format!("{STEM}eb").to_ascii_uppercase()),
+        ..order()
+    }]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+    assert!(
+        url(&h).contains(&format!("clientOrderId={STEM}s")),
+        "{}",
+        url(&h)
+    );
+}
+
+/// CodeRabbit on 5b53ef53: a symbol-wide cancel takes every order on the symbol,
+/// legs included, so it never reports a linked entry's legs as possibly open.
+#[test]
+fn a_symbol_wide_cancel_never_reports_missed_legs() {
+    for client in [None, Some(format!("{STEM}eb"))] {
+        let mut h = harness(vec![Order {
+            client_order_id: client,
+            ..order()
+        }]);
+        h.command(Command::CancelSymbolOrders {
+            command: 1,
+            symbol: "BTCUSDT".into(),
+        });
+        h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+        assert!(h.requests.is_empty());
+        assert!(h.done[0].is_ok(), "{:?}", h.done);
+    }
+}
+
+/// CodeRabbit on 63bab11d: BingX REST spells a partial fill PARTIALLYFILLED; a
+/// leg in that state is still live and is cancelled.
+#[test]
+fn a_rest_partiallyfilled_leg_is_cancelled() {
+    let mut h = harness(vec![linked('s')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
+    ));
+    h.reply(&order_reply(&leg_row('s', 701, "SELL", "PARTIALLYFILLED")));
+    assert!(url(&h).contains("orderId=701"), "{}", url(&h));
+    h.reply(&leg_cancelled(701));
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+}
+
+/// Codex review of 8dfb8527: serde reads a derived struct from a JSON array
+/// positionally, so an array where a row belongs is no row and fails closed.
+#[test]
+fn a_positional_array_is_never_read_as_an_order_row() {
+    // A leg query answered with an array: the leg is named, never resolved.
+    let mut h = harness(vec![linked('s')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
+    ));
+    // In RawRow's field order: orderId, orderID, symbol, side, positionSide, type,
+    // status, executedQty, clientOrderId, reduceOnly. Read positionally, this
+    // was a matching FILLED leg, resolved with no warning.
+    h.reply(&format!(
+        r#"{{"code":0,"msg":"","data":{{"order":["701","","BTC-USDT","SELL","BOTH","TRIGGER_MARKET","FILLED","0","{STEM}s",true]}}}}"#
+    ));
+    assert!(h.requests.is_empty());
+    assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
+
+    // The same as the whole data of an ID-less entry's cancel reply: the
+    // acknowledgement decoder already refuses it, so it ends visibly Unknown.
+    let mut h = harness(vec![Order {
+        client_order_id: None,
+        ..order()
+    }]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&format!(
+        r#"{{"code":0,"msg":"","data":["{ENTRY}","BTC-USDT","BUY","BOTH","LIMIT","CANCELLED","0","plain"]}}"#
+    ));
+    assert!(h.done[0].is_err(), "{:?}", h.done);
+}
+
+/// Codex FINDINGS on 16612c4d: a present `data.order: null` decides alone, as
+/// no row; the outer object never stands in for it.
+#[test]
+fn a_null_nested_order_never_falls_back_to_the_outer_object() {
+    let mut h = harness(vec![linked('s')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
+    ));
+    let outer = leg_row('s', 701, "SELL", "FILLED");
+    let reply = format!(
+        r#"{{"code":0,"msg":"","data":{},"order":null}}}}"#,
+        &outer[..outer.len() - 1]
+    );
+    h.reply(&reply);
+    assert!(h.requests.is_empty());
+    assert!(
+        failure(&h).contains("may still be open"),
+        "{reply}: {}",
+        failure(&h)
+    );
+}
