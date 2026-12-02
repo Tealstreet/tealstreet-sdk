@@ -548,6 +548,7 @@ yarn logs          # Tail ~/.tealstreet/cli.log
 
 - Uses **Bun** runtime, not Node.js — `bun-types` in tsconfig
 - Watch mode terminal takeover: must recreate readline after raw mode (corrupts state)
+- **TWAP duration crosses one seam, `twapTaskParamsToOptions`**: task ms → `TwapOptions` minutes. Merge #6595 (2026-08-10) silently dropped it and every CLI TWAP stalled after slice 1 until TEAL-193; `twap-seam.test.ts` now fails if `repl.ts` stops using it.
 - **One scroll region, two surfaces, both at the BOTTOM.** A terminal has a
   single DECSTBM scroll region. The alert bar (`status-line.ts`) and the
   footer (`footer.ts`) MUST NOT each call `ESC[...r` directly — they'd
