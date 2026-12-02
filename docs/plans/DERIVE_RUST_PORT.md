@@ -111,18 +111,37 @@ heals.
   decimal string of seconds.
 - Allowed periods are `60 300 900 1800 3600 14400 28800 86400 604800`
   (1m 5m 15m 30m 1h 4h 8h 1d 1w). Every other interval refuses before any request.
-- A row maps to `{timestamp: timestamp·1000, open: open_price, high: high_price,
+- A row maps to `{timestamp: timestamp` (seconds, as every safe-cex candle), `open: open_price, high: high_price,
   low: low_price, close: close_price, volume: volume_contracts}`, sorted
   oldest-first. Buckets without trades are absent and are not synthesised.
-- Live candles poll the same endpoint, as Paradex does.
+- `FetchCandles` without `from` reads `[to - interval × min(limit ?? 500, 1000), to]`, where `to`
+  defaults to now. With `from`, it reads `[from, to]`.
+- Live candles poll the same endpoint, once immediately on the first listener for a
+  `(symbol, interval)` and then 10 s after each poll completes. Each poll reads
+  `[now - 2 × interval, now]` (seconds). The first successful poll emits only the newest
+  row. Later polls emit, oldest first, every row with a later `timestamp` than the
+  last emitted row, or the same `timestamp` with any changed value. A failed poll is
+  reported and retried on the next tick. Polling stops when the last listener leaves.
 
 ### Sockets
+
+Frames are sent byte-for-byte as below, because the replay gate compares subscriptions:
+
+- **On open**, send one frame for every market's ticker, in market order:
+  `{"id":<n>,"method":"subscribe","params":{"channels":["ticker_slim.<id>.1000",...]}}`.
+  Then send one frame per active book listener, in listen order:
+  `{"id":<n>,"method":"subscribe","params":{"channels":["orderbook.<id>.1.100"]}}`.
+- **On the first book listener** for a symbol while open, send that same book frame.
+  **When the last listener leaves**, send
+  `{"id":<n>,"method":"unsubscribe","params":{"channels":["orderbook.<id>.1.100"]}}`.
+- `<n>` is a per-connection counter that starts at 1 and increments per frame.
+- Replies carrying an `id` are acknowledgements. A reply with `error` is reported, not retried.
 
 - One public socket, `SocketChannel::Public`, at the WS URL.
 - Subscribe with `{"method":"subscribe","params":{"channels":[...]},"id":n}`.
   Notifications arrive as `{"method":"subscription","params":{"channel","data"}}`.
-- The server pings about every 180 s. Answer pings; send the text frame `ping`
-  for liveness, and the server replies `pong`.
+- The server pings about every 180 s; answer those pings. Also send the text frame `ping` 30 s
+  after open and after each heartbeat. The server replies with the text `pong`, which is ignored.
 - A connection may hold at most 10,000 channels, and an IP at most 4 connections.
 
 ## Attribution
