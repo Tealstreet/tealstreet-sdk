@@ -1777,6 +1777,9 @@ fn hyro_trailing_stop_noop_succeeds_and_definitive_rejection_allows_retry() {
     );
 }
 
+// Rule 5 (TEAL-226): this pinned Demo's amend ack moving the row at once; the ack
+// is only "accepted", so the row now moves when the read-back confirms it
+// (`trading/amend_read_back.rs`). The create half is unchanged.
 #[test]
 fn demo_limit_ack_and_amend_publish_without_private_events_but_markets_do_not() {
     let mut h = ready(Variant::Demo);
@@ -1794,6 +1797,12 @@ fn demo_limit_ack_and_amend_publish_without_private_events_but_markets_do_not() 
         "/v5/order/amend",
         200,
         r#"{"retCode":0,"result":{"orderId":"local"}}"#,
+    );
+    assert_eq!(h.engine.store().order("local").unwrap().price, 100.0);
+    h.respond(
+        "/v5/order/realtime?category=linear&symbol=BTCUSDT&orderId=local",
+        200,
+        r#"{"retCode":0,"result":{"list":[{"category":"linear","symbol":"BTCUSDT","orderId":"local","orderStatus":"New","orderType":"Limit","side":"Buy","price":"101","qty":"2","cumExecQty":"0","leavesQty":"2","updatedTime":"2000"}],"nextPageCursor":""}}"#,
     );
     let row = h.engine.store().order("local").unwrap();
     assert_eq!((row.price, row.amount, row.remaining), (101.0, 2.0, 2.0));
@@ -3561,6 +3570,8 @@ fn managed_single_cancel_requires_exact_native_target_before_store_effects() {
     assert!(!h.has_request("/v5/order/cancel"));
 }
 
+// Rule 5 (TEAL-226): the amend modes pinned the ack moving the row; it now moves
+// once the read-back shows the edit (`trading/amend_read_back.rs`).
 #[test]
 fn managed_single_target_only_requests_accept_the_existing_returned_client_identity() {
     for mode in ["amend", "attached", "cancel"] {
@@ -3607,11 +3618,21 @@ fn managed_single_target_only_requests_accept_the_existing_returned_client_ident
         );
         assert!(h.result(110).unwrap().is_ok(), "{mode}");
         assert!(!h.unknown.contains(&110));
-        let order = h.engine.store().order(target).unwrap();
         if mode == "cancel" {
+            let order = h.engine.store().order(target).unwrap();
             assert_eq!(order.status, safe_cex_engine::model::OrderStatus::Canceled);
         } else {
-            assert_eq!(order.price, 110.);
+            let field = if mode == "attached" {
+                r#""price":"100","stopLoss":"110""#
+            } else {
+                r#""price":"110""#
+            };
+            h.respond(
+                "/v5/order/realtime?category=linear&symbol=BTCUSDT&orderId=parent",
+                200,
+                &format!(r#"{{"retCode":0,"result":{{"list":[{{"category":"linear","symbol":"BTCUSDT","orderId":"parent","orderStatus":"New","orderType":"Limit","side":"Buy",{field},"qty":"1","leavesQty":"1"}}],"nextPageCursor":""}}}}"#),
+            );
+            assert_eq!(h.engine.store().order(target).unwrap().price, 110.);
         }
     }
 }

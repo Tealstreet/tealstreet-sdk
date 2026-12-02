@@ -315,13 +315,15 @@ fn a_terminal_frame_before_the_read_back_keeps_the_order_ended() {
 }
 
 #[test]
-fn a_frame_older_than_the_read_back_cannot_move_the_row_back_but_keeps_its_fill() {
+fn a_frame_older_than_the_read_back_cannot_move_the_row_back() {
     let mut h = ready(Variant::Linear);
     h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
     let request = amend(&mut h, "o1", Some(101.0), Some(2.0));
     ack(&mut h, &request, "o1");
-    read_back(&mut h, "o1", &listed("101", "2", "0", 2_000, ""));
-    // Stamped before the edit: its price and size are old, its fill is real.
+    // The read at 2000 already carries the fill made at 1500.
+    read_back(&mut h, "o1", &listed("101", "2", "0.4", 2_000, ""));
+    assert_eq!(shape(&h, "o1"), (101.0, 2.0, 0.4, 1.6));
+    // That fill's own frame, stamped before the edit, arrives late.
     h.message("/v5/private", &row("100", "1", "0.4", 1_500, ""));
     assert_eq!(shape(&h, "o1"), (101.0, 2.0, 0.4, 1.6));
     // A frame stamped at or after the read-back applies.

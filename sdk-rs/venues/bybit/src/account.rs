@@ -172,6 +172,8 @@ pub enum Request {
         session: u32,
         epoch: u32,
     },
+    /// An acknowledged amend's order, read back before its row moves (TEAL-226).
+    AmendReadBack(Box<crate::trading::amend_read_back::ReadBack>),
     /// Executions for one Demo reduce-only limit order whose stream events may never come.
     FillRepair {
         order_id: String,
@@ -188,6 +190,8 @@ pub enum Request {
 /// stop-loss and take-profit, which Bybit keeps on the order itself.
 pub struct Mapped {
     pub orders: Vec<Order>,
+    /// The row's venue `updatedTime` in ms, when it carries one.
+    pub(crate) updated: Option<u64>,
     /// A position TP/SL (`tpslMode` Full or Partial), rather than an
     /// opening trigger. Full stops have zero amount in the store.
     pub position_bound: bool,
@@ -309,6 +313,14 @@ pub struct AccountState {
     /// The wait before reading account info again after it got no answer; 0 when answered.
     info_retry_ms: f64,
     info_retry_timer: Option<TimerId>,
+    /// Each order's last applied frame or census row: the write sequence it
+    /// landed at and its venue `updatedTime`, so a read-back can order itself
+    /// against writes since its amend was sent (TEAL-226).
+    order_writes: HashMap<String, (u64, Option<u64>)>,
+    order_write_seq: u64,
+    /// The read-back `updatedTime` of a proven amend: a resting-order frame
+    /// stamped before it predates the edit and is dropped (TEAL-226).
+    amend_fences: HashMap<String, u64>,
     tick_timer: Option<TimerId>,
     partial_stop_refresh: Option<TimerId>,
     position_version: u32,
@@ -362,6 +374,39 @@ impl Request {
 }
 
 impl AccountState {
+    fn note_order_write(&mut self, id: &str, updated: Option<u64>) {
+        self.order_write_seq += 1;
+        self.order_writes
+            .insert(id.to_owned(), (self.order_write_seq, updated));
+    }
+
+    /// Where the write sequence stands, for a read-back to compare against.
+    pub(crate) fn order_write_mark(&self) -> u64 {
+        self.order_write_seq
+    }
+
+    /// Whether a write since `mark` is not ordered at or before venue time `at`.
+    pub(crate) fn newer_write_since(&self, id: &str, mark: u64, at: Option<u64>) -> bool {
+        match self.order_writes.get(id) {
+            Some(&(seq, updated)) if seq > mark => match (updated, at) {
+                (Some(updated), Some(at)) => updated > at,
+                // Without both times nothing orders the two.
+                _ => true,
+            },
+            _ => false,
+        }
+    }
+
+    /// A proven amend read back at `at`: frames stamped before it are stale, and
+    /// a census or Hyro snapshot read before it is read again.
+    pub(crate) fn note_amend_proven(&mut self, id: &str, at: Option<u64>) {
+        self.revision = self.revision.wrapping_add(1);
+        self.note_order_write(id, at);
+        if let Some(at) = at {
+            self.amend_fences.insert(id.to_owned(), at);
+        }
+    }
+
     fn mark_orders_stale(&mut self) {
         self.orders_stale = true;
         self.orders_stale_unproven = None;
@@ -919,6 +964,9 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
     orders.insert(0, parent);
     Some(Mapped {
         orders,
+        updated: present(&o.updated_time)
+            .and_then(|t| t.parse::<u64>().ok())
+            .filter(|t| *t > 0),
         position_bound,
         trailing_profit: wire_type == "TrailingProfit",
         unpriced_tpsl,
@@ -2576,6 +2624,20 @@ impl BybitLinear {
         if self.stale_terminal_snapshot(&mapped) {
             return;
         }
+        let parent = mapped.orders[0].id.clone();
+        if matches!(status, "New" | "Untriggered" | "PartiallyFilled") {
+            // Stamped before a proven amend's read-back: it predates the edit.
+            if let (Some(&fence), Some(at)) =
+                (self.account.amend_fences.get(&parent), mapped.updated)
+                && at < fence
+            {
+                return;
+            }
+            self.account.note_order_write(&parent, mapped.updated);
+        } else if mapped.terminal {
+            self.account.amend_fences.remove(&parent);
+            self.account.note_order_write(&parent, mapped.updated);
+        }
         self.note_position_bound(&mapped);
         if mapped.terminal {
             let ids = mapped
@@ -2960,6 +3022,16 @@ impl BybitLinear {
             }
         }
         match request {
+            Request::AmendReadBack(read) => {
+                let outcome = match outcome {
+                    Ok(body) => Ok(body),
+                    Err(message) => Err(failed(format!(
+                        "Bybit could not read back amended order {}: {message}",
+                        read.order_id()
+                    ))),
+                };
+                self.on_amend_read_back(cx, &read, outcome);
+            }
             Request::FillRepair {
                 order_id,
                 symbol,
@@ -3335,6 +3407,7 @@ impl BybitLinear {
         let mut bound_new: Vec<(String, String)> = Vec::new();
         let mut trailing_new: Vec<(String, String)> = Vec::new();
         let mut priced: Vec<(String, String)> = Vec::new();
+        let mut census_times = Vec::new();
         let mut orders = Vec::new();
         for mut mapped in join.rows {
             if join
@@ -3360,6 +3433,7 @@ impl BybitLinear {
             if mapped.trailing_profit {
                 trailing_new.push(identity());
             }
+            census_times.push((identity(), mapped.updated));
             orders.extend(mapped.orders);
         }
         // Rows the stream or a command touched after the reads went out are
@@ -3383,6 +3457,7 @@ impl BybitLinear {
                 merged.push((*order).clone());
             }
         }
+        census_times.retain(|((id, _), _)| !fresh.contains_key(id.as_str()));
         for order in cx.store.orders().iter().filter(|o| {
             self.owns_symbol(&o.symbol)
                 && join.rejected.holds(parent_order_id(&o.id))
@@ -3451,6 +3526,19 @@ impl BybitLinear {
             };
             replace(&mut self.account.position_bound, bound_new);
             replace(&mut self.account.trailing_profit, trailing_new);
+            for ((id, symbol), updated) in census_times {
+                if !refused.contains(&symbol) {
+                    self.account.note_order_write(&id, updated);
+                }
+            }
+            // Bookkeeping never outlives its row.
+            let store = &*cx.store;
+            self.account
+                .order_writes
+                .retain(|id, _| store.order(id).is_some());
+            self.account
+                .amend_fences
+                .retain(|id, _| store.order(id).is_some());
             for (id, symbol) in priced {
                 if !refused.contains(&symbol) {
                     self.account.unpriced_tpsl.remove(&id);

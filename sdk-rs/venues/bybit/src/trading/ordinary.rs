@@ -144,6 +144,8 @@ struct Active {
     context: Context,
     leg: Leg,
     local: Option<LocalWrite>,
+    /// An amend's rows as sent, moved only once its read-back confirms it (TEAL-226).
+    read_back: Option<super::amend_read_back::ReadBack>,
     results: Option<Vec<ElementResult>>,
     create_peers: Vec<String>,
 }
@@ -887,10 +889,19 @@ impl BybitLinear {
         let local = self.local_order_lifecycle().then(|| LocalWrite {
             path: leg.planned.path,
             body: leg.planned.body.clone(),
-            before: cx.store.orders().to_vec(),
             socket: self.private.socket,
             snapshot: self.account.orders_snapshot_version,
         });
+        let read_back = matches!(leg.planned.call, Call::Amend)
+            .then(|| {
+                super::amend_read_back::plan(
+                    cx.store,
+                    &leg.planned.body,
+                    self.variant.is_spot(),
+                    self.account.order_write_mark(),
+                )
+            })
+            .flatten();
         match (&entry.hyro, leg.lot) {
             (Some(call), Some(lot)) => self.hyro_leg_sent(cx, id, call, lot, &leg.planned.receipts),
             _ => cx.command_progress(id, leg.planned.receipts.clone()),
@@ -921,6 +932,7 @@ impl BybitLinear {
             context: context.clone(),
             leg,
             local,
+            read_back,
             results: None,
             create_peers,
         });
@@ -2112,6 +2124,7 @@ impl BybitLinear {
                 context,
                 leg,
                 local: None,
+                read_back: None,
                 results: None,
                 create_peers: Vec::new(),
             });
@@ -2995,8 +3008,8 @@ impl BybitLinear {
                 if !Self::accepted(cx, context, vec![target.clone()]) {
                     return Decision::Lost;
                 }
-                if let Some(local) = &active.local {
-                    self.apply_local_write(cx, local, response.body);
+                if let Some(read) = active.read_back.take() {
+                    self.send_amend_read_back(cx, read);
                 }
                 Decision::Next(vec![target])
             }

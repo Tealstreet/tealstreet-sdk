@@ -4,6 +4,7 @@
 //! an open position and trailing stops go through `/v5/position/trading-stop`.
 // Shared with Hyro's adoption (hyro.rs).
 pub(crate) mod acknowledgement;
+pub(crate) mod amend_read_back;
 pub(crate) mod codes;
 #[cfg(test)]
 mod lot_tests;
@@ -36,7 +37,6 @@ const TAKE_PROFIT_SUFFIX: &str = "__take_profit";
 struct LocalWrite {
     path: &'static str,
     body: String,
-    before: Vec<Order>,
     socket: Option<SocketId>,
     snapshot: u32,
 }
@@ -2057,47 +2057,6 @@ impl BybitLinear {
                         if let Some(id) = result.order_id {
                             self.publish_local_create(cx, input, &id);
                         }
-                    }
-                }
-            }
-            "/v5/order/amend" => {
-                let Ok(input) = serde_json::from_str::<LocalOrder>(&local.body) else {
-                    return;
-                };
-                let Some(id) = input.order_id.as_deref() else {
-                    return;
-                };
-                let Some(before) = local.before.iter().find(|o| o.id == id) else {
-                    return;
-                };
-                // A private event wins over a late acknowledgement.
-                if cx.store.order(id) != Some(before) {
-                    return;
-                }
-                let price = input
-                    .price
-                    .or(input.trigger_price)
-                    .and_then(|p| p.parse().ok());
-                let amount = input.qty.and_then(|a| a.parse().ok());
-                cx.store.update_order(id, |o| {
-                    if let Some(price) = price {
-                        o.price = price;
-                    }
-                    if let Some(amount) = amount {
-                        o.amount = amount;
-                        o.remaining = (amount - o.filled).max(0.0);
-                    }
-                    o.last_update = cx.now;
-                });
-                for (suffix, level) in [
-                    (STOP_LOSS_SUFFIX, input.stop_loss),
-                    (TAKE_PROFIT_SUFFIX, input.take_profit),
-                ] {
-                    if let Some(level) = level.and_then(|p| p.parse().ok()) {
-                        cx.store.update_order(&format!("{id}{suffix}"), |o| {
-                            o.price = level;
-                            o.last_update = cx.now;
-                        });
                     }
                 }
             }

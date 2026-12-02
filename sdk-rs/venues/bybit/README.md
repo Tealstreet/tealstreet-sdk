@@ -92,6 +92,31 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   and REST snapshots. A timeout/transport failure is not proof of a rejected
   order; retain the existing identity-based reconciliation before retrying.
 
+## Amend read-back (TEAL-226)
+
+Bybit documents a `/v5/order/amend` ack as accepted, not applied: it says to
+confirm the order status on the websocket. So the ack alone never moves the
+stored row, on any variant. The command still succeeds at the ack; only the row
+waits. Once the ack names its order, the order is read back by id
+(`/v5/order/realtime`, with spot's `orderFilter`). The rows the amend names move
+to the read's own rows only if all of these hold:
+
+- the read shows every requested price, trigger, level and size on a resting order;
+- the stored row is still live and reads the (price, amount) it read when the amend was sent;
+- no frame or census row applied since the send is stamped after the read's `updatedTime`.
+  A write since the send that carries no time, or a read without one, blocks the move too.
+
+A failed, refused or unconfirming read moves nothing and re-reads the orders.
+
+After the move, a resting-order frame stamped before the read's `updatedTime` is
+dropped. The read already carries every fill made before it. Terminal and untimed
+frames always apply. The proof also bumps the order revision, so a census or Hyro
+snapshot read before it is read again.
+
+Demo, HyroTrader and Brazil used to publish the amend from the ack
+(`apply_local_write`). They now take the read-back as well: they have no reliable
+private order stream, so an edit that failed after its ack would never be corrected.
+
 ## Bybit REST write pacing
 
 Ordinary writes share the engine's mutation release domain across commands.
