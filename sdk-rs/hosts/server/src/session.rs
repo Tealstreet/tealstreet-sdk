@@ -617,7 +617,7 @@ impl Session {
                             self.user(),
                             &completed.account_name,
                             &out,
-                            // The verified init's own choice: a later refused init may have rewritten the set.
+                            // The verified init's own choice, not a later init's.
                             probe.init.server_notices_per_device == Some(true),
                         );
                         if let Some(kept) = self.registry.take_notice(
