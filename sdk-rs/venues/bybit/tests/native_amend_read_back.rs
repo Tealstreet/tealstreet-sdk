@@ -535,3 +535,85 @@ fn reconnect(h: &mut Harness) {
     );
     h.message("/v5/private", r#"{"op":"subscribe","success":true}"#);
 }
+
+#[test]
+fn a_delayed_older_frame_cannot_hide_a_newer_one_from_the_read_back() {
+    for newer in [
+        row("100", "1", "0", 3_000, ""),
+        row("100", "1", "0", 0, "").replace(r#","updatedTime":"0""#, ""),
+    ] {
+        let mut h = ready(Variant::Linear);
+        h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+        let request = amend(&mut h, "o1", Some(101.0), None);
+        ack(&mut h, &request, "o1");
+        // An edit made elsewhere after ours put the order back at 100; an older
+        // frame arrives behind it.
+        h.message("/v5/private", &newer);
+        h.message("/v5/private", &row("100", "1", "0", 1_500, ""));
+        read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+        assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.0, 1.0), "{newer}");
+    }
+}
+
+#[test]
+fn a_frame_older_than_the_read_back_still_advances_the_fill() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), Some(2.0));
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("101", "2", "0", 2_000, ""));
+    // Stamped before the read: its price and size are old, its fill only grows.
+    h.message("/v5/private", &row("100", "1", "0.4", 1_500, ""));
+    assert_eq!(shape(&h, "o1"), (101.0, 2.0, 0.4, 1.6));
+    h.message("/v5/private", &row("100", "1", "0.2", 1_600, ""));
+    assert_eq!(shape(&h, "o1"), (101.0, 2.0, 0.4, 1.6));
+}
+
+#[test]
+fn a_frame_older_than_the_read_back_advances_an_inverse_fill_in_both_units() {
+    let inverse = |price: &str, filled: &str, updated: u64| {
+        let leaves = 1000.0 - filled.parse::<f64>().unwrap();
+        format!(
+            r#"{{"category":"inverse","symbol":"BTCUSD","orderId":"inv","orderStatus":"PartiallyFilled","orderType":"Limit","side":"Buy","price":"{price}","qty":"1000","cumExecQty":"{filled}","leavesQty":"{leaves}","updatedTime":"{updated}"}}"#
+        )
+    };
+    let mut h = ready(Variant::Inverse);
+    let push = |h: &mut Harness, row: String| {
+        h.message(
+            "/v5/private",
+            &format!(r#"{{"topic":"order.inverse","data":[{row}]}}"#),
+        );
+    };
+    push(&mut h, inverse("50000", "250", 1_000));
+    let request = amend(&mut h, "inv", Some(40000.0), None);
+    ack(&mut h, &request, "inv");
+    h.respond(
+        "/v5/order/realtime?category=inverse&symbol=BTCUSD&orderId=inv",
+        200,
+        &page(&inverse("40000", "250", 2_000)),
+    );
+    push(&mut h, inverse("50000", "500", 1_500));
+    let row = h.engine.store().order("inv").unwrap();
+    assert_eq!(
+        (row.price, row.amount, row.filled),
+        (40000.0, 1000.0, 500.0)
+    );
+    assert_eq!(row.extra.as_ref().unwrap().remaining_native, Some(500.0));
+    assert_eq!(row.remaining, 0.0125);
+}
+
+#[test]
+fn a_read_back_older_than_an_earlier_proof_neither_moves_the_row_nor_lowers_its_fence() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("101", "1", "0", 3_000, ""));
+    assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.0, 1.0));
+    let request = amend(&mut h, "o1", Some(100.0), None);
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("100", "1", "0", 1_000, ""));
+    assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.0, 1.0));
+    h.message("/v5/private", &row("100", "1", "0", 2_000, ""));
+    assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.0, 1.0));
+}
