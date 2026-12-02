@@ -84,6 +84,7 @@ async fn apply_settings_requires_an_admitted_client_and_records_the_stop_reason(
                 notices: vec![crate::algos::Notice {
                     text: format!("TWAP stopped: {reason}"),
                     algo: None,
+                    code: None,
                 }],
                 ends: vec![],
             });
@@ -117,10 +118,12 @@ async fn apply_settings_requires_an_admitted_client_and_records_the_stop_reason(
                         crate::algos::Notice {
                             text: format!("TWAP stopped: {reason}"),
                             algo: None,
+                            code: None,
                         },
                         crate::algos::Notice {
                             text: "late settings stop from old owner".into(),
                             algo: None,
+                            code: None,
                         },
                     ],
                     ends: vec![],

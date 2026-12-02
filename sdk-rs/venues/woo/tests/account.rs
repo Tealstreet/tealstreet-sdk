@@ -1882,6 +1882,24 @@ fn fractional_socket_open_uses_integer_auth_stamp_and_matching_signature() {
     );
 }
 
+/// TEAL-192: WOO answers `"timestamp":1700000000000.0` with `errorMsg: "timestamp
+/// invalid"` (live, 2026-12-02); the wire must carry a JSON integer. Comparing parsed
+/// `Value`s, as the test above does, can't tell the two apart.
+#[test]
+fn private_auth_sends_the_timestamp_as_a_json_integer() {
+    let (mut e, socket, _, _, _) = start_with_retry_at(MARKETS, 1_699_999_999_970.0);
+    e.drain_actions().for_each(drop);
+    e.handle(1700000000000.875, Event::WsOpened { socket });
+    let auth = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::WsSend { text, .. } if text.contains("timestamp") => Some(text),
+            _ => None,
+        })
+        .expect("auth frame");
+    assert!(auth.contains(r#""timestamp":1700000000000}"#), "{auth}");
+}
+
 #[test]
 fn skipped_summary_repeats_on_text_change_and_rearms_on_clean_positions() {
     let (mut e, _, mut reads, mut timer) = start();
