@@ -1,0 +1,142 @@
+# Derive Rust port (TEAL-229)
+
+Derive (formerly Lyra) **v3** perpetuals. Spot and options are out of scope for
+the paid integration. Follow `VENUE_PORT_BRIEF.md`. The closest templates are
+Paradex (DEX, REST-polled candles, `public.rs` split) and GRVT (EIP-712 secp256k1
+orders, session login). Mainnet, preview and production stay disabled until beta
+admission.
+
+Derive v3 replaced the v2/Lyra API: settlement is a ZK app batching to Ethereum
+L1, there is no Derive L2 or LightAccount wallet, and the owner is an EOA or
+multisig. Use only the v3 docs (`https://docs.derive.xyz/llms-full.txt`). The
+official `derivexyz/derive-rs` SDK is an oracle for tests, never a dependency
+(its `MAINNET_SPOT_VAULT` constant is wrong).
+
+## PR sequence
+
+1. Identity (#4029): `ExchangeName::Derive`, metadata, symbol converter.
+2. Crate, signing primitives, public data, registration, public tape (this plan).
+3. Private read: session login, subaccount, balance, positions, orders, streams.
+4. Trading core: place, cancel, nonce allocator, order pacer, Unknown outcomes.
+5. Amend and trigger orders.
+6. History queries.
+7. Beta admission.
+8. Hosted/DELEGATED signing (mobile).
+9. CLI.
+
+A crate cannot land alone: `harness/ci-selection.mjs` maps every
+`sdk-rs/venues/*` directory to a WASM family, so the crate ships with its family.
+
+## Endpoints
+
+| | Mainnet | Testnet |
+|-|-|-|
+| REST (POST, bare params body) | `https://api.derive.xyz/v3/<method>` | `https://testnet.api.derive.xyz/v3/<method>` |
+| WebSocket (JSON-RPC) | `wss://api.derive.xyz/v3/ws` | `wss://testnet.api.derive.xyz/v3/ws` |
+| Chain id (EIP-712) | 1 | 11155111 (Sepolia) |
+
+REST responses are a JSON-RPC envelope: `{"id": ..., "result": ...}` or
+`{"id": ..., "error": {"code", "message", "data"}}`, even over HTTP. Public reads
+are limited to 5 TPS per IP.
+
+## Signing (`src/sign.rs`, done)
+
+The EIP-712 domain is `Matching` / `1.0` / chain id /
+`0xeB8d770ec18DB98Db922E9D83260A585b9F0DeAD`. Then:
+
+```
+digest = keccak(0x1901 || DS || keccak(TYPEHASH, subaccountId, nonce, module, keccak(data), expiry, owner, signer))
+```
+
+TRADE_MODULE data is seven static words: `abi.encode(asset, subId, limit·1e18,
+amount·1e18, maxFee·1e18, subaccountId, isBid)`. Decimals carry at most twelve
+fractional digits. The wire string is formatted from the signed word. Login is
+EIP-191 over the decimal millisecond timestamp.
+
+## Public data mapping (PR 2)
+
+Both the Rust venue and the test-only TS reference
+(`packages/safe-cex/src/__tests__/reference/derive/`) implement exactly this
+mapping. The replay gate compares them without Derive-specific normalisation.
+
+### Markets: `public/get_all_instruments {instrument_type:"perp", expired:false, page_size:1000}`
+
+- Rows sit under `result.instruments`. Pages are read until `page == result.pagination.num_pages`.
+- Keep only rows with `instrument_type == "perp"` and
+  `instrument_name == base_currency + "-PERP"`. Risk-universe suffixed names
+  (`ETH-PERP-42`) are excluded, so one symbol maps to exactly one instrument.
+- `Market` fields:
+  - `id` = `instrument_name`; `symbol` = `base_currency + quote_currency` (`ETHUSDC`).
+  - `base` = `base_currency`; `quote` = `quote_currency`; `active` = `is_active`.
+  - `precision.amount` = `amount_step`; `precision.price` = `tick_size`.
+  - `limits.amount` = `{min: minimum_amount, max: maximum_amount}`.
+  - `limits.leverage` = `{min: 1, max: perp_details.srm_perp_margin_requirements.max_leverage}`.
+    When that is absent, use `1 / im_perp_req`; when that is also absent, use `1`.
+    There is no `limits.price`.
+  - `contract_size` = 1, `is_perpetual` = true, `is_spot` = false,
+    `is_inverse` = false, `is_expiring` = false.
+  - `taker_fee` = `taker_fee_rate`; `maker_fee` = `maker_fee_rate`.
+- A row with a non-positive or non-finite step, tick or minimum is excluded.
+  Duplicate ids or symbols fail the seed.
+- Each market's signing identity is kept for PR 4: `base_asset_address`,
+  `base_asset_sub_id`, `base_fee`, the fee rates.
+
+### Tickers: seed with `public/get_tickers {instrument_type:"perp"}`, then stream `ticker_slim.<id>.1000`
+
+The seed lives at `result.tickers[<instrument_name>]`; a stream update at
+`params.data.instrument_ticker`. Both use the slim keys:
+
+- `bid` = `b`, `ask` = `a`, `mark` = `M`, `index` = `I`.
+- `last` = `M`. The slim ticker has no last-trade price, and Derive marks are
+  fill-anchored.
+- `percentage` = `stats.p × 100`, because `p` is a fraction.
+- `open_interest` = `stats.oi`; `volume` = `stats.c` (contracts, 24 h);
+  `quote_volume` = `stats.v`.
+- `funding_rate` = `f` (hourly), with 0 when null. `funding_time` = the next
+  top-of-hour, in ms, after `t`.
+- Missing or null numbers keep the previous value. In the seed they start at 0.
+
+### Books: `orderbook.<id>.1.100`
+
+Every message is a full snapshot (`bids` and `asks` as `[price, amount]`
+strings), published about every 100 ms. Replace the whole book on each message.
+Drop a message whose `publish_id` is not greater than the last applied one for
+that instrument. There is no REST seed and no gap recovery; the next snapshot
+heals.
+
+### Candles: REST only. Derive has no candle channel.
+
+- `public/get_tradingview_chart_data {instrument_name, start_timestamp,
+  end_timestamp, period}` takes timestamps in **seconds** and `period` as a
+  decimal string of seconds.
+- Allowed periods are `60 300 900 1800 3600 14400 28800 86400 604800`
+  (1m 5m 15m 30m 1h 4h 8h 1d 1w). Every other interval refuses before any request.
+- A row maps to `{timestamp: timestamp·1000, open: open_price, high: high_price,
+  low: low_price, close: close_price, volume: volume_contracts}`, sorted
+  oldest-first. Buckets without trades are absent and are not synthesised.
+- Live candles poll the same endpoint, as Paradex does.
+
+### Sockets
+
+- One public socket, `SocketChannel::Public`, at the WS URL.
+- Subscribe with `{"method":"subscribe","params":{"channels":[...]},"id":n}`.
+  Notifications arrive as `{"method":"subscription","params":{"channel","data"}}`.
+- The server pings about every 180 s. Answer pings; send the text frame `ping`
+  for liveness, and the server replies `pong`.
+- A connection may hold at most 10,000 channels, and an IP at most 4 connections.
+
+## Attribution
+
+The `referral_code` on every order-writing call is the single crate constant
+`REFERRAL_CODE = 0x79a52a6658c23cF7e7Fe4fE43Ff91c5195Eb86Ca` (Tealstreet's
+Derive-connected wallet; Derive still has to confirm it). There is no builder
+fee (`extra_fee`).
+
+## Limits (PR 4)
+
+- Retail wallets get 1 TPS of matching flow (orders, replace, cancels) with a
+  burst of 5 per 5 s window, per wallet across every connection. Each
+  (wallet, instrument) bucket has 1 token/s and capacity 5.
+- Rejections are `-32000` with `data` = `"Retry after {ms} ms"`.
+- Chase, scaled and TWAP surface the limit to the user instead of queueing for
+  long.
