@@ -694,3 +694,21 @@ fn a_proven_modify_asks_its_census_after_the_proof() {
     drain(&mut e, &mut timers);
     assert_eq!(row(&e).0, 95.0);
 }
+
+/// Claude review on #4024 at e29be08: when every write since planning predates
+/// the tx, the row's filled amount is the one at execution, so a size edit's total
+/// is that plus the size the modify left.
+#[test]
+fn a_fill_before_the_tx_counts_in_a_size_edits_total() {
+    let (mut e, socket, mut timers) = ready_live();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, None, Some(3.0), "0xsize");
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        &order_frame_at("90", "2", "0.5", T0),
+    );
+    assert_eq!(row(&e), (90.0, 2.0, 0.5, 1.5));
+    prove_at(&mut e, &mut timers, &out, "0xsize", T1);
+    assert_eq!(row(&e), (90.0, 3.5, 0.5, 3.0));
+}
