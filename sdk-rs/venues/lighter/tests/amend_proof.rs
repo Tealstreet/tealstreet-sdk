@@ -625,3 +625,23 @@ fn a_tx_time_in_milliseconds_orders_frames_like_one_in_microseconds() {
     );
     assert_eq!(row(&e).0, 97.0);
 }
+
+/// Codex review on #4024 at e29be08: a terminal frame the source guard rejects as
+/// stale must not erase the record of a newer write the proof is checked against.
+#[test]
+fn a_stale_terminal_frame_keeps_the_newer_write_the_proof_checks() {
+    let (mut e, socket, mut timers) = ready_live();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xmodify");
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        &order_frame_at("97", "2", "0", T3),
+    );
+    let canceled =
+        order_frame_at("97", "2", "0", T2).replace(r#""status":"open""#, r#""status":"canceled""#);
+    message(&mut e, socket, NOW + 2.0, &canceled);
+    assert_eq!(row(&e).0, 97.0, "the delayed cancel is stale");
+    prove_at(&mut e, &mut timers, &out, "0xmodify", T1);
+    assert_eq!(row(&e).0, 97.0, "the T3 write is newer than the tx");
+}
