@@ -273,8 +273,6 @@ pub struct OrderRow<'a> {
     pub fill_time: &'a str,
     pub u_time: &'a str,
     pub c_time: &'a str,
-    /// `-1`: an amend OKX accepted has failed after all (TEAL-219).
-    pub amend_result: &'a str,
     pub trade_id: &'a str,
     pub trigger_px: &'a str,
     pub trigger_px_type: &'a str,

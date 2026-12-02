@@ -152,31 +152,6 @@ and an update that moves one across the price removes its old-suffix row. Sized 
 take the same leg deletion, also verified live. Partial-size placements and
 other positions are unaffected.
 
-## Native amend moves the stored row (TEAL-219)
-
-A native in-place edit OKX proves moves the stored row at once, so it shows with
-the private socket down. Proof is an envelope `0` whose one ack has sCode `0` and
-names the edited `ordId` (amend-order) or `algoId` (amend-algos); a foreign or
-missing id, a refusal or an unknown reply moves nothing. amend-order moves a
-limit's price and size; amend-algos moves a conditional/trigger algo's trigger
-and size, and an `oco`/`conditional` leg's trigger, with a size edit also moving
-the sibling leg, which shares the algo's size. A reduce-only `trigger` whose new
-trigger would be filed as the other kind (another row id) is left for its frame.
-Trailing edits are cancel and re-place, and leg joins and deletions are not
-in-place edits; none of them moves a row here. Only a row still reading the
-(price, amount) it read when the edit was planned, and not ended, moves: a frame
-showing an edit made elsewhere before the ack is newer. The store's read cover
-already refuses a census begun before the row moved.
-
-The adapter keeps no per-order `uTime`, and an amend ack carries no comparable
-update time, so stale frames are fenced by value as on BloFin: until a frame
-shows the latest edit, a frame still reading a superseded (price, amount)
-predates the edit. It moves no price or size and only advances fill progress. A
-frame with any other pair, an end, or a census no longer reading as proven clears
-the fence. After an edit back to an earlier pair, a frame showing it may be the
-original one, so it does not clear the fence. A frame whose `amendResult` is `-1`
-(OKX reports an accepted amend that later failed) is never stale.
-
 ## Native write refusal diagnostics
 
 One ACK decoder borrows plain messages and owns escaped messages. Owned text

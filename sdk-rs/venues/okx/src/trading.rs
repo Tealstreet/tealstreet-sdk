@@ -1,6 +1,5 @@
 //! Each command is one Preflight and one streamed serial Plan: ordered,
 //! non-retried writes, each call bounded on its own.
-use crate::account::near;
 use crate::{Okx, Pending, sign, wire};
 use safe_cex_engine::classify::{
     BatchItem, CodeTable, Intent, Key, Native, NativeCode, Released, Row, SatisfiedIntent, Verdict,
@@ -693,31 +692,10 @@ struct TrailingAmend {
 }
 enum Finish {
     Ids,
-    Amend(String, Option<Box<AmendEdit>>),
+    Amend(String),
     Empty,
     Leverage(String, f64),
     Mode(bool),
-}
-
-/// A native in-place edit and the stored rows it moves once OKX proves it (TEAL-219).
-struct AmendEdit {
-    /// The ordId (or algoId) the acknowledgement must name.
-    native: String,
-    algo: bool,
-    rows: Vec<ProvenRow>,
-    /// One ack, sCode `0`, naming `native`.
-    proven: bool,
-}
-/// A stored row as a proven native edit leaves it.
-struct ProvenRow {
-    id: String,
-    /// The (price, amount) it showed when the edit was planned.
-    observed: (f64, f64),
-    price: f64,
-    /// A size edit's native size.
-    amount: Option<f64>,
-    /// A native `trigger` algo: kept only while the new trigger leaves its kind.
-    reclassify: bool,
 }
 
 impl Finish {
@@ -1131,7 +1109,7 @@ impl Okx {
             }
             cx.store.set_order_status(
                 order,
-                if matches!(job.finish, Finish::Amend(..)) {
+                if matches!(job.finish, Finish::Amend(_)) {
                     OrderStatus::Updating
                 } else {
                     OrderStatus::Canceling
@@ -1933,28 +1911,9 @@ impl Okx {
             new_tp_ord_px: None,
             new_tp_trigger_px_type: None,
         };
-        let new_size = amount
-            .filter(|_| o.amount != 0.0)
-            .map(|amount| adjusted(amount, m.precision.amount, false))
-            .transpose()?;
-        a.new_sz = new_size.map(num::format);
-        let proven_row = |id: &str, price: f64, reclassify: bool| {
-            cx.store.order(id).map(|row| ProvenRow {
-                id: row.id.clone(),
-                observed: (row.price, row.amount),
-                price,
-                amount: new_size,
-                reclassify,
-            })
-        };
-        let edit = |algo: bool, rows: Vec<ProvenRow>| {
-            Some(Box::new(AmendEdit {
-                native: native_id(id).to_owned(),
-                algo,
-                rows,
-                proven: false,
-            }))
-        };
+        if let Some(amount) = amount.filter(|_| o.amount != 0.0) {
+            a.new_sz = Some(num::format(adjusted(amount, m.precision.amount, false)?));
+        }
         let mut result = if o.kind == OrderType::Limit {
             a.ord_id = Some(id);
             if let Some(price) = price {
@@ -1963,10 +1922,9 @@ impl Okx {
                 }
                 a.new_px = Some(num::format(price));
             }
-            let rows = proven_row(id, price.unwrap_or(o.price), false);
             job(
                 vec![step("/api/v5/trade/amend-order", &a, 1, false)?],
-                Finish::Amend(id.into(), edit(false, rows.into_iter().collect())),
+                Finish::Amend(id.into()),
             )
         } else if o.kind == OrderType::Conditional
             || self
@@ -1976,8 +1934,11 @@ impl Okx {
                 .is_some_and(|observed| observed.trigger)
         {
             a.algo_id = Some(native_id(id));
-            let trigger = adjusted(price.unwrap_or(o.price), m.precision.price, false)?;
-            a.new_trigger_px = Some(num::format(trigger));
+            a.new_trigger_px = Some(num::format(adjusted(
+                price.unwrap_or(o.price),
+                m.precision.price,
+                false,
+            )?));
             let limit = o
                 .extra
                 .as_ref()
@@ -1989,31 +1950,17 @@ impl Okx {
                 "-1".into()
             });
             a.new_trigger_px_type = Some(trigger_name(o.trigger_type));
-            let rows = proven_row(id, trigger, true);
             job(
                 vec![step("/api/v5/trade/amend-algos", &a, 1, false)?],
-                Finish::Amend(id.into(), edit(true, rows.into_iter().collect())),
+                Finish::Amend(id.into()),
             )
         } else if oco || matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit) {
             a.algo_id = Some(native_id(id));
-            let trigger = adjusted(price.unwrap_or(o.price), m.precision.price, false)?;
-            let price = num::format(trigger);
-            // Both legs share the algo's size; only the edited one takes the trigger.
-            let sibling = format!(
-                "{}{}",
-                native_id(id),
-                if o.kind == OrderType::StopLoss {
-                    "_tp"
-                } else {
-                    "_sl"
-                }
-            );
-            let rows = proven_row(id, trigger, false).into_iter().chain(
-                new_size
-                    .and(cx.store.order(&sibling))
-                    .and_then(|row| proven_row(&sibling, row.price, false)),
-            );
-            let rows = rows.collect();
+            let price = num::format(adjusted(
+                price.unwrap_or(o.price),
+                m.precision.price,
+                false,
+            )?);
             let order_price = o
                 .extra
                 .as_ref()
@@ -2034,7 +1981,7 @@ impl Okx {
             }
             job(
                 vec![step("/api/v5/trade/amend-algos", &a, 1, false)?],
-                Finish::Amend(id.into(), edit(true, rows)),
+                Finish::Amend(id.into()),
             )
         } else {
             if o.kind != OrderType::TrailingStopLoss {
@@ -2305,11 +2252,6 @@ impl Okx {
                 cx.store.set_order_status(&id, status);
             }
         }
-        if let Finish::Amend(_, edit) = &mut job.finish
-            && let Some(edit) = edit.take().filter(|edit| edit.proven)
-        {
-            self.apply_proven_amend(cx, &edit);
-        }
         match &job.finish {
             Finish::Leverage(symbol, leverage) => {
                 *self
@@ -2333,76 +2275,9 @@ impl Okx {
                 self.account_after_settings(cx);
                 Ok("[]".into())
             }
-            Finish::Amend(id, _) => serde_json::to_string(&[id]).map_err(|e| e.to_string()),
+            Finish::Amend(id) => serde_json::to_string(&[id]).map_err(|e| e.to_string()),
             Finish::Ids => serde_json::to_string(&job.ids).map_err(|e| e.to_string()),
             Finish::Empty => Ok("[]".into()),
-        }
-    }
-
-    /// A proven native edit moves its stored rows at once: with the private
-    /// socket down no frame follows, and the next census may be 10 s away (TEAL-219).
-    fn apply_proven_amend(&mut self, cx: &mut Cx<'_, Pending>, edit: &AmendEdit) {
-        let now = cx.now;
-        for row in &edit.rows {
-            let Some(before) = cx.store.order(&row.id).cloned() else {
-                continue;
-            };
-            let amount = row.amount.unwrap_or(before.amount);
-            // A frame that ended the order, or showed an edit made elsewhere, after this
-            // edit was planned is newer than the proof and keeps the row it left.
-            if !matches!(before.status, OrderStatus::Open | OrderStatus::Updating)
-                || !near(before.price, row.observed.0)
-                || !near(before.amount, row.observed.1)
-                || (near(before.price, row.price) && near(before.amount, amount))
-            {
-                continue;
-            }
-            let Some(market) = cx.store.market(&before.symbol) else {
-                continue;
-            };
-            if row.reclassify
-                && let Some(trigger) = before.trigger_type
-                && self.trigger_kind(
-                    cx,
-                    market,
-                    before.side,
-                    before.reduce_only,
-                    row.price,
-                    trigger,
-                ) != before.kind
-            {
-                continue;
-            }
-            let extra = before.extra.clone().unwrap_or_default();
-            let left = match row.amount {
-                None => extra.remaining_native,
-                Some(amount) if before.kind == OrderType::Limit => extra
-                    .filled_in_placement_units
-                    .map(|filled| crate::account::subtract(amount, filled).max(0.0)),
-                Some(amount) => Some(amount),
-            };
-            let remaining =
-                left.map(|left| (left, self.contracts_to_base(cx, market, left, row.price)));
-            cx.store.update_order(&row.id, |order| {
-                order.price = row.price;
-                order.amount = amount;
-                if let Some((left, remaining)) = remaining {
-                    order.remaining = remaining;
-                    order
-                        .extra
-                        .get_or_insert_with(OrderExtra::default)
-                        .remaining_native = Some(left);
-                }
-                order.last_update = now;
-            });
-            self.account
-                .fence_amend(&row.id, (before.price, before.amount), (row.price, amount));
-            if let (Some(observed), Some(order)) = (
-                self.trading.algo_orders.get_mut(&row.id),
-                cx.store.order(&row.id),
-            ) {
-                observed.order = order.clone();
-            }
         }
     }
 
@@ -2885,7 +2760,7 @@ impl Okx {
             }
             cx.store.set_order_status(
                 id,
-                if matches!(next.finish, Finish::Amend(..)) {
+                if matches!(next.finish, Finish::Amend(_)) {
                     OrderStatus::Updating
                 } else {
                     OrderStatus::Canceling
@@ -3371,12 +3246,6 @@ impl Okx {
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
-        // Only one ack naming the edited order proves an in-place amend (TEAL-219).
-        if let Finish::Amend(_, Some(edit)) = &mut job.finish {
-            edit.proven = envelope.code == "0"
-                && matches!(acks.as_slice(), [ack] if ack.s_code == "0"
-                    && (if edit.algo { ack.algo_id } else { ack.ord_id }) == edit.native);
-        }
         job.steps.pop_front();
         if let Some(trailing) = job.trailing.as_mut()
             && trailing.phase == TrailingPhase::Cancel
