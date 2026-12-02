@@ -330,6 +330,8 @@ struct AmendCheck {
     /// A stop (true) or take-profit trigger now set on every source naming `key`,
     /// with the trigger the sources showed when the edit was planned.
     leg: Option<(bool, f64, f64)>,
+    /// `source_writes` when the edit was planned.
+    planned: u64,
 }
 /// A stored row as a proven native edit leaves it.
 struct ProvenRow {
@@ -1744,6 +1746,7 @@ impl Blofin {
                 fields,
                 rows,
                 leg: leg_edit,
+                planned: self.account.source_writes,
             })),
             delay: 0.0,
         };
@@ -1757,16 +1760,24 @@ impl Blofin {
             (!crate::account::near(before, after)).then_some((before, after))
         };
         // An attached leg row sees no frame of its own: its entry's frame moves only the
-        // source, so a source reading neither as planned nor as this edit is newer.
+        // source. A source not reading this edit's trigger is newer than the proof if it
+        // reads otherwise than planned, or was written since (an edit back to it).
         if let Some((sl, observed, trigger)) = check.leg {
             let (key, id) = (check.key.0, check.key.1.as_str());
-            if self.account.sources.values().any(|source| {
+            let account = &self.account;
+            if account.sources.iter().any(|(store_id, source)| {
                 let named = match key {
                     "tpslId" => source.tpsl_id == id,
                     _ => source.order_id == id,
                 };
                 let slot = if sl { source.sl } else { source.tp };
-                named && changed(slot, observed).is_some() && changed(slot, trigger).is_some()
+                let written = account
+                    .source_written
+                    .get(store_id)
+                    .is_some_and(|&seq| seq > check.planned);
+                named
+                    && changed(slot, trigger).is_some()
+                    && (written || changed(slot, observed).is_some())
             }) {
                 return;
             }

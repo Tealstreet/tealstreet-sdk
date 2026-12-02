@@ -52,9 +52,10 @@ unreconciled proven edit is stale. It changes no price, size or source and only
 advances fill progress. A frame showing the edit, or any other pair, clears the
 fence; a census keeps it only while the row still reads as proven. An entry's
 attached leg rows see no frame of their own (the entry's frame moves only its
-source), so a leg edit moves nothing once the source reads neither the trigger it
-read when the edit was planned nor this edit's own: that frame is newer than the
-proof (#4024).
+source), so a leg edit moves nothing once the source reads other than this edit's
+own trigger and either differs from what it read when the edit was planned or
+was written since (an edit away and back): that write is newer than the proof.
+A census since planning counts as a write (#4024).
 
 Trading validation and compensating writes follow the legacy TS adapter.
 Normal split lots and grouped rows do not gain a whole-plan native min/max gate;
