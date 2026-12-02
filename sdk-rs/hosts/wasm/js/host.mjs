@@ -4,6 +4,8 @@ import { bingxWriteShapeFromError } from './bingx-write-shape.mjs';
 export { bingxWriteShapeOf, bingxWriteShapeFromError } from './bingx-write-shape.mjs';
 import { historyDecodeOf } from './history-decode.mjs';
 export { historyDecodeOf } from './history-decode.mjs';
+import { COMMAND_TIMEOUT_STAGES, commandTimeoutEvidenceOf } from './command-timeout-evidence.mjs';
+export { commandTimeoutEvidenceOf, commandTimeoutEvidenceFromError } from './command-timeout-evidence.mjs';
 import { ENGINE_CANCEL_REASON, ManagedHttp, prepareFetch } from './managed-http.mjs';
 import { transportFailureMessage } from './request-failure.mjs';
 export { ENGINE_CANCEL_REASON, HttpPreparationError } from './managed-http.mjs';
@@ -373,12 +375,15 @@ const transientReadKind = (message) =>
   isRequestTimeout(message) ? 'timeout' : isUnansweredTransportFailure(message) ? 'network' : undefined;
 
 export class CommandTimeoutError extends Error {
-  constructor(timeoutMs, command) {
+  constructor(timeoutMs, command, evidence) {
     super(`This action timed out after ${timeoutMs} ms`);
     this.name = 'CommandTimeoutError';
     this.code = 'COMMAND_TIMEOUT';
     this.timeoutMs = timeoutMs;
     interruptedCommand(this, command, true);
+    // Diagnostic only: the outcome above stays as interruptedCommand set it.
+    const timeoutEvidence = commandTimeoutEvidenceOf(evidence);
+    if (timeoutEvidence) this.timeoutEvidence = timeoutEvidence;
   }
 }
 
@@ -657,7 +662,9 @@ export class EngineHost {
     if (reply !== undefined && assertCurrent) this.commandAdmissions.set(reply, assertCurrent);
     const promise = reply === undefined
       ? Promise.resolve()
-      : new Promise((resolve, reject) => this.commands.set(reply, { resolve, reject, identity, onEvent, onStage }));
+      : new Promise((resolve, reject) => this.commands.set(reply, { resolve, reject, identity, onEvent, onStage,
+        // Timed commands only: they already carry stage attribution (TEALSTREET-NEXT-ES4).
+        ...(onStage ? { evidence: { stage: 'accepted', ownedSent: false, unattributedSend: false, socketSend: false } } : {}) }));
     try {
       const startedAt = this.transport.now();
       // Reply commands carry the caller's effective wait; the engine bounds
@@ -677,7 +684,7 @@ export class EngineHost {
           const notify = () => {
             if (this.deferHttpNotification(notify)) return;
             const current = this.commands.get(reply);
-            if (current) this.settleCommand(reply, new CommandTimeoutError(timeoutMs, current.identity), true);
+            if (current) this.settleCommand(reply, new CommandTimeoutError(timeoutMs, current.identity, current.evidence), true);
           };
           const timer = clock.setTimeout(notify, Math.max(0, timeoutMs - (this.transport.now() - startedAt)));
           pending.clearDeadline = () => clock.clearTimeout(timer);
@@ -708,9 +715,27 @@ export class EngineHost {
 
   /** Stamps a timed command's stage; observers cannot change the command. */
   stage(command, name) {
-    const onStage = command === undefined ? undefined : this.commands.get(command)?.onStage;
+    const pending = command === undefined ? undefined : this.commands.get(command);
+    const evidence = pending?.evidence;
+    if (evidence && COMMAND_TIMEOUT_STAGES.indexOf(name) > COMMAND_TIMEOUT_STAGES.indexOf(evidence.stage)) evidence.stage = name;
+    const onStage = pending?.onStage;
     if (!onStage) return;
     try { onStage(name); } catch { /* Timing is diagnostic only. */ }
+  }
+
+  /**
+   * Records a physical send on every pending timed command's timeout evidence:
+   * `cause` (the command that started it, if any) owns an HTTP send; a send no
+   * command started is unattributed. Socket sends carry no attribution at all.
+   */
+  noteSend(kind, cause) {
+    for (const [id, pending] of this.commands) {
+      const evidence = pending.evidence;
+      if (!evidence) continue;
+      if (kind === 'socket') evidence.socketSend = true;
+      else if (id === cause) evidence.ownedSent = true;
+      else if (cause === undefined) evidence.unattributedSend = true;
+    }
   }
 
   /** Records that the running timed command owns `key` (a sign, request or preparation). */
@@ -1587,8 +1612,13 @@ export class EngineHost {
         break;
       }
       case 'wsSend':
-        try { this.sockets.get(action.socket)?.send(action.text); }
-        catch { this.socketFailed(action.socket, 'WebSocket transport send failed'); }
+        try {
+          const socket = this.sockets.get(action.socket);
+          if (socket) {
+            this.noteSend('socket');
+            socket.send(action.text);
+          }
+        } catch { this.socketFailed(action.socket, 'WebSocket transport send failed'); }
         break;
       case 'wsClose':
         this.clearSocketFailure(action.socket);
@@ -1600,7 +1630,9 @@ export class EngineHost {
         this.managedHttp.execute(action);
         break;
       case 'http': {
-        this.stage(this.ownStage(`http:${action.request}`), 'sent');
+        const cause = this.ownStage(`http:${action.request}`);
+        this.stage(cause, 'sent');
+        this.noteSend('http', cause);
         void this.request(action);
         break;
       }

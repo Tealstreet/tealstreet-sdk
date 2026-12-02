@@ -99,7 +99,10 @@ function claimGroup(manager, group) {
             manager.assertCurrent(entry.resource);
             const sendBefore = bounds[i];
             if (!Number.isFinite(rawNow) || !Number.isFinite(sendBefore) || rawNow >= sendBefore) entry.failed = true;
-            else entry.response = observeResponse(entry.resource.bound.dispatch());
+            else {
+              entry.response = observeResponse(entry.resource.bound.dispatch());
+              try { host.noteSend('http', entry.resource.cause); } catch { /* Evidence cannot fail a released send. */ }
+            }
           } catch (error) { entry.failed = true; entry.error = error; }
         }
       }

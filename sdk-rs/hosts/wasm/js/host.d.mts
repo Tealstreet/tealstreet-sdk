@@ -54,6 +54,24 @@ export interface BingxWriteShapeDetail {
 export function bingxWriteShapeOf(value: unknown): BingxWriteShapeDetail | undefined;
 export function bingxWriteShapeFromError(value: unknown): BingxWriteShapeDetail | undefined;
 
+/**
+ * What a timed command had reached when the host's caller deadline fired. Closed
+ * fields only; diagnostic evidence that never changes the outcome. `ownedSent: false`
+ * is not proof that nothing was sent: socket and unattributed sends carry no owner.
+ */
+export interface CommandTimeoutEvidence {
+  /** The furthest stage the command's own work reached. */
+  stage: 'accepted' | 'signed' | 'sent' | 'response';
+  /** An HTTP request the command started reached the transport. */
+  ownedSent: boolean;
+  /** An HTTP request no command started reached the transport while it was pending. */
+  unattributedSend: boolean;
+  /** Any socket frame was sent while it was pending. */
+  socketSend: boolean;
+}
+export function commandTimeoutEvidenceOf(value: unknown): CommandTimeoutEvidence | undefined;
+export function commandTimeoutEvidenceFromError(value: unknown): CommandTimeoutEvidence | undefined;
+
 export const DEFAULT_COMMAND_TIMEOUT_MS: 120000;
 /** Closed caller write names only; never a payload, URL or native endpoint inference. */
 export function writeCommandOf(value: unknown): string | undefined;
@@ -293,9 +311,11 @@ export class ExchangeError extends Error {
 }
 
 export class CommandTimeoutError extends Error {
-  constructor(timeoutMs: number, command?: CommandIdentity);
+  constructor(timeoutMs: number, command?: CommandIdentity, evidence?: CommandTimeoutEvidence);
   readonly code: 'COMMAND_TIMEOUT';
   readonly timeoutMs: number;
+  /** Present for timed commands (those with an `onStage` observer). */
+  readonly timeoutEvidence?: CommandTimeoutEvidence;
   readonly command?: string;
   /** The write can still complete at the venue. Reconcile before retrying. */
   readonly outcome?: 'unknown';

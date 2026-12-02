@@ -182,7 +182,7 @@ export class ManagedHttp {
       }
       this.cancel(token); return;
     }
-    if (action.phase === 'prepare') { this.host.ownStage(`prepare:${token}`); void this.prepare(action); return; }
+    if (action.phase === 'prepare') { void this.prepare(action, this.host.ownStage(`prepare:${token}`)); return; }
     if (action.phase !== 'bind') throw new Error('Invalid managed HTTP phase');
     const resource = this.resources.get(token);
     if (!resource || resource.phase !== 'prepared') return;
@@ -199,13 +199,14 @@ export class ManagedHttp {
     this.claim(token, resource, action.permit, action.packet.request);
   }
 
-  async prepare(action) {
+  /** `cause`: the command whose work emitted this preparation, if any (timeout evidence). */
+  async prepare(action, cause) {
     if (this.groupHandoff) throw new Error('HTTP group handoff cannot be interrupted');
     const { host } = this;
     const token = action.preparation;
     if (this.resources.has(token) || host.disposed
       || !host.invoke(host.engine.httpPreparationPending, token)) return;
-    const resource = { readClass: 'normal', controller: new AbortController(), phase: 'preparing',
+    const resource = { readClass: 'normal', controller: new AbortController(), phase: 'preparing', cause,
       diagnostic: requestFailureFields(action.packet), request: action.packet.request,
       startedAt: host.transport.now(), stageAt: host.transport.now(), preparationStage: 'route_resolve',
       prepareMs: 0, budgetWaitMs: 0, budgetMs: action.packet.timeoutMs,
@@ -281,6 +282,7 @@ export class ManagedHttp {
       this.assertCurrent(resource);
       response = observeResponse(resource.bound.dispatch()); // Synchronous transport API handoff.
       host.stage(host.stageCauses.get(`http:${request}`), 'sent');
+      try { host.noteSend('http', resource.cause); } catch { /* Evidence cannot fail a released send. */ }
     } catch (error) {
       if (resource.phase === 'released' && this.live(token, resource)) {
         const message = transportFailureMessage(error);
