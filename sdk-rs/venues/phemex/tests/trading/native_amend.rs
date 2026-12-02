@@ -329,7 +329,10 @@ fn resting(e: &mut Engine<PhemexPerpetuals>, socket: SocketId) {
 }
 
 fn assert_open_at(e: &Engine<PhemexPerpetuals>, price: f64) {
-    let stored = e.store().order("old").expect("the replaced order stays in the store");
+    let stored = e
+        .store()
+        .order("old")
+        .expect("the replaced order stays in the store");
     assert_eq!(stored.status, OrderStatus::Open);
     assert_eq!(stored.price, price);
 }
@@ -368,7 +371,13 @@ fn a_snapshot_after_a_replace_keeps_the_order() {
     let [replaced_out, readded] = replace_rows("69000", "67900");
     ws_orders(&mut e, socket, vec![replaced_out, readded.clone()]);
     let text = json!({"type":"snapshot","orders_p":[readded]}).to_string();
-    e.handle(1003., Event::WsMessage { socket, text: &text });
+    e.handle(
+        1003.,
+        Event::WsMessage {
+            socket,
+            text: &text,
+        },
+    );
     e.drain_actions().for_each(drop);
     assert_open_at(&e, 67900.);
 }
