@@ -113,7 +113,9 @@ describe('RustEngineExchange command reports', () => {
 describe('RustEngineExchange page-engine transport failures', () => {
   const pageEngine = (message: string) => {
     const engine = {
-      command: (json: string) => JSON.stringify([{ op: 'done', command: JSON.parse(json).command, error: message }]),
+      // The engine's CommandFailed wire shape: legacy text plus an untyped VenueError detail.
+      command: (json: string) =>
+        JSON.stringify([{ op: 'done', command: JSON.parse(json).command, error: message, detail: { message } }]),
     };
     const host = new EngineHost(
       engine as never,

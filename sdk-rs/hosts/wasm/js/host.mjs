@@ -373,6 +373,11 @@ const transientReadKind = (message) =>
   isRequestTimeout(message) ? 'timeout' : isUnansweredTransportFailure(message) ? 'network' : undefined;
 /** Fetch/refresh ops only read; any other op (orders, cancels, settings, algos) keeps its failure unclassified. */
 const isReadCommand = (op) => typeof op === 'string' && /^(?:fetch|refresh)[A-Z]/.test(op) && !writeCommandOf(op);
+/** An unclassified read failure that was never answered gets the worker path's kind (EQV/EQZ); a typed kind stands. */
+const classifyUnansweredRead = (error, op) => {
+  const kind = error.kind === undefined && isReadCommand(op) ? transientReadKind(error.message) : undefined;
+  if (kind) error.kind = kind;
+};
 
 export class CommandTimeoutError extends Error {
   constructor(timeoutMs, command) {
@@ -1713,6 +1718,7 @@ export class EngineHost {
         }
         if (action.error !== undefined && action.detail && typeof action.detail.message === 'string') {
           const error = new ExchangeError(action.detail.message, action.detail);
+          classifyUnansweredRead(error, pending.identity.op);
           commandReceiptSnapshot(error, pending.identity);
           this.settleCommand(action.command, error, true);
         }
@@ -1729,9 +1735,7 @@ export class EngineHost {
               error.failedOrderIndex = details.failedOrderIndex;
             }
           } catch { /* Plain venue errors carry only their message. */ }
-          // Classified like the worker path, so a listed read can be tagged transient (EQV/EQZ).
-          const kind = isReadCommand(pending.identity.op) ? transientReadKind(error.message) : undefined;
-          if (kind) error.kind = kind;
+          classifyUnansweredRead(error, pending.identity.op);
           commandReceiptSnapshot(error, pending.identity);
           this.settleCommand(action.command, error, true);
         }

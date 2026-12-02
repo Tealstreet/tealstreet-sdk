@@ -280,22 +280,31 @@ test('a soft-shape read that failed for another reason keeps its error report, u
 
 // TEALSTREET-NEXT-EQV/EQZ: a page-engine read rejected with the host's closed transport text (a
 // tunnel drop, an engine request deadline) carries the same kind as the worker path, so the SDK
-// can tag it `transient_read_op` and the host sink applies its EGZ policy.
+// can tag it `transient_read_op` and the host sink applies its EGZ policy. The engine sends every
+// failure as `CommandFailed` (error plus `detail`, wasm lib.rs); the message-only shape is older.
+const failure = {
+  wire: (message, detail = {}) => ({ error: message, detail: { message, ...detail } }),
+  legacy: (message) => ({ error: message }),
+};
+
 test('a read rejected because its request was never answered carries its transient kind', async () => {
   const unanswered = [
     ['Request timed out', 'timeout'],
+    ['Request timed out (class=read budget=20000ms elapsed=20000ms)', 'timeout'],
     ...['disconnect', 'direct-fetch', 'timeout'].map((cause) => [`HTTP transport request failed (cause: ${cause})`, 'network']),
   ];
-  for (const op of ['fetchCandles', 'fetchFills', 'refreshMarkets']) {
-    for (const [message, kind] of unanswered) {
-      const r = rig(({ command }) => [done(command, { error: message })]);
-      await assert.rejects(r.host.command({ op }), (error) => {
-        assert.equal(error.message, message);
-        assert.equal(error.kind, kind, `${op}: ${message}`);
-        assert.equal(error.outcome, undefined);
-        assert.equal(error.command, undefined);
-        return true;
-      });
+  for (const [shape, make] of Object.entries(failure)) {
+    for (const op of ['fetchCandles', 'fetchFills', 'refreshMarkets']) {
+      for (const [message, kind] of unanswered) {
+        const r = rig(({ command }) => [done(command, make(message))]);
+        await assert.rejects(r.host.command({ op }), (error) => {
+          assert.equal(error.message, message);
+          assert.equal(error.kind, kind, `${shape} ${op}: ${message}`);
+          assert.equal(error.outcome, undefined);
+          assert.equal(error.command, undefined);
+          return true;
+        });
+      }
     }
   }
 });
@@ -303,26 +312,41 @@ test('a read rejected because its request was never answered carries its transie
 test('a read rejected after an answer, or for another reason, stays unclassified', async () => {
   const answered = [...['response-decode', 'tunnel', 'unknown', 'aborted', 'disposed']
     .map((cause) => `HTTP transport request failed (cause: ${cause})`), 'HTTP 502', 'Request timed out later'];
-  for (const message of answered) {
-    const r = rig(({ command }) => [done(command, { error: message })]);
-    await assert.rejects(r.host.command({ op: 'fetchCandles' }), (error) => {
-      assert.equal(error.kind, undefined, message);
-      return true;
-    });
+  for (const [shape, make] of Object.entries(failure)) {
+    for (const message of answered) {
+      const r = rig(({ command }) => [done(command, make(message))]);
+      await assert.rejects(r.host.command({ op: 'fetchCandles' }), (error) => {
+        assert.equal(error.kind, undefined, `${shape}: ${message}`);
+        return true;
+      });
+    }
   }
+});
+
+test('a read the engine already typed keeps its kind and outcome', async () => {
+  const message = 'HTTP transport request failed (cause: disconnect)';
+  const r = rig(({ command }) => [done(command, failure.wire(message, { kind: 'internal', outcome: 'unknown' }))]);
+  await assert.rejects(r.host.command({ op: 'fetchCandles' }), (error) => {
+    assert.equal(error.kind, 'internal');
+    assert.equal(error.outcome, 'unknown');
+    return true;
+  });
 });
 
 // Orders and cancels keep their reporting: a lost write response is not a transient read.
 test('a write rejected with the same transport text keeps no transient kind', async () => {
   const messages = ['Request timed out', 'HTTP transport request failed (cause: disconnect)'];
-  for (const op of ['placeOrders', 'cancelOrders', 'amendOrder', 'setLeverage', 'nuke', 'chaserStart']) {
-    for (const message of messages) {
-      const r = rig(({ command }) => [done(command, { error: message })]);
-      await assert.rejects(r.host.command({ op }), (error) => {
-        assert.equal(error.message, message);
-        assert.equal(error.kind, undefined, `${op}: ${message}`);
-        return true;
-      });
+  for (const [shape, make] of Object.entries(failure)) {
+    for (const op of ['placeOrders', 'cancelOrders', 'amendOrder', 'setLeverage', 'cancelAccountOrders',
+      'registerCancelChecks', 'nuke', 'chaserStart']) {
+      for (const message of messages) {
+        const r = rig(({ command }) => [done(command, make(message))]);
+        await assert.rejects(r.host.command({ op }), (error) => {
+          assert.equal(error.message, message);
+          assert.equal(error.kind, undefined, `${shape} ${op}: ${message}`);
+          return true;
+        });
+      }
     }
   }
 });
