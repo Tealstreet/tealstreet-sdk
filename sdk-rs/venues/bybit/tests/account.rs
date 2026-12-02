@@ -424,7 +424,12 @@ fn order_and_execution_frames_drive_the_lifecycle_and_report_each_execution() {
         order.extra.as_ref().and_then(|e| e.reject_reason),
         Some(RejectReason::PostOnly)
     );
-    assert!(h.logs.iter().any(|m| m == "EC_PostOnlyWillTakeLiquidity"));
+    // The notice keeps Bybit's code as its prefix and ends with the typed post-only reason.
+    assert!(h.logs.iter().any(|m| *m
+        == format!(
+            "EC_PostOnlyWillTakeLiquidity: {}",
+            safe_cex_engine::error::POST_ONLY_REFUSED
+        )));
 
     // The shared private socket carries other categories; this connection ignores them.
     h.message(

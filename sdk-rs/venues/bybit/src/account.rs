@@ -86,6 +86,8 @@ const EXECUTION_CACHE_LIMIT: usize = 4096;
 const TERMINAL_ORDER_CACHE_LIMIT: usize = 4096;
 /// Reject reasons that are the user's own cancel, not an error.
 const QUIET_REJECT_REASONS: [&str; 2] = ["EC_PerCancelRequest", "EC_NoError"];
+/// The reject reason of a post-only order Bybit cancelled because it would have taken liquidity.
+const POST_ONLY_REJECT_REASON: &str = "EC_PostOnlyWillTakeLiquidity";
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -825,11 +827,11 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
         .then(|| o.price.as_deref().map(float))
         .flatten()
         .filter(|price| price.is_finite() && *price > 0.0);
-    let extra = (inverse || reject == Some("EC_PostOnlyWillTakeLiquidity") || stop_limit.is_some())
+    let extra = (inverse || reject == Some(POST_ONLY_REJECT_REASON) || stop_limit.is_some())
         .then(|| OrderExtra {
             remaining_native: inverse.then_some(remaining),
             remaining_notional: inverse.then_some(remaining),
-            reject_reason: (reject == Some("EC_PostOnlyWillTakeLiquidity"))
+            reject_reason: (reject == Some(POST_ONLY_REJECT_REASON))
                 .then_some(RejectReason::PostOnly),
             conditional_order_price: stop_limit,
             ..OrderExtra::default()
@@ -2587,7 +2589,12 @@ impl BybitLinear {
                     && status != "Filled"
                     && !QUIET_REJECT_REASONS.contains(&reason)
                 {
-                    cx.notice(Level::Error, code::ORDER_REJECTED, reason.to_owned());
+                    if reason == POST_ONLY_REJECT_REASON {
+                        let error = VenueError::post_only_refused(reason, reason);
+                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                    } else {
+                        cx.notice(Level::Error, code::ORDER_REJECTED, reason.to_owned());
+                    }
                 }
                 let final_status = if status == "Filled" {
                     OrderStatus::Closed
