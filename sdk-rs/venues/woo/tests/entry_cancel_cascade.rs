@@ -589,7 +589,9 @@ fn a_lost_entry_read_keeps_the_legs_with_an_unknown_outcome() {
 fn an_unlinked_entry_cancels_as_before() {
     // TEAL-182 review: a row with no client ID at all is now read back for its
     // link (an_entry_never_seen_with_its_client_id_is_read_back_for_its_link).
-    for client in [Some("123"), Some("8000000000004562")] {
+    // TEAL-182 review: a reserved ID that isn't an entry link is read back now
+    // (a_reserved_client_id_that_isnt_an_entry_link_is_read_back).
+    for client in [Some("123")] {
         let mut e = engine();
         e.store_mut().set_orders(vec![entry(client)]);
         let a = cancel(&mut e, &[ENTRY]);
@@ -845,4 +847,25 @@ fn an_unreadable_nested_reply_to_the_algo_cancel_is_not_success() {
         let error = done(&a).unwrap().unwrap_err();
         assert!(error.contains("may still be open"), "{body}: {error}");
     }
+}
+
+#[test]
+fn a_reserved_client_id_that_isnt_an_entry_link_is_read_back() {
+    // Codex review of c36b5fef2: callers can't use the range, so a reserved ID that
+    // isn't a valid entry link proves nothing; the read-back decides.
+    let mut e = engine();
+    e.store_mut()
+        .set_orders(vec![entry(Some("8000000000004562"))]);
+    let a = cancel(&mut e, &[ENTRY]);
+    let r = only(&a, Method::Delete, "/v1/order");
+    let a = answer(&mut e, &r, 200, CANCEL_SENT);
+    let r = only(&a, Method::Get, ENTRY_PATH);
+    let a = answer(
+        &mut e,
+        &r,
+        200,
+        &read_back("CANCELLED", 0.0, "8000000000004562"),
+    );
+    assert!(http(&a).is_empty());
+    assert!(done(&a).unwrap().unwrap_err().contains("may still be open"));
 }
