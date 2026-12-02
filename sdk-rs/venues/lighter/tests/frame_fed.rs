@@ -534,3 +534,42 @@ fn v1_frame_keeps_ordinary_writes_without_inventing_native_stop_provenance() {
         "v1 identity remains loaded: {out:?}"
     );
 }
+
+/// Claude review on #4024 at 3ca6a08: a frame-fed page's rows come from its source,
+/// which records no write against a proven modify, so the page never moves the row
+/// itself; the source streams the edit (TEAL-219).
+#[test]
+fn a_frame_fed_proven_modify_leaves_the_row_to_its_source() {
+    let (mut e, mut timers) = fed();
+    e.handle(
+        NOW,
+        Event::Command(Command::AmendOrder {
+            command: 79,
+            id: "42".into(),
+            price: Some(95.0),
+            amount: None,
+        }),
+    );
+    let sent = seed_nonce(&mut e, &mut timers);
+    let modify = http(&sent)
+        .into_iter()
+        .find(|r| r.url.ends_with("/api/v1/sendTx"))
+        .expect("the modify write");
+    reply(&mut e, &modify, 200, r#"{"code":200,"tx_hash":"0xmodify"}"#);
+    let out = run(&mut e, &mut timers, NOW);
+    let tx = http(&out)
+        .into_iter()
+        .find(|r| r.url.contains("/api/v1/tx?by=hash&value=0xmodify"))
+        .expect("the modify's tx read");
+    // The source streams an edit made elsewhere after the tx.
+    e.store_mut().update_order("42", |o| o.price = 97.0);
+    reply(
+        &mut e,
+        &tx,
+        200,
+        r#"{"code":200,"hash":"0xmodify","status":2,"transaction_time":1796213362254877}"#,
+    );
+    let out = run(&mut e, &mut timers, NOW);
+    assert!(terminal(&out, 79).is_some(), "{out:?}");
+    assert_eq!(e.store().order("42").unwrap().price, 97.0);
+}
