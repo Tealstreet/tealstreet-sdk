@@ -24,6 +24,15 @@ The JS host (`EngineHost.command` option `onStage`) attributes the signatures,
 requests and managed preparations a command starts back to that command. Bound
 HTTP groups are not attributed: they report no `sent`/`response`.
 
+**Timeout evidence.** The same attribution gives a timed command's
+`CommandTimeoutError` a closed `timeoutEvidence` record: the furthest stage, whether
+a request it started (legacy, managed or a bound group member) reached the
+transport, whether an HTTP request no command started did, and whether any socket
+frame went out while it was pending. A bound group member counts as an owned send
+but still reports no `sent`. No URL, body or identifier enters it; `exchangeErrorTags`
+emits `timeout_stage`, `timeout_owned_sent`, `timeout_unattributed_send` and
+`timeout_socket_send`. Untimed commands carry none, and the outcome never changes.
+
 **First-call variance.** The breakdown separates the candidate causes:
 - capability resolution (`placeOrders` awaits `capabilitiesFor`; a mirror's
   first call asks the worker) and worker-bridge wiring land in
