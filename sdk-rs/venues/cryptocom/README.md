@@ -79,22 +79,30 @@ row waits.
 When the ack names the amended `order_id`, the order is read back by id:
 `private/get-order-detail` for a limit, `private/advanced/get-order-detail` for a
 trigger order. An ack naming another order proves nothing about this one; it
-sends no read and asks for a census. The row moves to the read's own row, stamped
-with its `update_time`, only if all of these hold:
+sends no read and owes an order census. A read that rests and shows the requested
+`limit_price` (or `ref_price`) and `quantity` is the newest state there is unless
+the stored row is newer. The row then moves to the read's own row, stamped with
+its `update_time` and keeping the larger fill, even if it changed since planning.
+These move nothing:
 
-- the read rests and shows the requested `limit_price` (or `ref_price`) and `quantity`;
-- the stored row still reads the (price, amount) it read when the amend was planned;
-- the stored row is not newer than the read: its `last_update`, the venue time of
-  the last frame, census row or proof, is at or before the read's.
+- a stored row newer than the read, since the newer write already stands;
+- a stored row at the read's own time showing a different price or size, which
+  owes an order census;
+- a failed, refused, unconfirming or untimed read, which owes an order census.
 
-A failed, refused, unconfirming or untimed read moves nothing and asks for a
-census. So does a confirming read whose row changed since planning to anything
-but what it shows, such as an earlier in-flight edit's proof. A row the stream
-already shows as the read takes the read's time, so older frames stay out.
+An owed census (`orders_owed`) makes the next cycle read the orders, whatever the
+four-cycle rhythm says. One owed after a cycle's order read went out runs another
+cycle.
 
-The existing frame guard does the fencing. A frame older than the stored row's
-`last_update` moves no price or size; it now still advances a larger fill. A read
-keeps a larger fill the store already holds.
+Every frame and census row is ordered by its `update_time` against the stored
+row's `last_update`. One older than the stored row, or at its time showing a
+different price or size, moves no price or size but advances a larger fill; such a
+tie also owes a census. Otherwise the newer row applies and still keeps the larger
+fill. A time more than five minutes ahead of the clock takes the stored row's time
+instead, so one skewed row cannot hold the order off for good.
+
+The private replay tape records the amend's `get-order-detail` answer, so the
+replay exercises the read-back rather than its failure path.
 
 ## Unknown-outcome telemetry
 

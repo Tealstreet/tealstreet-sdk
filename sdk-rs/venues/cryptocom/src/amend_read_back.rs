@@ -1,7 +1,7 @@
 //! TEAL-226: an amend ack is "simply a confirmation of the request", so the stored
 //! row moves once a read of the order by id shows the edit. Rules and their
 //! reasons: the README's "Amend read-back".
-use crate::account::{OrderRow, id, status};
+use crate::account::{OrderRow, differs, id, status, with_larger_fill};
 use crate::sign::Params;
 use crate::wire::RestEnvelope;
 use crate::{Cryptocom, Pending};
@@ -10,15 +10,13 @@ use safe_cex_engine::request_context::RetryPolicy;
 use safe_cex_engine::selected_read::{AdmittedRead, ReadPolicy, ReadRequest, SelectedRead};
 use safe_cex_engine::{Cx, Level, Method, VenueError, log::code, num};
 
-/// An acknowledged amend's read-back: what it asked for, and the row as planned.
+/// An acknowledged amend's read-back: the order and what it asked for.
 #[derive(Clone)]
 pub struct ReadBack {
     id: String,
     advanced: bool,
     price: f64,
     quantity: f64,
-    /// The (price, amount) the stored row showed when the amend was planned.
-    observed: (f64, f64),
 }
 
 pub struct Request {
@@ -30,10 +28,6 @@ fn near(got: f64, want: f64) -> bool {
     (got - want).abs() <= want.abs() * 1e-9 + 1e-12
 }
 
-fn reads(order: &Order, (price, amount): (f64, f64)) -> bool {
-    near(order.price, price) && near(order.amount, amount)
-}
-
 impl ReadBack {
     pub(crate) fn new(order: &Order, advanced: bool, price: f64, quantity: f64) -> Self {
         Self {
@@ -41,7 +35,6 @@ impl ReadBack {
             advanced,
             price,
             quantity,
-            observed: (order.price, order.amount),
         }
     }
 
@@ -83,7 +76,7 @@ impl Cryptocom {
                     code::REQUEST_FAILED,
                     "Crypto.com amend read-back was not admitted",
                 );
-                return self.reconcile(cx);
+                return self.owe_order_census(cx);
             }
         };
         let url = format!("{}/{path}", self.rest);
@@ -121,13 +114,14 @@ impl Cryptocom {
             let _ = cx.finish_http_context(request.context.context());
         }
         cx.notice_error(Level::Warn, code::REQUEST_FAILED, &error);
-        self.reconcile(cx);
+        self.owe_order_census(cx);
     }
 
-    /// A read that confirms the edit moves a row still as planned to the read's own
-    /// row, stamped with its venue time. A failed, refused or unconfirming read moves
-    /// nothing, and nor does one the row changed under since planning; the census
-    /// each asks for corrects it.
+    /// A read that confirms the edit is the newest state there is unless the stored
+    /// row is newer: the row moves to it, stamped with its venue time, keeping the
+    /// larger fill. A failed, refused, unconfirming or untimed read moves nothing, and
+    /// nor does one at the stored row's own time showing something else; each owes
+    /// an order census.
     pub(crate) fn amend_read_back_response(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -141,37 +135,25 @@ impl Cryptocom {
             .and_then(|envelope| envelope.result)
             .and_then(|result| serde_json::from_str::<OrderRow<'_>>(result.get()).ok());
         let Some(row) = row.filter(|row| read.confirms(row)) else {
-            return self.reconcile(cx);
+            return self.owe_order_census(cx);
         };
-        // A read with no venue time cannot be ordered against the stream.
-        let (Some(at), Some(stored)) = (
-            row.update_time.or(row.time_updated),
-            cx.store.order(&read.id).cloned(),
-        ) else {
-            return self.reconcile(cx);
+        let Some(stored) = cx.store.order(&read.id).cloned() else {
+            return self.owe_order_census(cx);
         };
-        // A newer write already stands; older frames cannot move it back.
-        if stored.last_update > at {
-            return;
-        }
         let shown = row.order(cx.now, Some(&stored));
-        if reads(&stored, (shown.price, shown.amount)) {
-            // Already shown: the read's time still holds older frames off.
-            cx.store
-                .update_order(&read.id, |order| order.last_update = at);
+        // A read with no venue time cannot be ordered against the stream; one the
+        // clock decoder had to stamp locally is no better.
+        if row.update_time.or(row.time_updated) != Some(shown.last_update) {
+            return self.owe_order_census(cx);
+        }
+        // A newer write already stands; older frames cannot move it back.
+        if stored.last_update > shown.last_update {
             return;
         }
-        if !(stored.status == OrderStatus::Open && reads(&stored, read.observed)) {
-            // Changed since planning, e.g. by an earlier edit's proof: re-read.
-            return self.reconcile(cx);
+        if stored.last_update == shown.last_update && differs(&stored, &shown) {
+            return self.owe_order_census(cx);
         }
-        // A fill never runs backwards, whatever the read shows.
-        let filled = shown.filled.max(stored.filled);
         self.order_written(&read.id);
-        cx.store.upsert_order(Order {
-            filled,
-            remaining: (shown.amount - filled).max(0.0),
-            ..shown
-        });
+        cx.store.upsert_order(with_larger_fill(shown, &stored));
     }
 }

@@ -349,7 +349,8 @@ fn a_conflicting_census_row_at_the_proofs_own_time_keeps_the_row_and_reads_again
 #[test]
 fn a_venue_time_far_ahead_of_the_clock_never_freezes_the_row() {
     let mut h = ready();
-    h.ws("user.order", &order("90", "1", "0", 86_400_000_000));
+    let ahead = h.now as u64 + 86_400_000;
+    h.ws("user.order", &order("90", "1", "0", ahead));
     h.ws("user.order", &order("93", "1", "0", 2_000));
     assert_eq!(shape(&h, ID).0, 93.0);
 }

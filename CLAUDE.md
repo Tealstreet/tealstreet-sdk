@@ -72,7 +72,8 @@ the band check and the modify-count limit: `sdk-rs/venues/binance/README.md` "Li
 
 A Crypto.com amend ack is only "a confirmation of the request": the stored row moves only once
 `get-order-detail` (or `advanced/get-order-detail`) by the acked id shows the edit, stamped with its
-`update_time`; an ack naming another order asks for a census (TEAL-226). See
+`update_time`. Anything that cannot confirm it owes an order census (`orders_owed`), which survives
+an in-flight cycle (TEAL-226). See
 `sdk-rs/venues/cryptocom/README.md` "Amend read-back".
 
 Hyperliquid amends a passive plain limit with one `batchModify` (TEAL-33). HL cancels
