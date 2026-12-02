@@ -465,7 +465,12 @@ fn ordinary_edit_requires_semantic_status_and_matching_id() {
             200,
             &json!({"result":"success","editStatus":{"orderId":id,"status":status}}).to_string(),
         );
-        assert_eq!(done(&mut e).is_ok(), good);
+        let result = done(&mut e);
+        assert_eq!(result.is_ok(), good, "{result:?}");
+        // TEAL-215: a DELEGATED receipt settles applied only on the amended order's id.
+        if good {
+            assert_eq!(result.unwrap(), r#"["old"]"#);
+        }
     }
 }
 #[test]
