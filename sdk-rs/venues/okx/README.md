@@ -166,33 +166,41 @@ the read's own mapped rows only if all of these hold:
 - the read row rests and shows every requested `px`, `sz`, `triggerPx`,
   `slTriggerPx` or `tpTriggerPx`. A size edit also moves an `oco`'s sibling leg,
   which shares the algo's size;
-- the stored row still reads the (price, amount) it read when the edit was planned;
+- the stored row is still resting;
 - the read is not older than anything the order has taken: the newest `uTime` any
-  frame, census row or earlier proof wrote is at or before the read's. An untimed
-  write since planning, or a read with no time after a write, blocks the move and
-  asks for a census.
+  frame, census row or earlier proof wrote is at or before the read's.
 
-A failed, refused or unconfirming read moves nothing and asks for a census. So does
-a confirming read whose row changed since planning to anything but what it shows,
-such as an earlier in-flight edit's proof, or one filed under another row id (a
-reduce-only `trigger` whose new trigger flips it between stop-loss and take-profit).
-A row already showing the read, or a newer write, needs no census. A frame-fed
-engine sends no read-back; its rows come from its data source.
+Such a timed read is the newest state there is, so it applies even if the row
+changed since planning, for example through an earlier in-flight edit's proof.
+Only an untimed read also needs the row to read the (price, amount) it read when
+the edit was planned.
 
-Every frame, census row and proof records the newest `uTime` the order has
-taken. A resting-order frame stamped before it moves no price or size, whether a
-proof or another frame set it. It only advances a larger fill and leaves
-`last_update` alone. A resting census row stamped before it keeps the stored rows.
-A terminal frame, an untimed one, and a frame whose `amendResult` is `-1` (an
-accepted amend that then failed) always apply.
+These cases move nothing and ask for a census:
 
-A confirming read keeps a larger fill the store already holds, and records its
-time even when the row already showed it. A read older than a recorded write moves
-nothing and needs no census, since the newer write already stands. The proof
-records a new order version, so a census issued before it keeps the proven row.
+- a failed, refused or unconfirming read;
+- a read an untimed write since planning leaves unordered;
+- a read at a write's own time that shows something else;
+- a read that files the row under another id (a reduce-only `trigger` whose new
+  trigger flips it between stop-loss and take-profit).
+
+A read older than a recorded write moves nothing and needs no census, since the
+newer write already stands. A confirming read keeps each row's larger fill, as
+stored or as read, even when the row already showed it, and records its time.
+A frame-fed engine sends no read-back; its rows come from its data source.
+
+Every frame, census row and proof records the newest `uTime` the order has taken.
+A time more than five minutes ahead of the clock counts as untimed, so one skewed
+row cannot hold the order off for good. A resting frame stamped before that newest
+time moves no price or size. It only advances a larger fill and leaves
+`last_update` alone. A resting census row stamped before it keeps the stored rows
+but advances their fill the same way. Any of these stamped at that time but showing
+a different price or size is treated the same, and also asks for a census. A
+terminal frame, an untimed one, and a frame whose `amendResult` is `-1` (an
+accepted amend that then failed) always apply. The proof records a new order
+version, so a census issued before it keeps the proven row.
 
 Trailing edits (cancel and re-place) and leg joins and deletions through
-`amend-algos` (a cancel or placement, not an edit) take no read-back here.
+`amend-algos` (a cancel or placement, not an edit) take no read-back here (TEAL-231).
 
 ## Native write refusal diagnostics
 

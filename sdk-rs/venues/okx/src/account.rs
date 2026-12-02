@@ -350,6 +350,8 @@ pub(crate) enum ReadOrder {
     Older,
     /// A write since planning carries no time to order it by.
     Unordered,
+    /// A write already stands at the read's own time.
+    Tie,
 }
 /// One order's writes: the sequence of the last, the sequence of the last
 /// untimed one, and the newest venue time any of them carried.
@@ -374,12 +376,9 @@ impl AccountState {
     pub(crate) fn amend_mark(&self) -> u64 {
         self.order_write_seq
     }
-    /// Whether the order has taken a write stamped after venue time `at`.
-    pub(crate) fn written_after(&self, id: &str, at: u64) -> bool {
-        self.order_writes
-            .get(id)
-            .and_then(|writes| writes.newest)
-            .is_some_and(|newest| newest > at)
+    /// The newest venue time any write to the order carried.
+    pub(crate) fn newest_write(&self, id: &str) -> Option<u64> {
+        self.order_writes.get(id).and_then(|writes| writes.newest)
     }
     /// How a read at venue time `at` stands against what the order has taken
     /// since `mark` (earlier proofs included).
@@ -390,6 +389,7 @@ impl AccountState {
         match at {
             Some(at) if writes.newest.is_some_and(|newest| newest > at) => ReadOrder::Older,
             Some(_) if writes.untimed > mark => ReadOrder::Unordered,
+            Some(at) if writes.newest == Some(at) => ReadOrder::Tie,
             None if writes.last > mark => ReadOrder::Unordered,
             _ => ReadOrder::Current,
         }
@@ -1037,7 +1037,7 @@ impl Okx {
                             "trigger" | "conditional" | "oco" | "move_order_stop"
                         );
                         let native = if algo { o.algo_id } else { o.ord_id };
-                        let at = crate::amend_read_back::venue_ms(o.u_time);
+                        let at = crate::amend_read_back::venue_ms(o.u_time, cx.now);
                         metadata.times.push((native.into(), at));
                     }
                     for order in orders {
@@ -1454,17 +1454,33 @@ impl Okx {
                         })
                         .cloned(),
                 );
-                // A resting row stamped before a write its order already took keeps
-                // the stored rows (TEAL-226).
+                // A resting row stamped before a write its order already took, or at
+                // that write's time showing something else, keeps the stored rows and
+                // only advances their fill; a conflicting tie is read again (TEAL-226).
+                let native = crate::trading::native_id;
+                let mut tie = false;
                 let stale: HashSet<&str> = times
                     .iter()
-                    .filter(|(native, at)| {
-                        at.is_some_and(|at| self.account.written_after(native, at))
+                    .filter(|(id, at)| {
+                        let (Some(at), Some(newest)) = (*at, self.account.newest_write(id))
+                        else {
+                            return false;
+                        };
+                        let shown: Vec<Order> =
+                            rows.iter().filter(|o| native(&o.id) == id).cloned().collect();
+                        let conflict = at == newest
+                            && crate::amend_read_back::conflicts(cx.store, &shown);
+                        tie |= conflict;
+                        at < newest || conflict
                     })
-                    .map(|(native, _)| native.as_str())
+                    .map(|(id, _)| id.as_str())
+                    .collect();
+                let stale_fills: Vec<Order> = rows
+                    .iter()
+                    .filter(|o| stale.contains(native(&o.id)))
+                    .cloned()
                     .collect();
                 if !stale.is_empty() {
-                    let native = crate::trading::native_id;
                     rows.retain(|o| !stale.contains(native(&o.id)));
                     let kept: Vec<Order> = cx
                         .store
@@ -1533,6 +1549,10 @@ impl Okx {
                     if !stale.contains(native.as_str()) {
                         self.account.note_order_write(native, *at);
                     }
+                }
+                self.advance_fill(cx, &stale_fills);
+                if tie {
+                    self.census(cx);
                 }
                 unproven.extend(refused.iter().cloned());
                 cx.orders_reconciled_except(&unproven, epoch);
@@ -2484,18 +2504,28 @@ impl Okx {
                     {
                         return;
                     }
-                    let updated = crate::amend_read_back::venue_ms(row.u_time);
+                    let updated = crate::amend_read_back::venue_ms(row.u_time, cx.now);
                     // Stamped before something the order already took (a frame, census
-                    // row or proven amend): it moves no price or size, and only its
-                    // fill, which never runs backwards, is taken. A frame reporting a
-                    // failed amend is never stale (TEAL-226).
+                    // row or proven amend), or at its time showing something else: it
+                    // moves no price or size, and only its fill, which never runs
+                    // backwards, is taken. A conflicting tie is read again. A frame
+                    // reporting a failed amend is never stale (TEAL-226).
                     if !terminal
                         && !triggered
                         && row.amend_result != "-1"
-                        && updated.is_some_and(|at| self.account.written_after(native_id, at))
+                        && let (Some(at), Some(newest)) =
+                            (updated, self.account.newest_write(native_id))
+                        && at <= newest
                     {
                         let orders = self.orders(cx, &row);
-                        return self.advance_fill(cx, &orders);
+                        let tie = at == newest;
+                        if !tie || crate::amend_read_back::conflicts(cx.store, &orders) {
+                            self.advance_fill(cx, &orders);
+                            if tie {
+                                self.census(cx);
+                            }
+                            return;
+                        }
                     }
                     self.account.note_order_write(native_id, updated);
                     self.account.revision += 1;

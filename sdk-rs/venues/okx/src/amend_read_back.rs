@@ -40,8 +40,24 @@ fn field<'a>(row: &OrderRow<'a>, name: &str) -> &'a str {
     }
 }
 
-pub(crate) fn venue_ms(raw: &str) -> Option<u64> {
-    raw.parse::<u64>().ok().filter(|ms| *ms > 0)
+/// How far a venue time may run ahead of the clock and still order writes.
+const MAX_VENUE_TIME_AHEAD_MS: f64 = 300_000.0;
+
+/// A row's venue time. One far ahead of the clock would hold every later write
+/// off for good, so it counts as untimed.
+pub(crate) fn venue_ms(raw: &str, now: f64) -> Option<u64> {
+    raw.parse::<u64>()
+        .ok()
+        .filter(|ms| *ms > 0 && (*ms as f64) <= now + MAX_VENUE_TIME_AHEAD_MS)
+}
+
+/// Whether `orders` differ in price or size from the stored rows.
+pub(crate) fn conflicts(store: &safe_cex_engine::Store, orders: &[Order]) -> bool {
+    orders.iter().any(|order| {
+        store
+            .order(&order.id)
+            .is_none_or(|stored| !reads(stored, (order.price, order.amount)))
+    })
 }
 
 impl ReadBack {
@@ -118,15 +134,32 @@ impl Okx {
         let Some(row) = read.confirming(&rows) else {
             return self.census(cx);
         };
-        let at = venue_ms(row.u_time);
+        let at = venue_ms(row.u_time, cx.now);
+        let mapped = self.orders(cx, row);
         match self.account.read_order(&read.native, read.mark, at) {
             // A newer write already stands; older frames cannot move it back.
             ReadOrder::Older => return,
             // Nothing orders the read against an untimed write: re-read.
             ReadOrder::Unordered => return self.census(cx),
-            ReadOrder::Current => {}
+            // A write at the read's own time showing something else: re-read.
+            ReadOrder::Tie if conflicts(cx.store, &mapped) => return self.census(cx),
+            ReadOrder::Tie | ReadOrder::Current => {}
         }
-        let mapped = self.orders(cx, row);
+        // Ordered after every write the order took, a timed read is the newest state
+        // there is; only an untimed one needs the row as planned (CodeRabbit on #4026).
+        let ordered = at.is_some();
+        // A fill never runs backwards: each row's larger fill, as stored or as read.
+        let fills: Vec<Order> = mapped
+            .iter()
+            .filter_map(|shown| {
+                let stored = cx.store.order(&shown.id)?;
+                Some(if stored.filled > shown.filled {
+                    stored.clone()
+                } else {
+                    shown.clone()
+                })
+            })
+            .collect();
         let (mut moved, mut behind) = (Vec::new(), false);
         for (id, observed) in &read.rows {
             let Some(shown) = mapped.iter().find(|order| order.id == *id) else {
@@ -138,12 +171,12 @@ impl Okx {
             if stored.is_some_and(|order| reads(order, (shown.price, shown.amount))) {
                 continue;
             }
-            let as_planned = stored.is_some_and(|order| {
+            let movable = stored.is_some_and(|order| {
                 matches!(order.status, OrderStatus::Open | OrderStatus::Updating)
-                    && reads(order, *observed)
+                    && (ordered || reads(order, *observed))
             });
-            // Changed since planning, e.g. by an earlier edit's proof: re-read.
-            if !as_planned {
+            // Untimed and changed since planning, or no longer resting: re-read.
+            if !movable {
                 behind = true;
                 continue;
             }
@@ -152,18 +185,6 @@ impl Okx {
                 ..shown.clone()
             });
         }
-        // A fill never runs backwards, whatever the read shows.
-        let fills: Vec<Order> = moved
-            .iter()
-            .filter_map(|order| {
-                let stored = cx.store.order(&order.id)?;
-                (stored.filled > order.filled).then(|| Order {
-                    filled: stored.filled,
-                    extra: stored.extra.clone(),
-                    ..order.clone()
-                })
-            })
-            .collect();
         // Moved or already shown, the read's time joins the order's writes.
         self.apply_amend_rows(cx, row, &read.native, at, moved);
         self.advance_fill(cx, &fills);
