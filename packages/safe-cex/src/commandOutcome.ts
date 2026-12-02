@@ -1,7 +1,22 @@
-import type { BingxWriteShapeDetail, BuilderAuthorizationDetail, HistoryDecodeDetail, OrderIdentityReceipt, VenueErrorDetail } from '@tealstreet/safe-cex-wasm/host';
+import type {
+  BingxWriteShapeDetail,
+  BuilderAuthorizationDetail,
+  CommandTimeoutEvidence,
+  HistoryDecodeDetail,
+  OrderIdentityReceipt,
+  VenueErrorDetail,
+} from '@tealstreet/safe-cex-wasm/host';
 import type { ErrorCategory } from './health/errorPatterns';
 
-import { bingxWriteShapeFromError, builderAuthorizationOf, historyDecodeOf, writeCommandOf, writePlanElementsOf } from '@tealstreet/safe-cex-wasm/host';
+import {
+  bingxWriteShapeFromError,
+  builderAuthorizationOf,
+  commandTimeoutEvidenceFromError,
+  commandTimeoutEvidenceOf,
+  historyDecodeOf,
+  writeCommandOf,
+  writePlanElementsOf,
+} from '@tealstreet/safe-cex-wasm/host';
 
 // Frozen errors must retain their identity and command outcome. Weak membership
 // carries only reporting state and cannot keep completed operations alive.
@@ -81,6 +96,8 @@ export type SerializedCommandError = {
   causeCode?: string;
   historyDecode?: HistoryDecodeDetail;
   bingxWriteShape?: BingxWriteShapeDetail;
+  /** What a timed command had reached at its host deadline; diagnostic only (ES4). */
+  timeoutEvidence?: CommandTimeoutEvidence;
   venueCode?: string;
   venueMessage?: string;
   retryAfterMs?: number;
@@ -114,6 +131,8 @@ export const serializeCommandError = (value: unknown): SerializedCommandError =>
   if (historyDecode) result.historyDecode = historyDecode;
   const bingxWriteShape = bingxWriteShapeFromError(source);
   if (bingxWriteShape) result.bingxWriteShape = bingxWriteShape;
+  const timeoutEvidence = commandTimeoutEvidenceFromError(source);
+  if (timeoutEvidence) result.timeoutEvidence = timeoutEvidence;
   const elements = writePlanElementsOf(source.elements);
   if (elements) result.elements = elements;
   const errorReported = isErrorReported(value) ? true : source.errorReported;
@@ -201,7 +220,14 @@ export const exchangeErrorCategory = (value: unknown): ErrorCategory | undefined
 };
 
 /** The classified fields of an engine error, for the `'error'` event payload. */
-export type ClassifiedError = { kind?: ExchangeErrorKind; outcome?: CommandOutcome; venueCode?: string; command?: string; bingxWriteShape?: BingxWriteShapeDetail };
+export type ClassifiedError = {
+  kind?: ExchangeErrorKind;
+  outcome?: CommandOutcome;
+  venueCode?: string;
+  command?: string;
+  bingxWriteShape?: BingxWriteShapeDetail;
+  timeoutEvidence?: CommandTimeoutEvidence;
+};
 
 /** Only the closed-set classification of `value`; undefined when it carries none. */
 export const classifiedError = (value: unknown): ClassifiedError | undefined => {
@@ -215,6 +241,8 @@ export const classifiedError = (value: unknown): ClassifiedError | undefined => 
   if (typeof venueCode === 'string' && venueCode) result.venueCode = venueCode;
   const bingxWriteShape = bingxWriteShapeFromError(value);
   if (bingxWriteShape) result.bingxWriteShape = bingxWriteShape;
+  const timeoutEvidence = commandTimeoutEvidenceFromError(value);
+  if (timeoutEvidence) result.timeoutEvidence = timeoutEvidence;
   return Object.keys(result).length ? result : undefined;
 };
 
@@ -315,6 +343,14 @@ export const exchangeErrorTags = (value: unknown): Record<string, string> => {
     tags.bingx_symbol_format = shape.symbolFormat;
     tags.bingx_replacement = shape.replacement;
     tags.bingx_unconfirmed = shape.unconfirmed;
+  }
+  // A classified record has dropped its code; the record itself is closed either way.
+  const timeout = commandTimeoutEvidenceOf((value as { timeoutEvidence?: unknown }).timeoutEvidence);
+  if (timeout) {
+    tags.timeout_stage = timeout.stage;
+    tags.timeout_owned_sent = String(timeout.ownedSent);
+    tags.timeout_unattributed_send = String(timeout.unattributedSend);
+    tags.timeout_socket_send = String(timeout.socketSend);
   }
   const { causeCode, historyDecode } = historyErrorDiagnostics(value);
   if (causeCode) tags.cause_code = causeCode;
