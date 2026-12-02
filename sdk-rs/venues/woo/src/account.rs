@@ -187,6 +187,8 @@ struct OrdersJoin {
 pub struct Account {
     /// An algo STOP was skipped because no price existed to classify it.
     stop_awaiting_price: bool,
+    /// An auth refusal no closed reason covers was reported this session (TEAL-192).
+    pub(super) unclassified_auth_reported: bool,
     pub(super) connection: Connection,
     started: bool,
     ready: bool,

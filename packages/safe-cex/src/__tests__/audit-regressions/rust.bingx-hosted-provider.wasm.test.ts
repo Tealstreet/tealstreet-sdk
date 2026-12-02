@@ -16,8 +16,10 @@ const STAMP = 1_700_000_000_000;
 const KEY = 'bingx-api-key';
 const MATERIAL = 'bingx-test-secret';
 const LISTEN_KEY = '/openApi/user/auth/userDataStream';
+// BingX order rows carry their client ID; the cancel cascade fails closed without one.
 const OPEN = {
   orderId: '777',
+  clientOrderId: 'caller_bingx-00',
   symbol: 'BTC-USDT',
   side: 'BUY',
   positionSide: 'BOTH',
