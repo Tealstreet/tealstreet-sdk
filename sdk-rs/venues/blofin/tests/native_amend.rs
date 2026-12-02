@@ -927,3 +927,52 @@ fn a_census_from_before_the_amend_cannot_move_it_back() {
     answer_census(&mut h, "63000");
     assert_eq!(stored(&h, "12").price, 63000.0, "a later census commits");
 }
+
+/// An edit made elsewhere reaches the socket after the read-back was taken but
+/// before its answer is handled: the venue's newer row wins over the proof.
+#[test]
+fn a_frame_newer_than_the_read_back_is_not_overwritten() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    let read = h.take("order-detail");
+    h.ws(&limit_frame("62000", "0", "live"));
+    h.respond(
+        read,
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live"}}"#,
+    );
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert_eq!(stored(&h, "12").price, 62000.0, "the newer frame stands");
+    h.ws(&limit_frame("62000", "0", "live"));
+    assert_eq!(stored(&h, "12").price, 62000.0, "its repeat is not stale");
+}
+
+/// The same for a leg's trigger on the sources the next edit reads back against.
+#[test]
+fn a_tpsl_frame_newer_than_the_read_back_keeps_its_stop() {
+    let mut h = Harness::new();
+    bracket(&mut h);
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","msg":"success","data":{"tpslId":"500","code":"0","msg":null}}"#,
+    );
+    let read = h.take("orders-tpsl-pending");
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"57000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"}]}"#);
+    h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":"65000","slTriggerPrice":"56000","size":"4","state":"live"}]}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert_eq!(stored(&h, "500__stop_loss").price, 57000.0);
+    // The take-profit edit must expect the stop the venue last showed.
+    h.actions.clear();
+    amend(&mut h, OrderType::TakeProfit, Some(66000.0), None);
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","msg":"success","data":{"tpslId":"500","code":"0","msg":null}}"#,
+    );
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":"66000","slTriggerPrice":"57000","size":"4","state":"live"}]}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+}
