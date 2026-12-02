@@ -580,3 +580,33 @@ fn a_caller_id_shaped_as_a_split_lot_is_refused() {
     assert!(!calls(&out));
     assert!(failed(&out).is_some_and(|m| m.contains("client order ID")));
 }
+
+/// A lot this command cancels but whose row never carried its client ID is read as a
+/// sibling; a `live` reply there is its cancel still landing, not a live lot, so the
+/// legs are named instead of kept silently (review of #4007).
+#[test]
+fn a_cancelled_lot_read_live_as_a_sibling_names_the_legs() {
+    let mut e = split('X');
+    e.store_mut()
+        .upsert_order(order("3", OrderType::Limit, None, 0.));
+    let out = cancel(&mut e, &["1", "2", "3"]);
+    let mut out = ok_cancel(&mut e, &out, 6.);
+    let mut sibling_seen = false;
+    for _ in 0..8 {
+        if !calls(&out) {
+            break;
+        }
+        let url = request(&out).url.clone();
+        out = if url.contains("clOrdId=") {
+            sibling_seen = true;
+            sibling_read(&mut e, &out, '3', &sibling('3', "live", "0"))
+        } else {
+            let ord_id = url.rsplit("ordId=").next().unwrap().to_owned();
+            let index = ord_id.chars().next().unwrap();
+            entry_read(&mut e, &out, &ord_id, index, "canceled", "0")
+        };
+    }
+    assert!(sibling_seen, "lot 3 is read as a sibling by its client ID");
+    let message = failed(&out).expect("the legs are named, not kept silently");
+    assert!(message.contains("may still be open"), "{message}");
+}

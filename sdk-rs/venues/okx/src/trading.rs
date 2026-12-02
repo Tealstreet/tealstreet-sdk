@@ -2458,8 +2458,14 @@ impl Okx {
                     if filled > 0.0 {
                         return Ok(false);
                     }
+                    // A lot this command cancels is confirmed only once it reads
+                    // cancelled; `live` there is its cancel still landing.
+                    let cancelling = job.cascade.iter().any(|c| c.entry == row.ord_id);
                     match row.state {
                         "canceled" | "mmp_canceled" => Ok(true),
+                        "live" if cancelling => {
+                            Err("it still reads live after its cancel".to_owned())
+                        }
                         "live" => Ok(false),
                         state => Err(format!("its state is {state:?}")),
                     }
