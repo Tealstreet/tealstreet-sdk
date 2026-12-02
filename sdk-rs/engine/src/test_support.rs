@@ -693,12 +693,26 @@ pub mod error_corpus {
             assert_eq!(fixture.expect.path, Pinned::Write);
         }
 
-        fn corpus(name: &str) -> std::path::PathBuf {
+        /// Removes its directory on drop, so a `should_panic` case cleans up too.
+        struct Corpus(std::path::PathBuf);
+        impl std::ops::Deref for Corpus {
+            type Target = Path;
+            fn deref(&self) -> &Path {
+                &self.0
+            }
+        }
+        impl Drop for Corpus {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn corpus(name: &str) -> Corpus {
             let dir =
                 std::env::temp_dir().join(format!("error-corpus-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            dir
+            Corpus(dir)
         }
 
         #[test]
@@ -710,7 +724,7 @@ pub mod error_corpus {
             std::fs::write(dir.join("README.md"), "notes").unwrap();
             let names: Vec<_> = load(&dir).into_iter().map(|(name, _)| name).collect();
             assert_eq!(names, ["a-first", "b-second"]);
-            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::remove_dir_all(&*dir).unwrap();
         }
 
         #[test]
