@@ -39,6 +39,15 @@ An in-place edit whose read-back matches completes with the edited order's id, w
 it keeps; a DELEGATED receipt settles an ID-less ordinary amend as Unknown (TEAL-215,
 live 2026-12-02). An accepted edit that does not read back reports no id.
 
+A proven edit (ack plus matching read-back) moves the stored row at once: price
+or trigger, a size edit's amount, and the tp/sl trigger on every source naming
+the edited tpsl order or entry, which the next edit's read-back compares against
+(TEAL-216). With the private socket down no frame follows and no census runs, so
+nothing else would. BloFin frames carry no edit sequence: until a frame shows the
+edit, a frame still reading every edited value as it was before is stale and
+dropped whole, rows and sources. A frame showing the edit, or any other value,
+clears the fence; a census keeps it only while the row still reads as proven.
+
 Trading validation and compensating writes follow the legacy TS adapter.
 Normal split lots and grouped rows do not gain a whole-plan native min/max gate;
 legacy partial-placement cases remain known issues. Existing zero-size and

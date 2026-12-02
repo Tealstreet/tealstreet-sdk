@@ -538,7 +538,10 @@ fn a_proven_limit_amend_moves_the_stored_row_with_the_socket_down() {
         "amend-order",
         r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
     );
-    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live"}}"#);
+    h.reply(
+        "order-detail",
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live"}}"#,
+    );
     assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
     let row = stored(&h, "12");
     assert_eq!(row.price, 61000.0);
@@ -575,7 +578,10 @@ fn a_stale_frame_never_moves_a_proven_amend_back() {
         "amend-order",
         r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
     );
-    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live"}}"#);
+    h.reply(
+        "order-detail",
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live"}}"#,
+    );
     assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
     let frame = |price: &str, filled: &str, state: &str| {
         format!(
@@ -589,7 +595,11 @@ fn a_stale_frame_never_moves_a_proven_amend_back() {
     assert_eq!(row.price, 61000.0);
     assert!((row.filled - 0.002).abs() < 1e-12, "{}", row.filled);
     h.ws(&frame("61000", "2", "partially_filled"));
-    assert_eq!(stored(&h, "12").price, 61000.0, "a repeated frame is idempotent");
+    assert_eq!(
+        stored(&h, "12").price,
+        61000.0,
+        "a repeated frame is idempotent"
+    );
     h.ws(&frame("60000", "2", "partially_filled"));
     assert_eq!(
         stored(&h, "12").price,
@@ -631,8 +641,16 @@ fn a_proven_tpsl_edit_moves_its_legs_and_the_next_edit_reads_back_against_it() {
     assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
     for kind in [OrderType::StopLoss, OrderType::TakeProfit] {
         let row = leg(&h, kind);
-        assert!((row.amount - 0.003).abs() < 1e-12, "{kind:?} {}", row.amount);
-        assert!((row.remaining - 0.003).abs() < 1e-12, "{kind:?} {}", row.remaining);
+        assert!(
+            (row.amount - 0.003).abs() < 1e-12,
+            "{kind:?} {}",
+            row.amount
+        );
+        assert!(
+            (row.remaining - 0.003).abs() < 1e-12,
+            "{kind:?} {}",
+            row.remaining
+        );
     }
 }
 
@@ -688,4 +706,32 @@ fn a_proven_trigger_edit_moves_its_trigger_and_size() {
     let row = stored(&h, "78");
     assert_eq!(row.price, 61500.0);
     assert!((row.amount - 0.002).abs() < 1e-12, "{}", row.amount);
+}
+
+#[test]
+fn a_stale_tpsl_frame_keeps_a_proven_stop() {
+    let mut h = Harness::new();
+    bracket(&mut h);
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","msg":"success","data":{"tpslId":"500","code":"0","msg":null}}"#,
+    );
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":"65000","slTriggerPrice":"56000","size":"4","state":"live"}]}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    let frame = |sl: &str| {
+        format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"{sl}","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"}}]}}"#
+        )
+    };
+    h.ws(&frame("55000"));
+    assert_eq!(stored(&h, "500__stop_loss").price, 56000.0);
+    h.ws(&frame("56000"));
+    assert_eq!(stored(&h, "500__stop_loss").price, 56000.0);
+    h.ws(&frame("57000"));
+    assert_eq!(
+        stored(&h, "500__stop_loss").price,
+        57000.0,
+        "after the socket showed the edit, a new stop is a newer edit"
+    );
 }
