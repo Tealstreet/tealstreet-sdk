@@ -65,6 +65,23 @@
       ]
     },
     {
+      "venue": "krakenspot",
+      "tape": "sdk-rs/harness/tapes/krakenspot-private.jsonl",
+      "tapeSha256": "871a2a0c44aa9c767425308a6825bbd321c8e27af2e0bb65d8e99d231c3fed64",
+      "diagnostics": [
+        {
+          "failures": [
+            "checkpoint 7 account.orders[0].amount: ts=2 rust=3",
+            "checkpoint 7 account.orders[0].price: ts=90 rust=91",
+            "checkpoint 7 account.orders[0].remaining: ts=2 rust=3"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-219: a proven AmendOrder (an ack carrying a non-empty amend_id) moves the stored row at once, so a down private socket does not leave the old price and size on screen. TS waits for the amended execution frame or the next OpenOrders poll; Rust shows the edit as soon as the venue acknowledges it.",
+          "evidence": "sdk-rs/harness/private-tape-krakenspot.mjs: amendOrder O-100 to 91 x 3 at t=3000, AmendOrder ack amend-1, checkpoint 7 before the amended frame at t=3200; venues/kraken/tests/native_amend_stored_row.rs pins the move (#4024)."
+        }
+      ]
+    },
+    {
       "venue": "bingx",
       "tapeSha256": "eb0cff2c2d707a3a6fa4c358de27f0a066e0e0d97d1586cb1943feecbf588ead",
       "tape": "sdk-rs/harness/fixtures/bingx-public.jsonl.gz",
