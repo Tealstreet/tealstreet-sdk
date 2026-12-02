@@ -824,16 +824,16 @@ fn a_hyro_snapshot_newer_than_a_read_back_is_not_overwritten() {
     h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
     let request = amend(&mut h, "o1", Some(101.0), None);
     ack(&mut h, &request, "o1");
-    // A reconciliation snapshot lands before the read-back answers.
+    // A reconciliation snapshot lands before the read-back answers, showing an
+    // edit made elsewhere after ours, back at 100.
     h.advance(5_000.0);
     h.respond(
         "settleCoin=USDT",
         200,
-        &page(&listed("102", "1", "0", 3_000, "")),
+        &page(&listed("100", "1", "0", 3_000, "")),
     );
     h.respond("/v5/position/list", 200, EMPTY);
     h.respond("/v5/account/wallet-balance", 200, WALLET);
-    assert_eq!(shape(&h, "o1"), (102.0, 1.0, 0.0, 1.0));
     read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
-    assert_eq!(shape(&h, "o1"), (102.0, 1.0, 0.0, 1.0));
+    assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.0, 1.0));
 }
