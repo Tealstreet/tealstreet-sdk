@@ -776,26 +776,26 @@ fn a_lagging_census_cannot_undo_a_proof() {
     // A census issued after the proof answers from before it.
     h.now += 1.0;
     reconnect(&mut h);
-    answer_order_reads(&mut h, &listed("100", "1", "0", 1_500, ""));
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_500, ""));
     assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.0, 1.0));
 }
 
+/// Claude on #4026: stamping the row fresh let it outrank a newer census.
 #[test]
-fn a_stale_frames_fill_does_not_keep_a_newer_census_out() {
-    let mut h = ready_keep(Variant::Linear);
-    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, ""));
-    h.requests.clear();
-    h.now += 1.0;
+fn a_stale_frames_fill_leaves_the_row_no_fresher() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
     let request = amend(&mut h, "o1", Some(101.0), None);
     ack(&mut h, &request, "o1");
     read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
-    h.now += 1.0;
-    reconnect(&mut h);
-    // The census is out; a stale frame's fill lands before it answers.
-    h.now += 1.0;
+    let proven = h.engine.store().order("o1").unwrap().last_update;
+    h.now += 1_000.0;
     h.message("/v5/private", &row("100", "1", "0.4", 1_500, ""));
-    answer_order_reads(&mut h, &listed("102", "1", "0.4", 3_000, ""));
-    assert_eq!(shape(&h, "o1"), (102.0, 1.0, 0.4, 0.6));
+    let row = h.engine.store().order("o1").unwrap();
+    assert_eq!(
+        (row.price, row.filled, row.last_update),
+        (101.0, 0.4, proven)
+    );
 }
 
 #[test]
