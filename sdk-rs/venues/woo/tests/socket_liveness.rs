@@ -575,3 +575,17 @@ fn private_connection_that_never_opens_is_closed_and_backed_off() {
     );
     assert!(actions.iter().any(|a| matches!(a, Action::SetTimer { at_ms, .. } if (now + 10_750.0..=now + 11_000.0).contains(at_ms))));
 }
+
+/// TEAL-192: WOO's refusal of a malformed or skewed auth stamp, captured live.
+#[test]
+fn timestamp_invalid_has_a_closed_reason() {
+    let actions = auth_reply_actions(
+        r#"{"event":"auth","success":false,"ts":1796170850215,"errorMsg":"timestamp invalid"}"#,
+    );
+    let event = auth_notice(&actions);
+    assert_eq!(
+        event.message,
+        "WOO X private websocket authentication failed: timestamp rejected (check this device's clock)"
+    );
+    assert!(event.fields.iter().all(|(key, _)| *key != "venueCode"));
+}
