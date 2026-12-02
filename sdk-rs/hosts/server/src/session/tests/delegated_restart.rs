@@ -525,3 +525,38 @@ async fn per_device_restart_notice_reaches_every_opted_in_delegated_handover() {
         }
     }
 }
+
+/// A later init that is refused cannot rewrite the preference of the init whose proof is
+/// still pending: the completion uses the verified init's own `serverNoticesPerDevice`.
+#[tokio::test]
+async fn a_refused_later_init_keeps_the_pending_inits_per_device_notice() {
+    let f = fixture().await;
+    record_restart(&f, "alice");
+    // Another device already used up the once-per-user notice.
+    let (elsewhere, _elsewhere_sent, _) = crate::out::Out::channel(4);
+    assert!(
+        f.registry
+            .interruptions
+            .deliver("alice", "acct", &elsewhere, false)
+    );
+    let (mut session, mut sent) = user_session(f.registry.clone(), "alice");
+    let mut done = session.take_verified();
+    let mut init = payload(&mut session, Some("opted-in"));
+    init.server_notices_per_device = Some(true);
+    session.init(init).await.unwrap();
+    session
+        .handle(
+            &json!({"t":"init","d":{"accountName":"acct","exchangeName":"bybit","key":"synthetic-key","publishIntervalMs":"250"}})
+                .to_string(),
+        )
+        .await
+        .unwrap();
+    assert!(session.pending_verifications.contains_key("acct"));
+    finish(&mut session, &mut done).await;
+    let notices = std::iter::from_fn(|| sent.try_recv().ok())
+        .map(|frame| serde_json::from_str::<Value>(&frame).unwrap())
+        .filter(|frame| frame["d"]["data"][1]["noticeCode"] == "server_owner_released")
+        .count();
+    assert_eq!(notices, 1);
+    session.close();
+}
