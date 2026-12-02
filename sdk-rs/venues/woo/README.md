@@ -48,7 +48,8 @@ ID, until the entry's row turns terminal, so a row that arrives without its
 client ID still cascades. Ingestion marks every ordinary row that carried
 `client_order_id` (null or 0 for a plain order); an entry never seen with the
 field is read back after its cancel, and WOO's row names its link or proves it
-plain.
+plain (null, 0 or a caller ID outside the range); a read-back that omits the
+field warns.
 
 **The cascade.** Only `CancelOrders` cascades; cancel-all already covers algos.
 For a linked entry with no fill in the store, the entry's cancel is followed, in
@@ -71,7 +72,8 @@ the same command, by:
    child is a reduce-only `CLOSE_POSITION` `STOP_LOSS`/`TAKE_PROFIT` on that side
    under the same root. An algo this command already cancels is not cancelled
    again. WOO's by-client-ID algo read answers 500, so the list is used. A
-   nested `success: false` on the cancel is a refusal, as for any WOO mutation.
+   nested `success: false` on the cancel is a refusal, as for any WOO mutation,
+and a nested result that doesn't parse leaves the algo named as possibly open.
 
 Nothing is left open silently. Each of these ends the command naming the entry
 or algo that "may still be open": an entry not proven cancelled unfilled, a

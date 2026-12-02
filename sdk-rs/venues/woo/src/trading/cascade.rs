@@ -197,8 +197,12 @@ struct EntryRow {
     status: String,
     #[serde(deserialize_with = "optional_number")]
     executed: Option<f64>,
-    #[serde(deserialize_with = "id")]
-    client_order_id: String,
+    /// `None` when the row omits the field; WOO reports a plain order as null or 0.
+    #[serde(deserialize_with = "present_id")]
+    client_order_id: Option<String>,
+}
+fn present_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    id(d).map(Some)
 }
 /// `GET /v3/positions` data.
 #[derive(Deserialize)]
@@ -309,15 +313,34 @@ impl Woo {
                 if row.order_id != c.entry || row.symbol != c.native {
                     return Next::Note(c.unconfirmed("its read-back is another order"), false);
                 }
-                let stem = match c.stem {
-                    Some(stem) => stem,
-                    // WOO's row names its link, or proves it plain.
-                    None => match entry_link(&row.client_order_id) {
+                let client = row.client_order_id.as_deref();
+                let stem = match (c.stem, client) {
+                    (Some(stem), _) => stem,
+                    // WOO's row names its link, or proves it plain with null, 0 or a
+                    // caller ID outside the link range; an omitted field proves nothing.
+                    (None, Some(client)) => match entry_link(client) {
                         Some(stem) => *c.stem.insert(stem),
-                        None => return Next::Done,
+                        None if client.is_empty()
+                            || client == "0"
+                            || client.bytes().all(|b| b.is_ascii_digit()) && !reserved(client) =>
+                        {
+                            return Next::Done;
+                        }
+                        None => {
+                            return Next::Note(
+                                c.unconfirmed("its read-back doesn’t say whether it was linked"),
+                                false,
+                            );
+                        }
                     },
+                    (None, None) => {
+                        return Next::Note(
+                            c.unconfirmed("its read-back doesn’t say whether it was linked"),
+                            false,
+                        );
+                    }
                 };
-                if row.client_order_id != entry_id(stem).to_string() {
+                if client != Some(entry_id(stem).to_string().as_str()) {
                     return Next::Note(c.unconfirmed("its read-back carries another link"), false);
                 }
                 let Some(executed) = row.executed.filter(|n| n.is_finite() && *n >= 0.0) else {
@@ -430,12 +453,16 @@ impl Woo {
                 struct Ack {
                     success: Option<bool>,
                 }
-                // As the ordinary mutation path: a nested `success: false` is a refusal.
-                match envelope.data.map(|data| parsed::<Ack>(data.get())) {
-                    Some(Ok(Ack {
-                        success: Some(false),
-                    })) => Err("WOO mutation was not accepted".to_owned()),
-                    _ => Ok(envelope),
+                // As the ordinary mutation path, a nested `success: false` is a refusal;
+                // a nested result that doesn't parse proves nothing either way.
+                match envelope
+                    .data
+                    .map(|data| (data.get(), parsed::<Ack>(data.get())))
+                {
+                    None | Some(("null", _)) => Ok(envelope),
+                    Some((_, Ok(Ack { success }))) if success != Some(false) => Ok(envelope),
+                    Some((_, Ok(_))) => Err("WOO mutation was not accepted".to_owned()),
+                    Some((_, Err(_))) => Err("WOO's reply to the cancel is unreadable".to_owned()),
                 }
             }) {
                 Ok(_) => {
