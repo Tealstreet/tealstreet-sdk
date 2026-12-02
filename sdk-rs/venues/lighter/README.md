@@ -109,9 +109,13 @@ the amend; a failed one (status 0) refuses it `Rejected`, "Lighter order not
 changed: <venue text>"; anything else is Unknown by the bound. Guarded
 protective modifies keep their own proofs.
 
-An executed modify moves the stored row at once (TEAL-219): the price, and for a
-size edit the amount (filled plus the native base amount left, converted from the
-venue's integer units) and remaining. A successful proof runs no refresh, so with
+An executed modify moves the stored row when its proof concludes (TEAL-219), under
+the ordering rule below: the price, and for a size edit the amount (filled plus the
+native base amount left, converted from the venue's integer units; with a tx time
+the filled amount at proof, which every write since planning predates) and
+remaining. A plain modify asks its order census once the proof concludes, not at
+the ACK: a census answered before the tx read-back cannot be ordered against it
+and would block the move, while one asked after reads the state the tx left. A successful proof runs no refresh, so with
 the private socket down nothing else would. A failed or unproven modify leaves the
 row. The tx read-back carries the sequencer's `transaction_time` (µs), the clock
 an order frame's frame-level `transaction_time` (the tx that sent it) uses —
