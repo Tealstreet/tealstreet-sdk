@@ -3,6 +3,7 @@ use crate::{Kraken, Pending, sign};
 use safe_cex_engine::classify::{
     self, CodeTable, Intent, Key, Native, NativeCode, Released, Row, Verdict,
 };
+use safe_cex_engine::error::post_only_refused_text;
 use safe_cex_engine::model::*;
 use safe_cex_engine::num;
 use safe_cex_engine::request_context::Operation;
@@ -1584,7 +1585,13 @@ fn documented_status_refusal(status: &str) -> bool {
 /// A send/edit/cancel status that is not success. Only Kraken's documented
 /// refusal statuses prove nothing happened.
 fn status_failure(message: String, status: &str, edit: bool) -> VenueError {
-    let error = VenueError::new(message);
+    // A refused post-only send ends with the engine reason (TEAL-209); an edit's
+    // postWouldExecute cancels the resting order, a loss that must not read as one.
+    let error = VenueError::new(if status == "postWouldExecute" && !edit {
+        post_only_refused_text(&message)
+    } else {
+        message
+    });
     // A success status with a missing or mismatched id does not prove what happened.
     if status.is_empty() || matches!(status, "placed" | "filled" | "cancelled" | "edited") {
         return error.outcome(Outcome::Unknown);
