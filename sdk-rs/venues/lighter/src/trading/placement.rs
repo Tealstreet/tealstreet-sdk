@@ -29,6 +29,8 @@ pub(super) struct Proof {
     /// A ModifyOrder: only its `tx` can prove it, and its receipt names the order.
     modify: bool,
     target: Option<ModifyTarget>,
+    /// The modify tx's venue `transaction_time` (ms), once read back executed.
+    executed_at: Option<f64>,
 }
 /// The stored row a proven plain limit modify leaves (TEAL-219).
 pub(super) struct ModifyTarget {
@@ -95,6 +97,7 @@ impl Proof {
             outcome: None,
             modify: false,
             target: None,
+            executed_at: None,
         }
     }
     pub(super) fn modify(
@@ -118,6 +121,7 @@ impl Proof {
             outcome: None,
             modify: true,
             target,
+            executed_at: None,
         }
     }
     /// Orders already proven live, kept as evidence when the batch ends Unknown.
@@ -177,6 +181,9 @@ struct TxReply {
     event_info: String,
     #[serde(default)]
     message: String,
+    /// The sequencer's time for the tx in µs, the clock order frames are stamped with.
+    #[serde(default)]
+    transaction_time: Option<Number>,
 }
 
 /// Refused through the engine's one reduce-only reason, not the words below.
@@ -493,6 +500,11 @@ impl Lighter {
                     }
                     // A placement's executed tx can still cancel its order; a modify's cannot.
                     Some(status) if proof.modify && executed(status) => {
+                        proof.executed_at = reply
+                            .as_ref()
+                            .and_then(|r| r.transaction_time.as_ref()?.integer())
+                            .filter(|&micros| micros > 0)
+                            .map(|micros| (micros / 1000) as f64);
                         proof.verdicts.insert(id, Verdict::Live);
                     }
                     _ => {}
@@ -550,7 +562,17 @@ impl Lighter {
     /// A proven modify moves its stored row at once: a successful proof runs no
     /// refresh, and with the private socket down no frame follows (TEAL-219).
     /// Only a row still reading as planned moves; a frame since then is newer.
-    fn apply_proven_modify(&mut self, cx: &mut Cx<'_, Pending>, id: &str, target: &ModifyTarget) {
+    /// A frame stamped before the tx executed was sent before it and is stale.
+    fn apply_proven_modify(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: &str,
+        target: &ModifyTarget,
+        executed_at: Option<f64>,
+    ) {
+        if let Some(at) = executed_at {
+            self.record_modify_executed(id, at);
+        }
         let Some(before) = cx.store.order(id).cloned() else {
             return;
         };
@@ -573,8 +595,6 @@ impl Lighter {
             extra.remaining_notional = Some(order.remaining * order.price);
             order.last_update = now;
         });
-        let after = (target.price, target.size.unwrap_or(amount));
-        self.fence_amend(id, (before.price, before.amount), after);
     }
 
     /// Every placement proven: resolve or refuse the receipt and release the
@@ -598,6 +618,7 @@ impl Lighter {
         let receipt = proof.receipt.take();
         let modify = proof.modify;
         let target = proof.target.take();
+        let executed_at = proof.executed_at;
         let outcome = if let (true, Some((_, native))) = (modify, refused.first()) {
             let error = VenueError::new(format!("Lighter order not changed: {native}"))
                 .kind(ErrorKind::Rejected)
@@ -639,7 +660,7 @@ impl Lighter {
         };
         if outcome.is_ok() {
             if let (true, Some(target)) = (modify, &target) {
-                self.apply_proven_modify(cx, &ids[0], target);
+                self.apply_proven_modify(cx, &ids[0], target, executed_at);
             }
             let job = self.trading.active.as_mut().unwrap();
             job.ids.extend(ids);

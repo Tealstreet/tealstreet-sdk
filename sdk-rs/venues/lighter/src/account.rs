@@ -8,9 +8,7 @@ use safe_cex_engine::fresh_positions::{self, FreshPositions};
 use safe_cex_engine::history::BackgroundCoverage;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::*;
-use safe_cex_engine::{
-    Cx, ErrorKind, Fill, Method, Response, SocketId, TimerId, VenueError, json, num,
-};
+use safe_cex_engine::{Cx, ErrorKind, Fill, Method, Response, SocketId, TimerId, VenueError, json};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::{
@@ -107,24 +105,6 @@ struct OrderBatch {
     markets: VecDeque<String>,
     orders: Vec<Order>,
 }
-/// The (price, amount) a stored row showed before and after proven modifies, held
-/// until a frame shows the latest (TEAL-219). No consumed frame field orders an
-/// edit against a tx proof, so a frame still showing a superseded pair is stale.
-pub(crate) struct AmendFence {
-    superseded: Vec<(f64, f64)>,
-    after: (f64, f64),
-}
-impl AmendFence {
-    fn reads(order: &Order, (price, amount): (f64, f64)) -> bool {
-        near(order.price, price) && near(order.amount, amount)
-    }
-    fn predates(&self, order: &Order) -> bool {
-        !self.holds(order) && self.superseded.iter().any(|&pair| Self::reads(order, pair))
-    }
-    fn holds(&self, order: &Order) -> bool {
-        Self::reads(order, self.after)
-    }
-}
 pub(crate) fn near(got: f64, want: f64) -> bool {
     (got - want).abs() <= want.abs() * 1e-9 + 1e-12
 }
@@ -156,8 +136,6 @@ pub struct Account {
     pub(crate) client_orders: HashMap<String, String>,
     /// Placed orders the stream has not yet named: their client index can cancel them.
     pub(crate) unnamed_placements: HashMap<String, Order>,
-    /// Proven modifies no frame has shown yet, by order id.
-    amend_fences: HashMap<String, AmendFence>,
     pub(crate) connection: Connection,
     started: bool,
     revision: u64,
@@ -1105,7 +1083,6 @@ impl Lighter {
         self.account.suppressed.contains(id)
     }
     pub(crate) fn record_cancel(&mut self, id: &str, _now: f64) {
-        self.account.amend_fences.remove(id);
         self.protection.originals.remove(id);
         self.protection.complex.remove(id);
         self.account.revision += 1;
@@ -1126,24 +1103,11 @@ impl Lighter {
             .order_revision
             .insert(id.into(), self.account.revision);
     }
-    /// A proven modify moved `id` from `before` to `after`; an earlier unshown
-    /// edit's pairs stay superseded, so its frames remain stale.
-    pub(crate) fn fence_amend(&mut self, id: &str, before: (f64, f64), after: (f64, f64)) {
-        let fence = self
-            .account
-            .amend_fences
-            .entry(id.to_owned())
-            .or_insert_with(|| AmendFence {
-                superseded: Vec::new(),
-                after,
-            });
-        let same = |a: (f64, f64), b: (f64, f64)| near(a.0, b.0) && near(a.1, b.1);
-        for pair in [fence.after, before] {
-            if !same(pair, after) && !fence.superseded.iter().any(|&known| same(known, pair)) {
-                fence.superseded.push(pair);
-            }
-        }
-        fence.after = after;
+    /// A proven modify of `id` executed at venue time `at` (ms): an order frame
+    /// stamped earlier was sent before it and is stale (TEAL-219).
+    pub(crate) fn record_modify_executed(&mut self, id: &str, at: f64) {
+        let source = self.account.order_source.entry(id.into()).or_insert(at);
+        *source = source.max(at);
     }
     pub(crate) fn record_placement(&mut self, order: Order) {
         self.account.revision += 1;
@@ -2286,10 +2250,6 @@ impl Lighter {
         self.protection
             .complex
             .retain(|id| cx.store.order(id).is_some());
-        // A fence stands only while its row still reads as proven.
-        self.account
-            .amend_fences
-            .retain(|id, fence| cx.store.order(id).is_some_and(|order| fence.holds(order)));
         cx.store.set_orders_loaded();
         let active = cx
             .store
@@ -2761,32 +2721,7 @@ impl Lighter {
                         {
                             return;
                         }
-                        // Sent before a proven modify: only its fill progress is taken.
-                        if order.status == OrderStatus::Open
-                            && self
-                                .account
-                                .amend_fences
-                                .get(&order.id)
-                                .is_some_and(|fence| fence.predates(&order))
-                        {
-                            if order.filled > old.filled {
-                                let (filled, now) = (order.filled, cx.now);
-                                cx.store.update_order(&order.id, |stored| {
-                                    stored.filled = filled;
-                                    stored.remaining =
-                                        num::decimal_subtract(stored.amount, filled).max(0.0);
-                                    let extra =
-                                        stored.extra.get_or_insert_with(OrderExtra::default);
-                                    extra.remaining_native = Some(stored.remaining);
-                                    extra.remaining_notional =
-                                        Some(stored.remaining * stored.price);
-                                    stored.last_update = now;
-                                });
-                            }
-                            return;
-                        }
                     }
-                    self.account.amend_fences.remove(&order.id);
                     self.account
                         .order_revision
                         .insert(order.id.clone(), self.account.revision);
