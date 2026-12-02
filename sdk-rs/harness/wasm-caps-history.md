@@ -2723,3 +2723,17 @@ ceil((2469232 + 10 KiB) / 1 KiB) KiB = 2480128. Binance (2520520 B) and coinbase
 | --- | ---: | ---: | ---: |
 | combined | 18363173 | 18372608 | 18373632 |
 | asterdex | 2469232 | 2479104 | 2480128 |
+
+## 2026-12-02 — rule-17 reserve restored for combined and mexc (from bot #3995)
+
+#3959's MEXC limit-amend band read grows the mexc family and the combined package
+on master `be391772` (Rust SDK run 46773897715, which the wasm-caps bot used for
+#3995). The combined consumers job (143094955021) measures 18364636 B, and the
+sealed `wasm-family-mexc` artifact measures 2162211 B. Rule 17 gives
+ceil((18364636 + 10 KiB) / 1 KiB) KiB = 18375680 and
+ceil((2162211 + 10 KiB) / 1 KiB) KiB = 2172928.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18364636 | 18373632 | 18375680 |
+| mexc | 2162211 | 2165760 | 2172928 |
