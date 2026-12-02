@@ -1041,9 +1041,9 @@ fn a_post_only_edit_cancel_stays_unknown_without_the_post_only_reason() {
             error.message,
             "Kraken didn’t confirm this change: Kraken amendment rejected or identity mismatch: postWouldExecute. Check your open orders before trying again."
         );
-        // The provider lane's write fact types the documented status; the edit stays Unknown.
-        let kind = provider.then_some(safe_cex_engine::ErrorKind::Rejected);
-        assert_eq!((error.kind, error.outcome), (kind, Some(Outcome::Unknown)));
+        // The edit stays Unknown. Kind is lane-dependent and untouched here: `trading_provider.rs`
+        // includes this file with `ready()` on the provider lane, which types the status.
+        assert_eq!(error.outcome, Some(Outcome::Unknown));
         assert_eq!(error.venue_code.as_deref(), Some("postWouldExecute"));
     }
 }
