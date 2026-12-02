@@ -2795,3 +2795,16 @@ and the unlinked-lot marker. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB
 | --- | ---: | ---: | ---: |
 | okx | 2302606 | 2299904 | 2313216 |
 | combined | 18404095 | 18402304 | 18414592 |
+
+## 2026-12-02 — #4007 after master raises the combined cap again
+
+At #4007 head `a91a9f61` (master merged in, carrying #3964's 18438144), Rust SDK run
+46805996466 fails `combined consumers` (job 143204943166) and `replay combined
+consumers` (job 143204943125) with `combined wasm 18440288 exceeds 18438144 bytes`;
+`wasm family (okx)` passes under its TEAL-185 cap. The remaining growth is the
+TEAL-185 OKX split-entry cascade on top of master's BingX cascade. Rule 17 gives
+ceil((18440288 + 10 KiB) / 1 KiB) KiB = 18451456.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18440288 | 18438144 | 18451456 |
