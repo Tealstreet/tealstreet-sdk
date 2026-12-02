@@ -2750,3 +2750,15 @@ against #3974's 18373632 baseline if that lands first.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18391254 | 18369536 | 18402304 |
+
+At #4007 head `ab312dfc` (TEAL-185), Rust SDK run 46797325275 fails `wasm family
+(okx)` (job 143175211414) and `replay measurement (okx)` (job 143175212723) with
+`venue wasm 2302606 exceeds 2299904 bytes`, and `replay combined consumers` (job
+143175211471) with `combined wasm 18404095 exceeds 18402304 bytes`. The growth is
+the OKX split-entry TP/SL cascade: lot-indexed bracket links, sibling-lot read-backs
+and the unlinked-lot marker. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| okx | 2302606 | 2299904 | 2313216 |
+| combined | 18404095 | 18402304 | 18414592 |
