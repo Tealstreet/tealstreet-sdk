@@ -142,6 +142,30 @@ stable nonce identity (`localSigner.primary.stableId`) and an account migration;
 deriving that identity from key hashes or slot names is forbidden. If Kraken Spot
 demand appears, this identity and migration work is the path to hosted signing.
 
+## Kraken Spot native amend
+
+A proven `/0/private/AmendOrder` (an ack carrying a non-empty `amend_id`) moves the
+stored row at once (TEAL-219): a limit amend's price, a stop-loss/take-profit
+amend's trigger, and a size amend's amount. `order_qty` is the order's total size,
+so remaining is the new total less the filled part; a size cut to the filled part
+or below, which Kraken answers by cancelling the remainder, moves nothing and waits
+for the frame or census. With the private socket down no frame follows and the
+next `OpenOrders` census is up to 10 s away. Only a row still reading the (price,
+amount) it read when the amend was sent moves: a frame that changed it meanwhile
+is newer than the proof. The comparison is taken at send, not when the amend was
+queued, because a frame landing while it waited is older than the amend. Refused and unproven amends move nothing.
+
+Kraken's execution frames carry no per-order edit sequence (their `timestamp` is
+venue time, and the amend ack carries none), so the guard against a stale frame is
+not a sequence. It is not BloFin's value fence either: every user amend
+reports exactly one `amended` execution event. Until a row's proven amends have
+all reported, any other update was sent before the latest edit: it keeps the
+row's price and size and only advances fill progress. That also holds when
+amending back to an earlier price. A snapshot, a terminal frame, a REST cancel,
+the private socket's close, and a census no longer reading as proven end the
+fence. An external amend's event counts as one owed event, which errs towards
+showing a frame rather than hiding it.
+
 ## Position liquidation prices
 
 Futures [`open_positions`](https://docs.kraken.com/exchange/api-reference/futures-websocket/open_position)
