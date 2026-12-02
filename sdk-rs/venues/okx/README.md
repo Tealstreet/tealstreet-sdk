@@ -152,6 +152,42 @@ and an update that moves one across the price removes its old-suffix row. Sized 
 take the same leg deletion, also verified live. Partial-size placements and
 other positions are unaffected.
 
+## Amend read-back (TEAL-226)
+
+OKX documents an amend ack's `sCode` `0` as accepted; the final result arrives later
+in the order frame's `amendResult`. So the ack alone never moves the stored row. The
+command still succeeds at the ack; only the row waits.
+
+An `amend-order` or `amend-algos` edit reads its order back by id once its one ack
+(envelope `0`, sCode `0`) names the edited `ordId` or `algoId`. A limit is read from
+`/trade/order`, an algo from `/trade/order-algo`. The rows the edit names move to
+the read's own mapped rows only if all of these hold:
+
+- the read row rests and shows every requested `px`, `sz`, `triggerPx`,
+  `slTriggerPx` or `tpTriggerPx`. A size edit also moves an `oco`'s sibling leg,
+  which shares the algo's size;
+- the stored row still reads the (price, amount) it read when the edit was planned;
+- the read is not older than anything the order has taken: the newest `uTime` any
+  frame or earlier proof wrote is at or before the read's. An untimed frame since
+  planning, any committed census since planning, or a read with no time after a
+  write blocks the move too.
+
+A failed, refused or unconfirming read moves nothing and asks for a census. So does
+a confirming read whose row changed since planning to anything but what it shows,
+such as an earlier in-flight edit's proof, or one filed under another row id (a
+reduce-only `trigger` whose new trigger flips it between stop-loss and take-profit).
+A row already showing the read, or a newer write, needs no census. A frame-fed
+engine sends no read-back; its rows come from its data source.
+
+After a move, a resting-order frame stamped before the read's `uTime` keeps the
+proven price and size and only advances a larger fill. A terminal frame, an untimed
+one, and a frame whose `amendResult` is `-1` (an accepted amend that then failed)
+always apply. The proof records a new order version, so a census issued before it
+keeps the proven row.
+
+Trailing edits (cancel and re-place) and leg joins and deletions through
+`amend-algos` (a cancel or placement, not an edit) take no read-back here.
+
 ## Native write refusal diagnostics
 
 One ACK decoder borrows plain messages and owns escaped messages. Owned text

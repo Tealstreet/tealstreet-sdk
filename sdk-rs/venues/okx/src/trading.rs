@@ -692,7 +692,8 @@ struct TrailingAmend {
 }
 enum Finish {
     Ids,
-    Amend(String),
+    /// The edited order, and its read-back once the ack proves it (TEAL-226).
+    Amend(String, Option<Box<crate::amend_read_back::ReadBack>>),
     Empty,
     Leverage(String, f64),
     Mode(bool),
@@ -1109,7 +1110,7 @@ impl Okx {
             }
             cx.store.set_order_status(
                 order,
-                if matches!(job.finish, Finish::Amend(_)) {
+                if matches!(job.finish, Finish::Amend(..)) {
                     OrderStatus::Updating
                 } else {
                     OrderStatus::Canceling
@@ -1924,7 +1925,7 @@ impl Okx {
             }
             job(
                 vec![step("/api/v5/trade/amend-order", &a, 1, false)?],
-                Finish::Amend(id.into()),
+                Finish::Amend(id.into(), None),
             )
         } else if o.kind == OrderType::Conditional
             || self
@@ -1952,7 +1953,7 @@ impl Okx {
             a.new_trigger_px_type = Some(trigger_name(o.trigger_type));
             job(
                 vec![step("/api/v5/trade/amend-algos", &a, 1, false)?],
-                Finish::Amend(id.into()),
+                Finish::Amend(id.into(), None),
             )
         } else if oco || matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit) {
             a.algo_id = Some(native_id(id));
@@ -1981,7 +1982,7 @@ impl Okx {
             }
             job(
                 vec![step("/api/v5/trade/amend-algos", &a, 1, false)?],
-                Finish::Amend(id.into()),
+                Finish::Amend(id.into(), None),
             )
         } else {
             if o.kind != OrderType::TrailingStopLoss {
@@ -2053,6 +2054,41 @@ impl Okx {
             result.finish = Finish::Ids;
             result
         };
+        if let Finish::Amend(_, read) = &mut result.finish {
+            let parse = |value: &Option<String>| value.as_deref().map(num::parse);
+            let fields = [
+                ("px", parse(&a.new_px)),
+                ("sz", parse(&a.new_sz)),
+                ("triggerPx", parse(&a.new_trigger_px)),
+                ("slTriggerPx", parse(&a.new_sl_trigger_px)),
+                ("tpTriggerPx", parse(&a.new_tp_trigger_px)),
+            ]
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)))
+            .collect();
+            // An algo's legs share its size: a size edit moves the sibling too.
+            let siblings = ["_sl", "_tp"]
+                .map(|suffix| format!("{}{suffix}", native_id(id)))
+                .into_iter()
+                .filter(|leg| a.new_sz.is_some() && leg != id);
+            let rows = std::iter::once(id.to_owned())
+                .chain(siblings)
+                .filter_map(|id| {
+                    let order = cx.store.order(&id)?;
+                    let observed = (order.price, order.amount);
+                    Some((id, observed))
+                })
+                .collect();
+            *read = crate::amend_read_back::ReadBack::new(
+                &m.id,
+                a.algo_id.or(a.ord_id).unwrap_or(id),
+                a.algo_id.is_some(),
+                fields,
+                rows,
+                self.account.amend_mark(),
+            )
+            .map(Box::new);
+        }
         if result.optimistic.is_empty() {
             result.optimistic.push((id.into(), o.status));
         }
@@ -2252,6 +2288,11 @@ impl Okx {
                 cx.store.set_order_status(&id, status);
             }
         }
+        if let Finish::Amend(_, read) = &mut job.finish
+            && let Some(read) = read.take()
+        {
+            self.send_amend_read_back(cx, *read);
+        }
         match &job.finish {
             Finish::Leverage(symbol, leverage) => {
                 *self
@@ -2275,7 +2316,7 @@ impl Okx {
                 self.account_after_settings(cx);
                 Ok("[]".into())
             }
-            Finish::Amend(id) => serde_json::to_string(&[id]).map_err(|e| e.to_string()),
+            Finish::Amend(id, _) => serde_json::to_string(&[id]).map_err(|e| e.to_string()),
             Finish::Ids => serde_json::to_string(&job.ids).map_err(|e| e.to_string()),
             Finish::Empty => Ok("[]".into()),
         }
@@ -2760,7 +2801,7 @@ impl Okx {
             }
             cx.store.set_order_status(
                 id,
-                if matches!(next.finish, Finish::Amend(_)) {
+                if matches!(next.finish, Finish::Amend(..)) {
                     OrderStatus::Updating
                 } else {
                     OrderStatus::Canceling
@@ -3246,6 +3287,16 @@ impl Okx {
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
+        // Only one ack naming the edited order leads to its read-back (TEAL-226).
+        if let Finish::Amend(_, read) = &mut job.finish
+            && read.as_ref().is_some_and(|read| {
+                envelope.code != "0"
+                    || !matches!(acks.as_slice(), [ack] if ack.s_code == "0"
+                        && read.acked_by(ack.ord_id, ack.algo_id))
+            })
+        {
+            *read = None;
+        }
         job.steps.pop_front();
         if let Some(trailing) = job.trailing.as_mut()
             && trailing.phase == TrailingPhase::Cancel
@@ -4269,7 +4320,7 @@ fn lone_leg(
 fn is_algo(kind: OrderType) -> bool {
     !matches!(kind, OrderType::Limit | OrderType::Market)
 }
-fn native_id(id: &str) -> &str {
+pub(crate) fn native_id(id: &str) -> &str {
     id.strip_suffix("_sl")
         .or_else(|| id.strip_suffix("_tp"))
         .or_else(|| id.strip_suffix("_tsl"))

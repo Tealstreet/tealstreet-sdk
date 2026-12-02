@@ -45,7 +45,7 @@ fn add(a: f64, b: f64) -> f64 {
     decimal_result(a, b, a + b)
 }
 
-fn subtract(a: f64, b: f64) -> f64 {
+pub(crate) fn subtract(a: f64, b: f64) -> f64 {
     decimal_result(a, b, a - b)
 }
 
@@ -124,6 +124,11 @@ pub enum Request {
         inst_id: String,
         version: u64,
     },
+    /// An acknowledged amend's order, read back before its row moves (TEAL-226).
+    AmendReadBack {
+        context: Context,
+        read: Box<crate::amend_read_back::ReadBack>,
+    },
     /// A data source's background re-read of a symbol's leverage after a
     /// frame-fed engine changed it (`refresh_settings`); it answers no command.
     LeverageRefresh {
@@ -180,7 +185,10 @@ impl Request {
             Self::Balance { context, .. }
             | Self::Positions { context, .. }
             | Self::Orders { context, .. } => context.as_ref(),
-            Self::Config { .. } | Self::Leverage { .. } | Self::LeverageRefresh { .. } => None,
+            Self::Config { .. }
+            | Self::Leverage { .. }
+            | Self::LeverageRefresh { .. }
+            | Self::AmendReadBack { .. } => None,
         }
     }
 
@@ -193,7 +201,10 @@ impl Request {
             | Self::Orders { context, .. } => context
                 .as_ref()
                 .is_some_and(|context| cx.validate_background_read_http_delivery(context).is_ok()),
-            Self::Config { .. } | Self::Leverage { .. } | Self::LeverageRefresh { .. } => true,
+            Self::Config { .. }
+            | Self::Leverage { .. }
+            | Self::LeverageRefresh { .. }
+            | Self::AmendReadBack { .. } => true,
         }
     }
 
@@ -323,8 +334,54 @@ pub struct AccountState {
     pub(crate) fresh_positions: safe_cex_engine::fresh_positions::FreshPositions,
     fresh_positions_timer: Option<TimerId>,
     census_follow_up: Option<TimerId>,
+    /// What each native order's frames and proofs have written, so a read-back
+    /// can order itself against all of them (TEAL-226).
+    order_writes: HashMap<String, OrderWrites>,
+    order_write_seq: u64,
+    /// Committed order censuses: a read-back cannot order itself against one.
+    censuses: u64,
+    /// The read-back `uTime` of a proven amend: a resting-order frame stamped
+    /// before it predates the edit and keeps only its fill (TEAL-226).
+    amend_fences: HashMap<String, u64>,
+}
+/// One order's writes: the sequence of the last, the sequence of the last
+/// untimed one, and the newest venue time any of them carried.
+#[derive(Clone, Copy, Default)]
+struct OrderWrites {
+    last: u64,
+    untimed: u64,
+    newest: Option<u64>,
 }
 impl AccountState {
+    fn note_order_write(&mut self, id: &str, updated: Option<u64>) {
+        self.order_write_seq += 1;
+        let seq = self.order_write_seq;
+        let writes = self.order_writes.entry(id.to_owned()).or_default();
+        writes.last = seq;
+        match updated {
+            Some(at) => writes.newest = writes.newest.max(Some(at)),
+            None => writes.untimed = seq,
+        }
+    }
+    /// Where writes and censuses stand, for a read-back to compare against.
+    pub(crate) fn amend_mark(&self) -> (u64, u64) {
+        (self.order_write_seq, self.censuses)
+    }
+    /// Whether a read at venue time `at` is older than anything written to the
+    /// order (an earlier proof included), or a write or census since `mark`
+    /// cannot be ordered against it.
+    pub(crate) fn newer_write_since(
+        &self,
+        id: &str,
+        (seq, censuses): (u64, u64),
+        at: Option<u64>,
+    ) -> bool {
+        self.censuses != censuses
+            || self.order_writes.get(id).is_some_and(|writes| match at {
+                Some(at) => writes.newest.is_some_and(|newest| newest > at) || writes.untimed > seq,
+                None => writes.last > seq,
+            })
+    }
     pub(crate) fn order_final(&self, id: &str) -> bool {
         self.order_versions
             .get(id)
@@ -398,6 +455,96 @@ impl Okx {
         match symbol {
             Some(symbol) => self.refresh_leverage(cx, symbol),
             None => self.account_start(cx),
+        }
+    }
+
+    /// Reads an acknowledged amend's order back (TEAL-226). A frame-fed engine's
+    /// rows come from its data source, never from this read.
+    pub(crate) fn send_amend_read_back(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: crate::amend_read_back::ReadBack,
+    ) {
+        if cx.frame_fed() {
+            return;
+        }
+        let context = match cx.http_context(Scope::Background, read_policy(self.read_credential()))
+        {
+            Ok(context) => context,
+            Err(error) => {
+                cx.notice_error(Level::Warn, code::REQUEST_FAILED, &error.venue_error());
+                return self.census(cx);
+            }
+        };
+        let path = read.path();
+        self.managed_get(
+            cx,
+            context.clone(),
+            &path,
+            Pending::Account(Request::AmendReadBack {
+                context,
+                read: Box::new(read),
+            }),
+        );
+    }
+
+    /// A proven amend's rows, as its read-back showed them at venue time `at`.
+    pub(crate) fn apply_amend_rows(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        row: &OrderRow<'_>,
+        native: &str,
+        at: Option<u64>,
+        rows: Vec<Order>,
+    ) {
+        self.account.note_order_write(native, at);
+        if let Some(at) = at {
+            self.account.amend_fences.insert(native.to_owned(), at);
+        }
+        self.account.revision += 1;
+        let version = (self.account.revision, cx.now, false);
+        self.account
+            .order_versions
+            .insert(native.to_owned(), version);
+        for mut order in rows {
+            keep_client_order_id(cx.store, &mut order);
+            if let Some(observed) = crate::trading::ObservedAlgo::new(row, &order) {
+                self.trading.algo_orders.insert(order.id.clone(), observed);
+            }
+            self.account
+                .order_versions
+                .insert(order.id.clone(), version);
+            cx.store.upsert_order(order);
+        }
+    }
+
+    /// A stale frame's larger fill, against the proven stored size.
+    fn advance_fill(&self, cx: &mut Cx<'_, Pending>, orders: &[Order]) {
+        for order in orders {
+            let Some(filled_native) = order
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.filled_in_placement_units)
+            else {
+                continue;
+            };
+            let Some((left, remaining)) = cx.store.order(&order.id).and_then(|stored| {
+                let market = cx.store.market(&stored.symbol)?;
+                let left = subtract(stored.amount, filled_native).max(0.0);
+                (order.filled > stored.filled)
+                    .then(|| (left, self.contracts_to_base(cx, market, left, stored.price)))
+            }) else {
+                continue;
+            };
+            let (filled, now) = (order.filled, cx.now);
+            cx.store.update_order(&order.id, |stored| {
+                stored.filled = filled;
+                stored.remaining = remaining;
+                stored.last_update = now;
+                let extra = stored.extra.get_or_insert_with(OrderExtra::default);
+                extra.remaining_native = Some(left);
+                extra.filled_in_placement_units = Some(filled_native);
+            });
         }
     }
 
@@ -547,7 +694,7 @@ impl Okx {
         }
     }
 
-    fn census(&mut self, cx: &mut Cx<'_, Pending>) {
+    pub(crate) fn census(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.account.orders_in_flight {
             return;
         }
@@ -695,9 +842,10 @@ impl Okx {
                 .as_ref()
                 .is_some_and(|join| join.generation == *generation),
             Request::Orders { generation, .. } => self.account.orders_generation == *generation,
-            Request::Config { .. } | Request::Leverage { .. } | Request::LeverageRefresh { .. } => {
-                true
-            }
+            Request::Config { .. }
+            | Request::Leverage { .. }
+            | Request::LeverageRefresh { .. }
+            | Request::AmendReadBack { .. } => true,
         }
     }
 
@@ -732,8 +880,10 @@ impl Okx {
         }
         let (mut readable_position, mut readable_order) = (None, None);
         match request {
-            Request::Config { .. } | Request::Leverage { .. } | Request::LeverageRefresh { .. } => {
-            }
+            Request::Config { .. }
+            | Request::Leverage { .. }
+            | Request::LeverageRefresh { .. }
+            | Request::AmendReadBack { .. } => {}
             Request::Balance {
                 equity,
                 risk_rows,
@@ -1062,6 +1212,7 @@ impl Okx {
                     cx.notice(Level::Warn, code::REQUEST_FAILED, error);
                 }
             }
+            Request::AmendReadBack { read, .. } => self.on_amend_read_back(cx, &read, Ok(data)),
             Request::Config { context, mode_version } => {
                 self.account.config_in_flight = false;
                 // A 200 answer that cannot be read will not read better on a retry:
@@ -1335,6 +1486,7 @@ impl Okx {
                     return;
                 }
                 cx.store.set_orders_loaded();
+                self.account.censuses += 1;
                 unproven.extend(refused.iter().cloned());
                 cx.orders_reconciled_except(&unproven, epoch);
                 for (id, observed) in algos {
@@ -1357,6 +1509,13 @@ impl Okx {
                 self.account.order_versions.retain(|id, (v, _, terminal)| {
                     *v > version || *terminal || ids.contains(id.as_str())
                 });
+                let natives: HashSet<_> = ids.iter().map(|id| crate::trading::native_id(id)).collect();
+                self.account
+                    .order_writes
+                    .retain(|id, _| natives.contains(id.as_str()));
+                self.account
+                    .amend_fences
+                    .retain(|id, _| natives.contains(id.as_str()));
                 self.recalculate(cx);
             }
             other => self.account_failed(cx, other, VenueError::new("malformed OKX account list")),
@@ -1538,6 +1697,9 @@ impl Okx {
             Request::LeverageRefresh { .. } => {
                 cx.notice_error(Level::Warn, code::REQUEST_FAILED, &error);
                 return;
+            }
+            Request::AmendReadBack { read, .. } => {
+                return self.on_amend_read_back(cx, &read, Err(error));
             }
         }
         cx.retried_failure_error("okx.account:852", &error);
@@ -2278,6 +2440,24 @@ impl Okx {
                     {
                         return;
                     }
+                    let updated = crate::amend_read_back::venue_ms(row.u_time);
+                    // Stamped before a proven amend's read-back: it predates the edit,
+                    // and only its fill, which never runs backwards, is taken. A frame
+                    // reporting a failed amend is never stale.
+                    if !terminal
+                        && !triggered
+                        && row.amend_result != "-1"
+                        && let (Some(&fence), Some(at)) =
+                            (self.account.amend_fences.get(native_id), updated)
+                        && at < fence
+                    {
+                        let orders = self.orders(cx, &row);
+                        return self.advance_fill(cx, &orders);
+                    }
+                    if terminal || triggered {
+                        self.account.amend_fences.remove(native_id);
+                    }
+                    self.account.note_order_write(native_id, updated);
                     self.account.revision += 1;
                     self.account.order_versions.insert(
                         native_id.into(),
@@ -2587,7 +2767,7 @@ impl Okx {
         }
     }
 
-    fn orders(&self, cx: &Cx<'_, Pending>, o: &OrderRow<'_>) -> Vec<Order> {
+    pub(crate) fn orders(&self, cx: &Cx<'_, Pending>, o: &OrderRow<'_>) -> Vec<Order> {
         let Some(m) = cx.store.market_by_id(o.inst_id) else {
             return Vec::new();
         };

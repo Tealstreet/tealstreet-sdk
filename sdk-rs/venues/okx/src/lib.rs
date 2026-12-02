@@ -1,5 +1,6 @@
 //! OKX swaps and EEA X-Perps on the sans-I/O engine.
 mod account;
+mod amend_read_back;
 mod closed;
 /// Opaque canonical recipes signed by the injected dispatch provider.
 #[path = "sign/dispatch.rs"]
@@ -1449,7 +1450,11 @@ impl Venue for Okx {
                 return;
             }
         }
-        if let Pending::Account(account::Request::LeverageRefresh { context, .. }) = &pending {
+        if let Pending::Account(
+            account::Request::LeverageRefresh { context, .. }
+            | account::Request::AmendReadBack { context, .. },
+        ) = &pending
+        {
             let delivered = cx.validate_background_read_http_delivery(context).is_ok();
             let _ = cx.finish_http_context(context);
             if !delivered {
@@ -1898,7 +1903,11 @@ impl Venue for Okx {
             let _ = cx.finish_http_context(context);
             self.config_unanswered();
         }
-        if let Pending::Account(account::Request::LeverageRefresh { context, .. }) = &pending {
+        if let Pending::Account(
+            account::Request::LeverageRefresh { context, .. }
+            | account::Request::AmendReadBack { context, .. },
+        ) = &pending
+        {
             let _ = cx.finish_http_context(context);
         }
         self.request_failed(cx, pending, error);

@@ -293,6 +293,8 @@ pub struct OrderRow<'a> {
     pub move_trigger_px: &'a str,
     pub last: &'a str,
     pub lever: &'a str,
+    /// `-1` on a frame reporting an accepted amend that then failed.
+    pub amend_result: &'a str,
     #[serde(deserialize_with = "boolean")]
     pub reduce_only: bool,
 }
