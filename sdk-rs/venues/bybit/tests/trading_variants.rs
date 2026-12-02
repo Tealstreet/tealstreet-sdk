@@ -1764,6 +1764,10 @@ fn hyro_trailing_stop_noop_succeeds_and_definitive_rejection_allows_retry() {
         r#"{"retCode":110001,"retMsg":"position not exists"}"#,
     );
     assert!(h.result(2).unwrap().is_err());
+    // 110001 names a missing position here, not an order already gone (ENQ).
+    assert!(h.notices.iter().any(|notice| matches!(notice,
+        safe_cex_engine::Notice::CommandFailed { command: 2, error } if error.cause_code.is_none()
+    )));
     place(&mut h, 3, vec![opts]);
     h.await_request("/v5/position/trading-stop");
     assert!(h.has_request("/v5/position/trading-stop"));

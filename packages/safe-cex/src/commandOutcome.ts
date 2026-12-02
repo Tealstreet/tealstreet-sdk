@@ -248,7 +248,8 @@ export const engineEventClassified = (event: {
 };
 
 // Mirrors engine::ErrorCause. A syntax check alone would admit private uppercase values.
-const HISTORY_CAUSES: readonly string[] = [
+const ERROR_CAUSES: readonly string[] = [
+  'ORDER_GONE',
   'HISTORY_RATE_LIMITED',
   'HISTORY_AUTH_INVALID',
   'HISTORY_AUTH_PERMISSION',
@@ -263,7 +264,7 @@ const HISTORY_CAUSES: readonly string[] = [
   'HISTORY_TIMEOUT',
 ];
 
-/** Detached, closed history evidence for diagnostics; never copies a row or request. */
+/** Detached, closed cause and history evidence for diagnostics; never copies a row or request. */
 export const historyErrorDiagnostics = (
   value: unknown,
 ): { causeCode?: string; historyDecode?: HistoryDecodeDetail } => {
@@ -271,7 +272,7 @@ export const historyErrorDiagnostics = (
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return result;
   try {
     const { causeCode } = value as { causeCode?: unknown };
-    if (typeof causeCode === 'string' && HISTORY_CAUSES.includes(causeCode)) result.causeCode = causeCode;
+    if (typeof causeCode === 'string' && ERROR_CAUSES.includes(causeCode)) result.causeCode = causeCode;
   } catch {
     /* Unreadable metadata is absent. */
   }

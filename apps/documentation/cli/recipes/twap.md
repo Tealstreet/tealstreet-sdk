@@ -23,8 +23,9 @@ Ten market slices of $100 each, spaced evenly across 60 minutes.
 twap sell $500 into 5 over 30 reduce
 ```
 
-Plain TWAP, reduce-only. (See gotchas — `reduce` here is a fatfinger
-bypass marker, not a per-slice guarantee.)
+Plain TWAP, reduce-only. Every slice is placed reduce-only, so the TWAP
+winds a position down without overshooting into the other side. `reduce`
+also skips the fatfinger check.
 
 ```text
 twap buy $1000 into 10 over 60 chaser
@@ -66,10 +67,10 @@ Management. `<id-prefix>` is any unique leading substring of the run id.
 
 ## Gotchas
 
-- **`reduce` doesn't filter slice placement yet.** The keyword is parsed
-  and gates fatfinger (per [fatfinger](../reference/safety.md#fatfinger)),
-  but slices still go through the same buy/sell path. Treat it as a
-  fatfinger bypass, not a hard reduce-only guarantee.
+- **A reduce slice larger than what's left of the position never opens the
+  other side**, but the venue may refuse it outright. Bitunix rejects it as
+  an insufficient amount, so that slice fails and the remainder stays open.
+  Size a reduce TWAP to the position, and `close` whatever is left.
 - `timeout <pct> <action>` — pct is `(0, 100]`, action is `market` or
   `next`. `market` crosses at slice timeout; `next` skips the slice and
   carries its size into the schedule.

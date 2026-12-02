@@ -389,6 +389,19 @@
     ]
   },
   {
+    "name": "marginmode",
+    "aliases": [
+      "mmode"
+    ],
+    "description": "Show or switch margin mode (cross/isolated) for a symbol",
+    "examples": [
+      "marginmode",
+      "marginmode ETHUSDT",
+      "marginmode isolated",
+      "mmode cross ETHUSDT"
+    ]
+  },
+  {
     "name": "max",
     "aliases": [],
     "description": "Show the largest possible order size for the active symbol",

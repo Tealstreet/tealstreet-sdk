@@ -2,6 +2,8 @@
 //! Every serialized field is typed or shape-checked, so keys, tokens, order ids,
 //! prices, sizes, balances, labels and venue text cannot reach a notification.
 //! See `DELEGATED_RETENTION.md` "Host notification lane".
+use safe_cex_engine::engine::Fill;
+use safe_cex_engine::model::OrderSide;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -22,6 +24,10 @@ pub const WARNING_LEAD: Duration = Duration::from_secs(60 * 60);
 
 const ACCOUNT_DOMAIN: &[u8] = b"tealstreet/host-notify/account/v1";
 const FILL_DOMAIN: &[u8] = b"tealstreet/host-notify/fill/v1";
+/// TEAL-160 per-fill push token; the mobile client hashes the same input.
+pub const FILL_PUSH_DOMAIN: &[u8] = b"tealstreet/host-notify/fill-push/v2";
+/// A burst with more fills than this sends no tokens, so the phone shows its push.
+pub const MAX_FILL_TOKENS: usize = 16;
 const MAX_LABEL: usize = 64;
 
 /// Startup-only environment. An unset URL turns the whole lane off.
@@ -228,6 +234,18 @@ pub struct Scope {
     /// The venue account itself, the same for every user connected to it
     /// (`accounts::identity::venue_account`). Never sent; only `fill_key` uses it.
     pub venue_account: String,
+    /// TEAL-160: the init's exchange and account names, which the phone that toasts the
+    /// fill also knows. Without them a scope sends no fill push tokens.
+    pub push_account: Option<PushAccount>,
+}
+
+/// The account a fill push token is namespaced by, exactly as the client's init named it:
+/// order and execution ids repeat across venues and accounts (Binance spot client ids and
+/// USD-M order ids), so a token without it could pair one account's toast with another's push.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PushAccount {
+    pub exchange: String,
+    pub account: String,
 }
 
 impl Scope {
@@ -241,7 +259,17 @@ impl Scope {
             )),
             venue: label(venue).unwrap_or_else(|| "unknown".to_owned()),
             venue_account: venue_account.to_owned(),
+            push_account: None,
         }
+    }
+
+    /// Namespaces this scope's fill push tokens by the init's exchange and account names.
+    pub fn with_push_account(mut self, exchange: &str, account: &str) -> Self {
+        self.push_account = Some(PushAccount {
+            exchange: exchange.to_owned(),
+            account: account.to_owned(),
+        });
+        self
     }
 }
 
@@ -279,6 +307,10 @@ pub struct HostNotification {
     pub fill_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub placed_here: Option<bool>,
+    /// TEAL-160, `fill` only: one `fill_push_token` per fill the burst covers, so a
+    /// phone that already toasted every one of them can hide the push.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill_tokens: Option<Vec<String>>,
 }
 
 impl HostNotification {
@@ -305,6 +337,7 @@ impl HostNotification {
             fields: draft.fields,
             fill_key: None,
             placed_here: None,
+            fill_tokens: None,
         }
     }
 }
@@ -372,6 +405,35 @@ pub fn fill_key(scope: &Scope, symbol: &str, order_id: &str) -> String {
         FILL_DOMAIN,
         &[&scope.venue_account, &scope.venue, symbol, order_id],
     ))
+}
+
+/// One live fill exactly as its flush frame carries it, salted with the user and
+/// namespaced by the account: `sha256(domain, user, exchange, account, symbol, order id,
+/// event id, side, price bits, amount bits)`, first 16 bytes as hex. The phone derives the
+/// same token from the fill it decoded on that account; the event id is the frame's
+/// (`safe_cex_engine` `fill_output::event_id`).
+pub fn fill_push_token(user: &str, account: &PushAccount, fill: &Fill) -> String {
+    let event_id = fill.id.as_deref().unwrap_or(&fill.order_id);
+    let side = match fill.side {
+        OrderSide::Buy => "buy",
+        OrderSide::Sell => "sell",
+    };
+    let mut input = FILL_PUSH_DOMAIN.to_vec();
+    for part in [
+        user,
+        &account.exchange,
+        &account.account,
+        &fill.symbol,
+        &fill.order_id,
+        event_id,
+        side,
+    ] {
+        input.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        input.extend_from_slice(part.as_bytes());
+    }
+    input.extend_from_slice(&fill.price.to_bits().to_be_bytes());
+    input.extend_from_slice(&fill.amount.to_bits().to_be_bytes());
+    hex(&safe_cex_crypto::sha256(&input)[..16])
 }
 
 /// An opaque 16-hex collapse/correlation key for a value that must never be sent.

@@ -2368,6 +2368,7 @@ impl CommandWrites {
             return Err(Error::State);
         }
         let elements = fallback.elements.take();
+        let fallback_cause = fallback.cause_code;
         // Identity-only fallbacks declare no logical counts. They must neither
         // invent an empty partial result nor erase selected native counts.
         let plan_counts = elements
@@ -2517,6 +2518,16 @@ impl CommandWrites {
             // existing partial contract; do not invent execution uncertainty.
             None
         };
+        // An already-gone target is an expected refusal only when nothing else happened.
+        if error.cause_code.is_none() && fallback_cause == Some(crate::error::ErrorCause::OrderGone)
+        {
+            error.cause_code = fallback_cause;
+        }
+        if error.cause_code == Some(crate::error::ErrorCause::OrderGone)
+            && error.outcome != Some(Outcome::Rejected)
+        {
+            error.cause_code = None;
+        }
         // Earlier refusal text/evidence must not erase a later cooldown. Any
         // unresolved rate limit still constrains reconciliation; keep the
         // longest terminal pause, including the default for a missing header.

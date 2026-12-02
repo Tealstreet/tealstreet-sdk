@@ -1815,6 +1815,15 @@ fn an_amend_finding_its_order_gone_does_not_place_the_replacement() {
         r#"{"code":"25204","msg":"Order does not exist"}"#,
     );
     assert!(h.done[0].1.is_err());
+    // TEALSTREET-NEXT-ENQ: refused, nothing changed, reported with its closed cause.
+    assert_eq!(
+        h.failures[0].outcome,
+        Some(safe_cex_engine::Outcome::Rejected)
+    );
+    assert_eq!(
+        h.failures[0].cause_code,
+        Some(safe_cex_engine::error::ErrorCause::OrderGone)
+    );
     assert!(
         !h.requests
             .iter()

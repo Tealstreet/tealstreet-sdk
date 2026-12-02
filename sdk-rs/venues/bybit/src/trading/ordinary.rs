@@ -2241,8 +2241,12 @@ impl BybitLinear {
         weaken: bool,
         evidence: &[String],
         known_effects: bool,
+        gone: bool,
     ) -> Option<(Verdict, Option<ResendGrant>, VenueError)> {
         let mut fact = cx.classify_write(context, table, native, message).ok()?;
+        if gone && !known_effects {
+            fact = fact.order_gone();
+        }
         if weaken {
             fact = fact.unproven();
         }
@@ -2279,6 +2283,7 @@ impl BybitLinear {
             true,
             evidence,
             false,
+            false,
         ) {
             Some((_, _, error)) => Decision::Failed(error),
             None => Decision::Lost,
@@ -2307,7 +2312,7 @@ impl BybitLinear {
         ) && !(200..300).contains(&response.status)
         {
             return match Self::record_failure(cx, context, &PROTECTIVE, None,
-                "The protection change wasn’t confirmed. Check your open orders before trying again.".into(), true, &[], false) {
+                "The protection change wasn’t confirmed. Check your open orders before trying again.".into(), true, &[], false, false) {
                 Some((_, _, error)) => Decision::Failed(error),
                 None => Decision::Lost,
             };
@@ -2492,6 +2497,9 @@ impl BybitLinear {
             weaken,
             &evidence,
             false,
+            // An edit Bybit refuses as "order not exists": it already filled or was cancelled.
+            // Not a leg clear: its parent's fill may have left the leg live on the position.
+            matches!(planned.call, Call::Amend) && matches!(code, 110001 | 170213),
         ) else {
             return Decision::Lost;
         };

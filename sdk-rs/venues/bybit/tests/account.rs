@@ -778,6 +778,37 @@ fn amends_in_place_and_moves_attached_brackets_on_the_parent() {
 }
 
 #[test]
+fn an_amend_of_an_order_already_gone_is_an_expected_refusal() {
+    let mut h = ready();
+    h.command(Command::AmendOrder {
+        command: 12,
+        id: ORDER_ID.into(),
+        price: Some(1650.0),
+        amount: None,
+    });
+    let amend = h.take("/v5/order/amend");
+    h.reply(
+        amend.id,
+        200,
+        r#"{"retCode":110001,"retMsg":"order not exists or too late to amend","result":{},"retExtInfo":{},"time":1}"#,
+    );
+    let error = h
+        .notices
+        .iter()
+        .find_map(|notice| match notice {
+            safe_cex_engine::Notice::CommandFailed { command: 12, error } => Some(error),
+            _ => None,
+        })
+        .expect("a failed amend");
+    // TEALSTREET-NEXT-ENQ: refused, nothing changed, reported with its closed cause.
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::error::ErrorCause::OrderGone)
+    );
+}
+
+#[test]
 fn cancels_in_batches_and_treats_an_order_already_gone_as_canceled() {
     let mut h = ready();
     h.message(
