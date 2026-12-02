@@ -463,3 +463,79 @@ fn an_untimed_frame_after_the_proof_is_never_dropped_by_it() {
     );
     assert_eq!(row(&e).0, 97.0);
 }
+
+/// Claude review on #4024 at 990b465: with the tx time known, a frame stamped after
+/// it (an edit made elsewhere back to the planned 90) is newer than the proof.
+#[test]
+fn a_frame_after_the_tx_that_returns_to_the_planned_value_is_not_overwritten() {
+    let (mut e, socket, mut timers) = ready_live();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xmodify");
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        &order_frame_at("95", "2", "0", T1),
+    );
+    message(
+        &mut e,
+        socket,
+        NOW + 2.0,
+        &order_frame_at("90", "2", "0", T2),
+    );
+    assert_eq!(row(&e).0, 90.0);
+    prove_at(&mut e, &mut timers, &out, "0xmodify", T1);
+    assert_eq!(row(&e).0, 90.0, "the venue is at 90");
+}
+
+/// With the tx time known, a frame stamped before it that landed between plan and
+/// proof (an edit made elsewhere to 92) is older than the modify, which still moves.
+#[test]
+fn a_frame_before_the_tx_landing_before_the_proof_does_not_block_it() {
+    let (mut e, socket, mut timers) = ready_live();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xmodify");
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        &order_frame_at("92", "2", "0", T0),
+    );
+    assert_eq!(row(&e).0, 92.0);
+    prove_at(&mut e, &mut timers, &out, "0xmodify", T1);
+    assert_eq!(row(&e).0, 95.0, "the tx executed after that edit");
+}
+
+/// Only `transaction_time` shares the tx's clock and resolution: a row stamped by
+/// `updated_at` alone (whole seconds) in the tx's second is not ordered against it.
+#[test]
+fn a_frame_stamped_only_in_seconds_is_not_dropped_by_the_proof() {
+    let (mut e, socket, mut timers) = ready_live();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xmodify");
+    prove_at(&mut e, &mut timers, &out, "0xmodify", T1);
+    let seconds = T1 / 1_000_000;
+    message(
+        &mut e,
+        socket,
+        NOW + 2.0,
+        &format!(
+            r#"{{"channel":"account_all_orders:718895","orders":{{"1":[{{"order_index":"42","market_id":1,"status":"open","type":"limit","initial_base_amount":"2","filled_base_amount":"0","price":"97","updated_at":{seconds}}}]}}}}"#
+        ),
+    );
+    assert_eq!(row(&e).0, 97.0);
+}
+
+/// A tx time that is not a plain integer must not turn a proven modify into Unknown.
+#[test]
+fn a_fractional_tx_time_still_proves_the_modify() {
+    let (mut e, _, mut timers) = ready_live();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xmodify");
+    let tx = find(&out, "/api/v1/tx?by=hash&value=0xmodify").expect("tx status read");
+    reply(
+        &mut e,
+        &tx,
+        200,
+        r#"{"code":200,"hash":"0xmodify","status":2,"transaction_time":1796213362254877.5}"#,
+    );
+    let out = drain(&mut e, &mut timers);
+    assert!(matches!(terminal(&out, 8), Some(Ok(_))), "{out:?}");
+    assert_eq!(row(&e).0, 95.0);
+}
