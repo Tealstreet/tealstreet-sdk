@@ -281,6 +281,14 @@ impl Woo {
         let Some(job) = self.trading.active.as_mut() else {
             return;
         };
+        // The entry cancel succeeded; a lost cascade call is the unknown operation.
+        if let Next::Note(_, true) = next
+            && job.telemetry_unknown.is_none()
+        {
+            job.telemetry_unknown = job
+                .cascade_request
+                .map(|request| (request, answer.ok().map(|response| response.status)));
+        }
         match next {
             Next::Call(call) => job.steps.push_front(Step::Cascade(call)),
             Next::Reread(call) => {
