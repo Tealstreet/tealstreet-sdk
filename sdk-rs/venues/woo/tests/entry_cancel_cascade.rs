@@ -782,3 +782,28 @@ fn an_entry_never_seen_with_its_client_id_is_read_back_for_its_link() {
     let a = settle(&mut e, a);
     assert!(failure(&a).message.contains("may still be open"));
 }
+
+#[test]
+fn hedged_a_position_whose_side_and_sign_disagree_keeps_the_legs() {
+    // Claude review of 1123889f3: only a row that is certainly the other side lets the
+    // cascade go on; a LONG row with a negative holding proves nothing.
+    for row in [
+        r#"{"symbol":"PERP_BTC_USDT","holding":-0.02,"averageOpenPrice":60000,"leverage":10,"marginMode":"CROSS","positionSide":"LONG"}"#,
+        r#"{"symbol":"PERP_BTC_USDT","holding":0.02,"averageOpenPrice":60000,"leverage":10,"marginMode":"CROSS","positionSide":"SHORT"}"#,
+        r#"{"symbol":"PERP_BTC_USDT","holding":-0.02,"averageOpenPrice":60000,"leverage":10,"marginMode":"CROSS"}"#,
+    ] {
+        let mut e = linked();
+        e.store_mut().set_hedged(true);
+        let a = cancelled_unfilled(&mut e);
+        let r = only(&a, Method::Get, "/v3/positions");
+        let a = answer(&mut e, &r, 200, &positions(row));
+        assert!(http(&a).is_empty(), "{row}");
+        assert!(
+            done(&a)
+                .unwrap()
+                .unwrap_err()
+                .contains("protects your open"),
+            "{row}"
+        );
+    }
+}
