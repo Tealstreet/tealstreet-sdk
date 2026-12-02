@@ -735,3 +735,99 @@ fn a_stale_tpsl_frame_keeps_a_proven_stop() {
         "after the socket showed the edit, a new stop is a newer edit"
     );
 }
+
+fn limit_frame(price: &str, filled: &str, state: &str) -> String {
+    format!(
+        r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"{filled}","price":"{price}","state":"{state}"}}]}}"#
+    )
+}
+fn prove_limit_amend(h: &mut Harness, price: &str) {
+    h.actions.clear();
+    amend(h, OrderType::Limit, Some(price.parse().unwrap()), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply(
+        "order-detail",
+        &format!(r#"{{"code":"0","data":{{"orderId":"12","price":"{price}","size":"10","state":"live"}}}}"#),
+    );
+    assert!(done(h), "{:?}", failure(h).map(|e| e.message));
+}
+
+/// Two proven edits before any frame: frames from before either one are stale.
+#[test]
+fn frames_older_than_any_unreconciled_amend_are_stale() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    prove_limit_amend(&mut h, "61000");
+    prove_limit_amend(&mut h, "62000");
+    for old in ["60000", "61000"] {
+        h.ws(&limit_frame(old, "0", "live"));
+        assert_eq!(stored(&h, "12").price, 62000.0, "the {old} frame is stale");
+    }
+    h.ws(&limit_frame("62000", "0", "live"));
+    h.ws(&limit_frame("60000", "0", "live"));
+    assert_eq!(
+        stored(&h, "12").price,
+        60000.0,
+        "after the edit shows, it is newer"
+    );
+}
+
+/// A stale frame keeps the proven price but still carries its fill progress.
+#[test]
+fn a_stale_partial_fill_frame_keeps_the_price_and_takes_the_fill() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    prove_limit_amend(&mut h, "61000");
+    h.ws(&limit_frame("60000", "2", "partially_filled"));
+    let row = stored(&h, "12");
+    assert_eq!(row.price, 61000.0);
+    assert!((row.filled - 0.002).abs() < 1e-12, "{}", row.filled);
+    assert!((row.remaining - 0.008).abs() < 1e-12, "{}", row.remaining);
+    let extra = row.extra.expect("native sizes");
+    assert_eq!(extra.filled_in_placement_units, Some(2.0));
+    assert_eq!(extra.remaining_native, Some(8.0));
+}
+
+/// The entry's own frame carries its attached triggers, which a later replacement
+/// re-attaches: one sent before the stop edit must not put the old stop back.
+#[test]
+fn a_stale_entry_frame_keeps_the_proven_stop_for_a_later_replacement() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"success","data":{"orderId":"12","code":"0","msg":null}}"#,
+    );
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"}]}"#);
+    // A resize of the entry goes through the guarded replacement, which re-attaches its legs.
+    h.actions.clear();
+    amend(&mut h, OrderType::Limit, Some(60000.0), Some(12.0));
+    h.reply(
+        "cancel-batch-orders",
+        r#"{"code":"0","data":[{"orderId":"12","code":"0","msg":null}]}"#,
+    );
+    let timer = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == h.now + 350.0 => Some(*timer),
+            _ => None,
+        })
+        .expect("the post-cancel pause");
+    let at = h.now + 350.0;
+    h.handle(at, Event::TimerFired { timer });
+    h.collect();
+    h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"0"}}"#);
+    let replacement = h.take("batch-orders");
+    assert_eq!(
+        body(&replacement)[0]["attachAlgoOrders"][0]["slTriggerPrice"],
+        "56000"
+    );
+}
