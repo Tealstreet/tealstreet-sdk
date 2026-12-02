@@ -241,8 +241,10 @@ fn a_proven_trigger_amend_reads_back_its_advanced_order() {
     assert_eq!(shape(&h, "77").0, 82.0);
 }
 
+/// CodeRabbit on #4026: a census here could answer from a replica still at the
+/// first edit. A read newer than every write the order took is the newest state.
 #[test]
-fn a_confirming_read_that_loses_its_compare_asks_for_a_census() {
+fn a_read_newer_than_every_write_applies_though_its_row_moved_since_planning() {
     let mut h = ready();
     amend(&mut h, 1, ID, 95.0, None, ID);
     let first = read_request(&mut h).expect("first read-back");
@@ -250,8 +252,104 @@ fn a_confirming_read_that_loses_its_compare_asks_for_a_census() {
     let second = read_request(&mut h).expect("second read-back");
     h.respond(&first, &detail(&order("95", "1", "0", 2_000)));
     assert_eq!(shape(&h, ID).0, 95.0);
-    h.actions.retain(|a| !matches!(a, Action::Http(_)));
     h.respond(&second, &detail(&order("96", "1", "0", 3_000)));
+    assert_eq!(shape(&h, ID).0, 96.0);
+}
+
+#[test]
+fn a_read_the_stream_already_showed_still_takes_its_larger_fill() {
+    let mut h = ready();
+    amend(&mut h, 1, ID, 95.0, None, ID);
+    h.ws("user.order", &order("95", "1", "0", 1_800));
+    let read = read_request(&mut h).expect("a read-back");
+    h.respond(&read, &detail(&order("95", "1", "0.4", 2_000)));
+    assert_eq!(shape(&h, ID), (95.0, 1.0, 0.4, 0.6, OPEN));
+}
+
+#[test]
+fn a_conflicting_frame_at_the_reads_own_time_keeps_the_row_and_owes_a_census() {
+    let mut h = ready();
+    amend(&mut h, 1, ID, 95.0, None, ID);
+    let read = read_request(&mut h).expect("a read-back");
+    h.respond(&read, &detail(&order("95", "1", "0", 2_000)));
+    h.ws("user.order", &order("90", "1", "0.4", 2_000));
+    assert_eq!(shape(&h, ID), (95.0, 1.0, 0.4, 0.6, OPEN));
+    assert!(census_asked(&h), "{:?}", h.actions);
+}
+
+/// Answers the census chain (positions, balance, both order lists) with `rows`.
+fn answer_census(h: &mut Harness, rows: &str) -> bool {
+    h.reply("get-positions", EMPTY);
+    h.reply("user-balance", BALANCE);
+    let asked = h
+        .actions
+        .iter()
+        .any(|a| matches!(a, Action::Http(r) if r.url.contains("private/get-open-orders")));
+    if asked {
+        h.reply(
+            "private/get-open-orders",
+            &format!(r#"{{"code":0,"result":{{"data":[{rows}]}}}}"#),
+        );
+        h.reply("advanced/get-open-orders", EMPTY);
+    }
+    asked
+}
+
+#[test]
+fn a_failed_read_owes_an_order_census_even_off_its_usual_cycle() {
+    let mut h = ready();
+    amend(&mut h, 1, ID, 95.0, None, ID);
+    let read = read_request(&mut h).expect("a read-back");
+    h.respond(&read, r#"{"code":10001,"message":"SYS_ERROR"}"#);
+    assert!(answer_census(&mut h, &order("95", "1", "0", 2_000)));
+    assert_eq!(shape(&h, ID).0, 95.0);
+}
+
+#[test]
+fn a_census_owed_while_one_is_out_still_reads_the_orders() {
+    let mut h = ready();
+    amend(&mut h, 1, ID, 95.0, None, ID);
+    let first = read_request(&mut h).expect("first read-back");
+    amend(&mut h, 2, ID, 96.0, None, ID);
+    let second = read_request(&mut h).expect("second read-back");
+    // The first failure starts a census; the second lands while it is out.
+    h.respond(&first, r#"{"code":10001,"message":"SYS_ERROR"}"#);
+    h.respond(&second, r#"{"code":10001,"message":"SYS_ERROR"}"#);
+    assert!(answer_census(&mut h, &order("96", "1", "0", 3_000)));
+    assert_eq!(shape(&h, ID).0, 96.0);
+}
+
+#[test]
+fn a_stale_census_row_keeps_the_proven_row_but_advances_its_fill() {
+    let mut h = ready();
+    amend(&mut h, 1, ID, 95.0, None, ID);
+    let read = read_request(&mut h).expect("a read-back");
+    h.respond(&read, &detail(&order("95", "1", "0", 2_000)));
+    amend(&mut h, 2, ID, 96.0, None, ID);
+    let failed = read_request(&mut h).expect("second read-back");
+    h.respond(&failed, r#"{"code":10001,"message":"SYS_ERROR"}"#);
+    assert!(answer_census(&mut h, &order("90", "1", "0.4", 1_500)));
+    assert_eq!(shape(&h, ID), (95.0, 1.0, 0.4, 0.6, OPEN));
+}
+
+#[test]
+fn a_conflicting_census_row_at_the_proofs_own_time_keeps_the_row_and_reads_again() {
+    let mut h = ready();
+    amend(&mut h, 1, ID, 95.0, None, ID);
+    let read = read_request(&mut h).expect("a read-back");
+    h.respond(&read, &detail(&order("95", "1", "0", 2_000)));
+    amend(&mut h, 2, ID, 96.0, None, ID);
+    let failed = read_request(&mut h).expect("second read-back");
+    h.respond(&failed, r#"{"code":10001,"message":"SYS_ERROR"}"#);
+    assert!(answer_census(&mut h, &order("90", "1", "0", 2_000)));
     assert_eq!(shape(&h, ID).0, 95.0);
     assert!(census_asked(&h), "{:?}", h.actions);
+}
+
+#[test]
+fn a_venue_time_far_ahead_of_the_clock_never_freezes_the_row() {
+    let mut h = ready();
+    h.ws("user.order", &order("90", "1", "0", 86_400_000_000));
+    h.ws("user.order", &order("93", "1", "0", 2_000));
+    assert_eq!(shape(&h, ID).0, 93.0);
 }
