@@ -2947,3 +2947,16 @@ ceil((18481787 + 10 KiB) / 1 KiB) KiB = 18492416.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18481787 | 18475008 | 18492416 |
+
+## 2026-12-02 — #4027 raises the okx family cap (TEAL-226)
+
+At #4027 head `b8af53b3`, Rust SDK run 46900293337 fails `wasm family (okx)` (job
+143528907795) and `replay measurement (okx)` (job 143528911428) with `venue wasm
+2320410 exceeds 2313216`. The growth is this PR's own: the amend read-back and the
+per-order write record that orders frames and census rows by `uTime`, with the
+stale-frame fill merge. Rule 17 gives ceil((2320410 + 10 KiB) / 1 KiB) KiB = 2331648.
+The combined cap follows once a run measures it on top of #4008.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| okx | 2320410 | 2313216 | 2331648 |
