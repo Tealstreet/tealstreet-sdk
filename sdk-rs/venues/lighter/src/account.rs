@@ -2769,10 +2769,6 @@ impl Lighter {
                     {
                         return;
                     }
-                    if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
-                        self.account.modify_executed.remove(&order.id);
-                        self.account.frame_times.remove(&order.id);
-                    }
                     if self
                         .account
                         .order_source
@@ -2784,7 +2780,11 @@ impl Lighter {
                     self.account
                         .order_source
                         .insert(order.id.clone(), order.last_update);
-                    if !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                    // Only an accepted terminal frame ends the order's records.
+                    if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                        self.account.modify_executed.remove(&order.id);
+                        self.account.frame_times.remove(&order.id);
+                    } else {
                         self.note_order_write(&order.id, venue_time);
                     }
                     let client_index = client_order_index(row);
