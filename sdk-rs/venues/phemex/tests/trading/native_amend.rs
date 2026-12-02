@@ -282,3 +282,93 @@ fn an_accepted_replace_leaves_a_closed_order_at_its_fill_price() {
     assert_eq!(stored.status, OrderStatus::Closed);
     assert_eq!(stored.price, old);
 }
+
+/// TEAL-212: an accepted replace keeps the order's id, and the command reports it.
+/// The hosted DELEGATED receipt settles an ID-less ordinary amend as Unknown.
+#[test]
+fn an_accepted_replace_reports_the_order_it_kept() {
+    let mut e = engine();
+    plain(&mut e);
+    let a = amend(&mut e, Some(67900.), None);
+    let w = writes(&a);
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    assert_eq!(done(&a).as_deref(), Ok(r#"["old"]"#));
+}
+
+/// The live private frame of one replace (BTCUSDT, 2026-12-02): the replaced
+/// version as `ReplaceToCanceled`/Canceled, then the same orderID `ReAdded`/New,
+/// both with the same timestamps.
+fn replace_rows(old_price: &str, new_price: &str) -> [Value; 2] {
+    let row = |status: &str, exec: &str, price: &str, leaves: &str| {
+        json!({
+            "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+            "ordType":"Limit","ordStatus":status,"execStatus":exec,"action":"Replace",
+            "tradeType":"Replace","execID":"00000000-0000-0000-0000-000000000000",
+            "execQty":"0.1","execPriceRp":old_price,"orderQty":"0.1","cumQty":"0",
+            "leavesQty":leaves,"priceRp":price,"timeInForce":"GoodTillCancel",
+            "actionTimeNs":1_950_000_000_u64,"transactTimeNs":1_950_000_100_u64
+        })
+    };
+    [
+        row("Canceled", "ReplaceToCanceled", old_price, "0"),
+        row("New", "ReAdded", new_price, "0.1"),
+    ]
+}
+
+fn resting(e: &mut Engine<PhemexPerpetuals>, socket: SocketId) {
+    ws_orders(
+        e,
+        socket,
+        vec![json!({
+            "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+            "ordType":"Limit","ordStatus":"New","execStatus":"New","orderQty":"0.1","cumQty":"0",
+            "leavesQty":"0.1","priceRp":"69000","timeInForce":"GoodTillCancel",
+            "transactTimeNs":1_900_000_000_u64
+        })],
+    );
+}
+
+fn assert_open_at(e: &Engine<PhemexPerpetuals>, price: f64) {
+    let stored = e.store().order("old").expect("the replaced order stays in the store");
+    assert_eq!(stored.status, OrderStatus::Open);
+    assert_eq!(stored.price, price);
+}
+
+/// TEAL-212: the `ReplaceToCanceled` row is not the order ending. Taken as terminal,
+/// it hid a live order and fenced out every later row for it until a re-init.
+#[test]
+fn a_replace_frame_keeps_the_order_open_at_its_new_price() {
+    let (mut e, socket) = authenticated("Merged");
+    resting(&mut e, socket);
+    let a = amend(&mut e, Some(67900.), None);
+    let w = writes(&a);
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    assert_eq!(done(&a).as_deref(), Ok(r#"["old"]"#));
+    ws_orders(&mut e, socket, replace_rows("69000", "67900").to_vec());
+    assert_open_at(&e, 67900.);
+}
+
+/// The two rows may arrive in separate frames: the first alone leaves the order open.
+#[test]
+fn a_replace_split_across_frames_never_hides_the_order() {
+    let (mut e, socket) = authenticated("Merged");
+    resting(&mut e, socket);
+    let [replaced_out, readded] = replace_rows("69000", "67900");
+    ws_orders(&mut e, socket, vec![replaced_out]);
+    assert_open_at(&e, 69000.);
+    ws_orders(&mut e, socket, vec![readded]);
+    assert_open_at(&e, 67900.);
+}
+
+/// After a replace, a private snapshot still listing the order keeps it.
+#[test]
+fn a_snapshot_after_a_replace_keeps_the_order() {
+    let (mut e, socket) = authenticated("Merged");
+    resting(&mut e, socket);
+    let [replaced_out, readded] = replace_rows("69000", "67900");
+    ws_orders(&mut e, socket, vec![replaced_out, readded.clone()]);
+    let text = json!({"type":"snapshot","orders_p":[readded]}).to_string();
+    e.handle(1003., Event::WsMessage { socket, text: &text });
+    e.drain_actions().for_each(drop);
+    assert_open_at(&e, 67900.);
+}
