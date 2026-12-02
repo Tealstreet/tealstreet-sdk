@@ -371,6 +371,8 @@ const isUnansweredTransportFailure = (message) =>
 /** A soft-shape read's transient failure kind, if it was one: the request was never answered. */
 const transientReadKind = (message) =>
   isRequestTimeout(message) ? 'timeout' : isUnansweredTransportFailure(message) ? 'network' : undefined;
+/** Fetch/refresh ops only read; any other op (orders, cancels, settings, algos) keeps its failure unclassified. */
+const isReadCommand = (op) => typeof op === 'string' && /^(?:fetch|refresh)[A-Z]/.test(op) && !writeCommandOf(op);
 
 export class CommandTimeoutError extends Error {
   constructor(timeoutMs, command) {
@@ -1727,6 +1729,9 @@ export class EngineHost {
               error.failedOrderIndex = details.failedOrderIndex;
             }
           } catch { /* Plain venue errors carry only their message. */ }
+          // Classified like the worker path, so a listed read can be tagged transient (EQV/EQZ).
+          const kind = isReadCommand(pending.identity.op) ? transientReadKind(error.message) : undefined;
+          if (kind) error.kind = kind;
           commandReceiptSnapshot(error, pending.identity);
           this.settleCommand(action.command, error, true);
         }
