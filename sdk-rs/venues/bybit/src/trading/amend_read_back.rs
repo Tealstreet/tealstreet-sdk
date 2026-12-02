@@ -2,7 +2,7 @@
 //! once a read of the order by id shows the edit, on every variant. Rules and
 //! their reasons: the README's "Amend read-back".
 use super::{STOP_LOSS_SUFFIX, TAKE_PROFIT_SUFFIX, spot_order_filter};
-use crate::account::{Mapped, Request, map_order};
+use crate::account::{Mapped, ReadOrder, Request, advance_fill, map_order};
 use crate::sign::Query;
 use crate::wire::{Listed, OrderRow};
 use crate::{BybitLinear, Pending, Rest, Then};
@@ -168,15 +168,20 @@ impl BybitLinear {
         let Some(mapped) = mapped.filter(|mapped| read.confirmed_by(mapped)) else {
             return self.refresh_order_source(cx);
         };
-        // A newer write already stands; it needs no correcting.
-        if self
+        match self
             .account
-            .newer_write_since(&read.order_id, read.mark, mapped.updated)
+            .read_order(&read.order_id, read.mark, mapped.updated)
         {
-            return;
+            // A newer write already stands; older frames cannot move it back.
+            ReadOrder::Older => return,
+            // Nothing orders the read against an untimed write: re-read.
+            ReadOrder::Unordered => return self.refresh_order_source(cx),
+            ReadOrder::Current => {}
         }
         let now = cx.now;
-        let (mut moved, mut behind) = (false, false);
+        // The parent's fill never runs backwards, whatever the read shows.
+        let filled = cx.store.order(&read.order_id).map(|order| order.filled);
+        let mut behind = false;
         for row in &read.rows {
             let shown = mapped.orders.iter().find(|order| order.id == row.id);
             let stored = cx.store.order(&row.id);
@@ -203,12 +208,19 @@ impl BybitLinear {
                 }),
                 None => cx.store.remove_orders(&[row.id.as_str()]),
             }
-            moved = true;
         }
-        if moved {
-            self.account
-                .note_amend_proven(&read.order_id, mapped.updated);
+        if let Some(filled) = filled {
+            advance_fill(
+                cx,
+                &Order {
+                    filled,
+                    ..mapped.orders[0].clone()
+                },
+            );
         }
+        // Moved or already shown, the read's time joins the order's writes.
+        self.account
+            .note_amend_proven(&read.order_id, mapped.updated);
         if behind {
             self.refresh_order_source(cx);
         }

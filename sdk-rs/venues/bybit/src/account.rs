@@ -187,8 +187,9 @@ pub enum Request {
 }
 
 /// A stale frame's larger fill on the stored order and its legs, recomputing
-/// what is left in the units `map_order` uses.
-fn advance_fill(cx: &mut Cx<'_, Pending>, frame: &Order) {
+/// what is left in the units `map_order` uses. It leaves `last_update` alone:
+/// the row is no fresher than before, so a newer census may still replace it.
+pub(crate) fn advance_fill(cx: &mut Cx<'_, Pending>, frame: &Order) {
     let Some(stored) = cx.store.order(&frame.id) else {
         return;
     };
@@ -197,7 +198,6 @@ fn advance_fill(cx: &mut Cx<'_, Pending>, frame: &Order) {
     }
     let left = (stored.amount - frame.filled).max(0.0);
     let inverse = is_inverse_symbol(&frame.symbol);
-    let now = cx.now;
     let reshape = |order: &mut Order| {
         if inverse {
             let extra = order.extra.get_or_insert_with(OrderExtra::default);
@@ -205,7 +205,6 @@ fn advance_fill(cx: &mut Cx<'_, Pending>, frame: &Order) {
             extra.remaining_notional = Some(left);
             order.remaining = inverse_remaining(left, order.price);
         }
-        order.last_update = now;
     };
     cx.store.update_order(&frame.id, |order| {
         order.filled = frame.filled;
@@ -352,9 +351,6 @@ pub struct AccountState {
     /// read-back can order itself against all of them (TEAL-226).
     order_writes: HashMap<String, OrderWrites>,
     order_write_seq: u64,
-    /// The newest read-back `updatedTime` of a proven amend: a resting-order frame
-    /// stamped before it predates the edit and keeps only its fill (TEAL-226).
-    amend_fences: HashMap<String, u64>,
     tick_timer: Option<TimerId>,
     partial_stop_refresh: Option<TimerId>,
     position_version: u32,
@@ -407,6 +403,17 @@ impl Request {
     }
 }
 
+/// Where a read-back stands against an order's writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReadOrder {
+    /// Nothing written is newer, and every write since the send is ordered.
+    Current,
+    /// A write stamped after the read already stands.
+    Older,
+    /// A write since the send carries no time to order it by.
+    Unordered,
+}
+
 /// One order's writes: the sequence of the last, the sequence of the last
 /// untimed one, and the newest venue time any of them carried.
 #[derive(Clone, Copy, Default)]
@@ -433,24 +440,34 @@ impl AccountState {
         self.order_write_seq
     }
 
-    /// Whether a read at venue time `at` is older than anything written to the
-    /// order (an earlier proof included), or a write since `mark` cannot be ordered.
-    pub(crate) fn newer_write_since(&self, id: &str, mark: u64, at: Option<u64>) -> bool {
-        self.order_writes.get(id).is_some_and(|writes| match at {
-            Some(at) => writes.newest.is_some_and(|newest| newest > at) || writes.untimed > mark,
-            None => writes.last > mark,
-        })
+    /// Whether the order has taken a write stamped after venue time `at`.
+    pub(crate) fn written_after(&self, id: &str, at: u64) -> bool {
+        self.order_writes
+            .get(id)
+            .and_then(|writes| writes.newest)
+            .is_some_and(|newest| newest > at)
     }
 
-    /// A proven amend read back at `at`: frames stamped before it are stale, and
-    /// a census or Hyro snapshot read before it is read again. A proof is never
-    /// older than a recorded write (`newer_write_since`), so the fence only rises.
+    /// How a read at venue time `at` stands against what the order has taken
+    /// since `mark` (earlier proofs included).
+    pub(crate) fn read_order(&self, id: &str, mark: u64, at: Option<u64>) -> ReadOrder {
+        let Some(writes) = self.order_writes.get(id) else {
+            return ReadOrder::Current;
+        };
+        match at {
+            Some(at) if writes.newest.is_some_and(|newest| newest > at) => ReadOrder::Older,
+            Some(_) if writes.untimed > mark => ReadOrder::Unordered,
+            None if writes.last > mark => ReadOrder::Unordered,
+            _ => ReadOrder::Current,
+        }
+    }
+
+    /// A proven amend read back at `at`: its time joins the order's writes, so an
+    /// older frame, census row or read cannot move the row back, and a Hyro
+    /// snapshot read before it is read again.
     pub(crate) fn note_amend_proven(&mut self, id: &str, at: Option<u64>) {
         self.revision = self.revision.wrapping_add(1);
         self.note_order_write(id, at);
-        if let Some(at) = at {
-            self.amend_fences.insert(id.to_owned(), at);
-        }
     }
 
     fn mark_orders_stale(&mut self) {
@@ -1426,6 +1443,24 @@ impl BybitLinear {
         }
     }
 
+    /// A resting census or snapshot row stamped before a write the order took.
+    fn stale_order_row(&self, mapped: &Mapped) -> bool {
+        mapped.orders[0].status == OrderStatus::Open
+            && mapped
+                .updated
+                .is_some_and(|at| self.account.written_after(&mapped.orders[0].id, at))
+    }
+
+    fn stored_rows(&self, store: &Store, mapped: &Mapped) -> Vec<Order> {
+        let parent = &mapped.orders[0].id;
+        store
+            .orders()
+            .iter()
+            .filter(|order| parent_order_id(&order.id) == parent)
+            .cloned()
+            .collect()
+    }
+
     fn stale_terminal_snapshot(&mut self, mapped: &Mapped) -> bool {
         let parent = &mapped.orders[0];
         if mapped.terminal {
@@ -1751,6 +1786,12 @@ impl BybitLinear {
                     .trailing_profit
                     .insert(mapped.orders[0].id.clone());
             }
+            // Older than a write the order already took (TEAL-226): its stored rows stand.
+            if self.stale_order_row(&mapped) {
+                orders.extend(self.stored_rows(cx.store, &mapped));
+                continue;
+            }
+            self.account.note_order_write(&id, mapped.updated);
             orders.extend(mapped.orders);
         }
         let active: HashSet<_> = orders
@@ -2672,17 +2713,17 @@ impl BybitLinear {
         }
         let parent = mapped.orders[0].id.clone();
         if matches!(status, "New" | "Untriggered" | "PartiallyFilled") {
-            // Stamped before a proven amend's read-back: it predates the edit, and
-            // only its fill, which never runs backwards, is taken.
-            if let (Some(&fence), Some(at)) =
-                (self.account.amend_fences.get(&parent), mapped.updated)
-                && at < fence
+            // Stamped before something the order already took (a frame, census row
+            // or proven amend): it moves no price or size, and only its fill, which
+            // never runs backwards, is taken (TEAL-226).
+            if mapped
+                .updated
+                .is_some_and(|at| self.account.written_after(&parent, at))
             {
                 return advance_fill(cx, &mapped.orders[0]);
             }
             self.account.note_order_write(&parent, mapped.updated);
         } else if mapped.terminal {
-            self.account.amend_fences.remove(&parent);
             self.account.note_order_write(&parent, mapped.updated);
         }
         self.note_position_bound(&mapped);
@@ -3480,6 +3521,11 @@ impl BybitLinear {
             if mapped.trailing_profit {
                 trailing_new.push(identity());
             }
+            // Older than a write the order already took (TEAL-226): its stored rows stand.
+            if self.stale_order_row(&mapped) {
+                orders.extend(self.stored_rows(cx.store, &mapped));
+                continue;
+            }
             census_times.push((identity(), mapped.updated));
             orders.extend(mapped.orders);
         }
@@ -3582,9 +3628,6 @@ impl BybitLinear {
             let store = &*cx.store;
             self.account
                 .order_writes
-                .retain(|id, _| store.order(id).is_some());
-            self.account
-                .amend_fences
                 .retain(|id, _| store.order(id).is_some());
             for (id, symbol) in priced {
                 if !refused.contains(&symbol) {

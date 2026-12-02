@@ -115,11 +115,19 @@ showing the read, or a newer write, needs no re-read.
 Clearing an attached leg (`stopLoss`/`takeProfit` amended to `0`) is an amend too.
 The leg goes only once the read shows it gone, not on the ack.
 
-After the move, a resting-order frame stamped before the read's `updatedTime`
-moves no price or size. It only advances the fill, which never runs backwards,
-recomputing what is left (both units on inverse). Terminal and untimed frames
-always apply. The proof also bumps the order revision, so a census or Hyro
-snapshot read before it is read again.
+Every frame, census row, Hyro snapshot row and proof records the newest
+`updatedTime` the order has taken. A resting-order frame stamped before it moves
+no price or size, whether a proof or another frame set it. It only advances the
+fill, which never runs backwards, recomputing what is left in both units on
+inverse, and leaves `last_update` alone. A resting census or snapshot row stamped
+before it keeps the stored rows. Terminal and untimed frames always apply.
+
+A confirming read also keeps a larger fill the store already holds. A read older
+than a recorded write moves nothing and needs no re-read, since the newer write
+already stands. One that an untimed write since the send leaves unordered
+re-reads the orders. The read's time is recorded even when the row already
+showed it. The proof also bumps the order revision, so a Hyro snapshot read
+before it is read again.
 
 Demo, HyroTrader and Brazil used to publish the amend from the ack
 (`apply_local_write`). They now take the read-back as well: they have no reliable
