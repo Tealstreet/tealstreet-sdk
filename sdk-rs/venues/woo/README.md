@@ -47,7 +47,8 @@ WOO client IDs. This client also remembers the links it placed, by native entry
 ID, until the entry's row turns terminal, so a row that arrives without its
 client ID still cascades. Ingestion marks every ordinary row that carried
 `client_order_id` (null or 0 for a plain order); an entry never seen with the
-field is read back after its cancel, and WOO's row names its link or proves it
+field, or with a reserved ID that isn't an entry link, is read back after its
+cancel, and WOO's row names its link or proves it
 plain (null, 0 or a caller ID outside the range); a read-back that omits the
 field warns.
 

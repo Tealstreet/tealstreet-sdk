@@ -915,10 +915,14 @@ impl Woo {
                             .and_then(cascade::entry_link)
                     })
                     .map(Some)
-                    // Never seen with its client ID: the read-back tells whether it's linked.
+                    // Never seen with its client ID, or one in the reserved range that
+                    // isn't an entry link: the read-back tells whether it's linked.
                     .or_else(|| {
-                        (order.client_order_id.is_none() && !self.trading.identified.contains(&id))
-                            .then_some(None)
+                        match order.client_order_id.as_deref() {
+                            None => !self.trading.identified.contains(&id),
+                            Some(client) => cascade::reserved(client),
+                        }
+                        .then_some(None)
                     })
                     .filter(|_| order.filled == 0.0);
                 let follow = link.map(|stem| cascade::Cascade {

@@ -83,13 +83,12 @@ pub enum Request {
         revision: u64,
     },
 }
-/// Rows a snapshot could not map; known ids keep their stored copy, and a row
-/// without an id keeps every stored row of the list.
 /// Tells an omitted field from a present one, null included.
 fn present_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<f64>>, D::Error> {
     optional_number(d).map(Some)
 }
-
+/// Rows a snapshot could not map; known ids keep their stored copy, and a row
+/// without an id keeps every stored row of the list.
 #[derive(Default)]
 pub struct Skipped(RowKeys);
 impl Skipped {

@@ -591,15 +591,13 @@ fn an_unlinked_entry_cancels_as_before() {
     // link (an_entry_never_seen_with_its_client_id_is_read_back_for_its_link).
     // TEAL-182 review: a reserved ID that isn't an entry link is read back now
     // (a_reserved_client_id_that_isnt_an_entry_link_is_read_back).
-    for client in [Some("123")] {
-        let mut e = engine();
-        e.store_mut().set_orders(vec![entry(client)]);
-        let a = cancel(&mut e, &[ENTRY]);
-        let r = only(&a, Method::Delete, "/v1/order");
-        let a = answer(&mut e, &r, 200, CANCEL_SENT);
-        assert!(http(&a).is_empty(), "{client:?}");
-        assert_eq!(done(&a).unwrap(), Ok("[]".into()));
-    }
+    let mut e = engine();
+    e.store_mut().set_orders(vec![entry(Some("123"))]);
+    let a = cancel(&mut e, &[ENTRY]);
+    let r = only(&a, Method::Delete, "/v1/order");
+    let a = answer(&mut e, &r, 200, CANCEL_SENT);
+    assert!(http(&a).is_empty());
+    assert_eq!(done(&a).unwrap(), Ok("[]".into()));
 }
 
 #[test]
