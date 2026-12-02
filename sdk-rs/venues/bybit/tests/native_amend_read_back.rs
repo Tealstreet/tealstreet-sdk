@@ -637,38 +637,70 @@ fn acked_amend(h: &mut Harness, command: u32, price: f64) {
     ack(h, &request, "o1");
 }
 
+/// Both edits go out before either read-back answers, then the first proof moves
+/// the row to 101; returns the second read's request id.
+fn two_amends_in_flight(h: &mut Harness) -> safe_cex_engine::RequestId {
+    settle_startup_reads(h, &listed("100", "1", "0", 1_000, ""));
+    h.requests.clear();
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    acked_amend(h, 7, 101.0);
+    acked_amend(h, 8, 102.0);
+    let reads: Vec<_> = h
+        .requests
+        .iter()
+        .filter(|r| r.url.contains(&format!("{READ_BACK}o1")))
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(reads.len(), 2, "{:?}", h.paths());
+    h.reply(reads[0], 200, &page(&listed("101", "1", "0", 2_000, "")));
+    assert_eq!(shape(h, "o1"), (101.0, 1.0, 0.0, 1.0));
+    h.requests.retain(|r| r.id != reads[0]);
+    h.now += 1_000.0;
+    reads[1]
+}
+
+/// CodeRabbit on #4026: a census asked for here could answer from a replica still
+/// at 101 and leave the row behind. A timed read ordered after every write the
+/// order took is the newest state there is, so it applies at once.
 #[test]
-fn a_confirming_read_that_loses_its_compare_asks_for_the_orders_again() {
+fn a_timed_read_newer_than_every_write_applies_though_its_row_moved_since_the_send() {
     for variant in [Variant::Linear, Variant::Demo] {
         let mut h = ready_keep(variant);
-        settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, ""));
-        h.requests.clear();
-        h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
-        // Both edits go out before either read-back answers.
-        acked_amend(&mut h, 7, 101.0);
-        acked_amend(&mut h, 8, 102.0);
-        let reads: Vec<_> = h
-            .requests
-            .iter()
-            .filter(|r| r.url.contains(&format!("{READ_BACK}o1")))
-            .map(|r| r.id)
-            .collect();
-        assert_eq!(reads.len(), 2, "{variant:?}: {:?}", h.paths());
-        h.reply(reads[0], 200, &page(&listed("101", "1", "0", 2_000, "")));
-        assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.0, 1.0), "{variant:?}");
-        h.requests.retain(|r| r.id != reads[0]);
-        h.now += 1_000.0;
-        // The second read confirms 102 but the row no longer reads 100.
-        h.reply(reads[1], 200, &page(&listed("102", "1", "0", 3_000, "")));
-        h.requests.retain(|r| r.id != reads[1]);
-        assert!(
-            h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT"),
-            "{variant:?}: {:?}",
-            h.paths()
-        );
-        answer_order_reads(&mut h, &listed("102", "1", "0", 3_000, ""));
+        let second = two_amends_in_flight(&mut h);
+        h.reply(second, 200, &page(&listed("102", "1", "0", 3_000, "")));
+        assert_eq!(shape(&h, "o1"), (102.0, 1.0, 0.0, 1.0), "{variant:?}");
+        // A lagging census still at 101 cannot undo it.
+        h.requests.retain(|r| r.id != second);
+        h.now += 1.0;
+        reconnect(&mut h);
+        settle_startup_reads(&mut h, &listed("101", "1", "0", 2_000, ""));
         assert_eq!(shape(&h, "o1"), (102.0, 1.0, 0.0, 1.0), "{variant:?}");
     }
+}
+
+#[test]
+fn an_untimed_read_that_loses_its_compare_asks_for_the_orders_again() {
+    let mut h = ready_keep(Variant::Linear);
+    let second = two_amends_in_flight(&mut h);
+    let untimed = listed("102", "1", "0", 0, "").replace(r#","updatedTime":"0""#, "");
+    h.reply(second, 200, &page(&untimed));
+    assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.0, 1.0));
+    assert!(
+        h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT"),
+        "{:?}",
+        h.paths()
+    );
+}
+
+#[test]
+fn a_read_the_stream_already_showed_still_takes_its_larger_fill() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    h.message("/v5/private", &row("101", "1", "0", 1_800, ""));
+    read_back(&mut h, "o1", &listed("101", "1", "0.4", 2_000, ""));
+    assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.4, 0.6));
 }
 
 #[test]
