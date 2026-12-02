@@ -2881,3 +2881,15 @@ ceil((18440288 + 10 KiB) / 1 KiB) KiB = 18451456.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18440288 | 18438144 | 18451456 |
+
+## 2026-12-02 — #4021 raises the combined cap (TEAL-216)
+
+At #4021 head `e5b93510`, Rust SDK run 46869195748 fails `replay combined consumers`
+(job 143419893687) with `combined wasm 18478712 exceeds 18475008 bytes`. Master
+`f9c5d784` alone measures 18472676 (run 46865394601, job 143406131099), so this PR's
+own growth is 6036 B: the BloFin proven-amend row update and its amend fence. Rule 17
+gives ceil((18478712 + 10 KiB) / 1 KiB) KiB = 18489344.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18478712 | 18475008 | 18489344 |
