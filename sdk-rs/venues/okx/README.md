@@ -206,6 +206,101 @@ With no refused rows the command completes. Rows that are
 unproven, identity-mismatched or timed out (`51412`, etc.) still stop as Unknown,
 and nothing is retried. Pins: `tests/cancel_partial.rs`.
 
+## Entry-cancel TP/SL cascade (TEAL-19)
+
+OKX keeps attached TP/SL as standalone `order-algo` writes, so cancelling only
+the entry used to leave its legs live.
+
+**The link.** A single-lot bracket shares one client ID stem: the broker code,
+random characters, then `LK` and a two-digit write count at a fixed offset
+(characters 28–31), 31 in all. Any client recognises the link whatever broker
+code it runs with, including a sub-broker override. The count
+(base 62, 1–3,843) is how many writes can follow the entry's batch up to its
+last leg. A command with more than that is refused before any write, so no
+bracket loses its link.
+- The entry's `clOrdId` adds one character naming the legs it was placed with:
+  `B` (both), `S` (stop-loss) or `T` (take-profit).
+- Each leg's `algoClOrdId` adds `s` or `t`.
+- A 32-character caller-supplied client ID with `LK` at that offset is refused,
+  and new plain generated IDs never carry it there.
+- A plain ID placed before this change matches the shape about once in 80,000.
+  For such an ID, the leg checks below find no leg, so nothing extra is
+  cancelled and the cancel still succeeds.
+
+**The cascade.** A cancel reads back each entry that is linked with no fill
+known, and each entry known only from its placement acknowledgement. The same
+command then:
+
+1. cancels the entry as before;
+2. reads the entry back (`GET /api/v5/trade/order`). A fill above 0 ends the
+   cascade there. This entry is known linked, so a row whose `clOrdId` is missing
+   or doesn't read as a link, or differs from the `clOrdId` placed (held from the
+   store or the placement acknowledgement), names its legs as "may still be open";
+3. if that row says `canceled` (or `mmp_canceled`) with `accFillSz` 0, reads
+   each leg the entry names, by its linked `algoClOrdId`
+   (`GET /api/v5/trade/order-algo`);
+4. cancels a leg only if OKX reports it active (`live`, `partially_effective`
+   or `pause`), it
+   carries the exact linked ID, is reduce-only and is on the entry's opposite
+   side, and this command doesn't already cancel it.
+
+The link is kept across incomplete updates: a stream or census row that omits
+`clOrdId` keeps the known one, and this client remembers each link it placed
+until that order is terminal. The placed link outranks the store's, and only a
+terminal stream row drops it, so a conflicting update or read-back can't
+redirect a later cancel.
+
+An unfilled entry whose row has no client ID may still be another client's
+bracket. When OKX accepts its cancel and the cancel row doesn't itself show a
+non-bracket `clOrdId`, the entry is read back once by `ordId`:
+- a read-back carrying a link cascades (or warns) as above;
+- no client ID (an OKX-UI order) or a plain one: not a bracket, no warning;
+- a failed read-back names its possible legs as "may still be open".
+
+Legs come from OKX, not the store, so a cancel sent before the private stream
+delivers the rows still finds them. It works the same from any client: web,
+mobile/hosted or CLI.
+
+A partly filled entry keeps its legs for the filled part, whether the fill was
+already in the store or only shows up in the read-back. Nothing is left open
+silently. Each of these ends the command naming what may stay open:
+- a refused leg cancel;
+- an entry not confirmed cancelled, or a failed read;
+- a named leg OKX has no record of (`51603`) on an entry younger than its own
+  bound, `(count + 1) × 40 s + 30 s`, since its placement may still be in
+  flight. Each write takes at most two 20 s attempts and the extra write covers
+  the entry's own call. The 30 s is OKX's request-time tolerance, which bounds
+  the cancelling client's clock error. On an older entry the leg was never
+  placed;
+- a leg row that fails the checks above, or in a state that is neither active
+  nor proven terminal (`effective`, `canceled`, `order_failed`,
+  `partially_failed`);
+- a lost leg cancel, or one the engine seals itself on a 408/5xx reply, which
+  also keeps its Unknown outcome.
+
+Every terminal path also carries the earlier unresolved legs and every cascade
+call left unsent. When that detail would overflow the roughly 4 KB terminal
+text budget, the terminal lists every linked entry the cancel covered instead,
+ending in "and N more" if even the list won't fit.
+
+Entries placed before this change, and entries split into several lots
+(larger than OKX's maximum order size), have no link. They keep the old
+behaviour: their legs stay open after the entry is cancelled.
+
+**Residual.** A plain order with a 32-character caller ID crafted as
+`…LK<count>S|T|B`, placed before this change, reads as linked.
+Cancelling it within its bound reports its phantom leg as unconfirmed. If
+software outside this SDK also placed a reduce-only algo on the opposite side
+with the exact linked `algoClOrdId`, that algo would be cancelled. This SDK
+never gives algos caller IDs.
+
+**Live check** (team key, 2026-12-01, DOGE-USDT-SWAP):
+- a full bracket and an SL-only bracket each lost every leg when only the entry
+  was cancelled;
+- a cancel sent before either leg row reached the store also cancelled both;
+- each result was confirmed in a fresh process;
+- a control run on the unchanged build left both `_sl` and `_tp` open.
+
 ## EEA private startup
 
 Private EEA startup authenticates the existing signed account-config read before
