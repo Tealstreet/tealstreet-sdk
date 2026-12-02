@@ -36,6 +36,10 @@ resting unchanged; that refusal's message ends with the engine's
 can omit `filledSize`, so every resize, and any entry with attached TP/SL, keeps
 the guarded cancel and re-place.
 
+An in-place edit whose read-back matches completes with the edited order's id, which
+it keeps; a DELEGATED receipt settles an ID-less ordinary amend as Unknown (TEAL-215,
+live 2026-12-02). An accepted edit that does not read back reports no id.
+
 Trading validation and compensating writes follow the legacy TS adapter.
 Normal split lots and grouped rows do not gain a whole-plan native min/max gate;
 legacy partial-placement cases remain known issues. Existing zero-size and

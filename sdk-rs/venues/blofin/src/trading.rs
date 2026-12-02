@@ -318,6 +318,8 @@ enum Effect {
 /// What an accepted native stop edit must leave on its native order.
 struct AmendCheck {
     symbol: String,
+    /// The edited order's store id, which an in-place edit keeps.
+    order_id: String,
     /// The native id field and value naming the order in the read.
     key: (&'static str, String),
     inst_id: String,
@@ -1685,6 +1687,7 @@ impl Blofin {
                         _ => "trigger order",
                     }
                 ),
+                order_id: order.id.clone(),
                 key,
                 inst_id: source.inst_id.clone(),
                 fields,
@@ -2933,7 +2936,11 @@ impl Blofin {
         }
         if let Effect::VerifyAmend(check) = &request.step.effect {
             return match amend_mismatch(&response, check) {
-                None => self.drive(cx, active, At::Data(&request.slot, &request.context)),
+                None => {
+                    // A DELEGATED receipt settles an ID-less ordinary amend as Unknown (TEAL-215).
+                    active.job.ids.push(check.order_id.clone());
+                    self.drive(cx, active, At::Data(&request.slot, &request.context))
+                }
                 Some(fault) => {
                     self.reconcile_orders(cx);
                     // The edit took effect (the journal holds its accepted write, so

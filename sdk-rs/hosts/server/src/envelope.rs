@@ -36,6 +36,10 @@ pub struct InitPayload {
     /// this account. Connection-local, like `release_delegated`.
     #[serde(default, skip_serializing)]
     pub claim_delegated: Option<bool>,
+    /// TEAL-206: this client dedupes roll notices by `noticeId`, so it hears a pending one on
+    /// every join rather than once per user. Connection-local, like `resume`.
+    #[serde(default, skip_serializing)]
+    pub server_notices_per_device: Option<bool>,
     /// The previous socket's in-band `resumeProof`; the URL's resume id alone is not enough.
     #[serde(default, skip_serializing)]
     pub resume_proof: Option<String>,
@@ -397,6 +401,22 @@ pub fn coded_algo_notice(
     if let Some(code) = code {
         options["noticeCode"] = json!(code.as_str());
     }
+    notice_frame(account_name, message, options)
+}
+
+/// A roll notice an opted-in client may hear on every join: `noticeId` names the
+/// interruption, so each device shows it once (TEAL-206). Older clients ignore it.
+pub fn server_notice(
+    account_name: &str,
+    message: &str,
+    code: NoticeCode,
+    notice_id: &str,
+) -> String {
+    let options = json!({"forceToast": true, "noticeCode": code.as_str(), "noticeId": notice_id});
+    notice_frame(account_name, message, options)
+}
+
+fn notice_frame(account_name: &str, message: &str, options: Value) -> String {
     envelope(
         "msg",
         json!({

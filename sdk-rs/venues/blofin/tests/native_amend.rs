@@ -446,3 +446,107 @@ fn a_partly_filled_plain_limit_resize_keeps_the_replacement_path() {
         "a partly filled resize is not sent as a native edit"
     );
 }
+
+fn result(h: &Harness) -> Option<String> {
+    h.actions.iter().find_map(|a| match a {
+        Action::Notice(Notice::CommandDone { command: 7, result }) => Some(result.clone()),
+        _ => None,
+    })
+}
+
+/// TEAL-215: a proven in-place edit reports the order it kept. The hosted DELEGATED
+/// receipt settles an ID-less ordinary amend as Unknown ("couldn't confirm").
+#[test]
+fn a_proven_limit_amend_reports_the_order_it_kept() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"61000.000000000000000000","size":"10.000000000000000000","state":"live"}}"#);
+    assert_eq!(
+        result(&h).as_deref(),
+        Some(r#"["12"]"#),
+        "{:?}",
+        failure(&h).map(|e| e.message)
+    );
+}
+
+#[test]
+fn a_proven_attached_stop_edit_reports_the_leg_it_kept() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    let leg =
+        h.e.store()
+            .orders()
+            .iter()
+            .find(|o| o.kind == OrderType::StopLoss)
+            .unwrap()
+            .id
+            .clone();
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"success","data":{"orderId":"12","code":"0","msg":null}}"#,
+    );
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
+    assert_eq!(
+        result(&h),
+        Some(serde_json::to_string(&[leg]).unwrap()),
+        "{:?}",
+        failure(&h).map(|e| e.message)
+    );
+}
+
+#[test]
+fn a_proven_tpsl_edit_reports_the_leg_it_kept() {
+    let mut h = Harness::new();
+    bracket(&mut h);
+    let leg =
+        h.e.store()
+            .orders()
+            .iter()
+            .find(|o| o.kind == OrderType::StopLoss)
+            .unwrap()
+            .id
+            .clone();
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","msg":"success","data":{"tpslId":"500","code":"0","msg":null}}"#,
+    );
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":"65000","slTriggerPrice":"56000","size":"4","state":"live"}]}"#);
+    assert_eq!(
+        result(&h),
+        Some(serde_json::to_string(&[leg]).unwrap()),
+        "{:?}",
+        failure(&h).map(|e| e.message)
+    );
+}
+
+/// An accepted edit that does not read back reports no id: the outcome stays unconfirmed.
+#[test]
+fn an_unverified_limit_amend_reports_no_order() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply(
+        "order-detail",
+        r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","state":"live"}}"#,
+    );
+    let error = failure(&h).expect("the edit did not read back");
+    assert!(
+        error
+            .partial
+            .as_ref()
+            .is_none_or(|p| p.order_ids.is_empty()),
+        "{:?}",
+        error.partial
+    );
+}

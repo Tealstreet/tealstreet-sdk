@@ -3,14 +3,20 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import test from 'node:test';
+import test, { after } from 'node:test';
 
 import { betaWasmInputPaths, betaWasmInputs, HARNESS_NOT_BUILT } from './beta-wasm-inputs.mjs';
 
 const TOOLCHAIN = { wasmBindgen: '0.2.129', wasmOpt: 'required', profile: 'release', target: 'wasm32-unknown-unknown' };
 
+const tempDirs = [];
+after(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
+
 const tree = () => {
   const root = mkdtempSync(join(tmpdir(), 'beta-inputs-'));
+  tempDirs.push(root);
   for (const [path, text] of [
     ['packages/safe-cex/src/exchange-display-policy.json', '{}'],
     ['sdk-rs/Cargo.lock', 'lock'],

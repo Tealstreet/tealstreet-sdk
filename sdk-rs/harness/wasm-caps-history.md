@@ -2824,3 +2824,60 @@ consumers job (143125368630) measures 18367082 B; each family is the largest sea
 | paradex | 2516084 | 2526208 | 2527232 |
 | txflow | 2348057 | 2358272 | 2359296 |
 | combined | 18367082 | 18375680 | 18377728 |
+
+## 2026-12-02 — #3994 raises the WOO family and combined caps
+
+At #3994 head `d724c841` (master `4ac77af6` merged in), Rust SDK run 46793578289 fails
+`wasm family (woo)` (job 143162566809) and `replay measurement (woo)` (job 143162567840)
+with `venue wasm 3033281 exceeds 3005440 bytes`, and `combined consumers` (job
+143162566761) and `replay combined consumers` (job 143162566811) with `combined wasm
+18427489 exceeds 18402304 bytes`. The growth is the TEAL-182 WOO entry-cancel TP/SL
+cascade only: against master `4ac77af6` (run 46793377692) the woo family grows from
+2994726 B (+38555 B) and combined from 18395187 B (job 143161953734, +32302 B). This
+rule-17 raise applies `nextWasmCap` to those logged sizes; every other family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| woo | 3033281 | 3005440 | 3044352 |
+| combined | 18427489 | 18402304 | 18438144 |
+
+## 2026-12-02 — #3994, after #3964 merged, re-raises the combined cap
+
+#3964 and #3994 each raised combined to 18438144 from their own measurements. At #3994
+head `6f76f877` (master `95fb7352` merged in, caps taken as max of both sides), Rust SDK
+run 46804620474 fails `replay combined consumers` (job 143199932607) with `combined wasm
+18463849 exceeds 18438144 bytes`; `wasm family (woo)` passes under 3044352. Master
+`95fb7352` measures combined 18431757 B (run 46803693886, job 143196917779), so the
+growth still remaining over master is this PR's own +32092 B. Rule 17 applies
+`nextWasmCap` to the logged size; no family cap changes.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18463849 | 18438144 | 18475008 |
+
+## 2026-12-02 — #4007 raises the OKX family and combined caps (TEAL-185)
+
+At #4007 head `ab312dfc` (TEAL-185), Rust SDK run 46797325275 fails `wasm family
+(okx)` (job 143175211414) and `replay measurement (okx)` (job 143175212723) with
+`venue wasm 2302606 exceeds 2299904 bytes`, and `replay combined consumers` (job
+143175211471) with `combined wasm 18404095 exceeds 18402304 bytes`. The growth is
+the OKX split-entry TP/SL cascade: lot-indexed bracket links, sibling-lot read-backs
+and the unlinked-lot marker. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| okx | 2302606 | 2299904 | 2313216 |
+| combined | 18404095 | 18402304 | 18414592 |
+
+## 2026-12-02 — #4007 after master raises the combined cap again
+
+At #4007 head `a91a9f61` (master merged in, carrying #3964's 18438144), Rust SDK run
+46805996466 fails `combined consumers` (job 143204943166) and `replay combined
+consumers` (job 143204943125) with `combined wasm 18440288 exceeds 18438144 bytes`;
+`wasm family (okx)` passes under its TEAL-185 cap. The remaining growth is the
+TEAL-185 OKX split-entry cascade on top of master's BingX cascade. Rule 17 gives
+ceil((18440288 + 10 KiB) / 1 KiB) KiB = 18451456.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18440288 | 18438144 | 18451456 |
