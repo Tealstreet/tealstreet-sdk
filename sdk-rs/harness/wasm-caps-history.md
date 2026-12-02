@@ -2947,3 +2947,17 @@ ceil((18481787 + 10 KiB) / 1 KiB) KiB = 18492416.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18481787 | 18475008 | 18492416 |
+
+## 2026-12-02 — #4026 raises the bybit family cap (TEAL-226)
+
+At #4026 head `a8a4a101`, Rust SDK run 46899718368 fails `wasm family (bybit)` (job
+143526746980) and `replay measurement (bybit)` (job 143526748337) with `venue wasm
+2821785 exceeds 2816000`. The growth is this PR's own: the amend read-back, the
+per-order write record that orders frames, census and Hyro snapshot rows by
+`updatedTime`, and the stale-frame fill merge. Rule 17 gives
+ceil((2821785 + 10 KiB) / 1 KiB) KiB = 2832384. The combined cap follows once a
+run measures it on top of #4008.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bybit | 2821785 | 2816000 | 2832384 |
