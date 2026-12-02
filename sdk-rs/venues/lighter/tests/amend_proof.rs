@@ -283,22 +283,30 @@ fn a_proven_modify_moves_the_stored_row_with_the_private_socket_down() {
     drain(&mut e, &mut timers);
 
     let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xprice");
-    let census = find(&out, "accountActiveOrders").expect("the ACK asks a census");
     assert_eq!(
         row(&e),
         (90.0, 2.0, 0.0, 2.0),
         "the ACK alone moves nothing"
     );
-    prove(&mut e, &mut timers, &out, "0xprice", 2);
-    assert_eq!(row(&e), (95.0, 2.0, 0.0, 2.0), "the proof moves the price");
-    // A census asked before the proof can predate the edit's execution.
-    reply(&mut e, &census, 200, OPEN);
-    drain(&mut e, &mut timers);
-    assert_eq!(
-        row(&e),
-        (95.0, 2.0, 0.0, 2.0),
-        "a pre-proof census is stale"
+    let tx = find(&out, "/api/v1/tx?by=hash&value=0xprice").expect("tx status read");
+    reply(
+        &mut e,
+        &tx,
+        200,
+        r#"{"code":200,"hash":"0xprice","status":2}"#,
     );
+    let out = drain(&mut e, &mut timers);
+    assert_eq!(row(&e), (95.0, 2.0, 0.0, 2.0), "the proof moves the price");
+    // The census the proof asks reads the state the tx left.
+    let census = find(&out, "accountActiveOrders").expect("the proof asks a census");
+    reply(
+        &mut e,
+        &census,
+        200,
+        &OPEN.replace(r#""price":"90""#, r#""price":"95""#),
+    );
+    drain(&mut e, &mut timers);
+    assert_eq!(row(&e), (95.0, 2.0, 0.0, 2.0));
 
     let out = acknowledged_edit(&mut e, &mut timers, 9, None, Some(3.0), "0xsize");
     prove(&mut e, &mut timers, &out, "0xsize", 2);

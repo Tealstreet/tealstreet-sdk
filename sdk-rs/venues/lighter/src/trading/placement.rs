@@ -126,6 +126,11 @@ impl Proof {
             executed_at: None,
         }
     }
+    /// A plain limit modify reads its census once proven, not at the ACK: one answered
+    /// before the tx read-back cannot be ordered against it and would block the move.
+    pub(super) fn defers_census(&self) -> bool {
+        self.modify && self.target.is_some()
+    }
     /// Orders already proven live, kept as evidence when the batch ends Unknown.
     pub(super) fn live(&self) -> Vec<String> {
         self.ids
@@ -631,6 +636,7 @@ impl Lighter {
         let ids = proof.ids.clone();
         let receipt = proof.receipt.take();
         let modify = proof.modify;
+        let deferred_census = proof.defers_census();
         let target = proof.target.take();
         let executed_at = proof.executed_at;
         let outcome = if let (true, Some((_, native))) = (modify, refused.first()) {
@@ -689,7 +695,7 @@ impl Lighter {
         if let Some(timer) = self.trading.proof_timer.take() {
             cx.clear_timer(timer);
         }
-        if outcome.is_err() {
+        if outcome.is_err() || deferred_census {
             self.refresh_orders(cx);
         }
         let job = self.trading.active.as_mut().unwrap();

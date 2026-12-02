@@ -2000,7 +2000,14 @@ impl Lighter {
                 return;
             }
         }
-        self.refresh_orders(cx);
+        let job = self.trading.active.as_ref().unwrap();
+        if !job
+            .proof
+            .as_ref()
+            .is_some_and(placement::Proof::defers_census)
+        {
+            self.refresh_orders(cx);
+        }
         self.proof_poll(cx);
     }
 
