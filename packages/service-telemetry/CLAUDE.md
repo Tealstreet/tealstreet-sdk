@@ -14,7 +14,7 @@ and `mobile-services/candle-server`. Source-only, no build.
 
 ## Why this package exists
 
-Both services ran inside Cloudflare Containers with **no retained logs at all** —
+Both services ran inside Cloudflare Containers (deleted 2026-12-02) with **no retained logs at all** —
 container stdout is live-tail only, and both Workers had observability off. Slack
 was the only durable record either one had, which is why filtering
 exchange-server's Slack flood (2026-09-08) would otherwise have deleted the
@@ -119,9 +119,7 @@ bucket; ordinary status codes and connection conditions remain distinct.
 Declare the dep, add the DSN to the Worker's `Env` type **and** its `envVars`
 block, `initServiceSentry` at every ENTRY POINT (exchange-server has two:
 `index.ts` per worker and `gateway-entry.ts` for the parent), and
-`flushServiceSentry` before any `process.exit`. Add the package to
-`.github/workflows/deploy-connect-data-edge.yml` `paths:` or edits here will not
-deploy.
+`flushServiceSentry` before any `process.exit`.
 
 ## Shared diagnostic policy
 
