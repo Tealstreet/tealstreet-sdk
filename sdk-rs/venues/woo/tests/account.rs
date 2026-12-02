@@ -2284,3 +2284,54 @@ fn a_read_in_flight_when_the_private_stream_goes_live_is_read_again_after_it_set
     take(&mut again, "/v1/orders?");
     take(&mut again, "/v3/algo/orders?");
 }
+
+/// TEAL-182 review: a row that carried `client_order_id` (null for a plain order)
+/// is known plain, so its cancel needs no read-back; one that omitted it does.
+#[test]
+fn a_cancel_reads_back_only_an_entry_never_seen_with_its_client_id() {
+    for (row, probed) in [
+        (
+            ORDER.replace(r#""client_order_id":123"#, r#""client_order_id":null"#),
+            false,
+        ),
+        (ORDER.replace(r#","client_order_id":123"#, ""), true),
+    ] {
+        let (mut e, socket, mut reads, _) = established_stream();
+        load(&mut e, &mut reads);
+        let row = row
+            .replace("9007199254740993", "9007199254740995")
+            .replace(r#""executed":0.005"#, r#""executed":0"#);
+        ws(
+            &mut e,
+            socket,
+            70.0,
+            &format!(r#"{{"topic":"executionreport","data":{row}}}"#),
+        );
+        e.drain_actions().for_each(drop);
+        e.handle(
+            80.0,
+            Event::Command(Command::CancelOrders {
+                command: 7,
+                ids: vec!["9007199254740995".into()],
+            }),
+        );
+        let cancel = released_requests(&mut e, 80.0)
+            .into_iter()
+            .find(|r| r.url.contains("/v1/order") && !r.url.contains("/v1/order/"))
+            .expect("entry cancel");
+        response(
+            &mut e,
+            &cancel,
+            90.0,
+            r#"{"success":true,"status":"CANCEL_SENT"}"#,
+        );
+        let after = released_requests(&mut e, 90.0);
+        assert_eq!(
+            after
+                .iter()
+                .any(|r| r.url.contains("/v1/order/9007199254740995")),
+            probed,
+            "{row}"
+        );
+    }
+}

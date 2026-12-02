@@ -1447,6 +1447,9 @@ export const VENUES = {
     ts: { module: `${root}/woo/woo.exchange.ts`, className: 'WOOXExchange', name: 'woo' },
     privateSocket: '/v2/ws/private/',
     matchRequestBody: true,
+    // TEAL-182: a single-lot bracket's entry carries a minted link ID in the reserved
+    // 16-digit range starting with 8; caller IDs stay exact.
+    generatedQueryId: (key, value) => key === 'client_order_id' && /^8\d{15}$/.test(value),
     tsBooksSubscribed: (exchange, count) =>
       Object.keys(exchange.publicWebsocket.messageHandlers).filter((key) => key.endsWith('@orderbookupdate')).length >=
       count,

@@ -12,10 +12,13 @@ use safe_cex_engine::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+mod cascade;
+
 #[derive(Clone)]
 enum Accepted {
     /// Reporting only: a bracketed order's entry lots carry `Entry` (AGT-214).
-    Regular(Option<OrderIdentityReceipt>, Option<LegRole>),
+    /// A single-lot bracket's entry also carries its link stem (TEAL-182).
+    Regular(Option<OrderIdentityReceipt>, Option<LegRole>, Option<u64>),
     /// Reporting only: an entry's positional TP/SL carries its part in the split (AGT-214).
     Algo(Option<LegRole>),
     Ids(Vec<String>),
@@ -57,6 +60,8 @@ enum Step {
         attempt: u8,
         unconfirmed_write: Option<Box<VenueError>>,
     },
+    /// A read or leg cancel following an unfilled linked entry's cancel (TEAL-182).
+    Cascade(cascade::Call),
 }
 pub struct Request {
     command: CommandId,
@@ -73,6 +78,8 @@ struct Job {
     split_report: Option<crate::split_report::SplitReport>,
     telemetry_write: Option<(safe_cex_engine::RequestId, Option<u16>)>,
     telemetry_unknown: Option<(safe_cex_engine::RequestId, Option<u16>)>,
+    /// What the entry-cancel cascade left open, and whether a call was lost.
+    notes: Vec<(String, bool)>,
 }
 
 impl Job {
@@ -103,6 +110,21 @@ pub struct Trading {
     timer: Option<TimerId>,
     next_write: f64,
     next_algo: f64,
+    /// Bracket link stems this client placed, by native entry ID, so a row that
+    /// arrives without its client ID still cascades. Dropped once terminal.
+    links: HashMap<String, u64>,
+    /// Ordinary orders seen in a row that carried `client_order_id`, null included,
+    /// so their store row's ID (or its absence) is WOO's word on any link.
+    identified: HashSet<String>,
+}
+impl Trading {
+    pub(crate) fn forget_link(&mut self, id: &str) {
+        self.links.remove(id);
+        self.identified.remove(id);
+    }
+    pub(crate) fn identified(&mut self, id: &str) {
+        self.identified.insert(id.to_owned());
+    }
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -127,6 +149,8 @@ struct Algo<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     child_orders: Option<Vec<AlgoChild>>,
     broker_id: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_order_id: Option<u64>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -340,6 +364,9 @@ impl Woo {
                         "WOO clientOrderId must be a canonical positive decimal integer within the JavaScript safe-integer range".into(),
                     );
                 }
+                if cascade::reserved(id) {
+                    return Err(cascade::RESERVED.into());
+                }
                 if algo(o.kind)
                     || lots != 1
                     || o.stop_loss.is_some_and(|v| v > 0.0)
@@ -398,6 +425,7 @@ impl Woo {
         }
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     fn positional(
         &self,
         cx: &Cx<'_, Pending>,
@@ -406,6 +434,7 @@ impl Woo {
         tp: Option<f64>,
         sl_trigger: Option<StopTriggerType>,
         tp_trigger: Option<StopTriggerType>,
+        link: Option<u64>,
     ) -> Result<Step, String> {
         let m = cx.store.market(&o.symbol).unwrap();
         let symbol = native(m);
@@ -443,6 +472,7 @@ impl Woo {
             position_side: pside,
             child_orders: Some(children),
             broker_id: self.broker(),
+            client_order_id: link.map(cascade::leg_id),
         })?;
         Ok(write(
             Method::Post,
@@ -493,7 +523,17 @@ impl Woo {
                     "LIMIT"
                 };
                 let lots = steps.len();
-                for quantity in quantities(o.amount, m)? {
+                let quantities = quantities(o.amount, m)?;
+                // Only a single-lot bracket links; split entries are out of scope (TEAL-185).
+                let link = if quantities.len() == 1
+                    && (o.stop_loss.is_some_and(|v| v > 0.0)
+                        || o.take_profit.is_some_and(|v| v > 0.0))
+                {
+                    Some(cascade::mint(cx)?)
+                } else {
+                    None
+                };
+                for quantity in quantities {
                     let mut params = vec![
                         ("symbol".into(), symbol.clone()),
                         ("order_type".into(), kind.into()),
@@ -512,6 +552,11 @@ impl Woo {
                     }
                     if let Some(v) = &o.client_order_id {
                         params.push(("client_order_id".into(), v.clone()));
+                    } else if let Some(stem) = link {
+                        params.push((
+                            "client_order_id".into(),
+                            cascade::entry_id(stem).to_string(),
+                        ));
                     }
                     steps.push_back(write(
                         Method::Post,
@@ -527,6 +572,7 @@ impl Woo {
                                     identity: identity.clone(),
                                 }),
                             None,
+                            link,
                         ),
                     ));
                 }
@@ -535,7 +581,7 @@ impl Woo {
                 if sl || tp {
                     for lot in steps.range_mut(lots..) {
                         if let Step::Write {
-                            accepted: Accepted::Regular(_, role),
+                            accepted: Accepted::Regular(_, role, _),
                             ..
                         } = lot
                         {
@@ -551,6 +597,7 @@ impl Woo {
                         o.take_profit,
                         o.sl_trigger_type.or(o.trigger_type),
                         o.tp_trigger_type.or(o.trigger_type),
+                        link,
                     )?;
                     // One native algo holds both legs; together they are `Other`.
                     if let Step::Write {
@@ -597,6 +644,7 @@ impl Woo {
                     position_side: position_side(cx.store.hedged(), o.side, true),
                     child_orders: None,
                     broker_id: self.broker(),
+                    client_order_id: None,
                 })?;
                 steps.push_back(write(
                     Method::Post,
@@ -627,6 +675,7 @@ impl Woo {
                         position_side: position_side(cx.store.hedged(), o.side, true),
                         child_orders: None,
                         broker_id: self.broker(),
+                        client_order_id: None,
                     })?;
                     steps.push_back(write(
                         Method::Post,
@@ -688,7 +737,7 @@ impl Woo {
                         ),
                     ));
                 }
-                steps.push_back(self.positional(cx, &o, sl, tp, sl_trigger, tp_trigger)?);
+                steps.push_back(self.positional(cx, &o, sl, tp, sl_trigger, tp_trigger, None)?);
             }
         }
         Ok(steps)
@@ -853,6 +902,38 @@ impl Woo {
                     .store
                     .market(&order.symbol)
                     .ok_or("WOO market not found")?;
+                // Placement provenance outranks the row's client ID; a fill keeps the legs.
+                let link = self
+                    .trading
+                    .links
+                    .get(&id)
+                    .copied()
+                    .or_else(|| {
+                        order
+                            .client_order_id
+                            .as_deref()
+                            .and_then(cascade::entry_link)
+                    })
+                    .map(Some)
+                    // Never seen with its client ID, or one in the reserved range that
+                    // isn't an entry link: the read-back tells whether it's linked.
+                    .or_else(|| {
+                        match order.client_order_id.as_deref() {
+                            None => !self.trading.identified.contains(&id),
+                            Some(client) => cascade::reserved(client),
+                        }
+                        .then_some(None)
+                    })
+                    .filter(|_| order.filled == 0.0);
+                let follow = link.map(|stem| cascade::Cascade {
+                    entry: id.clone(),
+                    symbol: order.symbol.clone(),
+                    native: native(m),
+                    stem,
+                    side: order.side,
+                    hedged: cx.store.hedged(),
+                    cancelling: Vec::new(),
+                });
                 steps.push_back(write(
                     Method::Delete,
                     "/v1/order",
@@ -860,6 +941,19 @@ impl Woo {
                     None,
                     Accepted::Ids(vec![]),
                 ));
+                if let Some(follow) = follow {
+                    steps.push_back(Step::Cascade(cascade::Call::Entry(Box::new(follow), 0)));
+                }
+            }
+        }
+        // A leg this command cancels itself is never cancelled twice.
+        let cancelling: Vec<String> = seen
+            .iter()
+            .filter_map(|key| key.strip_prefix('a').map(str::to_owned))
+            .collect();
+        for step in &mut steps {
+            if let Step::Cascade(call) = step {
+                call.cascade_mut().cancelling = cancelling.clone();
             }
         }
         Ok(steps)
@@ -1037,6 +1131,7 @@ impl Woo {
                     split_report: None,
                     telemetry_write: None,
                     telemetry_unknown: None,
+                    notes: Vec::new(),
                 });
                 self.trade_pump(cx);
             }
@@ -1056,6 +1151,17 @@ impl Woo {
             };
             let Some(step) = job.steps.pop_front() else {
                 let mut job = self.trading.active.take().unwrap();
+                if !job.notes.is_empty() {
+                    // Whatever the cascade left open rides the command's failure; the
+                    // cancel itself took effect, so alone it carries no refusal.
+                    let mut note = VenueError::new(cascade::bounded(&job.notes));
+                    note.outcome = job
+                        .notes
+                        .iter()
+                        .any(|(_, lost)| *lost)
+                        .then_some(Outcome::Unknown);
+                    job.errors.push(note);
+                }
                 if job.errors.is_empty() {
                     cx.done(job.command, json(&job.ids).unwrap());
                 } else {
@@ -1096,7 +1202,7 @@ impl Woo {
                                 .iter()
                                 .filter_map(|step| match step {
                                     Step::Write { accepted, .. } => Some(match accepted {
-                                        Accepted::Regular(receipt, role) => {
+                                        Accepted::Regular(receipt, role, _) => {
                                             (receipt.as_ref().map(|r| r.identity.clone()), *role)
                                         }
                                         Accepted::Algo(role) => (None, *role),
@@ -1167,7 +1273,7 @@ impl Woo {
                         }
                     }
                     if let Step::Write {
-                        accepted: Accepted::Regular(Some(receipt), _),
+                        accepted: Accepted::Regular(Some(receipt), _, _),
                         ..
                     } = &outbound
                     {
@@ -1207,6 +1313,38 @@ impl Woo {
                         cx.now + if method == Method::Put { 200.0 } else { 100.0 };
                     if is_algo {
                         self.trading.next_algo = cx.now + 500.0;
+                    }
+                }
+                Step::Cascade(ref call) => {
+                    if call.write() && cx.now < self.trading.next_write {
+                        let ready = self.trading.next_write;
+                        self.trading.active.as_mut().unwrap().steps.push_front(step);
+                        self.trading.timer = Some(cx.set_timer(ready - cx.now));
+                        return;
+                    }
+                    let (method, path, params) = call.http();
+                    if let Err(error) = self.signed(
+                        cx,
+                        method,
+                        &path,
+                        params,
+                        None,
+                        Pending::Trade(Request {
+                            command,
+                            step: step.clone(),
+                        }),
+                    ) {
+                        let note = call.unsent(&error);
+                        self.trading
+                            .active
+                            .as_mut()
+                            .unwrap()
+                            .notes
+                            .push((note, false));
+                        continue;
+                    }
+                    if call.write() {
+                        self.trading.next_write = cx.now + 100.0;
                     }
                 }
                 Step::Leverage { ref symbol, .. } => {
@@ -1258,6 +1396,18 @@ impl Woo {
     }
     fn trade_abort(&mut self, cx: &mut Cx<'_, Pending>, mut error: VenueError) {
         if let Some(mut job) = self.trading.active.take() {
+            // Earlier cascade findings, and every linked entry whose cascade never ran.
+            job.notes
+                .extend(job.steps.iter().filter_map(|step| match step {
+                    Step::Cascade(call) => call.pending(),
+                    _ => None,
+                }));
+            if !job.notes.is_empty() {
+                error.message = cascade::with_notes(std::mem::take(&mut error.message), &job.notes);
+                if job.notes.iter().any(|(_, lost)| *lost) {
+                    error.outcome = Some(Outcome::Unknown);
+                }
+            }
             if let Some(report) = job.split_report.as_mut() {
                 if error.outcome == Some(Outcome::Unknown)
                     && !error
@@ -1426,6 +1576,11 @@ impl Woo {
         {
             *status = Some(response.status);
         }
+        if let Step::Cascade(call) = request.step {
+            self.cascade_answer(cx, call, Ok(&response));
+            self.trade_pump(cx);
+            return;
+        }
         if let Step::Touch { ref symbol, side } = request.step {
             #[derive(Deserialize)]
             struct Touch {
@@ -1516,7 +1671,7 @@ impl Woo {
                         return Err("WOO mutation was not accepted".into());
                     }
                     match accepted {
-                        Accepted::Regular(..) => {
+                        Accepted::Regular(_, _, link) => {
                             #[derive(Deserialize)]
                             struct Placed {
                                 #[serde(deserialize_with = "id")]
@@ -1526,6 +1681,9 @@ impl Woo {
                                 serde_json::from_str(response.body).map_err(|e| e.to_string())?;
                             if !native_id(&result.order_id) {
                                 return Err("WOO placement returned an invalid native ID".into());
+                            }
+                            if let Some(stem) = link {
+                                self.trading.links.insert(result.order_id.clone(), *stem);
                             }
                             self.trading
                                 .active
@@ -1712,6 +1870,25 @@ impl Woo {
         request: Request,
         mut error: VenueError,
     ) {
+        if let Step::Cascade(call) = &request.step {
+            if self
+                .trading
+                .active
+                .as_ref()
+                .is_some_and(|job| job.command == request.command)
+            {
+                self.trading.waiting = false;
+                let note = call.unsent(&error.message);
+                self.trading
+                    .active
+                    .as_mut()
+                    .unwrap()
+                    .notes
+                    .push((note, false));
+                self.trade_pump(cx);
+            }
+            return;
+        }
         if !matches!(request.step, Step::Write { .. }) {
             self.trade_failed(cx, request, &error.message);
             return;
@@ -1762,6 +1939,10 @@ impl Woo {
         self.trading.waiting = false;
         match request.step {
             Step::Touch { .. } => self.trade_pump(cx),
+            Step::Cascade(call) => {
+                self.cascade_answer(cx, call, Err(error));
+                self.trade_pump(cx);
+            }
             Step::Mode { .. } | Step::Leverage { .. } => {
                 self.trade_retry_read(cx, request.step, error)
             }
