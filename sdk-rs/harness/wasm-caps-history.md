@@ -2724,6 +2724,33 @@ ceil((2469232 + 10 KiB) / 1 KiB) KiB = 2480128. Binance (2520520 B) and coinbase
 | combined | 18363173 | 18372608 | 18373632 |
 | asterdex | 2469232 | 2479104 | 2480128 |
 
+## 2026-12-01 — #3953 raises the OKX family cap
+
+At #3953 head `5d8c7068`, Rust SDK run 46719604556 fails `wasm family (okx)`
+(job 142902550935) and `replay measurement (okx)` (job 142902551625):
+`venue wasm 2289555 exceeds 2282496 bytes`. The growth is the TEAL-19
+entry-cancel TP/SL cascade: bracket link sealing, entry and leg read-backs
+and their diagnostics. This rule-17 raise applies `nextWasmCap` to that
+logged size. Every other family and the combined cap keep theirs.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| okx | 2289555 | 2282496 | 2299904 |
+
+## 2026-12-02 — #3953 raises the combined cap
+
+At #3953 head `755df32a` (master `4344f57f` merged in at `919fa955`), Rust SDK run
+46765131128 fails `combined consumers` (job 143064926550) and `replay combined
+consumers` (job 143064926562) with `combined wasm 18391254 exceeds 18369536 bytes`;
+`required coverage` fails only because of them, and no family cap is exceeded. The
+growth is the TEAL-19 OKX entry-cancel TP/SL cascade and its fail-closed checks.
+Rule 17 gives ceil((18391254 + 10 KiB) / 1 KiB) KiB = 18402304. To be re-checked
+against #3974's 18373632 baseline if that lands first.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18391254 | 18369536 | 18402304 |
+
 ## 2026-12-02 — rule-17 reserve restored for combined and mexc (from bot #3995)
 
 #3959's MEXC limit-amend band read grows the mexc family and the combined package

@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "reserveBytes": 10240,
-  "combined": 18377728,
+  "combined": 18402304,
   "families": {
     "apexomni": 2318336,
     "asterdex": 2480128,
@@ -22,7 +22,7 @@
     "kucoinspot": 2792448,
     "lighter": 2490368,
     "mexc": 2173952,
-    "okx": 2283520,
+    "okx": 2299904,
     "orderly": 1979392,
     "paradex": 2527232,
     "phemex": 2343936,

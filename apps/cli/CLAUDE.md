@@ -548,6 +548,7 @@ yarn logs          # Tail ~/.tealstreet/cli.log
 
 - Uses **Bun** runtime, not Node.js — `bun-types` in tsconfig
 - Watch mode terminal takeover: must recreate readline after raw mode (corrupts state)
+- **TWAP duration crosses one seam, `twapTaskParamsToOptions`**: task ms → `TwapOptions` minutes. Merge #6595 (2026-08-10) silently dropped it and every CLI TWAP stalled after slice 1 until TEAL-193; `twap-seam.test.ts` now fails if `repl.ts` stops using it.
 - **`margin` is the balance command; margin MODE is `marginmode`** (TEAL-191). It calls
   the same `changeMarginType(isolated, symbol)` as the web selector. Only metadata
   `marginTypes` is checked locally. Whether an open position or order blocks the switch
