@@ -550,3 +550,464 @@ fn an_unverified_limit_amend_reports_no_order() {
         error.partial
     );
 }
+
+/// The private socket drops: no order frame will follow the edit.
+fn socket_down(h: &mut Harness) {
+    let socket = h.private;
+    h.handle(h.now, Event::WsClosed { socket, code: 1006 });
+    h.collect();
+}
+fn stored(h: &Harness, id: &str) -> safe_cex_engine::model::Order {
+    h.e.store().order(id).expect("the stored row").clone()
+}
+
+/// TEAL-216: an edit proven by its ack and read-back moves the stored row at once,
+/// so a down private socket does not leave the old price on screen.
+#[test]
+fn a_proven_limit_amend_moves_the_stored_row_with_the_socket_down() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    socket_down(&mut h);
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply(
+        "order-detail",
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live"}}"#,
+    );
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    let row = stored(&h, "12");
+    assert_eq!(row.price, 61000.0);
+    assert!((row.amount - 0.01).abs() < 1e-12, "{}", row.amount);
+}
+
+/// An edit that does not read back leaves the stored row as it was.
+#[test]
+fn an_unproven_limit_amend_leaves_the_stored_row() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    socket_down(&mut h);
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply(
+        "order-detail",
+        r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","state":"live"}}"#,
+    );
+    assert!(failure(&h).is_some());
+    assert_eq!(stored(&h, "12").price, 60000.0);
+}
+
+/// A frame the socket sent before the edit cannot move the row back; a frame
+/// showing the edit reconciles it, and a later edit made elsewhere still lands.
+#[test]
+fn a_stale_frame_never_moves_a_proven_amend_back() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply(
+        "order-detail",
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live"}}"#,
+    );
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    let frame = |price: &str, filled: &str, state: &str| {
+        format!(
+            r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"{filled}","price":"{price}","state":"{state}"}}]}}"#
+        )
+    };
+    h.ws(&frame("60000", "0", "live"));
+    assert_eq!(stored(&h, "12").price, 61000.0, "a pre-edit frame is stale");
+    h.ws(&frame("61000", "2", "partially_filled"));
+    let row = stored(&h, "12");
+    assert_eq!(row.price, 61000.0);
+    assert!((row.filled - 0.002).abs() < 1e-12, "{}", row.filled);
+    h.ws(&frame("61000", "2", "partially_filled"));
+    assert_eq!(
+        stored(&h, "12").price,
+        61000.0,
+        "a repeated frame is idempotent"
+    );
+    h.ws(&frame("60000", "2", "partially_filled"));
+    assert_eq!(
+        stored(&h, "12").price,
+        60000.0,
+        "once the socket showed the edit, a later price is a newer edit"
+    );
+}
+
+#[test]
+fn a_proven_tpsl_edit_moves_its_legs_and_the_next_edit_reads_back_against_it() {
+    let mut h = Harness::new();
+    bracket(&mut h);
+    socket_down(&mut h);
+    let leg = |h: &Harness, kind: OrderType| {
+        h.e.store()
+            .orders()
+            .iter()
+            .find(|o| o.kind == kind)
+            .unwrap()
+            .clone()
+    };
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","msg":"success","data":{"tpslId":"500","code":"0","msg":null}}"#,
+    );
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":"65000","slTriggerPrice":"56000","size":"4","state":"live"}]}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert_eq!(leg(&h, OrderType::StopLoss).price, 56000.0);
+    assert_eq!(leg(&h, OrderType::TakeProfit).price, 65000.0);
+    h.actions.clear();
+    // The take-profit edit must expect the stop it now reads, not the one it replaced.
+    amend(&mut h, OrderType::TakeProfit, None, Some(3.0));
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","msg":"success","data":{"tpslId":"500","code":"0","msg":null}}"#,
+    );
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":"65000","slTriggerPrice":"56000","size":"3","state":"live"}]}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    for kind in [OrderType::StopLoss, OrderType::TakeProfit] {
+        let row = leg(&h, kind);
+        assert!(
+            (row.amount - 0.003).abs() < 1e-12,
+            "{kind:?} {}",
+            row.amount
+        );
+        assert!(
+            (row.remaining - 0.003).abs() < 1e-12,
+            "{kind:?} {}",
+            row.remaining
+        );
+    }
+}
+
+#[test]
+fn a_proven_attached_stop_edit_moves_its_leg() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    socket_down(&mut h);
+    let id = |h: &Harness, kind: OrderType| {
+        h.e.store()
+            .orders()
+            .iter()
+            .find(|o| o.kind == kind)
+            .unwrap()
+            .id
+            .clone()
+    };
+    let (sl, tp) = (id(&h, OrderType::StopLoss), id(&h, OrderType::TakeProfit));
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"success","data":{"orderId":"12","code":"0","msg":null}}"#,
+    );
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert_eq!(stored(&h, &sl).price, 56000.0);
+    h.actions.clear();
+    amend(&mut h, OrderType::TakeProfit, Some(66000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"success","data":{"orderId":"12","code":"0","msg":null}}"#,
+    );
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"66000","slTriggerPrice":"56000","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert_eq!(stored(&h, &tp).price, 66000.0);
+    assert_eq!(stored(&h, &sl).price, 56000.0);
+}
+
+#[test]
+fn a_proven_trigger_edit_moves_its_trigger_and_size() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","algoId":"78","orderType":"trigger","side":"buy","size":"3","triggerPrice":"61000","orderPrice":"60900","triggerPriceType":"mark","marginMode":"isolated","positionSide":"long","state":"live"}]}"#);
+    socket_down(&mut h);
+    amend(&mut h, OrderType::Conditional, Some(61500.0), Some(2.0));
+    h.reply(
+        "amend-algo",
+        r#"{"code":"0","msg":"success","data":{"algoId":"78","code":"0","msg":null}}"#,
+    );
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[{"algoId":"78","triggerPrice":"61500","orderPrice":"60900","size":"2","state":"live"}]}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    let row = stored(&h, "78");
+    assert_eq!(row.price, 61500.0);
+    assert!((row.amount - 0.002).abs() < 1e-12, "{}", row.amount);
+}
+
+#[test]
+fn a_stale_tpsl_frame_keeps_a_proven_stop() {
+    let mut h = Harness::new();
+    bracket(&mut h);
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","msg":"success","data":{"tpslId":"500","code":"0","msg":null}}"#,
+    );
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":"65000","slTriggerPrice":"56000","size":"4","state":"live"}]}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    let frame = |sl: &str| {
+        format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"{sl}","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"}}]}}"#
+        )
+    };
+    h.ws(&frame("55000"));
+    assert_eq!(stored(&h, "500__stop_loss").price, 56000.0);
+    h.ws(&frame("56000"));
+    assert_eq!(stored(&h, "500__stop_loss").price, 56000.0);
+    h.ws(&frame("57000"));
+    assert_eq!(
+        stored(&h, "500__stop_loss").price,
+        57000.0,
+        "after the socket showed the edit, a new stop is a newer edit"
+    );
+}
+
+fn limit_frame(price: &str, filled: &str, state: &str) -> String {
+    format!(
+        r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"{filled}","price":"{price}","state":"{state}"}}]}}"#
+    )
+}
+fn prove_limit_amend(h: &mut Harness, price: &str) {
+    h.actions.clear();
+    amend(h, OrderType::Limit, Some(price.parse().unwrap()), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply(
+        "order-detail",
+        &format!(r#"{{"code":"0","data":{{"orderId":"12","price":"{price}","size":"10","state":"live"}}}}"#),
+    );
+    assert!(done(h), "{:?}", failure(h).map(|e| e.message));
+}
+
+/// Two proven edits before any frame: frames from before either one are stale.
+#[test]
+fn frames_older_than_any_unreconciled_amend_are_stale() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    prove_limit_amend(&mut h, "61000");
+    prove_limit_amend(&mut h, "62000");
+    for old in ["60000", "61000"] {
+        h.ws(&limit_frame(old, "0", "live"));
+        assert_eq!(stored(&h, "12").price, 62000.0, "the {old} frame is stale");
+    }
+    h.ws(&limit_frame("62000", "0", "live"));
+    h.ws(&limit_frame("60000", "0", "live"));
+    assert_eq!(
+        stored(&h, "12").price,
+        60000.0,
+        "after the edit shows, it is newer"
+    );
+}
+
+/// A stale frame keeps the proven price but still carries its fill progress.
+#[test]
+fn a_stale_partial_fill_frame_keeps_the_price_and_takes_the_fill() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    prove_limit_amend(&mut h, "61000");
+    h.ws(&limit_frame("60000", "2", "partially_filled"));
+    let row = stored(&h, "12");
+    assert_eq!(row.price, 61000.0);
+    assert!((row.filled - 0.002).abs() < 1e-12, "{}", row.filled);
+    assert!((row.remaining - 0.008).abs() < 1e-12, "{}", row.remaining);
+    let extra = row.extra.expect("native sizes");
+    assert_eq!(extra.filled_in_placement_units, Some(2.0));
+    assert_eq!(extra.remaining_native, Some(8.0));
+}
+
+/// The entry's own frame carries its attached triggers, which a later replacement
+/// re-attaches: one sent before the stop edit must not put the old stop back.
+#[test]
+fn a_stale_entry_frame_keeps_the_proven_stop_for_a_later_replacement() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"success","data":{"orderId":"12","code":"0","msg":null}}"#,
+    );
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"}]}"#);
+    // A resize of the entry goes through the guarded replacement, which re-attaches its legs.
+    h.actions.clear();
+    amend(&mut h, OrderType::Limit, Some(60000.0), Some(12.0));
+    h.reply(
+        "cancel-batch-orders",
+        r#"{"code":"0","data":[{"orderId":"12","code":"0","msg":null}]}"#,
+    );
+    let timer = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == h.now + 350.0 => Some(*timer),
+            _ => None,
+        })
+        .expect("the post-cancel pause");
+    let at = h.now + 350.0;
+    h.handle(at, Event::TimerFired { timer });
+    h.collect();
+    h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"0"}}"#);
+    let replacement = h.take("batch-orders");
+    assert_eq!(
+        body(&replacement)[0]["attachAlgoOrders"][0]["slTriggerPrice"],
+        "56000"
+    );
+}
+
+/// An order the venue ended keeps the row it ended with, whatever the fence holds.
+#[test]
+fn a_terminal_frame_applies_while_an_amend_is_fenced() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    prove_limit_amend(&mut h, "61000");
+    h.ws(&limit_frame("60000", "10", "filled"));
+    assert_eq!(
+        limit_status(&h),
+        safe_cex_engine::model::OrderStatus::Closed
+    );
+}
+
+/// A size-only edit fences the amount alone.
+#[test]
+fn a_stale_frame_never_moves_a_proven_size_back() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    let frame = |size: &str| {
+        format!(
+            r#"{{"arg":{{"channel":"orders-algo"}},"data":[{{"instId":"BTC-USDT","algoId":"78","orderType":"trigger","side":"buy","size":"{size}","triggerPrice":"61000","orderPrice":"60900","triggerPriceType":"mark","marginMode":"isolated","positionSide":"long","state":"live"}}]}}"#
+        )
+    };
+    h.ws(&frame("3"));
+    amend(&mut h, OrderType::Conditional, None, Some(2.0));
+    h.reply(
+        "amend-algo",
+        r#"{"code":"0","msg":"success","data":{"algoId":"78","code":"0","msg":null}}"#,
+    );
+    h.reply("orders-algo-pending", r#"{"code":"0","data":[{"algoId":"78","triggerPrice":"61000","orderPrice":"60900","size":"2","state":"live"}]}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    let amount = |h: &Harness| stored(h, "78").amount;
+    h.ws(&frame("3"));
+    assert!((amount(&h) - 0.002).abs() < 1e-12, "stale: {}", amount(&h));
+    h.ws(&frame("2"));
+    h.ws(&frame("4"));
+    assert!((amount(&h) - 0.004).abs() < 1e-12, "newer: {}", amount(&h));
+}
+
+/// Fires the 2 s census a private frame schedules.
+fn fire_census(h: &mut Harness) {
+    let due = h.now + 2_000.0;
+    let timer = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == due => Some(*timer),
+            _ => None,
+        })
+        .expect("the frame's census timer");
+    h.now = due;
+    h.handle(due, Event::TimerFired { timer });
+    h.collect();
+}
+fn answer_census(h: &mut Harness, price: &str) {
+    h.reply("orders-pending", &format!(r#"{{"code":"0","data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"{price}","state":"live"}}]}}"#));
+    h.reply("orders-pending", r#"{"code":"0","data":[]}"#);
+    for path in ["orders-tpsl-pending", "orders-algo-pending"] {
+        h.reply(path, r#"{"code":"0","data":[]}"#);
+    }
+}
+
+/// A census read before the edit cannot commit its old price; one read after it
+/// that shows the edit keeps the fence, so a stale frame still cannot move it back.
+#[test]
+fn a_census_from_before_the_amend_cannot_move_it_back() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    h.actions.clear();
+    h.ws(&limit_frame("60000", "0", "live"));
+    fire_census(&mut h);
+    prove_limit_amend(&mut h, "61000");
+    answer_census(&mut h, "60000");
+    assert_eq!(stored(&h, "12").price, 61000.0, "the pre-edit census");
+    h.actions.clear();
+    h.ws(&limit_frame("60000", "0", "live"));
+    assert_eq!(stored(&h, "12").price, 61000.0, "a stale frame");
+    fire_census(&mut h);
+    answer_census(&mut h, "61000");
+    assert_eq!(stored(&h, "12").price, 61000.0);
+    h.ws(&limit_frame("60000", "0", "live"));
+    assert_eq!(
+        stored(&h, "12").price,
+        61000.0,
+        "a census showing the edit keeps the fence"
+    );
+    // Control: a census read after the edit commits what it reads.
+    h.actions.clear();
+    h.ws(&limit_frame("61000", "0", "live"));
+    fire_census(&mut h);
+    answer_census(&mut h, "63000");
+    assert_eq!(stored(&h, "12").price, 63000.0, "a later census commits");
+}
+
+/// An edit made elsewhere reaches the socket after the read-back was taken but
+/// before its answer is handled: the venue's newer row wins over the proof.
+#[test]
+fn a_frame_newer_than_the_read_back_is_not_overwritten() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    let read = h.take("order-detail");
+    h.ws(&limit_frame("62000", "0", "live"));
+    h.respond(
+        read,
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live"}}"#,
+    );
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert_eq!(stored(&h, "12").price, 62000.0, "the newer frame stands");
+    h.ws(&limit_frame("62000", "0", "live"));
+    assert_eq!(stored(&h, "12").price, 62000.0, "its repeat is not stale");
+}
+
+/// The same for a leg's trigger on the sources the next edit reads back against.
+#[test]
+fn a_tpsl_frame_newer_than_the_read_back_keeps_its_stop() {
+    let mut h = Harness::new();
+    bracket(&mut h);
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","msg":"success","data":{"tpslId":"500","code":"0","msg":null}}"#,
+    );
+    let read = h.take("orders-tpsl-pending");
+    h.ws(r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"500","side":"sell","size":"4","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"57000","slOrderPrice":"-1","slTriggerPriceType":"last","state":"live"}]}"#);
+    h.respond(read, r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":"65000","slTriggerPrice":"56000","size":"4","state":"live"}]}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert_eq!(stored(&h, "500__stop_loss").price, 57000.0);
+    // The take-profit edit must expect the stop the venue last showed.
+    h.actions.clear();
+    amend(&mut h, OrderType::TakeProfit, Some(66000.0), None);
+    h.reply(
+        "amend-tpsl",
+        r#"{"code":"0","msg":"success","data":{"tpslId":"500","code":"0","msg":null}}"#,
+    );
+    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":"66000","slTriggerPrice":"57000","size":"4","state":"live"}]}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+}

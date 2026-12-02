@@ -325,6 +325,20 @@ struct AmendCheck {
     inst_id: String,
     /// Native fields and the values they must now read.
     fields: Vec<(&'static str, f64)>,
+    /// The stored rows the proven edit moves (TEAL-216).
+    rows: Vec<ProvenRow>,
+    /// A stop (true) or take-profit trigger now set on every source naming `key`,
+    /// with the trigger the sources showed when the edit was planned.
+    leg: Option<(bool, f64, f64)>,
+}
+/// A stored row as a proven native edit leaves it.
+struct ProvenRow {
+    id: String,
+    /// The (price, amount) it showed when the edit was planned.
+    observed: (f64, f64),
+    price: f64,
+    /// A size edit: the amount in base units and the native size left.
+    size: Option<(f64, f64)>,
 }
 #[derive(Default)]
 enum Commit {
@@ -1508,6 +1522,12 @@ impl Blofin {
             new_sl_trigger_price: None,
         };
         let mut fields = Vec::new();
+        let mut rows = Vec::new();
+        let mut leg_edit = None;
+        // A size edit leaves the total asked for; `size` is what is left of it.
+        let proven_size = amount
+            .zip(size)
+            .map(|(total, size)| (crate::account::clean(total * contract), size));
         let (path, read, key) = if leg && !source.tpsl_id.is_empty() {
             // A standalone TP/SL order: its legs and size.
             if let Some(trigger) = trigger {
@@ -1534,6 +1554,18 @@ impl Blofin {
                 body.new_size = Some(num::format(size));
                 fields.push(("size", size));
             }
+            // Both legs share the order's size; only the edited one takes the trigger.
+            for suffix in ["take_profit", "stop_loss"] {
+                if let Some(row) = cx.store.order(&format!("{}__{suffix}", source.tpsl_id)) {
+                    rows.push(ProvenRow {
+                        id: row.id.clone(),
+                        observed: (row.price, row.amount),
+                        price: trigger.filter(|_| row.id == order.id).unwrap_or(row.price),
+                        size: proven_size,
+                    });
+                }
+            }
+            leg_edit = trigger.map(|trigger| (sl, if sl { source.sl } else { source.tp }, trigger));
             body.tpsl_id = Some(&source.tpsl_id);
             (
                 "/api/v1/trade/amend-tpsl",
@@ -1572,6 +1604,13 @@ impl Blofin {
                     sibling(sl),
                 ));
             }
+            rows.push(ProvenRow {
+                id: order.id.clone(),
+                observed: (order.price, order.amount),
+                price: trigger,
+                size: None,
+            });
+            leg_edit = Some((sl, if sl { source.sl } else { source.tp }, trigger));
             fields.push(("price", parent.price));
             fields.push((
                 "size",
@@ -1604,6 +1643,12 @@ impl Blofin {
             if source.order_price > 0.0 {
                 fields.push(("orderPrice", source.order_price));
             }
+            rows.push(ProvenRow {
+                id: order.id.clone(),
+                observed: (order.price, order.amount),
+                price: trigger.unwrap_or(order.price),
+                size: proven_size,
+            });
             body.algo_id = Some(&source.algo_id);
             (
                 "/api/v1/trade/amend-algo",
@@ -1630,6 +1675,12 @@ impl Blofin {
             if let Some(price) = trigger {
                 body.new_price = Some(num::format(price));
                 fields.push(("price", price));
+                rows.push(ProvenRow {
+                    id: order.id.clone(),
+                    observed: (order.price, order.amount),
+                    price,
+                    size: None,
+                });
             }
             body.order_id = Some(&source.order_id);
             (
@@ -1691,10 +1742,75 @@ impl Blofin {
                 key,
                 inst_id: source.inst_id.clone(),
                 fields,
+                rows,
+                leg: leg_edit,
             })),
             delay: 0.0,
         };
         Ok(Some(vec![amend, verify]))
+    }
+    /// A proven native edit moves its stored rows and sources at once: with the
+    /// private socket down no frame follows, and a REST census may not run (TEAL-216).
+    /// A fence keeps a frame sent before the edit from moving it back.
+    fn apply_proven_amend(&mut self, cx: &mut Cx<'_, Pending>, check: &AmendCheck) {
+        let changed = |before: f64, after: f64| {
+            (!crate::account::near(before, after)).then_some((before, after))
+        };
+        let now = cx.now;
+        for row in &check.rows {
+            let Some(before) = cx.store.order(&row.id).cloned() else {
+                continue;
+            };
+            // A frame that ended the order, or showed an edit made elsewhere, after this
+            // edit was planned is newer than the proof and keeps the row it left.
+            if matches!(before.status, OrderStatus::Closed | OrderStatus::Canceled)
+                || changed(before.price, row.observed.0).is_some()
+                || changed(before.amount, row.observed.1).is_some()
+            {
+                continue;
+            }
+            cx.store.update_order(&row.id, |order| {
+                order.price = row.price;
+                if let Some((amount, native)) = row.size {
+                    order.amount = amount;
+                    order.remaining = crate::account::clean(amount - order.filled);
+                    order.close = None;
+                    order
+                        .extra
+                        .get_or_insert_with(OrderExtra::default)
+                        .remaining_native = Some(native);
+                }
+                order.last_update = now;
+            });
+            let after = (
+                row.price,
+                row.size.map_or(before.amount, |(amount, _)| amount),
+            );
+            if changed(before.price, after.0).is_some() || changed(before.amount, after.1).is_some()
+            {
+                self.account
+                    .fence_amend(&row.id, (before.price, before.amount), after);
+            }
+        }
+        // The next edit reads its sibling trigger back from these sources.
+        if let Some((sl, observed, trigger)) = check.leg {
+            let (key, id) = (check.key.0, check.key.1.as_str());
+            for source in self
+                .account
+                .sources
+                .values_mut()
+                .filter(|source| match key {
+                    "tpslId" => source.tpsl_id == id,
+                    _ => source.order_id == id,
+                })
+            {
+                let slot = if sl { &mut source.sl } else { &mut source.tp };
+                if changed(*slot, observed).is_none() {
+                    *slot = trigger;
+                }
+            }
+        }
+        cx.store.invalidate_order_snapshots();
     }
     /// An amend-tpsl that removes one leg of a two-leg tpsl order, when that is the whole cancel.
     fn single_leg_amend(
@@ -2937,6 +3053,7 @@ impl Blofin {
         if let Effect::VerifyAmend(check) = &request.step.effect {
             return match amend_mismatch(&response, check) {
                 None => {
+                    self.apply_proven_amend(cx, check);
                     // A DELEGATED receipt settles an ID-less ordinary amend as Unknown (TEAL-215).
                     active.job.ids.push(check.order_id.clone());
                     self.drive(cx, active, At::Data(&request.slot, &request.context))
