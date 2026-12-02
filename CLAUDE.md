@@ -170,6 +170,10 @@ Cancelling an unfilled single-lot BingX bracket entry also cancels its linked TP
 (TEAL-179), as on OKX; a partly filled entry keeps them. Link and failure rules:
 `sdk-rs/venues/bingx/README.md` "Entry-cancel TP/SL cascade".
 
+Cancelling an unfilled single-lot WOO bracket entry also cancels its linked positional
+TP/SL (TEAL-182), unless a position on that side is open; a partly filled entry keeps it.
+Link and failure rules: `sdk-rs/venues/woo/README.md` "Entry-cancel TP/SL cascade".
+
 BingX sent cancel/amend invalid-input diagnostics carry only closed request shape;
 its bounds and replacement-provenance semantics live in `sdk-rs/venues/bingx/README.md`.
 

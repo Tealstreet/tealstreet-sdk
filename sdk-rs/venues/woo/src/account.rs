@@ -83,6 +83,10 @@ pub enum Request {
         revision: u64,
     },
 }
+/// Tells an omitted field from a present one, null included.
+fn present_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<f64>>, D::Error> {
+    optional_number(d).map(Some)
+}
 /// Rows a snapshot could not map; known ids keep their stored copy, and a row
 /// without an id keeps every stored row of the list.
 #[derive(Default)]
@@ -298,8 +302,9 @@ struct OrderRow<'a> {
     trigger_price_type: Str<'a>,
     #[serde(alias = "reduceOnly")]
     reduce_only: Option<bool>,
-    #[serde(deserialize_with = "optional_number", alias = "clientOrderId")]
-    client_order_id: Option<f64>,
+    /// `None` when the row omits the field; a plain order reports null or 0.
+    #[serde(deserialize_with = "present_number", alias = "clientOrderId")]
+    client_order_id: Option<Option<f64>>,
     #[serde(deserialize_with = "optional_number", rename = "executedPrice")]
     executed_price: Option<f64>,
     #[serde(deserialize_with = "optional_number", rename = "averageExecutedPrice")]
@@ -516,6 +521,7 @@ impl Woo {
             self.account
                 .terminal
                 .insert(row.id.clone(), (row.status, cx.now));
+            self.trading.forget_link(&row.id);
         }
         self.account_stamp(&row.id);
         cx.store.upsert_order(row);
@@ -928,6 +934,7 @@ impl Woo {
             close: None,
             client_order_id: r
                 .client_order_id
+                .flatten()
                 .filter(|n| *n > 0.0)
                 .map(num::format)
                 .or_else(|| old.and_then(|o| o.client_order_id.clone())),
@@ -1157,6 +1164,12 @@ impl Woo {
                         continue;
                     }
                     let order = self.account_map_order(cx, leaf, *algo, parent);
+                    if let Some(order) = &order
+                        && !*algo
+                        && leaf.client_order_id.is_some()
+                    {
+                        self.trading.identified(&order.id);
+                    }
                     if order.is_none()
                         && *algo
                         && leaf.algo_type == "STOP"
@@ -1767,7 +1780,14 @@ impl Woo {
         parent: Option<&OrderRow<'_>>,
     ) {
         let status = leaf_status(r, algo, parent);
-        let Some(mut order) = self.account_map_order(cx, r, algo, parent) else {
+        let mapped = self.account_map_order(cx, r, algo, parent);
+        if let Some(order) = &mapped
+            && !algo
+            && r.client_order_id.is_some()
+        {
+            self.trading.identified(&order.id);
+        }
+        let Some(mut order) = mapped else {
             if let Some(status) = terminal(status) {
                 let regular_id = if r.order_id.is_empty() {
                     &r.order_id_camel
