@@ -5,7 +5,7 @@
 mod support;
 
 use safe_cex_engine::model::*;
-use safe_cex_engine::{Action, Command, Engine, Event, Method, Notice};
+use safe_cex_engine::{Action, Command, Engine, Event, Method, Notice, Outcome};
 use safe_cex_venue_okx::Okx;
 use support::*;
 
@@ -618,4 +618,81 @@ fn a_cancelled_lot_without_a_client_id_read_live_names_the_legs() {
 #[test]
 fn a_cancelled_lot_with_a_stale_client_id_read_live_names_the_legs() {
     a_cancelled_lot_read_live_as_a_sibling(Some("stale-client-id".into()));
+}
+
+/// A lost sibling read writes nothing: the entry cancel already settled, so the
+/// terminal names the failed read, not an unknown write outcome (TEAL-199).
+#[test]
+fn a_lost_sibling_read_is_a_failed_read_not_an_unknown_write() {
+    let mut e = split('X');
+    let out = cancel(&mut e, &["3"]);
+    let out = ok_cancel(&mut e, &out, 6.);
+    let out = entry_read(&mut e, &out, "3", '3', "canceled", "0");
+    let read = request(&out).clone();
+    assert!(read.url.contains("clOrdId="), "{}", read.url);
+    e.handle(
+        6.,
+        Event::HttpFailed {
+            request: read.id,
+            error: "timed out",
+        },
+    );
+    let out = prepared(&mut e, 6.);
+    assert!(!calls(&out), "no leg is read or cancelled");
+    let error = out
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed {
+                command: OWNER,
+                error,
+            }) => Some(error.clone()),
+            _ => None,
+        })
+        .expect("a visible failure");
+    assert_ne!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    assert!(
+        error.message.contains("follow-up check")
+            && error.message.contains("part 1 of 3")
+            && error.message.contains("may still be open"),
+        "{}",
+        error.message
+    );
+}
+
+/// Cancelling many unlinked lots keeps the terminal within the text budget and
+/// still counts every one (TEAL-199).
+#[test]
+fn many_unlinked_lots_stay_within_the_text_budget() {
+    let mut e = trading_engine();
+    let ids: Vec<String> = (1..=30).map(|n| n.to_string()).collect();
+    for id in &ids {
+        e.store_mut().upsert_order(order(
+            id,
+            OrderType::Limit,
+            Some(format!("{PRE}00LK00U")),
+            0.,
+        ));
+    }
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let mut out = cancel(&mut e, &refs);
+    for at in [6., 7., 8.] {
+        if !calls(&out) {
+            break;
+        }
+        out = ok_cancel(&mut e, &out, at);
+    }
+    let message = failed(&out).expect("a visible warning");
+    assert!(message.len() <= 4_000, "{} bytes: {message}", message.len());
+    assert!(message.contains("Entry") || message.contains("entries"), "{message}");
+    let listed = ids
+        .iter()
+        .filter(|id| message.contains(&format!(" {id},")) || message.contains(&format!(" {id} ")))
+        .count();
+    let more = message
+        .rsplit(" and ")
+        .next()
+        .and_then(|tail| tail.strip_suffix(" more"))
+        .map_or(0, |n| n.parse::<usize>().unwrap());
+    assert!(more > 0, "{message}");
+    assert!(listed + more >= 30, "{listed} listed + {more} more: {message}");
 }
