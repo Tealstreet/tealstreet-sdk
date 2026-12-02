@@ -706,8 +706,9 @@ fn a_post_only_refusal_says_binance_cancelled_the_order() {
         assert_eq!(
             error.message,
             format!(
-                "Your {} post-only order was cancelled: its new price would have filled immediately",
-                symbol(variant)
+                "Your {} post-only order was cancelled: its new price would have filled immediately: {}",
+                symbol(variant),
+                safe_cex_engine::error::POST_ONLY_REFUSED
             ),
             "{variant:?}"
         );
@@ -739,6 +740,12 @@ fn a_post_only_code_on_an_ordinary_limit_is_a_plain_refusal() {
                 .starts_with(&format!("Your {} order was not changed: ", symbol(variant))),
             "{}",
             error.message
+        );
+        // Not a post-only order, so it carries no post-only reason.
+        assert!(
+            !error
+                .message
+                .ends_with(safe_cex_engine::error::POST_ONLY_REFUSED)
         );
     }
 }

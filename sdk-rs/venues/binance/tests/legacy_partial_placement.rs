@@ -299,3 +299,41 @@ fn a_reduce_only_item_refused_in_a_batch_names_the_reason_on_its_row() {
     };
     assert_reduce_only_refused(error);
 }
+
+#[test]
+// -5022 GTX_ORDER_REJECT keeps Binance's words and ends with the engine's post-only reason.
+fn a_post_only_item_refused_in_a_batch_ends_with_the_post_only_reason() {
+    use safe_cex_engine::error::POST_ONLY_REFUSED;
+    use safe_cex_engine::write_plan::ElementResult;
+    use safe_cex_engine::{ErrorKind, Outcome};
+    const WORDS: &str =
+        "Due to the order could not be executed as maker, the Post Only order will be rejected.";
+    let mut h = ready(Variant::UsdM);
+    h.event(Event::Command(Command::PlaceOrders {
+        command: 77,
+        orders: serde_json::from_str(r#"[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":5,"price":100},{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":5,"price":120,"timeInForce":"PostOnly"}]"#).unwrap(),
+    }));
+    let batch = h.take("/fapi/v1/batchOrders");
+    h.reply(
+        batch.id,
+        200,
+        "",
+        &format!(r#"[{{"orderId":1}},{{"code":-5022,"msg":"{WORDS}"}}]"#),
+    );
+    let expected = format!(
+        "Due to the order could not be executed as maker, the Post Only order will be rejected: \
+         {POST_ONLY_REFUSED}"
+    );
+    let failure = &h.failures.iter().find(|(id, _)| *id == 77).unwrap().1;
+    assert_eq!(failure.message, expected);
+    let rows = failure.elements.as_ref().expect("each row's result");
+    assert!(matches!(rows[0].result, ElementResult::Placed { .. }));
+    let ElementResult::NotSent { error: Some(error) } = &rows[1].result else {
+        panic!("{:?}", rows[1].result)
+    };
+    assert_eq!(error.message, expected);
+    assert_eq!(error.kind, Some(ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("-5022"));
+    assert_eq!(error.venue_message.as_deref(), Some(WORDS));
+}
