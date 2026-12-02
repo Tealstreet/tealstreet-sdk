@@ -439,7 +439,16 @@ fn cancel_id_and_native_edit_preserve_partial_fills() {
     let mut changed = fixtures()["partial"].clone();
     changed["order"]["amount"] = json!(0.02);
     changed["order"]["price"] = json!(66000.);
-    assert!(done(&reply(&mut e, &r, changed)));
+    let edited = reply(&mut e, &r, changed);
+    // TEAL-215: a DELEGATED receipt settles applied only on the edited order's id.
+    let results: Vec<_> = edited
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::CommandDone { command: 2, result }) => Some(result.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, [r#"["USDC-94166"]"#], "{edited:?}");
     let a = command(
         &mut e,
         Command::CancelOrders {

@@ -475,6 +475,8 @@ fn oco_amend_keeps_sibling_stop_and_amends_only_selected_native_leg() {
     assert!(!body(a).contains("newSl"));
     let out = ack(&mut e, a, true);
     assert!(!out.iter().any(|a| matches!(a, Action::Http(_))));
+    // TEAL-215: a DELEGATED receipt settles applied only on the amended order's id.
+    assert_eq!(terminals(&out, 2), [Ok(r#"["91_tp"]"#.to_string())]);
     assert_eq!(e.store().orders().len(), 2);
     assert_eq!(e.store().order("91_sl").unwrap().status, OrderStatus::Open);
 }
