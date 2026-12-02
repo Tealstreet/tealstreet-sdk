@@ -1605,6 +1605,10 @@ impl Session {
             return Ok(());
         }
         if init.server_notices_per_device == Some(true) {
+            // Bounded: a refused init's label is dropped by the next init.
+            let (joined, pending) = (&self.joined, &self.pending_verifications);
+            self.per_device_notices
+                .retain(|name| joined.contains_key(name) || pending.contains_key(name));
             self.per_device_notices.insert(init.account_name.clone());
         } else {
             self.per_device_notices.remove(&init.account_name);
@@ -1768,6 +1772,13 @@ impl Session {
                     envelope::AccountSigningMode::requested(&init),
                     out.outbox(),
                     out.instance_id(),
+                );
+                // A resumed socket's re-init: a notice lost with the old socket still reaches it.
+                self.registry.interruptions.deliver(
+                    self.user(),
+                    &init.account_name,
+                    &out,
+                    self.per_device_notices.contains(&init.account_name),
                 );
             }
             return Ok(());

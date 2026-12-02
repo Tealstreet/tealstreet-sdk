@@ -88,3 +88,47 @@ async fn an_older_client_first_keeps_its_one_shot_and_leaves_it_for_opted_in_dev
         })
         .await;
 }
+
+#[tokio::test]
+async fn a_re_init_on_the_same_socket_hears_it_again_when_opted_in() {
+    // A resumed socket, or an NX reload on a shared socket, re-inits a joined account
+    // as a snapshot only: a notice lost with the old socket must still reach the device.
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let app = support::app(
+                support::config(Duration::from_secs(60)),
+                Verifier::unsigned(),
+            );
+            let now = now_ms();
+            app.registry
+                .interruptions
+                .record(
+                    "target",
+                    interruption::Marker {
+                        reason: interruption::Reason::LeaseExpired,
+                        from_box: "01".into(),
+                        at: now,
+                    },
+                )
+                .unwrap();
+            let init: InitPayload = serde_json::from_value(init_json(false)).unwrap();
+            let _account = testing::trading_account(&app.registry, "target", &init);
+            let address = support::serve(app).await;
+            let mut page =
+                support::Page::open(&address, &unsigned_token("target", now / 1000 + 3600), None)
+                    .await;
+            for per_device in [true, true, false] {
+                page.send(json!({"t": "init", "d": init_json(per_device)}))
+                    .await;
+                page.until("frame", |d| d["snapshot"] == true).await;
+                page.ending(Duration::from_millis(300)).await;
+            }
+            assert_eq!(
+                roll_notices(&page).len(),
+                2,
+                "the legacy re-init stays once per user"
+            );
+            page.close().await;
+        })
+        .await;
+}
