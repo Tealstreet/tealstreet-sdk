@@ -327,12 +327,15 @@ struct AmendCheck {
     fields: Vec<(&'static str, f64)>,
     /// The stored rows the proven edit moves (TEAL-216).
     rows: Vec<ProvenRow>,
-    /// A stop (true) or take-profit trigger now set on every source naming `key`.
-    leg: Option<(bool, f64)>,
+    /// A stop (true) or take-profit trigger now set on every source naming `key`,
+    /// with the trigger the sources showed when the edit was planned.
+    leg: Option<(bool, f64, f64)>,
 }
 /// A stored row as a proven native edit leaves it.
 struct ProvenRow {
     id: String,
+    /// The (price, amount) it showed when the edit was planned.
+    observed: (f64, f64),
     price: f64,
     /// A size edit: the amount in base units and the native size left.
     size: Option<(f64, f64)>,
@@ -1556,12 +1559,13 @@ impl Blofin {
                 if let Some(row) = cx.store.order(&format!("{}__{suffix}", source.tpsl_id)) {
                     rows.push(ProvenRow {
                         id: row.id.clone(),
+                        observed: (row.price, row.amount),
                         price: trigger.filter(|_| row.id == order.id).unwrap_or(row.price),
                         size: proven_size,
                     });
                 }
             }
-            leg_edit = trigger.map(|trigger| (sl, trigger));
+            leg_edit = trigger.map(|trigger| (sl, if sl { source.sl } else { source.tp }, trigger));
             body.tpsl_id = Some(&source.tpsl_id);
             (
                 "/api/v1/trade/amend-tpsl",
@@ -1602,10 +1606,11 @@ impl Blofin {
             }
             rows.push(ProvenRow {
                 id: order.id.clone(),
+                observed: (order.price, order.amount),
                 price: trigger,
                 size: None,
             });
-            leg_edit = Some((sl, trigger));
+            leg_edit = Some((sl, if sl { source.sl } else { source.tp }, trigger));
             fields.push(("price", parent.price));
             fields.push((
                 "size",
@@ -1640,6 +1645,7 @@ impl Blofin {
             }
             rows.push(ProvenRow {
                 id: order.id.clone(),
+                observed: (order.price, order.amount),
                 price: trigger.unwrap_or(order.price),
                 size: proven_size,
             });
@@ -1671,6 +1677,7 @@ impl Blofin {
                 fields.push(("price", price));
                 rows.push(ProvenRow {
                     id: order.id.clone(),
+                    observed: (order.price, order.amount),
                     price,
                     size: None,
                 });
@@ -1754,8 +1761,12 @@ impl Blofin {
             let Some(before) = cx.store.order(&row.id).cloned() else {
                 continue;
             };
-            // A frame that ended the order first keeps the row it ended with.
-            if matches!(before.status, OrderStatus::Closed | OrderStatus::Canceled) {
+            // A frame that ended the order, or showed an edit made elsewhere, after this
+            // edit was planned is newer than the proof and keeps the row it left.
+            if matches!(before.status, OrderStatus::Closed | OrderStatus::Canceled)
+                || changed(before.price, row.observed.0).is_some()
+                || changed(before.amount, row.observed.1).is_some()
+            {
                 continue;
             }
             cx.store.update_order(&row.id, |order| {
@@ -1782,7 +1793,7 @@ impl Blofin {
             }
         }
         // The next edit reads its sibling trigger back from these sources.
-        if let Some((sl, trigger)) = check.leg {
+        if let Some((sl, observed, trigger)) = check.leg {
             let (key, id) = (check.key.0, check.key.1.as_str());
             for source in self
                 .account
@@ -1793,7 +1804,10 @@ impl Blofin {
                     _ => source.order_id == id,
                 })
             {
-                *if sl { &mut source.sl } else { &mut source.tp } = trigger;
+                let slot = if sl { &mut source.sl } else { &mut source.tp };
+                if changed(*slot, observed).is_none() {
+                    *slot = trigger;
+                }
             }
         }
         cx.store.invalidate_order_snapshots();

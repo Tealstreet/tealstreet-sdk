@@ -43,7 +43,9 @@ A proven edit (ack plus matching read-back) moves the stored row at once: price
 or trigger, a size edit's amount, and the tp/sl trigger on every source naming
 the edited tpsl order or entry, which the next edit's read-back compares against
 (TEAL-216). With the private socket down no frame follows and no census runs, so
-nothing else would. BloFin frames carry no edit sequence: until a frame shows the
+nothing else would. Only a row or source still reading what it read when the edit
+was planned moves: a frame that changed it meanwhile, such as an edit made
+elsewhere landing before the read-back is handled, is newer than the proof. BloFin frames carry no edit sequence: until a frame shows the
 latest edit, a frame still reading a (price, amount) the row held before any
 unreconciled proven edit is stale. It changes no price, size or source and only
 advances fill progress. A frame showing the edit, or any other pair, clears the
