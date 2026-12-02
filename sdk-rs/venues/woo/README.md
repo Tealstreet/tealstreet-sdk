@@ -89,9 +89,10 @@ today's behaviour or end with the warning.
 the link range before this change reads as linked; only a matching reduce-only
 positional algo carrying the exact linked leg ID would be cancelled. Between the
 position read and the algo cancel, a position opened elsewhere could be left
-unprotected. An entry cancelled by anything but this SDK, WOO included (it
-cancelled a 0.6×-mark BTC entry on its own during the live check), leaves its
-algo open, and WOO then refuses the next bracket's TP/SL on that side (-1012).
+unprotected. An entry cancelled by anything but this SDK (during the live check
+a BTC entry on the shared team key was cancelled from outside the test, cause
+unknown) leaves its algo open, and WOO then refuses the next bracket's TP/SL on
+that side (-1012).
 
 **Live check (team key, 2026-12-01).** A control on master left the algo open.
 With this change, a DOGE bracket placed by one process and cancelled from a
