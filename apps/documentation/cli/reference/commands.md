@@ -358,9 +358,10 @@ Action ∈ `{market, next}`. `<pct>` ∈ `(0, 100]`.
 | `twap stop <id-prefix>` | Stop by id-prefix |
 | `twap stop all`         | Stop all TWAPs    |
 
-> **Gotcha**: `reduce` is parsed and gates fatfinger checks, but is not yet
-> threaded through to slice placement. Treat `twap … reduce` as a
-> fatfinger-bypass marker, not a hard guarantee per slice.
+`reduce` places every slice reduce-only: market slices, each `twap chase`
+chaser, and the market order for a timed-out chaser's remainder. A reduce TWAP
+therefore cannot overshoot into the other side. It also skips the fatfinger
+check and stays allowed while the private stream is degraded.
 
 Source: `TwapCommand.ts`.
 
@@ -981,5 +982,4 @@ A few keywords are accepted by the parser but don't yet have runtime effect.
 Treat them as "doesn't break the command":
 
 - `scale … cubic` / `… icubic` — accepted, distribution still even.
-- `twap … reduce` — accepted; gates fatfinger but not slice placement.
 - `import` payload's `binds` field — read but discarded (reserved for hotkeys).
