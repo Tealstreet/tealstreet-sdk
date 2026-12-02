@@ -1207,11 +1207,11 @@ impl Trading {
                         Verdict::Refused(_) | Verdict::RefusedResend(_)
                     )
             });
-            if let Some(note) = self
+            let partial_note = self
                 .jobs
                 .get(&request.command)
-                .and_then(|run| partial_failure_note(run, &request, !venue_refused))
-            {
+                .and_then(|run| partial_failure_note(run, &request, !venue_refused));
+            if let Some(note) = &partial_note {
                 message = format!("{note}: {message}");
             }
             // Gateway codes (100xxx) and stale timestamps precede the backend's cancel;
@@ -1289,6 +1289,11 @@ impl Trading {
                     && (!absent || decoded.is_err()))
             {
                 fact.unproven().with_order_ids(&evidence)
+            } else if missing_order
+                && partial_note.is_none()
+                && !matches!(call, Call::Replace { .. })
+            {
+                fact.order_gone()
             } else {
                 fact
             };
@@ -1650,7 +1655,9 @@ impl Trading {
         }
         let stop = matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit);
         let full = stop && (o.close == Some(true) || amount == 0.0);
-        let closing = stop || o.kind == OrderType::TrailingStopLoss || o.reduce_only == Some(true);
+        // `close` only reduces, as the engine reads it; a hedged one must name the held side.
+        let reducing = o.reduce_only == Some(true) || o.close == Some(true);
+        let closing = stop || o.kind == OrderType::TrailingStopLoss || reducing;
         let pside = position_side(cx.store.hedged(), o.side, closing);
         let opposite = if o.side == OrderSide::Sell {
             PositionSide::Long
@@ -1743,7 +1750,7 @@ impl Trading {
         }
         if full {
             params = params.str("closePosition", "true");
-        } else if !cx.store.hedged() && (kind == "TRIGGER_MARKET" || o.reduce_only == Some(true)) {
+        } else if !cx.store.hedged() && (kind == "TRIGGER_MARKET" || reducing) {
             params = params.boolean("reduceOnly", true);
         }
         let size = if full {

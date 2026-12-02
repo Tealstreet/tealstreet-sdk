@@ -1798,9 +1798,13 @@ impl BinanceFutures {
                         ..VenueError::new(told.clone())
                     });
                 }
-                let Ok(fact) = cx.classify_write(&context, &BINANCE, native.as_ref(), &told) else {
+                let Ok(mut fact) = cx.classify_write(&context, &BINANCE, native.as_ref(), &told)
+                else {
                     return;
                 };
+                if matches!(code, UNKNOWN_ORDER | NO_SUCH_ORDER) && gone.is_none() {
+                    fact = fact.order_gone();
+                }
                 native_fact = Some(if unproven { fact.unproven() } else { fact });
             }
             if let Some(job) = self.trading.jobs.get_mut(&command)

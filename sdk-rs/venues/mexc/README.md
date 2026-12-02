@@ -101,6 +101,30 @@ definitive refusal; unknown outcomes never restore or resend. See
 [`mexc-protective-edits.md`](../../../../docs/plans/callers/mexc-protective-edits.md)
 for the endpoint classes, legacy signer-window limit and native controls.
 
+## Limit amends (TEAL-29)
+
+MEXC documents no modify for a regular limit, so an amend cancels and then submits a
+replacement. The same holds for a bracketed limit, and for a resize sent through a bracket leg
+alias, which re-places the parent at its own price; only a price-only leg edit is a native modify.
+
+**Just before that cancel, the amend reads MEXC's live band** from
+`GET /api/v1/contract/ticker?symbol=…`: `maxBidPrice` for a buy, `minAskPrice` for a sell. A
+tick-rounded replacement price past it is refused `NotSent` with the order untouched; so is a band
+that cannot be read (a failed request, `success:false`, or a missing field), with "Try again".
+Contracts whose catalogue publishes no `bidLimitPriceRate`/`askLimitPriceRate` skip the read.
+Price and edge are compared within half a tick, so an on-edge price passes and the next tick does
+not. The band can still move in the moment between the read and the replacement.
+
+Why a read, not a computed band: live on 2026-12-02 (team row 68, XRP_USDC), MEXC refused a
+replacement at 1.2 with `2003 Exceeded the maximum buying price 1.1515USDC`, which is
+`index × (1 + rate)` and the ticker's `maxBidPrice`. Computing it locally needs a fresh, real index,
+and every local source fell short: the venue's own socket quotes never exist under a host's shared
+public feed (that version checked nothing in the CLI and lost the order), the store's seen-times stay
+put while the index is unchanged and date a stale shared seed as new, and MEXC rows substitute last
+for a zero index. The read costs one request (about 140 ms through the proxy) per limit amend on a
+banded contract. Live after the change: buy 1.2 and sell 0.70 moves were refused after the read
+alone and both orders kept resting; an in-band move read, cancelled and replaced.
+
 ## Batch refusal fallback
 
 An explicit batch-access refusal can switch ordinary orders to individual

@@ -91,10 +91,13 @@ pub struct BuilderAuthorization {
     pub authorized_raw: Option<u32>,
 }
 
-/// Closed history failure classifications; no raw venue text enters this field.
+/// Closed failure classifications; no raw venue text enters this field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCause {
+    /// The venue says the target order was already filled or cancelled, and this
+    /// write changed nothing: an expected refusal, never set on an Unknown outcome.
+    OrderGone,
     HistoryRateLimited,
     HistoryAuthInvalid,
     HistoryAuthPermission,
@@ -971,6 +974,8 @@ const GUIDANCE_ACTIONS: &[&str] = &[
     "Check Open Orders before retrying",
     "Check Open Orders",
     "Check it before stopping it again",
+    "Check your leverage before trying again",
+    "Check your position mode before trying again",
 ];
 
 fn is_guidance(sentence: &str) -> bool {
@@ -1196,6 +1201,26 @@ fn stop_ended_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A settings write's detail goes before its one action, as for orders (ECJ).
+    #[test]
+    fn settings_actions_stay_last() {
+        for (what, action) in [
+            ("leverage", "Check your leverage before trying again."),
+            (
+                "position mode",
+                "Check your position mode before trying again.",
+            ),
+        ] {
+            let text = format!("We couldn’t confirm this {what} change. {action}");
+            assert_eq!(
+                join_note(&text, &format!("{text}; unconfirmed request {{}}")),
+                format!(
+                    "We couldn’t confirm this {what} change; unconfirmed request {{}}. {action}"
+                )
+            );
+        }
+    }
 
     #[test]
     fn reduce_only_refused_is_a_definitive_rejection_keeping_the_venue_words() {

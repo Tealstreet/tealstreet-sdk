@@ -1,12 +1,13 @@
 //! Typed rare reads; Aster executions carry cumulative PnL, unlike Binance.
 use crate::{AsterDex, Pending, account, sign::Query};
-use safe_cex_engine::history::ReadCompletion;
+use safe_cex_engine::history::{IncompleteReason, ReadCompletion};
 use safe_cex_engine::json::ArrayAt;
+use safe_cex_engine::log::code;
 use safe_cex_engine::model::{Interval, OrderStatus, OrderType};
 use safe_cex_engine::num::parse_decimal;
 use safe_cex_engine::paging::{PageRow, RangeWalk, Step};
 use safe_cex_engine::request_context::{Context, Owner};
-use safe_cex_engine::{Command, Cx, Query as Read, Response, TimerId};
+use safe_cex_engine::{Command, Cx, Level, Query as Read, Response, TimerId};
 use safe_cex_venue_binance::wire::{HistoricalOrderRow, UserTrade};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -64,6 +65,8 @@ pub enum Request {
         refusal: Option<String>,
         /// A window with no limit: a full native page cannot prove coverage.
         open_window: bool,
+        skipped: usize,
+        skipped_type: Option<String>,
     },
     Income {
         root: Context,
@@ -94,9 +97,17 @@ impl Request {
                 rows.clear();
                 *refusal = None
             }
-            Self::Orders { rows, refusal, .. } => {
+            Self::Orders {
+                rows,
+                refusal,
+                skipped,
+                skipped_type,
+                ..
+            } => {
                 rows.clear();
-                *refusal = None
+                *refusal = None;
+                *skipped = 0;
+                *skipped_type = None
             }
             Self::Income { rows, refusal, .. } => {
                 rows.clear();
@@ -443,6 +454,15 @@ fn decode_cause(item: &str, fields: &[Field]) -> String {
     "a row did not decode".into()
 }
 
+/// Liquidations are forced closes Aster executes as limit IOC orders at the
+/// bankruptcy price; Binance and Lighter history also read them as limits.
+fn history_order_type(native: &str) -> Option<OrderType> {
+    match native {
+        "LIQUIDATION" => Some(OrderType::Limit),
+        other => account::order_type(other),
+    }
+}
+
 /// A venue enum code, or a placeholder for text that is not one.
 fn venue_code(text: &str) -> &str {
     let code = (1..=32).contains(&text.len())
@@ -658,6 +678,8 @@ impl AsterDex {
                     rows: Vec::new(),
                     refusal: None,
                     open_window: from_ms.is_some() && limit.is_none(),
+                    skipped: 0,
+                    skipped_type: None,
                 },
                 true,
             ),
@@ -770,17 +792,19 @@ impl AsterDex {
                     maker: r.maker,
                 });
             }
-            Request::Orders { rows, refusal, .. } if refusal.is_none() => {
+            Request::Orders {
+                rows,
+                refusal,
+                skipped,
+                skipped_type,
+                ..
+            } if refusal.is_none() => {
                 let Ok(row) = serde_json::from_str::<OrderRow>(item) else {
                     *refusal = Some(decode_cause(item, ORDER_FIELDS));
                     return;
                 };
                 let r = row.order;
                 let native = r.orig_type.as_deref().unwrap_or(&r.kind);
-                let Some(kind) = account::order_type(native) else {
-                    *refusal = Some(format!("unknown type {}", venue_code(native)));
-                    return;
-                };
                 let status = match &*r.status {
                     "NEW" | "PARTIALLY_FILLED" => OrderStatus::Open,
                     "FILLED" => OrderStatus::Closed,
@@ -798,6 +822,13 @@ impl AsterDex {
                 };
                 let Some(filled) = parse_decimal(&r.executed_qty) else {
                     *refusal = Some("executedQty is not a decimal".into());
+                    return;
+                };
+                // An otherwise well-formed row of a type added after this parser
+                // is left out with a warning; inventing a type for it would mislabel it.
+                let Some(kind) = history_order_type(native) else {
+                    *skipped += 1;
+                    skipped_type.get_or_insert_with(|| venue_code(native).to_owned());
                     return;
                 };
                 rows.push(HistoricalOrder {
@@ -877,7 +908,8 @@ impl AsterDex {
                 .or_else(|| native_error(r.body)),
             Err(e) => Some(e.into()),
         };
-        let mut full_page = false;
+        let mut incomplete: Option<(IncompleteReason, String)> = None;
+        let mut skipped_notice = None;
         let (root, refusal, result) = match request {
             Request::Fills {
                 root,
@@ -932,8 +964,25 @@ impl AsterDex {
                 mut rows,
                 refusal,
                 open_window,
+                skipped,
+                skipped_type,
             } => {
-                full_page = open_window && rows.len() >= 1000;
+                // Skipped rows leave a gap the caller must not record as covered.
+                if let Some(native) = skipped_type {
+                    let text = format!(
+                        "Aster skipped {skipped} order history rows of unknown type {native}"
+                    );
+                    incomplete = Some((
+                        IncompleteReason::CoverageGap,
+                        format!("history is INCOMPLETE: {text}"),
+                    ));
+                    skipped_notice = Some(text);
+                } else if open_window && rows.len() >= 1000 {
+                    incomplete = Some((
+                        IncompleteReason::PageFull,
+                        "history is INCOMPLETE: Aster orders read one page and it was full".into(),
+                    ));
+                }
                 rows.sort_by(|a, b| b.created_time.total_cmp(&a.created_time));
                 let refusal = refusal.map(|cause| malformed("order", &cause));
                 (root, refusal, serde_json::to_string(&rows))
@@ -994,18 +1043,20 @@ impl AsterDex {
         } else {
             result.map_err(|e| e.to_string())
         };
+        if let (Ok(_), Some(text)) = (&result, skipped_notice) {
+            cx.notice(Level::Warn, code::ROW_SKIPPED, text);
+        }
         let _ = match result {
-            Ok(data) if full_page => {
+            Ok(data) if incomplete.is_some() => {
                 let Owner::Command { id, .. } = root.owner() else {
                     let _ = cx.done_context(&root, data);
                     return;
                 };
                 match ReadCompletion::from_context(cx, id, root.clone()) {
                     Ok(mut completion) => {
-                        completion.incomplete(
-                            safe_cex_engine::history::IncompleteReason::PageFull,
-                            "history is INCOMPLETE: Aster orders read one page and it was full",
-                        );
+                        if let Some((reason, message)) = incomplete {
+                            completion.incomplete(reason, message);
+                        }
                         let _ = completion.finish(cx, Ok(data));
                         return;
                     }

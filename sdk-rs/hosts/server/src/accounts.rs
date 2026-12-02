@@ -2639,7 +2639,8 @@ impl Registry {
                 let signing = Arc::downgrade(&signing);
                 crate::algo_notify::AlgoNotify::new(
                     notifier,
-                    crate::host_notify::Scope::new(user, &venue, registry_name, &venue_account),
+                    crate::host_notify::Scope::new(user, &venue, registry_name, &venue_account)
+                        .with_push_account(&init.exchange_name, &init.account_name),
                     Arc::new(move || {
                         signing
                             .upgrade()
