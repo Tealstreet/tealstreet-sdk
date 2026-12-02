@@ -2,7 +2,7 @@
 //! once a read of the order by id shows the edit, on every variant. Rules and
 //! their reasons: the README's "Amend read-back".
 use super::{STOP_LOSS_SUFFIX, TAKE_PROFIT_SUFFIX, spot_order_filter};
-use crate::account::{Mapped, ReadOrder, Request, advance_fill, map_order};
+use crate::account::{Mapped, ReadOrder, Request, advance_fill, conflicts, map_order};
 use crate::sign::Query;
 use crate::wire::{Listed, OrderRow};
 use crate::{BybitLinear, Pending, Rest, Then};
@@ -176,11 +176,21 @@ impl BybitLinear {
             ReadOrder::Older => return,
             // Nothing orders the read against an untimed write: re-read.
             ReadOrder::Unordered => return self.refresh_order_source(cx),
-            ReadOrder::Current => {}
+            // A write at the read's own time showing something else: re-read.
+            ReadOrder::Tie if conflicts(cx.store, &mapped.orders) => {
+                return self.refresh_order_source(cx);
+            }
+            ReadOrder::Tie | ReadOrder::Current => {}
         }
         let now = cx.now;
-        // The parent's fill never runs backwards, whatever the read shows.
-        let filled = cx.store.order(&read.order_id).map(|order| order.filled);
+        // Ordered after every write the order took, a timed read is the newest state
+        // there is; only an untimed one needs the row as sent (CodeRabbit on #4026).
+        let ordered = mapped.updated.is_some();
+        // The parent's fill never runs backwards: the larger of the stored and read.
+        let filled = cx
+            .store
+            .order(&read.order_id)
+            .map(|order| order.filled.max(mapped.orders[0].filled));
         let mut behind = false;
         for row in &read.rows {
             let shown = mapped.orders.iter().find(|order| order.id == row.id);
@@ -190,14 +200,14 @@ impl BybitLinear {
                 (Some(stored), Some(shown)) => reads(stored, (shown.price, shown.amount)),
                 _ => false,
             };
-            let as_sent = stored.is_some_and(|order| {
-                order.status == OrderStatus::Open && reads(order, row.observed)
+            let movable = stored.is_some_and(|order| {
+                order.status == OrderStatus::Open && (ordered || reads(order, row.observed))
             });
             if already {
                 continue;
             }
-            // Changed since the send, e.g. by an earlier edit's proof: re-read.
-            if !as_sent {
+            // Untimed and changed since the send, or no longer resting: re-read.
+            if !movable {
                 behind = true;
                 continue;
             }

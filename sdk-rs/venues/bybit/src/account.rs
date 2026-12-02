@@ -186,38 +186,65 @@ pub enum Request {
     },
 }
 
-/// A stale frame's larger fill on the stored order and its legs, recomputing
-/// what is left in the units `map_order` uses. It leaves `last_update` alone:
-/// the row is no fresher than before, so a newer census may still replace it.
-pub(crate) fn advance_fill(cx: &mut Cx<'_, Pending>, frame: &Order) {
-    let Some(stored) = cx.store.order(&frame.id) else {
+/// Raises `parent`'s fill to `filled` when larger, recomputing what is left on it
+/// and, on inverse, on its legs, in the units `map_order` uses. `last_update` is
+/// left alone: the rows are no fresher than before.
+fn merge_fill(rows: &mut [Order], parent: &str, filled: f64) {
+    let Some(amount) = rows
+        .iter()
+        .find(|order| order.id == parent && filled > order.filled)
+        .map(|order| order.amount)
+    else {
         return;
     };
-    if frame.filled <= stored.filled {
-        return;
-    }
-    let left = (stored.amount - frame.filled).max(0.0);
-    let inverse = is_inverse_symbol(&frame.symbol);
-    let reshape = |order: &mut Order| {
-        if inverse {
+    let left = (amount - filled).max(0.0);
+    for order in rows
+        .iter_mut()
+        .filter(|order| parent_order_id(&order.id) == parent)
+    {
+        if order.id == parent {
+            order.filled = filled;
+            order.remaining = left;
+        }
+        // A linear leg's remainder is its whole amount; an inverse one tracks the parent.
+        if is_inverse_symbol(&order.symbol) {
             let extra = order.extra.get_or_insert_with(OrderExtra::default);
             extra.remaining_native = Some(left);
             extra.remaining_notional = Some(left);
             order.remaining = inverse_remaining(left, order.price);
         }
-    };
-    cx.store.update_order(&frame.id, |order| {
-        order.filled = frame.filled;
-        order.remaining = left;
-        reshape(order);
-    });
-    // A linear leg's remainder is its whole amount; an inverse one tracks the parent.
-    if inverse {
-        for suffix in ["__stop_loss", "__take_profit"] {
-            cx.store
-                .update_order(&format!("{}{suffix}", frame.id), reshape);
+    }
+}
+
+/// The stored rows of `parent`'s order and attached legs.
+fn stored_rows(store: &Store, parent: &str) -> Vec<Order> {
+    store
+        .orders()
+        .iter()
+        .filter(|order| parent_order_id(&order.id) == parent)
+        .cloned()
+        .collect()
+}
+
+/// A stale frame's larger fill on the stored order and its legs.
+pub(crate) fn advance_fill(cx: &mut Cx<'_, Pending>, frame: &Order) {
+    let mut rows = stored_rows(cx.store, &frame.id);
+    merge_fill(&mut rows, &frame.id, frame.filled);
+    for row in rows {
+        if cx.store.order(&row.id) != Some(&row) {
+            cx.store.upsert_order(row);
         }
     }
+}
+
+/// Whether a row's orders differ in price or size from the stored ones.
+pub(crate) fn conflicts(store: &Store, orders: &[Order]) -> bool {
+    orders.iter().any(|order| {
+        store.order(&order.id).is_none_or(|stored| {
+            (stored.price - order.price).abs() > order.price.abs() * 1e-9 + 1e-12
+                || (stored.amount - order.amount).abs() > order.amount.abs() * 1e-9 + 1e-12
+        })
+    })
 }
 
 /// One order row as the store holds it: the order and its attached
@@ -403,6 +430,13 @@ impl Request {
     }
 }
 
+/// Why a frame, census or snapshot row is older than what the order took.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stale {
+    Older,
+    Tie,
+}
+
 /// Where a read-back stands against an order's writes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReadOrder {
@@ -412,7 +446,12 @@ pub(crate) enum ReadOrder {
     Older,
     /// A write since the send carries no time to order it by.
     Unordered,
+    /// A write already stands at the read's own time.
+    Tie,
 }
+
+/// How far a venue time may run ahead of the clock and still order writes.
+const MAX_VENUE_TIME_AHEAD_MS: f64 = 300_000.0;
 
 /// One order's writes: the sequence of the last, the sequence of the last
 /// untimed one, and the newest venue time any of them carried.
@@ -440,12 +479,9 @@ impl AccountState {
         self.order_write_seq
     }
 
-    /// Whether the order has taken a write stamped after venue time `at`.
-    pub(crate) fn written_after(&self, id: &str, at: u64) -> bool {
-        self.order_writes
-            .get(id)
-            .and_then(|writes| writes.newest)
-            .is_some_and(|newest| newest > at)
+    /// The newest venue time any write to the order carried.
+    pub(crate) fn newest_write(&self, id: &str) -> Option<u64> {
+        self.order_writes.get(id).and_then(|writes| writes.newest)
     }
 
     /// How a read at venue time `at` stands against what the order has taken
@@ -457,6 +493,7 @@ impl AccountState {
         match at {
             Some(at) if writes.newest.is_some_and(|newest| newest > at) => ReadOrder::Older,
             Some(_) if writes.untimed > mark => ReadOrder::Unordered,
+            Some(at) if writes.newest == Some(at) => ReadOrder::Tie,
             None if writes.last > mark => ReadOrder::Unordered,
             _ => ReadOrder::Current,
         }
@@ -1027,9 +1064,10 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Optio
     orders.insert(0, parent);
     Some(Mapped {
         orders,
+        // A time far ahead of the clock would hold every later write off for good.
         updated: present(&o.updated_time)
             .and_then(|t| t.parse::<u64>().ok())
-            .filter(|t| *t > 0),
+            .filter(|t| *t > 0 && (*t as f64) <= now + MAX_VENUE_TIME_AHEAD_MS),
         position_bound,
         trailing_profit: wire_type == "TrailingProfit",
         unpriced_tpsl,
@@ -1443,22 +1481,32 @@ impl BybitLinear {
         }
     }
 
-    /// A resting census or snapshot row stamped before a write the order took.
-    fn stale_order_row(&self, mapped: &Mapped) -> bool {
-        mapped.orders[0].status == OrderStatus::Open
-            && mapped
-                .updated
-                .is_some_and(|at| self.account.written_after(&mapped.orders[0].id, at))
+    /// A resting row stamped before a write the order took, or at that write's
+    /// time but showing something else.
+    fn stale_order_row(&self, store: &Store, mapped: &Mapped) -> Option<Stale> {
+        let parent = &mapped.orders[0];
+        let (Some(at), Some(newest)) = (mapped.updated, self.account.newest_write(&parent.id))
+        else {
+            return None;
+        };
+        if parent.status != OrderStatus::Open {
+            return None;
+        }
+        if at < newest {
+            Some(Stale::Older)
+        } else if at == newest && conflicts(store, &mapped.orders) {
+            Some(Stale::Tie)
+        } else {
+            None
+        }
     }
 
-    fn stored_rows(&self, store: &Store, mapped: &Mapped) -> Vec<Order> {
-        let parent = &mapped.orders[0].id;
-        store
-            .orders()
-            .iter()
-            .filter(|order| parent_order_id(&order.id) == parent)
-            .cloned()
-            .collect()
+    /// A stale census or snapshot row's stored rows, with its larger fill.
+    fn kept_rows(store: &Store, mapped: &Mapped) -> Vec<Order> {
+        let parent = &mapped.orders[0];
+        let mut rows = stored_rows(store, &parent.id);
+        merge_fill(&mut rows, &parent.id, parent.filled);
+        rows
     }
 
     fn stale_terminal_snapshot(&mut self, mapped: &Mapped) -> bool {
@@ -1752,6 +1800,7 @@ impl BybitLinear {
             );
         }
         let mut orders = Vec::new();
+        let mut reread = false;
         self.account.position_bound.clear();
         self.account.trailing_profit.clear();
         for mapped in snapshot.orders.expect("checked above") {
@@ -1786,9 +1835,11 @@ impl BybitLinear {
                     .trailing_profit
                     .insert(mapped.orders[0].id.clone());
             }
-            // Older than a write the order already took (TEAL-226): its stored rows stand.
-            if self.stale_order_row(&mapped) {
-                orders.extend(self.stored_rows(cx.store, &mapped));
+            // Older than a write the order already took (TEAL-226): its stored rows
+            // stand, with its fill; a conflicting tie is read again.
+            if let Some(stale) = self.stale_order_row(cx.store, &mapped) {
+                reread |= stale == Stale::Tie;
+                orders.extend(Self::kept_rows(cx.store, &mapped));
                 continue;
             }
             self.account.note_order_write(&id, mapped.updated);
@@ -1816,6 +1867,14 @@ impl BybitLinear {
             .collect();
         cx.store.set_settings(settings);
         cx.store.set_orders(orders);
+        // Bookkeeping never outlives its row.
+        let store = &*cx.store;
+        self.account
+            .order_writes
+            .retain(|id, _| store.order(id).is_some());
+        if reread {
+            self.refresh_order_source(cx);
+        }
         cx.store.set_positions(
             positions
                 .into_iter()
@@ -2716,11 +2775,13 @@ impl BybitLinear {
             // Stamped before something the order already took (a frame, census row
             // or proven amend): it moves no price or size, and only its fill, which
             // never runs backwards, is taken (TEAL-226).
-            if mapped
-                .updated
-                .is_some_and(|at| self.account.written_after(&parent, at))
-            {
-                return advance_fill(cx, &mapped.orders[0]);
+            if let Some(stale) = self.stale_order_row(cx.store, &mapped) {
+                advance_fill(cx, &mapped.orders[0]);
+                // At the same time but showing something else: nothing orders the two.
+                if stale == Stale::Tie {
+                    self.refresh_order_source(cx);
+                }
+                return;
             }
             self.account.note_order_write(&parent, mapped.updated);
         } else if mapped.terminal {
@@ -3496,6 +3557,7 @@ impl BybitLinear {
         let mut trailing_new: Vec<(String, String)> = Vec::new();
         let mut priced: Vec<(String, String)> = Vec::new();
         let mut census_times = Vec::new();
+        let mut reread = false;
         let mut orders = Vec::new();
         for mut mapped in join.rows {
             if join
@@ -3521,9 +3583,11 @@ impl BybitLinear {
             if mapped.trailing_profit {
                 trailing_new.push(identity());
             }
-            // Older than a write the order already took (TEAL-226): its stored rows stand.
-            if self.stale_order_row(&mapped) {
-                orders.extend(self.stored_rows(cx.store, &mapped));
+            // Older than a write the order already took (TEAL-226): its stored rows
+            // stand, with its fill; a conflicting tie is read again.
+            if let Some(stale) = self.stale_order_row(cx.store, &mapped) {
+                reread |= stale == Stale::Tie;
+                orders.extend(Self::kept_rows(cx.store, &mapped));
                 continue;
             }
             census_times.push((identity(), mapped.updated));
@@ -3629,6 +3693,9 @@ impl BybitLinear {
             self.account
                 .order_writes
                 .retain(|id, _| store.order(id).is_some());
+            if reread {
+                self.refresh_order_source(cx);
+            }
             for (id, symbol) in priced {
                 if !refused.contains(&symbol) {
                     self.account.unpriced_tpsl.remove(&id);
