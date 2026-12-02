@@ -40,6 +40,8 @@ pub(super) struct ModifyTarget {
     pub price: f64,
     /// A size edit: filled plus the native size left, in store units.
     pub size: Option<f64>,
+    /// The account's unordered-write count when the edit was planned.
+    pub planned: u64,
 }
 /// What a row's status can prove depends on how the order executes.
 #[derive(Clone, Copy)]
@@ -566,9 +568,8 @@ impl Lighter {
 
     /// A proven modify moves its stored row at once: a successful proof runs no
     /// refresh, and with the private socket down no frame follows (TEAL-219).
-    /// With the tx's venue time, a frame stamped at or after it is newer and wins,
-    /// and only a row last set by an older frame (or untouched since planning)
-    /// moves. Without it, only a row still reading as planned moves.
+    /// With the tx's venue time, the row moves only if every write since planning
+    /// is stamped before the tx. Without it, only a row still reading as planned moves.
     fn apply_proven_modify(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -584,7 +585,7 @@ impl Lighter {
             && crate::account::near(before.amount, amount);
         let movable = match executed_at {
             Some(at) => {
-                let movable = self.modify_movable(id, at, &before, as_planned);
+                let movable = self.modify_movable(id, at, target.planned);
                 self.record_modify_executed(id, at);
                 movable
             }

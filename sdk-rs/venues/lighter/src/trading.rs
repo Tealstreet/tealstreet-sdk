@@ -749,6 +749,7 @@ impl Lighter {
                             observed: (old.price, old.amount),
                             price: unit(f64::from(modify.price), meta.price_decimals).0,
                             size: amount.map(|_| num::adjust(old.filled + left, step)),
+                            planned: self.unordered_writes(),
                         }
                     });
                     steps = VecDeque::from([Step::Modify(modify)]);
