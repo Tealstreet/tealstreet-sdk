@@ -44,9 +44,11 @@ or trigger, a size edit's amount, and the tp/sl trigger on every source naming
 the edited tpsl order or entry, which the next edit's read-back compares against
 (TEAL-216). With the private socket down no frame follows and no census runs, so
 nothing else would. BloFin frames carry no edit sequence: until a frame shows the
-edit, a frame still reading every edited value as it was before is stale and
-dropped whole, rows and sources. A frame showing the edit, or any other value,
-clears the fence; a census keeps it only while the row still reads as proven.
+latest edit, a frame still reading a (price, amount) the row held before any
+unreconciled proven edit is stale. It changes no price, size or source and only
+advances fill progress. A frame showing the edit, or any other pair, clears the
+fence; a census keeps it only while the row still reads as proven. An entry's
+attached triggers are re-attached from the stored leg rows, which the fence covers.
 
 Trading validation and compensating writes follow the legacy TS adapter.
 Normal split lots and grouped rows do not gain a whole-plan native min/max gate;

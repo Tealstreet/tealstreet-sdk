@@ -1768,14 +1768,14 @@ impl Blofin {
                 }
                 order.last_update = now;
             });
-            let fence = crate::account::AmendFence {
-                price: changed(before.price, row.price),
-                amount: row
-                    .size
-                    .and_then(|(amount, _)| changed(before.amount, amount)),
-            };
-            if fence.price.is_some() || fence.amount.is_some() {
-                self.account.amend_fences.insert(row.id.clone(), fence);
+            let after = (
+                row.price,
+                row.size.map_or(before.amount, |(amount, _)| amount),
+            );
+            if changed(before.price, after.0).is_some() || changed(before.amount, after.1).is_some()
+            {
+                self.account
+                    .fence_amend(&row.id, (before.price, before.amount), after);
             }
         }
         // The next edit reads its sibling trigger back from these sources.

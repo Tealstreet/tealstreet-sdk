@@ -101,31 +101,43 @@ struct Execution {
     triggered_by: [String; 2],
 }
 
-/// A proven native edit's values, before and after, held until a frame shows the
-/// edit (TEAL-216). BloFin frames carry no edit sequence, so a frame still showing
-/// every edited value as it read before predates the edit and must not move it back.
+/// The (price, amount) a stored row shows before and after proven native edits,
+/// held until a frame shows the latest (TEAL-216). BloFin frames carry no edit
+/// sequence, so a frame still showing a superseded pair predates an edit and must
+/// not move the row back; any other pair is a newer edit made elsewhere.
 pub(crate) struct AmendFence {
-    pub price: Option<(f64, f64)>,
-    pub amount: Option<(f64, f64)>,
+    superseded: Vec<(f64, f64)>,
+    after: (f64, f64),
 }
 impl AmendFence {
-    /// Each edited value: as it read before, as proven, and as `order` reads it.
-    fn edits(&self, order: &Order) -> impl Iterator<Item = [f64; 3]> {
-        [
-            self.price
-                .map(|(before, after)| [before, after, order.price]),
-            self.amount
-                .map(|(before, after)| [before, after, order.amount]),
-        ]
-        .into_iter()
-        .flatten()
+    fn reads(order: &Order, (price, amount): (f64, f64)) -> bool {
+        near(order.price, price) && near(order.amount, amount)
     }
     fn predates(&self, order: &Order) -> bool {
-        let mut edits = self.edits(order).peekable();
-        edits.peek().is_some() && edits.all(|[before, _, got]| near(got, before))
+        !self.holds(order) && self.superseded.iter().any(|&pair| Self::reads(order, pair))
     }
     fn holds(&self, order: &Order) -> bool {
-        self.edits(order).all(|[_, after, got]| near(got, after))
+        Self::reads(order, self.after)
+    }
+}
+impl Account {
+    /// A proven edit moved `id` from `before` to `after`; an earlier unreconciled
+    /// edit's pairs stay superseded too, so its frames remain stale.
+    pub(crate) fn fence_amend(&mut self, id: &str, before: (f64, f64), after: (f64, f64)) {
+        let fence = self
+            .amend_fences
+            .entry(id.to_owned())
+            .or_insert_with(|| AmendFence {
+                superseded: Vec::new(),
+                after,
+            });
+        for pair in [fence.after, before] {
+            let reads = |(p, a): (f64, f64)| near(p, pair.0) && near(a, pair.1);
+            if !reads(after) && !fence.superseded.iter().any(|&known| reads(known)) {
+                fence.superseded.push(pair);
+            }
+        }
+        fence.after = after;
     }
 }
 pub(crate) fn near(got: f64, want: f64) -> bool {
@@ -2176,7 +2188,8 @@ impl Blofin {
                             self.execution(cx, &row, &orders[0], updated.0, created.0);
                         }
                         let source = Self::source(&row);
-                        // A row sent before a proven edit keeps neither its rows nor its sources.
+                        // A row sent before a proven edit keeps no price, size or source;
+                        // only its fill progress, which never runs backwards, is taken.
                         if orders.iter().any(|order| {
                             order.status == OrderStatus::Open
                                 && self
@@ -2185,6 +2198,33 @@ impl Blofin {
                                     .get(&order.id)
                                     .is_some_and(|fence| fence.predates(order))
                         }) {
+                            let filled_native = |o: &Order| {
+                                o.extra.as_ref().and_then(|e| e.filled_in_placement_units)
+                            };
+                            for order in &orders {
+                                let Some(existing) = cx.store.order(&order.id).cloned() else {
+                                    continue;
+                                };
+                                if order.filled <= existing.filled {
+                                    continue;
+                                }
+                                let now = cx.now;
+                                cx.store.update_order(&order.id, |stored| {
+                                    stored.filled = order.filled;
+                                    stored.remaining = clean(stored.amount - order.filled);
+                                    stored.last_update = now;
+                                    let extra =
+                                        stored.extra.get_or_insert_with(OrderExtra::default);
+                                    if let (Some(left), Some(new), Some(old)) = (
+                                        extra.remaining_native,
+                                        filled_native(order),
+                                        filled_native(&existing),
+                                    ) {
+                                        extra.remaining_native = Some(clean(left - (new - old)));
+                                    }
+                                    extra.filled_in_placement_units = filled_native(order);
+                                });
+                            }
                             continue;
                         }
                         for order in orders {
