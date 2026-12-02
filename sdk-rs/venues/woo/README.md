@@ -81,7 +81,8 @@ or algo that "may still be open": an entry not proven cancelled unfilled, a
 read-back with another link or an unreadable fill, no linked algo or more than
 one, an algo row failing the checks, a refused or lost algo cancel, and a lost
 read (which keeps an Unknown outcome). A cancel that fails before its cascade
-runs names that entry's TP/SL too, and past about 3.5 KB of detail the entries
+runs names that entry's TP/SL too when its link is already known (an entry
+still to be read back has only the cancel's own failure), and past about 3.5 KB of detail the entries
 are listed with "and N more".
 
 Entries placed before this change, split entries (TEAL-185) and entries whose
