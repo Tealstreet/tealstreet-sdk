@@ -530,6 +530,14 @@ private account init it sends one #8699 forced notice for that user, saying the
 previous server's algos stopped and must be checked. Missing, malformed or
 unauthenticated markers do nothing. Repeated upgrades with the same marker do
 not duplicate the notice; failed enqueue preserves it for the next account init.
+That is once per user for an init without `serverNoticesPerDevice` (older web,
+mobile). An init that sets it (TEAL-206) hears the notice on every private join
+for as long as the marker lives, whether or not another join already did, and
+the frame carries `noticeId` (the marker's `at`) so each device shows it once.
+Otherwise a fresh browser with no algos took the notice, and the device that ran
+them never heard. Any delivery still ends the once-per-user notice for inits
+that do not opt in, so an older client never sees more than before. The field is
+connection-local: never a setting or fingerprint field.
 `fromBox` is a bounded opaque router ID, with no validation against the display
 name. When it matches this box's router ID, the notice uses the configured
 `TEALSTREET_BOX` display name; otherwise it displays the router ID as-is.

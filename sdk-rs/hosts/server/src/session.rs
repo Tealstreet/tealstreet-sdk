@@ -138,6 +138,8 @@ pub struct Session {
     /// Chart and book subscriptions that arrived before their account joined,
     /// applied at join: the page sends them whenever its chart asks.
     early: HashMap<String, Vec<Topic>>,
+    /// Accounts whose latest init set `serverNoticesPerDevice` (TEAL-206).
+    per_device_notices: std::collections::HashSet<String>,
     /// Moved off a draining box: its accounts are released, never parked here.
     moved: bool,
     /// Captured at connection creation; deployments drain/restart to change it.
@@ -300,6 +302,7 @@ impl Session {
             taken_over: Arc::new(tokio::sync::Notify::new()),
             refused: HashMap::new(),
             early: HashMap::new(),
+            per_device_notices: Default::default(),
             moved: false,
             order_frames_enabled: crate::order_contract::runtime_enabled(),
             handovers: crate::delegated::Handovers::default(),
@@ -617,6 +620,7 @@ impl Session {
                             self.user(),
                             &completed.account_name,
                             &out,
+                            self.per_device_notices.contains(&completed.account_name),
                         );
                         if let Some(kept) = self.registry.take_notice(
                             self.user(),
@@ -792,6 +796,7 @@ impl Session {
                 self.user(),
                 &init.account_name,
                 &self.handover_out(&init.account_name),
+                self.per_device_notices.contains(&init.account_name),
             );
             self.open_probed_handover(init);
         } else if init.sealed.is_some() {
@@ -1236,9 +1241,12 @@ impl Session {
             &out,
             crate::interruption::DelegatedKeyStatus::KeyAvailable,
         );
-        self.registry
-            .interruptions
-            .deliver(self.user(), &name, &out);
+        self.registry.interruptions.deliver(
+            self.user(),
+            &name,
+            &out,
+            self.per_device_notices.contains(&name),
+        );
         if let Some(kept) = self.registry.take_notice(
             self.user(),
             account.registry_name(),
@@ -1524,6 +1532,7 @@ impl Session {
                 self.sign_responses.unmatched(&response);
             }
             Inbound::Dispose { account_name } => {
+                self.per_device_notices.remove(&account_name);
                 if self.pending_verifications.contains_key(&account_name) {
                     self.drop_early(&account_name, "account disposed during verification");
                 }
@@ -1594,6 +1603,11 @@ impl Session {
                 crate::auth::TOKEN_EXPIRED,
             ));
             return Ok(());
+        }
+        if init.server_notices_per_device == Some(true) {
+            self.per_device_notices.insert(init.account_name.clone());
+        } else {
+            self.per_device_notices.remove(&init.account_name);
         }
         let authenticated = self.identity.user.is_some();
         let public_only = init.public_only == Some(true) || init.account_name.starts_with("__pub_");
@@ -1812,9 +1826,12 @@ impl Session {
                 self.join(account, out.clone(), requested_mode, interval)
                     .await;
                 if private && self.joined.contains_key(&init.account_name) {
-                    self.registry
-                        .interruptions
-                        .deliver(self.user(), &init.account_name, &out);
+                    self.registry.interruptions.deliver(
+                        self.user(),
+                        &init.account_name,
+                        &out,
+                        self.per_device_notices.contains(&init.account_name),
+                    );
                 }
                 // Algos stopped while no browser was attached: say why.
                 // Chases that ended while it was gone are told as their replayed ends.

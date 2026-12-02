@@ -731,7 +731,7 @@ async fn restart_marker_reports_waiting_for_key_and_keeps_restores_paused() {
                 .unwrap(),
             )
             .unwrap();
-        assert!(notices.deliver("A", "synthetic-main", &out.with_instance_id(id)));
+        assert!(notices.deliver("A", "synthetic-main", &out.with_instance_id(id), false));
         let text = messages.recv().await.unwrap();
         let value: Value = serde_json::from_str(&text).unwrap();
         assert!(
@@ -741,7 +741,7 @@ async fn restart_marker_reports_waiting_for_key_and_keeps_restores_paused() {
                 .contains("needs your key again")
         );
         assert_eq!(value["d"].get("instanceId").and_then(Value::as_str), id);
-        assert!(!notices.deliver("B", "synthetic-main", &out));
+        assert!(!notices.deliver("B", "synthetic-main", &out, false));
     }
 }
 
