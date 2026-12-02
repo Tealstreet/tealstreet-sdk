@@ -187,3 +187,67 @@ test('a grouped claim the command owns is an owned send', async () => {
   assert.equal(error.outcome, 'unknown');
   r.host.dispose();
 });
+
+test('a request re-prepared after a budget wait and denial stays the command’s own send', async () => {
+  const claims = ['wait', 'denied', 'released'];
+  let dispatched = 0;
+  const r = rig({
+    onCommand: () => [prepare(7)],
+    prepareHttp: async () => ({ bind: () => ({ ready: () => true, dispatch: () => { dispatched++; return new Promise(() => {}); } }) }),
+  });
+  const second = `p2:1:7:18446744073709551615:2`;
+  Object.assign(r.engine, {
+    httpPreparationPending: () => true,
+    httpClaim: () => {
+      const status = claims.shift();
+      return JSON.stringify(status === 'wait' ? { status, until: 10 } : { status });
+    },
+    // The denial re-prepares the same request under a new token, outside any command.
+    prepareDispatch: () => (claims.length === 1 ? JSON.stringify([{ ...prepare(7), preparation: second }]) : ''),
+    httpPrepared: (value) => JSON.stringify([{ op: 'managedHttp', phase: 'bind', preparation: value, permit: permit(7), packet: packet(7) }]),
+  });
+  const { seen, onStage } = stages();
+  const result = r.host.command({ op: 'cancelOrders', ids: ['1'] }, { onStage }).catch((error) => error);
+  await tick();
+  r.advance(10);
+  await tick();
+  r.advance(990);
+  const error = await result;
+  assert.equal(dispatched, 1);
+  assert.deepEqual(seen, ['accepted', 'sent']);
+  assert.deepEqual(error.timeoutEvidence, { stage: 'sent', ownedSent: true, unattributedSend: false, socketSend: false });
+  r.host.dispose();
+});
+
+test('a stale group member re-prepared outside the command stays the command’s own send', async () => {
+  const groupTokens = [7, 8].map((id) => `p1:${id}:1:1`);
+  const fresh = 'p1:8:1:2';
+  const groupPermit = 'g1;r1:7:1:1:1;r1:8:1:2:1';
+  const member = (preparation, id, withPacket = true) => ({ preparation, ...(withPacket ? { packet: packet(id) } : {}) });
+  const first = { op: 'managedHttp', phase: 'bindGroup', permit: groupPermit, members: [member(groupTokens[0], 7), member(groupTokens[1], 8)] };
+  const retry = { op: 'managedHttp', phase: 'bindGroup', permit: groupPermit, members: [member(groupTokens[0], 7, false), member(fresh, 8)] };
+  let prepared = 0, claims = 0, sends = 0;
+  const r = rig({
+    onCommand: () => groupTokens.map((preparation, i) => ({ op: 'managedHttp', phase: 'prepare', preparation, intent: 'primary', packet: packet(7 + i) })),
+    prepareHttp: async () => ({ bind: () => ({ ready: () => true, dispatch: () => { sends++; return new Promise(() => {}); } }) }),
+  });
+  Object.assign(r.engine, {
+    httpPreparationPending: (value) => [...groupTokens, fresh].includes(value),
+    httpGroupPending: (value) => value === groupPermit,
+    httpPrepared: (value) => { prepared++; return prepared === 2 ? JSON.stringify([first]) : value === fresh ? JSON.stringify([retry]) : ''; },
+    // Wait first, so the stale claim runs from the wake timer with no command running.
+    httpClaimGroup: (_, __, bounds) => { claims++; bounds.fill(claims === 1 ? 10 : 1000); return claims === 1 ? 2 : claims === 2 ? 0 : 1; },
+    prepareDispatch: () => (claims === 2 ? JSON.stringify([{ op: 'managedHttp', phase: 'prepare', preparation: fresh, intent: 'primary', packet: packet(8) }]) : ''),
+  });
+  const { onStage } = stages();
+  const result = r.host.command({ op: 'placeOrders', orders: [] }, { onStage }).catch((error) => error);
+  await tick();
+  r.advance(10);
+  await tick();
+  r.advance(990);
+  const error = await result;
+  assert.equal(claims, 3);
+  assert.equal(sends, 2);
+  assert.deepEqual(error.timeoutEvidence, { stage: 'accepted', ownedSent: true, unattributedSend: false, socketSend: false });
+  r.host.dispose();
+});

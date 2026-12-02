@@ -1615,6 +1615,7 @@ export class EngineHost {
         try {
           const socket = this.sockets.get(action.socket);
           if (socket) {
+            // Before the send: a send that throws may still have written (conservative).
             this.noteSend('socket');
             socket.send(action.text);
           }

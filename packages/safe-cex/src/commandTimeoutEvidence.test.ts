@@ -38,6 +38,7 @@ describe('host command timeout evidence', () => {
     expect(JSON.stringify(serializeCommandError(clean))).not.toMatch(/PRIVATE/);
     Object.defineProperty(clean, 'timeoutEvidence', { get() { throw new Error('unreadable'); } });
     expect(serializeCommandError(clean).timeoutEvidence).toBeUndefined();
+    expect(exchangeErrorTags(clean)).toEqual({});
   });
 
   it('is carried only by a host command timeout', () => {

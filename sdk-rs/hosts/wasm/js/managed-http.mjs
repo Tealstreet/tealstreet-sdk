@@ -182,7 +182,16 @@ export class ManagedHttp {
       }
       this.cancel(token); return;
     }
-    if (action.phase === 'prepare') { void this.prepare(action, this.host.ownStage(`prepare:${token}`)); return; }
+    if (action.phase === 'prepare') {
+      const { host } = this;
+      const started = host.ownStage(`prepare:${token}`);
+      // A re-prepared request (denied or stale claim) keeps the timed command that first started it.
+      const key = `request:${action.packet?.request}`;
+      const cause = host.stageCauses.get(key) ?? started;
+      if (cause !== undefined && host.commands.get(cause)?.onStage) host.stageCauses.set(key, cause);
+      void this.prepare(action, cause);
+      return;
+    }
     if (action.phase !== 'bind') throw new Error('Invalid managed HTTP phase');
     const resource = this.resources.get(token);
     if (!resource || resource.phase !== 'prepared') return;

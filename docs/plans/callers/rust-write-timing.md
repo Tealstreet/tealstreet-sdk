@@ -28,8 +28,9 @@ HTTP groups are not attributed: they report no `sent`/`response`.
 `CommandTimeoutError` a closed `timeoutEvidence` record: the furthest stage, whether
 a request it started (legacy, managed or a bound group member) reached the
 transport, whether an HTTP request no command started did, and whether any socket
-frame went out while it was pending. A bound group member counts as an owned send
-but still reports no `sent`. No URL, body or identifier enters it; `exchangeErrorTags`
+frame was handed to a socket while it was pending. A request re-prepared after a
+denied or stale claim keeps the command that first prepared it. A bound group member
+counts as an owned send but still reports no `sent`. No URL, body or identifier enters it; `exchangeErrorTags`
 emits `timeout_stage`, `timeout_owned_sent`, `timeout_unattributed_send` and
 `timeout_socket_send`. Untimed commands carry none, and the outcome never changes.
 

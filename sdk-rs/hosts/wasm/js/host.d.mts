@@ -66,7 +66,7 @@ export interface CommandTimeoutEvidence {
   ownedSent: boolean;
   /** An HTTP request no command started reached the transport while it was pending. */
   unattributedSend: boolean;
-  /** Any socket frame was sent while it was pending. */
+  /** Any socket frame was handed to a socket while it was pending, even one whose send threw. */
   socketSend: boolean;
 }
 export function commandTimeoutEvidenceOf(value: unknown): CommandTimeoutEvidence | undefined;

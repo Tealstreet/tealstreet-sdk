@@ -345,7 +345,12 @@ export const exchangeErrorTags = (value: unknown): Record<string, string> => {
     tags.bingx_unconfirmed = shape.unconfirmed;
   }
   // A classified record has dropped its code; the record itself is closed either way.
-  const timeout = commandTimeoutEvidenceOf((value as { timeoutEvidence?: unknown }).timeoutEvidence);
+  let timeout: CommandTimeoutEvidence | undefined;
+  try {
+    timeout = commandTimeoutEvidenceOf((value as { timeoutEvidence?: unknown }).timeoutEvidence);
+  } catch {
+    /* An unreadable record is absent. */
+  }
   if (timeout) {
     tags.timeout_stage = timeout.stage;
     tags.timeout_owned_sent = String(timeout.ownedSent);
