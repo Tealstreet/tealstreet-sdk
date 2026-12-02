@@ -129,9 +129,9 @@ Risk Profile estimates up OR down, not up AND down, meaning it shows what happen
 - **∼Σ RPnL** - Total cumulative realized PnL from the starting ◆ to this event.
 - **∼Σ PnL** - Total cumulative PnL up to this event.<br /><code>Σ PnL = UPnL + Σ RPnL</code>
 - **∼Σ Margin** - Total margin at this event.<br /><code>Σ Margin = Starting Balance + Σ PnL</code>
-- **∼Margin Δ** - Margin change percentage at this event, compared with the row before it.<br /><code>Margin Δ = (Current Σ Margin - Prior Σ Margin) / Prior Σ Margin</code>
+- **∼Margin Δ** - Margin change percentage at this event, compared with the previous event as price moves out from Last Price (the next row toward ◆).<br /><code>Margin Δ = (Current Σ Margin - Prior Σ Margin) / Prior Σ Margin</code>
 - **∼Σ Balance** - Total balance at this event.<br /><code>Σ Balance = Starting Balance + Σ RPnL</code>
-- **∼Σ Balance Δ** - Total cumulative balance change percentage from the starting ◆ balance to this event. Change is from realized PnL, so it carries down every row after a fill, including rows with no fill of their own.<br /><code>Σ Balance Δ = (Current Σ Balance - Starting Balance) / Starting Balance</code>
+- **∼Σ Balance Δ** - Total cumulative balance change percentage from the starting ◆ balance to this event. Change is from realized PnL, so once a fill realizes PnL it carries to every row further from ◆ in that direction, including rows with no fill of their own.<br /><code>Σ Balance Δ = (Current Σ Balance - Starting Balance) / Starting Balance</code>
 
 A full-position TP/SL (one set to close the whole position, so it carries no size of its own) closes whatever is left of its leg when price reaches it. Orders that fill before it on the way there are subtracted first. A buy closes the remaining short and a sell closes the remaining long, in one-way and hedge mode. If earlier orders have already closed that leg, the row shows Order Size 0 and realizes nothing.
 
