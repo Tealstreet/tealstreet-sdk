@@ -812,3 +812,143 @@ fn a_null_nested_order_never_falls_back_to_the_outer_object() {
         failure(&h)
     );
 }
+
+/// BingX's Current All Open Orders reply.
+fn open_orders(rows: &[String]) -> String {
+    format!(
+        r#"{{"code":0,"msg":"","data":{{"orders":[{}]}}}}"#,
+        rows.join(",")
+    )
+}
+fn open_row(id: u64, kind: &str, side: &str) -> String {
+    format!(
+        r#"{{"symbol":"BTC-USDT","orderId":{id},"side":"{side}","positionSide":"BOTH","type":"{kind}","origQty":"1.0000","price":"0.0","executedQty":"0.0000","stopPrice":"90.0","status":"NEW","time":1100,"updateTime":1100,"clientOrderId":"","workingType":"MARK_PRICE"}}"#
+    )
+}
+fn id_less_reply() -> String {
+    order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED)
+            .replace(&format!(",\"clientOrderId\":\"{STEM}eb\""), ""),
+    )
+}
+fn id_less() -> Order {
+    Order {
+        client_order_id: None,
+        ..order()
+    }
+}
+fn assert_open_orders_read(h: &Harness) {
+    assert_eq!(h.requests.len(), 1, "{:?}", h.requests);
+    assert!(
+        url(h).contains("/openApi/swap/v2/trade/openOrders") && url(h).contains("symbol=BTC-USDT"),
+        "{}",
+        url(h)
+    );
+}
+
+/// TEAL-196: an entry BingX never reported a client ID for (placed in the BingX
+/// app, say) is decided by one read of the symbol's open orders. No conditional
+/// order open: nothing can be left open, so no warning.
+#[test]
+fn an_id_less_entry_with_no_conditional_order_open_cancels_without_a_warning() {
+    for reply in [
+        open_orders(&[]),
+        // A plain limit order on the symbol is no stop-loss or take-profit.
+        open_orders(&[open_row(555, "LIMIT", "SELL")]),
+        // BingX also answers with the bare array.
+        r#"{"code":0,"msg":"","data":[]}"#.to_owned(),
+    ] {
+        let mut h = harness(vec![id_less()]);
+        cancel(&mut h, &[ENTRY]);
+        h.reply(&id_less_reply());
+        assert_open_orders_read(&h);
+        h.reply(&reply);
+        assert!(h.requests.is_empty(), "{reply}: {:?}", h.requests);
+        assert!(h.done[0].is_ok(), "{reply}: {:?}", h.done);
+    }
+}
+
+/// TEAL-196: any conditional order open on the symbol may be the entry's leg, so
+/// the warning stays and names each candidate.
+#[test]
+fn an_id_less_entry_with_a_conditional_order_open_names_the_candidates() {
+    let mut h = harness(vec![id_less()]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&id_less_reply());
+    assert_open_orders_read(&h);
+    h.reply(&open_orders(&[
+        open_row(555, "LIMIT", "SELL"),
+        open_row(701, "TRIGGER_MARKET", "SELL"),
+        open_row(702, "TAKE_PROFIT_MARKET", "SELL"),
+    ]));
+    assert!(h.requests.is_empty());
+    let message = failure(&h);
+    assert!(
+        message.contains(&format!("Entry {ENTRY} was cancelled"))
+            && message.contains("may still be open")
+            && message.contains("didn’t report its client ID")
+            && message.contains("701")
+            && message.contains("702")
+            && !message.contains("555"),
+        "{message}"
+    );
+}
+
+/// TEAL-196: a read that fails proves nothing, so the warning stays.
+#[test]
+fn an_id_less_entry_whose_open_orders_read_fails_still_warns() {
+    for reply in [
+        Some((200, r#"{"code":100500,"msg":"internal error"}"#.to_owned())),
+        Some((200, "not json".to_owned())),
+        Some((200, r#"{"code":0,"msg":"","data":{"orders":"x"}}"#.to_owned())),
+        // A row with no order id can't be ruled out.
+        Some((200, open_orders(&[r#"{"type":"TRIGGER_MARKET"}"#.to_owned()]))),
+        None,
+    ] {
+        let mut h = harness(vec![id_less()]);
+        cancel(&mut h, &[ENTRY]);
+        h.reply(&id_less_reply());
+        assert_open_orders_read(&h);
+        match &reply {
+            Some((status, body)) => h.reply_status(*status, body),
+            None => h.failed(),
+        }
+        assert!(h.requests.is_empty(), "{reply:?}: {:?}", h.requests);
+        let message = failure(&h);
+        assert!(
+            message.contains(&format!("Entry {ENTRY} was cancelled"))
+                && message.contains("may still be open"),
+            "{reply:?}: {message}"
+        );
+    }
+}
+
+/// TEAL-196: several ID-less entries on one symbol share ONE read, after every
+/// cancel; a conditional order this command cancels itself is no candidate.
+#[test]
+fn id_less_entries_on_one_symbol_share_one_open_orders_read() {
+    let second = Order {
+        id: "556".into(),
+        ..id_less()
+    };
+    let stop = Order {
+        id: "702".into(),
+        kind: OrderType::StopLoss,
+        side: OrderSide::Sell,
+        client_order_id: None,
+        ..order()
+    };
+    let mut h = harness(vec![id_less(), second, stop]);
+    cancel(&mut h, &[ENTRY, "556", "702"]);
+    h.reply(&id_less_reply());
+    assert!(url(&h).contains("orderId=556"), "{}", url(&h));
+    h.reply(&id_less_reply().replace(ENTRY, "556"));
+    assert!(url(&h).contains("orderId=702"), "{}", url(&h));
+    h.reply(&order_reply(
+        &open_row(702, "STOP_MARKET", "SELL").replace("NEW", "CANCELLED"),
+    ));
+    assert_open_orders_read(&h);
+    h.reply(&open_orders(&[open_row(702, "STOP_MARKET", "SELL")]));
+    assert!(h.requests.is_empty(), "{:?}", h.requests);
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+}
