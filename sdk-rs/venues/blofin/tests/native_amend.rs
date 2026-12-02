@@ -1070,3 +1070,36 @@ fn a_parent_frame_showing_this_edit_still_lets_the_proof_move_the_leg() {
     assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
     assert_eq!(stored(&h, &sl).price, 56000.0);
 }
+
+/// Codex review on #4024 at cf173e6: an entry frame showing this edit, then a newer
+/// external edit back to the planned trigger, leaves the source at the planned value;
+/// a source written since planning that reads other than this edit is newer.
+#[test]
+fn a_newer_edit_back_to_the_planned_stop_keeps_the_proof_off_the_leg() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    let sl =
+        h.e.store()
+            .orders()
+            .iter()
+            .find(|o| o.kind == OrderType::StopLoss)
+            .unwrap()
+            .id
+            .clone();
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"success","data":{"orderId":"12","code":"0","msg":null}}"#,
+    );
+    let read = h.take("order-detail");
+    let entry = |sl: &str| {
+        format!(
+            r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"{sl}","slOrderPrice":"-1"}}]}}"#
+        )
+    };
+    h.ws(&entry("56000"));
+    h.ws(&entry("55000"));
+    h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert_eq!(stored(&h, &sl).price, 55000.0, "the venue is back at 55000");
+}
