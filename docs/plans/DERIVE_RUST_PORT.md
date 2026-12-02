@@ -94,7 +94,7 @@ The seed lives at `result.tickers[<instrument_name>]`; a stream update at
   `quote_volume` = `stats.v`.
 - `funding_rate` = `f` (hourly), with 0 when null. `funding_time` = the next
   top-of-hour, in ms, after `t`.
-- Missing or null numbers keep the previous value. In the seed they start at 0.
+- Apart from `f: null`, missing or null numbers keep the previous value. In the seed they start at 0.
 
 ### Books: `orderbook.<id>.1.100`
 
