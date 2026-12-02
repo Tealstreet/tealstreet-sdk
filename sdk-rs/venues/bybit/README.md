@@ -103,14 +103,16 @@ to the read's own rows only if all of these hold:
 
 - the read shows every requested price, trigger, level and size on a resting order;
 - the stored row is still live and reads the (price, amount) it read when the amend was sent;
-- no frame or census row applied since the send is stamped after the read's `updatedTime`.
-  A write since the send that carries no time, or a read without one, blocks the move too.
+- the read is not older than any frame, census row or earlier proof the order has
+  taken: the newest `updatedTime` written is at or before the read's. An untimed write
+  since the send, or a read without a time after any write since the send, blocks the move too.
 
 A failed, refused or unconfirming read moves nothing and re-reads the orders.
 
-After the move, a resting-order frame stamped before the read's `updatedTime` is
-dropped. The read already carries every fill made before it. Terminal and untimed
-frames always apply. The proof also bumps the order revision, so a census or Hyro
+After the move, a resting-order frame stamped before the read's `updatedTime`
+moves no price or size. It only advances the fill, which never runs backwards,
+recomputing what is left (both units on inverse). Terminal and untimed frames
+always apply. The proof also bumps the order revision, so a census or Hyro
 snapshot read before it is read again.
 
 Demo, HyroTrader and Brazil used to publish the amend from the ack
