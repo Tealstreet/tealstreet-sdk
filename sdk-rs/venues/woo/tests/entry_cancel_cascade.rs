@@ -282,21 +282,23 @@ fn a_caller_id_in_the_link_range_is_refused_before_any_write() {
     let a: Vec<_> = e.drain_actions().collect();
     assert!(http(&a).is_empty());
     assert!(done(&a).unwrap().unwrap_err().contains("reserved"));
-    // The highest ordinary ID is still accepted.
-    let mut e = engine();
-    let mut o = bracket();
-    o.stop_loss = None;
-    o.take_profit = None;
-    o.client_order_id = Some("7999999999999999".into());
-    e.handle(
-        1000.0,
-        Event::Command(Command::PlaceOrders {
-            command: 1,
-            orders: vec![o],
-        }),
-    );
-    let a: Vec<_> = e.drain_actions().collect();
-    only(&a, Method::Post, "/v1/order");
+    // IDs either side of the range are still accepted.
+    for id in ["7999999999999999", "9000000000000000"] {
+        let mut e = engine();
+        let mut o = bracket();
+        o.stop_loss = None;
+        o.take_profit = None;
+        o.client_order_id = Some(id.into());
+        e.handle(
+            1000.0,
+            Event::Command(Command::PlaceOrders {
+                command: 1,
+                orders: vec![o],
+            }),
+        );
+        let a: Vec<_> = e.drain_actions().collect();
+        only(&a, Method::Post, "/v1/order");
+    }
 }
 
 #[test]
@@ -360,7 +362,10 @@ fn an_open_position_keeps_the_positional_tp_sl_that_protects_it() {
     );
     assert!(http(&a).is_empty(), "no leg read or cancel: {a:?}");
     let error = done(&a).unwrap().unwrap_err();
-    assert!(error.contains("protects your open BTCUSDT position"), "{error}");
+    assert!(
+        error.contains("protects your open BTCUSDT position"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -394,7 +399,11 @@ fn a_failed_position_read_keeps_the_legs_and_says_so() {
     let a = settle(&mut e, a);
     assert!(http(&a).is_empty());
     let error = failure(&a);
-    assert!(error.message.contains("may still be open"), "{}", error.message);
+    assert!(
+        error.message.contains("may still be open"),
+        "{}",
+        error.message
+    );
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
 }
 
@@ -433,7 +442,12 @@ fn hedged_only_a_position_on_the_entrys_side_keeps_the_legs() {
         ),
     );
     assert!(http(&a).is_empty());
-    assert!(done(&a).unwrap().unwrap_err().contains("protects your open"));
+    assert!(
+        done(&a)
+            .unwrap()
+            .unwrap_err()
+            .contains("protects your open")
+    );
 }
 
 #[test]
@@ -507,15 +521,18 @@ fn a_positional_row_that_isnt_the_entrys_own_is_never_cancelled() {
             r#""symbol":"PERP_BTC_USDT","orderTag":"default","algoType":"POSITIONAL_TP_SL""#,
             r#""symbol":"PERP_ETH_USDT","orderTag":"default","algoType":"POSITIONAL_TP_SL""#,
         ),
-        algo_row("8000000000004562", "SELL", "CLOSE_POSITION")
-            .replacen(r#""reduceOnly":true"#, r#""reduceOnly":false"#, 3),
+        algo_row("8000000000004562", "SELL", "CLOSE_POSITION").replacen(
+            r#""reduceOnly":true"#,
+            r#""reduceOnly":false"#,
+            3,
+        ),
     ] {
         let mut e = linked();
         let a = cancelled_unfilled(&mut e);
         let r = only(&a, Method::Get, "/v3/positions");
         let a = answer(&mut e, &r, 200, FLAT);
         let r = legs_read(&a);
-        let a = answer(&mut e, &r, 200, &algos(&[row.clone()]));
+        let a = answer(&mut e, &r, 200, &algos(std::slice::from_ref(&row)));
         assert!(http(&a).is_empty(), "{row}");
         assert!(done(&a).unwrap().unwrap_err().contains("may still be open"));
     }

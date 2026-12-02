@@ -514,6 +514,7 @@ impl Woo {
             self.account
                 .terminal
                 .insert(row.id.clone(), (row.status, cx.now));
+            self.trading.forget_link(&row.id);
         }
         self.account_stamp(&row.id);
         cx.store.upsert_order(row);

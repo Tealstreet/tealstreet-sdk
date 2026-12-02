@@ -31,8 +31,10 @@ fn placed(e: &mut TestEngine, orders: Vec<PlaceOrderOpts>) -> Vec<Action> {
 
 #[test]
 fn caller_identity_precedes_write_and_omission_is_preserved() {
-    // AGT-214: a bracketed entry lot carries role `entry`; it still sends no identity it
+    // AGT-214: a bracketed entry lot carries role `entry`; it still reports no identity it
     // was not given. A caller ID on a bracket is refused before any write (below).
+    // TEAL-182 changed one thing here: a single-lot bracket's entry now SENDS a generated
+    // link `client_order_id` (tests/entry_cancel_cascade.rs), still with no receipt.
     for (supplied, bracketed) in [(false, false), (true, false), (false, true)] {
         let mut e = engine();
         let mut o = opts();
@@ -79,12 +81,13 @@ fn caller_identity_precedes_write_and_omission_is_preserved() {
             );
         } else {
             assert!(receipts.is_empty());
-            assert!(
-                !request
+            assert_eq!(
+                request
                     .body
                     .as_deref()
                     .unwrap()
-                    .contains("client_order_id=")
+                    .contains("client_order_id="),
+                bracketed
             );
         }
     }
