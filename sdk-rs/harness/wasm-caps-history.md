@@ -2909,3 +2909,16 @@ logged size. Every other cap is unchanged.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18440887 | 18438144 | 18451456 |
+
+## 2026-12-02 — #4008 after master raises the combined cap
+
+At #4008 head `0f82120b` (master `f9c5d784` merged in), Rust SDK run 46865434741 fails
+`combined consumers` (job 143406271581) with `combined wasm 18481787 exceeds
+18475008 bytes`. Master `f9c5d784` alone measures 18472676 (run 46865394601, job
+143406131099), so this PR's own growth is 9111 B: the BingX entry-cancel read-back
+for entries without a known client ID. Rule 17 gives
+ceil((18481787 + 10 KiB) / 1 KiB) KiB = 18492416.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18481787 | 18475008 | 18492416 |
