@@ -807,3 +807,42 @@ fn hedged_a_position_whose_side_and_sign_disagree_keeps_the_legs() {
         );
     }
 }
+
+#[test]
+fn a_read_back_that_omits_the_client_id_proves_nothing() {
+    // Codex review of 2d84c6dc8: only WOO's null, 0 or a plain ID proves the entry plain.
+    let mut e = engine();
+    e.store_mut().set_orders(vec![entry(None)]);
+    let a = cancel(&mut e, &[ENTRY]);
+    let r = only(&a, Method::Delete, "/v1/order");
+    let a = answer(&mut e, &r, 200, CANCEL_SENT);
+    let r = only(&a, Method::Get, ENTRY_PATH);
+    let row = read_back("CANCELLED", 0.0, "null").replace(r#""client_order_id":null,"#, "");
+    let a = answer(&mut e, &r, 200, &row);
+    assert!(http(&a).is_empty());
+    assert!(done(&a).unwrap().unwrap_err().contains("may still be open"));
+}
+
+#[test]
+fn an_unreadable_nested_reply_to_the_algo_cancel_is_not_success() {
+    for body in [
+        r#"{"success":true,"data":{"success":false,"success":false}}"#,
+        r#"{"success":true,"data":"refused"}"#,
+    ] {
+        let mut e = linked();
+        let a = cancelled_unfilled(&mut e);
+        let r = only(&a, Method::Get, "/v3/positions");
+        let a = answer(&mut e, &r, 200, FLAT);
+        let r = legs_read(&a);
+        let a = answer(
+            &mut e,
+            &r,
+            200,
+            &algos(&[algo_row("8000000000004562", "SELL", "CLOSE_POSITION")]),
+        );
+        let r = only(&a, Method::Delete, "/v3/algo/order/13093753");
+        let a = answer(&mut e, &r, 200, body);
+        let error = done(&a).unwrap().unwrap_err();
+        assert!(error.contains("may still be open"), "{body}: {error}");
+    }
+}
