@@ -69,9 +69,6 @@ pub struct Account {
     /// `coin:`/`order:` + key of rows already logged as skipped.
     skip_logged: RowReports<String>,
 }
-fn near(got: f64, want: f64) -> bool {
-    (got - want).abs() <= want.abs() * 1e-9 + 1e-12
-}
 impl Account {
     /// Logs a skipped row once per `key` until it maps again; polls would otherwise repeat it.
     fn log_skip(&mut self, cx: &mut Cx<'_, Pending>, key: String, level: Level, message: String) {
@@ -728,6 +725,13 @@ impl KrakenSpot {
                 if signature_refused && request.signature_retries < 1 {
                     let mut r = request;
                     r.signature_retries += 1;
+                    // The retry is a new send: compare against the row as resent.
+                    if let Kind::Trade(super::trading::Step::Amend { id, observed, .. }) =
+                        &mut r.kind
+                        && let Some(row) = cx.store.order(id)
+                    {
+                        *observed = (row.price, row.amount);
+                    }
                     self.send_private(cx, r);
                     return;
                 }
@@ -1242,8 +1246,9 @@ impl KrakenSpot {
         let (price, amount) = (price.unwrap_or(row.price), amount.unwrap_or(row.amount));
         if row.status != OrderStatus::Open
             || self.account.terminal.contains(id)
-            || !near(row.price, observed.0)
-            || !near(row.amount, observed.1)
+            // Exact: Kraken's decimals are copied, never computed, so a hair is a change.
+            || row.price != observed.0
+            || row.amount != observed.1
             // Kraken cancels the remainder of a size cut to the filled part or below.
             || amount <= row.filled
         {

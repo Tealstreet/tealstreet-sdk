@@ -150,8 +150,9 @@ amend's trigger, and a size amend's amount. `order_qty` is the order's total siz
 so remaining is the new total less the filled part; a size cut to the filled part
 or below, which Kraken answers by cancelling the remainder, moves nothing and waits
 for the frame or census. With the private socket down no frame follows and the
-next `OpenOrders` census is up to 10 s away. Only a row still reading the (price,
-amount) it read when the amend was sent moves: a row a frame changed meanwhile is
+next `OpenOrders` census is up to 10 s away. Only a row still reading exactly the
+(price, amount) it read when the amend was sent (or resent, after a signature
+retry) moves: a row a frame changed meanwhile is
 left as that frame set it, since nothing says which of the two is newer. The comparison is taken at send, not when the amend was
 queued, because a frame landing while it waited is older than the amend. Refused and unproven amends move nothing.
 
