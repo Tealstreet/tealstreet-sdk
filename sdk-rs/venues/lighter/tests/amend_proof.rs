@@ -565,19 +565,63 @@ fn census_before_proof(row_fields: &str) -> (Engine<Lighter>, f64) {
     (e, price)
 }
 
-/// Codex review on #4024 at 367e635: a census row carries no edit order unless it
-/// names its own `transaction_time`, so an untimed one since planning blocks the move.
+/// Codex review on #4024 at 367e635: a census row since planning cannot be ordered
+/// against the tx, so it blocks the move.
 #[test]
-fn a_census_since_planning_orders_the_move_only_by_its_rows_transaction_time() {
+fn a_census_since_planning_blocks_the_move() {
     assert_eq!(census_before_proof("").1, 92.0, "an untimed census row");
     assert_eq!(
         census_before_proof(&format!(r#","transaction_time":{T2}"#)).1,
         92.0,
         "a census row stamped after the tx is newer"
     );
+    // Nothing shows a Lighter order row's own `transaction_time` advances on every
+    // change, so a census row is never ordered by it (Claude review at 367e635).
     assert_eq!(
         census_before_proof(&format!(r#","transaction_time":{T0}"#)).1,
-        95.0,
-        "a census row stamped before the tx is older"
+        92.0,
+        "a census row's own time does not order it"
     );
+}
+
+/// Claude review on #4024 at 367e635: only a frame-level `transaction_time` orders a
+/// frame against the proof; a row's own time is not shown to advance on every change.
+#[test]
+fn a_frame_with_only_a_row_level_time_is_never_dropped_by_the_proof() {
+    let (mut e, socket, mut timers) = ready_live();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xmodify");
+    prove_at(&mut e, &mut timers, &out, "0xmodify", T1);
+    message(
+        &mut e,
+        socket,
+        NOW + 2.0,
+        &format!(
+            r#"{{"channel":"account_all_orders:718895","orders":{{"1":[{{"order_index":"42","market_id":1,"status":"open","type":"limit","initial_base_amount":"2","filled_base_amount":"0.5","price":"95","transaction_time":{T0}}}]}}}}"#
+        ),
+    );
+    assert_eq!(row(&e), (95.0, 2.0, 0.5, 1.5), "its fill lands");
+}
+
+/// Claude review on #4024 at 367e635: the tx time goes through the same unit
+/// detection as frame times, so one read back in ms still orders frames.
+#[test]
+fn a_tx_time_in_milliseconds_orders_frames_like_one_in_microseconds() {
+    let (mut e, socket, mut timers) = ready_live();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xmodify");
+    prove_at(&mut e, &mut timers, &out, "0xmodify", T1 / 1000);
+    assert_eq!(row(&e).0, 95.0);
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        &order_frame_at("90", "2", "0", T0),
+    );
+    assert_eq!(row(&e).0, 95.0, "a frame stamped before the tx is stale");
+    message(
+        &mut e,
+        socket,
+        NOW + 2.0,
+        &order_frame_at("97", "2", "0", T2),
+    );
+    assert_eq!(row(&e).0, 97.0);
 }
