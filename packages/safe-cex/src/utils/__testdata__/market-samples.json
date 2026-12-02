@@ -1616,6 +1616,44 @@
       "binance": "ZENUSDT"
     }
   ],
+  "derive": [
+    {
+      "symbol": "BTC-PERP",
+      "base": "BTC",
+      "quote": "USDC",
+      "id": "BTC-PERP",
+      "_source": "live",
+      "binance": "BTCUSDC"
+    },
+    {
+      "symbol": "ETH-PERP",
+      "base": "ETH",
+      "quote": "USDC",
+      "id": "ETH-PERP",
+      "binance": "ETHUSDC"
+    },
+    {
+      "symbol": "US500-PERP",
+      "base": "US500",
+      "quote": "USDC",
+      "id": "US500-PERP",
+      "binance": "US500USDC"
+    },
+    {
+      "symbol": "PUMP-PERP",
+      "base": "PUMP",
+      "quote": "USDC",
+      "id": "PUMP-PERP",
+      "binance": "PUMPUSDC"
+    },
+    {
+      "symbol": "XAUT-PERP",
+      "base": "XAUT",
+      "quote": "USDC",
+      "id": "XAUT-PERP",
+      "binance": "XAUTUSDC"
+    }
+  ],
   "hyperliquid": [
     {
       "symbol": "BTC-PERP",

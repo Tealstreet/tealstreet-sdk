@@ -54,7 +54,7 @@ describe.each([PositionSide.Long, PositionSide.Short])('percentage-close script 
     const { run, placeOrder, transpile } = fixture(side);
     const result = await run('1.3.3');
     expect(result.ok).toBe(false);
-    expect(result.error).toBe('script requires CORE v1.4.0; runtime provides v1.3.3');
+    expect(result.error).toBe(`script requires CORE v${CORE_API_VERSION}; runtime provides v1.3.3`);
     expect(placeOrder).not.toHaveBeenCalled();
     expect(transpile).not.toHaveBeenCalled();
   });
