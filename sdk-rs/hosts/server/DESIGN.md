@@ -539,7 +539,8 @@ them never heard. Any delivery still ends the once-per-user notice for inits
 that do not opt in, so an older client never sees more than before. A resumed
 socket's snapshot-only re-init delivers too, so a notice lost with the old socket
 still reaches the device. The field is connection-local: never a setting or
-fingerprint field, and the session keeps it only for joined or pending labels.
+fingerprint field, and each delivery reads it from the init it answers (a proof
+completion from its own verified init), never from per-socket state.
 `fromBox` is a bounded opaque router ID, with no validation against the display
 name. When it matches this box's router ID, the notice uses the configured
 `TEALSTREET_BOX` display name; otherwise it displays the router ID as-is.

@@ -333,34 +333,6 @@ async fn invalid_live_interval_is_typed_and_keeps_the_current_rate() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn refused_inits_leave_no_per_device_notice_labels_behind() {
-    // TEAL-206: the per-socket opt-in set holds only joined or pending labels plus the current init.
-    tokio::task::LocalSet::new()
-        .run_until(async {
-            let registry = crate::accounts::tests::registry();
-            let (mut session, _sent) = user_session(registry, "u");
-            for n in 0..200 {
-                let mut data = serde_json::to_value(acct_init()).unwrap();
-                data["accountName"] = json!(format!("refused-{n}"));
-                data["publishIntervalMs"] = json!("250");
-                data["serverNoticesPerDevice"] = json!(true);
-                session
-                    .handle(&json!({"t":"init","d":data}).to_string())
-                    .await
-                    .unwrap();
-            }
-            assert!(session.joined.is_empty());
-            assert!(
-                session.per_device_notices.len() <= 1,
-                "{}",
-                session.per_device_notices.len()
-            );
-            session.close();
-        })
-        .await;
-}
-
-#[tokio::test(start_paused = true)]
 async fn invalid_init_interval_refuses_without_attaching_or_closing() {
     tokio::task::LocalSet::new()
         .run_until(async {
