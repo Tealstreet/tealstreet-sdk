@@ -2784,6 +2784,49 @@ own raise set 18402304. Rule 17 gives ceil((18427386 + 10 KiB) / 1 KiB) KiB =
 | --- | ---: | ---: | ---: |
 | combined | 18427386 | 18402304 | 18438144 |
 
+## 2026-12-02 — rule-17 reserve restored for combined and mexc (from bot #3995)
+
+#3959's MEXC limit-amend band read grows the mexc family and the combined package
+on master `be391772` (Rust SDK run 46773897715, which the wasm-caps bot used for
+#3995). The combined consumers job (143094955021) measures 18364636 B, and the
+sealed `wasm-family-mexc` artifact measures 2162211 B. Rule 17 gives
+ceil((18364636 + 10 KiB) / 1 KiB) KiB = 18375680 and
+ceil((2162211 + 10 KiB) / 1 KiB) KiB = 2172928.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18364636 | 18373632 | 18375680 |
+| mexc | 2162211 | 2165760 | 2172928 |
+
+## 2026-12-02 — rule-17 reserve restored across 16 families and combined (from bot #4000)
+
+#3931's engine ORDER_GONE classification and #3986's exec catalog grow most families by about 1 KiB on
+master `b17061be` (Rust SDK run 46782681793, which the wasm-caps bot used for #4000). The combined
+consumers job (143125368630) measures 18367082 B; each family is the largest sealed
+`safe_cex_wasm_bg.wasm` in its `wasm-family-<venue>` artifact. Rule 17 gives the caps below.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| apexomni | 2307393 | 2317312 | 2318336 |
+| binance | 2521183 | 2531328 | 2532352 |
+| bitget | 3014007 | 3023872 | 3024896 |
+| bitrue | 2104870 | 2114560 | 2115584 |
+| bitunix | 2200017 | 2209792 | 2210816 |
+| blofin | 2273321 | 2283520 | 2284544 |
+| bybit | 2805152 | 2814976 | 2816000 |
+| coinbase | 2547117 | 2556928 | 2557952 |
+| grvt | 2247896 | 2257920 | 2258944 |
+| hyperliquid | 2528432 | 2538496 | 2539520 |
+| kucoinspot | 2781322 | 2791424 | 2792448 |
+| lighter | 2479323 | 2489344 | 2490368 |
+| mexc | 2162781 | 2172928 | 2173952 |
+| okx | 2272895 | 2282496 | 2283520 |
+| paradex | 2516084 | 2526208 | 2527232 |
+| txflow | 2348057 | 2358272 | 2359296 |
+| combined | 18367082 | 18375680 | 18377728 |
+
+## 2026-12-02 — #4007 raises the OKX family and combined caps (TEAL-185)
+
 At #4007 head `ab312dfc` (TEAL-185), Rust SDK run 46797325275 fails `wasm family
 (okx)` (job 143175211414) and `replay measurement (okx)` (job 143175212723) with
 `venue wasm 2302606 exceeds 2299904 bytes`, and `replay combined consumers` (job

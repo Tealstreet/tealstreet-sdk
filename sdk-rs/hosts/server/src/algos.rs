@@ -94,11 +94,13 @@ pub struct AlgoRef {
 pub struct Notice {
     pub text: String,
     pub algo: Option<AlgoRef>,
+    /// Set on a server-wide notice the page routes by code (`envelope::NoticeCode`).
+    pub code: Option<crate::envelope::NoticeCode>,
 }
 
 impl Notice {
     pub fn frame(&self, account_name: &str) -> String {
-        crate::envelope::algo_notice(account_name, &self.text, self.algo.as_ref())
+        crate::envelope::coded_algo_notice(account_name, &self.text, self.algo.as_ref(), self.code)
     }
 }
 
@@ -137,6 +139,7 @@ impl From<&str> for Kept {
             notices: vec![Notice {
                 text: text.to_owned(),
                 algo: None,
+                code: None,
             }],
             ends: Vec::new(),
         }
@@ -1057,6 +1060,7 @@ fn stop_notices(
                     kind: "chase",
                     id: chase.id.clone(),
                 }),
+                code: None,
             }
         });
     let twaps = twaps.iter().map(|twap| {
@@ -1074,6 +1078,7 @@ fn stop_notices(
                 kind: "twap",
                 id: twap["id"].as_str().unwrap_or_default().to_owned(),
             }),
+            code: None,
         }
     });
     chases.chain(twaps).collect()
@@ -1084,6 +1089,7 @@ fn errors_notice(errors: Vec<String>) -> Option<Notice> {
     (!errors.is_empty()).then(|| Notice {
         text: errors.join("\n"),
         algo: None,
+        code: None,
     })
 }
 
@@ -1709,6 +1715,8 @@ pub(crate) async fn run_with_identity(
             input = inbox.recv() => match input {
                 Some(AlgoInput::RouterFence { stopped }) => {
                     if let Some(tap) = &tap { tap.end(); tap.flush_fills(&port.store(), true); }
+                    // A user with no chases or TWAPs here has nothing this fence stopped to be told about.
+                    let had_algos = !book.active_chasers().is_empty() || !twap.active_twaps(&name).is_empty();
                     for row in twap.active_twaps(&name) {
                         if let Some(id) = row["id"].as_str() {
                             let _ = registry.dispatch("twap:pause", &serde_json::to_string(id).unwrap(), &cx);
@@ -1718,7 +1726,14 @@ pub(crate) async fn run_with_identity(
                     running.record_released_twaps(&paused);
                     // No cancellation cleanup: already-dispatched orders may still rest or fill.
                     scope.dispose();
-                    let mut kept: Kept = "The server connection expired: chases stopped and TWAPs paused without cancelling existing orders. Check your open orders before restarting them.".into();
+                    let mut kept = Kept::default();
+                    if had_algos {
+                        kept.notices.push(Notice {
+                            text: "The server connection expired: chases stopped and TWAPs paused without cancelling existing orders. Check your open orders before restarting them.".into(),
+                            algo: None,
+                            code: Some(crate::envelope::NoticeCode::ServerFenceAlgosStopped),
+                        });
+                    }
                     for frame in kept.frames(&name) { (port.broadcast)(Some(frame)); }
                     // Outcomes from before the fence are still owed to the next init, as at a dispose.
                     let (errors, ends) = port.take_unheard_for_dispose();

@@ -348,6 +348,30 @@ pub fn algo_error(account_name: &str, message: Value) -> String {
     )
 }
 
+/// A server-wide algo notice the page decides whether to show: it is sent to every
+/// user after a roll, a reassignment or a fence, whether or not they ran anything,
+/// so the page shows it only to an account with TWAPs or chases. Closed set: a new
+/// code needs the page's allowlist (`serverAlgoNotice.ts` in tealstreet-next) too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeCode {
+    /// A roll left the account needing its key on this box.
+    ServerInterruptedKeyNeeded,
+    /// The previous box's owner was released, or its lease expired.
+    ServerOwnerReleased,
+    /// The router fenced this box: chases stopped, TWAPs paused.
+    ServerFenceAlgosStopped,
+}
+
+impl NoticeCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ServerInterruptedKeyNeeded => "server_interrupted_key_needed",
+            Self::ServerOwnerReleased => "server_owner_released",
+            Self::ServerFenceAlgosStopped => "server_fence_algos_stopped",
+        }
+    }
+}
+
 /// An algo error, and for an algo's stop notice the algo it names
 /// (`{"kind": "chase"|"twap", "id"}`), so the page can dedupe it exactly.
 pub fn algo_notice(
@@ -355,9 +379,23 @@ pub fn algo_notice(
     message: &str,
     algo: Option<&crate::algos::AlgoRef>,
 ) -> String {
+    coded_algo_notice(account_name, message, algo, None)
+}
+
+/// An algo notice that also names its closed `noticeCode`, so the page routes it
+/// by code rather than by its English text (see `NoticeCode`).
+pub fn coded_algo_notice(
+    account_name: &str,
+    message: &str,
+    algo: Option<&crate::algos::AlgoRef>,
+    code: Option<NoticeCode>,
+) -> String {
     let mut options = json!({"forceToast": true});
     if let Some(algo) = algo {
         options["algo"] = json!({"kind": algo.kind, "id": algo.id});
+    }
+    if let Some(code) = code {
+        options["noticeCode"] = json!(code.as_str());
     }
     envelope(
         "msg",
