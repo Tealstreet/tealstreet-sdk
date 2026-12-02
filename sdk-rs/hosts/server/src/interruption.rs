@@ -50,21 +50,23 @@ impl Marker {
     }
     fn notice(&self, account: &str, display: &str) -> String {
         if self.reason == Reason::WaitingForKey {
-            return envelope::algo_notice(
+            return envelope::coded_algo_notice(
                 account,
                 &format!(
                     "Trading on the previous server ({display}) was interrupted and needs your key again. Saved TWAPs can be restored paused. Check your open orders before restarting automated orders."
                 ),
                 None,
+                Some(envelope::NoticeCode::ServerInterruptedKeyNeeded),
             );
         }
-        envelope::algo_notice(
+        envelope::coded_algo_notice(
             account,
             &format!(
                 "Your automated orders on the previous server ({}) were stopped. Check your open orders before restarting them.",
                 display
             ),
             None,
+            Some(envelope::NoticeCode::ServerOwnerReleased),
         )
     }
 }
@@ -301,6 +303,21 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("needs your key again")
+        );
+        assert_eq!(
+            notice["d"]["data"][1]["noticeCode"],
+            "server_interrupted_key_needed"
+        );
+        let released = Marker {
+            reason: Reason::OwnerReleased,
+            from_box: "01".into(),
+            at: 1000,
+        };
+        let notice: serde_json::Value =
+            serde_json::from_str(&released.notice("acct", "01")).unwrap();
+        assert_eq!(
+            notice["d"]["data"][1]["noticeCode"],
+            "server_owner_released"
         );
     }
     #[tokio::test(start_paused = true)]
