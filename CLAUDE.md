@@ -53,6 +53,11 @@ in `docs/plans/callers/public-key-admission.md`. The pure crypto helpers do not
 enable Session admission or venue readiness. The separate SDK/WASM device dispatch
 retains the original signing host and owner; it does not activate any server venue.
 
+A venue's post-only refusal or post-only auto-cancel keeps the words it always read and ends
+with `POST_ONLY_REFUSED` (`VenueError::post_only_refused`, TEAL-209), on the command error and the
+`order.rejected` notice alike; consumers test `ends_with`, like `REDUCE_ONLY_REFUSED`, and a message
+naming a replacement stays an error. SDK-side NotSent post-only pre-checks carry no suffix.
+
 A reduce-only or `close` order carrying a non-zero stop-loss or take-profit is refused
 `NotSent` by the engine, for every venue, before any lock, fence or venue sees it
 (`PlaceOrderOpts::reduce_only_with_attached_legs`, AGT-120). The TS reference mirrors it in
