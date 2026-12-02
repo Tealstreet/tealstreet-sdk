@@ -198,6 +198,11 @@ fn an_unproven_modify_reports_unknown_and_resyncs_the_nonce() {
     };
     assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
     assert!(error.message.contains(ENGINE_UNKNOWN_TEXT), "{error:?}");
+    assert_eq!(
+        row(&e),
+        (90.0, 2.0, 0.0, 2.0),
+        "an unproven edit moves nothing"
+    );
     // The Unknown fences placements and amends; a cancel is the next write.
     e.handle(
         at,
@@ -209,4 +214,160 @@ fn an_unproven_modify_reports_unknown_and_resyncs_the_nonce() {
     let out = drain_at(&mut e, &mut timers, at);
     assert!(find(&out, "sendTx").is_none(), "{out:?}");
     assert!(find(&out, "nextNonce").is_some(), "{out:?}");
+}
+
+// TEAL-219: a proven modify moves the stored row at once; nothing else would
+// with the private socket down, since a successful proof runs no refresh.
+fn ready_live() -> (Engine<Lighter>, safe_cex_engine::SocketId, Timers) {
+    let mut opts = options();
+    opts.testnet = true;
+    ready_tracked(opts)
+}
+/// Send one plain limit edit through its ACK, answering a nonce read if asked.
+fn acknowledged_edit(
+    e: &mut Engine<Lighter>,
+    timers: &mut Timers,
+    command: u32,
+    price: Option<f64>,
+    amount: Option<f64>,
+    hash: &str,
+) -> Vec<Action> {
+    e.handle(
+        NOW,
+        Event::Command(Command::AmendOrder {
+            command,
+            id: "42".into(),
+            price,
+            amount,
+        }),
+    );
+    let mut out = drain(e, timers);
+    if let Some(nonce) = find(&out, "nextNonce") {
+        reply(e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+        out = drain(e, timers);
+    }
+    let modify = find(&out, "sendTx").expect("modify write");
+    reply(
+        e,
+        &modify,
+        200,
+        &format!(r#"{{"code":200,"tx_hash":"{hash}"}}"#),
+    );
+    drain(e, timers)
+}
+/// Prove the acknowledged edit's transaction with `status`.
+fn prove(e: &mut Engine<Lighter>, timers: &mut Timers, out: &[Action], hash: &str, status: u8) {
+    let tx = find(out, &format!("/api/v1/tx?by=hash&value={hash}")).expect("tx status read");
+    reply(
+        e,
+        &tx,
+        200,
+        &format!(r#"{{"code":200,"hash":"{hash}","status":{status}}}"#),
+    );
+    drain(e, timers);
+}
+fn row(e: &Engine<Lighter>) -> (f64, f64, f64, f64) {
+    let o = e.store().order("42").expect("order 42");
+    (o.price, o.amount, o.filled, o.remaining)
+}
+fn order_frame(price: &str, amount: &str, filled: &str) -> String {
+    format!(
+        r#"{{"channel":"account_all_orders:718895","orders":{{"1":[{{"order_index":"42","market_id":1,"status":"open","type":"limit","initial_base_amount":"{amount}","filled_base_amount":"{filled}","price":"{price}"}}]}}}}"#
+    )
+}
+
+#[test]
+fn a_proven_modify_moves_the_stored_row_with_the_private_socket_down() {
+    let (mut e, socket, mut timers) = ready_live();
+    e.handle(NOW, Event::WsClosed { socket, code: 1006 });
+    drain(&mut e, &mut timers);
+
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xprice");
+    let census = find(&out, "accountActiveOrders").expect("the ACK asks a census");
+    assert_eq!(
+        row(&e),
+        (90.0, 2.0, 0.0, 2.0),
+        "the ACK alone moves nothing"
+    );
+    prove(&mut e, &mut timers, &out, "0xprice", 2);
+    assert_eq!(row(&e), (95.0, 2.0, 0.0, 2.0), "the proof moves the price");
+    // A census asked before the proof can predate the edit's execution.
+    reply(&mut e, &census, 200, OPEN);
+    drain(&mut e, &mut timers);
+    assert_eq!(
+        row(&e),
+        (95.0, 2.0, 0.0, 2.0),
+        "a pre-proof census is stale"
+    );
+
+    let out = acknowledged_edit(&mut e, &mut timers, 9, None, Some(3.0), "0xsize");
+    prove(&mut e, &mut timers, &out, "0xsize", 2);
+    assert_eq!(row(&e), (95.0, 3.0, 0.0, 3.0), "the proof moves the size");
+}
+
+#[test]
+fn a_failed_modify_transaction_leaves_the_stored_row() {
+    let (mut e, mut timers) = ready_testnet();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), Some(3.0), "0xmodify");
+    prove(&mut e, &mut timers, &out, "0xmodify", 0);
+    assert_eq!(row(&e), (90.0, 2.0, 0.0, 2.0));
+}
+
+#[test]
+fn a_frame_showing_another_edit_before_the_proof_is_not_overwritten() {
+    let (mut e, socket, mut timers) = ready_live();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xmodify");
+    // An edit made elsewhere lands between the ACK and the proof.
+    message(&mut e, socket, NOW + 1.0, &order_frame("97", "2", "0"));
+    assert_eq!(row(&e).0, 97.0);
+    prove(&mut e, &mut timers, &out, "0xmodify", 2);
+    assert_eq!(row(&e), (97.0, 2.0, 0.0, 2.0), "the newer frame wins");
+}
+
+#[test]
+fn a_stale_frame_after_the_proof_keeps_only_its_fill_progress() {
+    let (mut e, socket, mut timers) = ready_live();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), Some(3.0), "0xmodify");
+    prove(&mut e, &mut timers, &out, "0xmodify", 2);
+    assert_eq!(row(&e), (95.0, 3.0, 0.0, 3.0));
+
+    // Sent before the edit: its price and size are superseded, its fill is not.
+    message(&mut e, socket, NOW + 1.0, &order_frame("90", "2", "0.5"));
+    assert_eq!(
+        row(&e),
+        (95.0, 3.0, 0.5, 2.5),
+        "a stale frame keeps only its fill"
+    );
+    message(&mut e, socket, NOW + 2.0, &order_frame("90", "2", "0"));
+    assert_eq!(
+        row(&e),
+        (95.0, 3.0, 0.5, 2.5),
+        "and never runs it backwards"
+    );
+
+    // The edit's own frame lands, then a later genuine edit does too.
+    message(&mut e, socket, NOW + 3.0, &order_frame("95", "3", "0.5"));
+    assert_eq!(row(&e), (95.0, 3.0, 0.5, 2.5));
+    message(&mut e, socket, NOW + 4.0, &order_frame("90", "3", "0.5"));
+    assert_eq!(
+        row(&e),
+        (90.0, 3.0, 0.5, 2.5),
+        "a later edit back to 90 lands"
+    );
+}
+
+#[test]
+fn editing_back_to_an_earlier_price_keeps_the_first_edits_frame_stale() {
+    let (mut e, socket, mut timers) = ready_live();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xup");
+    prove(&mut e, &mut timers, &out, "0xup", 2);
+    let out = acknowledged_edit(&mut e, &mut timers, 9, Some(90.0), None, "0xback");
+    prove(&mut e, &mut timers, &out, "0xback", 2);
+    assert_eq!(row(&e).0, 90.0);
+    // The first edit's own frame arrives late: it predates the second edit.
+    message(&mut e, socket, NOW + 1.0, &order_frame("95", "2", "0"));
+    assert_eq!(row(&e).0, 90.0, "the first edit's late frame is stale");
+    message(&mut e, socket, NOW + 2.0, &order_frame("90", "2", "0"));
+    message(&mut e, socket, NOW + 3.0, &order_frame("96", "2", "0"));
+    assert_eq!(row(&e).0, 96.0, "once shown, the fence is gone");
 }
