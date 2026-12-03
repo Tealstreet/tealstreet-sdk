@@ -2842,7 +2842,10 @@ impl BinanceFutures {
                 (Some(existing), true) => existing.side,
                 _ => event_side,
             };
-            let notional = if self.is_inverse() {
+            // Derived from the validated size: a zero size closes, whatever its stale PnL.
+            let notional = if signed == 0.0 {
+                0.0
+            } else if self.is_inverse() {
                 signed.abs()
                     * cx.store
                         .market(&p.s)

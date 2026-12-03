@@ -1098,9 +1098,9 @@ impl Account {
                 if self.untracked_market(cx, &symbol) {
                     if row.position_amt != 0.0 {
                         cx.store.invalidate_positions();
-                        skipped.push(symbol.clone());
                         // Ruled: one unreadable market must not hide every other position.
                         if self.skipped_markets.contains(&symbol) {
+                            skipped.push(symbol.clone());
                             cx.notice(
                                 Level::Warn,
                                 code::ROW_SKIPPED,
@@ -1455,7 +1455,10 @@ impl Account {
                         .positions()
                         .iter()
                         .filter(|p| {
-                            (unidentified || skipped.contains(&p.id) || skipped.contains(&p.symbol))
+                            (unidentified
+                                || skipped.contains(&p.id)
+                                || skipped.contains(&p.symbol)
+                                || unlisted.contains(&p.symbol))
                                 && !rows.iter().any(|row| row.id == p.id)
                         })
                         .cloned()
