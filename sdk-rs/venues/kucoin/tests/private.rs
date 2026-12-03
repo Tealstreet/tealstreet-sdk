@@ -183,6 +183,22 @@ impl Harness {
     fn pace(&mut self) {
         self.advance(20.0);
     }
+    /// KuCoin's live band, read before a limit amend's cancel, admits its replacement.
+    fn in_band(&mut self) {
+        let band = self.http("/api/v1/contracts/XBTUSDTM");
+        self.respond(
+            &band,
+            200,
+            r#"{"code":"200000","data":{"symbol":"XBTUSDTM","buyLimit":1000000,"sellLimit":0.1}}"#,
+        );
+        if self
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms == self.now + 20.0))
+        {
+            self.pace();
+        }
+    }
     fn advance(&mut self, delay: f64) {
         let i = self
             .actions
@@ -566,6 +582,7 @@ fn documented_partial_order_events_preserve_safety_fields_through_amend() {
             price: Some(91.0),
             amount: None,
         }));
+        h.in_band();
         h.reply(
             &format!("/orders/{id}"),
             r#"{"code":"200000","data":{"cancelledOrderIds":["5cdfc138b21023a909e5ad55"]}}"#,
@@ -607,6 +624,7 @@ fn unknown_partial_order_requires_rest_metadata_before_amending() {
         price: Some(101.0),
         amount: None,
     }));
+    h.in_band();
     assert_eq!(
         h.http("/orders/unknown").method,
         safe_cex_engine::Method::Delete
@@ -787,6 +805,7 @@ fn successful_own_placement_hydrates_partial_events_on_either_side_of_the_respon
             price: Some(101.0),
             amount: None,
         }));
+        h.in_band();
         assert_eq!(
             h.http("/orders/own").method,
             safe_cex_engine::Method::Delete
@@ -854,6 +873,7 @@ fn amend_own_bracket(reconcile: bool) {
         price: Some(101.0),
         amount: None,
     }));
+    h.in_band();
     h.reply(
         "/orders/own-bracket",
         r#"{"code":"200000","data":{"cancelledOrderIds":["own-bracket"]}}"#,
@@ -894,6 +914,7 @@ fn cancellation_proof_cannot_lag_newer_open_or_terminal_stream_fills() {
             price: Some(91.0),
             amount: None,
         }));
+        h.in_band();
         h.reply(
             &format!("/orders/{id}"),
             r#"{"code":"200000","data":{"cancelledOrderIds":["5cdfc138b21023a909e5ad55"]}}"#,
@@ -926,6 +947,7 @@ fn newer_terminal_fills_after_confirmation_abort_the_queued_replacement() {
         price: Some(91.0),
         amount: None,
     }));
+    h.in_band();
     h.reply(
         &format!("/orders/{id}"),
         r#"{"code":"200000","data":{"cancelledOrderIds":["5cdfc138b21023a909e5ad55"]}}"#,
@@ -1740,6 +1762,7 @@ fn newer_fills_voiding_a_400005_resend_after_a_released_replacement_is_unknown()
         price: Some(91.0),
         amount: None,
     }));
+    h.in_band();
     h.reply(
         &format!("/orders/{id}"),
         r#"{"code":"200000","data":{"cancelledOrderIds":["5cdfc138b21023a909e5ad55"]}}"#,
@@ -1803,6 +1826,7 @@ fn review_amend_until_confirm(h: &mut Harness) -> HttpRequest {
         price: Some(91.0),
         amount: None,
     }));
+    h.in_band();
     h.reply(
         &format!("/orders/{REVIEW_ID}"),
         r#"{"code":"200000","data":{"cancelledOrderIds":["5cdfc138b21023a909e5ad55"]}}"#,

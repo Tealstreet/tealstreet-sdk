@@ -325,6 +325,8 @@ struct AmendCheck {
     inst_id: String,
     /// Native fields and the values they must now read.
     fields: Vec<(&'static str, f64)>,
+    /// Native text fields and the values they must now read, such as a leg's trigger type.
+    texts: Vec<(&'static str, String)>,
     /// The stored rows the proven edit moves (TEAL-216).
     rows: Vec<ProvenRow>,
     /// A stop (true) or take-profit trigger now set on every source naming `key`,
@@ -1522,6 +1524,7 @@ impl Blofin {
             new_sl_trigger_price: None,
         };
         let mut fields = Vec::new();
+        let mut texts = Vec::new();
         let mut rows = Vec::new();
         let mut leg_edit = None;
         // A size edit leaves the total asked for; `size` is what is left of it.
@@ -1659,8 +1662,6 @@ impl Blofin {
             && source.order_id == order.id
             && source.tpsl_id.is_empty()
             && source.algo_id.is_empty()
-            && source.tp <= 0.0
-            && source.sl <= 0.0
             && trigger.is_some()
             && amount.is_none_or(|total| {
                 (num::adjust(total, m.precision.amount)
@@ -1669,12 +1670,39 @@ impl Blofin {
                     < m.precision.amount / 2.0
             })
         {
-            // A plain resting limit's price move: BloFin refuses an out-of-band or
-            // matching post-only edit and keeps the order (live, 2026-12-01). Whether
-            // `newSize` counts fills is undocumented, so a resize keeps the replacement.
+            // A resting limit's price move keeps its attached legs; an out-of-band,
+            // matching post-only or leg-crossing move is refused and changes nothing
+            // (live 2026-12-01/03). `newSize` may not count fills: resizes replace.
             if let Some(price) = trigger {
                 body.new_price = Some(num::format(price));
                 fields.push(("price", price));
+                // The legs must read as stored: each trigger, and the execution price
+                // and reference type wherever the stored order knows them.
+                if source.tp > 0.0 || source.sl > 0.0 {
+                    fields.push(("tpTriggerPrice", source.tp));
+                    fields.push(("slTriggerPrice", source.sl));
+                    for (trigger, order_price, kind, names) in [
+                        (
+                            source.tp,
+                            source.tp_order_price,
+                            &source.tp_type,
+                            ("tpOrderPrice", "tpTriggerPriceType"),
+                        ),
+                        (
+                            source.sl,
+                            source.sl_order_price,
+                            &source.sl_type,
+                            ("slOrderPrice", "slTriggerPriceType"),
+                        ),
+                    ] {
+                        if trigger > 0.0 && order_price != 0.0 {
+                            fields.push((names.0, order_price));
+                        }
+                        if trigger > 0.0 && !kind.is_empty() {
+                            texts.push((names.1, kind.clone()));
+                        }
+                    }
+                }
                 rows.push(ProvenRow {
                     id: order.id.clone(),
                     observed: (order.price, order.amount),
@@ -1742,6 +1770,7 @@ impl Blofin {
                 key,
                 inst_id: source.inst_id.clone(),
                 fields,
+                texts,
                 rows,
                 leg: leg_edit,
             })),
@@ -3765,6 +3794,17 @@ struct ReadBackRow<'a> {
     trigger_price: crate::wire::Number,
     #[serde(default, deserialize_with = "crate::wire::nullable_number")]
     order_price: crate::wire::Number,
+    #[serde(default, deserialize_with = "crate::wire::nullable_number")]
+    tp_order_price: crate::wire::Number,
+    #[serde(default, deserialize_with = "crate::wire::nullable_number")]
+    sl_order_price: crate::wire::Number,
+    #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
+    tp_trigger_price_type: crate::wire::Str<'a>,
+    #[serde(borrow, default, deserialize_with = "crate::wire::nullable_text")]
+    sl_trigger_price_type: crate::wire::Str<'a>,
+    /// An order lists its legs here when its own leg fields are empty, as the census reads them.
+    #[serde(borrow, default)]
+    attach_algo_orders: Option<Vec<crate::wire::Attachment<'a>>>,
 }
 impl ReadBackRow<'_> {
     fn id(&self, key: &str) -> &str {
@@ -3774,10 +3814,36 @@ impl ReadBackRow<'_> {
             _ => &self.algo_id,
         }
     }
+    fn attachment(&self) -> Option<&crate::wire::Attachment<'_>> {
+        self.attach_algo_orders.as_deref().and_then(<[_]>::first)
+    }
+    /// A leg field reads from the order first, then its first attachment (as `account::source`).
+    fn leg(&self, own: f64, attached: impl Fn(&crate::wire::Attachment<'_>) -> f64) -> f64 {
+        if own != 0.0 {
+            own
+        } else {
+            self.attachment().map_or(0.0, attached)
+        }
+    }
+    fn text(&self, name: &str) -> &str {
+        let take_profit = name == "tpTriggerPriceType";
+        let own: &str = if take_profit {
+            &self.tp_trigger_price_type
+        } else {
+            &self.sl_trigger_price_type
+        };
+        match self.attachment() {
+            Some(a) if own.is_empty() && take_profit => &a.tp_trigger_price_type,
+            Some(a) if own.is_empty() => &a.sl_trigger_price_type,
+            _ => own,
+        }
+    }
     fn field(&self, name: &str) -> f64 {
         match name {
-            "tpTriggerPrice" => self.tp_trigger_price.0,
-            "slTriggerPrice" => self.sl_trigger_price.0,
+            "tpTriggerPrice" => self.leg(self.tp_trigger_price.0, |a| a.tp_trigger_price.0),
+            "slTriggerPrice" => self.leg(self.sl_trigger_price.0, |a| a.sl_trigger_price.0),
+            "tpOrderPrice" => self.leg(self.tp_order_price.0, |a| a.tp_order_price.0),
+            "slOrderPrice" => self.leg(self.sl_order_price.0, |a| a.sl_order_price.0),
             "size" => self.size.0,
             "price" => self.price.0,
             "triggerPrice" => self.trigger_price.0,
@@ -3809,6 +3875,14 @@ fn amend_mismatch(response: &Response<'_>, expected: &AmendCheck) -> Option<Read
         if (got - want).abs() > want.abs() * 1e-9 + 1e-12 {
             return Some(ReadBackFault::Differs(format!(
                 "{field} reads {got}, expected {want}"
+            )));
+        }
+    }
+    for (field, want) in &expected.texts {
+        let got = row.text(field);
+        if got != want {
+            return Some(ReadBackFault::Differs(format!(
+                "{field} reads {got:?}, expected {want:?}"
             )));
         }
     }
