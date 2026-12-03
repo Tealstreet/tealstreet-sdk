@@ -820,3 +820,125 @@ fn an_amended_order_that_ended_before_its_census_runs_none() {
         assert!(!amend_unconfirmed(&seen));
     }
 }
+
+/// Sends a cancel of the amended order at `now`.
+fn cancel_old(e: &mut Engine<PhemexPerpetuals>, now: f64) -> HttpRequest {
+    let a = at(
+        e,
+        now,
+        Event::Command(Command::CancelOrders {
+            command: 2,
+            ids: vec!["old".into()],
+        }),
+    );
+    let w = writes(&a);
+    assert_eq!(w.len(), 1, "{a:?}");
+    assert!(w[0].url.contains("/g-orders/cancel?"), "{}", w[0].url);
+    assert_eq!(
+        e.store().order("old").unwrap().status,
+        OrderStatus::Canceling
+    );
+    w[0].clone()
+}
+
+const CANCEL_REFUSED: &str = r#"{"code":0,"data":{"orderID":"old","bizError":11001}}"#;
+
+/// Fires one census timer, answering its read (if any) with the amended price.
+fn census_at(
+    e: &mut Engine<PhemexPerpetuals>,
+    now: f64,
+    timer: safe_cex_engine::TimerId,
+) -> Vec<Action> {
+    let mut seen = at(e, now, Event::TimerFired { timer });
+    for read in open_order_reads(&seen) {
+        seen.extend(reply(e, now + 49., &read, 200, &listed("67900")));
+    }
+    seen
+}
+
+/// Timers and notices only: their reads are already answered.
+fn unanswered(actions: Vec<Action>) -> Vec<Action> {
+    actions
+        .into_iter()
+        .filter(|a| !matches!(a, Action::Http(_)))
+        .collect()
+}
+
+/// Review on #4042 at 6b4e0c79: a pending cancel marks the amended row Canceling, and
+/// a refused cancel reopens it. Both censuses that came due meanwhile still owe its
+/// price, so it ends proven, or reported unconfirmed, never silently stale.
+#[test]
+fn an_amend_survives_a_cancel_pending_across_both_censuses() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, confirm) = census_timers(&a, 1001.);
+    let cancel = cancel_old(&mut e, 1100.);
+    let mut seen = census_at(&mut e, 1251., census);
+    seen.extend(census_at(&mut e, 3001., confirm));
+    let refused = reply(&mut e, 3100., &cancel, 200, CANCEL_REFUSED);
+    assert!(done(&refused).is_err());
+    assert_eq!(e.store().order("old").unwrap().status, OrderStatus::Open);
+    seen.extend(refused);
+    let (reads, after) = drive(&mut e, unanswered(seen), 3100., &listed("67900"), 60_000.);
+    assert_eq!(reads.len(), 1, "one bounded re-read proves it: {reads:?}");
+    assert!(writes(&after).is_empty(), "no write is resent: {after:?}");
+    let stored = e.store().order("old").unwrap();
+    assert_eq!(stored.status, OrderStatus::Open);
+    assert_eq!(stored.price, 67900., "never silently stale");
+    assert!(!amend_unconfirmed(&after));
+}
+
+/// The control: a cancel refused before either census leaves the censuses to move it.
+#[test]
+fn an_amend_whose_cancel_was_refused_before_its_census_is_moved() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let mut seen = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let cancel = cancel_old(&mut e, 1100.);
+    seen.extend(reply(&mut e, 1200., &cancel, 200, CANCEL_REFUSED));
+    assert_eq!(e.store().order("old").unwrap().status, OrderStatus::Open);
+    let (reads, after) = drive(&mut e, seen, 1200., &listed("67900"), 60_000.);
+    assert!(!reads.is_empty());
+    assert!(writes(&after).is_empty(), "no write is resent: {after:?}");
+    let stored = e.store().order("old").unwrap();
+    assert_eq!(stored.status, OrderStatus::Open);
+    assert_eq!(stored.price, 67900.);
+    assert!(!amend_unconfirmed(&after));
+}
+
+/// A cancel accepted while the amend is owed ends it: no price is left to prove.
+#[test]
+fn an_accepted_cancel_ends_the_amend_census() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, confirm) = census_timers(&a, 1001.);
+    let cancel = cancel_old(&mut e, 1100.);
+    let mut seen = census_at(&mut e, 1251., census);
+    let accepted = reply(
+        &mut e,
+        2000.,
+        &cancel,
+        200,
+        r#"{"code":0,"data":{"orderID":"old","ordStatus":"Canceled","bizError":0}}"#,
+    );
+    assert!(done(&accepted).is_ok(), "{accepted:?}");
+    seen.extend(accepted);
+    seen.extend(census_at(&mut e, 3001., confirm));
+    let (reads, after) = drive(&mut e, unanswered(seen), 3001., &listed("67900"), 60_000.);
+    assert!(
+        reads.len() <= 1,
+        "nothing is owed after the cancel: {reads:?}"
+    );
+    assert!(!amend_unconfirmed(&after));
+    assert!(writes(&after).is_empty());
+    assert!(
+        e.store()
+            .order("old")
+            .is_none_or(|order| order.status == OrderStatus::Canceled)
+    );
+}

@@ -2450,7 +2450,7 @@ impl PhemexPerpetuals {
             burst.ids.clone()
         };
         // A fill, cancel or close already ended it: no price is left to prove.
-        ids.retain(|id| Self::amend_open(cx, id));
+        ids.retain(|id| !Self::amend_ended(cx, id));
         if ids.is_empty() {
             return true;
         }
@@ -2480,7 +2480,7 @@ impl PhemexPerpetuals {
         let Some(entry) = self.account.reconcile.get_mut(&read.symbol) else {
             return;
         };
-        entry.amended.retain(|(id, _)| Self::amend_open(cx, id));
+        entry.amended.retain(|(id, _)| !Self::amend_ended(cx, id));
         let owed = entry
             .amended
             .iter()
@@ -2498,7 +2498,8 @@ impl PhemexPerpetuals {
     }
     /// A census that went out after the acks moves each amended open row to its
     /// listed price. An unlisted one stays: absence here proves nothing (TEAL-212).
-    /// A read that skipped rows still owes the ones it did not list, unless the order
+    /// A read that skipped rows still owes the ones it did not list, and a listed
+    /// price a pending cancel or update kept off its row stays owed, unless the order
     /// has since ended.
     fn apply_amend_census(
         &mut self,
@@ -2507,11 +2508,13 @@ impl PhemexPerpetuals {
         listed: &HashMap<String, f64>,
         whole: bool,
     ) {
+        let mut applied = HashSet::new();
         for id in &read.amended {
             if let Some(price) = listed.get(id) {
                 cx.store.update_order(id, |order| {
                     if order.status == OrderStatus::Open {
                         order.price = *price;
+                        applied.insert(id.as_str());
                     }
                 });
             }
@@ -2519,18 +2522,22 @@ impl PhemexPerpetuals {
         if let Some(entry) = self.account.reconcile.get_mut(&read.symbol) {
             entry.amend_reasked = false;
             entry.amended.retain(|(id, owed)| {
-                Self::amend_open(cx, id)
-                    && (*owed > read.generation
-                        || !read.amended.contains(id)
-                        || !whole && !listed.contains_key(id))
+                let settled = if listed.contains_key(id) {
+                    applied.contains(id.as_str())
+                } else {
+                    whole
+                };
+                !Self::amend_ended(cx, id)
+                    && (*owed > read.generation || !read.amended.contains(id) || !settled)
             });
         }
     }
-    /// Whether an amended order is still open, so a census has a price to move.
-    fn amend_open(cx: &Cx<'_, Pending>, id: &str) -> bool {
+    /// Whether an amended order has ended (gone, Closed or Canceled), leaving no price
+    /// to prove. A Canceling or Updating row has not: a refused cancel reopens it.
+    fn amend_ended(cx: &Cx<'_, Pending>, id: &str) -> bool {
         cx.store
             .order(id)
-            .is_some_and(|order| order.status == OrderStatus::Open)
+            .is_none_or(|order| matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled))
     }
     /// Amended orders no census can read back: their shown price may be stale
     /// until a private frame reports them (TEAL-226).

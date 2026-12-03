@@ -9,5 +9,6 @@ The replace ack is `PendingReplace` (accepted, not applied), so it moves no row:
 unless a frame or snapshot outran the read; an outrun census asks once more. A census due while one is out
 still owes its orders, and a read that can't prove its price (foreign rows, the 20-row cut) reads again
 on a growing backoff, up to 4 such reads; after those, or on a symbol whose rows can't be read, the amend
-is reported unconfirmed. An order that has ended owes no census. An amended order the census does not
-list stays in view (TEAL-226 model).
+is reported unconfirmed. An order that has ended (gone, Closed or Canceled) owes no census; a pending
+cancel or update has not ended it, so a listed price it kept off the row is still owed. An amended order
+the census does not list stays in view (TEAL-226 model).
