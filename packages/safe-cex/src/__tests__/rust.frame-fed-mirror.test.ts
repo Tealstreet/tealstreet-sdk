@@ -1024,22 +1024,38 @@ describe('frame-fed main-thread mirror', () => {
     expect(cancels()).toEqual([]);
   });
 
-  // #4063 review: a refused delta that kept the orders still drops the page baseline, so
-  // later order deltas skip the page engine until a snapshot: its orders are not current.
-  it('holds a cancel from a refused delta until a snapshot restores the page baseline', async () => {
+  // #4063 review: a refused frame drops the page baseline, so later deltas skip the page
+  // engine until a snapshot. Once one carrying orders is skipped, its orders are stale.
+  it('holds a cancel once the page engine skipped an orders delta, until a snapshot', async () => {
     const fake = fakeEngine();
     exchange = mirrorWith(fake).exchange;
     await exchange.frameFedReady;
     exchange.ingestSourceFrame(consumerFrame({}), true);
     fake.refuseNext = true;
     exchange.ingestSourceFrame(consumerFrame({}), false);
-    exchange.ingestSourceFrame(consumerFrame({}), false);
+    exchange.ingestSourceFrame(consumerFrame({ orders: [] }), false);
     const cancels = () => fake.commands.filter(({ op }) => op.startsWith('cancelOrders'));
     const pending = exchange.cancelOrders([restingOrder]);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(cancels()).toEqual([]);
     exchange.ingestSourceFrame(consumerFrame({}), true);
     await pending;
+    expect(cancels()).toHaveLength(1);
+  });
+
+  // #4063 review: a source whose snapshots the page engine always refuses still gets its
+  // orders through; with no orders delta missed since, a cancel must not wait.
+  it('sends a cancel at once after a refused snapshot while no orders delta was skipped', async () => {
+    const fake = fakeEngine();
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    fake.refuseNext = true;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    exchange.ingestSourceFrame(consumerFrame({}), false);
+    const cancels = () => fake.commands.filter(({ op }) => op.startsWith('cancelOrders'));
+    void exchange.cancelOrders([restingOrder]).catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(cancels()).toHaveLength(1);
   });
 
