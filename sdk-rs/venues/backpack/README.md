@@ -71,7 +71,7 @@ from the links this client placed (the last 256). If neither knew it, the cancel
 reply decides: a linked `clientId` fails the command naming that entry's legs as
 "may still be open", and so does a reply that doesn't report `clientId` at all
 for an unfilled limit whose client ID the store never knew. A reply carrying
-`clientId` (`null` or a plain value), a fill, or a plain client ID in the store
+`clientId` (`null` or a valid uint32 outside the link namespace), a fill, or a plain client ID in the store
 rules a link out.
 
 Nothing is left open silently. Each of these ends the command naming the entry
