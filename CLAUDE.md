@@ -179,6 +179,10 @@ Hyperliquid pre-send `/info` admission diagnostics retain timeout/NotSent with t
 closed `info_admission` cause. The relay/post-handoff boundary is documented in
 `sdk-rs/README.md` under Browser request-failure diagnostics.
 
+Cancelling an unfilled Backpack limit bracket entry also cancels its linked TP/SL legs
+(TEAL-180), as on OKX; a partly filled entry keeps them. Link and failure rules:
+`sdk-rs/venues/backpack/README.md` "Entry-cancel TP/SL cascade".
+
 Bybit's closed later-page read diagnostics and owning-result completeness bridge
 are documented in `sdk-rs/venues/bybit/README.md` under Later-page history failure
 diagnostics. They add no pagination, retry or write authority.
