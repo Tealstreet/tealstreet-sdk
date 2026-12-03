@@ -193,10 +193,14 @@ A time more than five minutes ahead of the clock counts as untimed, so one skewe
 row cannot hold the order off for good. A resting frame stamped before that newest
 time moves no price or size. It only advances a larger fill and leaves
 `last_update` alone. A resting census row stamped before it keeps the stored rows
-but advances their fill the same way. Any of these stamped at that time but showing
-a different price or size is treated the same, and also asks for a census. A
-terminal frame, an untimed one, and a frame whose `amendResult` is `-1` (an
-accepted amend that then failed) always apply. The proof records a new order
+but advances their fill the same way. A frame stamped at that time but showing a
+different price, size or set of legs is treated the same, and also asks for a
+census. A census row at that time applies instead: the census went out after the
+write, so it is the later state and settles the tie, while a write after it went
+out keeps its newer version. A terminal frame, an untimed one (which also clears
+the recorded time, since nothing orders it), and a frame whose `amendResult` is
+`-1` (an accepted amend that then failed) always apply. Every census row's fill is
+advanced after the commit, so a kept or refused row never loses it. The proof records a new order
 version, so a census issued before it keeps the proven row.
 
 Trailing edits (cancel and re-place) and leg joins and deletions through

@@ -1066,3 +1066,29 @@ fn a_stale_census_rows_fill_survives_a_fresher_frame() {
     let kept = row(&e, "123");
     assert!((kept.filled - 0.02).abs() < 1e-12, "{kept:?}");
 }
+
+#[test]
+fn a_census_settles_an_update_in_the_same_venue_millisecond() {
+    let (mut e, private, _) = live();
+    frame(&mut e, private, &order("38000", "4", "0", 2_000, ""), 5.0);
+    // A later venue update in the same millisecond cannot be ordered: a census.
+    e.handle(
+        6.0,
+        Event::WsMessage {
+            socket: private,
+            text: &format!(
+                r#"{{"arg":{{"channel":"orders"}},"data":[{}]}}"#,
+                order("38100", "4", "0", 2_000, "")
+            ),
+        },
+    );
+    let census: Vec<Action> = prepared(&mut e, 6.0)
+        .into_iter()
+        .filter(|a| matches!(a, Action::Http(r) if r.url.contains("orders-pending")))
+        .collect();
+    assert!(!census.is_empty());
+    assert_eq!(row(&e, "123").price, 38000.0);
+    // `answer` follows every read the census leads to, so a re-read loop never ends.
+    answer(&mut e, census, &order("38100", "4", "0", 2_000, ""), 7.0);
+    assert_eq!(row(&e, "123").price, 38100.0);
+}

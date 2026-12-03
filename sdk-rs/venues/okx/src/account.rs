@@ -1463,24 +1463,16 @@ impl Okx {
                         })
                         .cloned(),
                 );
-                // A resting row stamped before a write its order already took, or at
-                // that write's time showing something else, keeps the stored rows and
-                // only advances their fill; a conflicting tie is read again (TEAL-226).
+                // A resting row stamped before a write its order already took keeps the
+                // stored rows and only advances their fill (TEAL-226). One at that write's
+                // time applies: the census went out after the write, so it is the later
+                // state and settles the tie (Codex on #4026). A write after the census
+                // went out is kept by its newer version above.
                 let native = crate::trading::native_id;
-                let mut tie = false;
                 let stale: HashSet<&str> = times
                     .iter()
                     .filter(|(id, at)| {
-                        let (Some(at), Some(newest)) = (*at, self.account.newest_write(id))
-                        else {
-                            return false;
-                        };
-                        let shown: Vec<Order> =
-                            rows.iter().filter(|o| native(&o.id) == id).cloned().collect();
-                        let conflict = at == newest
-                            && crate::amend_read_back::conflicts(cx.store, &shown);
-                        tie |= conflict;
-                        at < newest || conflict
+                        matches!((*at, self.account.newest_write(id)), (Some(at), Some(newest)) if at < newest)
                     })
                     .map(|(id, _)| id.as_str())
                     .collect();
@@ -1563,9 +1555,6 @@ impl Okx {
                     }
                 }
                 self.advance_fill(cx, &census_fills);
-                if tie {
-                    self.census(cx);
-                }
                 unproven.extend(refused.iter().cloned());
                 cx.orders_reconciled_except(&unproven, epoch);
                 for (id, observed) in algos {
