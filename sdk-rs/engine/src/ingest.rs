@@ -248,6 +248,7 @@ pub fn apply(
     // A snapshot has already reset the account, so one failing section must not cost
     // the others, ORDERS above all: the first error still refuses the frame (TEAL-290).
     let mut first_error = None;
+    let mut failed = Vec::new();
     for section in &frame.sections {
         let result = (|| -> Result<(), IngestError> {
             match section.kind {
@@ -321,9 +322,16 @@ pub fn apply(
         })();
         if let Err(error) = result {
             first_error.get_or_insert(error);
+            failed.push(section.kind);
         }
     }
     if let Some(error) = first_error {
+        // A STATUS past the failure may have called the failed table loaded.
+        store.set_loaded(|bits| {
+            bits.orders &= !failed.contains(&section::ORDERS);
+            bits.positions &= !failed.contains(&section::POSITIONS);
+            bits.balance &= !failed.contains(&section::BALANCE);
+        });
         return Err(error);
     }
     Ok(applied)
