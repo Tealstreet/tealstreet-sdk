@@ -133,6 +133,8 @@ pub struct Account {
     pub(crate) client_orders: HashMap<String, String>,
     /// Placed orders the stream has not yet named: their client index can cancel them.
     pub(crate) unnamed_placements: HashMap<String, Order>,
+    /// Client indexes this session placed: a kept row under one is that placement's copy.
+    pub(crate) placed_clients: HashSet<String>,
     pub(crate) connection: Connection,
     started: bool,
     revision: u64,
@@ -819,6 +821,7 @@ impl Lighter {
         if self.account.client_orders.len() >= 1_000 {
             self.account.client_orders.clear();
             self.account.unnamed_placements.clear();
+            self.account.placed_clients.clear();
         }
         if client != native {
             self.account.unnamed_placements.remove(client);

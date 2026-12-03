@@ -395,7 +395,7 @@ impl Lighter {
 
     /// The order index a cancel id names: a current row, then a placement's client
     /// mapping, then a kept copy. A UI cancel's pin is the native order itself; a client
-    /// mapping and a different kept order both claiming the id is refused, not guessed.
+    /// mapping and a provably different kept order both claiming the id is refused.
     fn cancel_index(
         &self,
         store: &safe_cex_engine::Store,
@@ -409,8 +409,12 @@ impl Lighter {
         {
             return Ok(id);
         }
+        // A kept copy of our own placement row is the order its client mapping names.
+        let other_lost = store.lost_order(&id).is_some_and(|lost| {
+            lost.client_order_id.is_some() || !self.account.placed_clients.contains(&id)
+        });
         match self.account.client_orders.get(&id) {
-            Some(native) if *native != id && store.lost_order(&id).is_some() => Err(format!(
+            Some(native) if *native != id && other_lost => Err(format!(
                 "Lighter order {id} names both a placement and another order, so it wasn’t cancelled. Check Open Orders."
             )),
             Some(native) => Ok(native.clone()),
@@ -1869,6 +1873,7 @@ impl Lighter {
                             // heal snapshot can drop this row first.
                             let placed = p.order.id.clone();
                             self.note_client_order(&placed, &placed);
+                            self.account.placed_clients.insert(placed.clone());
                             self.account
                                 .unnamed_placements
                                 .insert(placed, p.order.clone());

@@ -121,8 +121,10 @@ and keeps the sequence.
 A cancel id is a native order index or the client index a placement returned. It
 resolves to a current row first, then a client index's native mapping, then a lost
 copy kept after a snapshot dropped the row. A frame-fed UI cancel's pinned row names
-its native order. When a client mapping and a different lost order both claim the
-id, the cancel is refused NotSent instead of guessing which order to sign.
+its native order. A lost copy of our own placement row (no venue client index, under a
+client index this session placed) is that placement, so the id still signs its native
+order. Only when a client mapping and a provably different lost order both claim the
+id is the cancel refused NotSent instead of guessing which order to sign.
 
 ## Stop-entry brackets (AGT-115)
 
