@@ -20,7 +20,10 @@ fn stop() -> String {
 }
 
 fn list(rows: &[&str]) -> String {
-    format!("{{\"code\":0,\"result\":{{\"data\":[{}]}}}}", rows.join(","))
+    format!(
+        "{{\"code\":0,\"result\":{{\"data\":[{}]}}}}",
+        rows.join(",")
+    )
 }
 
 /// A loaded engine listing the BTCUSD-PERP limit and the advanced stop.
