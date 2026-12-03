@@ -695,8 +695,31 @@ impl Flow {
         validation.map_err(|mut error| {
             error.protection = Some(safe_cex_engine::error::Protection::Unprotected);
             error.presents = true;
-            error.message = format!("{}: the reference, order, or protected position changed after cancellation; re-place protection on Bybit", safe_cex_engine::error::stop_gone_text(&self.guard.symbol, self.guard.side, self.guard.original.kind, false));
+            error.message = if self.guard.position_open(store) {
+                format!("{}: the reference, order, or protected position changed after cancellation; re-place protection on Bybit", safe_cex_engine::error::stop_gone_text(&self.guard.symbol, self.guard.side, self.guard.original.kind, false))
+            } else {
+                // ETD: with no position left, "has no stop" misreads what happened.
+                self.position_closed_text()
+            };
             error
         })
+    }
+
+    fn position_closed_text(&self) -> String {
+        let order = &self.guard.original;
+        let position = if order.side == super::OrderSide::Sell {
+            "long"
+        } else {
+            "short"
+        };
+        let what = if order.kind == OrderType::TakeProfit {
+            "take profit"
+        } else {
+            "stop"
+        };
+        format!(
+            "Your {} {position} position appears closed: its {what} was cancelled and no replacement was placed. Check your positions on Bybit.",
+            order.symbol
+        )
     }
 }
