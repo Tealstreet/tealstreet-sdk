@@ -363,6 +363,34 @@ admission reservation is acquired before interruption-header authentication and
 before HTTP 101, then held until `Session` owns the socket count, without a gap.
 No job is stopped, parked, canceled or replayed by this route.
 
+### Live Activity position read (TEAL-268)
+
+`POST /proof/live-activity/position {userId,exchange,accountName,symbol}` serves
+the router's Live Activity read (NX TEAL-267) behind the same fail-closed Access
+verifier and request limits as every `/proof/*` route. It answers
+`{status:"open",position:{side,size,entryPrice?,unrealizedPnl?}}`
+or `{status:"unavailable"}`, never `flat`, with `Cache-Control: no-store`, and
+logs nothing about the user or position.
+
+**It is a pure read.** It never admits a client, holds or parks an account,
+touches the DELEGATED 48 h retention clock, or starts, revives or restores
+anything: it finds an existing account with `Registry::delegated_by_label` and
+reads its store through the engine handle, with a one-second deadline.
+
+**`open` is answered only for a DELEGATED account this box holds**, under that
+exact user, venue and label, whose markets and positions have loaded, when a
+non-zero net leg exists for the symbol. The label is resolved again in the
+account's engine turn, at the same moment as the store read, so a label that
+moved to another account while the read queued, and back, never answers for it.
+A label naming two accounts of any signing mode is ambiguous, so a COSIGNED twin
+never yields its DELEGATED namesake's position. Everything else is
+`unavailable`, including no open leg: `loaded.positions` does not prove every
+venue row was kept (a rejected or dropped row leaves it set, TEAL-294), so the
+route never infers `flat`, and a card with no position shows price only. A row
+that cannot prove its size (non-finite contracts, or zero contracts with
+notional left) is `unavailable` too. Account names are counted
+in characters (at most 128), as the router and news-gateway count them.
+
 Both timestamps are Unix wall-clock milliseconds, captured once with
 `expiresAt = checkedAt + TEALSTREET_IDLE_RELEASE_TTL_MS`. A repeat of the same
 `(userId,requestId)` while the idle latch lives returns the exact original proof,
