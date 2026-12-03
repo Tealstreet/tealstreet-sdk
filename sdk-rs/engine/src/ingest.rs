@@ -226,21 +226,37 @@ impl ReadCovers {
     }
 }
 
-/// Apply one parsed frame. `snapshot` resets the account sections first.
+/// A snapshot that could not be applied says nothing about any row, but the rows it would
+/// have replaced are no longer current: unload them, keeping rows and kept lost-order copies
+/// (a reset would push those copies out of their bounded cache).
+pub fn unload_account(store: &mut Store) {
+    store.set_loaded(|bits| {
+        bits.orders = false;
+        bits.positions = false;
+        bits.balance = false;
+    });
+}
+
+/// Apply one parsed frame. `snapshot` resets the account sections, once MARKETS is read.
 pub fn apply(
     store: &mut Store,
     state: &mut IngestState,
     frame: &Frame<'_>,
     snapshot: bool,
 ) -> Result<Applied, IngestError> {
+    // MARKETS first: every other section indexes the source's table.
+    for section in frame.sections.iter().filter(|s| s.kind == section::MARKETS) {
+        if let Err(error) = markets(state, frame, section) {
+            if snapshot {
+                unload_account(store);
+            }
+            return Err(error);
+        }
+    }
     if snapshot {
         store.reset_account();
     }
     let mut applied = Applied::default();
-    // MARKETS first: every other section indexes the source's table.
-    for section in frame.sections.iter().filter(|s| s.kind == section::MARKETS) {
-        markets(state, frame, section)?;
-    }
     #[cfg(any(test, feature = "source-leverage"))]
     if state.leverage_pending {
         apply_leverage(store, state);

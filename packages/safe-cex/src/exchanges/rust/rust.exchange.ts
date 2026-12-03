@@ -1456,18 +1456,13 @@ export class RustEngineExchange extends BaseExchange {
   /** Applies one source frame to the page write engine; false when it refuses it. */
   private feedPageEngine(host: EngineHostType, frame: ArrayBuffer, snapshot: boolean): boolean {
     this.noteSourceClock(host, frame);
-    // Even a refused snapshot replaces the engine's orders, or revokes their loaded bit.
-    if (snapshot && this.pageOrdersStale) {
-      this.pageOrdersStale = false;
-      for (const wake of this.startupWaiters) wake();
-    }
+    let accepted: boolean;
     try {
       host.applyFrame(frame, snapshot);
       host.flush();
-      this.pageBaseline = true;
-      return true;
+      this.pageBaseline = accepted = true;
     } catch (error) {
-      this.pageBaseline = false;
+      this.pageBaseline = accepted = false;
       diagnosticConsole.error(`${this.name} source frame refused`, error);
       // Publish the loaded bits the refused frame left before the next write is admitted.
       try {
@@ -1475,8 +1470,14 @@ export class RustEngineExchange extends BaseExchange {
       } catch (flushError) {
         diagnosticConsole.error(`${this.name} flush after a refused source frame failed`, flushError);
       }
-      return false;
     }
+    // Even a refused snapshot replaces the engine's orders or unloads them; release held
+    // writes only now, once its loaded bits have reached the page.
+    if (snapshot && this.pageOrdersStale) {
+      this.pageOrdersStale = false;
+      for (const wake of this.startupWaiters) wake();
+    }
+    return accepted;
   }
 
   // The worker's recovery snapshot is a source snapshot too: a page engine that lost its
