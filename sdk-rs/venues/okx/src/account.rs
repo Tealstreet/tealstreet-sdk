@@ -1779,7 +1779,14 @@ impl Okx {
         self.startup.succeeded(cx, crate::DiscoveryRead::Markets);
         self.startup.succeeded(cx, crate::DiscoveryRead::Tickers);
         self.account.fresh_positions.failed(cx, 0, u32::MAX, &error);
-        if let Some(timer) = self.account.retry.take() {
+        for timer in [
+            self.account.retry.take(),
+            self.account.amend_census.take(),
+            self.account.amend_confirm.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             cx.clear_timer(timer);
         }
         for channel in [PRIVATE, crate::BUSINESS] {
