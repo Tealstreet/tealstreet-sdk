@@ -245,74 +245,86 @@ pub fn apply(
     if state.leverage_pending {
         apply_leverage(store, state);
     }
+    // A snapshot has already reset the account, so one failing section must not cost
+    // the others, ORDERS above all: the first error still refuses the frame (TEAL-290).
+    let mut first_error = None;
     for section in &frame.sections {
-        match section.kind {
-            section::MARKETS => {}
-            section::TICKERS => tickers(store, &mut *state, frame, section)?,
-            section::TICKER_DELTAS => ticker_deltas(store, state, frame, section)?,
-            section::TICKER_OBSERVATIONS => {
-                if section.revision != 0 || !section.payload.len().is_multiple_of(32) {
-                    return Err(IngestError("invalid ticker observation section"));
-                }
-                // Validate the whole observation batch before changing any reference.
-                for apply in [false, true] {
-                    let mut cursor = Cursor::new(section.payload);
-                    while cursor.at < section.payload.len() {
-                        let row = cursor.f64()?;
-                        let times = [cursor.f64()?, cursor.f64()?, cursor.f64()?];
-                        if row.fract() != 0.
-                            || !(0.0..state.source_tickers.len() as f64).contains(&row)
-                            || times
-                                .iter()
-                                .any(|v| !(v.is_finite() && *v >= 0. || *v == f64::NEG_INFINITY))
-                        {
-                            return Err(IngestError("invalid ticker observation"));
-                        }
-                        if store
-                            .tickers()
-                            .get(row as usize)
-                            .map(|ticker| &ticker.symbol)
-                            != state.source_tickers.get(row as usize)
-                        {
-                            return Err(IngestError("ticker observation identity mismatch"));
-                        }
-                        if apply {
-                            store.import_observation_times(row as u32, times);
+        let result = (|| -> Result<(), IngestError> {
+            match section.kind {
+                section::MARKETS => {}
+                section::TICKERS => tickers(store, &mut *state, frame, section)?,
+                section::TICKER_DELTAS => ticker_deltas(store, state, frame, section)?,
+                section::TICKER_OBSERVATIONS => {
+                    if section.revision != 0 || !section.payload.len().is_multiple_of(32) {
+                        return Err(IngestError("invalid ticker observation section"));
+                    }
+                    // Validate the whole observation batch before changing any reference.
+                    for apply in [false, true] {
+                        let mut cursor = Cursor::new(section.payload);
+                        while cursor.at < section.payload.len() {
+                            let row = cursor.f64()?;
+                            let times = [cursor.f64()?, cursor.f64()?, cursor.f64()?];
+                            if row.fract() != 0.
+                                || !(0.0..state.source_tickers.len() as f64).contains(&row)
+                                || times.iter().any(|v| {
+                                    !(v.is_finite() && *v >= 0. || *v == f64::NEG_INFINITY)
+                                })
+                            {
+                                return Err(IngestError("invalid ticker observation"));
+                            }
+                            if store
+                                .tickers()
+                                .get(row as usize)
+                                .map(|ticker| &ticker.symbol)
+                                != state.source_tickers.get(row as usize)
+                            {
+                                return Err(IngestError("ticker observation identity mismatch"));
+                            }
+                            if apply {
+                                store.import_observation_times(row as u32, times);
+                            }
                         }
                     }
                 }
+                section::ORDERS => {
+                    orders(store, state, frame, section)?;
+                    applied.orders = true;
+                }
+                section::POSITIONS => {
+                    positions(store, state, frame, section)?;
+                    applied.positions = true;
+                }
+                section::BALANCE => balance(store, state, frame, section)?,
+                section::SETTINGS => {
+                    settings(store, state, frame, section)?;
+                    applied.settings = true;
+                }
+                section::STATUS => {
+                    status(store, state, frame, section)?;
+                    applied.status = true;
+                }
+                section::VENUE_STATE => {
+                    applied.venue_state = Some(venue_state(section)?.to_vec());
+                }
+                section::CAPABILITIES => {
+                    applied.read_covers = Cursor::new(section.payload)
+                        .u32()
+                        .ok()
+                        .map(|flags| flags & 1 << crate::Capabilities::ORDER_READ_COVERS_BIT != 0);
+                }
+                section::ORDERS_READ => applied.orders_read = orders_read(frame, section),
+                // Books, candles, fills and the rest are the data source's display
+                // data: the UI takes them from the source, a writer never reads them.
+                _ => {}
             }
-            section::ORDERS => {
-                orders(store, state, frame, section)?;
-                applied.orders = true;
-            }
-            section::POSITIONS => {
-                positions(store, state, frame, section)?;
-                applied.positions = true;
-            }
-            section::BALANCE => balance(store, state, frame, section)?,
-            section::SETTINGS => {
-                settings(store, state, frame, section)?;
-                applied.settings = true;
-            }
-            section::STATUS => {
-                status(store, state, frame, section)?;
-                applied.status = true;
-            }
-            section::VENUE_STATE => {
-                applied.venue_state = Some(venue_state(section)?.to_vec());
-            }
-            section::CAPABILITIES => {
-                applied.read_covers = Cursor::new(section.payload)
-                    .u32()
-                    .ok()
-                    .map(|flags| flags & 1 << crate::Capabilities::ORDER_READ_COVERS_BIT != 0);
-            }
-            section::ORDERS_READ => applied.orders_read = orders_read(frame, section),
-            // Books, candles, fills and the rest are the data source's display
-            // data: the UI takes them from the source, a writer never reads them.
-            _ => {}
+            Ok(())
+        })();
+        if let Err(error) = result {
+            first_error.get_or_insert(error);
         }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
     }
     Ok(applied)
 }

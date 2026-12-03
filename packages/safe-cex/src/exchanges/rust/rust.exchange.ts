@@ -519,6 +519,13 @@ const STARTUP_WRITE_WAIT_MS = 30_000;
 const STARTUP_READ_WAIT_MS = 30_000;
 /** Static texts: web Sentry grouping keys on them, one issue per venue (TEALSTREET-NEXT-EGH). */
 export const PAGE_MARKETS_LOADING = 'Not sent: market details are still loading. Try again in a moment.';
+/**
+ * How long a page cancel or amend waits for the page engine to take its source's orders
+ * before sending anyway, for the engine to answer (TEAL-290).
+ */
+export const PAGE_ORDERS_WAIT_MS = 10_000;
+/** Page writes that find their target in the page engine's orders. */
+const PAGE_ORDER_WRITES: ReadonlySet<string> = new Set(['updateOrder', 'cancelOrders', 'cancelSymbolOrders']);
 export const PAGE_MARKETS_MISSING =
   "Market details did not load, so orders can't be sent. Reconnect the account to try again.";
 /** After a write is refused for them, how long page markets may still arrive before that is an error. */
@@ -813,6 +820,8 @@ export class RustEngineExchange extends BaseExchange {
   readonly frameFedReady: Promise<boolean>;
   private frameFed = false;
   private pageMarketsLoaded = false;
+  /** Whether the page engine holds its source's orders, once its own frames have said. */
+  private pageOrdersLoaded?: boolean;
   /** When a write was first refused for missing page markets; cleared once they arrive. */
   private pageMarketsLateSince?: number;
   private frameFedSettled = false;
@@ -1428,18 +1437,7 @@ export class RustEngineExchange extends BaseExchange {
     }
     // The page write engine reads only account sections, so a display rejection
     // (books, candles, fills) must not starve the orders its cancels need (TEAL-290).
-    if (page) {
-      this.noteSourceClock(host, frame);
-      try {
-        host.applyFrame(frame, snapshot);
-        host.flush();
-        this.pageBaseline = true;
-      } catch (error) {
-        this.pageBaseline = false;
-        rejected = true;
-        diagnosticConsole.error(`${this.name} source frame refused`, error);
-      }
-    }
+    if (page && !this.feedPageEngine(host, frame, snapshot)) rejected = true;
     // A delta a live page engine skipped for want of a baseline is not accepted: NX would
     // take it as proven and stop re-asking for the snapshot the page engine still needs.
     const pageStarved = host !== undefined && !page;
@@ -1448,6 +1446,30 @@ export class RustEngineExchange extends BaseExchange {
     if (this.sourceOrdersAwaited !== undefined && sourceFrameHasOrders(frame)) this.settleSourceOrders();
     return true;
   };
+
+  /** Applies one source frame to the page write engine; false when it refuses it. */
+  private feedPageEngine(host: EngineHostType, frame: ArrayBuffer, snapshot: boolean): boolean {
+    this.noteSourceClock(host, frame);
+    try {
+      host.applyFrame(frame, snapshot);
+      host.flush();
+      this.pageBaseline = true;
+      return true;
+    } catch (error) {
+      this.pageBaseline = false;
+      diagnosticConsole.error(`${this.name} source frame refused`, error);
+      return false;
+    }
+  }
+
+  // The worker's recovery snapshot is a source snapshot too: a page engine that lost its
+  // baseline takes it rather than waiting out the host's backoff (TEAL-290).
+  protected override applyWorkerRecoverySnapshot(buffer: ArrayBuffer): void {
+    super.applyWorkerRecoverySnapshot(buffer);
+    const host = this.frameFed && !this.engineFailure ? this.host : undefined;
+    if (!this.isWorkerMirror || this.isDisposed || !host) return;
+    if (!this.feedPageEngine(host, buffer, true)) this.emitter.emit('frameFed:needsSnapshot');
+  }
 
   /**
    * A frame-fed engine confirmed a settings write: its data source re-reads the
@@ -2265,6 +2287,7 @@ export class RustEngineExchange extends BaseExchange {
         throw this.pageWriterUnavailable(method);
       }
       await this.untilPageMarkets();
+      if (PAGE_ORDER_WRITES.has(method)) await this.untilPageOrders();
       admitted?.(method, args);
       if (this.isDisposed) throw this.workerOwnerChanged(method, args);
       if (this.isDelegatedMirror) throw this.pageWriterUnavailable(method);
@@ -2297,6 +2320,28 @@ export class RustEngineExchange extends BaseExchange {
         this.watchLatePageMarkets();
         finish(new ExchangeError(message, { message, kind: 'timeout', outcome: 'notSent' }));
       }, this.startupWriteWaitMs);
+      this.startupWaiters.add(wake);
+      wake();
+    });
+
+  /**
+   * A page engine that has not yet taken its source's orders would refuse a cancel of a row
+   * the UI shows. Waits, bounded, for them; then the write goes to the engine regardless.
+   */
+  private untilPageOrders = (): Promise<void> =>
+    new Promise((resolve, reject) => {
+      const finish = (error?: Error) => {
+        clearTimeout(timeout);
+        this.startupWaiters.delete(wake);
+        if (error) reject(error);
+        else resolve();
+      };
+      const wake = () => {
+        const failure = this.engineFailure ?? this.startupFailure;
+        if (failure || this.isDisposed) finish(failure ?? new Error('Exchange disposed during page order load'));
+        else if (this.pageOrdersLoaded !== false) finish();
+      };
+      const timeout = setTimeout(() => finish(), Math.min(PAGE_ORDERS_WAIT_MS, this.startupWriteWaitMs));
       this.startupWaiters.add(wake);
       wake();
     });
@@ -2669,7 +2714,10 @@ export class RustEngineExchange extends BaseExchange {
     // A page write engine never republishes account state over its source's frames.
     if (this.isWorkerMirror) {
       const loaded = new Frame(buffer).status()?.loaded;
-      if (loaded !== undefined) this.pageMarketsLoaded = (loaded & LOADED_FLAG.MARKETS) !== 0;
+      if (loaded !== undefined) {
+        this.pageMarketsLoaded = (loaded & LOADED_FLAG.MARKETS) !== 0;
+        this.pageOrdersLoaded = (loaded & LOADED_FLAG.ORDERS) !== 0;
+      }
       for (const wake of this.startupWaiters) wake();
       return;
     }

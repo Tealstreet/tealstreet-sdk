@@ -944,7 +944,9 @@ A write refused for the page engine's own MARKETS uses the static
 first such refusal opens a watch: markets arriving later log one Info line and
 the next write sends normally; the refused write is never resent. Markets still
 missing `PAGE_MARKETS_GIVE_UP_MS` (2 min) after that refusal report once as
-`PAGE_MARKETS_MISSING`, an error. Keep both texts static. The host feeds it
+`PAGE_MARKETS_MISSING`, an error. Keep both texts static. A cancel or amend
+also waits up to `PAGE_ORDERS_WAIT_MS` (10 s) while the page engine's own frames
+say its orders are unloaded, then sends anyway (TEAL-290). The host feeds it
 the data source's SCXF frames with `ingestSourceFrame(bytes, snapshot)` (a
 delta before the first snapshot is dropped, so it asks the source for one) and
 the engine's own frames fill the UI store. Books, candles and fills still come
