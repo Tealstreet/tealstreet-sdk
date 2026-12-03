@@ -1430,6 +1430,9 @@ export class RustEngineExchange extends BaseExchange {
     const host = this.frameFed && !this.engineFailure ? this.host : undefined;
     const display = snapshot || this.sourceBaseline;
     const page = host !== undefined && (snapshot || this.pageBaseline);
+    // A live page engine that skips an orders frame, whether or not the UI takes it, is stale.
+    const pageStarved = host !== undefined && !page;
+    if (pageStarved && !this.pageOrdersStale && sourceFrameHasOrders(frame)) this.pageOrdersStale = true;
     if (!display && !page) return false;
     let rejected = false;
     // The source owns every account section, including algos and derived rows.
@@ -1448,8 +1451,6 @@ export class RustEngineExchange extends BaseExchange {
     if (page && !this.feedPageEngine(host, frame, snapshot)) rejected = true;
     // A delta a live page engine skipped for want of a baseline is not accepted: NX would
     // take it as proven and stop re-asking for the snapshot the page engine still needs.
-    const pageStarved = host !== undefined && !page;
-    if (pageStarved && !this.pageOrdersStale && sourceFrameHasOrders(frame)) this.pageOrdersStale = true;
     if (rejected || pageStarved) this.emitter.emit('frameFed:needsSnapshot');
     if (rejected || pageStarved || !display) return false;
     if (this.sourceOrdersAwaited !== undefined && sourceFrameHasOrders(frame)) this.settleSourceOrders();
