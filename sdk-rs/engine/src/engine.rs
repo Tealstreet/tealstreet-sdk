@@ -12891,6 +12891,10 @@ mod cold_path_tests;
 #[path = "read_cover_lift_tests.rs"]
 mod read_cover_lift_tests;
 
+#[cfg(test)]
+#[path = "refused_frame_hold_tests.rs"]
+mod refused_frame_hold_tests;
+
 #[cfg(all(test, feature = "order-locks"))]
 #[path = "orders_refresh_tests.rs"]
 mod orders_refresh_tests;
