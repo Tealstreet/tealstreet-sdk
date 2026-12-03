@@ -71,10 +71,9 @@ impl Trace {
             .iter()
             .filter(|event| {
                 event.code == "order.outcome_unknown"
-                    && event
-                        .fields
-                        .iter()
-                        .any(|(key, value)| *key == "commandId" && *value == command.into())
+                    && event.fields.iter().any(|(key, value)| {
+                        *key == "command" && value.as_str() == Some(&format!("command.{command}"))
+                    })
             })
             .count()
     }
@@ -289,6 +288,26 @@ fn one_refused_row_fails_only_its_own_command() {
     assert_eq!(elements[0]["status"], "notSent");
     assert_eq!(elements[0]["error"]["outcome"], "rejected");
     assert_eq!(trace.unknown_events(FIRST + 2), 0);
+}
+
+// TEAL-209: a post-only refusal keeps its words and its POST_ONLY_REFUSED ending
+// on its own command, and its siblings are placed.
+#[test]
+fn a_post_only_refusal_in_a_shared_action_ends_with_the_post_only_reason() {
+    const ROW: &str = "Post only order would have immediately matched, bbo was 51.0@52.0. asset=0";
+    let expected = format!("{ROW}: {}", safe_cex_engine::error::POST_ONLY_REFUSED);
+    let trace = burst(taps(3), |index, action| {
+        if index == 0 {
+            return rest_all(index, action);
+        }
+        statuses(vec![json!({"error": ROW}), json!({"resting":{"oid":202}})])
+    });
+    assert_eq!(trace.sizes(), [1, 2]);
+    let error = trace.failed(FIRST + 1);
+    assert_eq!(error["message"], expected, "{error}");
+    assert_eq!(error["outcome"], "rejected", "{error}");
+    assert_eq!(error["elements"][0]["error"]["message"], expected);
+    assert_eq!(trace.done(FIRST + 2), ["202"]);
 }
 
 #[test]
