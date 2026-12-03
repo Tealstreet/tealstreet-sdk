@@ -2643,6 +2643,8 @@ impl PhemexPerpetuals {
     /// has since ended. A listed row older than the order's last frame moves nothing:
     /// that frame, as on the frame path, already proved the price. A versioned row moves
     /// its fill quantities with its price, since its version then fences older frames.
+    /// Writing a row proves nothing: a listed amend settles only once its row shows the
+    /// accepted price, so a lagging census leaves it owed to the capped re-reads.
     fn apply_amend_census(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -2650,7 +2652,6 @@ impl PhemexPerpetuals {
         listed: &HashMap<String, (Order, u64)>,
         whole: bool,
     ) {
-        let mut applied = HashSet::new();
         for id in &read.amended {
             if let Some((row, version)) = listed.get(id) {
                 if *version > 0
@@ -2660,7 +2661,6 @@ impl PhemexPerpetuals {
                         .get(id)
                         .is_some_and(|last| version < last)
                 {
-                    applied.insert(id.as_str());
                     continue;
                 }
                 let mut moved = false;
@@ -2678,19 +2678,20 @@ impl PhemexPerpetuals {
                 });
                 // The moved row now holds this version, so an older frame fails the frame
                 // path's version check instead of putting its price back.
-                if moved {
-                    applied.insert(id.as_str());
-                    if *version > 0 {
-                        self.account.order_versions.insert(id.clone(), *version);
-                    }
+                if moved && *version > 0 {
+                    self.account.order_versions.insert(id.clone(), *version);
                 }
             }
         }
+        let shown: HashSet<&str> = (read.amended.iter())
+            .filter(|id| listed.contains_key(*id) && self.amend_shown(cx, id))
+            .map(String::as_str)
+            .collect();
         if let Some(entry) = self.account.reconcile.get_mut(&read.symbol) {
             entry.amend_reasked = false;
             entry.amended.retain(|(id, owed)| {
                 let settled = if listed.contains_key(id) {
-                    applied.contains(id.as_str())
+                    shown.contains(id.as_str())
                 } else {
                     whole
                 };
@@ -2698,6 +2699,14 @@ impl PhemexPerpetuals {
                     && (*owed > read.generation || !read.amended.contains(id) || !settled)
             });
         }
+    }
+    /// Whether the stored row shows the amend's accepted price. A retired amend owes none.
+    fn amend_shown(&self, cx: &Cx<'_, Pending>, id: &str) -> bool {
+        self.account.amend_accepted.get(id).is_none_or(|accepted| {
+            cx.store
+                .order(id)
+                .is_some_and(|order| order.price == accepted.price)
+        })
     }
     /// Whether an amended order has ended (gone, Closed or Canceled), leaving no price
     /// to prove. A Canceling or Updating row has not: a refused cancel reopens it.

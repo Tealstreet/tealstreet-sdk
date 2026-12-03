@@ -310,9 +310,11 @@ fn the_confirming_census_moves_a_row_the_first_found_unchanged() {
     let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
     reply(&mut e, 1300., &read[0], 200, &listed("69000"));
     assert_eq!(e.store().order("old").unwrap().price, 69000.);
-    let read = open_order_reads(&at(&mut e, 3001., Event::TimerFired { timer: confirm }));
+    // The lagging row left the amend owed, so its re-read's backoff may hold this one.
+    let seen = at(&mut e, 3001., Event::TimerFired { timer: confirm });
+    let (read, _) = next_read(&mut e, seen);
     assert_eq!(read.len(), 1);
-    reply(&mut e, 3050., &read[0], 200, &listed("67900"));
+    reply(&mut e, 4000., &read[0], 200, &listed("67900"));
     assert_eq!(e.store().order("old").unwrap().price, 67900.);
 }
 
@@ -624,14 +626,15 @@ fn a_census_with_foreign_rows_still_owes_the_amended_order() {
     let (census, confirm) = census_timers(&a, 1001.);
     let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
     reply(&mut e, 1300., &read[0], 200, &listed("69000"));
-    let read = open_order_reads(&at(&mut e, 3001., Event::TimerFired { timer: confirm }));
+    let seen = at(&mut e, 3001., Event::TimerFired { timer: confirm });
+    let (read, _) = next_read(&mut e, seen);
     let foreign = rows(vec![json!({
         "orderID":"eth","clOrdID":"eth","symbol":"ETHUSDT","side":"Buy","posSide":"Merged",
         "orderType":"Limit","ordStatus":"New","orderQtyRq":"1","cumQtyRq":"0",
         "leavesQtyRq":"1","priceRp":"3000","timeInForce":"GoodTillCancel",
         "transactTimeNs":1_950_000_100_u64
     })]);
-    let a = reply(&mut e, 3050., &read[0], 200, &foreign);
+    let a = reply(&mut e, 4000., &read[0], 200, &foreign);
     assert_eq!(e.store().order("old").unwrap().price, 69000.);
     let (again, _) = next_read(&mut e, a);
     assert_eq!(again.len(), 1, "the amended order is still owed a read");
@@ -1261,4 +1264,68 @@ fn an_amend_whose_censuses_keep_being_outrun_retires_at_its_deadline() {
         "an outrun read moves nothing"
     );
     assert_amend_retired(&mut e, &reads, &seen);
+}
+
+/// Review on #4042 at 3c2bba5c: a census listing a lagging price writes the row but
+/// does not prove the accepted one. With both censuses lagging, a resize at 3100 ms
+/// still waits instead of re-placing the order at the old price.
+#[test]
+fn a_resize_waits_while_both_censuses_list_the_old_price() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (reads, _) = drive(&mut e, a, 1001., &listed("69000"), 3099.);
+    assert!(!reads.is_empty(), "the census lagged: {reads:?}");
+    assert_open_at(&e, 69000.);
+    let early = resize(&mut e, 3100.);
+    assert!(writes(&early).is_empty(), "{early:?}");
+    assert!(
+        failure(&early).message.contains("still confirming"),
+        "{early:?}"
+    );
+}
+
+/// Review on #4042 at 3c2bba5c: when no census ever shows the accepted price, the
+/// amend is read a bounded number of times and reported unconfirmed exactly once.
+#[test]
+fn an_amend_every_census_lists_at_the_old_price_is_reported_unconfirmed() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (reads, seen) = drive(&mut e, a, 1001., &listed("69000"), 600_000.);
+    assert_open_at(&e, 69000.);
+    assert_amend_retired(&mut e, &reads, &seen);
+}
+
+/// Control for the above: a later census that shows the accepted price settles the
+/// amend. The resize proceeds at that price and nothing is reported.
+#[test]
+fn a_census_showing_the_accepted_price_after_a_lagging_one_settles_it() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let mut answered = 0;
+    let (reads, seen) = drive_answering(&mut e, a, 1001., 600_000., |e, now, read| {
+        answered += 1;
+        let price = if answered == 1 { "69000" } else { "67900" };
+        reply(e, now, read, 200, &listed(price))
+    });
+    assert_eq!(reads.len(), 2, "the second census settles it: {reads:?}");
+    assert_eq!(amend_reports(&seen), 0, "{seen:?}");
+    assert_open_at(&e, 67900.);
+    let cancel = writes(&resize(&mut e, 600_001.));
+    assert_eq!(cancel.len(), 1, "the proven price lifts the wait");
+    let a = reply(
+        &mut e,
+        600_050.,
+        &cancel[0],
+        200,
+        r#"{"code":0,"data":{"orderID":"old","ordStatus":"Canceled"}}"#,
+    );
+    let place = writes(&a);
+    assert_eq!(place.len(), 1, "{a:?}");
+    assert_eq!(p(&place[0], "priceRp").as_deref(), Some("67900"));
 }

@@ -8,7 +8,8 @@ The replace ack is `PendingReplace` (accepted, not applied), so it moves no row:
 `/g-orders/activeList` census at 250 ms and 2 s after its last ack moves a listed amended row's price,
 unless a frame or snapshot outran the read (an outrun census asks once more) or the listed row is older
 than the order's last frame, which already proved its price. A census due while one is out
-still owes its orders, and a read that can't prove its price (foreign rows, the 20-row cut) reads again
+still owes its orders, and a read that can't prove its price (foreign rows, the 20-row cut, a lagging
+row listed at another price, which it still writes) reads again
 on a growing backoff, up to 4 such reads; after those, or on a symbol whose rows can't be read, the amend
 is reported unconfirmed. An order that has ended (gone, Closed or Canceled) owes no census; a pending
 cancel or update has not ended it, so a listed price it kept off the row is still owed. A census that moves a row holds that row's
