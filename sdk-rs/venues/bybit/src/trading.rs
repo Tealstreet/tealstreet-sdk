@@ -144,22 +144,10 @@ impl PartialStopGuard {
         canceled: bool,
     ) -> Result<(), VenueError> {
         let unchanged = match current {
+            Some(current) if canceled => !shows_change_after_cancel(current, &self.original),
             Some(current) => {
                 let mut current = current.clone();
                 current.last_update = self.original.last_update;
-                if canceled && current.status == OrderStatus::Canceled {
-                    current.status = self.original.status;
-                    // AGT-34 (M54): Bybit's terminal row for our own cancel carries
-                    // `leavesQty` "0". A fill still differs in `filled`, which compares.
-                    current.remaining = self.original.remaining;
-                    // Inverse rows mirror leavesQty into these two as well (map_order).
-                    if let (Some(extra), Some(original)) =
-                        (current.extra.as_mut(), self.original.extra.as_ref())
-                    {
-                        extra.remaining_native = original.remaining_native;
-                        extra.remaining_notional = original.remaining_notional;
-                    }
-                }
                 current == self.original
             }
             None => canceled,
@@ -253,6 +241,30 @@ impl PartialStopGuard {
         }
         Ok(())
     }
+}
+
+/// Once our cancel has landed, only positive evidence that the old stop changed vetoes
+/// its replacement and put-back. Our own cancel's frame may carry bookkeeping fields
+/// differently or zeroed (M54, TEALSTREET-NEXT-ETD); a fill or another price or size may not.
+fn shows_change_after_cancel(current: &Order, original: &Order) -> bool {
+    let differs = |now: f64, then: f64| now.is_finite() && now > 0.0 && now != then;
+    let limit = |order: &Order| {
+        order
+            .extra
+            .as_ref()
+            .and_then(|extra| extra.conditional_order_price)
+    };
+    current.status == OrderStatus::Closed
+        || current.filled != original.filled
+        || current.symbol != original.symbol
+        || current.side != original.side
+        || current.kind != original.kind
+        || differs(current.amount, original.amount)
+        || differs(current.price, original.price)
+        || current
+            .trigger_type
+            .is_some_and(|reference| Some(reference) != original.trigger_type)
+        || limit(current).is_some_and(|price| Some(price) != limit(original))
 }
 
 struct Planned {
