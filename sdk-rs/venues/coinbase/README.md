@@ -9,7 +9,7 @@ automatic resend. `KNOWN-ISSUE: TS sends above-max; venue refuses`.
 
 Reference: `packages/safe-cex/src/__tests__/reference/coinbase/coinbase.exchange.ts:1659`
 (normalization), `:1772` (single request) and `:1573` (native edit maximum).
-Native edit and INTX replacement checks retain their existing bounds.
+Native edits retain their existing bounds.
 Placement batches dispatch serially and stop on the first refusal or uncertain
 response, matching `packages/safe-cex/src/exchanges/base.ts:1111-1114` and the
 Coinbase reference's `placeOrder` at `:1612-1641`. A terminal failure preserves
@@ -246,7 +246,9 @@ with `reject_post_only`, so the gateway cannot silently move a post-only price;
 a proven `11054` post_only_reject's message ends with `POST_ONLY_REFUSED` (TEAL-209).
 `amount` is in base-coin units for these linear USDC perpetuals. Native
 `reduce_only` also implements explicit closes. Amend uses `private/edit`,
-preserving the native ID and cumulative fills. Cancel supports one or more IDs,
+preserving the native ID and cumulative fills. Every amend on an INTX account
+takes this path or is refused before I/O; the Advanced Trade cancel-then-replace
+amend was unreachable and was removed (TEAL-248). Cancel supports one or more IDs,
 all orders on an instrument, and `VenueAction::CancelAccountOrders` for the
 gateway account. Bulk cancellation acknowledgements prove a count; they do not
 invent per-order terminal states.
@@ -359,7 +361,7 @@ HTTP tokens bind the DRB auth URI; WebSocket tokens omit it. Both retain the
 existing `coinbase-jws` host format and the gateway's CDP issuer claims through
 the shared private-session and trading transport.
 Engine-owned signer slots select by request purpose: account/history reads can
-use the read key; catalogue, permission checks, amend proofs and private socket
+use the read key; catalogue, permission checks and private socket
 authentication use the primary key. A refused read key pins subsequent reads to
 the primary signer and egress through the same selection boundary.
 See `docs/plans/callers/coinbase-hosted-signing.md` at the repository root for
