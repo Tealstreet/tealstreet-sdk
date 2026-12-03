@@ -4041,3 +4041,126 @@ fn review_a_a_lost_rows_refused_cancel_keeps_its_copy_for_a_retry() {
     let retry = cancel(&mut e, 100);
     assert_eq!(retry.body, r.body);
 }
+
+/// TEAL-278: a fill lands while an amend's cancel is on the wire. The ACK aborts
+/// the amend, GRVT has cancelled the order, and an empty census follows: the
+/// lifecycle's delayed frames must still be accepted, never dropped by its tombstone.
+#[test]
+fn a_fill_during_an_acknowledged_amend_cancel_survives_an_empty_census() {
+    acknowledged_amend_cancel_with_a_delayed_fill(false);
+    // A sparse terminal frame without the native id must not let a later frame
+    // of the known lifecycle pass as a new one and reopen the order.
+    acknowledged_amend_cancel_with_a_delayed_fill(true);
+}
+fn acknowledged_amend_cancel_with_a_delayed_fill(sparse: bool) {
+    let (mut e, socket) = authenticated();
+    seed(&mut e);
+    let get = http(
+        command(
+            &mut e,
+            Command::AmendOrder {
+                command: 93,
+                id: "42".into(),
+                price: Some(110.),
+                amount: None,
+            },
+        ),
+        "/order",
+    );
+    let cancel = past_inspection(&mut e, &get, OPEN);
+    e.handle(
+        NOW + 4.,
+        Event::WsMessage {
+            socket,
+            text: execution_frame(),
+        },
+    );
+    drain(&mut e);
+    let actions = reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#);
+    assert!(
+        done(&actions, 93)
+            .unwrap()
+            .as_ref()
+            .unwrap_err()
+            .contains("account execution")
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+    );
+    assert_eq!(
+        e.store().order("42").unwrap().status,
+        OrderStatus::Canceling,
+        "an acknowledged cancel is never shown as Open again"
+    );
+    let progress = order_frame("OPEN", "0.3", "1700000000005000000");
+    e.handle(
+        NOW + 4.,
+        Event::WsMessage {
+            socket,
+            text: &progress,
+        },
+    );
+    let row = e.store().order("42").unwrap();
+    assert_eq!((row.status, row.filled), (OrderStatus::Canceling, 0.3));
+    let timers: Vec<_> = drain(&mut e)
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, .. } => Some(timer),
+            _ => None,
+        })
+        .collect();
+    // The frame outdated the census in flight; the next one finds nothing open.
+    let stale = http(actions, "open_orders");
+    reply(&mut e, &stale, 200, r#"{"r":[]}"#);
+    assert!(e.store().order("42").is_some());
+    let mut census = Vec::new();
+    for timer in timers {
+        e.handle(NOW + 1005., Event::TimerFired { timer });
+        census.extend(drain(&mut e));
+    }
+    let census = http(census, "open_orders");
+    reply(&mut e, &census, 200, r#"{"r":[]}"#);
+    assert!(e.store().order("42").is_none());
+    let mut delayed = order_frame("CANCELLED", "0.3", "1700000000010000000");
+    if sparse {
+        delayed = delayed.replace("\"oi\":\"0x1234\",", "");
+    }
+    e.handle(
+        NOW + 5.,
+        Event::WsMessage {
+            socket,
+            text: &delayed,
+        },
+    );
+    e.handle(
+        NOW + 5.,
+        Event::WsMessage {
+            socket,
+            text: r#"{"s":"v1.position","f":{"i":"BTC_USDT_Perp","s":"0.3","ep":"100","n":"30","l":"20","el":"50","up":"0","et":"1700000000010000000"}}"#,
+        },
+    );
+    drain(&mut e);
+    assert!(
+        e.store().lost_order("42").is_none(),
+        "the delayed terminal frame with the fill reconciled the order"
+    );
+    assert!(e.store().order("42").is_none());
+    let position = e
+        .store()
+        .positions()
+        .iter()
+        .find(|p| p.symbol == "BTC_USDT_PERP")
+        .expect("position");
+    assert_eq!(position.contracts, 0.3);
+    // A later frame of the same lifecycle, now settled, stays tombstoned.
+    let stale = order_frame("OPEN", "0.3", "1700000000020000000");
+    e.handle(
+        NOW + 6.,
+        Event::WsMessage {
+            socket,
+            text: &stale,
+        },
+    );
+    assert!(e.store().order("42").is_none());
+}
