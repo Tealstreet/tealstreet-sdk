@@ -538,19 +538,23 @@ impl Backpack {
         }
         match &mut pending.data {
             ReadData::Positions { rows, hold, .. } => {
+                cx.store.invalidate_positions();
                 let Ok(r) = serde_json::from_str::<PositionRow<'_>>(item) else {
                     self.reject_position(cx, rows, hold, item);
                     return;
                 };
                 self.account.position_skips.remove(r.symbol.as_ref());
-                if r.net_quantity != 0.0 && cx.store.market(&r.symbol).is_none() {
+                if (r.net_quantity != 0.0 || r.net_exposure_notional != 0.0)
+                    && cx.store.market(&r.symbol).is_none()
+                {
                     // A malformed catalogue row holds the snapshot; a filtered market is skipped.
                     if self.report_skipped_market(cx, &r.symbol) {
                         *hold = true;
                     } else {
                         self.report_unlisted_market(cx, &r.symbol);
+                        rows.reject(None);
                     }
-                } else if r.net_quantity != 0.0 {
+                } else if r.net_quantity != 0.0 || r.net_exposure_notional != 0.0 {
                     rows.push(position(
                         r.symbol.into_owned(),
                         r.net_quantity,
@@ -746,9 +750,11 @@ impl Backpack {
                             self.account.position_skips.clear();
                         }
                         // A rejected row cannot prove its position flat; keep the stored copy.
+                        let complete = rows.rejected() == 0;
                         let rows =
                             rows.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                         cx.store.set_positions(rows);
+                        cx.store.reconcile_positions(complete);
                     }
                 }
                 ReadData::Balance {
@@ -1055,6 +1061,8 @@ impl Backpack {
                 self.account.orders_timer = Some(cx.set_timer(10000.0));
             }
         } else if envelope.stream.starts_with("account.positionUpdate") {
+            cx.store.invalidate_positions();
+            self.account.positions_revision += 1;
             let d: PositionEvent<'_> =
                 serde_json::from_str(raw.get()).map_err(|e| e.to_string())?;
             if cx.store.market(&d.s).is_none() {
@@ -1073,14 +1081,15 @@ impl Backpack {
             self.account
                 .position_times
                 .insert(d.s.to_string(), d.event_time);
-            self.account.positions_revision += 1;
+
             self.account.balance_revision += 1;
             cx.store.update_positions(|p| {
                 if p.symbol == d.s {
                     p.contracts = 0.0;
+                    p.notional = 0.0;
                 }
             });
-            if d.q != 0.0 {
+            if d.q != 0.0 || d.n != 0.0 {
                 let leverage = if d.f > 0.0 { (1.0 / d.f).round() } else { 1.0 };
                 cx.store.update_setting(&d.s, |s| {
                     s.leverage = leverage;

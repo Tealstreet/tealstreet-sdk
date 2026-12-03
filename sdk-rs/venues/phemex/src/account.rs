@@ -41,6 +41,7 @@ const SOCKET: Config = Config {
 };
 #[derive(Default)]
 struct Slice {
+    positions_clean: bool,
     balance: Balance,
     revision: u64,
     last_timestamp: u64,
@@ -872,6 +873,8 @@ impl PhemexPerpetuals {
         }
         // A bad row keeps its positions' stored copies and never blocks the slice's balance,
         // unless it is owned on a market that unsettled discovery may still list.
+        cx.store.invalidate_positions();
+        self.account.slices[request.currency].positions_clean = false;
         let Ok(row) = serde_json::from_str::<PositionRow<'_>>(item) else {
             let currency = CURRENCIES[request.currency];
             let stored = cx.store.positions().iter().any(|p| {
@@ -1082,6 +1085,13 @@ impl PhemexPerpetuals {
             );
             positions.extend(request.positions.commit(slice, |p| p.id.clone()));
             cx.store.set_positions(positions);
+            self.account.slices[currency].positions_clean = !rejected;
+            cx.store.reconcile_positions(
+                self.account
+                    .slices
+                    .iter()
+                    .all(|slice| slice.positions_clean),
+            );
             for (symbol, context) in request.contexts {
                 self.account.install_context(cx, &symbol, context, true);
             }
@@ -1117,6 +1127,7 @@ impl PhemexPerpetuals {
             return;
         }
         let currency = CURRENCIES[request.currency];
+        self.account.slices[request.currency].positions_clean = false;
         cx.notice(
             Level::Warn,
             code::REQUEST_FAILED,
@@ -1371,6 +1382,12 @@ impl PhemexPerpetuals {
             .orders_p
             .map(|r| serde_json::from_str::<Vec<OrderRow<'_>>>(r.get()))
             .transpose();
+        if message.positions_p.is_some() {
+            cx.store.invalidate_positions();
+            for slice in &mut self.account.slices {
+                slice.positions_clean = false;
+            }
+        }
         let positions = message
             .positions_p
             .map(|r| serde_json::from_str::<Vec<PositionRow<'_>>>(r.get()))

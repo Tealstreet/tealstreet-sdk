@@ -752,6 +752,9 @@ impl Okx {
         request: &mut Request,
         item: &str,
     ) {
+        if matches!(request, Request::Positions { .. }) {
+            cx.store.invalidate_positions();
+        }
         if !self.account_delivery_current(cx, request) {
             return;
         }
@@ -1437,7 +1440,7 @@ impl Okx {
             }
             Self::setting(cx, &position);
             self.account.risk.insert(position.id.clone(), risk);
-            if position.contracts > 0.0 {
+            if position.contracts != 0.0 || position.notional != 0.0 {
                 positions.push(position);
             }
         }
@@ -1449,6 +1452,8 @@ impl Okx {
                 .cloned(),
         );
         cx.store.set_positions(positions);
+        cx.store
+            .reconcile_positions(!rejected && changed.is_empty() && join.unlisted.is_empty());
         if self.account.balance_version <= join.balance_version {
             let equity = join.equity.expect("equity ready");
             let mapped: Vec<String> = equity
@@ -2388,6 +2393,7 @@ impl Okx {
                 }
             }
             "positions" => {
+                cx.store.invalidate_positions();
                 let mut valid = false;
                 let readable = serde_json::from_str::<Vec<PositionRow<'_>>>(data.get())
                     .is_err()

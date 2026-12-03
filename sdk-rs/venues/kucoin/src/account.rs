@@ -698,6 +698,9 @@ impl Kucoin {
         request: &mut Request,
         item: &str,
     ) {
+        if matches!(request.read, Read::Positions) {
+            cx.store.invalidate_positions();
+        }
         match request.read {
             Read::Positions => match serde_json::from_str::<PositionRow>(item) {
                 Ok(row) => {
@@ -708,6 +711,7 @@ impl Kucoin {
                         request.invalid = true;
                         cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED, "KuCoin owned position market unavailable; preserving previous snapshot");
                     } else {
+                        request.skipped_symbols.insert(unified.clone());
                         cx.notice(
                             Level::Warn,
                             code::ROW_SKIPPED,
@@ -991,6 +995,9 @@ impl Kucoin {
                     }
                 });
                 cx.store.set_positions(positions);
+                cx.store.reconcile_positions(
+                    !request.unidentified && request.skipped_symbols.is_empty(),
+                );
             }
             Read::Orders(stop) => {
                 let page = envelope

@@ -203,6 +203,9 @@ fn positions(symbol: &str, all: bool, side: Option<&str>, store: &Value) -> Stri
         })
         .collect::<Vec<_>>();
     if selected.is_empty() {
+        if store["loaded"]["positionsComplete"] != true {
+            return "Positions are incomplete".into();
+        }
         let side = side.map(|s| format!("{s} ")).unwrap_or_default();
         return if all {
             format!("No open {side}positions")

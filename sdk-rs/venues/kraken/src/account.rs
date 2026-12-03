@@ -1345,6 +1345,7 @@ impl Kraken {
                 }
             }
             "open_positions" | "open_positions_snapshot" => {
+                cx.store.invalidate_positions();
                 if let Some(raw) = msg.positions {
                     let mut request = Request::new(Scope::Positions, 0, 0, 0);
                     let result = json::each::<&RawValue>(raw.get(), |item| {
@@ -1359,6 +1360,7 @@ impl Kraken {
                         let mapped = recovered(&builder, |p| (&p.id, &p.symbol));
                         self.account
                             .rearm_skips("position:", builder.rejected() == 0, mapped);
+                        let complete = builder.rejected() == 0;
                         let mut positions =
                             builder.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                         if !self.account.snapshot_positions_seen
@@ -1374,6 +1376,7 @@ impl Kraken {
                         }
                         self.account.snapshot_positions_seen = true;
                         self.account_commit_positions(cx, positions);
+                        cx.store.reconcile_positions(complete);
                     } else {
                         cx.notice(
                             Level::Warn,
@@ -1608,7 +1611,7 @@ impl Kraken {
         cx.store.set_orders(mapped);
     }
     fn account_commit_positions(&mut self, cx: &mut Cx<'_, Pending>, mut positions: Vec<Position>) {
-        positions.retain(|p| p.contracts > 0.0);
+        positions.retain(|p| p.contracts != 0.0 || p.notional != 0.0);
         for p in &positions {
             self.account_settings_store(
                 cx,
@@ -1739,6 +1742,7 @@ impl Kraken {
         item: &str,
         live: bool,
     ) {
+        cx.store.invalidate_positions();
         match serde_json::from_str::<PositionWire<'_>>(item) {
             Ok(row) => {
                 if row.symbol.is_empty() {
@@ -1868,6 +1872,7 @@ impl Kraken {
                         }
                     }
                     self.account_commit_positions(cx, positions);
+                    cx.store.reconcile_positions(!rejected);
                     if rejected {
                         let error = VenueError::new("Kraken positions: a row could not be mapped");
                         self.account.fresh_positions.failed(cx, 0, read, &error);

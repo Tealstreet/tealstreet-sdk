@@ -920,6 +920,7 @@ impl BinanceFutures {
                 skipped,
                 unlisted,
             } => {
+                _cx.store.invalidate_positions();
                 let Ok(p) = serde_json::from_str::<PositionSnapshot>(item) else {
                     #[derive(Deserialize)]
                     #[serde(rename_all = "camelCase")]
@@ -994,8 +995,24 @@ impl BinanceFutures {
                     self.reject_position_row(_cx, *generation, skipped, key, message);
                     return;
                 };
-                if signed == 0.0 && !self.is_inverse() {
-                    return;
+                if signed == 0.0 {
+                    let notional = p.notional.as_deref().map(num::parse_decimal);
+                    if notional == Some(None)
+                        || (self.is_inverse() && notional.flatten().is_some_and(|n| n != 0.0))
+                    {
+                        let key = rejected_position_key(&p.symbol, &p.position_side);
+                        self.reject_position_row(
+                            _cx,
+                            *generation,
+                            skipped,
+                            key,
+                            "Binance zero-size position has unproven notional".into(),
+                        );
+                        return;
+                    }
+                    if !self.is_inverse() && notional.flatten().is_none_or(|n| n == 0.0) {
+                        return;
+                    }
                 }
                 let side = position_side(&p.position_side, signed);
                 let mode = if p.position_side == "BOTH" {
@@ -1639,6 +1656,8 @@ impl BinanceFutures {
                     }
                 }
                 cx.store.set_positions(positions);
+                cx.store
+                    .reconcile_positions(!rejected && unlisted.is_empty());
             } else {
                 // A stream event landed after these reads were issued.
                 self.account.pending_position_events = true;
@@ -2333,6 +2352,7 @@ impl BinanceFutures {
                 }
             }
             Some("ACCOUNT_UPDATE") => {
+                cx.store.invalidate_positions();
                 if let Ok(event) = serde_json::from_str::<AccountUpdateEvent>(text)
                     && !(self.options.portfolio_margin && event.fs.as_deref() == Some("CM"))
                 {
@@ -2925,7 +2945,7 @@ struct PositionSnapshot<'a> {
     un_realized_profit: Cow<'a, str>,
     #[serde(borrow)]
     liquidation_price: Cow<'a, str>,
-    #[serde(borrow, default)]
+    #[serde(borrow, default, alias = "notionalValue")]
     notional: Option<Cow<'a, str>>,
     #[serde(borrow, default)]
     mark_price: Option<Cow<'a, str>>,

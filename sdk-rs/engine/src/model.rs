@@ -641,6 +641,8 @@ pub struct Loaded {
     pub markets: bool,
     pub tickers: bool,
     pub positions: bool,
+    #[serde(rename = "positionsComplete")]
+    pub positions_complete: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]

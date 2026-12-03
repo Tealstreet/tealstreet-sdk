@@ -21,6 +21,10 @@ including successful settings writes, only fill unknown position leverage;
 they cannot confirm a new leverage for an existing position. Fills retain each
 hedged side's leverage and the selected margin-mode boundary.
 
+Position population proof and the venue rejection audit are documented in
+[`POSITION_COMPLETENESS.md`](POSITION_COMPLETENESS.md). Consumers must require
+`loaded.positionsComplete` before interpreting an empty table as flat.
+
 ## Crates
 
 ### Host ownership observation and teardown

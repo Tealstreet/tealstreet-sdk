@@ -945,6 +945,7 @@ impl Store {
         self.loaded.balance = false;
         self.loaded.orders = false;
         self.loaded.positions = false;
+        self.loaded.positions_complete = false;
         self.changes.orders = true;
         self.changes.positions = true;
         self.changes.balance = true;
@@ -1065,11 +1066,37 @@ impl Store {
         &self.positions
     }
 
+    /// Absence is meaningful only after a clean account-wide reconciliation.
     pub fn positions_complete(&self) -> bool {
-        self.loaded.positions
+        self.loaded.positions && self.loaded.positions_complete
+    }
+
+    /// A rejected/dropped row invalidates absence until a clean account census.
+    pub fn invalidate_positions(&mut self) {
+        if self.loaded.positions_complete {
+            self.loaded.positions_complete = false;
+            self.changes.status = true;
+        }
+    }
+
+    /// Call only after reconciling every account scope without rejected rows.
+    /// Incremental updates and retained/recovery tables cannot establish this.
+    pub fn reconcile_positions(&mut self, complete: bool) {
+        let complete = complete
+            && self.loaded.positions
+            && self.positions.iter().all(|p| {
+                p.contracts.is_finite()
+                    && p.notional.is_finite()
+                    && (p.contracts != 0.0 || p.notional == 0.0)
+            });
+        if self.loaded.positions_complete != complete {
+            self.loaded.positions_complete = complete;
+            self.changes.status = true;
+        }
     }
 
     pub fn set_positions(&mut self, positions: Vec<Position>) {
+        self.invalidate_positions();
         self.position_native_extras = vec![PositionNativeExtras::default(); positions.len()];
         self.positions = positions;
         #[cfg(any(test, feature = "product-semantics"))]
@@ -1088,7 +1115,9 @@ impl Store {
         native_extras: Vec<[Option<f64>; 2]>,
     ) {
         assert_eq!(positions.len(), native_extras.len());
+        let complete = self.positions_complete();
         self.set_positions(positions);
+        self.reconcile_positions(complete);
         self.position_native_extras = native_extras
             .into_iter()
             .map(|values| PositionNativeExtras {
@@ -1117,10 +1146,16 @@ impl Store {
         self.positions.iter().find(|p| p.id == id)
     }
 
-    /// Insert or replace by id; a position with zero contracts is removed.
+    /// Insert or replace by id; only zero contracts AND zero notional close it.
     pub fn upsert_position(&mut self, position: Position) {
         let index = self.positions.iter().position(|p| p.id == position.id);
-        match (index, position.contracts == 0.0) {
+        if !position.contracts.is_finite()
+            || !position.notional.is_finite()
+            || (position.contracts == 0.0 && position.notional != 0.0)
+        {
+            self.invalidate_positions();
+        }
+        match (index, position.contracts == 0.0 && position.notional == 0.0) {
             (Some(index), true) => {
                 self.positions.remove(index);
                 self.position_native_extras.remove(index);
@@ -1144,7 +1179,7 @@ impl Store {
         self.changes.positions = true;
     }
 
-    /// Change positions in place; rows left with zero contracts are removed.
+    /// Change positions in place; only proven zero-exposure rows are removed.
     pub fn update_positions(&mut self, mut update: impl FnMut(&mut Position)) {
         for (position, native) in self
             .positions
@@ -1155,9 +1190,19 @@ impl Store {
         }
         // Filter the sidecar using the same rows before compacting positions.
         let mut rows = self.positions.iter();
-        self.position_native_extras
-            .retain(|_| rows.next().is_some_and(|p| p.contracts != 0.0));
-        self.positions.retain(|p| p.contracts != 0.0);
+        self.position_native_extras.retain(|_| {
+            rows.next()
+                .is_some_and(|p| p.contracts != 0.0 || p.notional != 0.0)
+        });
+        self.positions
+            .retain(|p| p.contracts != 0.0 || p.notional != 0.0);
+        if self.positions.iter().any(|p| {
+            !p.contracts.is_finite()
+                || !p.notional.is_finite()
+                || (p.contracts == 0.0 && p.notional != 0.0)
+        }) {
+            self.invalidate_positions();
+        }
         #[cfg(any(test, feature = "product-semantics"))]
         self.prune_position_greeks();
         #[cfg(feature = "prediction")]
@@ -1706,6 +1751,7 @@ impl Store {
                 (l.markets, loaded_flag::MARKETS),
                 (l.tickers, loaded_flag::TICKERS),
                 (l.positions, loaded_flag::POSITIONS),
+                (self.positions_complete(), loaded_flag::POSITIONS_COMPLETE),
             ]
             .iter()
             .filter(|(set, _)| *set)
@@ -3637,6 +3683,53 @@ mod tests {
     }
 
     #[test]
+    fn position_completeness_requires_a_clean_census_and_survives_only_sound_updates() {
+        let mut store = market_position_store();
+        assert!(!store.positions_complete());
+        store.reconcile_positions(true);
+        assert!(store.positions_complete());
+        let mut row = store.positions()[0].clone();
+        row.contracts = 0.0;
+        row.notional = 100.0;
+        store.upsert_position(row.clone());
+        assert_eq!(store.positions(), &[row.clone()]);
+        assert!(!store.positions_complete());
+        store.reconcile_positions(true);
+        assert!(
+            !store.positions_complete(),
+            "inconsistent quantities cannot prove completeness"
+        );
+        store.update_positions(|row| row.unrealized_pnl = 1.0);
+        assert_eq!(store.positions()[0].notional, 100.0);
+        store.update_positions(|row| {
+            row.contracts = 0.0;
+            row.notional = 0.0;
+        });
+        assert!(store.positions().is_empty());
+        assert!(
+            !store.positions_complete(),
+            "deltas cannot repair a missing census"
+        );
+        store.set_positions(vec![]);
+        assert!(store.loaded().positions);
+        assert!(!store.positions_complete());
+        store.reconcile_positions(true);
+        let frame = balance_frame(&mut store);
+        let (_, status) = wire::sections(&frame)
+            .find(|(kind, _)| *kind == section::STATUS)
+            .unwrap();
+        assert_ne!(
+            u32::from_le_bytes(status[..4].try_into().unwrap()) & loaded_flag::POSITIONS_COMPLETE,
+            0
+        );
+        store.invalidate_positions();
+        assert!(!store.positions_complete());
+        store.reconcile_positions(true);
+        store.reset_account();
+        assert!(!store.positions_complete());
+    }
+
+    #[test]
     fn underlying_tokens_ride_their_own_section_and_reset_with_the_market_table() {
         let mut store = market_position_store();
         let legacy = balance_frame(&mut store);
@@ -3796,9 +3889,13 @@ mod tests {
                 "upsert_position" => {
                     let mut closed = position.clone();
                     closed.contracts = 0.0;
+                    closed.notional = 0.0;
                     store.upsert_position(closed);
                 }
-                "update_positions" => store.update_positions(|row| row.contracts = 0.0),
+                "update_positions" => store.update_positions(|row| {
+                    row.contracts = 0.0;
+                    row.notional = 0.0;
+                }),
                 _ => unreachable!(),
             }
             assert!(store.positions().is_empty(), "{close}");

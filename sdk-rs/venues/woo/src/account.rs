@@ -956,6 +956,9 @@ impl Woo {
         })
     }
     pub(crate) fn account_item(&mut self, cx: &mut Cx<'_, Pending>, req: &mut Request, item: &str) {
+        if matches!(req, Request::Positions { .. }) {
+            cx.store.invalidate_positions();
+        }
         match req {
             Request::Positions {
                 rows, skipped, bad, ..
@@ -969,6 +972,7 @@ impl Woo {
                                 return;
                             }
                             if cx.store.market(&symbol).is_none() {
+                                skipped.add(None);
                                 if self.catalogue_may_list(&ids.symbol) {
                                     *bad = true;
                                 }
@@ -990,6 +994,7 @@ impl Woo {
                     return;
                 }
                 if cx.store.market(&symbol).is_none() {
+                    skipped.add(None);
                     // Only exposure that may sit on a skipped catalogue row is ambiguous.
                     if self.catalogue_may_list(&r.symbol) {
                         *bad = true;
@@ -1384,6 +1389,9 @@ impl Woo {
                     }
                 }
                 cx.store.set_positions(rows);
+                cx.store.reconcile_positions(
+                    !skipped.anonymous() && skipped.ids().is_empty() && current,
+                );
                 self.account_balance_pnl(cx);
                 self.account_metadata(cx);
                 if !retry_symbols.is_empty() {

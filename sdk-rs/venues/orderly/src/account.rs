@@ -998,6 +998,7 @@ impl Orderly {
                     skipped,
                     ..
                 } => {
+                    cx.store.invalidate_positions();
                     let (symbol, pnl) = match serde_json::from_str::<PositionRow<'_>>(item) {
                         Ok(r) => match self.position(cx, &r) {
                             Ok(Some(p)) => {
@@ -1269,6 +1270,8 @@ impl Orderly {
                     merge_stamp(&mut self.account.position_stamps, id, new);
                 }
                 cx.store.set_positions(rows);
+                cx.store
+                    .reconcile_positions(coverage.rejected() == 0 && skipped.is_empty());
                 if let Some(balance) = balance {
                     cx.store.set_balance(balance);
                 }
@@ -1937,6 +1940,8 @@ impl Orderly {
                 }
             }
             "position" => {
+                cx.store.invalidate_positions();
+                self.account.positions_revision += 1;
                 let push: PositionPush<'_> =
                     serde_json::from_str(data.get()).map_err(|e| e.to_string())?;
                 let mut admission = RowAdmission::<String>::default();

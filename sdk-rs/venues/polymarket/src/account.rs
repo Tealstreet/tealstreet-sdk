@@ -573,6 +573,9 @@ impl Polymarket {
         request: &mut Request,
         item: &str,
     ) {
+        if matches!(request, Request::Positions(_)) {
+            cx.store.invalidate_positions();
+        }
         match request {
             Request::Orders(snapshot) => {
                 let parsed = serde_json::from_str::<OrderRow>(item).ok();
@@ -994,10 +997,12 @@ impl Polymarket {
                     if snapshot.rows.rejected() == 0 {
                         self.account.skip_logged.clear();
                     }
+                    let complete = current && snapshot.rows.rejected() == 0;
                     let rows = snapshot
                         .rows
                         .commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                     cx.store.set_positions(rows);
+                    cx.store.reconcile_positions(complete);
                     // Committed rows include retained copies; a rejected row with none is
                     // the only unknown PnL, and it is absent from the sum.
                     if cx.store.loaded().balance {

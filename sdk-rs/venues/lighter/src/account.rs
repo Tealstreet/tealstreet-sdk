@@ -1389,7 +1389,7 @@ impl Lighter {
             ));
         };
         let contracts = size.0.abs();
-        if contracts == 0.0 {
+        if contracts == 0.0 && wire.position_value.as_ref().is_none_or(|n| n.0 == 0.0) {
             return Some((None, symbol.into(), leverage, margin_type));
         }
         let side = if wire.side.eq_ignore_ascii_case("short")
@@ -1530,6 +1530,7 @@ impl Lighter {
             ..Snapshot::default()
         };
         if let Some(raw) = wire.positions {
+            cx.store.invalidate_positions();
             let mut invalid_limits = false;
             each_row(raw, |row: &RawValue, hint| {
                 let Ok(row) = serde_json::from_str::<PositionWire<'_>>(row.get()) else {
@@ -1548,7 +1549,7 @@ impl Lighter {
                         raw.and_then(|raw| serde_json::from_str::<Num>(raw.get()).ok())
                             .map(|n| n.0)
                     };
-                    let (identity, size, pnl) =
+                    let (identity, _size, pnl) =
                         match serde_json::from_str::<Identity<'_>>(row.get()) {
                             Ok(row) => (
                                 self.position_key(cx, &row.symbol, &row.market_id.0, hint),
@@ -1557,10 +1558,6 @@ impl Lighter {
                             ),
                             Err(_) => (None, None, None),
                         };
-                    // A flat row of a known market is a closure whatever else failed.
-                    if identity.is_some() && size == Some(0.0) {
-                        return;
-                    }
                     cx.notice(
                         Level::Warn,
                         code::ROW_SKIPPED,
@@ -1573,7 +1570,8 @@ impl Lighter {
                     snapshot.coverage.reject(identity);
                     return;
                 };
-                let owned = row.size.as_ref().is_some_and(|n| n.0 != 0.0);
+                let owned = row.size.as_ref().is_some_and(|n| n.0 != 0.0)
+                    || row.position_value.as_ref().is_some_and(|n| n.0 != 0.0);
                 let pnl = row.unrealized_pnl.as_ref().map(|n| n.0);
                 let market_id = if row.market_id.0.is_empty() {
                     hint.unwrap_or_default()
@@ -2070,6 +2068,12 @@ impl Lighter {
             .collect::<Vec<_>>();
         positions.extend(kept);
         cx.store.set_positions(positions);
+        cx.store.reconcile_positions(
+            !rejected
+                && !held
+                && snapshot.unconfirmed_positions.is_empty()
+                && revision == self.account.revision,
+        );
         let mut settings = snapshot
             .settings
             .into_iter()
@@ -2745,6 +2749,7 @@ impl Lighter {
             }
         }
         if let Some(raw) = payload.positions {
+            cx.store.invalidate_positions();
             let result = each_row(raw, |wire: PositionWire<'_>, hint| {
                 let time = event_time(
                     wire.updated_at.as_ref().or(wire.timestamp.as_ref()),
@@ -2785,6 +2790,7 @@ impl Lighter {
                         cx.store.update_positions(|p| {
                             if p.symbol == symbol {
                                 p.contracts = 0.0;
+                                p.notional = 0.0;
                             }
                         });
                     }

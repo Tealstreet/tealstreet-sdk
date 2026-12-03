@@ -568,6 +568,9 @@ impl WeexFutures {
         request: &mut Request,
         item: &str,
     ) -> bool {
+        if matches!(request.kind, Kind::Positions) {
+            cx.store.invalidate_positions();
+        }
         if !self.account_delivery_current(cx, request) {
             return true;
         }
@@ -882,7 +885,7 @@ impl WeexFutures {
                         {
                             cx.store.position(&p.id).cloned()
                         } else {
-                            (p.contracts != 0.0).then_some(p)
+                            (p.contracts != 0.0 || p.notional != 0.0).then_some(p)
                         }
                     })
                     .collect();
@@ -904,6 +907,8 @@ impl WeexFutures {
                         .collect::<Vec<_>>(),
                 );
                 cx.store.set_positions(positions);
+                cx.store
+                    .reconcile_positions(skipped.is_empty() && !self.account.failed);
             }
             if self.account.failed {
                 self.account.failures += 1;
@@ -983,6 +988,7 @@ impl WeexFutures {
         cx.record_socket_topic(&[event.e]);
         match event.e {
             "positions" => {
+                cx.store.invalidate_positions();
                 self.account.revision += 1;
                 if let Ok(rows) = serde_json::from_str::<Vec<PositionRow<'_>>>(data.get()) {
                     for row in rows {

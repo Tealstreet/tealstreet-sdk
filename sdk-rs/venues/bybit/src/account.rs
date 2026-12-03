@@ -1708,9 +1708,10 @@ impl BybitLinear {
             positions
                 .into_iter()
                 .map(|row| row.position)
-                .filter(|position| position.contracts > 0.0)
+                .filter(|position| position.contracts != 0.0 || position.notional != 0.0)
                 .collect(),
         );
+        cx.store.reconcile_positions(snapshot.unlisted.is_empty());
         cx.store.set_hedged(false);
         self.account.wallet = snapshot.wallet;
         self.account.coins = Some(snapshot.coins);
@@ -1903,6 +1904,8 @@ impl BybitLinear {
 
     /// Drop the in-flight snapshots, releasing their read authority.
     fn drop_account_reads(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.positions_clean.clear();
+        cx.store.invalidate_positions();
         if let Some(join) = self.account.orders.take() {
             Self::finish_read_root(cx, join.root, &join.legs);
         }
@@ -2420,6 +2423,8 @@ impl BybitLinear {
                         Level::Warn,
                         "Bybit malformed position frame; awaiting reconciliation",
                     );
+                    self.positions_clean.clear();
+                    cx.store.invalidate_positions();
                     return;
                 };
                 let mut rejected = RowAdmission::default();
@@ -2465,6 +2470,8 @@ impl BybitLinear {
             }
 
             Some("position") => {
+                self.positions_clean.remove(&self.category);
+                cx.store.invalidate_positions();
                 if let Ok(frame) = serde_json::from_str::<TopicFrame<PositionRow>>(text) {
                     if self.variant.is_hyro()
                         && frame.data.iter().any(|row| !valid_hyro_position(row))
@@ -2719,11 +2726,15 @@ impl BybitLinear {
         for row in rows {
             // The legs a mode switch left behind: their mode and leverage are stale.
             if present(&row.position_status) == Some("Inactive") {
+                self.positions_clean.remove(&self.category);
+                cx.store.invalidate_positions();
                 continue;
             }
             // A malformed supplied Greek is not an authoritative zero. Validate
             // before changing either the position or its exact-ID metadata.
             if self.category == Category::Option && !valid_position_greeks(row) {
+                self.positions_clean.remove(&self.category);
+                cx.store.invalidate_positions();
                 continue;
             }
             let mapped = self.map_account_position(row, cx.store, cx.now);
@@ -2819,6 +2830,8 @@ impl BybitLinear {
         rejected: &mut RowAdmission<String>,
         item: &str,
     ) {
+        self.positions_clean.remove(&self.category);
+        cx.store.invalidate_positions();
         let identity = rejected_identity(item);
         if let Some(identity) = &identity
             && let Some(symbol) = identity.symbol.as_deref().filter(|v| !v.is_empty())
@@ -3568,6 +3581,8 @@ impl BybitLinear {
                 self.hyro_read_failed(cx, "positions reconciliation failed");
                 return;
             }
+            self.positions_clean.remove(&self.category);
+            cx.store.invalidate_positions();
             let error = self
                 .account
                 .read_error
@@ -3667,6 +3682,7 @@ impl BybitLinear {
                 && !frame_guarded(&position.symbol)
             {
                 position.contracts = 0.0;
+                position.notional = 0.0;
             }
         });
         for row in best {
@@ -3676,12 +3692,22 @@ impl BybitLinear {
             cx.store.set_position_greeks(greek_rows);
         }
         self.positions_loaded.insert(self.category);
+        if !join.rejected.any() && !frame_held && join.unlisted.is_empty() {
+            self.positions_clean.insert(self.category);
+        } else {
+            self.positions_clean.remove(&self.category);
+        }
         if self
             .required_categories()
             .iter()
             .all(|c| self.positions_loaded.contains(c))
         {
             cx.store.set_positions(cx.store.positions().to_vec());
+            cx.store.reconcile_positions(
+                self.required_categories()
+                    .iter()
+                    .all(|c| self.positions_clean.contains(c)),
+            );
         }
         self.commit_balance(cx);
         let key = category_code(self.category);

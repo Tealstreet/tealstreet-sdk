@@ -931,6 +931,7 @@ impl BitgetFutures {
                 read,
                 ..
             } => {
+                cx.store.invalidate_positions();
                 match serde_json::from_str::<PositionRow>(item)
                     .map_err(|_| "malformed record".to_owned())
                     .and_then(|row| {
@@ -1179,8 +1180,13 @@ impl BitgetFutures {
                         rows.push(current.clone());
                     }
                 }
+                cx.store.set_positions(
+                    rows.into_iter()
+                        .filter(|p| p.contracts != 0.0 || p.notional != 0.0)
+                        .collect(),
+                );
                 cx.store
-                    .set_positions(rows.into_iter().filter(|p| p.contracts > 0.0).collect());
+                    .reconcile_positions(skipped.rejected() == 0 && conflicts.is_empty());
                 // Only this read's own admitted rows that every later filter kept carry a
                 // split, and only onto that same occurrence; a duplicated identity keeps none.
                 for (index, admitted) in admitted {
@@ -2463,6 +2469,7 @@ impl BitgetFutures {
         };
         match channel {
             "positions" | "position" => {
+                cx.store.invalidate_positions();
                 let Ok(message) =
                     serde_json::from_str::<Message<'_, &serde_json::value::RawValue>>(text)
                 else {

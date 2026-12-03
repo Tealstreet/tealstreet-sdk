@@ -1476,6 +1476,25 @@ fn advance_to_position_read(h: &mut Harness, rows: &str) {
 }
 
 #[test]
+fn completeness_zero_size_with_notional_is_not_flat() {
+    let mut h = ready();
+    advance_to_position_read(
+        &mut h,
+        &POSITION_RISK.replace("\"positionAmt\":\"0.010\"", "\"positionAmt\":\"0\""),
+    );
+    let row = h
+        .engine
+        .store()
+        .positions()
+        .iter()
+        .find(|p| p.symbol == "BTCUSDT")
+        .unwrap();
+    assert_eq!(row.contracts, 0.0);
+    assert_eq!(row.notional, 960.0);
+    assert!(!h.engine.store().positions_complete());
+}
+
+#[test]
 fn an_unreadable_position_amount_keeps_that_leg_until_a_valid_snapshot_omits_it() {
     let mut h = ready();
     let row = |side: &str, amount: &str| {

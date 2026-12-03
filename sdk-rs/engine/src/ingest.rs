@@ -287,7 +287,10 @@ pub fn apply(
                 applied.orders = true;
             }
             section::POSITIONS => {
-                positions(store, state, frame, section)?;
+                if let Err(error) = positions(store, state, frame, section) {
+                    store.invalidate_positions();
+                    return Err(error);
+                }
                 applied.positions = true;
             }
             section::BALANCE => balance(store, state, frame, section)?,
@@ -964,6 +967,7 @@ fn status(
         bits.orders = has(loaded_flag::ORDERS);
         bits.tickers = has(loaded_flag::TICKERS);
         bits.positions = has(loaded_flag::POSITIONS);
+        bits.positions_complete = bits.positions && has(loaded_flag::POSITIONS_COMPLETE);
     });
     store.set_hedged(flags & status_flag::HEDGED != 0);
     store.set_latency_sample(
@@ -987,6 +991,27 @@ pub(crate) mod tests {
         let mut state = IngestState::default();
         let applied = apply(&mut store, &mut state, &parse(&frame).unwrap(), true).unwrap();
         (store, applied)
+    }
+
+    #[test]
+    fn positions_completeness_round_trips_and_tables_cannot_create_proof() {
+        let mut source = Store::default();
+        source.set_positions(vec![]);
+        assert!(!round_trip(&source).0.positions_complete());
+        source.reconcile_positions(true);
+        let mut target = Store::default();
+        let mut state = IngestState::default();
+        ingest(&mut source, &mut state, &mut target, true);
+        assert!(target.positions_complete());
+        source.upsert_position(native_position());
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(
+            target.positions_complete(),
+            "a valid table carries existing source proof"
+        );
+        source.invalidate_positions();
+        ingest(&mut source, &mut state, &mut target, false);
+        assert!(!target.positions_complete());
     }
 
     #[test]
@@ -1978,6 +2003,7 @@ pub(crate) mod tests {
                 target.update_positions(|p| {
                     if p.id == "native-position" {
                         p.contracts = 0.;
+                        p.notional = 0.;
                     }
                 });
                 assert_eq!(target.positions()[0].id, "sibling");
@@ -2109,6 +2135,7 @@ pub(crate) mod tests {
                 "remove" => {
                     target.upsert_position(crate::model::Position {
                         contracts: 0.,
+                        notional: 0.,
                         ..row.clone()
                     });
                     target.upsert_position(row);

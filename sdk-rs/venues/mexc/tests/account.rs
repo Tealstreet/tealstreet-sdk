@@ -15,14 +15,29 @@ fn completeness_rejected_first_position_never_proves_flat() {
     let (mut e, _, reads, _) = private_started();
     for r in &reads {
         let body = if r.url.contains("open_positions") {
-            format!(r#"{{"success":true,"code":0,"data":[{}]}}"#,
-                POSITION.replace("\"holdVol\":60", "\"holdVol\":{}"))
+            format!(
+                r#"{{"success":true,"code":0,"data":[{}]}}"#,
+                POSITION.replace("\"holdVol\":60", "\"holdVol\":{}")
+            )
         } else {
             r#"{"success":true,"code":0,"data":[]}"#.into()
         };
         response(&mut e, r, &body);
     }
     assert!(e.store().loaded().positions);
+    assert!(e.store().positions().is_empty());
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
+fn completeness_clean_census_is_revoked_by_an_unreadable_stream_position() {
+    let (mut e, socket) = scoped_ready();
+    assert!(e.store().positions_complete());
+    ws(
+        &mut e,
+        socket,
+        r#"{"channel":"push.personal.position","data":{"symbol":"BTC_USDT","holdVol":{}}}"#,
+    );
     assert!(e.store().positions().is_empty());
     assert!(!e.store().positions_complete());
 }

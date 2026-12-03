@@ -91,7 +91,8 @@ export const initialStoreData: StoreData = {
     "orders": false,
     "markets": false,
     "tickers": false,
-    "positions": false
+    "positions": false,
+    "positionsComplete": false
   },
   "options": {
     "isHedged": false

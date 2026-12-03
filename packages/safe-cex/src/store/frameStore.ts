@@ -724,6 +724,8 @@ export class FrameStore {
       balance: this.statusLoaded.balance && this.hasAccountState,
       orders: this.statusLoaded.orders && this.hasAccountState,
       positions: this.statusLoaded.positions && this.hasAccountState,
+      positionsComplete:
+        this.statusLoaded.positions && this.statusLoaded.positionsComplete === true && this.hasAccountState,
     };
 
     let changed = false;

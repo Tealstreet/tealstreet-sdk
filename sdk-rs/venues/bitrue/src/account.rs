@@ -1292,6 +1292,7 @@ impl Bitrue {
         data: &mut Snapshot,
         item: &str,
     ) -> Result<(), ()> {
+        cx.store.invalidate_positions();
         let coin: Coin<'_> = serde_json::from_str(item).map_err(|_| ())?;
         if !matches!(&*coin.margin_coin, "USDT" | "USDC") {
             return Ok(());
@@ -1320,7 +1321,11 @@ impl Bitrue {
                 .map(|m| m.symbol.clone())
             else {
                 // Only owned exposure on a contract skipped as malformed blocks the snapshot.
-                if group.positions.iter().all(|row| row.volume.0 == 0.0) {
+                if group
+                    .positions
+                    .iter()
+                    .all(|row| row.volume.0 == 0.0 && row.position_balance.0 == 0.0)
+                {
                     continue;
                 }
                 if self
@@ -1374,7 +1379,7 @@ impl Bitrue {
                     return Err(());
                 }
                 data.settings.push((symbol.clone(), setting));
-                if row.volume.0 == 0.0 {
+                if row.volume.0 == 0.0 && row.position_balance.0 == 0.0 {
                     continue;
                 }
                 if data.positions.rows().iter().any(|p| p.symbol == symbol) {
@@ -2021,6 +2026,7 @@ impl Bitrue {
                         "Bitrue account did not report leverage metadata for this symbol",
                     );
                     // A rejected row cannot prove its position flat; keep the stored copy.
+                    let complete = data.positions.rejected() == 0 && data.uncatalogued.is_empty();
                     let positions = data
                         .positions
                         .commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
@@ -2049,6 +2055,7 @@ impl Bitrue {
                     cx.store.set_balance(balance);
                     cx.store.set_currency_balances(currencies);
                     cx.store.set_positions(positions);
+                    cx.store.reconcile_positions(complete);
                     cx.store.set_hedged(false);
                     self.account.loaded = true;
                     self.account.settings_revision += 1;

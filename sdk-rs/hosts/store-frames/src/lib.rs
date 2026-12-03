@@ -114,7 +114,7 @@ impl Emitter {
                 || old.active_twaps != input.active_twaps
                 || old.balance_info != input.balance_info
         });
-        let refresh = inputs_changed || [2, 3, 4, 7, 8, 9].iter().any(|&kind| has(kind));
+        let refresh = inputs_changed || [2, 3, 4, 7, 8, 9, 10].iter().any(|&kind| has(kind));
         let sample_due = !self.pnl.is_empty() && now - self.last_pnl_sample >= 1_000.0;
         if refresh || sample_due {
             let mut data = self.data.take().unwrap_or_default();
@@ -175,7 +175,11 @@ impl Emitter {
             data.active_twaps = twap_rows(&input.active_twaps, &data.markets, &data.active_twaps);
             self.display(&mut data, store, input, now);
             if refresh {
-                data.orders_risk = risk::calculate(&data);
+                data.orders_risk = if store.positions_complete() {
+                    risk::calculate(&data)
+                } else {
+                    BTreeMap::new()
+                };
             }
             self.current
                 .insert(Section::OrdersRisk, encoded(&data.orders_risk));
@@ -513,9 +517,9 @@ impl Emitter {
             }
         }
         data.displayed_margin = DisplayedMargin {
-            long_exposure: long.is_finite().then_some(long),
-            short_exposure: short.is_finite().then_some(short),
-            total_notional: total.is_finite().then_some(total),
+            long_exposure: (store.positions_complete() && long.is_finite()).then_some(long),
+            short_exposure: (store.positions_complete() && short.is_finite()).then_some(short),
+            total_notional: (store.positions_complete() && total.is_finite()).then_some(total),
         };
         data.displayed_positions = rows;
     }
@@ -693,6 +697,7 @@ mod tests {
             total: 100.0,
             upnl: 0.0,
         });
+        store.reconcile_positions(true);
         store
     }
     fn input() -> Inputs {
@@ -799,6 +804,27 @@ mod tests {
                 .unwrap()
                 .as_str(),
             Some("pro")
+        );
+    }
+
+    #[test]
+    fn incomplete_positions_revoke_risk_on_a_status_only_update() {
+        let mut emitter = Emitter::default();
+        let mut store = store();
+        let input = input();
+        emitter.frame(empty(1000.0), &store, &input, true);
+        assert!(!emitter.data.as_ref().unwrap().orders_risk.is_empty());
+        store.invalidate_positions();
+        let mut changed = safe_cex_engine::wire::FrameWriter::new(vec![], 2000.0);
+        changed.begin(10);
+        changed.end();
+        let frame = emitter.frame(changed.finish(), &store, &input, false);
+        assert_eq!(payload(&frame, Section::OrdersRisk), serde_json::json!({}));
+        assert_eq!(
+            payload(&frame, Section::DisplayedMargin),
+            serde_json::json!({
+                "longExposure": null, "shortExposure": null, "totalNotional": null,
+            })
         );
     }
     #[test]

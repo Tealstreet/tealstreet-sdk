@@ -1432,6 +1432,9 @@ impl Account {
         });
     }
     pub fn on_item(&mut self, cx: &mut Cx<'_, Pending>, request: &mut Request, item: &str) {
+        if matches!(request, Request::Positions { .. }) {
+            cx.store.invalidate_positions();
+        }
         let registered = registered_market(
             cx,
             &self.excluded_perps,
@@ -1774,6 +1777,9 @@ impl Account {
                         }
                     }
                     cx.store.set_positions(snapshot);
+                    cx.store.reconcile_positions(
+                        coverage.rejected() == 0 && !held && unlisted.is_empty(),
+                    );
                     self.update_upnl(cx);
                     if coverage.rejected() != 0 {
                         let error = VenueError::new("Paradex positions: a row could not be mapped");
@@ -2221,6 +2227,8 @@ impl Account {
         true
     }
     fn position_message(&mut self, cx: &mut Cx<'_, Pending>, text: &str) -> bool {
+        cx.store.invalidate_positions();
+        self.bump_positions();
         let Ok(rows) = raw_rows(text) else {
             return false;
         };
@@ -2277,6 +2285,7 @@ impl Account {
                 cx.store.update_positions(|p| {
                     if p.symbol == symbol {
                         p.contracts = 0.;
+                        p.notional = 0.;
                     }
                 });
             }

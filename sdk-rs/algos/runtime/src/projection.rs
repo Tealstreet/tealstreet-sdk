@@ -145,6 +145,7 @@ mod tests {
                 markets: true,
                 tickers: true,
                 positions: true,
+                positions_complete: true,
             },
             coins: None,
             classifications: classified.then(|| {

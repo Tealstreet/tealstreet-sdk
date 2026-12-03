@@ -1090,12 +1090,15 @@ impl Account {
                 ..
             } => {
                 let Ok(row) = serde_json::from_str::<PositionRow<'_>>(item) else {
+                    cx.store.invalidate_positions();
                     skipped.push(position_identity(item, mode(cx)));
                     return;
                 };
                 let symbol = row.symbol.replace('-', "");
                 if self.untracked_market(cx, &symbol) {
                     if row.position_amt != 0.0 {
+                        cx.store.invalidate_positions();
+                        skipped.push(symbol.clone());
                         // Ruled: one unreadable market must not hide every other position.
                         if self.skipped_markets.contains(&symbol) {
                             cx.notice(
@@ -1463,6 +1466,8 @@ impl Account {
                     });
                     rows.extend(kept);
                     cx.store.set_positions(rows);
+                    cx.store
+                        .reconcile_positions(!rejected && unlisted.is_empty());
                     if !settings.is_empty() {
                         self.settings_changed();
                     }
@@ -1754,6 +1759,7 @@ impl Account {
                     }
                 }
                 if let Some((rows, balances)) = selected {
+                    cx.store.invalidate_positions();
                     self.bump_positions();
                     for raw in rows {
                         if balances

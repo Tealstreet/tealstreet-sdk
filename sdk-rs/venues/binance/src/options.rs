@@ -672,12 +672,13 @@ impl BinanceFutures {
                 cx.store.set_currency_balances(currencies);
             }
             Kind::Positions => {
+                cx.store.invalidate_positions();
                 let rows: Vec<PositionRow> =
                     serde_json::from_str(body).map_err(|_| error("Malformed option positions"))?;
                 let mut positions = Vec::new();
                 for row in rows {
                     let quantity = finite(&row.quantity)?;
-                    if quantity == 0. {
+                    if quantity == 0. && finite(&row.mark_value)? == 0. {
                         continue;
                     }
                     if cx.store.market(&row.symbol).is_none() {
@@ -732,6 +733,7 @@ impl BinanceFutures {
                     })
                     .collect();
                 cx.store.set_positions(positions);
+                cx.store.reconcile_positions(true);
                 cx.store.set_settings(settings);
             }
             Kind::Orders => {

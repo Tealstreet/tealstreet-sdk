@@ -1274,6 +1274,7 @@ impl Coinbase {
         let result: Result<(), String> = (|| {
             match req {
                 Request::Positions { rows, .. } => {
+                    cx.store.invalidate_positions();
                     if rows.rows().len() >= MAX_ROWS {
                         return Err("Coinbase positions exceed limit".into());
                     }
@@ -1929,6 +1930,7 @@ impl Coinbase {
                         builder.rejected() == 0,
                         builder.rows().iter().map(|p| p.symbol.as_str()),
                     );
+                    let complete = builder.rejected() == 0;
                     let mut rows =
                         builder.commit(cx.store.positions().iter().cloned(), |p| p.symbol.clone());
                     rows.extend(flat);
@@ -1939,6 +1941,7 @@ impl Coinbase {
                         });
                     }
                     cx.store.set_positions(rows);
+                    cx.store.reconcile_positions(complete);
                     self.account.position_read_revision = Some(read_revision);
                     self.account.position_generation =
                         self.account.position_generation.wrapping_add(1);

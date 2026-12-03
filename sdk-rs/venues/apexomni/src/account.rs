@@ -929,6 +929,7 @@ impl ApexOmni {
         }
         match request {
             Request::Positions { rows, .. } => {
+                cx.store.invalidate_positions();
                 match serde_json::from_str::<wire::PositionRow<'_>>(item)
                     .map_err(|e| e.to_string())
                     .and_then(|raw| {
@@ -1068,6 +1069,7 @@ impl ApexOmni {
                     self.commit_snapshot(cx);
                 } else {
                     let held = self.commit_positions(cx, rows, revision);
+                    cx.store.reconcile_positions(!rejected && !held);
                     self.settle_fresh_positions(cx, read, rejected, held);
                     self.account.account_id = metadata.id;
                     self.account.maker_fee = fees.0;
@@ -1270,6 +1272,7 @@ impl ApexOmni {
             snapshot.positions.expect("positions"),
             snapshot.revision,
         );
+        cx.store.reconcile_positions(!snapshot.rejected && !held);
         self.settle_fresh_positions(cx, snapshot.read, snapshot.rejected, held);
         self.commit_orders(cx, snapshot.orders.expect("orders"), snapshot.revision);
         if let Some((id, maker, taker)) = snapshot.metadata {

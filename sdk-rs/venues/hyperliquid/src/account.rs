@@ -279,6 +279,7 @@ pub struct Account {
     pub suppressed: HashMap<String, f64>,
     /// The read epoch of each dex's last clean order census, "" the main one.
     pub clean_dexes: HashMap<String, u64>,
+    position_clean_dexes: HashSet<String>,
     seen_fills: HashSet<u64>,
     fill_queue: VecDeque<u64>,
     spot_filled: HashMap<String, (String, f64)>,
@@ -1961,6 +1962,7 @@ impl Hyperliquid {
             Request::Mode => self.mode_failed(cx),
             Request::Role => self.role_failed(cx, error),
             Request::State { dex, read, .. } => {
+                self.account.position_clean_dexes.remove(&dex);
                 self.account.inflight.remove(&format!("state:{dex}"));
                 if dex.is_empty() {
                     self.retry_bootstrap_read(cx, BootstrapRead::State);
@@ -2086,6 +2088,7 @@ impl Hyperliquid {
             }
             StateApplied::Held => {}
             StateApplied::Unusable(message) => {
+                self.account.position_clean_dexes.remove(dex);
                 let error = VenueError::new(message);
                 self.account.fresh_positions.failed(cx, key, read, &error);
             }
@@ -2287,6 +2290,8 @@ impl Hyperliquid {
         complete: bool,
         settings_revision: Option<u64>,
     ) -> StateApplied {
+        cx.store.invalidate_positions();
+        self.account.position_clean_dexes.remove(dex);
         if let Some(user) = self.user() {
             cx.record_socket_topic(&["@clearinghouseState|||", user, "|", dex, "|||"]);
         }
@@ -2329,7 +2334,10 @@ impl Hyperliquid {
         let settled = self.discovery_settled();
         for row in &rows {
             let coin = &row.position.coin;
-            if row.position.szi == 0.0 || self.symbol(coin).is_some() || self.excluded_coin(coin) {
+            if (row.position.szi == 0.0 && row.position.position_value == 0.0)
+                || self.symbol(coin).is_some()
+                || self.excluded_coin(coin)
+            {
                 continue;
             }
             if !settled {
@@ -2452,7 +2460,7 @@ impl Hyperliquid {
                 margin = setting.margin_type.unwrap_or(margin);
             }
             positions.retain(|old| old.symbol != symbol);
-            if p.szi == 0.0 {
+            if p.szi == 0.0 && p.position_value == 0.0 {
                 continue;
             }
             let side = if p.szi > 0.0 {
@@ -2511,11 +2519,25 @@ impl Hyperliquid {
         if coverage.rejected() != 0 {
             return StateApplied::Unusable("Hyperliquid positions: a row could not be mapped");
         }
-        let unlisted = rows
+        let unlisted: Vec<String> = rows
             .iter()
-            .filter(|row| row.position.szi != 0.0 && self.excluded_coin(&row.position.coin))
+            .filter(|row| {
+                (row.position.szi != 0.0 || row.position.position_value != 0.0)
+                    && self.excluded_coin(&row.position.coin)
+            })
             .map(|row| row.position.coin.to_string())
             .collect();
+        if unlisted.is_empty() && (authoritative || complete || !dex.is_empty()) {
+            self.account.position_clean_dexes.insert(dex.to_owned());
+        }
+        cx.store.reconcile_positions(
+            self.discovery_settled()
+                && self.account.position_clean_dexes.contains("")
+                && self
+                    .dex_names
+                    .iter()
+                    .all(|dex| self.account.position_clean_dexes.contains(dex)),
+        );
         StateApplied::Committed(unlisted)
     }
     pub(crate) fn account_prices(&mut self, cx: &mut Cx<'_, Pending>) {

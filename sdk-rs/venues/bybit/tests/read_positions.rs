@@ -148,6 +148,20 @@ fn completeness_unreadable_first_snapshot_never_proves_flat() {
     assert!(h.engine.store().loaded().positions);
     assert!(h.engine.store().positions().is_empty());
     assert!(!h.engine.store().positions_complete());
+    read(&mut h, 300);
+    answer_all(&mut h, POSITIONS, EMPTY);
+    assert!(h.engine.store().positions_complete());
+    assert!(matches!(h.result(300), Some(Ok(answer)) if answer == FLAT_ANSWER));
+    let socket = h.socket("/v5/private").unwrap();
+    h.event(Event::WsOpened { socket });
+    h.message(
+        "/v5/private",
+        r#"{"topic":"position","data":[{"symbol":"BTCUSDT","size":{}}]}"#,
+    );
+    assert!(
+        !h.engine.store().positions_complete(),
+        "a rejected stream row revokes a clean census"
+    );
 }
 
 #[test]
@@ -162,12 +176,20 @@ fn completeness_zero_size_with_notional_survives_snapshot_and_stream() {
             read(&mut h, 301);
             answer_all(&mut h, POSITIONS, &sized(symbol, "0"));
         }
-        let row = h.engine.store().positions().iter().find(|p| p.symbol == symbol)
+        let row = h
+            .engine
+            .store()
+            .positions()
+            .iter()
+            .find(|p| p.symbol == symbol)
             .expect("nonzero positionValue must survive zero size");
         assert_eq!(row.contracts, 0.0);
         assert_eq!(row.notional, 51000.0);
         if !stream {
-            assert!(matches!(h.result(301), Some(Err(_))), "unknown exposure cannot be a flat read answer");
+            assert!(
+                matches!(h.result(301), Some(Err(_))),
+                "unknown exposure cannot be a flat read answer"
+            );
         }
     }
 }

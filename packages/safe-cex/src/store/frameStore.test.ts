@@ -181,7 +181,7 @@ it('refuses readiness from the exact 40-byte STATUS-only snapshot, including aft
   view.setUint16(6, 1, true);
   view.setUint16(16, 10, true);
   view.setUint32(20, 16, true);
-  view.setUint32(24, 31, true);
+  view.setUint32(24, 63, true);
   const store = new FrameStore();
   for (const recovered of [false, true]) {
     if (recovered) store.ingest(frame(fixtures.ready), { snapshot: true });
@@ -189,8 +189,28 @@ it('refuses readiness from the exact 40-byte STATUS-only snapshot, including aft
     expect(store.hasMarketIdentity).toBe(false);
     expect(store.hasTickerState).toBe(false);
     expect(store.hasAccountState).toBe(false);
-    expect(store.loaded).toEqual({ markets: false, tickers: false, balance: false, orders: false, positions: false });
+    expect(store.loaded).toEqual({
+      markets: false,
+      tickers: false,
+      balance: false,
+      orders: false,
+      positions: false,
+      positionsComplete: false,
+    });
   }
+});
+
+it('positions loaded without a completeness bit cannot prove flat, and status revokes proof', () => {
+  const store = new FrameStore();
+  store.apply(frame(fixtures.ready));
+  expect(store.loaded.positions).toBe(true);
+  expect(store.loaded.positionsComplete).toBe(false);
+  const loaded = { ...store.loaded, positionsComplete: true };
+  store.apply(nativeFixture({ loaded }));
+  expect(store.loaded.positionsComplete).toBe(true);
+  store.apply(nativeFixture({ loaded: { ...loaded, positionsComplete: false } }));
+  expect(store.loaded.positions).toBe(true);
+  expect(store.loaded.positionsComplete).toBe(false);
 });
 
 it('keeps order and position update counters monotonic through snapshot recovery and reset', () => {

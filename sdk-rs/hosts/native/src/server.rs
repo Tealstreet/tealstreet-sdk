@@ -2511,6 +2511,7 @@ mod tests {
             balance,
             orders,
             positions,
+            positions_complete: false,
         };
         assert_eq!(
             first_unloaded(Loaded::default(), true, true),

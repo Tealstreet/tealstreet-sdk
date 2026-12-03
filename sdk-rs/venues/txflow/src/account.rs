@@ -607,7 +607,7 @@ impl TxFlow {
             "hedge" => PositionMode::Hedged,
             _ => return Err("Unknown TxFlow position mode"),
         };
-        let position = (p.szi.0 != 0.0).then(|| Position {
+        let position = (p.szi.0 != 0.0 || p.position_value.0 != 0.0).then(|| Position {
             id: format!(
                 "{symbol}:{}",
                 if side == PositionSide::Long {
@@ -753,6 +753,9 @@ impl TxFlow {
         request: &mut Request,
         item: &str,
     ) {
+        if matches!(request, Request::State { .. }) {
+            cx.store.invalidate_positions();
+        }
         match request {
             Request::State {
                 positions, hold, ..
@@ -1149,8 +1152,10 @@ impl TxFlow {
         if positions.rejected() == 0 {
             self.account.skip_logged.clear();
         }
+        let complete = positions.rejected() == 0;
         let positions = positions.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
         cx.store.set_positions(positions);
+        cx.store.reconcile_positions(complete);
     }
     fn asset_setting(
         &self,
