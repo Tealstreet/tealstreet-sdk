@@ -107,6 +107,25 @@ fresh one removed the algo, confirmed by independent REST reads. With a 0.0001
 BTC position open, cancelling an entry kept the positional algo and the command
 said why. The account was left flat.
 
+## Trailing-stop amends (TEAL-249)
+
+A trailing stop is edited in place with `PUT /v3/algo/order/{id}`, never cancelled
+and placed again: under the old cancel-then-place, a refused replacement left the
+position without its stop. The body carries `callbackValue` (on a price move) and
+`quantity`, which stays the whole closing-side position as legacy's replacement did.
+
+**Live check (team key, PERP_BTC_USDT, 2026-12-03).** An edit answers
+`{"status":"EDIT_SENT"}` and keeps the algo id; callback and quantity edits apply in
+a second. The high-water mark (`extremePrice`) survives the edit, so the new callback
+is measured from it, `extreme - price` for a sell, rather than from last as a fresh
+placement is: measured from last, widening a stop after a pullback could put it
+past the market. The mark comes from the latest order row (`AlgoMeta::extreme`);
+without one, or with a price on the wrong side of it, the edit is refused `NotSent`.
+Every refusal answered 400 synchronously and left the stop working unchanged: a
+value out of range or off the tick (`-1000`, `errorCode` 317065/317074, classified
+`Rejected` only in that exact shape) and switching between value and rate (`-1005`).
+Any other unclear answer stays Unknown and the edit is never resent.
+
 ## Unknown-outcome telemetry
 
 Unknown-outcome telemetry uses the optional static engine hook and a common

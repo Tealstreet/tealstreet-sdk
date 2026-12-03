@@ -774,43 +774,6 @@ impl Woo {
         {
             return Err("WOO amendment quantity is outside native lot limits".into());
         }
-        if order.kind == OrderType::TrailingStopLoss {
-            let opts = PlaceOrderOpts {
-                symbol: order.symbol.clone(),
-                kind: order.kind,
-                side: order.side,
-                amount: amount.unwrap_or(order.amount),
-                price: Some(price.unwrap_or(order.price)),
-                trigger_price: None,
-                stop_loss: None,
-                take_profit: None,
-                reduce_only: Some(true),
-                time_in_force: None,
-                trigger_type: order.trigger_type,
-                tp_trigger_type: None,
-                sl_trigger_type: order.extra.as_ref().and_then(|e| e.sl_trigger_type),
-                client_order_id: None,
-                close: None,
-                max_slippage_pct: None,
-                stp_mode: None,
-                bybit_bbo: None,
-                bybit_slippage_tolerance_ticks: None,
-                implied_volatility: None,
-            };
-            self.validate_places(cx, std::slice::from_ref(&opts))?;
-            let mut steps = VecDeque::from([write(
-                Method::Delete,
-                format!(
-                    "/v3/algo/order/{}",
-                    order.parent_id.as_deref().unwrap_or(id)
-                ),
-                vec![],
-                None,
-                Accepted::Ids(vec![]),
-            )]);
-            steps.push_back(Step::Build(vec![opts]));
-            return Ok(steps);
-        }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Amendment<'a> {
@@ -818,6 +781,8 @@ impl Woo {
             order_id: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             price: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            callback_value: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             quantity: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -837,6 +802,7 @@ impl Woo {
         let mut body = Amendment {
             order_id: None,
             price: None,
+            callback_value: None,
             quantity: None,
             trigger_price: None,
             child_orders: None,
@@ -850,6 +816,52 @@ impl Woo {
             body.quantity = Some(num::format(num::adjust(quantity, m.precision.amount)));
             body.price = price.map(|v| num::format(num::adjust(v, m.precision.price)));
             format!("/v3/order/{id}")
+        } else if order.kind == OrderType::TrailingStopLoss {
+            // Edited in place, so a refused edit leaves the stop working (TEAL-249). The edit
+            // keeps the high-water mark, so the callback is measured from it, not from last;
+            // the quantity stays the whole position, as legacy's replacement placed it.
+            let closing = if order.side == OrderSide::Buy {
+                PositionSide::Short
+            } else {
+                PositionSide::Long
+            };
+            let contracts = cx
+                .store
+                .positions()
+                .iter()
+                .find(|p| p.symbol == order.symbol && p.side == closing && positive(p.contracts))
+                .ok_or("WOO trailing stop requires an open closing-side position")?
+                .contracts;
+            if let Some(price) = price {
+                let extreme = self.account_trailing_extreme(id).ok_or(
+                    "WOO trailing stop has no reported high-water mark yet; refresh orders and try again",
+                )?;
+                let callback = num::adjust(
+                    if order.side == OrderSide::Buy {
+                        price - extreme
+                    } else {
+                        extreme - price
+                    },
+                    m.precision.price,
+                );
+                if !positive(callback) {
+                    return Err(format!(
+                        "WOO trailing stop price must be {} its high-water mark {}",
+                        if order.side == OrderSide::Buy {
+                            "above"
+                        } else {
+                            "below"
+                        },
+                        num::format(extreme)
+                    ));
+                }
+                body.callback_value = Some(num::format(callback));
+            }
+            body.quantity = Some(num::format(contracts));
+            format!(
+                "/v3/algo/order/{}",
+                order.parent_id.as_deref().unwrap_or(id)
+            )
         } else {
             let p = price.map(|v| num::format(num::adjust(v, m.precision.price)));
             let quantity = amount.map(|v| num::format(num::adjust(v, m.precision.amount)));
@@ -1982,20 +1994,40 @@ fn not_sent(message: impl Into<String>) -> VenueError {
 /// generic `-1012`, captured from a flat account (tests/fixtures/reduce-only-refusal.json).
 const REDUCE_ONLY_ERROR_CODE: i64 = 302_138;
 
+/// A trailing value out of range or off the price tick, under WOO's generic `-1000`.
+/// Captured live editing a trailing stop, which kept working with its old value (TEAL-249).
+const TRAILING_VALUE_ERROR_CODES: [i64; 2] = [317_065, 317_074];
+
+#[derive(Deserialize)]
+struct CodedRefusal {
+    code: i64,
+    #[serde(rename = "errorCode")]
+    error_code: i64,
+    message: String,
+}
+
 /// Only the exact captured shape: a 400 whose integer `code`, integer `errorCode`
 /// and string `message` all parse. Anything else keeps the ordinary classification.
+fn coded_refusal(response: &Response<'_>) -> Option<CodedRefusal> {
+    let refusal = serde_json::from_str::<CodedRefusal>(response.body).ok()?;
+    (response.status == 400).then_some(refusal)
+}
+
 fn reduce_only_refusal(response: &Response<'_>) -> Option<VenueError> {
-    #[derive(Deserialize)]
-    struct Refusal {
-        code: i64,
-        #[serde(rename = "errorCode")]
-        error_code: i64,
-        message: String,
-    }
-    let refusal = serde_json::from_str::<Refusal>(response.body).ok()?;
-    (response.status == 400
-        && (refusal.code, refusal.error_code) == (-1012, REDUCE_ONLY_ERROR_CODE))
-        .then(|| VenueError::reduce_only_refused(refusal.message).venue_code("-1012"))
+    coded_refusal(response)
+        .filter(|r| (r.code, r.error_code) == (-1012, REDUCE_ONLY_ERROR_CODE))
+        .map(|r| VenueError::reduce_only_refused(r.message).venue_code("-1012"))
+}
+
+fn trailing_value_refusal(response: &Response<'_>, message: &str) -> Option<VenueError> {
+    coded_refusal(response)
+        .filter(|r| r.code == -1000 && TRAILING_VALUE_ERROR_CODES.contains(&r.error_code))
+        .map(|_| {
+            VenueError::new(message)
+                .venue_code("-1000")
+                .kind(ErrorKind::Rejected)
+                .outcome(Outcome::Rejected)
+        })
 }
 
 /// A refused write answer, classified by HTTP status and WOO's documented
@@ -2006,7 +2038,9 @@ pub(crate) fn answer_failure(response: &Response<'_>, message: String) -> VenueE
         code: Option<i64>,
         success: Option<bool>,
     }
-    if let Some(refusal) = reduce_only_refusal(response) {
+    if let Some(refusal) =
+        reduce_only_refusal(response).or_else(|| trailing_value_refusal(response, &message))
+    {
         return refusal;
     }
     let error = VenueError::new(message);

@@ -194,6 +194,10 @@ Cancelling an unfilled single-lot BingX bracket entry also cancels its linked TP
 (TEAL-179), as on OKX; a partly filled entry keeps them. Link and failure rules:
 `sdk-rs/venues/bingx/README.md` "Entry-cancel TP/SL cascade".
 
+A WOO trailing-stop amend is one native `PUT /v3/algo/order/{id}` (TEAL-249): a refused edit
+leaves the stop working. The edit keeps WOO's high-water mark, so the callback is measured from
+it, not from last. See `sdk-rs/venues/woo/README.md` "Trailing-stop amends".
+
 Cancelling an unfilled single-lot WOO bracket entry also cancels its linked positional
 TP/SL (TEAL-182), unless a position on that side is open; a partly filled entry keeps it.
 Link and failure rules: `sdk-rs/venues/woo/README.md` "Entry-cancel TP/SL cascade".
