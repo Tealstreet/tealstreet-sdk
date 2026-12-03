@@ -1370,3 +1370,127 @@ fn a_moved_leg_is_followed_to_its_replacement() {
     assert!(h.requests.is_empty(), "{:?}", h.requests);
     assert!(h.done[2].is_ok(), "{:?}", h.done);
 }
+
+/// A stop-loss order `ENTRY` (seeded, reconciled TRIGGER_MARKET) moving under a
+/// position: its cancel is answered and its replacement is left in flight.
+fn stop_move_in_flight() -> (Harness, safe_cex_engine::HttpRequest) {
+    let mut leg = order();
+    leg.kind = OrderType::StopLoss;
+    leg.side = OrderSide::Sell;
+    leg.price = 90.0;
+    leg.reduce_only = true;
+    leg.client_order_id = None;
+    leg.trigger_type = Some(StopTriggerType::MarkPrice);
+    let mut h = Harness::new(Some((leg, "TRIGGER_MARKET")));
+    h.engine.store_mut().set_positions(vec![position()]);
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: ENTRY.into(),
+        price: Some(91.0),
+        amount: None,
+    });
+    assert!(
+        url(&h).contains(&format!("orderId={ENTRY}")),
+        "{:?}",
+        h.done
+    );
+    h.reply(&serde_json::json!({"code":0,"data":{"orderId":ENTRY,"status":"CANCELED","executedQty":"0"}}).to_string());
+    assert!(h.body().contains("\"stopPrice\":91"), "{}", h.body());
+    let replacement = h.requests.remove(0);
+    (h, replacement)
+}
+
+/// Codex FINDINGS on 156e8fb4: a leg this client is moving reads cancelled while
+/// its replacement is still landing, so an open-orders read can't rule it out:
+/// the leg is named.
+#[test]
+fn a_leg_cancelled_by_a_move_still_in_flight_is_named() {
+    // The bracket's stop-loss is the order being moved.
+    let mut leg = order();
+    leg.kind = OrderType::StopLoss;
+    leg.side = OrderSide::Sell;
+    leg.price = 90.0;
+    leg.reduce_only = true;
+    leg.client_order_id = None;
+    leg.trigger_type = Some(StopTriggerType::MarkPrice);
+    let mut h = Harness::new(Some((leg, "TRIGGER_MARKET")));
+    h.place(vec![PlaceOrderOpts {
+        stop_loss: Some(90.0),
+        ..opts()
+    }]);
+    let client = serde_json::from_str::<serde_json::Value>(h.body()).unwrap()["clientOrderId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.reply(r#"{"code":0,"data":{"orderId":800}}"#);
+    h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{ENTRY}}}}}"#));
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+    h.engine.store_mut().set_positions(vec![position()]);
+    h.command(Command::AmendOrder {
+        command: 2,
+        id: ENTRY.into(),
+        price: Some(91.0),
+        amount: None,
+    });
+    h.reply(&serde_json::json!({"code":0,"data":{"orderId":ENTRY,"status":"CANCELED","executedQty":"0"}}).to_string());
+    let replacement = h.requests.remove(0);
+
+    h.engine.store_mut().set_orders(vec![Order {
+        id: "800".into(),
+        client_order_id: Some(client.clone()),
+        ..order()
+    }]);
+    h.command(Command::CancelOrders {
+        command: 3,
+        ids: vec!["800".into()],
+    });
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED)
+            .replace(ENTRY, "800")
+            .replace(&format!("{STEM}eb"), &client),
+    ));
+    assert!(url(&h).contains(&format!("orderId={ENTRY}")), "{}", url(&h));
+    h.reply(&order_reply(
+        &leg_row('s', 0, "SELL", "CANCELLED")
+            .replace("\"orderId\":0", &format!("\"orderId\":{ENTRY}"))
+            .replace(&format!("{STEM}s"), ""),
+    ));
+    assert!(h.requests.is_empty(), "{:?}", h.requests);
+    let message = failure(&h);
+    assert!(
+        message.contains(&format!(
+            "stop-loss {ENTRY} of cancelled entry 800 may still be open (it is being moved)"
+        )),
+        "{message}"
+    );
+    h.requests.push(replacement);
+}
+
+/// Codex FINDINGS on 156e8fb4: an open-orders read that finds nothing while a
+/// stop move on the symbol is still landing proves nothing: the warning stays.
+#[test]
+fn an_open_orders_read_during_a_stop_move_on_the_symbol_still_warns() {
+    let (mut h, replacement) = stop_move_in_flight();
+    h.engine.store_mut().set_orders(vec![Order {
+        id: "800".into(),
+        ..linked('b')
+    }]);
+    h.command(Command::CancelOrders {
+        command: 2,
+        ids: vec!["800".into()],
+    });
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace(ENTRY, "800"),
+    ));
+    assert_open_orders_read(&h);
+    h.reply(&open_orders(&[]));
+    assert!(h.requests.is_empty(), "{:?}", h.requests);
+    let message = failure(&h);
+    assert!(
+        message.contains("Entry 800 was cancelled")
+            && message.contains("may still be open")
+            && message.contains("move on the symbol hasn’t finished"),
+        "{message}"
+    );
+    h.requests.push(replacement);
+}

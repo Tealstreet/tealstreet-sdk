@@ -146,9 +146,14 @@ pub(super) enum Placement {
     /// Not placed by this client, refused, or long forgotten.
     Unplaced,
 }
-/// Every cascaded leg's placement, gathered before the cascade's run is borrowed.
+/// Every cascaded leg's placement, and this client's stop moves still in
+/// progress, gathered afresh for each cascade callback.
 #[derive(Default)]
-pub(super) struct LegFacts(Vec<(String, Placement)>);
+pub(super) struct LegFacts {
+    legs: Vec<(String, Placement)>,
+    /// Moved orders (native ID, symbol) whose replacement isn't settled yet.
+    moving: Vec<(String, String)>,
+}
 impl LegFacts {
     pub(super) fn gather(
         command: CommandId,
@@ -178,10 +183,37 @@ impl LegFacts {
                 (client, placement)
             })
             .collect();
-        Self(facts)
+        let moving = jobs
+            .values()
+            .filter(|run| run.job.replaces_cancelled.is_some())
+            .filter(|run| {
+                run.job
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step.call, Call::Place))
+                    || run.writes.any_unresolved()
+            })
+            .filter_map(|run| run.job.guard.as_ref())
+            .map(|guard| (guard.order.id.clone(), guard.order.symbol.clone()))
+            .collect();
+        Self {
+            legs: facts,
+            moving,
+        }
+    }
+    /// The order this client is moving: its replacement may land later.
+    fn moving(&self, id: &str) -> bool {
+        self.moving.iter().any(|(moving, _)| moving == id)
+    }
+    /// Some stop on this market is being moved; an open-orders read can't see
+    /// a replacement that hasn't landed.
+    fn moving_on(&self, market: &str) -> bool {
+        self.moving
+            .iter()
+            .any(|(_, symbol)| symbol.replace('-', "") == market.replace('-', ""))
     }
     fn get(&self, client: &str) -> Placement {
-        self.0
+        self.legs
             .iter()
             .find(|(known, _)| known == client)
             .map_or(Placement::Unplaced, |(_, placement)| placement.clone())
@@ -817,8 +849,12 @@ impl Cascade {
                 let probe = &mut self.probes[index];
                 probe.reading = false;
                 let cause = probe.cause;
+                let moving = facts.moving_on(&probe.market);
                 let note = match candidates {
-                    Ok(candidates) if candidates.is_empty() => None,
+                    Ok(candidates) if candidates.is_empty() && !moving => None,
+                    Ok(candidates) if candidates.is_empty() => Some(probe.note(&format!(
+                        "{cause}, and a stop-loss or take-profit move on the symbol hasn’t finished"
+                    ))),
                     Ok(candidates) => Some(probe.note(&format!(
                         "{cause}, and BingX reports these conditional orders open on the symbol: {}",
                         listed(&candidates)
@@ -912,6 +948,15 @@ impl Cascade {
                         });
                     }
                     // Cancelled elsewhere, perhaps moved: whatever replaced it is unknown here.
+                    // Moved by this client: its replacement is open or still landing.
+                    Ok(Leg::Cancelled(id))
+                        if facts.moving(&id)
+                            || matches!(facts.get(&expected), Placement::Placed(now) if now != id) =>
+                    {
+                        let note = entry.leg_unknown(kind, Some(&id), "it is being moved");
+                        entry.settle_leg(kind);
+                        self.notes.push(note);
+                    }
                     Ok(Leg::Cancelled(id)) if !self.cancelling.contains(&id) => {
                         entry.settle_leg(kind);
                         let (id, market) = (entry.id.clone(), entry.market.clone());

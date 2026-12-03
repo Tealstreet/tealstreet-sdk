@@ -183,6 +183,14 @@ impl Journals {
         })
     }
 
+    /// Some call was sent and its outcome isn't proven yet.
+    pub(super) fn any_unresolved(&self) -> bool {
+        self.plan
+            .outcomes()
+            .iter()
+            .any(|row| matches!(row.result, ElementResult::Unknown { .. }))
+    }
+
     pub(super) fn placed_count(&self, end: usize) -> usize {
         self.plan.outcomes().into_iter().take(end).filter(|row| {
             matches!(&row.result, ElementResult::Placed { order_ids } if !order_ids.is_empty())
