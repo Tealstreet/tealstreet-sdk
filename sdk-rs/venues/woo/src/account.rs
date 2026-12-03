@@ -73,7 +73,7 @@ pub enum Request {
         algo: bool,
         page: u32,
         rows: Vec<Order>,
-        classifications: Vec<(String, AlgoMeta)>,
+        classifications: Vec<(String, bool)>,
         skipped: Skipped,
         bad: bool,
     },
@@ -167,23 +167,16 @@ impl RowIds<'_> {
     }
 }
 #[derive(Clone, Default)]
-pub struct AlgoMeta {
+pub(crate) struct AlgoMeta {
     pub positional: bool,
-    /// A trailing stop's last reported high-water mark: its edits measure from it (TEAL-249).
-    pub extreme: Option<f64>,
-    /// The private connection epoch the mark was reported in.
-    pub extreme_epoch: u64,
 }
 struct OrdersJoin {
     token: OrderSnapshotToken,
     generation: u64,
     revision: u64,
-    /// The private connection epoch when the snapshot started: its marks may predate
-    /// a reconnect that lands before the pages do (TEAL-249).
-    epoch: u64,
     regular: Vec<Order>,
     algo: Vec<Order>,
-    classifications: Vec<(String, AlgoMeta)>,
+    classifications: Vec<(String, bool)>,
     skipped: Vec<String>,
     /// A page skipped a row without an id: absence removes no stored order.
     unidentified: bool,
@@ -503,14 +496,6 @@ impl Woo {
     pub(crate) fn account_algo_positional(&self, id: &str) -> bool {
         self.account.algos.get(id).is_some_and(|m| m.positional)
     }
-    pub(crate) fn account_trailing_extreme(&self, id: &str) -> Option<f64> {
-        let c = &self.account.connection;
-        self.account
-            .algos
-            .get(id)
-            .filter(|m| c.open && m.extreme_epoch == c.epoch)
-            .and_then(|m| m.extreme)
-    }
     pub(crate) fn account_upsert(&mut self, cx: &mut Cx<'_, Pending>, mut row: Order) {
         if let Some(old) = cx.store.order(&row.id) {
             row.filled = row.filled.max(old.filled);
@@ -707,7 +692,6 @@ impl Woo {
             token,
             generation,
             revision: self.account.revision,
-            epoch: self.account.connection.epoch,
             regular: vec![],
             algo: vec![],
             classifications: vec![],
@@ -774,7 +758,6 @@ impl Woo {
         }
         let c = &mut self.account.connection;
         c.open = true;
-        c.epoch += 1;
         c.ping_at = cx.now;
         if let Some(identity) = &self.options.credentials {
             cx.send_signed(
@@ -815,7 +798,6 @@ impl Woo {
         let c = &mut self.account.connection;
         c.socket = None;
         c.open = false;
-        c.epoch += 1;
         true
     }
     fn account_classification(
@@ -827,19 +809,6 @@ impl Woo {
         parent.is_some_and(|p| p.algo_type == "POSITIONAL_TP_SL")
             || row.algo_type == "POSITIONAL_TP_SL"
             || self.account.algos.get(id).is_some_and(|m| m.positional)
-    }
-    fn account_algo_meta(
-        &self,
-        id: &str,
-        row: &OrderRow<'_>,
-        parent: Option<&OrderRow<'_>>,
-    ) -> AlgoMeta {
-        AlgoMeta {
-            positional: self.account_classification(id, row, parent),
-            // A row without a mark clears it: an older one is no proof WOO still uses it.
-            extreme: row.extreme_price.filter(|v| v.is_finite() && *v > 0.0),
-            extreme_epoch: self.account.connection.epoch,
-        }
     }
     fn account_map_order(
         &self,
@@ -1212,7 +1181,7 @@ impl Woo {
                         if *algo {
                             classifications.push((
                                 order.id.clone(),
-                                self.account_algo_meta(&order.id, leaf, parent),
+                                self.account_classification(&order.id, leaf, parent),
                             ));
                         }
                         rows.push(order);
@@ -1482,7 +1451,6 @@ impl Woo {
                 };
                 let more = meta.total > meta.records_per_page.saturating_mul(u64::from(page));
                 let join = self.account.orders.as_mut().unwrap();
-                let epoch = join.epoch;
                 let dest = if algo {
                     &mut join.algo
                 } else {
@@ -1505,15 +1473,6 @@ impl Woo {
                             .iter()
                             .find(|(id, _)| id == &row.id)
                             .cloned()
-                            .map(|(id, meta)| {
-                                (
-                                    id,
-                                    AlgoMeta {
-                                        extreme_epoch: epoch,
-                                        ..meta
-                                    },
-                                )
-                            })
                     }));
                 if more {
                     if !added || page >= 1000 {
@@ -1536,9 +1495,9 @@ impl Woo {
                 if join.algo_done && join.regular_done {
                     let join = self.account.orders.take().unwrap();
                     let admitted = cx.store.commit_orders_snapshot([join.token], |current| {
-                        for (id, meta) in join.classifications {
+                        for (id, positional) in join.classifications {
                             if self.account_revision(&id) <= join.revision {
-                                self.account.algos.insert(id, meta);
+                                self.account.algos.insert(id, AlgoMeta { positional });
                             }
                         }
                         let mut combined = join.regular;
@@ -1859,8 +1818,10 @@ impl Woo {
             return;
         };
         if algo {
-            let meta = self.account_algo_meta(&order.id, r, parent);
-            self.account.algos.insert(order.id.clone(), meta);
+            let positional = self.account_classification(&order.id, r, parent);
+            self.account
+                .algos
+                .insert(order.id.clone(), AlgoMeta { positional });
         }
         let baseline = self
             .account

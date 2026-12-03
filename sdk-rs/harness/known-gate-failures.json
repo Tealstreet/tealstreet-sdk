@@ -47785,7 +47785,7 @@
     },
     {
       "venue": "woo",
-      "tapeSha256": "d60aadcdde3c9e0e3e42b0fb9c394bb36e85156abbd725322b5a7cc02eef0908",
+      "tapeSha256": "8c7925df9c084d4f5f3859a774917491b8729f828ab8cb169a2efb927d06d6b2",
       "tape": "sdk-rs/harness/tapes/woo-private.jsonl",
       "diagnostics": [
         {

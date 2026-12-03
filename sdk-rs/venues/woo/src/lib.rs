@@ -72,9 +72,6 @@ struct Connection {
     feed: Option<safe_cex_engine::socket_lifecycle::FeedId>,
     socket: Option<SocketId>,
     open: bool,
-    /// Bumped on every private open and close: a trailing stop's high-water mark is
-    /// trusted only when reported within the current connection (TEAL-249).
-    epoch: u64,
     ping_at: f64,
 }
 struct Buffered {

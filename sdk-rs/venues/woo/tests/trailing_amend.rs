@@ -1,7 +1,8 @@
 //! TEAL-249: a trailing stop is edited in place, never cancelled and placed again.
 //! Live (2026-12-03, PERP_BTC_USDT): `PUT /v3/algo/order/{id}` with `callbackValue`
 //! and `quantity` answers `EDIT_SENT` and keeps the id; the high-water mark survives
-//! the edit; refused values answer 400 and leave the stop working.
+//! the edit; refused values answer 400 and leave the stop working. A price edit reads
+//! the stop first and measures its callback from the mark WOO reports then.
 mod support;
 use safe_cex_engine::model::OrderStatus;
 use safe_cex_engine::{
@@ -17,21 +18,16 @@ const NO_ORDERS: &str =
     r#"{"success":true,"meta":{"total":0,"records_per_page":100,"current_page":1},"rows":[]}"#;
 /// Trails 1000 under a 60000 high: its stop shows at 59000.
 const TRAILING: &str = r#"{"success":true,"data":{"meta":{"total":1,"records_per_page":100,"current_page":1},"rows":[{"symbol":"PERP_BTC_USDT","algoOrderId":500,"rootAlgoOrderId":500,"algoType":"TRAILING_STOP","algoStatus":"NEW","side":"SELL","type":"MARKET","quantity":0.02,"totalExecutedQuantity":0,"reduceOnly":true,"triggerPriceType":"MARKET_PRICE","callbackValue":1000,"extremePrice":60000}]}}"#;
+/// The stop as `GET /v3/algo/order/500` reports it, with the given high-water mark.
+fn read_body(extreme: &str) -> String {
+    format!(
+        r#"{{"success":true,"data":{{"algoOrderId":500,"algoType":"TRAILING_STOP","algoStatus":"NEW","side":"SELL","triggerPriceType":"MARKET_PRICE","quantity":0.02,"callbackValue":1000,"extremePrice":{extreme}}}}}"#
+    )
+}
 const EDIT_SENT: &str =
     r#"{"success":true,"data":{"status":"EDIT_SENT"},"timestamp":1796273371113}"#;
 
 fn loaded() -> (TestEngine, SocketId) {
-    let (mut e, socket, algo) = loading();
-    response(&mut e, &algo, 45.0, TRAILING);
-    e.drain_actions().for_each(drop);
-    assert_eq!(e.store().order("500").unwrap().price, 59000.0);
-    (e, socket)
-}
-
-/// Booted with the stream open and the post-open re-read's algo page left in flight.
-/// The startup snapshot began before the stream opened, so the engine reads again;
-/// only that read's marks are current enough to edit from (TEAL-249).
-fn loading() -> (TestEngine, SocketId, HttpRequest) {
     let mut e = safe_cex_engine::test_support::seeded_engine(Woo::new(Options {
         key: Some("replay-key".into()),
         secret: Some("replay-secret".into()),
@@ -58,7 +54,6 @@ fn loading() -> (TestEngine, SocketId, HttpRequest) {
     let info = http(&actions, "/v3/accountinfo");
     response(&mut e, &info, 30.0, INFO);
     actions.extend(e.drain_actions());
-    let mut again: Vec<Action> = vec![];
     for (path, body) in [
         ("/v3/positions", POS),
         ("/v1/orders?", NO_ORDERS),
@@ -66,21 +61,10 @@ fn loading() -> (TestEngine, SocketId, HttpRequest) {
     ] {
         let r = http(&actions, path);
         response(&mut e, &r, 40.0, body);
-        let drained: Vec<Action> = e.drain_actions().collect();
-        again.extend(drained.iter().cloned());
-        actions.extend(drained);
+        actions.extend(e.drain_actions());
     }
-    for (path, body) in [("/v3/positions", POS), ("/v1/orders?", NO_ORDERS)] {
-        if let Some(r) = again.iter().rev().find_map(|a| match a {
-            Action::Http(r) if r.url.contains(path) => Some(r.clone()),
-            _ => None,
-        }) {
-            response(&mut e, &r, 42.0, body);
-            again.extend(e.drain_actions());
-        }
-    }
-    let algo = http(&again, "/v3/algo/orders?");
-    (e, socket, algo)
+    assert_eq!(e.store().order("500").unwrap().price, 59000.0);
+    (e, socket)
 }
 
 fn http(actions: &[Action], path: &str) -> HttpRequest {
@@ -105,6 +89,21 @@ fn amend(e: &mut TestEngine, now: f64, price: Option<f64>, amount: Option<f64>) 
         }),
     );
     released_actions(e, now)
+}
+
+/// The price edit's fresh read of the stop.
+fn stop_read(actions: &[Action]) -> HttpRequest {
+    let read = http(actions, "/v3/algo/order/500");
+    assert_eq!(read.method, Method::Get, "the price edit reads first");
+    read
+}
+
+/// Amends the stop's price and answers its read with `extreme`.
+fn price_edit(e: &mut TestEngine, price: f64, extreme: &str) -> Vec<Action> {
+    let a = amend(e, 100.0, Some(price), None);
+    assert!(writes(&a).is_empty(), "nothing is written before the read");
+    let read = stop_read(&a);
+    reply(e, &read, 105.0, 200, &read_body(extreme))
 }
 
 fn writes(actions: &[Action]) -> Vec<&HttpRequest> {
@@ -146,7 +145,7 @@ fn reply(e: &mut TestEngine, r: &HttpRequest, now: f64, status: u16, body: &str)
 #[test]
 fn a_price_move_edits_the_callback_from_the_high_water_mark_in_place() {
     let (mut e, _) = loaded();
-    let a = amend(&mut e, 100.0, Some(59200.0), None);
+    let a = price_edit(&mut e, 59200.0, "60000");
     let sent = writes(&a);
     assert_eq!(sent.len(), 1, "one edit and no cancel: {sent:?}");
     assert_eq!(sent[0].method, Method::Put);
@@ -162,17 +161,11 @@ fn a_price_move_edits_the_callback_from_the_high_water_mark_in_place() {
 }
 
 #[test]
-fn the_callback_follows_the_latest_reported_high_water_mark() {
-    let (mut e, socket) = loaded();
-    ws(
-        &mut e,
-        socket,
-        50.0,
-        r#"{"topic":"algoexecutionreportv2","data":{"symbol":"PERP_BTC_USDT","algoOrderId":500,"algoType":"TRAILING_STOP","algoStatus":"REPLACED","side":"SELL","quantity":0.02,"extremePrice":60500,"callbackValue":1000}}"#,
-    );
-    e.drain_actions().for_each(drop);
-    assert_eq!(e.store().order("500").unwrap().price, 59500.0);
-    let a = amend(&mut e, 100.0, Some(59200.0), None);
+fn the_callback_is_measured_from_the_mark_woo_reports_at_the_edit() {
+    // The stored row still says 60000; WOO's read says the high is now 60500.
+    let (mut e, _) = loaded();
+    e.store_mut().update_ticker("BTCUSDT", |t| t.last = 60300.0);
+    let a = price_edit(&mut e, 59200.0, "60500");
     assert_eq!(
         writes(&a)[0].body.as_deref(),
         Some(r#"{"callbackValue":"1300","quantity":"0.02"}"#)
@@ -207,7 +200,7 @@ fn captured_refusals_are_rejected_and_the_stop_keeps_working() {
         ),
     ] {
         let (mut e, _) = loaded();
-        let a = amend(&mut e, 100.0, Some(59200.0), None);
+        let a = price_edit(&mut e, 59200.0, "60000");
         let a = reply(&mut e, writes(&a)[0], 110.0, 400, body);
         let error = outcome(&a).unwrap_err();
         assert_eq!(error.outcome, Some(Outcome::Rejected), "{body}");
@@ -222,7 +215,7 @@ fn captured_refusals_are_rejected_and_the_stop_keeps_working() {
 #[test]
 fn an_unclear_edit_answer_is_unknown_and_never_resent() {
     let (mut e, _) = loaded();
-    let a = amend(&mut e, 100.0, Some(59200.0), None);
+    let a = price_edit(&mut e, 59200.0, "60000");
     let a = reply(&mut e, writes(&a)[0], 110.0, 502, "bad gateway");
     assert_eq!(outcome(&a).unwrap_err().outcome, Some(Outcome::Unknown));
     assert!(writes(&a).is_empty());
@@ -232,28 +225,70 @@ fn an_unclear_edit_answer_is_unknown_and_never_resent() {
 #[test]
 fn a_price_on_the_wrong_side_of_the_high_water_mark_is_refused_before_sending() {
     let (mut e, _) = loaded();
-    let a = amend(&mut e, 100.0, Some(60000.0), None);
+    let a = price_edit(&mut e, 60000.0, "60000");
     assert!(writes(&a).is_empty());
     assert_eq!(outcome(&a).unwrap_err().outcome, Some(Outcome::NotSent));
 }
 
+/// Claude's review on #4039 at d5216b4f: a mark behind the market would put the
+/// trigger past it, so the stop would fire at once while reporting success.
 #[test]
-fn an_unknown_high_water_mark_is_refused_before_sending() {
+fn a_mark_behind_the_market_is_refused_before_sending() {
     let (mut e, _) = loaded();
-    let mut copy = e.store().order("500").unwrap().clone();
-    copy.id = "501".into();
-    copy.parent_id = Some("501".into());
-    e.store_mut().set_orders(vec![copy]);
-    e.handle(
-        100.0,
-        Event::Command(Command::AmendOrder {
-            command: 7,
-            id: "501".into(),
-            price: Some(59200.0),
-            amount: None,
-        }),
+    e.store_mut().update_ticker("BTCUSDT", |t| t.last = 60300.0);
+    let a = price_edit(&mut e, 59900.0, "60000");
+    assert!(writes(&a).is_empty(), "no edit from a stale mark");
+    let error = outcome(&a).unwrap_err();
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert!(
+        error.message.contains("cancel and re-place"),
+        "{}",
+        error.message
     );
-    let a = released_actions(&mut e, 100.0);
+}
+
+#[test]
+fn a_read_that_fails_or_omits_the_mark_is_refused_before_sending() {
+    for (status, body) in [
+        (502, "bad gateway".to_owned()),
+        (
+            200,
+            r#"{"success":false,"code":-1000,"message":"busy"}"#.to_owned(),
+        ),
+        (200, read_body("null")),
+        (200, read_body("0")),
+        (200, r#"{"success":true}"#.to_owned()),
+    ] {
+        let (mut e, _) = loaded();
+        let a = amend(&mut e, 100.0, Some(59200.0), None);
+        let read = stop_read(&a);
+        let a = reply(&mut e, &read, 105.0, status, &body);
+        assert!(
+            writes(&a).is_empty(),
+            "no edit without a fresh mark: {body}"
+        );
+        assert_eq!(
+            outcome(&a).unwrap_err().outcome,
+            Some(Outcome::NotSent),
+            "{body}"
+        );
+        assert_eq!(e.store().order("500").unwrap().status, OrderStatus::Open);
+    }
+}
+
+#[test]
+fn an_unanswered_read_is_refused_before_sending() {
+    let (mut e, _) = loaded();
+    let a = amend(&mut e, 100.0, Some(59200.0), None);
+    let read = stop_read(&a);
+    e.handle(
+        105.0,
+        Event::HttpFailed {
+            request: read.id,
+            error: "timeout",
+        },
+    );
+    let a = released_actions(&mut e, 105.0);
     assert!(writes(&a).is_empty());
     assert_eq!(outcome(&a).unwrap_err().outcome, Some(Outcome::NotSent));
 }
@@ -268,31 +303,6 @@ fn a_trailing_edit_without_a_closing_position_is_refused_before_sending() {
 }
 
 #[test]
-fn a_mark_reported_before_the_stream_dropped_is_refused_before_sending() {
-    let (mut e, socket) = loaded();
-    e.handle(50.0, Event::WsClosed { socket, code: 1006 });
-    e.drain_actions().for_each(drop);
-    let a = amend(&mut e, 100.0, Some(59200.0), None);
-    assert!(writes(&a).is_empty(), "no edit from an unproven mark");
-    assert_eq!(outcome(&a).unwrap_err().outcome, Some(Outcome::NotSent));
-}
-
-#[test]
-fn a_report_without_a_mark_clears_the_old_one() {
-    let (mut e, socket) = loaded();
-    ws(
-        &mut e,
-        socket,
-        50.0,
-        r#"{"topic":"algoexecutionreportv2","data":{"symbol":"PERP_BTC_USDT","algoOrderId":500,"algoType":"TRAILING_STOP","algoStatus":"REPLACED","side":"SELL","quantity":0.02,"callbackValue":1000}}"#,
-    );
-    e.drain_actions().for_each(drop);
-    let a = amend(&mut e, 100.0, Some(59200.0), None);
-    assert!(writes(&a).is_empty(), "no edit from a carried-over mark");
-    assert_eq!(outcome(&a).unwrap_err().outcome, Some(Outcome::NotSent));
-}
-
-#[test]
 fn an_edit_answer_without_edit_sent_is_unknown_and_never_resent() {
     for body in [
         r#"{"success":true}"#,
@@ -300,7 +310,7 @@ fn an_edit_answer_without_edit_sent_is_unknown_and_never_resent() {
         r#"{"success":true,"data":{"status":"PENDING"}}"#,
     ] {
         let (mut e, _) = loaded();
-        let a = amend(&mut e, 100.0, Some(59200.0), None);
+        let a = price_edit(&mut e, 59200.0, "60000");
         let a = reply(&mut e, writes(&a)[0], 110.0, 200, body);
         assert_eq!(
             outcome(&a).unwrap_err().outcome,
@@ -309,40 +319,4 @@ fn an_edit_answer_without_edit_sent_is_unknown_and_never_resent() {
         );
         assert!(writes(&a).is_empty(), "nothing is resent: {body}");
     }
-}
-
-#[test]
-fn a_mark_from_a_snapshot_sent_before_a_reconnect_is_refused_before_sending() {
-    let (mut e, socket, algo) = loading();
-    e.handle(41.0, Event::WsClosed { socket, code: 1006 });
-    let mut seen: Vec<Action> = e.drain_actions().collect();
-    let mut reopened = None;
-    for _ in 0..4 {
-        reopened = seen.iter().find_map(|a| match a {
-            Action::WsConnect { socket, url, .. } if url.contains("/private/") => Some(*socket),
-            _ => None,
-        });
-        if reopened.is_some() {
-            break;
-        }
-        let Some((timer, at)) = seen.iter().find_map(|a| match a {
-            Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
-            _ => None,
-        }) else {
-            break;
-        };
-        e.handle(at, Event::TimerFired { timer });
-        seen = e.drain_actions().collect();
-    }
-    let reopened = reopened.expect("the private stream reconnects");
-    e.handle(60.0, Event::WsOpened { socket: reopened });
-    ws(&mut e, reopened, 60.5, r#"{"event":"auth","success":true}"#);
-    e.drain_actions().for_each(drop);
-    // The snapshot sent before the drop lands after the reconnect.
-    response(&mut e, &algo, 70.0, TRAILING);
-    e.drain_actions().for_each(drop);
-    assert_eq!(e.store().order("500").unwrap().price, 59000.0);
-    let a = amend(&mut e, 100.0, Some(59200.0), None);
-    assert!(writes(&a).is_empty(), "no edit from a pre-reconnect mark");
-    assert_eq!(outcome(&a).unwrap_err().outcome, Some(Outcome::NotSent));
 }

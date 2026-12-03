@@ -119,11 +119,15 @@ position without its stop. The body carries `callbackValue` (on a price move) an
 a second. The high-water mark (`extremePrice`) survives the edit, so the new callback
 is measured from it, `extreme - price` for a sell, rather than from last as a fresh
 placement is: measured from last, widening a stop after a pullback could put it
-past the market. The mark comes from the latest order row (`AlgoMeta::extreme`)
-and is trusted only within the private connection that reported it: a close or
-reopen voids it, a snapshot's marks carry the connection it started in, and a row
-without a mark clears it. With no current mark, or a
-price on the wrong side of it, the edit is refused `NotSent`.
+past the market. A price edit first reads the stop (`GET /v3/algo/order/{id}`) and
+measures from the `extremePrice` WOO reports then, never from a stored mark: WOO is
+not shown to push a row on every advance, so a stored mark can be stale. A read that
+fails, omits the mark or no longer shows a working trailing stop refuses `NotSent`,
+as does a mark behind the market (a sell's below its trigger reference, a buy's
+above it), which would put the trigger past the market; the user is told to cancel
+and re-place. WOO can still move the mark in the milliseconds between the read and
+the edit; that window is an accepted residual. A price on the wrong side of the
+mark is refused `NotSent` too.
 Every refusal answered 400 synchronously and left the stop working unchanged: a
 value out of range or off the tick (`-1000`, `errorCode` 317065/317074, classified
 `Rejected` only in that exact shape) and switching between value and rate (`-1005`).

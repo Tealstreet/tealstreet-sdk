@@ -118,6 +118,8 @@ const amendedSnapshot = () => {
 amendedSnapshot();
 http('DELETE', '/v3/algo/order/500', null, { success: true, status: 'CANCEL_SENT' }, undefined, ts);
 http('POST', '/v3/algo/order', null, algoPlaced([501]), trailing(800), ts);
+// Rust reads the stop first and measures the callback from the mark WOO reports then.
+http('GET', '/v3/algo/order/500', null, ok({ algoOrderId: 500, algoType: 'TRAILING_STOP', algoStatus: 'NEW', side: 'SELL', triggerPriceType: 'MARKET_PRICE', quantity: 0.023, callbackValue: 1000, extremePrice: 60000 }), undefined, rust);
 http('PUT', '/v3/algo/order/500', null, ok({ status: 'EDIT_SENT' }), { callbackValue: '800', quantity: '0.023' }, rust);
 algoWs(5500, [{ algoOrderId: 500, algoStatus: 'CANCELLED' }, amended.ts], ts);
 algoWs(5500, [{ ...amended.rust, algoStatus: 'REPLACED' }], rust);

@@ -1,7 +1,7 @@
 //! FIFO commands; all placement reads and validation precede the first write.
 use crate::{
     Pending, Woo, native,
-    wire::{Envelope, id, number},
+    wire::{Envelope, id, number, optional_number},
 };
 use safe_cex_engine::model::*;
 use safe_cex_engine::text::JoinWith;
@@ -64,6 +64,18 @@ enum Step {
     },
     /// A read or leg cancel following an unfilled linked entry's cancel (TEAL-182).
     Cascade(cascade::Call),
+    /// A trailing stop's fresh read before its price edit (TEAL-249).
+    TrailingRead(Box<TrailingRead>),
+}
+#[derive(Clone)]
+struct TrailingRead {
+    id: String,
+    root: String,
+    symbol: String,
+    side: OrderSide,
+    price: f64,
+    tick: f64,
+    quantity: String,
 }
 pub struct Request {
     command: CommandId,
@@ -221,6 +233,8 @@ fn write(
         accepted,
     }
 }
+const TRAILING_UNREAD: &str =
+    "WOO's current trailing stop couldn't be read, so nothing was changed. Try again";
 fn json<T: Serialize>(value: &T) -> Result<String, String> {
     serde_json::to_string(value).map_err(|e| e.to_string())
 }
@@ -835,29 +849,19 @@ impl Woo {
                 .ok_or("WOO trailing stop requires an open closing-side position")?
                 .contracts;
             if let Some(price) = price {
-                let extreme = self.account_trailing_extreme(id).ok_or(
-                    "WOO trailing stop has no reported high-water mark yet; refresh orders and try again",
-                )?;
-                let callback = num::adjust(
-                    if order.side == OrderSide::Buy {
-                        price - extreme
-                    } else {
-                        extreme - price
+                // The callback is measured from the mark WOO holds now, read just before
+                // the edit; a stored one may be stale (TEAL-249).
+                return Ok(VecDeque::from([Step::TrailingRead(Box::new(
+                    TrailingRead {
+                        id: id.into(),
+                        root: order.parent_id.clone().unwrap_or_else(|| id.into()),
+                        symbol: order.symbol.clone(),
+                        side: order.side,
+                        price,
+                        tick: m.precision.price,
+                        quantity: num::format(contracts),
                     },
-                    m.precision.price,
-                );
-                if !positive(callback) {
-                    return Err(format!(
-                        "WOO trailing stop price must be {} its high-water mark {}",
-                        if order.side == OrderSide::Buy {
-                            "above"
-                        } else {
-                            "below"
-                        },
-                        num::format(extreme)
-                    ));
-                }
-                body.callback_value = Some(num::format(callback));
+                ))]));
             }
             body.quantity = Some(num::format(contracts));
             format!(
@@ -894,6 +898,100 @@ impl Woo {
             Some(json(&body)?),
             accepted,
         )]))
+    }
+    /// The price edit of a trailing stop, measured from the high-water mark WOO
+    /// reports for it now. WOO can still move the mark in the milliseconds between
+    /// this read and the edit: that window is an accepted residual (TEAL-249).
+    fn trailing_edit(
+        &self,
+        cx: &Cx<'_, Pending>,
+        read: &TrailingRead,
+        response: &Response<'_>,
+    ) -> Result<Step, String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Row {
+            #[serde(deserialize_with = "id")]
+            algo_order_id: String,
+            algo_type: String,
+            #[serde(default)]
+            algo_status: Option<String>,
+            #[serde(default, deserialize_with = "optional_number")]
+            extreme_price: Option<f64>,
+            #[serde(default)]
+            trigger_price_type: Option<String>,
+        }
+        if response.status >= 400 {
+            return Err(TRAILING_UNREAD.into());
+        }
+        let row: Row = Envelope::checked(response.body)
+            .and_then(|e| e.payload().map(str::to_owned))
+            .and_then(|data| serde_json::from_str(&data).map_err(|e| e.to_string()))
+            .map_err(|_| TRAILING_UNREAD)?;
+        if (row.algo_order_id != read.root && row.algo_order_id != read.id)
+            || row.algo_type != "TRAILING_STOP"
+            || row
+                .algo_status
+                .as_deref()
+                .is_some_and(|s| !matches!(s, "NEW" | "REPLACED"))
+        {
+            return Err(
+                "WOO no longer reports this trailing stop as working; nothing was changed".into(),
+            );
+        }
+        let extreme = row
+            .extreme_price
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .ok_or(TRAILING_UNREAD)?;
+        let ticker = cx
+            .store
+            .ticker(&read.symbol)
+            .ok_or("WOO trailing stop has no current price to check its mark against")?;
+        let reference = if row.trigger_price_type.as_deref() == Some("MARKET_PRICE") {
+            ticker.last
+        } else {
+            ticker.mark
+        };
+        let sell = read.side == OrderSide::Sell;
+        if !positive(reference) || (sell && extreme < reference) || (!sell && extreme > reference) {
+            return Err(format!(
+                "WOO's high-water mark {} is behind the market {}, so the new trigger can't be placed \
+                 safely; cancel and re-place the trailing stop",
+                num::format(extreme),
+                num::format(reference)
+            ));
+        }
+        let callback = num::adjust(
+            if sell {
+                extreme - read.price
+            } else {
+                read.price - extreme
+            },
+            read.tick,
+        );
+        if !positive(callback) {
+            return Err(format!(
+                "WOO trailing stop price must be {} its high-water mark {}",
+                if sell { "below" } else { "above" },
+                num::format(extreme)
+            ));
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Edit<'a> {
+            callback_value: String,
+            quantity: &'a str,
+        }
+        Ok(write(
+            Method::Put,
+            format!("/v3/algo/order/{}", read.root),
+            vec![],
+            Some(json(&Edit {
+                callback_value: num::format(callback),
+                quantity: &read.quantity,
+            })?),
+            Accepted::TrailingEdit(read.id.clone()),
+        ))
     }
     fn plan_cancel(
         &self,
@@ -1398,6 +1496,24 @@ impl Woo {
                         continue;
                     }
                 }
+                Step::TrailingRead(ref read) => {
+                    let path = format!("/v3/algo/order/{}", read.root);
+                    let result = self.signed(
+                        cx,
+                        Method::Get,
+                        &path,
+                        vec![],
+                        None,
+                        Pending::Trade(Request {
+                            command,
+                            step: step.clone(),
+                        }),
+                    );
+                    if let Err(error) = result {
+                        self.trade_abort(cx, not_sent(error));
+                        continue;
+                    }
+                }
                 Step::Mode { .. } => {
                     let result = self.signed(
                         cx,
@@ -1635,6 +1751,14 @@ impl Woo {
                     .unwrap()
                     .touches
                     .insert((symbol.clone(), side), p.price);
+            }
+            self.trade_pump(cx);
+            return;
+        }
+        if let Step::TrailingRead(read) = request.step {
+            match self.trailing_edit(cx, &read, &response) {
+                Ok(step) => self.trading.active.as_mut().unwrap().steps.push_front(step),
+                Err(error) => self.trade_abort(cx, not_sent(error)),
             }
             self.trade_pump(cx);
             return;
@@ -1980,6 +2104,10 @@ impl Woo {
             Step::Touch { .. } => self.trade_pump(cx),
             Step::Cascade(call) => {
                 self.cascade_answer(cx, call, Err(error));
+                self.trade_pump(cx);
+            }
+            Step::TrailingRead(_) => {
+                self.trade_abort(cx, not_sent(TRAILING_UNREAD));
                 self.trade_pump(cx);
             }
             Step::Mode { .. } | Step::Leverage { .. } => {
