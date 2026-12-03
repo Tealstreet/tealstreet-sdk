@@ -470,7 +470,19 @@ async fn live_activity_position(
                 .handle
                 .read(move |store| crate::live_position::read(store, &symbol));
             match tokio::time::timeout(LIVE_POSITION_READ, read).await {
-                Ok(Some(answer)) => answer,
+                // The label may have moved or the account left DELEGATED during the read.
+                Ok(Some(answer))
+                    if proof
+                        .registry
+                        .delegated_by_label(
+                            &request.user_id,
+                            &request.exchange,
+                            &request.account_name,
+                        )
+                        .is_some_and(|again| Arc::ptr_eq(&again, &account)) =>
+                {
+                    answer
+                }
                 _ => crate::live_position::LivePosition::Unavailable,
             }
         }

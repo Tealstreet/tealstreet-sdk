@@ -970,6 +970,35 @@ async fn equal_labels_keep_distinct_keys_and_users_separate() {
         .await;
 }
 
+/// Codex on #4046 at 5763cf25: a label shared with a COSIGNED account names
+/// neither, so the Live Activity read never answers with the DELEGATED one's position.
+#[tokio::test]
+async fn a_live_activity_label_shared_across_modes_names_no_account() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let delegated = InitPayload {
+                account_name: "phone".into(),
+                signing_mode: Some("delegated".into()),
+                ..init()
+            };
+            let cosigned = InitPayload {
+                key: "synthetic-key-B".into(),
+                signing_mode: None,
+                ..delegated.clone()
+            };
+            let a = account(&registry, "u", &delegated);
+            let found = registry.delegated_by_label("u", "bybit", "phone");
+            assert!(found.is_some_and(|found| Arc::ptr_eq(&found, &a)));
+            let b = account(&registry, "u", &cosigned);
+            assert!(registry.delegated_by_label("u", "bybit", "phone").is_none());
+            registry.dispose(&a, Disposal::PageDisposed);
+            assert!(registry.delegated_by_label("u", "bybit", "phone").is_none());
+            registry.dispose(&b, Disposal::PageDisposed);
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn parked_holder_prevents_implicit_settings_changes_and_renamed_resume_keeps_identity() {
     tokio::task::LocalSet::new()

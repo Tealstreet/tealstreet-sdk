@@ -379,9 +379,13 @@ reads its store through the engine handle, with a one-second deadline.
 
 **`flat` is answered only for a DELEGATED account this box holds**, under that
 exact user, venue and label, whose markets and positions have loaded, when no
-non-zero leg exists for the symbol. Anything else (no such account, a label
-naming two accounts, an unloaded store, an unknown symbol, equal hedged legs, a
-closed engine or the deadline) is `unavailable`. The router asks every possible
+non-zero leg exists for the symbol. Anything else is `unavailable`: no such
+account, or a label naming two accounts of any signing mode (resolved before
+the DELEGATED check, so a COSIGNED twin never yields its DELEGATED namesake's
+position). It is also `unavailable` for an unloaded store, an unknown symbol,
+equal hedged legs, a closed engine or the deadline. A row that cannot prove
+flat answers `unavailable` too: non-finite contracts, or zero contracts with
+notional left. So does an account whose label or mode changed during the read. The router asks every possible
 owner and shows flat only when all of them say flat, so a box that said flat for
 an account it does not hold would clear an open card. Account names are counted
 in characters (at most 128), as the router and news-gateway count them.

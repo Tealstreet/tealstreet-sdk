@@ -3692,10 +3692,11 @@ impl Registry {
             })
     }
 
-    /// The one DELEGATED account `user` has on `venue` under `label` (its
-    /// registry name, or a label a live, parked, departed or retained client
-    /// used), for the Live Activity position read (TEAL-268). `None` when there
-    /// is none here or the label names more than one: never guess between two.
+    /// The one account `user` has on `venue` under `label` (its registry name,
+    /// or a label a live, parked, departed or retained client used), for the
+    /// Live Activity position read (TEAL-268), when it is DELEGATED. `None` when
+    /// there is none here, the label names more than one account of any mode
+    /// (never guess between two), or the one it names is not DELEGATED.
     pub fn delegated_by_label(&self, user: &str, venue: &str, label: &str) -> Option<Arc<Account>> {
         let candidates: Vec<Arc<Account>> = self
             .accounts
@@ -3707,9 +3708,9 @@ impl Registry {
             .collect();
         let mut found = candidates
             .into_iter()
-            .filter(|account| account.delegated().is_some() && account.has_label(label));
+            .filter(|account| account.has_label(label));
         let one = found.next()?;
-        found.next().is_none().then_some(one)
+        (found.next().is_none() && one.delegated().is_some()).then_some(one)
     }
 
     /// Whether `user` holds any private account here, live or parked.

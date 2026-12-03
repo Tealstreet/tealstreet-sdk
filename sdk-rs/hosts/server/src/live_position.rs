@@ -72,10 +72,15 @@ pub fn read(store: &Store, symbol: &str) -> LivePosition {
 /// entry price is shown only when one leg is open, and two equal legs (net
 /// zero, still exposed) are `Unavailable` rather than `Flat`.
 pub fn summarise(positions: &[Position], symbol: &str) -> LivePosition {
-    let legs: Vec<&Position> = positions
+    let rows: Vec<&Position> = positions.iter().filter(|p| p.symbol == symbol).collect();
+    // Zero contracts alone do not prove flat: a row with notional left is exposure.
+    if rows
         .iter()
-        .filter(|p| p.symbol == symbol && p.contracts.is_finite() && p.contracts.abs() > 0.0)
-        .collect();
+        .any(|p| !p.contracts.is_finite() || p.contracts == 0.0 && p.notional != 0.0)
+    {
+        return LivePosition::Unavailable;
+    }
+    let legs: Vec<&Position> = rows.into_iter().filter(|p| p.contracts != 0.0).collect();
     if legs.is_empty() {
         return LivePosition::Flat;
     }
@@ -172,6 +177,22 @@ mod tests {
             leg("BTCUSDT", PositionSide::Short, 1.0, 100.0, 0.0),
         ];
         assert_eq!(summarise(&even, "BTCUSDT"), LivePosition::Unavailable);
+    }
+
+    /// Codex on #4046 at 5763cf25: zero contracts alone never prove flat.
+    #[test]
+    fn a_row_that_cannot_prove_flat_is_unavailable() {
+        let mut exposed = leg("BTCUSDT", PositionSide::Long, 0.0, 100.0, 0.0);
+        exposed.notional = 100.0;
+        assert_eq!(summarise(&[exposed], "BTCUSDT"), LivePosition::Unavailable);
+        let unreadable = leg("BTCUSDT", PositionSide::Long, f64::NAN, 100.0, 0.0);
+        assert_eq!(
+            summarise(&[unreadable], "BTCUSDT"),
+            LivePosition::Unavailable
+        );
+        let closed = leg("BTCUSDT", PositionSide::Long, 0.0, 100.0, 0.0);
+        let other = leg("ETHUSDT", PositionSide::Long, f64::NAN, 1.0, 0.0);
+        assert_eq!(summarise(&[closed, other], "BTCUSDT"), LivePosition::Flat);
     }
 
     #[test]
