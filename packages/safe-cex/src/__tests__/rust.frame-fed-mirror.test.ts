@@ -999,6 +999,53 @@ describe('frame-fed main-thread mirror', () => {
     expect(fake.applied.at(-1)).toEqual({ snapshot: false, bytes: delta.byteLength });
   });
 
+  it('re-requests stale recovery snapshots before either the UI or page engine consumes them', async () => {
+    vi.useFakeTimers();
+    const timed = (time: number, orders: Order[]) => {
+      const bytes = consumerFrame({ orders });
+      new DataView(bytes).setFloat64(8, time, true);
+      return bytes;
+    };
+    const fake = fakeEngine();
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    let resolve!: (value: { frame: ArrayBuffer }) => void;
+    const pending = new Promise<{ frame: ArrayBuffer }>((done) => {
+      resolve = done;
+    });
+    const fresh = timed(30, []);
+    const rpc = vi
+      .spyOn(exchange, 'callMethodInWorker')
+      .mockReturnValueOnce(pending as never)
+      .mockResolvedValue({ frame: fresh } as never);
+    try {
+      exchange.ingestSourceFrame(timed(1, [restingOrder]), true);
+      const store = exchange.store as FrameStore;
+      const ingest = store.ingest.bind(store);
+      vi.spyOn(store, 'ingest').mockImplementationOnce((frame, options) => {
+        ingest(frame, options);
+        throw new FrameApplyError('Order book snapshot required for BTCUSDT', true);
+      });
+      exchange.ingestSourceFrame(timed(10, [restingOrder]), false);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(rpc).toHaveBeenCalledTimes(1);
+      // The UI lost its baseline, but the page engine still consumes this newer delta.
+      exchange.ingestSourceFrame(timed(20, []), false);
+      const applied = fake.applied.length;
+      const uiOrders = store.orders;
+      resolve({ frame: timed(10, [restingOrder]) });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fake.applied).toHaveLength(applied);
+      expect(store.orders).toBe(uiOrders);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(rpc).toHaveBeenCalledTimes(2);
+      expect(fake.applied.at(-1)).toEqual({ snapshot: true, bytes: fresh.byteLength });
+      expect(store.orders).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   // TEAL-290: a cancel waits, bounded, for the page engine's orders rather than being
   // refused for a row its UI already shows.
   it('holds a cancel until the page engine has its orders', async () => {
