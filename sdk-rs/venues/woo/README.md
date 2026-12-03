@@ -121,7 +121,8 @@ is measured from it, `extreme - price` for a sell, rather than from last as a fr
 placement is: measured from last, widening a stop after a pullback could put it
 past the market. The mark comes from the latest order row (`AlgoMeta::extreme`)
 and is trusted only within the private connection that reported it: a close or
-reopen voids it, and a row without a mark clears it. With no current mark, or a
+reopen voids it, a snapshot's marks carry the connection it started in, and a row
+without a mark clears it. With no current mark, or a
 price on the wrong side of it, the edit is refused `NotSent`.
 Every refusal answered 400 synchronously and left the stop working unchanged: a
 value out of range or off the tick (`-1000`, `errorCode` 317065/317074, classified

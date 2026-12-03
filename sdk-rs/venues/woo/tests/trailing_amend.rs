@@ -21,6 +21,17 @@ const EDIT_SENT: &str =
     r#"{"success":true,"data":{"status":"EDIT_SENT"},"timestamp":1796273371113}"#;
 
 fn loaded() -> (TestEngine, SocketId) {
+    let (mut e, socket, algo) = loading();
+    response(&mut e, &algo, 45.0, TRAILING);
+    e.drain_actions().for_each(drop);
+    assert_eq!(e.store().order("500").unwrap().price, 59000.0);
+    (e, socket)
+}
+
+/// Booted with the stream open and the post-open re-read's algo page left in flight.
+/// The startup snapshot began before the stream opened, so the engine reads again;
+/// only that read's marks are current enough to edit from (TEAL-249).
+fn loading() -> (TestEngine, SocketId, HttpRequest) {
     let mut e = safe_cex_engine::test_support::seeded_engine(Woo::new(Options {
         key: Some("replay-key".into()),
         secret: Some("replay-secret".into()),
@@ -47,6 +58,7 @@ fn loaded() -> (TestEngine, SocketId) {
     let info = http(&actions, "/v3/accountinfo");
     response(&mut e, &info, 30.0, INFO);
     actions.extend(e.drain_actions());
+    let mut again: Vec<Action> = vec![];
     for (path, body) in [
         ("/v3/positions", POS),
         ("/v1/orders?", NO_ORDERS),
@@ -54,10 +66,21 @@ fn loaded() -> (TestEngine, SocketId) {
     ] {
         let r = http(&actions, path);
         response(&mut e, &r, 40.0, body);
-        actions.extend(e.drain_actions());
+        let drained: Vec<Action> = e.drain_actions().collect();
+        again.extend(drained.iter().cloned());
+        actions.extend(drained);
     }
-    assert_eq!(e.store().order("500").unwrap().price, 59000.0);
-    (e, socket)
+    for (path, body) in [("/v3/positions", POS), ("/v1/orders?", NO_ORDERS)] {
+        if let Some(r) = again.iter().rev().find_map(|a| match a {
+            Action::Http(r) if r.url.contains(path) => Some(r.clone()),
+            _ => None,
+        }) {
+            response(&mut e, &r, 42.0, body);
+            again.extend(e.drain_actions());
+        }
+    }
+    let algo = http(&again, "/v3/algo/orders?");
+    (e, socket, algo)
 }
 
 fn http(actions: &[Action], path: &str) -> HttpRequest {
@@ -286,4 +309,40 @@ fn an_edit_answer_without_edit_sent_is_unknown_and_never_resent() {
         );
         assert!(writes(&a).is_empty(), "nothing is resent: {body}");
     }
+}
+
+#[test]
+fn a_mark_from_a_snapshot_sent_before_a_reconnect_is_refused_before_sending() {
+    let (mut e, socket, algo) = loading();
+    e.handle(41.0, Event::WsClosed { socket, code: 1006 });
+    let mut seen: Vec<Action> = e.drain_actions().collect();
+    let mut reopened = None;
+    for _ in 0..4 {
+        reopened = seen.iter().find_map(|a| match a {
+            Action::WsConnect { socket, url, .. } if url.contains("/private/") => Some(*socket),
+            _ => None,
+        });
+        if reopened.is_some() {
+            break;
+        }
+        let Some((timer, at)) = seen.iter().find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+            _ => None,
+        }) else {
+            break;
+        };
+        e.handle(at, Event::TimerFired { timer });
+        seen = e.drain_actions().collect();
+    }
+    let reopened = reopened.expect("the private stream reconnects");
+    e.handle(60.0, Event::WsOpened { socket: reopened });
+    ws(&mut e, reopened, 60.5, r#"{"event":"auth","success":true}"#);
+    e.drain_actions().for_each(drop);
+    // The snapshot sent before the drop lands after the reconnect.
+    response(&mut e, &algo, 70.0, TRAILING);
+    e.drain_actions().for_each(drop);
+    assert_eq!(e.store().order("500").unwrap().price, 59000.0);
+    let a = amend(&mut e, 100.0, Some(59200.0), None);
+    assert!(writes(&a).is_empty(), "no edit from a pre-reconnect mark");
+    assert_eq!(outcome(&a).unwrap_err().outcome, Some(Outcome::NotSent));
 }

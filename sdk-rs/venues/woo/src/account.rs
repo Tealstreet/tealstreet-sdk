@@ -178,6 +178,9 @@ struct OrdersJoin {
     token: OrderSnapshotToken,
     generation: u64,
     revision: u64,
+    /// The private connection epoch when the snapshot started: its marks may predate
+    /// a reconnect that lands before the pages do (TEAL-249).
+    epoch: u64,
     regular: Vec<Order>,
     algo: Vec<Order>,
     classifications: Vec<(String, AlgoMeta)>,
@@ -704,6 +707,7 @@ impl Woo {
             token,
             generation,
             revision: self.account.revision,
+            epoch: self.account.connection.epoch,
             regular: vec![],
             algo: vec![],
             classifications: vec![],
@@ -1478,6 +1482,7 @@ impl Woo {
                 };
                 let more = meta.total > meta.records_per_page.saturating_mul(u64::from(page));
                 let join = self.account.orders.as_mut().unwrap();
+                let epoch = join.epoch;
                 let dest = if algo {
                     &mut join.algo
                 } else {
@@ -1500,6 +1505,15 @@ impl Woo {
                             .iter()
                             .find(|(id, _)| id == &row.id)
                             .cloned()
+                            .map(|(id, meta)| {
+                                (
+                                    id,
+                                    AlgoMeta {
+                                        extreme_epoch: epoch,
+                                        ..meta
+                                    },
+                                )
+                            })
                     }));
                 if more {
                     if !added || page >= 1000 {
