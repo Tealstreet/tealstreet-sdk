@@ -311,6 +311,8 @@ pub struct AccountState {
     info_retry_timer: Option<TimerId>,
     tick_timer: Option<TimerId>,
     partial_stop_refresh: Option<TimerId>,
+    /// The order census an amend ack owes, once a replica has caught up (TEAL-226).
+    amend_census: Option<TimerId>,
     position_version: u32,
     /// When each symbol's latest position frame landed.
     position_frames_at: HashMap<String, f64>,
@@ -1283,6 +1285,16 @@ impl BybitLinear {
         self.account.partial_stop_refresh = Some(cx.set_timer(250.0));
     }
 
+    /// The order census an amend ack asks for. Its row moves only through that census
+    /// or a frame, so the census waits out the replica lag a write can leave, and a
+    /// burst of acks shares one (TEAL-226).
+    pub(crate) fn schedule_amend_census(&mut self, cx: &mut Cx<'_, Pending>) {
+        if let Some(timer) = self.account.amend_census.take() {
+            cx.clear_timer(timer);
+        }
+        self.account.amend_census = Some(cx.set_timer(250.0));
+    }
+
     /// A fresh order read after the venue changed orders no row of ours names.
     pub(crate) fn refresh_order_source(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.variant.is_hyro() {
@@ -2164,6 +2176,11 @@ impl BybitLinear {
             self.refresh_order_source(cx);
             return;
         }
+        if self.account.amend_census == Some(timer) {
+            self.account.amend_census = None;
+            self.refresh_order_source(cx);
+            return;
+        }
         if self.account.handshake_timer == Some(timer) {
             self.account.handshake_timer = None;
             self.fail_hyro(cx, "private handshake acknowledgement timed out");
@@ -2625,6 +2642,21 @@ impl BybitLinear {
                 }
             }
             "New" | "Untriggered" | "PartiallyFilled" => {
+                // A resting order row carries its attached legs, so a stored leg it no
+                // longer shows is gone: no ack removes it any more (TEAL-226).
+                let parent = mapped.orders[0].id.clone();
+                let gone: Vec<String> = ["__stop_loss", "__take_profit"]
+                    .into_iter()
+                    .map(|suffix| format!("{parent}{suffix}"))
+                    .filter(|id| {
+                        cx.store.order(id).is_some()
+                            && !mapped.orders.iter().any(|shown| shown.id == *id)
+                    })
+                    .collect();
+                if !gone.is_empty() {
+                    let ids: Vec<&str> = gone.iter().map(String::as_str).collect();
+                    cx.store.remove_orders(&ids);
+                }
                 for order in mapped.orders.drain(..) {
                     cx.store.upsert_order(order);
                 }

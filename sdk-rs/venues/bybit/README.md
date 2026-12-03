@@ -98,11 +98,12 @@ A `/v5/order/amend` ack (`retCode` 0) only means Bybit accepted the edit, so on
 every variant it answers the command and moves no row. Amending an order's
 price, size or trigger, and clearing an attached `stopLoss`/`takeProfit` (an
 amend to `0`), both ask for an order census (a reconciliation snapshot on
-HyroTrader). That census and the private order frames are the only things that
-move order rows or their legs, under the existing census ordering: the fresh-row
-merge and the engine's per-symbol refusal keep anything written after the census
-went out. Censuses coalesce: one in flight plus one follow-up, however many acks
-arrive.
+HyroTrader). The census goes out 250 ms after the last ack, past the replica lag
+a write can leave, so a burst of acks shares one. That census and the private
+order frames are the only things that move order rows or their legs, under the
+existing census ordering: the fresh-row merge and the engine's per-symbol refusal
+keep anything written after the census went out. A resting order frame carries
+its attached legs, so it also removes a stored leg it no longer shows.
 
 On Linear the amended price usually shows from its private frame. Demo,
 HyroTrader and Brazil have no reliable private order stream, so they show it one

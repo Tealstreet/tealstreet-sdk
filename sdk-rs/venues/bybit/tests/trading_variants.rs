@@ -1777,8 +1777,10 @@ fn hyro_trailing_stop_noop_succeeds_and_definitive_rejection_allows_retry() {
     );
 }
 
-/// Answers the order census an amend ack asks for: `row` under USDT, nothing else.
+/// Answers the order census an amend ack asks for, once its replica delay has passed:
+/// `row` under USDT, nothing else.
 fn answer_order_census(h: &mut Harness, row: &str) {
+    h.advance(250.0);
     while h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT") {
         h.respond(
             "/v5/order/realtime?category=linear&settleCoin=USDT",
@@ -8516,37 +8518,28 @@ fn amend_o1(h: &mut Harness, command: u32, price: f64) {
     assert!(h.result(command).unwrap().is_ok(), "{command}");
 }
 
+const CENSUS: &str = "/v5/order/realtime?category=linear&settleCoin=USDT";
+
 /// TEAL-226: an amend ack is only "accepted". On every variant it answers the
-/// command, moves nothing, and asks for the order census (a snapshot on Hyro).
+/// command, moves nothing, and asks for the order census (a snapshot on Hyro)
+/// once the replica lag a write can leave has passed.
 #[test]
 fn an_amend_ack_answers_the_command_but_never_moves_the_row() {
     for variant in [Variant::Linear, Variant::Demo, Variant::Hyrotrader] {
         let mut h = ready_with_o1(variant, "");
         amend_o1(&mut h, 7, 101.0);
-        assert_eq!(
-            h.engine.store().order("o1").unwrap().price,
-            100.0,
-            "{variant:?}"
-        );
-        assert!(
-            h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT"),
-            "{variant:?}: {:?}",
-            h.paths()
-        );
+        let price = h.engine.store().order("o1").unwrap().price;
+        assert_eq!(price, 100.0, "{variant:?}");
+        assert!(!h.has_request(CENSUS), "{variant:?}: {:?}", h.paths());
+        h.advance(250.0);
+        assert!(h.has_request(CENSUS), "{variant:?}: {:?}", h.paths());
     }
 }
 
 #[test]
 fn the_census_an_amend_asks_for_lands_the_row_and_its_legs() {
-    let mut h = ready(Variant::Demo);
     let stop = |level: &str| format!(r#","stopLoss":"{level}","slTriggerBy":"MarkPrice""#);
-    h.message(
-        "/v5/private",
-        &format!(
-            r#"{{"topic":"order","data":[{}]}}"#,
-            resting_o1("100", &stop("90"))
-        ),
-    );
+    let mut h = ready_with_o1(Variant::Demo, &stop("90"));
     amend_o1(&mut h, 7, 101.0);
     assert_eq!(h.engine.store().order("o1__stop_loss").unwrap().price, 90.0);
     answer_order_census(&mut h, &resting_o1("101", &stop("95")));
@@ -8555,27 +8548,42 @@ fn the_census_an_amend_asks_for_lands_the_row_and_its_legs() {
 }
 
 #[test]
-fn an_amend_burst_coalesces_into_a_bounded_census() {
+fn an_amend_burst_coalesces_into_one_census() {
     let mut h = ready_with_o1(Variant::Linear, "");
     for (command, price) in (10..15).zip([101.0, 102.0, 103.0, 104.0, 105.0]) {
         amend_o1(&mut h, command, price);
     }
-    let census = |h: &Harness| {
-        h.requests
-            .iter()
-            .filter(|r| {
-                r.url
-                    .contains("/v5/order/realtime?category=linear&settleCoin=USDT")
-            })
-            .count()
-    };
-    // Five acks: one census out, and at most one follow-up after it.
+    let census = |h: &Harness| h.requests.iter().filter(|r| r.url.contains(CENSUS)).count();
+    assert_eq!(census(&h), 0, "{:?}", h.paths());
+    h.advance(250.0);
     assert_eq!(census(&h), 1, "{:?}", h.paths());
-    let mut rounds = 0;
-    while h.has_request("/v5/order/realtime?category=linear") {
-        answer_order_census(&mut h, &resting_o1("105", ""));
-        rounds += 1;
-        assert!(rounds <= 2, "{:?}", h.paths());
-    }
+    answer_order_census(&mut h, &resting_o1("105", ""));
+    assert!(!h.has_request(CENSUS), "{:?}", h.paths());
     assert_eq!(h.engine.store().order("o1").unwrap().price, 105.0);
+}
+
+#[test]
+fn a_resting_frame_without_a_cleared_leg_removes_it() {
+    let stop = r#","stopLoss":"90","slTriggerBy":"MarkPrice""#;
+    let mut h = ready_with_o1(Variant::Linear, stop);
+    assert!(h.engine.store().order("o1__stop_loss").is_some());
+    h.command(Command::CancelOrders {
+        command: 7,
+        ids: vec!["o1__stop_loss".into()],
+    });
+    let request = h.take("/v5/order/amend");
+    h.reply(
+        request.id,
+        200,
+        r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"o1","orderLinkId":""}}"#,
+    );
+    assert!(h.engine.store().order("o1__stop_loss").is_some());
+    h.message(
+        "/v5/private",
+        &format!(
+            r#"{{"topic":"order","data":[{}]}}"#,
+            resting_o1("100", r#","stopLoss":"""#)
+        ),
+    );
+    assert!(h.engine.store().order("o1__stop_loss").is_none());
 }

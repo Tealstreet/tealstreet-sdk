@@ -4237,6 +4237,7 @@ fn cancelling_an_attached_stop_alone_clears_it_on_its_parent() {
         r#"{{"category":"linear","symbol":"{}","orderId":"{id}","orderStatus":"New","orderType":"Limit","side":"{side}","price":"{}","qty":"{}","leavesQty":"{}","stopLoss":""}}"#,
         parent.symbol, parent.price, parent.amount, parent.remaining
     );
+    h.advance(250.0);
     while h.has_request("/v5/order/realtime") {
         let page = if h.has_request("settleCoin=USDT") {
             format!(r#"{{"retCode":0,"result":{{"list":[{row}],"nextPageCursor":""}}}}"#)
