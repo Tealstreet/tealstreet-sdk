@@ -2996,6 +2996,19 @@ keeps its cap.
 | --- | ---: | ---: | ---: |
 | combined | 18530573 | 18505728 | 18541568 |
 
+## 2026-12-03 — master combined cap restored at `dc565d7b`
+
+Master `dc565d7b` (#4035 merged) fails `combined consumers` (job 144042550454) and
+`replay combined consumers` (job 144042550536) in Rust SDK run 47044800175 with
+`combined wasm 18545990 exceeds 18541568 bytes`, so no beta wasm release exists for it.
+The growth comes from the PRs merged since the last passing master. Rule 17 gives
+ceil((18545990 + 10 KiB) / 1 KiB) KiB = 18556928; every family keeps its cap. Open PRs
+carrying their own combined raise merge master and re-measure against this value.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18545990 | 18541568 | 18556928 |
+
 ## 2026-12-03 — #3809 raises the Hyperliquid family cap
 
 At #3809 head `b2f20691`, Rust SDK run 47042754561 fails `wasm family (hyperliquid)`

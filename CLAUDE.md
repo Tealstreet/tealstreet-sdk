@@ -47,7 +47,7 @@ engine or local signing, and every write is a typed v1 action over the existing
 hosted WebSocket. Current contract: `docs/plans/callers/delegated-action-frames.md`;
 older mode/transport discussions are explicitly superseded where they disagree.
 
-OKX amend acks answer the command and move no row; each burst gets a census at
+OKX amend and algo edit acks answer the command and move no row; each burst gets a census at
 250 ms and a confirming one at 2 s (TEAL-226). See
 [`sdk-rs/venues/okx/README.md`](sdk-rs/venues/okx/README.md#amend-acknowledgements-teal-226).
 
@@ -115,6 +115,10 @@ the order was cancelled (TEAL-242). See `sdk-rs/venues/kucoin/README.md` "Future
 ApeX Omni has no order modify and enforces no limit-price band (live, TEAL-29), so amends keep
 cancel-then-replace with no band check. A code 3 replacement refusal is proven only by its exact
 margin or reduce-only key. See `sdk-rs/venues/apexomni/README.md` "Limit amends".
+
+Bitrue futures has no order modify and publishes no limit-price band, so amends keep
+cancel-then-place with no band check. A documented refusal of the replacement is a proven
+decline; any other answer stays Unknown, unresent (TEAL-240). See `sdk-rs/venues/bitrue/README.md` "Limit amends".
 
 Hyperliquid plain placement commands already queued behind a placement's write join
 that `na` action as row-attributed execution observers; each is sealed with only its
