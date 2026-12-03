@@ -1136,6 +1136,33 @@ describe('frame-fed main-thread mirror', () => {
     }
   });
 
+  // #4063 review: an orders delta neither the UI nor the page engine has a baseline for is
+  // skipped by both, and still makes the page engine's orders stale.
+  it('refuses an amend after an orders delta skipped while both baselines were lost', async () => {
+    const fake = fakeEngine();
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    vi.spyOn(exchange.store as FrameStore, 'ingest').mockImplementationOnce(() => {
+      throw new FrameApplyError('frame refused');
+    });
+    fake.refuseNext = true;
+    expect(exchange.ingestSourceFrame(consumerFrame({}), true)).toBe(false);
+    expect(exchange.ingestSourceFrame(consumerFrame({ orders: [] }), false)).toBe(false);
+    vi.useFakeTimers();
+    try {
+      const amend = exchange.updateOrder({
+        order: { ...order, id: 'placed-1', status: OrderStatus.Open, filled: 0, remaining: 1, reduceOnly: false },
+        update: { price: 3 },
+      } as never);
+      const refused = expect(amend).rejects.toMatchObject({ outcome: 'notSent', message: PAGE_ORDERS_LOADING });
+      await vi.advanceTimersByTimeAsync(PAGE_ORDERS_WAIT_MS);
+      await refused;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("measures its data source's clock from the frames it ingests", async () => {
     vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
     vi.spyOn(performance, 'now').mockReturnValue(0);
