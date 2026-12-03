@@ -552,21 +552,19 @@ impl Backpack {
         });
         let positive =
             |n: Option<crate::wire::Number>| n.map(|n| n.0).filter(|n| n.is_finite() && *n > 0.);
+        let min_multiplier = positive(filter.min_multiplier);
+        let max_multiplier = positive(filter.max_multiplier);
+        if active.is_none() && (min_multiplier.is_some() || max_multiplier.is_some()) {
+            return Some(format!(
+                "Your {} order was not changed: Backpack's current bid, ask and last price are unavailable. Try again.",
+                o.symbol,
+            ));
+        }
         let bounds = [
             (true, positive(filter.min_price)),
             (false, positive(filter.max_price)),
-            (
-                true,
-                active
-                    .zip(positive(filter.min_multiplier))
-                    .map(|(p, m)| p * m),
-            ),
-            (
-                false,
-                active
-                    .zip(positive(filter.max_multiplier))
-                    .map(|(p, m)| p * m),
-            ),
+            (true, active.zip(min_multiplier).map(|(p, m)| p * m)),
+            (false, active.zip(max_multiplier).map(|(p, m)| p * m)),
         ];
         bounds.into_iter().find_map(|(lower, bound)| {
             let bound = bound.filter(|p| p.is_finite() && *p > 0.)?;

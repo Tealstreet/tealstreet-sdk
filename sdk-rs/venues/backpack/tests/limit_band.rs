@@ -128,22 +128,27 @@ fn absolute_bounds_apply_without_an_active_price() {
     }
 }
 #[test]
-fn no_dynamic_band_is_guessed_without_multipliers_or_a_complete_active_price() {
-    for missing in ["multipliers", "bid", "ask", "last"] {
-        let filters = if missing == "multipliers" {
-            r#"{"tickSize":"0.01"}"#
+fn no_dynamic_band_is_guessed_without_published_multipliers() {
+    let mut e = engine(r#"{"tickSize":"0.01"}"#, OrderSide::Buy, 100.);
+    let out = amend(&mut e, Some(250.), None);
+    cancelled_then_placed(&mut e, &out, "250.00");
+}
+#[test]
+fn published_multipliers_require_a_complete_active_price_before_cancel() {
+    for missing in ["bid", "ask", "last", "ticker"] {
+        let mut e = engine(BOUNDS, OrderSide::Buy, 100.);
+        if missing == "ticker" {
+            e.store_mut().set_tickers(vec![]);
         } else {
-            BOUNDS
-        };
-        let mut e = engine(filters, OrderSide::Buy, 100.);
-        e.store_mut().update_ticker(SYMBOL, |t| match missing {
-            "bid" => t.bid = 0.,
-            "ask" => t.ask = f64::NAN,
-            "last" => t.last = f64::INFINITY,
-            _ => (),
-        });
+            e.store_mut().update_ticker(SYMBOL, |t| match missing {
+                "bid" => t.bid = 0.,
+                "ask" => t.ask = f64::NAN,
+                "last" => t.last = f64::INFINITY,
+                _ => unreachable!(),
+            });
+        }
         let out = amend(&mut e, Some(250.), None);
-        cancelled_then_placed(&mut e, &out, "250.00");
+        unchanged(&e, &out);
     }
 }
 #[test]

@@ -48,9 +48,10 @@ No private trading probe was run; the rule and its reference are published and
 the public endpoint confirms the parameters. This does not claim live order
 acceptance at the boundary.
 
-Only finite positive published bounds are used. Without all three finite
-positive active-price inputs, no multiplier bound is invented; absolute bounds
-still apply. Catalogue limits update only with accepted catalogue rows, retaining
+Only finite positive published bounds are used. If a multiplier is published
+but any of the three active-price inputs is absent, nonpositive or nonfinite,
+the amend is refused before cancellation. No reference price is guessed.
+Absolute bounds also apply without published multipliers. Catalogue limits update only with accepted catalogue rows, retaining
 older limits alongside markets retained by a partial refresh. Prices can move
 after this check, so a later ambiguous replacement reply remains Unknown and is
 never retried. This is a deliberate parity exception: legacy TS cancels without
