@@ -3147,3 +3147,13 @@ family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
 | --- | ---: | ---: | ---: |
 | bitunix | 2213031 | 2210816 | 2224128 |
 | combined | 18667839 | 18660352 | 18678784 |
+
+## 2026-12-03 — #4068 raises the BloFin cap at ccdefdbc
+
+After merging master `c107f21c` (#4082 grew BloFin), #4068 head `ccdefdbc` measures the BloFin family at
+2298152 (job 144628767458); combined and every other family pass. Rule 17 gives
+ceil((2298152 + 10 KiB) / 1 KiB) KiB = 2309120.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| blofin | 2298152 | 2297856 | 2309120 |
