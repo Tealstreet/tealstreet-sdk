@@ -143,12 +143,18 @@ may already have cancelled a stop retain Unknown and Open Orders guidance.
 This per-engine budget cannot account for another app or engine using the same UID.
 
 Create-batch may acknowledge a reduce-only peer resize alongside the new order.
+Any order whose fill shrinks the position does this, reduce-only or not (live,
+2026-12-03: a marketable plain sell listed the new order, then the resized peer).
 Immediately before dispatch, the native plan snapshots bounded open, nonvirtual,
-same-symbol/same-side reduce-only peer IDs, only for an entirely reduce-only batch.
+same-symbol/same-side reduce-only peer IDs for every create-batch, each with the
+request rows that could resize it. In hedge mode only a row closing that leg
+counts (Sell on `positionIdx` 1, Buy on 2); an opening row never shrinks a position.
 Aligned response/status rows may subtract those known peers; requested echoes
 match their targets, and a single remaining unnamed identity is unambiguous.
 Multiple unnamed new identities, foreign/duplicate IDs, conflicting echoes,
-misaligned arrays or a rejected peer remain Unknown without resending. The peer
+misaligned arrays, a rejected peer, or a peer without an accepted caller row on
+its own symbol and side (nothing else could have resized it) remain Unknown
+without resending. The peer
 is never a caller result or algo-owned order; its private stream owns its state.
 Scope decoding shares the acknowledgement field codec, and duplicate checks
 borrow identities before moving caller results. Membership checks copy no ID strings.

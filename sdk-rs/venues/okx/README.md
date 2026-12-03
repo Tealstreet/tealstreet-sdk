@@ -368,6 +368,13 @@ the same 2 s residual as edits. The `okx-legs` private tape replays both paths
 with a silent private socket, Rust only, since the TS reference had neither
 (`private-tape-okx.mjs --legs-only`).
 
+## Reserved order margin (TEAL-271)
+
+The balance reserves `remaining × price / leverage × 1.1` for each open,
+non-reduce-only limit. It is recomputed whenever an order frame applies a row,
+as well as on a census, an account or position read and the 2 s tick. So a
+partial fill, cancel or amend frees or moves the reserve at once.
+
 ## EEA private startup
 
 Private EEA startup authenticates the existing signed account-config read before
