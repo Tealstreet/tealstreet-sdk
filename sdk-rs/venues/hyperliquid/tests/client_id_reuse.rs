@@ -549,8 +549,7 @@ fn a_queued_placement_whose_client_id_went_live_never_joins_its_neighbours_batch
             break;
         };
         sent.push(write.id);
-        let body: serde_json::Value =
-            serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
+        let body: serde_json::Value = serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
         let cloids: Vec<_> = body["action"]["orders"]
             .as_array()
             .unwrap()
@@ -558,13 +557,20 @@ fn a_queued_placement_whose_client_id_went_live_never_joins_its_neighbours_batch
             .map(|row| row["c"].as_str().unwrap().to_owned())
             .collect();
         assert!(!cloids.iter().any(|c| c == CLOID), "{cloids:?}");
-        assert_eq!(cloids.len(), 1, "no neighbour shares its action: {cloids:?}");
+        assert_eq!(
+            cloids.len(),
+            1,
+            "no neighbour shares its action: {cloids:?}"
+        );
         reply(&mut e, &write, 200, &resting(oid, &cloids[0]));
     }
     assert_eq!(sent.len(), 2, "{actions:?}");
     refused_unsent(&actions, 9);
     for command in [8, 10] {
-        assert!(failed(&actions, command).is_none(), "{command}: {actions:?}");
+        assert!(
+            failed(&actions, command).is_none(),
+            "{command}: {actions:?}"
+        );
         assert!(
             actions.iter().any(|a| matches!(a,
                 Action::Notice(Notice::CommandDone { command: c, .. }) if *c == command)),
