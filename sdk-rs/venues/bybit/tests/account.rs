@@ -23,6 +23,8 @@ const WALLET: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"totalEqui
 const ORDER_ID: &str = "fd4300ae-7847-404e-b947-b46980a4d140";
 #[path = "account/batch_create_peers.rs"]
 mod batch_create_peers;
+#[path = "account/lost_row_cancel.rs"]
+mod lost_row_cancel;
 const OK_EMPTY: &str =
     r#"{"retCode":0,"retMsg":"OK","result":{},"retExtInfo":{},"time":1672281607343}"#;
 
@@ -1466,7 +1468,7 @@ fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch
             actions.iter().any(|a| matches!(
                 a,
                 Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.message.contains("456") && error.message.contains("not found")
+                    if error.message.contains("456") && error.message.contains("isn’t among your open orders")
             )),
             "missing cancellation error: {actions:?}"
         );
