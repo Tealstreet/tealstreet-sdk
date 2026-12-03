@@ -103,6 +103,10 @@ MEXC has no regular-limit modify. A limit amend that would cancel first reads th
 cannot be read; computing it from cached quotes failed live (TEAL-29).
 See `sdk-rs/venues/mexc/README.md` "Limit amends".
 
+Polymarket's CLOB has no order modify. Before the cancel, a limit amend refuses `NotSent` a replacement
+whose unfilled shares fall below `orderMinSize`, or which needs more than the cancel frees and more than a live
+`/balance-allowance` read leaves free after other open orders (TEAL-243). See `sdk-rs/venues/polymarket/README.md` "Limit amends".
+
 ApeX Omni has no order modify and enforces no limit-price band (live, TEAL-29), so amends keep
 cancel-then-replace with no band check. A code 3 replacement refusal is proven only by its exact
 margin or reduce-only key. See `sdk-rs/venues/apexomni/README.md` "Limit amends".
