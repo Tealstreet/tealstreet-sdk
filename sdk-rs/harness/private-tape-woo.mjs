@@ -28,7 +28,7 @@ const regular = (orderId, quantity = 0.003, price = 59000, executed = 0, status 
 const leaf = (algoOrderId, rootAlgoOrderId, algoType, price, quantity = 0, extra = {}) => ({ symbol: 'PERP_BTC_USDT', algoOrderId, rootAlgoOrderId, algoType, algoStatus: 'NEW', side: 'SELL', quantity, triggerPrice: price, triggerPriceType: 'MARK_PRICE', totalExecutedQuantity: 0, reduceOnly: true, ...extra });
 const pair = (root = 200, sl = 201, tp = 202, stop = 58000) => ({ symbol: 'PERP_BTC_USDT', rootAlgoOrderId: root, algoOrderId: root, algoType: 'POSITIONAL_TP_SL', algoStatus: 'NEW', childOrders: [leaf(sl, root, 'STOP_LOSS', stop), leaf(tp, root, 'TAKE_PROFIT', 65000, 0, { triggerPriceType: 'MARKET_PRICE' })] });
 const regularWs = (t, row) => ws(t, PRIVATE, { topic: 'executionreport', ts: EPOCH + t, data: row });
-const algoWs = (t, row) => ws(t, PRIVATE, { topic: 'algoexecutionreportv2', ts: EPOCH + t, data: row });
+const algoWs = (t, row, extra = {}) => records.push({ t, type: 'ws', url: PRIVATE, text: JSON.stringify({ topic: 'algoexecutionreportv2', ts: EPOCH + t, data: row }), ...extra });
 const touch = { success: true, timestamp: EPOCH, asks: [{ price: 60001, quantity: 1 }], bids: [{ price: 59999, quantity: 1 }] };
 const algoPlaced = (ids) => ok({ rows: ids.map((orderId) => ({ orderId })) });
 const algoRequest = (body) => ({ ...body, brokerId: BROKER });
@@ -39,10 +39,10 @@ const positional = (stop = 58500) => algoRequest({ reduceOnly: true, symbol: 'PE
 const trailing = (callback) => algoRequest({ symbol: 'PERP_BTC_USDT', type: 'MARKET', algoType: 'TRAILING_STOP', callbackValue: String(callback), side: 'SELL', reduceOnly: true, quantity: '0.023', triggerPriceType: 'MARKET_PRICE' });
 let pendingRegular = [regular(99, 0.001, 57000)];
 let pendingAlgo = [pair()];
-const pendingSnapshot = () => {
-  http('GET', '/v1/orders', { status: 'INCOMPLETE', page: 1 }, page(pendingRegular), undefined, stage());
-  http('GET', '/v1/orders', { status: 'INCOMPLETE', page: 2 }, { ...page([]), meta: { ...meta(0), current_page: 2 } }, undefined, stage());
-  http('GET', '/v3/algo/orders', { status: 'INCOMPLETE', page: 1 }, algoPage(pendingAlgo), undefined, stage());
+const pendingSnapshot = (only = {}) => {
+  http('GET', '/v1/orders', { status: 'INCOMPLETE', page: 1 }, page(pendingRegular), undefined, { ...stage(), ...only });
+  http('GET', '/v1/orders', { status: 'INCOMPLETE', page: 2 }, { ...page([]), meta: { ...meta(0), current_page: 2 } }, undefined, { ...stage(), ...only });
+  http('GET', '/v3/algo/orders', { status: 'INCOMPLETE', page: 1 }, algoPage(pendingAlgo), undefined, { ...stage(), ...only });
 };
 const trailingRow = (id, callback) => leaf(id, id, 'TRAILING_STOP', 0, 0.023, { callbackValue: callback, extremePrice: 60000, triggerPriceType: 'MARKET_PRICE' });
 
@@ -101,20 +101,36 @@ pendingAlgo.push(trailingRow(500, 1000)); pendingSnapshot();
 http('POST', '/v3/algo/order', null, algoPlaced([500]), trailing(1000));
 algoWs(4600, leaf(500, 500, 'TRAILING_STOP', 0, 0.023, { callbackValue: 1000, extremePrice: 60000, triggerPriceType: 'MARKET_PRICE' }));
 command(5000, 'amendOrder', { id: '500', price: 59200 });
-pendingAlgo = pendingAlgo.filter((r) => r.algoOrderId !== 500); pendingAlgo.push(trailingRow(501, 800)); pendingSnapshot();
-http('DELETE', '/v3/algo/order/500', null, { success: true, status: 'CANCEL_SENT' });
-http('POST', '/v3/algo/order', null, algoPlaced([501]), trailing(800));
-algoWs(5400, { algoOrderId: 500, algoStatus: 'CANCELLED' });
-algoWs(5500, leaf(501, 501, 'TRAILING_STOP', 0, 0.023, { callbackValue: 800, extremePrice: 60000, triggerPriceType: 'MARKET_PRICE' }));
-command(5800, 'cancelOrders', { ids: ['300', '501'] });
-pendingAlgo = pendingAlgo.filter((r) => ![300, 501].includes(r.algoOrderId)); pendingSnapshot();
-for (const id of [300, 501]) http('DELETE', `/v3/algo/order/${id}`, null, { success: true, status: 'CANCEL_SENT' });
-for (const id of [300, 501]) algoWs(6200, { algoOrderId: id, algoStatus: 'CANCELLED' });
+// TEAL-249: TS cancels the trailing stop and places 501; Rust edits 500 in place, its
+// callback measured from the 60000 high-water mark. Only writes, censuses and one frame
+// fork, so every command checkpoint keeps its record; the symbol cancel ends either stop.
+const ts = { impl: 'ts' };
+const rust = { impl: 'rust' };
+const amended = { ts: trailingRow(501, 800), rust: trailingRow(500, 800) };
+const amendedSnapshot = () => {
+  const shared = pendingAlgo;
+  for (const impl of ['ts', 'rust']) {
+    pendingAlgo = [...shared.filter((r) => r.algoOrderId !== 500), amended[impl]];
+    pendingSnapshot({ impl });
+  }
+  pendingAlgo = shared;
+};
+amendedSnapshot();
+http('DELETE', '/v3/algo/order/500', null, { success: true, status: 'CANCEL_SENT' }, undefined, ts);
+http('POST', '/v3/algo/order', null, algoPlaced([501]), trailing(800), ts);
+http('PUT', '/v3/algo/order/500', null, ok({ status: 'EDIT_SENT' }), { callbackValue: '800', quantity: '0.023' }, rust);
+algoWs(5500, [{ algoOrderId: 500, algoStatus: 'CANCELLED' }, amended.ts], ts);
+algoWs(5500, [{ ...amended.rust, algoStatus: 'REPLACED' }], rust);
+command(5800, 'cancelOrders', { ids: ['300'] });
+pendingAlgo = pendingAlgo.filter((r) => r.algoOrderId !== 300); amendedSnapshot();
+http('DELETE', '/v3/algo/order/300', null, { success: true, status: 'CANCEL_SENT' });
+algoWs(6200, { algoOrderId: 300, algoStatus: 'CANCELLED' });
 command(6600, 'cancelSymbolOrders', { symbol: 'BTCUSDT' });
 pendingRegular = []; pendingAlgo = []; pendingSnapshot();
 http('DELETE', '/v3/merge/orders/pending/PERP_BTC_USDT', null, { success: true, status: 'CANCEL_ALL_SENT' });
 for (const id of [99, 101, 102]) regularWs(6900, regular(id, id === 101 ? 0.01 : 0.001, id === 101 ? 59100 : 59000, 0, 'CANCELLED'));
 for (const id of [401, 402]) algoWs(6900, { algoOrderId: id, algoStatus: 'CANCELLED' });
+algoWs(6900, [500, 501].map((algoOrderId) => ({ algoOrderId, algoStatus: 'CANCELLED' })));
 command(7200, 'cancelSymbolOrders', { symbol: '' });
 http('DELETE', '/v3/orders/pending', null, { success: true, status: 'CANCEL_SENT' });
 http('DELETE', '/v3/algo/orders/pending', null, { success: true, status: 'CANCEL_SENT' });
