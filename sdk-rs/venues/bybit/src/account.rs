@@ -346,6 +346,8 @@ pub struct Wallet {
 
 struct HyroSnapshot {
     revision: u32,
+    /// The order write sequence when the snapshot went out.
+    write_mark: u64,
     /// The positions read of this snapshot.
     generation: u32,
     unlisted: Vec<String>,
@@ -503,6 +505,13 @@ impl AccountState {
     /// Where the write sequence stands, for a read-back to compare against.
     pub(crate) fn order_write_mark(&self) -> u64 {
         self.order_write_seq
+    }
+
+    /// Whether the order took a write after `mark`.
+    fn written_since(&self, id: &str, mark: u64) -> bool {
+        self.order_writes
+            .get(id)
+            .is_some_and(|writes| writes.last > mark)
     }
 
     /// The newest venue time any write to the order carried.
@@ -1778,6 +1787,7 @@ impl BybitLinear {
         self.account.hyro_local_refusal = false;
         self.account.snapshot = Some(HyroSnapshot {
             revision: self.account.revision,
+            write_mark: self.account.order_write_seq,
             generation: 0,
             unlisted: Vec::new(),
             orders: None,
@@ -1861,9 +1871,15 @@ impl BybitLinear {
                     .insert(mapped.orders[0].id.clone());
             }
             // Older than a write the order already took (TEAL-226): its stored rows
-            // stand, with its fill. Issued after a write at its own time, the read is
-            // the later state and settles the tie (Codex on #4026).
-            if self.stale_order_row(cx.store, &mapped) == Some(Stale::Older) {
+            // stand, with its fill. At that write's own time the snapshot settles the
+            // tie only if it went out after the order's last write; an overtaken one
+            // the guard admitted keeps the newer write (Codex on #4026).
+            let kept = match self.stale_order_row(cx.store, &mapped) {
+                Some(Stale::Older) => true,
+                Some(Stale::Tie) => self.account.written_since(&id, snapshot.write_mark),
+                None => false,
+            };
+            if kept {
                 orders.extend(Self::kept_rows(cx.store, &mapped));
                 continue;
             }

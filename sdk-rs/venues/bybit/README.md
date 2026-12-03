@@ -138,8 +138,9 @@ A frame stamped at that time but showing a different price, size or set of legs
 is treated the same, and also re-reads the orders. A census or snapshot row at
 that time applies instead: the read was issued after the write, so it is the
 later state at that millisecond and settles the tie without another read. A
-write landing after the read went out is kept by the fresh-row merge and the
-snapshot's revision. Terminal frames always apply. An untimed frame applies and
+write landing after the read went out is kept: by the census's fresh-row merge,
+and by a Hyro snapshot comparing the order's write sequence against the one it
+went out at, since the snapshot guard admits an overtaken third read. Terminal frames always apply. An untimed frame applies and
 clears the recorded time, since nothing orders it. A census or snapshot prunes
 the records of orders it removed.
 

@@ -1149,3 +1149,30 @@ fn a_census_settles_an_update_in_the_same_venue_millisecond() {
         h.paths()
     );
 }
+
+#[test]
+fn an_overtaken_hyro_snapshot_at_the_proofs_time_keeps_the_newer_write() {
+    let mut h = ready(Variant::Hyrotrader);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    // Each snapshot is overtaken by a write to the order while it is out, and reads
+    // the pre-edit row in the proof's own millisecond; the guard admits the last.
+    h.advance(5_000.0);
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    for _ in 0..3 {
+        assert!(h.has_request("settleCoin=USDT"), "{:?}", h.paths());
+        h.message("/v5/private", &row("101", "1", "0", 2_000, ""));
+        h.respond(
+            "settleCoin=USDT",
+            200,
+            &page(&listed("100", "1", "0", 2_000, "")),
+        );
+        h.respond("/v5/position/list", 200, EMPTY);
+        h.respond("/v5/account/wallet-balance", 200, WALLET);
+        assert_eq!(shape(&h, "o1").0, 101.0);
+        if !h.has_request("settleCoin=USDT") {
+            break;
+        }
+    }
+}
