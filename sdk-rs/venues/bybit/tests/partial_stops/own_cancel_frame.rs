@@ -249,12 +249,21 @@ fn a_real_post_cancel_change_refuses_the_replacement_but_never_hides_it() {
         }
         h.advance(200.0);
     }
-    let put_back = h.take("/v5/position/trading-stop");
-    let put_back: serde_json::Value = serde_json::from_str(body(&put_back)).unwrap();
+    let request = h.take("/v5/position/trading-stop");
+    let put_back: serde_json::Value = serde_json::from_str(body(&request)).unwrap();
     assert_eq!(
         put_back["stopLoss"], "110",
         "the exact old stop: {put_back}"
     );
+    h.reply(request.id, 200, OK);
+    let error = failure(&h);
+    assert_eq!(
+        error.protection,
+        Some(safe_cex_engine::error::Protection::Restored)
+    );
+    assert!(error.message.contains("stop is unchanged"), "{error:?}");
+    assert!(!h.unknown.contains(&91));
+    assert!(stop_writes(&h).is_empty(), "nothing else is sent");
 
     let mut h = ready(profile);
     drag_with_frame(&mut h, profile, |h| {

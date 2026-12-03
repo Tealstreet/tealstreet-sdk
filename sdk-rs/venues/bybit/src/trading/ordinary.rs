@@ -1773,7 +1773,7 @@ impl BybitLinear {
 
     /// AGT-34: a replacement the release guard would refuse leaves the position with
     /// neither stop, and a vetoed call cannot continue the plan. Decide before sending:
-    /// the old stop goes back instead when its own guard passes.
+    /// the old stop goes back instead unless its order or position shows a change.
     fn put_back_instead_of_a_refused_replacement(
         &self,
         cx: &mut Cx<'_, Pending>,

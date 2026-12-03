@@ -678,9 +678,9 @@ impl Flow {
         if !self.unproven && (self.terminal.is_none() || !self.history_done) {
             return Err(VenueError::new("The old stop’s cancellation hasn’t been confirmed. Check your open orders before adding protection.").outcome(Outcome::NotSent));
         }
-        // TEALSTREET-NEXT-EVZ: the put-back is the stop Bybit already held, so only Bybit
-        // judges its trigger: a refusal costs nothing, and a stop already through the price
-        // would have fired had we never cancelled it.
+        // TEALSTREET-NEXT-EVZ: the put-back is the stop Bybit already held, so it is tried on
+        // a best-effort basis and Bybit judges its trigger; a local price, possibly stale,
+        // must not leave the position with no stop untried.
         let validation = self.validate_order(store).and_then(|()| {
             if restoring {
                 Ok(())
