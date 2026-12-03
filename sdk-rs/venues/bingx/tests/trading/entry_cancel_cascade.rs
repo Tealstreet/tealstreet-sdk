@@ -978,3 +978,110 @@ fn id_less_entries_on_one_symbol_share_one_open_orders_read() {
     assert!(h.requests.is_empty(), "{:?}", h.requests);
     assert!(h.done[0].is_ok(), "{:?}", h.done);
 }
+
+/// A bracket this client placed: entry `ENTRY`, stop-loss 701, take-profit 702.
+struct Placed {
+    h: Harness,
+    stem: String,
+}
+impl Placed {
+    fn new(mark: char) -> Self {
+        let mut h = Harness::new(None);
+        h.place(vec![PlaceOrderOpts {
+            stop_loss: matches!(mark, 's' | 'b').then_some(90.0),
+            take_profit: matches!(mark, 't' | 'b').then_some(110.0),
+            ..opts()
+        }]);
+        let client = serde_json::from_str::<serde_json::Value>(h.body()).unwrap()["clientOrderId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{ENTRY}}}}}"#));
+        for (leg, id) in [('s', 701), ('t', 702)] {
+            if mark == leg || mark == 'b' {
+                h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{id}}}}}"#));
+            }
+        }
+        assert!(h.done[0].is_ok(), "{:?}", h.done);
+        h.engine.store_mut().set_orders(vec![Order {
+            client_order_id: Some(client.clone()),
+            ..order()
+        }]);
+        Self {
+            h,
+            stem: client[..36].to_owned(),
+        }
+    }
+    fn cancel(&mut self, ids: &[&str]) {
+        self.h.command(Command::CancelOrders {
+            command: 2,
+            ids: ids.iter().map(|id| id.to_string()).collect(),
+        });
+    }
+    /// Replies as BingX would to this bracket: its own stem, not the fixture's.
+    fn reply(&mut self, body: &str) {
+        self.h.reply(&body.replace(STEM, &self.stem));
+    }
+}
+
+/// TEALSTREET-NEXT-ET2: BingX documents `clientOrderId` for LIMIT and MARKET
+/// orders only, so a TRIGGER_MARKET leg never answers to its link. The leg is
+/// read by the order ID BingX gave it when this client placed it.
+#[test]
+fn a_leg_this_client_placed_is_read_by_its_order_id() {
+    let mut p = Placed::new('b');
+    p.cancel(&[ENTRY]);
+    p.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+    for (mark, id) in [('s', 701), ('t', 702)] {
+        assert_eq!(p.h.requests[0].method, safe_cex_engine::Method::Get);
+        assert!(
+            url(&p.h).contains(&format!("orderId={id}"))
+                && !url(&p.h).contains("clientOrderId"),
+            "{}",
+            url(&p.h)
+        );
+        // BingX keeps no client ID on a TRIGGER_MARKET order.
+        p.reply(&order_reply(
+            &leg_row(mark, id, "SELL", "NEW").replace(&format!("{STEM}{mark}"), ""),
+        ));
+        assert_eq!(p.h.requests[0].method, safe_cex_engine::Method::Delete);
+        assert!(url(&p.h).contains(&format!("orderId={id}")), "{}", url(&p.h));
+        p.reply(&leg_cancelled(id));
+    }
+    assert!(p.h.requests.is_empty());
+    assert!(p.h.done[1].is_ok(), "{:?}", p.h.done);
+}
+
+/// TEALSTREET-NEXT-ET2: legs this client has no order ID for (placed before a
+/// reload, or from another client) are decided by the symbol's open orders, as
+/// for an entry with no client ID (TEAL-196), not by a client-ID lookup BingX
+/// can never answer.
+#[test]
+fn legs_this_client_did_not_place_are_decided_by_the_symbol_open_orders() {
+    let mut h = harness(vec![linked('b')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+    assert_open_orders_read(&h);
+    h.reply(&open_orders(&[open_row(555, "LIMIT", "SELL")]));
+    assert!(h.requests.is_empty(), "{:?}", h.requests);
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+
+    let mut h = harness(vec![linked('b')]);
+    cancel(&mut h, &[ENTRY]);
+    h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+    assert_open_orders_read(&h);
+    h.reply(&open_orders(&[
+        open_row(701, "TRIGGER_MARKET", "SELL"),
+        open_row(702, "TRIGGER_MARKET", "SELL"),
+    ]));
+    assert!(h.requests.is_empty(), "{:?}", h.requests);
+    let message = failure(&h);
+    assert!(
+        message.contains(&format!("Entry {ENTRY} was cancelled"))
+            && message.contains("may still be open")
+            && message.contains("701 (TRIGGER_MARKET SELL)")
+            && message.contains("702 (TRIGGER_MARKET SELL)")
+            && !message.contains("has no record"),
+        "{message}"
+    );
+}
