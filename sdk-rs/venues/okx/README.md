@@ -152,60 +152,6 @@ and an update that moves one across the price removes its old-suffix row. Sized 
 take the same leg deletion, also verified live. Partial-size placements and
 other positions are unaffected.
 
-## Amend read-back (TEAL-226)
-
-OKX documents an amend ack's `sCode` `0` as accepted; the final result arrives later
-in the order frame's `amendResult`. So the ack alone never moves the stored row. The
-command still succeeds at the ack; only the row waits.
-
-An `amend-order` or `amend-algos` edit reads its order back by id once its one ack
-(envelope `0`, sCode `0`) names the edited `ordId` or `algoId`. A limit is read from
-`/trade/order`, an algo from `/trade/order-algo`. The rows the edit names move to
-the read's own mapped rows only if all of these hold:
-
-- the read row rests and shows every requested `px`, `sz`, `triggerPx`,
-  `slTriggerPx` or `tpTriggerPx`. A size edit also moves an `oco`'s sibling leg,
-  which shares the algo's size;
-- the stored row is still resting;
-- the read is not older than anything the order has taken: the newest `uTime` any
-  frame, census row or earlier proof wrote is at or before the read's.
-
-Such a timed read is the newest state there is, so it applies even if the row
-changed since planning, for example through an earlier in-flight edit's proof.
-Only an untimed read also needs the row to read the (price, amount) it read when
-the edit was planned.
-
-These cases move nothing and ask for a census:
-
-- a failed, refused or unconfirming read;
-- a read an untimed write since planning leaves unordered;
-- a read at a write's own time that shows something else;
-- a read that files the row under another id (a reduce-only `trigger` whose new
-  trigger flips it between stop-loss and take-profit).
-
-A read older than a recorded write moves nothing and needs no census, since the
-newer write already stands. A confirming read keeps each row's larger fill, as
-stored or as read, even when the row already showed it, and records its time.
-A frame-fed engine sends no read-back; its rows come from its data source.
-
-Every frame, census row and proof records the newest `uTime` the order has taken.
-A time more than five minutes ahead of the clock counts as untimed, so one skewed
-row cannot hold the order off for good. A resting frame stamped before that newest
-time moves no price or size. It only advances a larger fill and leaves
-`last_update` alone. A resting census row stamped before it keeps the stored rows
-but advances their fill the same way. A frame stamped at that time but showing a
-different price, size or set of legs is treated the same, and also asks for a
-census. A census row at that time applies instead: the census went out after the
-write, so it is the later state and settles the tie, while a write after it went
-out keeps its newer version. A terminal frame, an untimed one (which also clears
-the recorded time, since nothing orders it), and a frame whose `amendResult` is
-`-1` (an accepted amend that then failed) always apply. Every census row's fill is
-advanced after the commit, so a kept or refused row never loses it. The proof records a new order
-version, so a census issued before it keeps the proven row.
-
-Trailing edits (cancel and re-place) and leg joins and deletions through
-`amend-algos` (a cancel or placement, not an edit) take no read-back here (TEAL-231).
-
 ## Native write refusal diagnostics
 
 One ACK decoder borrows plain messages and owns escaped messages. Owned text
