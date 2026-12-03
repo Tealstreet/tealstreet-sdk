@@ -90,3 +90,27 @@ Generated below-minimum tails reach the venue rather than causing a local
 split refusal, and there is no local thousand-lot gate. Existing limit/market
 cap selection, quote conversion, command dispatch and guarded protective
 put-back rules stay unchanged.
+
+## Limit amends
+
+Bitrue futures documents no order modify (`/fapi/v2` has only new order, query,
+cancel and open orders) and publishes no limit-price band: `GET /fapi/v1/contracts`
+carries volume and value limits only, and the ticker has no price edges. It does
+refuse prices past an unpublished band (`-1138` "Order price is out of allowable
+range", `-1155` "Order price deviates significantly from the latest trade price"),
+so no band is checked before the cancel: guessing one would refuse valid orders
+(TEAL-240, under TEAL-29).
+
+A limit amend therefore stays cancel-then-place, matching legacy TS `updateOrder`.
+What changed is how a refused replacement is reported. Every amend's replacement
+is classified with `codes::REPLACEMENT`, the table stops already used: a documented
+placement refusal with no order data (`-1111`, `-1136`, `-1138`, `-1155`, `-2017`
+and the rest of that list) proves nothing rests, so the command says "Your
+E-BTC-USDT order was cancelled and its replacement was declined" with kind
+`Rejected`. Any other code, a refusal beside order data, `-1003`, 408, 418, 429
+and 5xx stay Unknown and say the replacement wasn't confirmed; they used to say
+"declined" while their outcome was Unknown. Nothing is resent either way. New
+orders keep the ordinary `codes::BITRUE` classification.
+
+No team Bitrue key existed when this landed (`yarn keys list -q bitrue`, rows 43
+and 44 empty), so the band was not measured live; the tests use synthetic replies.

@@ -447,6 +447,227 @@ fn a_partly_filled_plain_limit_resize_keeps_the_replacement_path() {
     );
 }
 
+fn legs_rest(h: &Harness) -> bool {
+    [OrderType::TakeProfit, OrderType::StopLoss]
+        .iter()
+        .all(|kind| {
+            h.e.store()
+                .orders()
+                .iter()
+                .any(|o| o.kind == *kind && o.status == safe_cex_engine::model::OrderStatus::Open)
+        })
+}
+
+/// TEAL-247: amend-order moves the price of "a single limit order" and leaves its
+/// attached TP/SL as they are (live 2026-12-03, DOGE-USDT): the entry is never
+/// cancelled, and the read-back must still show both legs.
+#[test]
+fn an_entry_with_attached_legs_moves_its_price_in_place_and_reads_back_its_legs() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    let r = h.take("amend-order");
+    assert_eq!(
+        body(&r),
+        serde_json::json!({"instId":"BTC-USDT","orderId":"12","newPrice":"61000"})
+    );
+    assert!(!destructive(&h), "the entry is never cancelled");
+    h.respond(
+        r,
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    let read = h.take("order-detail");
+    assert!(
+        read.url.ends_with("instId=BTC-USDT&orderId=12"),
+        "{}",
+        read.url
+    );
+    h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"61000.000000000000000000","size":"10.000000000000000000","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert!(!destructive(&h));
+    assert_eq!(stored(&h, "12").price, 61000.0);
+    assert!(legs_rest(&h));
+}
+
+/// Live 2026-12-03 (DOGE-USDT, entry with TP 0.07 and SL 0.045): a move past the
+/// band answered 102123 and the entry kept its price and both legs.
+#[test]
+fn an_attached_entry_move_past_the_price_band_is_refused_and_everything_stays() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::Limit, Some(90000.0), None);
+    let r = h.take("amend-order");
+    h.respond(
+        r,
+        r#"{"code":"102123","msg":"Order maximum buy price is 66000 USDT"}"#,
+    );
+    let error = failure(&h).expect("the band refusal");
+    assert!(
+        error.message.contains("BTCUSDT limit order is unchanged")
+            && error
+                .message
+                .contains("Order maximum buy price is 66000 USDT"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert!(!destructive(&h), "no cancel or re-place follows a refusal");
+    assert_eq!(limit_status(&h), safe_cex_engine::model::OrderStatus::Open);
+    assert!(legs_rest(&h));
+}
+
+/// Live 2026-12-03: an in-band move past the attached stop answered 102051 ("stop
+/// loss trigger price should be lower than the order price") and nothing changed.
+/// Cancelled first, the same refusal of the replacement lost the entry.
+#[test]
+fn an_attached_entry_move_past_its_stop_is_refused_in_place() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::Limit, Some(54000.0), None);
+    let r = h.take("amend-order");
+    h.respond(
+        r,
+        r#"{"code":"102051","msg":"stop loss trigger price should be lower than the order price"}"#,
+    );
+    let error = failure(&h).expect("the leg refusal");
+    assert!(error.message.contains("unchanged"), "{}", error.message);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert!(!destructive(&h));
+    assert!(legs_rest(&h));
+}
+
+/// Live 2026-12-03: an entry holding only its take profit reads back its absent
+/// stop as `""`, which matches no stop.
+#[test]
+fn an_entry_with_one_attached_leg_reads_back_the_absent_leg_as_none() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1"}]}"#);
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"61000.000000000000000000","size":"10.000000000000000000","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"","slOrderPrice":"","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert!(!destructive(&h));
+}
+
+/// An accepted move whose read-back lost a leg is unconfirmed: never re-sent or replaced.
+#[test]
+fn an_attached_entry_move_that_reads_back_without_a_leg_is_unknown() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    let r = h.take("amend-order");
+    h.respond(
+        r,
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"","state":"live"}}"#);
+    let error = failure(&h).expect("the lost leg");
+    assert!(
+        error.message.contains("does not read as edited")
+            && error.message.contains("slTriggerPrice reads 0"),
+        "{}",
+        error.message
+    );
+    // The accepted edit leaves no NotSent or Rejected outcome.
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Internal));
+    assert_eq!(error.outcome, None);
+    assert!(!h.pending.iter().any(|r| r.url.contains("amend-order")));
+    assert!(!destructive(&h));
+}
+
+/// Sends the attached entry's move, acknowledges it and answers its read with `detail`.
+fn attached_move_reads(h: &mut Harness, detail: &str) {
+    amend(h, OrderType::Limit, Some(61000.0), None);
+    let r = h.take("amend-order");
+    h.respond(
+        r,
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply("order-detail", detail);
+}
+
+fn unconfirmed(h: &Harness, reason: &str) {
+    let error = failure(h).expect("an unconfirmed edit");
+    assert!(
+        error.message.contains("does not read as edited") && error.message.contains(reason),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Internal));
+    assert_eq!(error.outcome, None);
+    assert!(!h.pending.iter().any(|r| r.url.contains("amend-order")));
+    assert!(!destructive(h));
+}
+
+/// A leg that reads back with another execution price no longer protects as stored.
+#[test]
+fn an_attached_entry_move_whose_leg_reads_another_execution_price_is_unknown() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    attached_move_reads(
+        &mut h,
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","tpTriggerPrice":"65000","tpOrderPrice":"64900","slTriggerPrice":"55000","slOrderPrice":"-1","state":"live"}}"#,
+    );
+    unconfirmed(&h, "tpOrderPrice reads 64900");
+}
+
+/// A stored trigger reference must read back unchanged.
+#[test]
+fn an_attached_entry_move_whose_leg_reads_another_trigger_type_is_unknown() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last"}]}"#);
+    attached_move_reads(
+        &mut h,
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"}}"#,
+    );
+    unconfirmed(&h, "slTriggerPriceType reads \"mark\"");
+}
+
+/// A read that lists the legs under `attachAlgoOrders`, as a census row can, confirms too.
+#[test]
+fn an_attached_entry_move_reads_legs_listed_as_attachments() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    attached_move_reads(
+        &mut h,
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live","attachAlgoOrders":[{"tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"}]}}"#,
+    );
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert_eq!(stored(&h, "12").price, 61000.0);
+    assert!(legs_rest(&h));
+}
+
+/// A partly filled entry's price move is in place too: only `newPrice` is sent.
+#[test]
+fn a_partly_filled_attached_entry_moves_its_price_in_place() {
+    let mut h = Harness::new();
+    attached(&mut h, "2", "partially_filled");
+    amend(&mut h, OrderType::Limit, Some(61000.0), Some(10.0));
+    let r = h.take("amend-order");
+    assert_eq!(
+        body(&r),
+        serde_json::json!({"instId":"BTC-USDT","orderId":"12","newPrice":"61000"})
+    );
+    assert!(!destructive(&h));
+}
+
+/// A resize of an entry with legs keeps the guarded replacement, as a plain one does.
+#[test]
+fn an_attached_entry_resize_keeps_the_replacement_path() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::Limit, None, Some(12.0));
+    assert!(!h.pending.iter().any(|r| r.url.contains("amend-order")));
+    assert!(destructive(&h), "the guarded replacement cancels first");
+}
+
 fn result(h: &Harness) -> Option<String> {
     h.actions.iter().find_map(|a| match a {
         Action::Notice(Notice::CommandDone { command: 7, result }) => Some(result.clone()),
