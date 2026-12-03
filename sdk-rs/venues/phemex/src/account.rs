@@ -2243,7 +2243,8 @@ impl PhemexPerpetuals {
         }
         self.cancel_late_orders(cx, &read, complete);
         if !outran {
-            self.apply_amend_census(cx, &read, &amended_prices, complete && !foreign);
+            let whole = complete && !foreign && list_len < RESTING_LIST_MAX_ROWS;
+            self.apply_amend_census(cx, &read, &amended_prices, whole);
         } else {
             self.amend_census_outran(&read);
         }
@@ -2261,6 +2262,8 @@ impl PhemexPerpetuals {
             // could hide the lost placement; stay fenced and say so once.
             entry.reading = false;
             entry.abandoned = true;
+            let owed = std::mem::take(&mut entry.amended);
+            Self::amend_unconfirmed(cx, &symbol, owed.into_iter().map(|(id, _)| id));
             cx.notice(Level::Error, code::CHILD_LEG_FAILED,
                 format!(
                     "Phemex {symbol} open orders include rows this engine cannot read; \
@@ -2300,13 +2303,23 @@ impl PhemexPerpetuals {
         }
         if !self.trading.placing(&symbol) {
             cx.orders_reconciled(Some(&symbol));
-            if self
-                .account
-                .reconcile
-                .get(&symbol)
-                .is_some_and(|entry| entry.generation == read.generation)
+            if let Some(entry) = self.account.reconcile.get_mut(&symbol)
+                && entry.generation == read.generation
             {
-                self.account.reconcile.remove(&symbol);
+                if entry.amended.is_empty() {
+                    self.account.reconcile.remove(&symbol);
+                } else {
+                    // A read that could not prove an amended order's price owes another.
+                    entry.generation += 1;
+                    entry.failures = entry.failures.saturating_add(1);
+                    let wait =
+                        cx.jittered(Backoff::new(1_000.0, 5, f64::INFINITY).delay(entry.failures));
+                    entry.not_before = entry.not_before.max(cx.now + wait);
+                    let generation = entry.generation;
+                    for (_, owed) in &mut entry.amended {
+                        *owed = generation;
+                    }
+                }
             }
         }
         self.orders_reconcile(cx);
@@ -2424,7 +2437,12 @@ impl PhemexPerpetuals {
         } else {
             burst.ids.clone()
         };
-        let entry = self.account.reconcile.entry(symbol).or_default();
+        let entry = self.account.reconcile.entry(symbol.clone()).or_default();
+        if entry.abandoned {
+            // Its open orders can't be read, so no census can settle these.
+            Self::amend_unconfirmed(cx, &symbol, ids.into_iter());
+            return true;
+        }
         entry.generation += 1;
         let generation = entry.generation;
         for id in ids {
@@ -2483,6 +2501,24 @@ impl PhemexPerpetuals {
                     || !read.amended.contains(id)
                     || !whole && !listed.contains_key(id)
             });
+        }
+    }
+    /// Amended orders no census can read back: their shown price may be stale
+    /// until a private frame reports them (TEAL-226).
+    fn amend_unconfirmed(
+        cx: &mut Cx<'_, Pending>,
+        symbol: &str,
+        ids: impl Iterator<Item = String>,
+    ) {
+        for id in ids {
+            cx.notice(
+                Level::Warn,
+                code::CHILD_LEG_FAILED,
+                format!(
+                    "Phemex {symbol} order {id} was amended, but its open orders can't be read \
+                     back; its shown price may be stale until Phemex reports it"
+                ),
+            );
         }
     }
     pub(crate) fn orders_read_failed(

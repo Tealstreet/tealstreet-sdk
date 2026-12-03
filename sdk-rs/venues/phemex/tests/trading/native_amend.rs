@@ -593,3 +593,81 @@ fn a_confirming_census_due_during_the_first_read_still_moves_the_row() {
     reply(&mut e, 3200., &follow[0], 200, &listed("67900"));
     assert_eq!(e.store().order("old").unwrap().price, 67900.);
 }
+
+/// Drives the symbol's reconcile timers until an open-order read goes out.
+fn next_read(
+    e: &mut Engine<PhemexPerpetuals>,
+    mut seen: Vec<Action>,
+) -> (Vec<HttpRequest>, Vec<Action>) {
+    for _ in 0..6 {
+        let reads = open_order_reads(&seen);
+        if !reads.is_empty() {
+            return (reads, seen);
+        }
+        let Some((timer, at_ms)) = latest_timer(&seen) else {
+            break;
+        };
+        e.handle(at_ms, Event::TimerFired { timer });
+        seen = e.drain_actions().collect();
+    }
+    (open_order_reads(&seen), seen)
+}
+
+/// Review on #4042 at be52daf6: a read with another symbol's rows can't prove the
+/// amended order's price, so it stays owed and a later read corrects it.
+#[test]
+fn a_census_with_foreign_rows_still_owes_the_amended_order() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, confirm) = census_timers(&a, 1001.);
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    reply(&mut e, 1300., &read[0], 200, &listed("69000"));
+    let read = open_order_reads(&at(&mut e, 3001., Event::TimerFired { timer: confirm }));
+    let foreign = rows(vec![json!({
+        "orderID":"eth","clOrdID":"eth","symbol":"ETHUSDT","side":"Buy","posSide":"Merged",
+        "orderType":"Limit","ordStatus":"New","orderQtyRq":"1","cumQtyRq":"0",
+        "leavesQtyRq":"1","priceRp":"3000","timeInForce":"GoodTillCancel",
+        "transactTimeNs":1_950_000_100_u64
+    })]);
+    let a = reply(&mut e, 3050., &read[0], 200, &foreign);
+    assert_eq!(e.store().order("old").unwrap().price, 69000.);
+    let (again, _) = next_read(&mut e, a);
+    assert_eq!(again.len(), 1, "the amended order is still owed a read");
+    reply(&mut e, 9000., &again[0], 200, &listed("67900"));
+    assert_eq!(e.store().order("old").unwrap().price, 67900.);
+}
+
+/// Review on #4042 at be52daf6: a symbol whose open orders can't be read never
+/// runs a census, so the amended order is reported unconfirmed instead of waiting.
+#[test]
+fn an_amend_on_an_unreadable_symbol_is_reported_unconfirmed() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, _) = census_timers(&a, 1001.);
+    let mut seen = at(&mut e, 1251., Event::TimerFired { timer: census });
+    let mut reported = false;
+    for round in 0..6 {
+        let (reads, _) = next_read(&mut e, seen);
+        let Some(read) = reads.first() else { break };
+        seen = reply(
+            &mut e,
+            1300. + f64::from(round) * 10_000.,
+            read,
+            200,
+            r#"{"code":0,"msg":"","data":{"rows":[{"orderID":7}]}}"#,
+        );
+        reported |= seen.iter().any(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.message.contains("order old was amended")));
+        if reported {
+            break;
+        }
+    }
+    assert!(
+        reported,
+        "the owed census is surfaced once the symbol is abandoned"
+    );
+    assert_eq!(e.store().order("old").unwrap().status, OrderStatus::Open);
+}

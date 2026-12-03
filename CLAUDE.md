@@ -100,7 +100,9 @@ private frame reports the replaced version as `ReplaceToCanceled`/Canceled befor
 The replace ack is `PendingReplace` (accepted, not applied), so it moves no row: the symbol's
 `/g-orders/activeList` census at 250 ms and 2 s after its last ack moves a listed amended row's price,
 unless a frame or snapshot outran the read; an outrun census asks once more. A census due while one is out
-still owes its orders. An amended order the census does not list stays in view (TEAL-226 model).
+still owes its orders, and a read that can't prove its price (foreign rows, the 20-row cut) reads again;
+on a symbol whose rows can't be read the amend is reported unconfirmed. An amended order the census
+does not list stays in view (TEAL-226 model).
 
 MEXC has no regular-limit modify. A limit amend that would cancel first reads the live band
 (`maxBidPrice`/`minAskPrice` from the contract ticker) and refuses `NotSent` past it or when it
