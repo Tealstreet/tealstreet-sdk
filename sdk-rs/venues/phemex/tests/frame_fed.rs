@@ -764,3 +764,145 @@ fn a_foreign_symbol_cover_cannot_release_the_lost_btc_placement() {
     );
     assert_eq!(requests(&a).len(), 1, "BTC's own fresh cover retires it");
 }
+
+/// A frame-fed page whose source shows `old`, a plain resting BTCUSDT limit at 69000.
+fn frame_fed_resting() -> (Engine<PhemexPerpetuals>, Engine<PhemexPerpetuals>) {
+    let mut e = frame_fed();
+    let mut source = source("OneWay");
+    source.store_mut().set_orders(vec![Order {
+        id: "old".into(),
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTCUSDT".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        price: 69000.,
+        amount: 0.1,
+        filled: 0.,
+        remaining: 0.1,
+        reduce_only: false,
+        close: None,
+        client_order_id: Some("old".into()),
+        time_in_force: Some(TimeInForce::GoodTillCancel),
+        last_update: 0.,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }]);
+    e.apply_frame(1001., source.snapshot_frame(1001.), true)
+        .unwrap();
+    e.drain_actions().for_each(drop);
+    (e, source)
+}
+
+/// Moves `old` to 67900 with one native replace, which Phemex accepts (PendingReplace).
+fn accept_replace(e: &mut Engine<PhemexPerpetuals>) -> Vec<Action> {
+    let sent = requests(&command(
+        e,
+        Command::AmendOrder {
+            command: 1,
+            id: "old".into(),
+            price: Some(67900.),
+            amount: None,
+        },
+    ));
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(
+        sent[0].url.contains("/g-orders/replace?"),
+        "{}",
+        sent[0].url
+    );
+    let a = respond(
+        e,
+        &sent[0],
+        r#"{"code":0,"msg":"","data":{"bizError":0,"orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","orderType":"Limit","priceRp":"67900","orderQtyRq":"0.1","timeInForce":"GoodTillCancel","cumQtyRq":"0","leavesQtyRq":"0.1","execStatus":"PendingReplace","ordStatus":"New"}}"#,
+    );
+    assert!(requests(&a).is_empty(), "frame-fed: no census read");
+    assert_eq!(e.store().order("old").unwrap().price, 69000.);
+    a
+}
+
+fn resize_at(e: &mut Engine<PhemexPerpetuals>, now: f64) -> Vec<Action> {
+    e.handle(
+        now,
+        Event::Command(Command::AmendOrder {
+            command: 2,
+            id: "old".into(),
+            price: None,
+            amount: Some(0.2),
+        }),
+    );
+    e.drain_actions().collect()
+}
+
+fn refused(actions: &[Action]) -> Option<String> {
+    actions.iter().find_map(|a| match a {
+        Action::Notice(Notice::CommandFailed { error, .. }) => Some(error.message.clone()),
+        _ => None,
+    })
+}
+
+/// Review on #4042 at b255b2b4: frame-fed, the accepted replace moves no row and no
+/// census runs, so a resize, which re-places at the row's price, would send 69000 and
+/// undo the accepted 67900. It waits until the source's frame shows the accepted price.
+#[test]
+fn a_frame_fed_resize_waits_for_the_source_to_show_an_accepted_price() {
+    let (mut e, mut source) = frame_fed_resting();
+    accept_replace(&mut e);
+    let early = resize_at(&mut e, 1100.);
+    assert!(requests(&early).is_empty(), "{:?}", requests(&early));
+    assert!(
+        refused(&early).is_some_and(|message| message.contains("still confirming")),
+        "{early:?}"
+    );
+    source
+        .store_mut()
+        .update_order("old", |order| order.price = 67900.);
+    e.apply_frame(1200., source.snapshot_frame(1200.), true)
+        .unwrap();
+    e.drain_actions().for_each(drop);
+    let cancel = requests(&resize_at(&mut e, 1300.));
+    assert_eq!(
+        cancel.len(),
+        1,
+        "the shown price lifts the wait: {cancel:?}"
+    );
+    assert!(
+        cancel[0].url.contains("/g-orders/cancel?"),
+        "{}",
+        cancel[0].url
+    );
+}
+
+/// A source that never shows the accepted price: at its deadline the amend is
+/// reported unconfirmed once and its wait ends, rather than refusing edits forever.
+#[test]
+fn a_frame_fed_accepted_price_never_shown_is_reported_at_its_deadline() {
+    let (mut e, _source) = frame_fed_resting();
+    let ack = accept_replace(&mut e);
+    let deadline = ack
+        .iter()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == 1001. + 30_000. => Some(*timer),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no amend deadline: {ack:?}"));
+    assert!(refused(&resize_at(&mut e, 20_000.)).is_some());
+    e.handle(31_001., Event::TimerFired { timer: deadline });
+    let reported: Vec<_> = e.drain_actions().collect();
+    assert_eq!(
+        reported
+            .iter()
+            .filter(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.message.contains("order old was amended")))
+            .count(),
+        1,
+        "{reported:?}"
+    );
+    let cancel = requests(&resize_at(&mut e, 31_100.));
+    assert_eq!(
+        cancel.len(),
+        1,
+        "the retired amend no longer holds the resize"
+    );
+}
