@@ -12,6 +12,17 @@ use std::fmt;
 /// such as Binance -2022 does not say whether any position exists.
 pub const REDUCE_ONLY_REFUSED: &str = "the reduce-only order would not reduce a position";
 
+/// The reason text ending every post-only order the venue refused, or cancelled after accepting
+/// it, because it would have taken liquidity. Consumers test `message.ends_with` it (TEAL-209).
+pub const POST_ONLY_REFUSED: &str = "the post-only order would have taken liquidity";
+
+/// `message` with its closing full stop dropped and [`POST_ONLY_REFUSED`] appended, for a site
+/// whose kind and outcome are not a plain refusal (a venue that cancelled the resting order).
+pub fn post_only_refused_text(message: &str) -> String {
+    let message = message.trim_end().trim_end_matches('.');
+    format!("{message}: {POST_ONLY_REFUSED}")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[cfg_attr(any(test, feature = "test-support"), derive(serde::Deserialize))]
 #[serde(rename_all = "camelCase")]
@@ -91,10 +102,13 @@ pub struct BuilderAuthorization {
     pub authorized_raw: Option<u32>,
 }
 
-/// Closed history failure classifications; no raw venue text enters this field.
+/// Closed failure classifications; no raw venue text enters this field.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCause {
+    /// The venue says the target order was already filled or cancelled, and this
+    /// write changed nothing: an expected refusal, never set on an Unknown outcome.
+    OrderGone,
     HistoryRateLimited,
     HistoryAuthInvalid,
     HistoryAuthPermission,
@@ -721,6 +735,17 @@ impl VenueError {
         error
     }
 
+    /// A post-only order the venue refused at send, or cancelled after acceptance, because it
+    /// would have taken liquidity. `message` is the text this refusal always read, kept as the
+    /// prefix (less a closing full stop) so existing readers still match it;
+    /// [`POST_ONLY_REFUSED`] ends it.
+    pub fn post_only_refused(message: impl Into<String>, venue_text: impl Into<String>) -> Self {
+        Self::new(post_only_refused_text(&message.into()))
+            .kind(ErrorKind::Rejected)
+            .outcome(Outcome::Rejected)
+            .venue_message(venue_text)
+    }
+
     /// A non-finite delay is dropped rather than serialized as `null`.
     pub fn retry_after_ms(mut self, ms: f64) -> Self {
         self.retry_after_ms = ms.is_finite().then_some(ms);
@@ -971,6 +996,8 @@ const GUIDANCE_ACTIONS: &[&str] = &[
     "Check Open Orders before retrying",
     "Check Open Orders",
     "Check it before stopping it again",
+    "Check your leverage before trying again",
+    "Check your position mode before trying again",
 ];
 
 fn is_guidance(sentence: &str) -> bool {
@@ -1197,6 +1224,26 @@ fn stop_ended_text(
 mod tests {
     use super::*;
 
+    /// A settings write's detail goes before its one action, as for orders (ECJ).
+    #[test]
+    fn settings_actions_stay_last() {
+        for (what, action) in [
+            ("leverage", "Check your leverage before trying again."),
+            (
+                "position mode",
+                "Check your position mode before trying again.",
+            ),
+        ] {
+            let text = format!("We couldn’t confirm this {what} change. {action}");
+            assert_eq!(
+                join_note(&text, &format!("{text}; unconfirmed request {{}}")),
+                format!(
+                    "We couldn’t confirm this {what} change; unconfirmed request {{}}. {action}"
+                )
+            );
+        }
+    }
+
     #[test]
     fn reduce_only_refused_is_a_definitive_rejection_keeping_the_venue_words() {
         let error = VenueError::reduce_only_refused("ReduceOnly Order is rejected.");
@@ -1225,6 +1272,29 @@ mod tests {
             (error.kind, error.outcome),
             (Some(ErrorKind::Rejected), Some(Outcome::Rejected))
         );
+    }
+
+    #[test]
+    fn a_post_only_refusal_keeps_its_old_text_and_ends_with_the_reason() {
+        let error = VenueError::post_only_refused(
+            "Paradex order rejected: POST_ONLY_WOULD_CROSS",
+            "POST_ONLY_WOULD_CROSS",
+        );
+        assert_eq!(
+            error.message,
+            format!("Paradex order rejected: POST_ONLY_WOULD_CROSS: {POST_ONLY_REFUSED}")
+        );
+        assert!(error.message.ends_with(POST_ONLY_REFUSED));
+        assert_eq!(
+            (error.kind, error.outcome),
+            (Some(ErrorKind::Rejected), Some(Outcome::Rejected))
+        );
+        assert_eq!(
+            error.venue_message.as_deref(),
+            Some("POST_ONLY_WOULD_CROSS")
+        );
+        let sentence = VenueError::post_only_refused("Not placed.", "canceled-post-only");
+        assert_eq!(sentence.message, format!("Not placed: {POST_ONLY_REFUSED}"));
     }
 
     /// Venue refusals naming the key's IP whitelist, as the venues word them.

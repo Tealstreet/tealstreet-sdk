@@ -242,7 +242,8 @@ closed classifier rather than a second local table. HTTP bearer tokens are excha
 before expiry, and attached only by the engine's session callbacks.
 
 Market and limit entry support IOC/FOK; limits also support GTC and post-only
-with `reject_post_only`, so the gateway cannot silently move a post-only price.
+with `reject_post_only`, so the gateway cannot silently move a post-only price;
+a proven `11054` post_only_reject's message ends with `POST_ONLY_REFUSED` (TEAL-209).
 `amount` is in base-coin units for these linear USDC perpetuals. Native
 `reduce_only` also implements explicit closes. Amend uses `private/edit`,
 preserving the native ID and cumulative fills. Cancel supports one or more IDs,

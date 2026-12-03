@@ -617,6 +617,8 @@ impl Session {
                             self.user(),
                             &completed.account_name,
                             &out,
+                            // The verified init's own choice, not a later init's.
+                            probe.init.server_notices_per_device == Some(true),
                         );
                         if let Some(kept) = self.registry.take_notice(
                             self.user(),
@@ -792,6 +794,7 @@ impl Session {
                 self.user(),
                 &init.account_name,
                 &self.handover_out(&init.account_name),
+                init.server_notices_per_device == Some(true),
             );
             self.open_probed_handover(init);
         } else if init.sealed.is_some() {
@@ -1236,9 +1239,12 @@ impl Session {
             &out,
             crate::interruption::DelegatedKeyStatus::KeyAvailable,
         );
-        self.registry
-            .interruptions
-            .deliver(self.user(), &name, &out);
+        self.registry.interruptions.deliver(
+            self.user(),
+            &name,
+            &out,
+            init.server_notices_per_device == Some(true),
+        );
         if let Some(kept) = self.registry.take_notice(
             self.user(),
             account.registry_name(),
@@ -1755,6 +1761,13 @@ impl Session {
                     out.outbox(),
                     out.instance_id(),
                 );
+                // A resumed socket's re-init: a notice lost with the old socket still reaches it.
+                self.registry.interruptions.deliver(
+                    self.user(),
+                    &init.account_name,
+                    &out,
+                    init.server_notices_per_device == Some(true),
+                );
             }
             return Ok(());
         }
@@ -1812,9 +1825,12 @@ impl Session {
                 self.join(account, out.clone(), requested_mode, interval)
                     .await;
                 if private && self.joined.contains_key(&init.account_name) {
-                    self.registry
-                        .interruptions
-                        .deliver(self.user(), &init.account_name, &out);
+                    self.registry.interruptions.deliver(
+                        self.user(),
+                        &init.account_name,
+                        &out,
+                        init.server_notices_per_device == Some(true),
+                    );
                 }
                 // Algos stopped while no browser was attached: say why.
                 // Chases that ended while it was gone are told as their replayed ends.

@@ -20,6 +20,7 @@ export { StopCommand } from './StopCommand';
 export { BreakevenCommand } from './BreakevenCommand';
 export { TrailCommand } from './TrailCommand';
 export { LeverageCommand } from './LeverageCommand';
+export { MarginModeCommand } from './MarginModeCommand';
 export { MaxCommand } from './MaxCommand';
 export { SwarmCommand } from './SwarmCommand';
 
@@ -68,6 +69,7 @@ export { ChasersCommand } from './ChasersCommand';
 
 // TWAP command
 export { TwapCommand } from './TwapCommand';
+export { twapTaskParamsToOptions } from './twapOptions';
 
 // Utility commands
 export { EchoCommand } from './EchoCommand';

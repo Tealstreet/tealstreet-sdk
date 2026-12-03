@@ -712,6 +712,12 @@ fn a_post_only_refusal_says_binance_cancelled_the_order() {
             "{variant:?}"
         );
         assert_ne!(error.outcome, Some(Outcome::Rejected));
+        // The resting order is gone, so it carries no harmless post-only reason (TEAL-209).
+        assert!(
+            !error
+                .message
+                .ends_with(safe_cex_engine::error::POST_ONLY_REFUSED)
+        );
         // No row proof came back: the open-orders snapshot settles it.
         h.requests.clear();
         h.advance(10_001.0);
@@ -739,6 +745,12 @@ fn a_post_only_code_on_an_ordinary_limit_is_a_plain_refusal() {
                 .starts_with(&format!("Your {} order was not changed: ", symbol(variant))),
             "{}",
             error.message
+        );
+        // Not a post-only order, so it carries no post-only reason.
+        assert!(
+            !error
+                .message
+                .ends_with(safe_cex_engine::error::POST_ONLY_REFUSED)
         );
     }
 }

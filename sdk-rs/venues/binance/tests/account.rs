@@ -1405,6 +1405,18 @@ fn trading_failures_carry_the_binance_code_kind_and_outcome() {
             Some(&Err(error.message.clone())),
             "text is unchanged"
         );
+        // -5022 GTX_ORDER_REJECT keeps Binance's words and ends with the post-only reason.
+        assert_eq!(
+            error.message
+                == format!(
+                    "Due to the order could not be executed as maker, the Post Only order will be \
+                     rejected: {}",
+                    safe_cex_engine::error::POST_ONLY_REFUSED
+                ),
+            code == Some("-5022"),
+            "{}",
+            error.message
+        );
         // -2015 may be the key's IP whitelist, so the user is told what to check.
         assert_eq!(
             error

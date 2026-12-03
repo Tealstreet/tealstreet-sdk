@@ -2639,7 +2639,8 @@ impl Registry {
                 let signing = Arc::downgrade(&signing);
                 crate::algo_notify::AlgoNotify::new(
                     notifier,
-                    crate::host_notify::Scope::new(user, &venue, registry_name, &venue_account),
+                    crate::host_notify::Scope::new(user, &venue, registry_name, &venue_account)
+                        .with_push_account(&init.exchange_name, &init.account_name),
                     Arc::new(move || {
                         signing
                             .upgrade()
@@ -5489,15 +5490,17 @@ pub(crate) mod tests {
                     ends_with_an_unheard_error(|stopped| dispose(Some(stopped))).await;
                 assert_eq!(kept, 1);
                 assert_eq!(notice.expect("kept for the next init").notices.len(), 1);
-                // A router fence keeps it after its own notice, as a dispose does.
+                // A router fence keeps it as a dispose does. With no chase or TWAP to stop,
+                // the fence adds no notice of its own.
                 let (kept, notice) = ends_with_an_unheard_error(|stopped| {
                     crate::algos::AlgoInput::RouterFence { stopped }
                 })
                 .await;
                 assert_eq!(kept, 1);
-                let notices = notice.expect("the fence's notice").notices;
-                assert_eq!(notices.len(), 2, "{notices:?}");
-                assert!(notices[0].text.starts_with("The server connection expired"));
+                let notices = notice.expect("the fence's kept outcomes").notices;
+                assert_eq!(notices.len(), 1, "{notices:?}");
+                assert!(!notices[0].text.starts_with("The server connection expired"));
+                assert_eq!(notices[0].code, None);
             })
             .await;
     }

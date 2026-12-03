@@ -1626,7 +1626,12 @@ fn native_spot_edit_preserves_id_and_requires_documented_empty_errors() {
             ("spot", "101", "1.25")
         );
         s.reply(r, 200, response);
-        assert_eq!(s.done(10).is_ok(), success);
+        let result = s.done(10);
+        assert_eq!(result.is_ok(), success, "{result:?}");
+        // TEAL-215: a DELEGATED receipt settles applied only on the edited order's id.
+        if success {
+            assert_eq!(result.unwrap(), r#"["spot"]"#);
+        }
     }
 }
 

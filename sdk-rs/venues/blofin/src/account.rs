@@ -101,6 +101,49 @@ struct Execution {
     triggered_by: [String; 2],
 }
 
+/// The (price, amount) a stored row shows before and after proven native edits,
+/// held until a frame shows the latest (TEAL-216). BloFin frames carry no edit
+/// sequence, so a frame still showing a superseded pair predates an edit and must
+/// not move the row back; any other pair is a newer edit made elsewhere.
+pub(crate) struct AmendFence {
+    superseded: Vec<(f64, f64)>,
+    after: (f64, f64),
+}
+impl AmendFence {
+    fn reads(order: &Order, (price, amount): (f64, f64)) -> bool {
+        near(order.price, price) && near(order.amount, amount)
+    }
+    fn predates(&self, order: &Order) -> bool {
+        !self.holds(order) && self.superseded.iter().any(|&pair| Self::reads(order, pair))
+    }
+    fn holds(&self, order: &Order) -> bool {
+        Self::reads(order, self.after)
+    }
+}
+impl Account {
+    /// A proven edit moved `id` from `before` to `after`; an earlier unreconciled
+    /// edit's pairs stay superseded too, so its frames remain stale.
+    pub(crate) fn fence_amend(&mut self, id: &str, before: (f64, f64), after: (f64, f64)) {
+        let fence = self
+            .amend_fences
+            .entry(id.to_owned())
+            .or_insert_with(|| AmendFence {
+                superseded: Vec::new(),
+                after,
+            });
+        for pair in [fence.after, before] {
+            let reads = |(p, a): (f64, f64)| near(p, pair.0) && near(a, pair.1);
+            if !reads(after) && !fence.superseded.iter().any(|&known| reads(known)) {
+                fence.superseded.push(pair);
+            }
+        }
+        fence.after = after;
+    }
+}
+pub(crate) fn near(got: f64, want: f64) -> bool {
+    (got - want).abs() <= want.abs() * 1e-9 + 1e-12
+}
+
 #[derive(Clone, Copy)]
 struct ExecutionPrefix {
     // Liveness does not imply that a cumulative quantity has been observed.
@@ -147,6 +190,8 @@ pub(crate) struct Account {
     /// The typed cause of the read failure being delivered, for its waiters.
     pub(crate) read_error: Option<VenueError>,
     pub sources: HashMap<String, Source>,
+    /// Proven native edits no frame has shown yet, by store id.
+    pub(crate) amend_fences: HashMap<String, AmendFence>,
     fills: HashMap<String, ExecutionPrefix>,
     fill_order: VecDeque<String>,
     terminal: HashSet<String>,
@@ -1977,6 +2022,13 @@ impl Blofin {
                                 self.account.sources = next;
                                 cx.store.set_orders_loaded();
                                 refused_symbols = refused;
+                                // A fence stands only while its row still reads as proven.
+                                let orders = cx.store.orders();
+                                self.account.amend_fences.retain(|id, fence| {
+                                    orders
+                                        .iter()
+                                        .any(|order| order.id == *id && fence.holds(order))
+                                });
                             }
                             committed
                         }
@@ -2136,8 +2188,48 @@ impl Blofin {
                             self.execution(cx, &row, &orders[0], updated.0, created.0);
                         }
                         let source = Self::source(&row);
+                        // A row sent before a proven edit keeps no price, size or source;
+                        // only its fill progress, which never runs backwards, is taken.
+                        if orders.iter().any(|order| {
+                            order.status == OrderStatus::Open
+                                && self
+                                    .account
+                                    .amend_fences
+                                    .get(&order.id)
+                                    .is_some_and(|fence| fence.predates(order))
+                        }) {
+                            let filled_native = |o: &Order| {
+                                o.extra.as_ref().and_then(|e| e.filled_in_placement_units)
+                            };
+                            for order in &orders {
+                                let Some(existing) = cx.store.order(&order.id).cloned() else {
+                                    continue;
+                                };
+                                if order.filled <= existing.filled {
+                                    continue;
+                                }
+                                let now = cx.now;
+                                cx.store.update_order(&order.id, |stored| {
+                                    stored.filled = order.filled;
+                                    stored.remaining = clean(stored.amount - order.filled);
+                                    stored.last_update = now;
+                                    let extra =
+                                        stored.extra.get_or_insert_with(OrderExtra::default);
+                                    if let (Some(left), Some(new), Some(old)) = (
+                                        extra.remaining_native,
+                                        filled_native(order),
+                                        filled_native(&existing),
+                                    ) {
+                                        extra.remaining_native = Some(clean(left - (new - old)));
+                                    }
+                                    extra.filled_in_placement_units = filled_native(order);
+                                });
+                            }
+                            continue;
+                        }
                         for order in orders {
                             if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                                self.account.amend_fences.remove(&order.id);
                                 let first_terminal = !self.account.terminal.contains(&order.id);
                                 self.account.remember_terminal(&order.id);
                                 self.account.sources.remove(&order.id);
@@ -2215,6 +2307,7 @@ impl Blofin {
                                 }
                                 self.account.observe_live_order(&order.id);
                             }
+                            self.account.amend_fences.remove(&order.id);
                             self.account
                                 .sources
                                 .insert(order.id.clone(), source.clone());

@@ -1589,8 +1589,9 @@ impl PhemexPerpetuals {
                 if cx.store.market(&row.symbol.to_ascii_uppercase()).is_none() {
                     continue;
                 }
-                if row.unrecognized() {
-                    // Executions stand alone; the store keeps its copy of the order.
+                if row.unrecognized() || row.replaced_out() {
+                    // Executions stand alone; the store keeps its copy of the order, as it
+                    // does through a replace until the same id's `ReAdded` row.
                     if !snapshot {
                         let version = if row.version() > 0 {
                             row.version()
@@ -2139,7 +2140,7 @@ impl PhemexPerpetuals {
                 foreign = true;
                 continue;
             }
-            if row.terminal() {
+            if row.terminal() || row.replaced_out() {
                 continue;
             }
             listed.insert(row.order_id.to_string());

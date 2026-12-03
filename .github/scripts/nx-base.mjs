@@ -1,6 +1,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { publicLine } from './nx-command.mjs';
 
 export const READY_REF = 'refs/remotes/origin/copybara/sdk-import-ready';
 
@@ -66,7 +67,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${line}\n`);
     if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `sha=${base.nxSha}\nsdk-base=${base.sdkBase}\n`);
   } catch (error) {
-    console.error(error.stderr?.toString() || error.message);
+    for (const line of (error.stderr?.toString() || error.message).split('\n')) console.error(publicLine(line));
     process.exitCode = 1;
   }
 }
