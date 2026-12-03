@@ -235,9 +235,13 @@ without this change. Warning on every already-gone ID-less cancel, or reading
 each one back serially, was tried and dropped: both change ordinary cancels.
 
 A third residual (TEAL-196): the open-orders read can't see a leg whose placement
-is still in flight from another client (this client's own are named, step 4), so
-an ID-less entry, or a linked entry whose legs another client is placing,
-cancelled within that window can succeed while its leg is placed after the read.
+is still in flight from another client, so an ID-less entry, or a linked entry
+whose legs another client is placing, cancelled within that window can succeed
+while its leg is placed after the read. This client's own bracket placements
+still in progress are named (step 4), and so is any of its stop moves that
+overlaps the read; a replacement this client saw acknowledged just before the
+read was queued, but that BingX doesn't list yet, is the same read-after-write
+window.
 
 **Live check: not yet run.** No team BingX key is available (KYB pending), so this
 ships on fixture tests built from BingX's published Cancel Order and Query Order
