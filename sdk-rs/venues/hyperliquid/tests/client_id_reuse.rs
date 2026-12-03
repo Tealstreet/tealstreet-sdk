@@ -522,3 +522,53 @@ fn a_cancelled_full_position_stop_frees_its_client_id() {
     assert!(failed(&actions, 8).is_none(), "{:?}", failed(&actions, 8));
     assert_eq!(writes(&actions).len(), 1, "{actions:?}");
 }
+
+#[test]
+fn a_queued_placement_whose_client_id_went_live_never_joins_its_neighbours_batch() {
+    // AGT-145 batches queued placements into one action, which this cloid would
+    // refuse whole: it stays out, and only its own command is refused.
+    const BEFORE: &str = "0x0000000000000000000000000000000e";
+    const AFTER: &str = "0x0000000000000000000000000000000f";
+    let (mut e, socket) = ready("disabled");
+    place(&mut e, 7, vec![limit(OTHER, 80.0)]);
+    let first = writes(&fire_timers(&mut e));
+    assert_eq!(first.len(), 1, "{first:?}");
+    place(&mut e, 8, vec![limit(BEFORE, 79.0)]);
+    place(&mut e, 9, vec![limit(CLOID, 81.0)]);
+    place(&mut e, 10, vec![limit(AFTER, 78.0)]);
+    let mut actions = fire_timers(&mut e);
+    let frame = json!({"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":50,
+        "cloid":CLOID,"side":"B","limitPx":"70","origSz":"1","sz":"1","reduceOnly":false,
+        "orderType":"Limit","tif":"Gtc"},"status":"open"}]});
+    message(&mut e, socket, 2100.0, &frame.to_string());
+    reply(&mut e, &first[0], 200, &resting(12, OTHER));
+    let mut sent = Vec::new();
+    for oid in 13.. {
+        actions.extend(fire_timers(&mut e));
+        let Some(write) = writes(&actions).into_iter().find(|w| !sent.contains(&w.id)) else {
+            break;
+        };
+        sent.push(write.id);
+        let body: serde_json::Value =
+            serde_json::from_str(write.body.as_deref().unwrap()).unwrap();
+        let cloids: Vec<_> = body["action"]["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["c"].as_str().unwrap().to_owned())
+            .collect();
+        assert!(!cloids.iter().any(|c| c == CLOID), "{cloids:?}");
+        assert_eq!(cloids.len(), 1, "no neighbour shares its action: {cloids:?}");
+        reply(&mut e, &write, 200, &resting(oid, &cloids[0]));
+    }
+    assert_eq!(sent.len(), 2, "{actions:?}");
+    refused_unsent(&actions, 9);
+    for command in [8, 10] {
+        assert!(failed(&actions, command).is_none(), "{command}: {actions:?}");
+        assert!(
+            actions.iter().any(|a| matches!(a,
+                Action::Notice(Notice::CommandDone { command: c, .. }) if *c == command)),
+            "{command}: {actions:?}"
+        );
+    }
+}

@@ -87,8 +87,10 @@ rows, so its outcome comes from those rows alone; nothing infers attribution
   exactly as before. Only commands already parked behind the write join it.
 - A command joins only if its whole job is plain orders on the founder's DEX, each
   building one `na` row, and the action stays within 40 rows. Amends, protective
-  edits, brackets and triggers never join. The first job that does not qualify
-  ends the batch, so queue order holds.
+  edits, brackets and triggers never join. A job with a client ID that is held by
+  then never joins either, since that ID refuses the whole action (TEAL-48); it
+  goes alone and only it is refused. The first job that does not qualify ends the
+  batch, so queue order holds.
 - A follower's caller deadline must not be earlier than the founder's, because the
   founder's deadline gates the shared release. Once adopted, the engine completes
   it, and the venue clears its own intent timer.

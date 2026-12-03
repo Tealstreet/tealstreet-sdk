@@ -389,11 +389,16 @@ impl Hyperliquid {
             _ => return None,
         };
         let class = self.batch_class(orders.first()?)?;
-        // A row that cannot be built would refuse the whole action: it goes alone.
+        // A row that cannot be built, or whose client ID is now held, would
+        // refuse the whole action (TEAL-48): it goes alone.
         orders
             .iter()
             .all(|order| {
                 self.batch_class(order) == Some(class)
+                    && order
+                        .client_order_id
+                        .as_deref()
+                        .is_none_or(|id| !self.client_id_held(cx, id))
                     && self
                         .wires(cx, order)
                         .is_ok_and(|(wires, grouping)| grouping == "na" && wires.len() == 1)
