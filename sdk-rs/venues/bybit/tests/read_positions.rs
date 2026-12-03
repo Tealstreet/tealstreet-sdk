@@ -141,6 +141,38 @@ fn failure(h: &Harness, id: u32) -> (Option<ErrorKind>, Option<Outcome>) {
 const PLAIN: [Variant; 2] = [Variant::Linear, Variant::Inverse];
 
 #[test]
+fn completeness_unreadable_first_snapshot_never_proves_flat() {
+    let mut h = Harness::started(options(Variant::Linear));
+    catalogue(&mut h, false);
+    hyro_or_plain_snapshot(&mut h, &sized("BTCUSDT", "unreadable"));
+    assert!(h.engine.store().loaded().positions);
+    assert!(h.engine.store().positions().is_empty());
+    assert!(!h.engine.store().positions_complete());
+}
+
+#[test]
+fn completeness_zero_size_with_notional_survives_snapshot_and_stream() {
+    for stream in [false, true] {
+        let (mut h, symbol) = ready(Variant::Linear);
+        if stream {
+            h.message("/v5/private", &format!(
+                r#"{{"topic":"position","data":[{{"symbol":"{symbol}","positionIdx":0,"side":"Buy","size":"0","entryPrice":"50000","markPrice":"51000","positionValue":"51000","leverage":"10","unrealisedPnl":"0","positionIM":"0"}}]}}"#
+            ));
+        } else {
+            read(&mut h, 301);
+            answer_all(&mut h, POSITIONS, &sized(symbol, "0"));
+        }
+        let row = h.engine.store().positions().iter().find(|p| p.symbol == symbol)
+            .expect("nonzero positionValue must survive zero size");
+        assert_eq!(row.contracts, 0.0);
+        assert_eq!(row.notional, 51000.0);
+        if !stream {
+            assert!(matches!(h.result(301), Some(Err(_))), "unknown exposure cannot be a flat read answer");
+        }
+    }
+}
+
+#[test]
 fn a_read_issued_after_the_command_commits_then_it_succeeds() {
     for variant in PLAIN {
         let (mut h, symbol) = ready(variant);

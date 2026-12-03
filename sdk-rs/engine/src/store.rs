@@ -1065,6 +1065,10 @@ impl Store {
         &self.positions
     }
 
+    pub fn positions_complete(&self) -> bool {
+        self.loaded.positions
+    }
+
     pub fn set_positions(&mut self, positions: Vec<Position>) {
         self.position_native_extras = vec![PositionNativeExtras::default(); positions.len()];
         self.positions = positions;

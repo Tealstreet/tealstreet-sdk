@@ -11,6 +11,23 @@ const POSITION: &str = r#"{"positionId":739113577038255616,"symbol":"BTC_USDT","
 const ORDER: &str = r#"{"orderId":739113577038255617,"symbol":"BTC_USDT","side":4,"orderType":1,"vol":30,"dealVol":10,"price":65000,"state":2,"updateTime":1700000000000}"#;
 
 #[test]
+fn completeness_rejected_first_position_never_proves_flat() {
+    let (mut e, _, reads, _) = private_started();
+    for r in &reads {
+        let body = if r.url.contains("open_positions") {
+            format!(r#"{{"success":true,"code":0,"data":[{}]}}"#,
+                POSITION.replace("\"holdVol\":60", "\"holdVol\":{}"))
+        } else {
+            r#"{"success":true,"code":0,"data":[]}"#.into()
+        };
+        response(&mut e, r, &body);
+    }
+    assert!(e.store().loaded().positions);
+    assert!(e.store().positions().is_empty());
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
 fn startup_signs_reads_and_login_filters_all_order_surfaces() {
     let (mut e, socket, reads, _) = private_started();
     assert_eq!(reads.len(), 5);
