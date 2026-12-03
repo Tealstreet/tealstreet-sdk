@@ -175,6 +175,8 @@ struct Work {
     symbols: Vec<String>,
     creating: Vec<Order>,
     affected: Vec<String>,
+    /// Rows and kept copies this job's accepted cancels ended, kept legs included.
+    ended: Vec<String>,
     guard: Option<Target>,
     refresh_result: bool,
     protections: Vec<String>,
@@ -443,6 +445,7 @@ impl Work {
             symbols: vec![],
             creating: vec![],
             affected: vec![],
+            ended: vec![],
             guard: None,
             refresh_result: false,
             protections: vec![],
@@ -878,13 +881,7 @@ impl Bitrue {
             conditional: matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit),
             filled: order.filled,
             amount: order.amount,
-            store_ids: cx
-                .store
-                .orders()
-                .iter()
-                .filter(|o| o.id == order.id || o.parent_id.as_ref() == Some(&order.id))
-                .map(|o| o.id.clone())
-                .collect(),
+            store_ids: covered_ids(cx.store, &order.id),
         })
     }
     fn trade_plan(&self, cx: &Cx<'_, Pending>, command: Command) -> Result<Work, String> {
@@ -960,7 +957,9 @@ impl Bitrue {
                     if !seen.insert(id.clone()) {
                         continue;
                     }
-                    let Some(order) = cx.store.order(id) else {
+                    // A row a snapshot dropped may still rest: its kept copy names its
+                    // contract and route (AGT-394, TEAL-289).
+                    let Some(order) = cx.store.order(id).or_else(|| cx.store.lost_order(id)) else {
                         if let Some(target) = self.trading.acknowledged.get(id) {
                             if let Some(market) = cx.store.market_by_id(&target.contract) {
                                 work.symbol(&market.symbol);
@@ -970,8 +969,7 @@ impl Bitrue {
                         }
                         work.cancel_errors.push(CancelFailure {
                             id: id.clone(),
-                            error: "Order not found; cancellation requires a reconciled order"
-                                .into(),
+                            error: unreconciled_cancel(cx.store, id),
                         });
                         continue;
                     };
@@ -1286,11 +1284,20 @@ impl Bitrue {
                 let error = VenueError::new("Bitrue cancellation batch lost its schedule");
                 return self.end(cx, active, None, error);
             };
-            if let Effect::Cancel(target) = &step.effect
-                && let Some(order) = cx.store.order(&target.id)
-                && terminal(order.status)
-            {
-                if order.status == OrderStatus::Canceled {
+            let retired = match &step.effect {
+                Effect::Cancel(target) => match cx.store.order(&target.id) {
+                    Some(order) => terminal(order.status).then_some(order.status),
+                    // A kept leg its parent's accepted cancel already ended.
+                    None => active
+                        .work
+                        .ended
+                        .contains(&target.id)
+                        .then_some(OrderStatus::Canceled),
+                },
+                _ => None,
+            };
+            if let (Effect::Cancel(target), Some(status)) = (&step.effect, retired) {
+                if status == OrderStatus::Canceled {
                     active.work.ids.push(target.id.clone());
                 }
                 if cx.retire_unissued_plan_call(&plan, &slot).is_err() {
@@ -2325,18 +2332,28 @@ impl Bitrue {
                 let reply = serde_json::from_str::<Reply<Identity<'_>>>(response.body);
                 if reply.is_ok_and(|r| r.data.order_id.to_string() == target.id) {
                     self.trading.acknowledged.remove(&target.id);
+                    // Rows a frame restored, or legs listed or kept since planning, end too;
+                    // a kept copy has no row to end, so the accepted cancel ends the copy.
+                    let mut ended = target.store_ids.clone();
+                    for id in covered_ids(cx.store, &target.id) {
+                        if !ended.contains(&id) {
+                            ended.push(id);
+                        }
+                    }
+                    cx.store
+                        .forget_lost_orders(&ended.iter().map(String::as_str).collect::<Vec<_>>());
                     self.account.orders_revision += 1;
-                    for id in &target.store_ids {
+                    for id in &ended {
                         self.remember_terminal(id);
-                        if !cx
+                        if cx
                             .store
                             .order(id)
-                            .is_some_and(|o| o.status == OrderStatus::Closed)
+                            .is_some_and(|o| o.status != OrderStatus::Closed)
                         {
                             cx.store.set_order_status(id, OrderStatus::Canceled);
                         }
                     }
-                    self.remember_terminal(&target.id);
+                    work.ended.extend(ended);
                     if work.cancel_batch {
                         work.ids.push(target.id.clone());
                     }
@@ -2601,6 +2618,29 @@ fn what(kind: OrderType) -> &'static str {
         OrderType::StopLoss => "stop",
         OrderType::TakeProfit => "take profit",
         _ => "order",
+    }
+}
+/// Every row and kept copy the native cancel of `id` ends: its own, and the attached
+/// legs whose parent identity (native `childOrders`) names it.
+fn covered_ids(store: &safe_cex_engine::Store, id: &str) -> Vec<String> {
+    let mut ids = vec![id.to_owned()];
+    for order in store.orders().iter().chain(store.lost_orders()) {
+        if order.parent_id.as_deref() == Some(id) && !ids.contains(&order.id) {
+            ids.push(order.id.clone());
+        }
+    }
+    ids
+}
+/// Why a cancel of `id` with no row, kept copy or acknowledged placement is refused unsent.
+fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
+    if store.loaded().orders {
+        format!(
+            "Order {id} isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        )
+    } else {
+        format!(
+            "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
+        )
     }
 }
 /// Refused before any request was sent.

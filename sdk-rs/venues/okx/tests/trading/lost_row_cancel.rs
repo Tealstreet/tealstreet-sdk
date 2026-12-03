@@ -159,6 +159,72 @@ fn a_dropped_leg_of_a_two_leg_algo_never_cancels_its_sibling() {
     assert!(e.store().lost_order("93_sl").is_some());
 }
 
+#[test]
+fn a_dropped_leg_cannot_cancel_a_sibling_evicted_from_the_lost_cache() {
+    for (evicted, kept) in [("93_sl", "93_tp"), ("93_tp", "93_sl")] {
+        let kind = |id: &str| {
+            if id.ends_with("_sl") {
+                OrderType::StopLoss
+            } else {
+                OrderType::TakeProfit
+            }
+        };
+        let mut rows = vec![stored(evicted, kind(evicted)), stored(kept, kind(kept))];
+        rows.extend((0..63).map(|i| limit(&format!("plain-{i}"))));
+        let mut e = listed(rows);
+        e.store_mut().set_orders(vec![]);
+        assert!(e.store().lost_order(evicted).is_none());
+        assert!(e.store().lost_order(kept).is_some());
+        refusal(&cancel(&mut e, 7, &[kept], 5.0), 7);
+    }
+}
+
+#[test]
+fn cache_eviction_keeps_ordinary_and_explicit_pair_cancels_available() {
+    let mut rows: Vec<_> = (0..63).map(|i| limit(&format!("plain-{i}"))).collect();
+    rows.extend([
+        stored("93_sl", OrderType::StopLoss),
+        stored("93_tp", OrderType::TakeProfit),
+    ]);
+    let mut e = listed(rows);
+    e.store_mut().set_orders(vec![]);
+    assert!(e.store().lost_order_copies_evicted());
+    let out = cancel(&mut e, 7, &["plain-1"], 5.0);
+    let request = only_write(&out, "/api/v5/trade/cancel-batch-orders");
+    ack(&mut e, request, false);
+    let out = cancel(&mut e, 8, &["93_sl", "93_tp"], 7.0);
+    only_write(&out, "/api/v5/trade/cancel-algos");
+}
+
+#[test]
+fn cache_eviction_still_allows_deleting_a_lost_leg_with_a_live_sibling() {
+    let mut rows: Vec<_> = (0..64).map(|i| limit(&format!("plain-{i}"))).collect();
+    rows.push(stored("93_sl", OrderType::StopLoss));
+    let mut e = listed(rows);
+    e.store_mut()
+        .set_orders(vec![stored("93_tp", OrderType::TakeProfit)]);
+    assert!(e.store().lost_order_copies_evicted());
+    let out = cancel(&mut e, 7, &["93_sl"], 5.0);
+    only_write(&out, "/api/v5/trade/amend-algos");
+}
+
+#[test]
+fn a_page_engine_refuses_a_leg_after_its_sibling_copy_was_evicted() {
+    let mut rows = vec![
+        stored("93_sl", OrderType::StopLoss),
+        stored("93_tp", OrderType::TakeProfit),
+    ];
+    rows.extend((0..63).map(|i| limit(&format!("plain-{i}"))));
+    let mut source = listed(rows);
+    let with = source.snapshot_frame(2.0).to_vec();
+    source.store_mut().set_orders(vec![]);
+    let without = source.snapshot_frame(2.0).to_vec();
+    let mut page = page(&[&with, &without]);
+    assert!(page.store().lost_order("93_sl").is_none());
+    assert!(page.store().lost_order("93_tp").is_some());
+    refusal(&cancel(&mut page, 7, &["93_tp"], 5.0), 7);
+}
+
 /// OKX's 51400 for a kept copy answers as it does for a listed row, and the copy ends.
 #[test]
 fn a_dropped_row_the_venue_no_longer_has_ends_its_copy() {

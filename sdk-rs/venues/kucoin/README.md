@@ -77,6 +77,16 @@ Minimum-size and positive-quantity checks retain their existing behavior.
 Recording tests in `tests/trading/allocation.rs` pin the single payload, its
 size and sum, and the surfaced native refusal.
 
+## Futures account reads refusing the key
+
+A private account read KuCoin refuses for the key itself is the account's auth failure, reported
+as `auth.rejected` with its kind, not as a failed read: 400003 (no such key) and 400004 (wrong
+passphrase) are `authInvalid`, 400007 `authPermission`, and 400006 keeps its IP-whitelist path.
+Before this, a wrong passphrase at account add also surfaced as an unclassified `request.failed`
+error (TEALSTREET-NEXT-EVW). 400001 and 400005 can be our own request and stay failed reads;
+400002 resyncs the clock and replays first (`clock.rs`). Spot's failed reads carry no venue code
+and are not covered.
+
 ## Futures limit amends (TEAL-242)
 
 KuCoin Classic Futures has no order modify (the UTA amend needs a Unified account), so a limit

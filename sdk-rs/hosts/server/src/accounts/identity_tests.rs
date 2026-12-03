@@ -970,6 +970,269 @@ async fn equal_labels_keep_distinct_keys_and_users_separate() {
         .await;
 }
 
+// Label resolution needs a mode, not credentials or Linux-only protected pages.
+fn live_activity_account(registry: &Registry, user: &str, init: &InitPayload) -> Arc<Account> {
+    use safe_cex_engine::signing::Signer;
+    let account = account(
+        registry,
+        user,
+        &InitPayload {
+            signing_mode: None,
+            ..init.clone()
+        },
+    );
+    if init.signing_mode.as_deref() == Some("delegated") {
+        let protection = Arc::new(safe_cex_crypto::signer::LocalSigner::new())
+            .protect()
+            .unwrap();
+        account
+            .signing
+            .set_test_resident(ResidentCopy::test_protected_provider(
+                protection,
+                Default::default(),
+            ));
+    }
+    account
+}
+
+#[tokio::test]
+async fn a_live_activity_scan_retries_interleaved_alias_attachments() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let a = live_activity_account(
+                &registry,
+                "u",
+                &InitPayload {
+                    account_name: "A".into(),
+                    signing_mode: Some("delegated".into()),
+                    ..init()
+                },
+            );
+            let b = live_activity_account(
+                &registry,
+                "u",
+                &InitPayload {
+                    account_name: "B".into(),
+                    key: "synthetic-key-B".into(),
+                    signing_mode: Some("delegated".into()),
+                    ..init()
+                },
+            );
+            let mut scans = 0;
+            let found = registry.scan_delegated_label("u", "bybit", "phone", |index, first| {
+                if index == 0 {
+                    scans += 1;
+                    if scans == 1 {
+                        let second = if Arc::ptr_eq(first, &a) { &b } else { &a };
+                        // The first candidate was already scanned without phone. It
+                        // gains phone before the second, so the second is never unique.
+                        first.hold_label(
+                            71,
+                            Live {
+                                outbox: Arc::new(|_| true),
+                                token: None,
+                            },
+                            "phone",
+                        );
+                        second.hold_label(
+                            72,
+                            Live {
+                                outbox: Arc::new(|_| true),
+                                token: None,
+                            },
+                            "phone",
+                        );
+                    }
+                }
+            });
+            assert!(found.is_none());
+            assert_eq!(scans, 2, "the changed scan must be retried");
+            let mut attempts = 0;
+            let found = registry.scan_delegated_label("u", "bybit", "A", |index, first| {
+                if index == 0 {
+                    attempts += 1;
+                    first.hold_label(
+                        73,
+                        Live {
+                            outbox: Arc::new(|_| true),
+                            token: None,
+                        },
+                        "churn",
+                    );
+                }
+            });
+            assert!(found.is_none());
+            assert_eq!(
+                attempts, 3,
+                "continued mutations must exhaust the bounded retries"
+            );
+            registry.dispose(&a, Disposal::PageDisposed);
+            registry.dispose(&b, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_live_activity_scan_rechecks_membership_and_signing_generations() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let a = live_activity_account(
+                &registry,
+                "u",
+                &InitPayload {
+                    account_name: "phone".into(),
+                    signing_mode: Some("delegated".into()),
+                    ..init()
+                },
+            );
+            for change_membership in [true, false] {
+                let mut scans = 0;
+                let found = registry.scan_delegated_label("u", "bybit", "phone", |_, _| {
+                    scans += 1;
+                    if scans == 1 {
+                        if change_membership {
+                            let mut accounts = registry.accounts.lock().unwrap();
+                            let key = (a.user.clone(), a.registry_name().to_owned());
+                            let removed = accounts.remove(&key).unwrap();
+                            accounts.insert(key, removed);
+                        } else {
+                            a.signing.set_test_resident(a.delegated().unwrap());
+                        }
+                    }
+                });
+                assert!(found.is_some_and(|found| Arc::ptr_eq(&found, &a)));
+                assert_eq!(scans, 2, "even an ABA mutation must trigger another scan");
+            }
+            let mut holders = a.holders.lock().unwrap();
+            holders.departed_labels.insert("changing".into());
+            assert!(registry.delegated_by_label("u", "bybit", "phone").is_none());
+            drop(holders);
+            assert!(registry.delegated_by_label("u", "bybit", "phone").is_some());
+            registry.dispose(&a, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_live_activity_engine_read_survives_poisoned_label_locks() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let a = live_activity_account(
+                &registry,
+                "u",
+                &InitPayload {
+                    account_name: "phone".into(),
+                    signing_mode: Some("delegated".into()),
+                    ..init()
+                },
+            );
+            let b = live_activity_account(
+                &registry,
+                "u",
+                &InitPayload {
+                    account_name: "other".into(),
+                    key: "synthetic-key-B".into(),
+                    ..init()
+                },
+            );
+            assert!(registry.delegated_by_label("u", "bybit", "phone").is_some());
+            for poisoned in 0..3 {
+                assert!(
+                    catch_unwind(AssertUnwindSafe(|| {
+                        match poisoned {
+                            0 => {
+                                let _guard = b.holders.lock().unwrap();
+                                panic!("poison another account");
+                            }
+                            1 => {
+                                let _guard = registry.accounts.lock().unwrap();
+                                panic!("poison membership");
+                            }
+                            _ => a.signing.poison_label_state(),
+                        }
+                    }))
+                    .is_err()
+                );
+                let read_registry = registry.clone();
+                let read_account = a.clone();
+                let answer = a
+                    .handle
+                    .read(move |store| {
+                        crate::live_position::read_resolved(
+                            &read_registry,
+                            &read_account,
+                            ("u", "bybit", "phone"),
+                            store,
+                            "BTCUSDT",
+                        )
+                    })
+                    .await;
+                assert_eq!(
+                    answer,
+                    Some(crate::live_position::LivePosition::Unavailable)
+                );
+                assert_eq!(
+                    a.handle.read(|_| 42).await,
+                    Some(42),
+                    "engine remains alive"
+                );
+                match poisoned {
+                    0 => b.holders.clear_poison(),
+                    1 => registry.accounts.clear_poison(),
+                    _ => a.signing.clear_label_poison(),
+                }
+            }
+            registry.dispose(&a, Disposal::PageDisposed);
+            registry.dispose(&b, Disposal::PageDisposed);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_live_activity_scan_keeps_poisoned_foreign_owners_and_venues_out_of_scope() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let init = InitPayload {
+                account_name: "phone".into(),
+                signing_mode: Some("delegated".into()),
+                ..init()
+            };
+            let a = live_activity_account(&registry, "u", &init);
+            let foreign = live_activity_account(&registry, "v", &init);
+            let other_venue = live_activity_account(
+                &registry,
+                "u",
+                &InitPayload {
+                    exchange_name: "binance".into(),
+                    ..init
+                },
+            );
+            for outside in [&foreign, &other_venue] {
+                assert!(
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let _guard = outside.holders.lock().unwrap();
+                        panic!("poison an out-of-scope account");
+                    }))
+                    .is_err()
+                );
+            }
+            let found = registry.delegated_by_label("u", "bybit", "phone").unwrap();
+            assert!(Arc::ptr_eq(&found, &a));
+            for outside in [&foreign, &other_venue] {
+                outside.holders.clear_poison();
+                registry.dispose(outside, Disposal::PageDisposed);
+            }
+            registry.dispose(&a, Disposal::PageDisposed);
+        })
+        .await;
+}
+
 /// Codex on #4046 at 5763cf25: a label shared with a COSIGNED account names
 /// neither, so the Live Activity read never answers with the DELEGATED one's position.
 #[tokio::test]
@@ -987,10 +1250,10 @@ async fn a_live_activity_label_shared_across_modes_names_no_account() {
                 signing_mode: None,
                 ..delegated.clone()
             };
-            let a = account(&registry, "u", &delegated);
+            let a = live_activity_account(&registry, "u", &delegated);
             let found = registry.delegated_by_label("u", "bybit", "phone");
             assert!(found.is_some_and(|found| Arc::ptr_eq(&found, &a)));
-            let b = account(&registry, "u", &cosigned);
+            let b = live_activity_account(&registry, "u", &cosigned);
             assert!(registry.delegated_by_label("u", "bybit", "phone").is_none());
             registry.dispose(&a, Disposal::PageDisposed);
             assert!(registry.delegated_by_label("u", "bybit", "phone").is_none());
@@ -1013,7 +1276,7 @@ async fn a_live_activity_read_answers_only_while_its_label_names_the_account() {
                 signing_mode: Some("delegated".into()),
                 ..init()
             };
-            let a = account(&registry, "u", &delegated);
+            let a = live_activity_account(&registry, "u", &delegated);
             let mut store = safe_cex_engine::Store::default();
             store.set_markets(vec![Market {
                 id: "BTCUSDT".into(),
@@ -1072,7 +1335,7 @@ async fn a_live_activity_read_answers_only_while_its_label_names_the_account() {
                 signing_mode: None,
                 ..delegated.clone()
             };
-            let b = account(&registry, "u", &cosigned);
+            let b = live_activity_account(&registry, "u", &cosigned);
             assert_eq!(
                 read(&registry),
                 crate::live_position::LivePosition::Unavailable

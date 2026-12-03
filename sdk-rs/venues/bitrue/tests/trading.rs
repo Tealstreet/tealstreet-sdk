@@ -1214,7 +1214,7 @@ fn cancellation_missing_from_store_reports_error_and_attempts_known_mixed_target
         assert_eq!(h.writes(), 0);
         assert!(h.notices.iter().any(|notice| matches!(notice,
             Notice::CommandFailed { command: 991, error }
-                if error.legacy_text().contains("missing") && error.legacy_text().contains("not found")
+                if error.legacy_text().contains("Open orders are still loading, so order missing wasn’t cancelled.")
         )));
     }
 }
