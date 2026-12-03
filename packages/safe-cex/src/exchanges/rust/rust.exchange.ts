@@ -833,8 +833,8 @@ export class RustEngineExchange extends BaseExchange {
   private sourceBaseline = false;
   /** The page write engine's own baseline: it takes frames the UI rejected for display (TEAL-290). */
   private pageBaseline = false;
-  /** The page engine refused a frame and skips deltas until a snapshot: its orders are stale. */
-  private pageBaselineLost = false;
+  /** The page engine skipped a source frame carrying orders: they are stale until a snapshot. */
+  private pageOrdersStale = false;
   /** Recent (source write time - arrival) samples, and the offset last handed to the engine. */
   private sourceClockSamples: number[] = [];
   private sourceClockOffset?: number;
@@ -1446,6 +1446,7 @@ export class RustEngineExchange extends BaseExchange {
     // A delta a live page engine skipped for want of a baseline is not accepted: NX would
     // take it as proven and stop re-asking for the snapshot the page engine still needs.
     const pageStarved = host !== undefined && !page;
+    if (pageStarved && !this.pageOrdersStale && sourceFrameHasOrders(frame)) this.pageOrdersStale = true;
     if (rejected || pageStarved) this.emitter.emit('frameFed:needsSnapshot');
     if (rejected || pageStarved || !display) return false;
     if (this.sourceOrdersAwaited !== undefined && sourceFrameHasOrders(frame)) this.settleSourceOrders();
@@ -1455,19 +1456,25 @@ export class RustEngineExchange extends BaseExchange {
   /** Applies one source frame to the page write engine; false when it refuses it. */
   private feedPageEngine(host: EngineHostType, frame: ArrayBuffer, snapshot: boolean): boolean {
     this.noteSourceClock(host, frame);
+    // Even a refused snapshot replaces the engine's orders, or revokes their loaded bit.
+    if (snapshot && this.pageOrdersStale) {
+      this.pageOrdersStale = false;
+      for (const wake of this.startupWaiters) wake();
+    }
     try {
       host.applyFrame(frame, snapshot);
       host.flush();
       this.pageBaseline = true;
-      if (this.pageBaselineLost) {
-        this.pageBaselineLost = false;
-        for (const wake of this.startupWaiters) wake();
-      }
       return true;
     } catch (error) {
       this.pageBaseline = false;
-      this.pageBaselineLost = true;
       diagnosticConsole.error(`${this.name} source frame refused`, error);
+      // Publish the loaded bits the refused frame left before the next write is admitted.
+      try {
+        host.flush();
+      } catch (flushError) {
+        diagnosticConsole.error(`${this.name} flush after a refused source frame failed`, flushError);
+      }
       return false;
     }
   }
@@ -2335,8 +2342,8 @@ export class RustEngineExchange extends BaseExchange {
     });
 
   /**
-   * A page engine that has not yet taken its source's orders, or refused a frame and skips
-   * deltas until a snapshot, would refuse a cancel of a row the UI shows. Waits, bounded,
+   * A page engine that has not yet taken its source's orders, or skipped an orders delta
+   * while it waits for a snapshot, would refuse a cancel of a row the UI shows. Waits, bounded,
    * for them; then the write goes to the engine regardless.
    */
   private untilPageOrders = (): Promise<void> =>
@@ -2350,7 +2357,7 @@ export class RustEngineExchange extends BaseExchange {
       const wake = () => {
         const failure = this.engineFailure ?? this.startupFailure;
         if (failure || this.isDisposed) finish(failure ?? new Error('Exchange disposed during page order load'));
-        else if (this.pageOrdersLoaded !== false && !this.pageBaselineLost) finish();
+        else if (this.pageOrdersLoaded !== false && !this.pageOrdersStale) finish();
       };
       const timeout = setTimeout(() => finish(), Math.min(PAGE_ORDERS_WAIT_MS, this.startupWriteWaitMs));
       this.startupWaiters.add(wake);
