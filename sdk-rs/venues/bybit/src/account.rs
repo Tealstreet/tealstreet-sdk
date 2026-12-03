@@ -237,14 +237,22 @@ pub(crate) fn advance_fill(cx: &mut Cx<'_, Pending>, frame: &Order) {
     }
 }
 
-/// Whether a row's orders differ in price or size from the stored ones.
+/// Whether a row's orders differ in price or size from the stored ones, or the
+/// stored order holds a leg the row lacks: membership is compared both ways.
 pub(crate) fn conflicts(store: &Store, orders: &[Order]) -> bool {
-    orders.iter().any(|order| {
-        store.order(&order.id).is_none_or(|stored| {
-            (stored.price - order.price).abs() > order.price.abs() * 1e-9 + 1e-12
-                || (stored.amount - order.amount).abs() > order.amount.abs() * 1e-9 + 1e-12
+    let Some(parent) = orders.first().map(|order| parent_order_id(&order.id)) else {
+        return false;
+    };
+    let missing = store.orders().iter().any(|stored| {
+        parent_order_id(&stored.id) == parent && !orders.iter().any(|order| order.id == stored.id)
+    });
+    missing
+        || orders.iter().any(|order| {
+            store.order(&order.id).is_none_or(|stored| {
+                (stored.price - order.price).abs() > order.price.abs() * 1e-9 + 1e-12
+                    || (stored.amount - order.amount).abs() > order.amount.abs() * 1e-9 + 1e-12
+            })
         })
-    })
 }
 
 /// One order row as the store holds it: the order and its attached

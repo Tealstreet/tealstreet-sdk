@@ -916,3 +916,62 @@ fn a_venue_time_far_ahead_of_the_clock_never_freezes_the_row() {
     h.message("/v5/private", &row("102", "1", "0", 1_000, ""));
     assert_eq!(shape(&h, "o1"), (102.0, 1.0, 0.0, 1.0));
 }
+
+#[test]
+fn a_read_at_the_stored_time_lacking_a_stored_leg_keeps_it_and_re_reads() {
+    let legged = |updated: u64| {
+        listed(
+            "100",
+            "1",
+            "0",
+            updated,
+            r#","stopLoss":"90","slTriggerBy":"MarkPrice""#,
+        )
+    };
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &legged(1_000));
+    h.requests.clear();
+    h.command(Command::CancelOrders {
+        command: 7,
+        ids: vec!["o1__stop_loss".into()],
+    });
+    let request = h.take("/v5/order/amend");
+    ack(&mut h, &request, "o1");
+    // Cleared in the stored row's own millisecond: nothing orders the two.
+    read_back(
+        &mut h,
+        "o1",
+        &listed("100", "1", "0", 1_000, r#","stopLoss":"""#),
+    );
+    assert!(h.engine.store().order("o1__stop_loss").is_some());
+    assert!(
+        h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT"),
+        "{:?}",
+        h.paths()
+    );
+}
+
+#[test]
+fn a_frame_at_the_stored_time_lacking_a_stored_leg_keeps_it_and_re_reads() {
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, ""));
+    h.message(
+        "/v5/private",
+        &row(
+            "100",
+            "1",
+            "0",
+            2_000,
+            r#","stopLoss":"90","slTriggerBy":"MarkPrice""#,
+        ),
+    );
+    assert!(h.engine.store().order("o1__stop_loss").is_some());
+    h.requests.clear();
+    h.message("/v5/private", &row("100", "1", "0", 2_000, ""));
+    assert!(h.engine.store().order("o1__stop_loss").is_some());
+    assert!(
+        h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT"),
+        "{:?}",
+        h.paths()
+    );
+}
