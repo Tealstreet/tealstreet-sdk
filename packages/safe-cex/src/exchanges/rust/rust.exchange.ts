@@ -15,6 +15,7 @@ import type {
 } from '@tealstreet/safe-cex-wasm/host';
 import type { ExchangeErrorKind } from '../../commandOutcome';
 import type { JoinProofResponse } from '../../joinProof.types';
+import type { CancelTelemetry } from '../../telemetry';
 import type {
   AccountGreeks,
   Candle,
@@ -85,6 +86,7 @@ import { wooOrdersToPositionRecords } from '../../journal/woo.position-adapter';
 import { SECONDARY_READ_KEYS_ENABLED } from '../../secondaryReadKeys';
 import { FrameApplyError, FrameStore } from '../../store/frameStore';
 import { WorkerFrameRecoveryScopes } from '../../store/workerFrameRecoveryScopes';
+import { cancelTelemetryId } from '../../telemetry';
 import { bybitPublicRateLimitReport } from '../../transport/bybitPublicRateLimitTelemetry';
 import { assertEngineAccountRouting, createEngineTransport, withSecondaryReadKeyPolicy } from '../../transport/engine';
 import { withRequestsLog } from '../../transport/requestsLog';
@@ -1468,6 +1470,12 @@ export class RustEngineExchange extends BaseExchange {
 
   /** Applies one source frame to the page write engine; false when it refuses it. */
   private feedPageEngine(host: EngineHostType, frame: ArrayBuffer, snapshot: boolean): boolean {
+    try {
+      // This consumer can advance while the UI is waiting for recovery.
+      this.noteWorkerFrameTime(new Frame(frame).time);
+    } catch {
+      // The native engine below still owns ingestion/refusal of malformed frames.
+    }
     this.noteSourceClock(host, frame);
     let accepted: boolean;
     let published = true;
@@ -2342,7 +2350,11 @@ export class RustEngineExchange extends BaseExchange {
       const callerReports =
         this.options.callerReportsPlacementFailures &&
         (method === 'placeOrder' || method === 'placeOrders' || method === 'placeOrderWithClientOrderId');
-      if (!callerReports) this.reportCommandError(error);
+      if (!callerReports) {
+        const requestId = method === 'cancelOrders' ? cancelTelemetryId(args[1]) : undefined;
+        if (requestId) this.reportCommandError(error, undefined, requestId);
+        else this.reportCommandError(error);
+      }
       throw error;
     }
   };
@@ -3196,7 +3208,7 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   /** `op` is the failed command's, when known: only a listed read is tagged transient. */
-  private reportCommandError = (error: unknown, op?: string): void => {
+  private reportCommandError = (error: unknown, op?: string, cancelRequestId?: string): void => {
     // The terminal engine notification already reports all interrupted commands.
     if (this.engineFailure) {
       markErrorReported(error);
@@ -3207,11 +3219,10 @@ export class RustEngineExchange extends BaseExchange {
     try {
       const transientRead =
         op !== undefined && TRANSIENT_READ_OPS.has(op) && isTransportFailure(classifiedError(error));
-      this.emitAndLogError(
-        error instanceof Error ? error : String(error),
-        undefined,
-        transientRead ? { transientRead, sentryTags: { transient_read_op: op } } : undefined,
-      );
+      this.emitAndLogError(error instanceof Error ? error : String(error), undefined, {
+        ...(transientRead ? { transientRead, sentryTags: { transient_read_op: op } } : {}),
+        ...(cancelRequestId ? { cancelRequestId } : {}),
+      });
     } catch {
       /* Diagnostic listeners cannot replace the original write outcome. */
     }
@@ -3225,7 +3236,14 @@ export class RustEngineExchange extends BaseExchange {
       timing,
       timeoutMs,
       assertCurrent,
-    }: { report?: boolean; timing?: WriteTiming; timeoutMs?: number; assertCurrent?: () => void } = {},
+      cancelRequestId,
+    }: {
+      report?: boolean;
+      timing?: WriteTiming;
+      timeoutMs?: number;
+      assertCurrent?: () => void;
+      cancelRequestId?: string;
+    } = {},
   ): Promise<T> => {
     // Unreported: the account has nothing to read, which is not an error the user caused.
     if (this.options.publicDataOnly === true && PRIVATE_HISTORY_OPS.has(command.op))
@@ -3275,7 +3293,10 @@ export class RustEngineExchange extends BaseExchange {
         markErrorReported(error);
         const label = candleKind === 'rateLimited' ? 'candle read rate limited' : 'candle read unavailable';
         diagnosticConsole.warn(label, error);
-      } else if (report && !callerReports && !unsupportedHistory) this.reportCommandError(error, command.op);
+      } else if (report && !callerReports && !unsupportedHistory) {
+        if (cancelRequestId) this.reportCommandError(error, command.op, cancelRequestId);
+        else this.reportCommandError(error, command.op);
+      }
       throw error;
     }
   };
@@ -3292,9 +3313,10 @@ export class RustEngineExchange extends BaseExchange {
     claimed: ReturnType<typeof claimWriteTiming>,
     command: { op: string; [field: string]: unknown },
     assertCurrent?: () => void,
+    cancelRequestId?: string,
   ): Promise<T> => {
     try {
-      const result = await this.command<T>(command, { timing: claimed.timing, assertCurrent });
+      const result = await this.command<T>(command, { timing: claimed.timing, assertCurrent, cancelRequestId });
       if (claimed.owned) emitWriteTiming(this, claimed.timing, 'ok');
       return result;
     } catch (error) {
@@ -3405,17 +3427,28 @@ export class RustEngineExchange extends BaseExchange {
     return Array.isArray(result) ? result : withReplacementClientOrderId(result.orderIds, result.clientOrderId);
   };
 
-  cancelOrders = async (orders: Order[]) => {
+  cancelOrders = async (orders: Order[], telemetry?: CancelTelemetry) => {
     const timing = claimWriteTiming('cancelOrders');
+    const cancelRequestId = cancelTelemetryId(telemetry);
     const descriptors = orders.map(({ id, symbol, type }) => ({ id, symbol, type }));
     if (this.capabilityRecord?.cancelWithSymbols) {
-      await this.writeCommand(timing, { op: 'cancelOrdersWithSymbols', orders: descriptors });
+      await this.writeCommand(
+        timing,
+        { op: 'cancelOrdersWithSymbols', orders: descriptors },
+        undefined,
+        cancelRequestId,
+      );
     } else
-      await this.writeCommand(timing, {
-        op: 'cancelOrders',
-        ids: orders.map((order) => order.id),
-        orders: descriptors,
-      });
+      await this.writeCommand(
+        timing,
+        {
+          op: 'cancelOrders',
+          ids: orders.map((order) => order.id),
+          orders: descriptors,
+        },
+        undefined,
+        cancelRequestId,
+      );
   };
 
   cancelSymbolOrders = async (symbol: string) => {

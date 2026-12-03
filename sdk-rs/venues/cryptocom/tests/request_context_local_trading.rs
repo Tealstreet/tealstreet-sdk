@@ -76,7 +76,7 @@ impl Case {
     fn message(self) -> &'static str {
         match self {
             Self::MissingCancel => {
-                "Order missing not found; cancellation requires a reconciled order"
+                "Order missing isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
             }
             Self::MissingAmend => "Order not found: missing",
             Self::InvalidAmend => "A positive price and quantity are required",
