@@ -5639,12 +5639,15 @@ impl<V: Venue> Engine<V> {
         self.store.set_clock(now);
         let parsed = match crate::ingest::parse(frame) {
             Ok(parsed) => parsed,
-            // A snapshot replaces the account even when unreadable: the old orders must
-            // not read as current, or a page cancel is refused for a row the UI shows.
+            // An unreadable snapshot proves nothing, but the account rows it would have
+            // replaced are no longer current: unload them, so a page cancel waits for the
+            // next snapshot, and keep the rows and lost-order copies for routing.
             Err(error) if snapshot => {
-                let kept = self.io.core.setting_holds.keep(&self.store);
-                self.store.reset_account();
-                crate::setting_holds::SettingHolds::reimpose(&mut self.store, kept);
+                self.store.set_loaded(|bits| {
+                    bits.orders = false;
+                    bits.positions = false;
+                    bits.balance = false;
+                });
                 return Err(error);
             }
             Err(error) => return Err(error),
