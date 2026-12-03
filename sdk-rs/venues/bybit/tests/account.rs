@@ -5300,3 +5300,55 @@ fn a_position_opened_after_its_wallet_keeps_its_first_mark_as_base() {
     }
     assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
 }
+
+fn respond_positions(h: &mut Harness, usdt: &str) {
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDT") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDT",
+            200,
+            usdt,
+        );
+    }
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDC") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDC",
+            200,
+            EMPTY_LIST,
+        );
+    }
+}
+
+#[test]
+fn a_concurrent_positions_read_rebases_at_its_own_marks_not_a_later_tick() {
+    let mut h = ready();
+    h.advance(POLL_MS);
+    // Both reads saw the long at 96000; the wallet lands, then the mark rises.
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    h.now += 100.0;
+    mark(&mut h, "snapshot", "97000");
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+    h.now += 100.0;
+    respond_positions(&mut h, POSITIONS);
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+}
+
+#[test]
+fn a_late_wallet_read_never_adopts_the_next_ticks_positions_read() {
+    let mut h = ready();
+    h.advance(POLL_MS);
+    let late = h.take("/v5/account/wallet-balance");
+    respond_positions(&mut h, POSITIONS);
+    // The next tick's positions read goes out, valuing the long at 97000.
+    h.advance(POLL_MS);
+    h.now += 100.0;
+    // The previous tick's wallet (read at 96000) lands only now.
+    h.reply(late.id, 200, WALLET);
+    h.now += 100.0;
+    respond_positions(
+        &mut h,
+        &POSITIONS
+            .replace(r#""markPrice":"96000""#, r#""markPrice":"97000""#)
+            .replace(r#""unrealisedPnl":"10""#, r#""unrealisedPnl":"20""#),
+    );
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+}

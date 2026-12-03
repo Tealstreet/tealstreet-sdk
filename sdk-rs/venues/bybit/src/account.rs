@@ -36,7 +36,7 @@ const POSITION_FRAME_GUARD_MS: f64 = 1_000.0;
 /// How long the per-tick position read outlives the last open position, so a
 /// lagging read that wrongly showed flat is repaired before the safety reconcile.
 const POSITION_READ_TAIL_MS: f64 = 30_000.0;
-/// A wallet read sent this soon after a positions read counts as read alongside it.
+/// A wallet read sent this close to a positions read counts as read alongside it.
 const CONCURRENT_READ_MS: f64 = 1_000.0;
 /// How soon `readPositions` tries again after a read a stream frame overrode.
 const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
@@ -2896,6 +2896,35 @@ impl BybitLinear {
         self.wallet_values = Some(values);
     }
 
+    fn recapture_from_read(&mut self, store: &Store, sent_at: f64, category: Category, spot: bool) {
+        if self.variant.is_hyro() || !store.loaded().positions {
+            return;
+        }
+        let unrevalued = HashMap::new();
+        let values = self.wallet_values.get_or_insert_with(HashMap::new);
+        for position in store.positions() {
+            let valued = self.valued_at.get(&position.id).copied();
+            let from_read = valued.is_some_and(|(_, at)| at == sent_at)
+                || (position.contracts <= 0.0
+                    && (spot || Category::for_symbol(&position.symbol) == category));
+            if !from_read {
+                continue;
+            }
+            values.insert(
+                position.id.clone(),
+                position_upnl(store, position, &unrevalued),
+            );
+            match valued.filter(|_| position.contracts > 0.0) {
+                Some((mark, _)) => {
+                    self.wallet_marks.insert(position.id.clone(), mark);
+                }
+                None => {
+                    self.wallet_marks.remove(&position.id);
+                }
+            }
+        }
+    }
+
     /// A position the current wallet never saw (opened after its push) joins the
     /// base at its first mark and PnL, so later refreshes cannot move that base.
     fn admit_new_rows(&mut self, store: &Store) {
@@ -3869,11 +3898,12 @@ impl BybitLinear {
             cx.store.set_positions(cx.store.positions().to_vec());
         }
         // A REST wallet read sent with this read and landing while it was out saw
-        // these rows: they are its base. A push is newer than both and keeps its own.
+        // these rows as the read did: they are its base, at the read's own marks and
+        // PnL, never a later tick. A push is newer than both and keeps its own.
         if self.wallet_arrived_at >= join.issued_at
-            && self.wallet_sent_at <= join.issued_at + CONCURRENT_READ_MS
+            && (self.wallet_sent_at - join.issued_at).abs() <= CONCURRENT_READ_MS
         {
-            self.capture_wallet_base(cx.store);
+            self.recapture_from_read(cx.store, join.issued_at, category, spot);
         }
         self.admit_new_rows(cx.store);
         self.commit_balance(cx);
