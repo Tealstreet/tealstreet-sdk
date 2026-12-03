@@ -40,6 +40,10 @@ engines and FrameStore) revoke proof when a POSITIONS section arrives without
 STATUS, so a future split can only withhold proof until its STATUS, never show a
 replacement table under the previous population's proof.
 
+Polymarket's catalogue loads only open markets. A `redeemable` holding sits on a
+resolved market, so it is a settled claim and does not withhold proof; a holding
+on a closed but unresolved, uncatalogued market still does.
+
 A private spot-only account (Binance, Bybit, Coinbase portfolio, Hyperliquid,
 Kraken, KuCoin and BingX spot) holds no derivative positions, so its empty table
 is reconciled complete. A snapshot frame proves completeness only when it also

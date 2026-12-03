@@ -675,6 +675,9 @@ impl Polymarket {
                         snapshot.invalid = true;
                         cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED,
                             "Polymarket owned holding has unavailable market metadata; preserving previous positions");
+                    } else if row.redeemable {
+                        // The catalogue loads only open markets. A redeemable share sits on a
+                        // resolved market: a settled claim, not an open leg withholding proof.
                     } else {
                         snapshot.unlisted = true;
                         if self.account.unlisted.insert(row.asset.into()) {
