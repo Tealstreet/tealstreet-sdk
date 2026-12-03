@@ -10662,6 +10662,26 @@
           "category": "rust-better",
           "rationale": "TEAL-226: an OKX amend ack answers the command and moves no row; Rust asks for an order census 250 ms after it. When that census lands, Rust recomputes the margin the amended orders reserve, and in these checkpoints it also holds the census-proven amended row where no order frame has reached TS yet. The TypeScript reference recomputes order margin only on its own later events, so between the census and those events Rust's balance matches the venue's open orders and TS's does not.",
           "evidence": "sdk-rs/harness/tapes/okx-private.jsonl answers each amend's census with the venue's open set after that amend; sdk-rs/venues/okx/tests/amend_census.rs pins the ack moving no row and the census landing it. The leverage-change balance differences keep their own known-failure label."
+        },
+        {
+          "failures": [
+            "checkpoint 17 account.balance.currencies.BTC.free: ts=0.997925 rust=0.997265",
+            "checkpoint 17 account.balance.currencies.BTC.used: ts=0.002075 rust=0.002735",
+            "checkpoint 17 account.balance.free: ts=44600.33 rust=44567.33",
+            "checkpoint 5 account.balance.currencies.BTC.free: ts=0.997925 rust=0.997375",
+            "checkpoint 5 account.balance.currencies.BTC.used: ts=0.002075 rust=0.002625",
+            "checkpoint 5 account.balance.free: ts=44352.66 rust=44330.66",
+            "checkpoint 8 account.balance.currencies.BTC.free: ts=0.997375 rust=0.9973763715710723",
+            "checkpoint 8 account.balance.currencies.BTC.used: ts=0.002625 rust=0.002623628428927681",
+            "checkpoint 9 account.balance.currencies.BTC.free: ts=0.997375 rust=0.9973763715710723",
+            "checkpoint 9 account.balance.currencies.BTC.used: ts=0.002625 rust=0.002623628428927681",
+            "checkpoint 9 account.balance.currencies.USDT.free: ts=3538.727648 rust=3674.6",
+            "checkpoint 9 account.balance.currencies.USDT.used: ts=461.272352 rust=325.4",
+            "checkpoint 9 account.balance.free: ts=44283.73 rust=44419.6"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-271: Rust recomputes the margin that open limits reserve as soon as an order frame applies a row (a placement, an amend, a partial fill, a cancel or a fill). The TypeScript reference recomputes it later, on its own balance cycle, from the orders it held then. At these checkpoints both engines hold the same open orders; Rust's balance is the reserve for exactly those orders, while TS's still reflects an earlier set.",
+          "evidence": "sdk-rs/harness/tapes/okx-private.jsonl places each of these checkpoints after an orders frame; both engines' orders[] match there, and Rust's used equals remaining × price / leverage × 1.1 over them (the partial fills reserve their remaining size at the amended price). sdk-rs/venues/okx/tests/account.rs an_order_frame_recomputes_the_margin_its_order_reserves pins the recompute."
         }
       ]
     },
@@ -10762,6 +10782,26 @@
           "category": "rust-better",
           "rationale": "TEAL-226: an OKX amend ack answers the command and moves no row; Rust asks for an order census 250 ms after it. When that census lands, Rust recomputes the margin the amended orders reserve, and in these checkpoints it also holds the census-proven amended row where no order frame has reached TS yet. The TypeScript reference recomputes order margin only on its own later events, so between the census and those events Rust's balance matches the venue's open orders and TS's does not.",
           "evidence": "sdk-rs/harness/tapes/okxdemo-private.jsonl answers each amend's census with the venue's open set after that amend; sdk-rs/venues/okx/tests/amend_census.rs pins the ack moving no row and the census landing it. The leverage-change balance differences keep their own known-failure label."
+        },
+        {
+          "failures": [
+            "checkpoint 17 account.balance.currencies.BTC.free: ts=0.997925 rust=0.997265",
+            "checkpoint 17 account.balance.currencies.BTC.used: ts=0.002075 rust=0.002735",
+            "checkpoint 17 account.balance.free: ts=44600.33 rust=44567.33",
+            "checkpoint 5 account.balance.currencies.BTC.free: ts=0.997925 rust=0.997375",
+            "checkpoint 5 account.balance.currencies.BTC.used: ts=0.002075 rust=0.002625",
+            "checkpoint 5 account.balance.free: ts=44352.66 rust=44330.66",
+            "checkpoint 8 account.balance.currencies.BTC.free: ts=0.997375 rust=0.9973763715710723",
+            "checkpoint 8 account.balance.currencies.BTC.used: ts=0.002625 rust=0.002623628428927681",
+            "checkpoint 9 account.balance.currencies.BTC.free: ts=0.997375 rust=0.9973763715710723",
+            "checkpoint 9 account.balance.currencies.BTC.used: ts=0.002625 rust=0.002623628428927681",
+            "checkpoint 9 account.balance.currencies.USDT.free: ts=3538.727648 rust=3674.6",
+            "checkpoint 9 account.balance.currencies.USDT.used: ts=461.272352 rust=325.4",
+            "checkpoint 9 account.balance.free: ts=44283.73 rust=44419.6"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-271: Rust recomputes the margin that open limits reserve as soon as an order frame applies a row (a placement, an amend, a partial fill, a cancel or a fill). The TypeScript reference recomputes it later, on its own balance cycle, from the orders it held then. At these checkpoints both engines hold the same open orders; Rust's balance is the reserve for exactly those orders, while TS's still reflects an earlier set.",
+          "evidence": "sdk-rs/harness/tapes/okxdemo-private.jsonl places each of these checkpoints after an orders frame; both engines' orders[] match there, and Rust's used equals remaining × price / leverage × 1.1 over them (the partial fills reserve their remaining size at the amended price). sdk-rs/venues/okx/tests/account.rs an_order_frame_recomputes_the_margin_its_order_reserves pins the recompute."
         }
       ]
     },
@@ -10920,6 +10960,53 @@
           "category": "rust-better",
           "rationale": "TEAL-226: an OKX amend ack answers the command and moves no row; Rust asks for an order census 250 ms after it. When that census lands, Rust recomputes the margin the amended orders reserve, and in these checkpoints it also holds the census-proven amended row where no order frame has reached TS yet. The TypeScript reference recomputes order margin only on its own later events, so between the census and those events Rust's balance matches the venue's open orders and TS's does not.",
           "evidence": "sdk-rs/harness/tapes/okxeu-private.jsonl answers each amend's census with the venue's open set after that amend; sdk-rs/venues/okx/tests/amend_census.rs pins the ack moving no row and the census landing it. The leverage-change balance differences keep their own known-failure label."
+        },
+        {
+          "failures": [
+            "checkpoint 10 account.balance.currencies.USD.free: ts=91.6 rust=91.5978",
+            "checkpoint 10 account.balance.currencies.USD.used: ts=8.4 rust=8.4022",
+            "checkpoint 10 account.balance.currencies.USDT.free: ts=3538.727648 rust=3674.6",
+            "checkpoint 10 account.balance.currencies.USDT.used: ts=461.272352 rust=325.4",
+            "checkpoint 10 account.balance.free: ts=44375.33 rust=44511.2",
+            "checkpoint 12 account.balance.currencies.BTC.free: ts=0.9973763715710723 rust=0.997925",
+            "checkpoint 12 account.balance.currencies.BTC.used: ts=0.002623628428927681 rust=0.002075",
+            "checkpoint 12 account.balance.free: ts=44511.2 rust=44533.2",
+            "checkpoint 13 account.balance.currencies.BTC.free: ts=0.9973763715710723 rust=0.997925",
+            "checkpoint 13 account.balance.currencies.BTC.used: ts=0.002623628428927681 rust=0.002075",
+            "checkpoint 13 account.balance.free: ts=44511.2 rust=44533.2",
+            "checkpoint 14 account.balance.currencies.USDT.free: ts=3716.4 rust=3800",
+            "checkpoint 14 account.balance.currencies.USDT.used: ts=283.6 rust=200",
+            "checkpoint 14 account.balance.free: ts=44575.88 rust=44659.48",
+            "checkpoint 2 account.balance.currencies.USDT.free: ts=3674.6 rust=3585.664769",
+            "checkpoint 2 account.balance.currencies.USDT.used: ts=325.4 rust=414.335231",
+            "checkpoint 2 account.balance.free: ts=44534.08 rust=44445.14",
+            "checkpoint 21 account.balance.currencies.BTC.free: ts=0.997265 rust=0.997925",
+            "checkpoint 21 account.balance.currencies.BTC.used: ts=0.002735 rust=0.002075",
+            "checkpoint 21 account.balance.free: ts=44659.81 rust=44692.81",
+            "checkpoint 22 account.balance.currencies.BTC.free: ts=0.997265 rust=0.997925",
+            "checkpoint 22 account.balance.currencies.BTC.used: ts=0.002735 rust=0.002075",
+            "checkpoint 22 account.balance.free: ts=44659.81 rust=44692.81",
+            "checkpoint 23 account.balance.currencies.BTC.free: ts=0.997265 rust=0.997925",
+            "checkpoint 23 account.balance.currencies.BTC.used: ts=0.002735 rust=0.002075",
+            "checkpoint 23 account.balance.free: ts=44659.81 rust=44692.81",
+            "checkpoint 24 account.balance.currencies.BTC.free: ts=0.997265 rust=0.997925",
+            "checkpoint 24 account.balance.currencies.BTC.used: ts=0.002735 rust=0.002075",
+            "checkpoint 24 account.balance.free: ts=44659.81 rust=44692.81",
+            "checkpoint 26 account.balance.currencies.USD.free: ts=92.48 rust=91.16",
+            "checkpoint 26 account.balance.currencies.USD.used: ts=7.52 rust=8.84",
+            "checkpoint 26 account.balance.free: ts=44692.81 rust=44691.49",
+            "checkpoint 3 account.balance.currencies.USDT.free: ts=3674.6 rust=3585.664769",
+            "checkpoint 3 account.balance.currencies.USDT.used: ts=325.4 rust=414.335231",
+            "checkpoint 3 account.balance.free: ts=44534.08 rust=44445.14",
+            "checkpoint 5 account.balance.currencies.USD.free: ts=92.48 rust=91.6",
+            "checkpoint 5 account.balance.currencies.USD.used: ts=7.52 rust=8.4",
+            "checkpoint 5 account.balance.free: ts=44423.14 rust=44422.26",
+            "checkpoint 9 account.balance.currencies.USD.free: ts=91.6 rust=91.5978",
+            "checkpoint 9 account.balance.currencies.USD.used: ts=8.4 rust=8.4022"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-271: Rust recomputes the margin that open limits reserve as soon as an order frame applies a row (a placement, an amend, a partial fill, a cancel or a fill). The TypeScript reference recomputes it later, on its own balance cycle, from the orders it held then. At these checkpoints both engines hold the same open orders; Rust's balance is the reserve for exactly those orders, while TS's still reflects an earlier set.",
+          "evidence": "sdk-rs/harness/tapes/okxeu-private.jsonl places each of these checkpoints after an orders frame; both engines' orders[] match there, and Rust's used equals remaining × price / leverage × 1.1 over them (the partial fills reserve their remaining size at the amended price). sdk-rs/venues/okx/tests/account.rs an_order_frame_recomputes_the_margin_its_order_reserves pins the recompute."
         }
       ]
     },
@@ -11078,6 +11165,53 @@
           "category": "rust-better",
           "rationale": "TEAL-226: an OKX amend ack answers the command and moves no row; Rust asks for an order census 250 ms after it. When that census lands, Rust recomputes the margin the amended orders reserve, and in these checkpoints it also holds the census-proven amended row where no order frame has reached TS yet. The TypeScript reference recomputes order margin only on its own later events, so between the census and those events Rust's balance matches the venue's open orders and TS's does not.",
           "evidence": "sdk-rs/harness/tapes/okxeudemo-private.jsonl answers each amend's census with the venue's open set after that amend; sdk-rs/venues/okx/tests/amend_census.rs pins the ack moving no row and the census landing it. The leverage-change balance differences keep their own known-failure label."
+        },
+        {
+          "failures": [
+            "checkpoint 10 account.balance.currencies.USD.free: ts=91.6 rust=91.5978",
+            "checkpoint 10 account.balance.currencies.USD.used: ts=8.4 rust=8.4022",
+            "checkpoint 10 account.balance.currencies.USDT.free: ts=3538.727648 rust=3674.6",
+            "checkpoint 10 account.balance.currencies.USDT.used: ts=461.272352 rust=325.4",
+            "checkpoint 10 account.balance.free: ts=44375.33 rust=44511.2",
+            "checkpoint 12 account.balance.currencies.BTC.free: ts=0.9973763715710723 rust=0.997925",
+            "checkpoint 12 account.balance.currencies.BTC.used: ts=0.002623628428927681 rust=0.002075",
+            "checkpoint 12 account.balance.free: ts=44511.2 rust=44533.2",
+            "checkpoint 13 account.balance.currencies.BTC.free: ts=0.9973763715710723 rust=0.997925",
+            "checkpoint 13 account.balance.currencies.BTC.used: ts=0.002623628428927681 rust=0.002075",
+            "checkpoint 13 account.balance.free: ts=44511.2 rust=44533.2",
+            "checkpoint 14 account.balance.currencies.USDT.free: ts=3716.4 rust=3800",
+            "checkpoint 14 account.balance.currencies.USDT.used: ts=283.6 rust=200",
+            "checkpoint 14 account.balance.free: ts=44575.88 rust=44659.48",
+            "checkpoint 2 account.balance.currencies.USDT.free: ts=3674.6 rust=3585.664769",
+            "checkpoint 2 account.balance.currencies.USDT.used: ts=325.4 rust=414.335231",
+            "checkpoint 2 account.balance.free: ts=44534.08 rust=44445.14",
+            "checkpoint 21 account.balance.currencies.BTC.free: ts=0.997265 rust=0.997925",
+            "checkpoint 21 account.balance.currencies.BTC.used: ts=0.002735 rust=0.002075",
+            "checkpoint 21 account.balance.free: ts=44659.81 rust=44692.81",
+            "checkpoint 22 account.balance.currencies.BTC.free: ts=0.997265 rust=0.997925",
+            "checkpoint 22 account.balance.currencies.BTC.used: ts=0.002735 rust=0.002075",
+            "checkpoint 22 account.balance.free: ts=44659.81 rust=44692.81",
+            "checkpoint 23 account.balance.currencies.BTC.free: ts=0.997265 rust=0.997925",
+            "checkpoint 23 account.balance.currencies.BTC.used: ts=0.002735 rust=0.002075",
+            "checkpoint 23 account.balance.free: ts=44659.81 rust=44692.81",
+            "checkpoint 24 account.balance.currencies.BTC.free: ts=0.997265 rust=0.997925",
+            "checkpoint 24 account.balance.currencies.BTC.used: ts=0.002735 rust=0.002075",
+            "checkpoint 24 account.balance.free: ts=44659.81 rust=44692.81",
+            "checkpoint 26 account.balance.currencies.USD.free: ts=92.48 rust=91.16",
+            "checkpoint 26 account.balance.currencies.USD.used: ts=7.52 rust=8.84",
+            "checkpoint 26 account.balance.free: ts=44692.81 rust=44691.49",
+            "checkpoint 3 account.balance.currencies.USDT.free: ts=3674.6 rust=3585.664769",
+            "checkpoint 3 account.balance.currencies.USDT.used: ts=325.4 rust=414.335231",
+            "checkpoint 3 account.balance.free: ts=44534.08 rust=44445.14",
+            "checkpoint 5 account.balance.currencies.USD.free: ts=92.48 rust=91.6",
+            "checkpoint 5 account.balance.currencies.USD.used: ts=7.52 rust=8.4",
+            "checkpoint 5 account.balance.free: ts=44423.14 rust=44422.26",
+            "checkpoint 9 account.balance.currencies.USD.free: ts=91.6 rust=91.5978",
+            "checkpoint 9 account.balance.currencies.USD.used: ts=8.4 rust=8.4022"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-271: Rust recomputes the margin that open limits reserve as soon as an order frame applies a row (a placement, an amend, a partial fill, a cancel or a fill). The TypeScript reference recomputes it later, on its own balance cycle, from the orders it held then. At these checkpoints both engines hold the same open orders; Rust's balance is the reserve for exactly those orders, while TS's still reflects an earlier set.",
+          "evidence": "sdk-rs/harness/tapes/okxeudemo-private.jsonl places each of these checkpoints after an orders frame; both engines' orders[] match there, and Rust's used equals remaining × price / leverage × 1.1 over them (the partial fills reserve their remaining size at the amended price). sdk-rs/venues/okx/tests/account.rs an_order_frame_recomputes_the_margin_its_order_reserves pins the recompute."
         }
       ]
     },

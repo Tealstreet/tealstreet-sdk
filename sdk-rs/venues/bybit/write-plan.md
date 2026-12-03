@@ -87,10 +87,13 @@ or the position or order changed), the outcome is explicitly Unprotected without
 a venue call. Lineage and the peer census only
 word the put-back (standalone when unproven). An already-gone cancel still never
 puts back, and an Unknown cancel, replacement or put-back still never resends. The
-post-cancel order check forgives only what our own cancel changes: Bybit's terminal
-row zeroes `leavesQty` and, on inverse, its `remaining_native`/`remaining_notional`
-mirrors (M54, 2026-11-19: comparing them vetoed every replacement and
-put-back); `filled` and every other field still compare.
+post-cancel order check vetoes only on positive evidence that the old stop changed:
+a fill, a Filled status, another symbol, side or kind, or a positive size, trigger
+price, trigger source or limit price that differs. Our own cancel's frame zeroes
+`leavesQty` (M54, 2026-11-19) and may carry other fields differently or zeroed; a full
+row comparison vetoed every replacement and put-back on Demo (TEALSTREET-NEXT-ETD,
+2026-12-03). The pre-cancel check still compares the whole row, so a real change
+before the cancel keeps the old stop.
 Put-back preserves the original
 native size, trigger source and conditional execution fields. Its passive report
 appends an Applied TradingStop or failure row without erasing the refused replacement.
