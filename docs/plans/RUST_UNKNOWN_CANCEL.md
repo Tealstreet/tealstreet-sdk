@@ -89,3 +89,17 @@ Bybit, Crypto.com, Hyperliquid, Backpack, BingX, GRVT, Lighter, MEXC, Orderly,
 TxFlow, WOO. BloFin, Bitget, Bitrue, OKX and Phemex route acknowledged ids from
 their own acknowledgement caches; AsterDEX and KuCoin spot cancel with symbols;
 the remaining venues send the supplied id directly.
+
+## Entry legs named without their entry
+
+A TP/SL attached to an entry can share the entry's native identity. A cancel naming
+only the leg must never send that identity to a cancel endpoint, which ends the
+entry instead; a leg named with its entry still rides the entry's single cancel.
+
+- Bitget (`bitget/src/trading.rs` `preset_leg_clears`; `bitget/tests/preset_leg_cancel.rs`):
+  a Classic preset leg on a listed, open, unfilled limit entry is removed by
+  `modify-order` with that preset at `"0"`, keeping the entry and its sibling. A
+  dropped leg, any other entry state and UTA entry legs are refused NotSent.
+- BloFin (`blofin/src/trading.rs` `CancelOrders`; `blofin/tests/inline_leg_cancel.rs`):
+  an inline leg named without its entry is refused NotSent. `amend-order`'s
+  documented `0` removal has no captured read-back, which every native edit here needs.
