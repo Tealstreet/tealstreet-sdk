@@ -443,10 +443,11 @@ fn order_and_execution_frames_drive_the_lifecycle_and_report_each_execution() {
     assert!(h.engine.store().order("inverse-1").is_none());
 }
 
-/// "Position", the documented frame, as the BTCUSDT long.
+/// "Position", the documented frame, as the BTCUSDT long; a closed leg values zero.
 fn position_frame(size: &str) -> String {
+    let value = if size == "0" { "0" } else { "1425" };
     format!(
-        r#"{{"id":"1003076014fb7eedb-c7e6-45d6-a8c1-270f0169171a","topic":"position","creationTime":1697682317044,"data":[{{"positionIdx":0,"tradeMode":0,"riskId":1,"riskLimitValue":"2000000","symbol":"BTCUSDT","side":"Buy","size":"{size}","entryPrice":"95000","leverage":"10","breakEvenPrice":"95010","positionValue":"1425","positionBalance":"0","markPrice":"96000","positionIM":"142.5","positionIMByMp":"142.5","positionMM":"0","positionMMByMp":"0","takeProfit":"0","stopLoss":"0","trailingStop":"0","unrealisedPnl":"15","curRealisedPnl":"1.26","cumRealisedPnl":"-25.06579337","sessionAvgPrice":"0","createdTime":"1694402496913","updatedTime":"1697682317038","tpslMode":"Full","liqPrice":"80000","bustPrice":"","category":"linear","positionStatus":"Normal","adlRankIndicator":0,"autoAddMargin":0,"leverageSysUpdatedTime":"","mmrSysUpdatedTime":"","seq":8327597863,"isReduceOnly":false}}]}}"#
+        r#"{{"id":"1003076014fb7eedb-c7e6-45d6-a8c1-270f0169171a","topic":"position","creationTime":1697682317044,"data":[{{"positionIdx":0,"tradeMode":0,"riskId":1,"riskLimitValue":"2000000","symbol":"BTCUSDT","side":"Buy","size":"{size}","entryPrice":"95000","leverage":"10","breakEvenPrice":"95010","positionValue":"{value}","positionBalance":"0","markPrice":"96000","positionIM":"142.5","positionIMByMp":"142.5","positionMM":"0","positionMMByMp":"0","takeProfit":"0","stopLoss":"0","trailingStop":"0","unrealisedPnl":"15","curRealisedPnl":"1.26","cumRealisedPnl":"-25.06579337","sessionAvgPrice":"0","createdTime":"1694402496913","updatedTime":"1697682317038","tpslMode":"Full","liqPrice":"80000","bustPrice":"","category":"linear","positionStatus":"Normal","adlRankIndicator":0,"autoAddMargin":0,"leverageSysUpdatedTime":"","mmrSysUpdatedTime":"","seq":8327597863,"isReduceOnly":false}}]}}"#
     )
 }
 
