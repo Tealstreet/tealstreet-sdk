@@ -86,11 +86,13 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
 - A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or
   a page engine's later source snapshot) is cancelled from that kept copy, by its
   own symbol, in `CancelOrders` and `CancelOrdersWithSymbols` alike (AGT-394,
-  TEAL-289). An accepted cancel or a `110001`/`170213` answer ends the copy; an
-  Unknown answer keeps it and is never resent. An id with no row or kept copy is
-  still refused NotSent and never guessed onto a symbol: "Open orders are still
-  loading" while the store's orders are unloaded, otherwise "isn’t among your open
-  orders".
+  TEAL-289). An accepted cancel or a `110001`/`170213` answer ends the copy, and
+  the kept copies of its attached `<id>__stop_loss` / `<id>__take_profit` legs
+  that name it as parent; an Unknown answer keeps them all and is never resent.
+  `110001` still leaves listed rows for the order read, since it may be a fill.
+  An id with no row or kept copy is still refused NotSent and never guessed onto
+  a symbol: "Open orders are still loading" while the store's orders are
+  unloaded, otherwise "isn’t among your open orders".
 - Protective-edit proof pages can contain ordinary orders without a trigger
   source. The edited/cancelled stop still requires its exact known `triggerBy`;
   missing/changed target evidence fails the proof. A live or executed old stop
