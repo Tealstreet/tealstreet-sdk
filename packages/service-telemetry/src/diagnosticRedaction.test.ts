@@ -470,6 +470,104 @@ it('preserves only exact validated refusal tags without encoded-key collisions',
 });
 
 
+describe('hosted signing telemetry (TEAL-306)', () => {
+  const reasons = [
+    'no_account', 'undeliverable', 'unsupported_type', 'delegated', 'stale_registration',
+    'engine_disposed', 'no_key', 'sign_failed', 'page_sign_slow', 'worker_sign_slow', 'other',
+  ];
+
+  it.each(['host', 'page'])('retains the closed tags and fingerprint for %s', (source) => {
+    for (const reason of reasons) {
+      for (const kind of ['ws-auth', 'rest', 'other']) {
+        const input = {
+          tags: { sign_refusal_source: source, sign_refusal_reason: reason, sign_kind: kind },
+          fingerprint: [
+            reason.endsWith('_sign_slow') ? 'hosted-sign-slow' : 'hosted-sign-refused', source, reason,
+          ],
+        };
+        const before = structuredClone(input);
+        const safe = redactDiagnosticData(input);
+        expect(safe).toEqual(before);
+        expect(redactDiagnosticData(safe)).toEqual(before);
+        expect(input).toEqual(before);
+      }
+    }
+  });
+
+  it.each(['sign_refusal_source', 'sign_refusal_reason', 'sign_kind'])(
+    'rejects unknown and credential-shaped values for %s', (key) => {
+      const proof = ['Ab3dEf6hJk9mNp2', 'Qr5sTu8vWx1yZa4', 'Bc7dEf0gHi3jKl4'].join('');
+      for (const value of [
+        proof, 'short-secret', 'unknown_reason', 'HOST', ' host', 'host\n', '%68ost',
+        'host?token=private', 0, null, ['host'], { value: 'host' },
+      ]) {
+        expect(redactDiagnosticData({ tags: { [key]: value } })).toEqual({ tags: { [key]: '[REDACTED]' } });
+      }
+    },
+  );
+
+  it('keeps values specific to their tag and exact top-level path', () => {
+    for (const [key, value] of [
+      ['sign_refusal_source', 'no_key'], ['sign_refusal_reason', 'host'], ['sign_kind', 'http'],
+    ]) {
+      expect(redactDiagnosticData({ tags: { [key]: value } })).toEqual({ tags: { [key]: '[REDACTED]' } });
+    }
+    const tags = { sign_refusal_source: 'host', sign_refusal_reason: 'no_key', sign_kind: 'rest' };
+    const redacted = Object.fromEntries(Object.keys(tags).map(key => [key, '[REDACTED]']));
+    expect(redactDiagnosticData({ ...tags, extra: tags, contexts: { tags }, tags: { nested: tags } }))
+      .toEqual({ ...redacted, extra: redacted, contexts: { tags: redacted }, tags: { nested: redacted } });
+    expect(redactDiagnosticData({ tags: { ...tags, '%73ign_kind': 'rest' } })).toEqual({ tags });
+  });
+
+  it('preserves the generic credential rule for every other key', () => {
+    for (const word of [
+      'sign', 'signature', 'hmac', 'proof', 'auth', 'jwt', 'token', 'key', 'passphrase',
+      'session', 'challenge', 'cookie', 'secret', 'password', 'seed', 'mnemonic',
+    ]) {
+      for (const key of [word, `other_${word}_value`, word.toUpperCase()]) {
+        for (const value of ['host', 'no_key', 'ws-auth', 'rest', 'other']) {
+          expect(redactDiagnosticData({ tags: { [key]: value } })).toEqual({ tags: { [key]: '[REDACTED]' } });
+        }
+      }
+    }
+    for (const key of ['Sign_kind', 'sign-kind', 'sign_kind_extra', 'extra_sign_refusal_source']) {
+      expect(redactDiagnosticData({ tags: { [key]: 'rest' } })).toEqual({ tags: { [key]: '[REDACTED]' } });
+    }
+  });
+
+  it('does not exempt other arrays, incomplete fingerprints or credential-bearing parts', () => {
+    const tuple = ['hosted-sign-refused', 'host', 'no_key'];
+    expect(redactDiagnosticData({ extra: tuple, nested: { fingerprint: tuple } })).toEqual({
+      extra: [tuple[0], '[REDACTED]', tuple[2]],
+      nested: { fingerprint: [tuple[0], '[REDACTED]', tuple[2]] },
+    });
+    for (const fingerprint of [
+      ['hosted-sign-refused', 'host'],
+      ['hosted-sign-refused', 'host', 'no_key', 'extra'],
+      ['hosted-sign-refused', 'short-secret', 'no_key'],
+      ['hosted-sign-refused', 'host', 'unknown_reason'],
+      ['other-sign-family', 'host', 'no_key'],
+    ]) {
+      expect(redactDiagnosticData({ fingerprint }).fingerprint[1]).toBe('[REDACTED]');
+    }
+    const proof = ['Ab3dEf6hJk9mNp2', 'Qr5sTu8vWx1yZa4', 'Bc7dEf0gHi3jKl4'].join('');
+    expect(redactDiagnosticData({ fingerprint: ['hosted-sign-refused', 'host', proof] }))
+      .toEqual({ fingerprint: ['hosted-sign-refused', '[REDACTED]', '[REDACTED]'] });
+  });
+
+  it('validates the fingerprint snapshot being copied even when a getter changes', () => {
+    let reads = 0;
+    const fingerprint = ['hosted-sign-refused', 'host', 'no_key'];
+    Object.defineProperty(fingerprint, '1', {
+      enumerable: true,
+      get: () => ++reads <= 2 ? 'host' : 'short-secret',
+    });
+    const safe = redactDiagnosticData({ fingerprint });
+    expect(safe.fingerprint[1]).toBe('host');
+    expect(JSON.stringify(safe)).not.toContain('short-secret');
+  });
+});
+
 it('keeps Sentry URL projections query-free without changes to live inputs', () => {
   const input = {
     exception: { values: [{ value: 'relay failed https://venue.invalid/orders?symbol=BTCUSDT&signature=fake-proof' }] },

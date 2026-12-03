@@ -235,37 +235,48 @@ fn positive_evidence_of_change_still_blocks_both_writes() {
 }
 
 /// Real changes the incident's wording also covers, pinned so the fix cannot hide
-/// them: the mark crossing both triggers, and the short closing mid-flow. Neither
-/// resends; a closed position is not told it "has no stop".
+/// them. The mark crossing both triggers refuses the replacement but puts the old stop
+/// back for Bybit to judge (TEALSTREET-NEXT-EVZ); a closed short sends nothing and is
+/// not told it "has no stop".
 #[test]
-fn a_real_post_cancel_change_still_ends_without_a_resend() {
-    for (change, expected, inject) in [
-        (
-            "mark past both triggers",
-            "Your BTCUSDT short position has no stop: the previous stop was cancelled and its replacement was declined: the reference, order, or protected position changed after cancellation; re-place protection on Bybit",
-            Box::new(|h: &mut Harness| set_reference_prices(h, 111.0, 111.0))
-                as Box<dyn Fn(&mut Harness)>,
-        ),
-        (
-            "position closed",
-            "Your BTCUSDT short position appears closed: its stop was cancelled and no replacement was placed. Check your positions on Bybit.",
-            Box::new(|h: &mut Harness| {
-                h.message("/v5/private", r#"{"topic":"position","data":[{"category":"linear","symbol":"BTCUSDT","side":"","size":"0","avgPrice":"0","markPrice":"101","leverage":"10","unrealisedPnl":"0","positionIdx":0}]}"#);
-            }),
-        ),
-    ] {
-        let profile = PROFILES[1];
-        let mut h = ready(profile);
-        drag_with_frame(&mut h, profile, |h| inject(h));
-        assert!(stop_writes(&h).is_empty(), "{change}");
-        let error = failure(&h);
-        assert_eq!(
-            error.protection,
-            Some(safe_cex_engine::error::Protection::Unprotected),
-            "{change}"
-        );
-        assert!(!h.unknown.contains(&91), "{change}");
-        assert_eq!(error.message, expected, "{change}");
-        assert_eq!(h.result(91), Some(&Err(expected.to_owned())), "{change}");
+fn a_real_post_cancel_change_refuses_the_replacement_but_never_hides_it() {
+    let profile = PROFILES[1];
+    let mut h = ready(profile);
+    drag_with_frame(&mut h, profile, |h| set_reference_prices(h, 111.0, 111.0));
+    for _ in 0..8 {
+        if h.has_request("/v5/position/trading-stop") || h.result(91).is_some() {
+            break;
+        }
+        h.advance(200.0);
     }
+    let request = h.take("/v5/position/trading-stop");
+    let put_back: serde_json::Value = serde_json::from_str(body(&request)).unwrap();
+    assert_eq!(
+        put_back["stopLoss"], "110",
+        "the exact old stop: {put_back}"
+    );
+    h.reply(request.id, 200, OK);
+    let error = failure(&h);
+    assert_eq!(
+        error.protection,
+        Some(safe_cex_engine::error::Protection::Restored)
+    );
+    assert!(error.message.contains("stop is unchanged"), "{error:?}");
+    assert!(!h.unknown.contains(&91));
+    assert!(stop_writes(&h).is_empty(), "nothing else is sent");
+
+    let mut h = ready(profile);
+    drag_with_frame(&mut h, profile, |h| {
+        h.message("/v5/private", r#"{"topic":"position","data":[{"category":"linear","symbol":"BTCUSDT","side":"","size":"0","avgPrice":"0","markPrice":"101","leverage":"10","unrealisedPnl":"0","positionIdx":0}]}"#);
+    });
+    let expected = "Your BTCUSDT short position appears closed: its stop was cancelled and no replacement was placed. Check your positions on Bybit.";
+    assert!(stop_writes(&h).is_empty());
+    let error = failure(&h);
+    assert_eq!(
+        error.protection,
+        Some(safe_cex_engine::error::Protection::Unprotected)
+    );
+    assert!(!h.unknown.contains(&91));
+    assert_eq!(error.message, expected);
+    assert_eq!(h.result(91), Some(&Err(expected.to_owned())));
 }
