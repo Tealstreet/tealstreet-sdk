@@ -144,8 +144,6 @@ struct Active {
     context: Context,
     leg: Leg,
     local: Option<LocalWrite>,
-    /// An amend's rows as sent, moved only once its read-back confirms it (TEAL-226).
-    read_back: Option<super::amend_read_back::ReadBack>,
     results: Option<Vec<ElementResult>>,
     create_peers: Vec<String>,
 }
@@ -892,16 +890,6 @@ impl BybitLinear {
             socket: self.private.socket,
             snapshot: self.account.orders_snapshot_version,
         });
-        let read_back = matches!(leg.planned.call, Call::Amend | Call::ClearAttachedLeg)
-            .then(|| {
-                super::amend_read_back::plan(
-                    cx.store,
-                    &leg.planned.body,
-                    self.variant.is_spot(),
-                    self.account.order_write_mark(),
-                )
-            })
-            .flatten();
         match (&entry.hyro, leg.lot) {
             (Some(call), Some(lot)) => self.hyro_leg_sent(cx, id, call, lot, &leg.planned.receipts),
             _ => cx.command_progress(id, leg.planned.receipts.clone()),
@@ -932,7 +920,6 @@ impl BybitLinear {
             context: context.clone(),
             leg,
             local,
-            read_back,
             results: None,
             create_peers,
         });
@@ -2124,7 +2111,6 @@ impl BybitLinear {
                 context,
                 leg,
                 local: None,
-                read_back: None,
                 results: None,
                 create_peers: Vec::new(),
             });
@@ -2990,10 +2976,8 @@ impl BybitLinear {
                 if !Self::accepted(cx, context, Vec::new()) {
                     return Decision::Lost;
                 }
-                // The leg goes once its read-back shows it cleared (TEAL-226).
-                if let Some(read) = active.read_back.take() {
-                    self.send_amend_read_back(cx, read);
-                }
+                // The ack is only "accepted": the order census removes the leg (TEAL-226).
+                self.refresh_order_source(cx);
                 Decision::Next(Vec::new())
             }
             Call::Amend => {
@@ -3011,9 +2995,8 @@ impl BybitLinear {
                 if !Self::accepted(cx, context, vec![target.clone()]) {
                     return Decision::Lost;
                 }
-                if let Some(read) = active.read_back.take() {
-                    self.send_amend_read_back(cx, read);
-                }
+                // The ack is only "accepted": the order census moves the row (TEAL-226).
+                self.refresh_order_source(cx);
                 Decision::Next(vec![target])
             }
             Call::TradingStop | Call::PartialStop { .. } | Call::RestorePartialStop { .. } => {

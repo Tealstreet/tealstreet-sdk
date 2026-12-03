@@ -4,7 +4,6 @@
 //! an open position and trailing stops go through `/v5/position/trading-stop`.
 // Shared with Hyro's adoption (hyro.rs).
 pub(crate) mod acknowledgement;
-pub(crate) mod amend_read_back;
 pub(crate) mod codes;
 #[cfg(test)]
 mod lot_tests;

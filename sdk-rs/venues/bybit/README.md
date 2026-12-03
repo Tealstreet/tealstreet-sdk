@@ -92,75 +92,21 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   and REST snapshots. A timeout/transport failure is not proof of a rejected
   order; retain the existing identity-based reconciliation before retrying.
 
-## Amend read-back (TEAL-226)
+## Amend acknowledgements (TEAL-226)
 
-Bybit documents a `/v5/order/amend` ack as accepted, not applied: it says to
-confirm the order status on the websocket. So the ack alone never moves the
-stored row, on any variant. The command still succeeds at the ack; only the row
-waits. Once the ack names its order, the order is read back by id
-(`/v5/order/realtime`, with spot's `orderFilter`). The rows the amend names move
-to the read's own rows only if all of these hold:
+A `/v5/order/amend` ack (`retCode` 0) only means Bybit accepted the edit, so on
+every variant it answers the command and moves no row. Amending an order's
+price, size or trigger, and clearing an attached `stopLoss`/`takeProfit` (an
+amend to `0`), both ask for an order census (a reconciliation snapshot on
+HyroTrader). That census and the private order frames are the only things that
+move order rows or their legs, under the existing census ordering: the fresh-row
+merge and the engine's per-symbol refusal keep anything written after the census
+went out. Censuses coalesce: one in flight plus one follow-up, however many acks
+arrive.
 
-- the read shows every requested price, trigger, level and size on a resting order;
-- the stored row is still live;
-- the read is not older than any frame, census row or earlier proof the order has
-  taken: the newest `updatedTime` written is at or before the read's.
-
-Such a timed read is the newest state there is, so it applies even if the row
-changed since the send, for example through an earlier in-flight edit's proof.
-Only an untimed read also needs the row to read the (price, amount) it read when
-the amend was sent; otherwise it re-reads the orders.
-
-A failed or refused read moves nothing and re-reads the orders. An unconfirming
-read does the same but still advances a larger cumulative fill it shows.
-These confirming reads cannot move the requested price, size or legs, but still
-advance a larger cumulative fill, and re-read the orders:
-
-- a read an untimed write since the send leaves unordered;
-- a read at a write's own time that shows something else.
-
-A confirming read older than a recorded write advances a larger fill and needs no
-re-read, since the newer write already stands. A confirming read keeps the larger
-of its own fill and the stored one, even when the row already showed it, and
-records its time. A timed read also adds a leg it shows that the store lacks to
-the resting parent. A read whose row the frame and census paths would refuse (a
-negative, non-finite or malformed number, a leg level included) confirms nothing,
-so a malformed leg never proves a clear.
-The proof also bumps the order revision, so a Hyro snapshot read before it is
-read again.
-
-Clearing an attached leg (`stopLoss`/`takeProfit` amended to `0`) is an amend too.
-The ack never removes the leg. It goes once the read-back shows it gone, or once
-a newer timed resting frame no longer carries it: such a frame is the order's
-whole state, as a census row is.
-
-Every frame, census row, Hyro snapshot row and proof records the newest
-`updatedTime` the order has taken. A time more than five minutes ahead of the
-clock counts as untimed, so one skewed row cannot hold the order off for good.
-A resting frame stamped before that newest time moves no price or size. It only
-advances the fill, which never runs backwards, recomputing what is left in both
-units on inverse, and leaves `last_update` alone. A resting census or snapshot
-row stamped before it keeps the stored rows but advances their fill the same way.
-A frame stamped at that time but showing a different price, size or set of legs
-is treated the same, and also re-reads the orders. A census or snapshot row at
-that time applies instead: the read was issued after the write, so it is the
-later state at that millisecond and settles the tie without another read. A
-write landing after the read went out is kept: by the census's fresh-row merge,
-which reads again when the census row is newer by venue time than that write,
-and by a Hyro snapshot comparing the order's write sequence against the one it
-went out at, since the snapshot guard admits an overtaken third read. Such a
-snapshot also keeps an order written since it went out that it does not list, or
-lists untimed or no newer than that write. A census or snapshot refused whole (its
-revision moved, or the guard turned it away) still advances the larger fills of
-the rows it mapped.
-Terminal frames always apply. An untimed frame applies but keeps the recorded
-time, so an older frame still cannot undo a proof; displacing a timed write, it
-also asks for one census, which settles the order at that time. A census or snapshot prunes
-the records of orders it removed.
-
-Demo, HyroTrader and Brazil used to publish the amend from the ack
-(`apply_local_write`). They now take the read-back as well: they have no reliable
-private order stream, so an edit that failed after its ack would never be corrected.
+On Linear the amended price usually shows from its private frame. Demo,
+HyroTrader and Brazil have no reliable private order stream, so they show it one
+REST round trip after the ack, when the census lands, instead of at the ack.
 
 ## Bybit REST write pacing
 

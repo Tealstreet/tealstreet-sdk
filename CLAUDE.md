@@ -31,6 +31,10 @@ are documented in [`sdk-rs/venues/bybit/README.md`](sdk-rs/venues/bybit/README.m
 The engine owns the clocks and fences; only a validated native `10006` rejection
 is known, never resendable. Contradictory and unproven responses remain Unknown.
 
+A Bybit amend ack answers the command but never moves a row or removes a leg: it asks
+for an order census (a snapshot on HyroTrader), and only that census and private frames
+move rows (TEAL-226). See [`sdk-rs/venues/bybit/README.md`](sdk-rs/venues/bybit/README.md#amend-acknowledgements-teal-226).
+
 Hyperliquid candle reads retain their original deadline while a requested public
 catalogue row is pending and its discovery is reading or retrying; stalled
 discovery refuses at once as unavailable. Known markets stay immediate; settled
@@ -69,12 +73,6 @@ Binance USD-M/COIN-M limit amends are one native modify, so a refused move leave
 order resting; PM, Spot, Options and every stop keep cancel-replace. A PM or Spot limit
 whose replacement would break PERCENT_PRICE is refused before its cancel. Answer mapping,
 the band check and the modify-count limit: `sdk-rs/venues/binance/README.md` "Limit amends" (TEAL-30).
-
-A Bybit `/v5/order/amend` ack is only "accepted": on every variant, Demo, HyroTrader and Brazil
-included, the stored row moves only once a read of the order by id, or a newer timed resting frame,
-shows the edit; the ack never moves it or removes a leg. A resting frame stamped before the newest
-`updatedTime` the order took only advances its fill, and such a census or Hyro snapshot row keeps the
-stored rows (TEAL-226). See `sdk-rs/venues/bybit/README.md` "Amend read-back".
 
 Hyperliquid amends a passive plain limit with one `batchModify` (TEAL-33). HL cancels
 first, so "Error placing new order during modify" is the lost-order outcome; only its

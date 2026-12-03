@@ -1777,9 +1777,24 @@ fn hyro_trailing_stop_noop_succeeds_and_definitive_rejection_allows_retry() {
     );
 }
 
-// Rule 5 (TEAL-226): this pinned Demo's amend ack moving the row at once; the ack
-// is only "accepted", so the row now moves when the read-back confirms it
-// (`trading/amend_read_back.rs`). The create half is unchanged.
+/// Answers the order census an amend ack asks for: `row` under USDT, nothing else.
+fn answer_order_census(h: &mut Harness, row: &str) {
+    while h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT") {
+        h.respond(
+            "/v5/order/realtime?category=linear&settleCoin=USDT",
+            200,
+            &format!(r#"{{"retCode":0,"result":{{"list":[{row}],"nextPageCursor":""}}}}"#),
+        );
+    }
+    while h.has_request("/v5/order/realtime?category=linear&settleCoin=USDC") {
+        h.respond(
+            "/v5/order/realtime?category=linear&settleCoin=USDC",
+            200,
+            r#"{"retCode":0,"result":{"list":[],"nextPageCursor":""}}"#,
+        );
+    }
+}
+
 #[test]
 fn demo_limit_ack_and_amend_publish_without_private_events_but_markets_do_not() {
     let mut h = ready(Variant::Demo);
@@ -1798,11 +1813,11 @@ fn demo_limit_ack_and_amend_publish_without_private_events_but_markets_do_not() 
         200,
         r#"{"retCode":0,"result":{"orderId":"local"}}"#,
     );
+    // The amend ack is only "accepted" (TEAL-226): the census it asks for moves the row.
     assert_eq!(h.engine.store().order("local").unwrap().price, 100.0);
-    h.respond(
-        "/v5/order/realtime?category=linear&symbol=BTCUSDT&orderId=local",
-        200,
-        r#"{"retCode":0,"result":{"list":[{"category":"linear","symbol":"BTCUSDT","orderId":"local","orderStatus":"New","orderType":"Limit","side":"Buy","price":"101","qty":"2","cumExecQty":"0","leavesQty":"2","updatedTime":"2000"}],"nextPageCursor":""}}"#,
+    answer_order_census(
+        &mut h,
+        r#"{"category":"linear","symbol":"BTCUSDT","orderId":"local","orderStatus":"New","orderType":"Limit","side":"Buy","price":"101","qty":"2","cumExecQty":"0","leavesQty":"2"}"#,
     );
     let row = h.engine.store().order("local").unwrap();
     assert_eq!((row.price, row.amount, row.remaining), (101.0, 2.0, 2.0));
@@ -3570,8 +3585,6 @@ fn managed_single_cancel_requires_exact_native_target_before_store_effects() {
     assert!(!h.has_request("/v5/order/cancel"));
 }
 
-// Rule 5 (TEAL-226): the amend modes pinned the ack moving the row; it now moves
-// once the read-back shows the edit (`trading/amend_read_back.rs`).
 #[test]
 fn managed_single_target_only_requests_accept_the_existing_returned_client_identity() {
     for mode in ["amend", "attached", "cancel"] {
@@ -3622,17 +3635,28 @@ fn managed_single_target_only_requests_accept_the_existing_returned_client_ident
             let order = h.engine.store().order(target).unwrap();
             assert_eq!(order.status, safe_cex_engine::model::OrderStatus::Canceled);
         } else {
+            // The amend ack moves nothing (TEAL-226); the census it asks for does.
+            assert_ne!(
+                h.engine.store().order(target).unwrap().price,
+                110.,
+                "{mode}"
+            );
             let field = if mode == "attached" {
                 r#""price":"100","stopLoss":"110""#
             } else {
                 r#""price":"110""#
             };
-            h.respond(
-                "/v5/order/realtime?category=linear&symbol=BTCUSDT&orderId=parent",
-                200,
-                &format!(r#"{{"retCode":0,"result":{{"list":[{{"category":"linear","symbol":"BTCUSDT","orderId":"parent","orderStatus":"New","orderType":"Limit","side":"Buy",{field},"qty":"1","leavesQty":"1"}}],"nextPageCursor":""}}}}"#),
+            answer_order_census(
+                &mut h,
+                &format!(
+                    r#"{{"category":"linear","symbol":"BTCUSDT","orderId":"parent","orderStatus":"New","orderType":"Limit","side":"Buy",{field},"qty":"1","leavesQty":"1"}}"#
+                ),
             );
-            assert_eq!(h.engine.store().order(target).unwrap().price, 110.);
+            assert_eq!(
+                h.engine.store().order(target).unwrap().price,
+                110.,
+                "{mode}"
+            );
         }
     }
 }
@@ -8448,4 +8472,110 @@ fn an_inverse_size_under_half_a_contract_is_refused_instead_of_raised_to_one() {
     );
     let sent = h.take("/v5/order/create");
     assert!(body(&sent).contains("\"qty\":\"1\""), "{}", body(&sent));
+}
+
+/// One resting `o1` BTCUSDT limit, as an order frame carries it; `extra` is spliced in.
+fn resting_o1(price: &str, extra: &str) -> String {
+    format!(
+        r#"{{"category":"linear","symbol":"BTCUSDT","orderId":"o1","orderStatus":"New","orderType":"Limit","side":"Buy","price":"{price}","qty":"1","cumExecQty":"0","leavesQty":"1"{extra}}}"#
+    )
+}
+
+/// A ready account whose startup census listed `o1` (`extra` spliced in), so no
+/// census is in flight, with `o1` also on the stream.
+fn ready_with_o1(variant: Variant, extra: &str) -> Harness {
+    let row = resting_o1("100", extra);
+    let mut h = ready_listing(
+        options(variant),
+        &format!(r#"{{"retCode":0,"result":{{"list":[{row}],"nextPageCursor":""}}}}"#),
+    );
+    h.message(
+        "/v5/private",
+        &format!(r#"{{"topic":"order","data":[{row}]}}"#),
+    );
+    h.requests.clear();
+    h
+}
+
+fn amend_o1(h: &mut Harness, command: u32, price: f64) {
+    h.command(Command::AmendOrder {
+        command,
+        id: "o1".into(),
+        price: Some(price),
+        amount: None,
+    });
+    if h.has_request("/v5/position/list") {
+        resolve_mode(h, "BTCUSDT");
+    }
+    let request = h.take("/v5/order/amend");
+    h.reply(
+        request.id,
+        200,
+        r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"o1","orderLinkId":""}}"#,
+    );
+    assert!(h.result(command).unwrap().is_ok(), "{command}");
+}
+
+/// TEAL-226: an amend ack is only "accepted". On every variant it answers the
+/// command, moves nothing, and asks for the order census (a snapshot on Hyro).
+#[test]
+fn an_amend_ack_answers_the_command_but_never_moves_the_row() {
+    for variant in [Variant::Linear, Variant::Demo, Variant::Hyrotrader] {
+        let mut h = ready_with_o1(variant, "");
+        amend_o1(&mut h, 7, 101.0);
+        assert_eq!(
+            h.engine.store().order("o1").unwrap().price,
+            100.0,
+            "{variant:?}"
+        );
+        assert!(
+            h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT"),
+            "{variant:?}: {:?}",
+            h.paths()
+        );
+    }
+}
+
+#[test]
+fn the_census_an_amend_asks_for_lands_the_row_and_its_legs() {
+    let mut h = ready(Variant::Demo);
+    let stop = |level: &str| format!(r#","stopLoss":"{level}","slTriggerBy":"MarkPrice""#);
+    h.message(
+        "/v5/private",
+        &format!(
+            r#"{{"topic":"order","data":[{}]}}"#,
+            resting_o1("100", &stop("90"))
+        ),
+    );
+    amend_o1(&mut h, 7, 101.0);
+    assert_eq!(h.engine.store().order("o1__stop_loss").unwrap().price, 90.0);
+    answer_order_census(&mut h, &resting_o1("101", &stop("95")));
+    assert_eq!(h.engine.store().order("o1").unwrap().price, 101.0);
+    assert_eq!(h.engine.store().order("o1__stop_loss").unwrap().price, 95.0);
+}
+
+#[test]
+fn an_amend_burst_coalesces_into_a_bounded_census() {
+    let mut h = ready_with_o1(Variant::Linear, "");
+    for (command, price) in (10..15).zip([101.0, 102.0, 103.0, 104.0, 105.0]) {
+        amend_o1(&mut h, command, price);
+    }
+    let census = |h: &Harness| {
+        h.requests
+            .iter()
+            .filter(|r| {
+                r.url
+                    .contains("/v5/order/realtime?category=linear&settleCoin=USDT")
+            })
+            .count()
+    };
+    // Five acks: one census out, and at most one follow-up after it.
+    assert_eq!(census(&h), 1, "{:?}", h.paths());
+    let mut rounds = 0;
+    while h.has_request("/v5/order/realtime?category=linear") {
+        answer_order_census(&mut h, &resting_o1("105", ""));
+        rounds += 1;
+        assert!(rounds <= 2, "{:?}", h.paths());
+    }
+    assert_eq!(h.engine.store().order("o1").unwrap().price, 105.0);
 }

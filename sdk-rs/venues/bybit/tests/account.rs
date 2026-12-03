@@ -4188,9 +4188,6 @@ fn a_fills_start_with_no_end_walks_to_now_and_no_limit_reads_every_page() {
     assert!(h.result(36).unwrap().is_ok());
 }
 
-// Rule 5 (TEAL-226): this pinned the leg going on the clear's ack; the ack is
-// only "accepted", so the leg now goes once the read-back shows it cleared
-// (`trading/amend_read_back.rs`).
 #[test]
 fn cancelling_an_attached_stop_alone_clears_it_on_its_parent() {
     let mut h = ready();
@@ -4227,22 +4224,32 @@ fn cancelling_an_attached_stop_alone_clears_it_on_its_parent() {
         &format!(r#"{{"retCode":0,"retMsg":"OK","result":{{"orderId":"{id}","orderLinkId":""}},"retExtInfo":{{}},"time":1}}"#),
     );
     assert!(matches!(h.result(61), Some(Ok(_))), "{:?}", h.result(61));
+    // The ack is only "accepted" (TEAL-226): the leg stays until the order census,
+    // which the ack asks for, shows the parent with no stop-loss left on it.
     assert!(h.engine.store().order(&leg.id).is_some());
-    // The parent read back with no stop-loss left on it.
     let parent = h.engine.store().order(&id).unwrap().clone();
     let side = if parent.side == OrderSide::Buy {
         "Buy"
     } else {
         "Sell"
     };
-    h.respond(
-        &format!("&orderId={id}"),
-        200,
-        &format!(
-            r#"{{"retCode":0,"result":{{"list":[{{"category":"linear","symbol":"{}","orderId":"{id}","orderStatus":"New","orderType":"Limit","side":"{side}","price":"{}","qty":"{}","leavesQty":"{}","stopLoss":""}}],"nextPageCursor":""}}}}"#,
-            parent.symbol, parent.price, parent.amount, parent.remaining
-        ),
+    let row = format!(
+        r#"{{"category":"linear","symbol":"{}","orderId":"{id}","orderStatus":"New","orderType":"Limit","side":"{side}","price":"{}","qty":"{}","leavesQty":"{}","stopLoss":""}}"#,
+        parent.symbol, parent.price, parent.amount, parent.remaining
     );
+    while h.has_request("/v5/order/realtime") {
+        let page = if h.has_request("settleCoin=USDT") {
+            format!(r#"{{"retCode":0,"result":{{"list":[{row}],"nextPageCursor":""}}}}"#)
+        } else {
+            r#"{"retCode":0,"result":{"list":[],"nextPageCursor":""}}"#.to_owned()
+        };
+        let path = if h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT") {
+            "/v5/order/realtime?category=linear&settleCoin=USDT"
+        } else {
+            "/v5/order/realtime"
+        };
+        h.respond(path, 200, &page);
+    }
     assert!(h.engine.store().order(&leg.id).is_none());
     assert!(h.engine.store().order(&id).is_some());
 }
