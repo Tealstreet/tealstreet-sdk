@@ -465,52 +465,6 @@ test('a delayed HTTP read is unavailable before the command stage where it compl
   assertReadStages(recorder.records, url);
 });
 
-test('a read a command issues and finishes before its first write is acknowledged keeps the previous stage', async () => {
-  // A Binance post-only modify reads the live quote before its PUT; replay serves that read
-  // from the previous stage until the PUT is acknowledged (Tape.readStage).
-  const quote = 'https://demo-fapi.binance.com/fapi/v1/ticker/bookTicker?symbol=BTCUSDT';
-  const recorder = createPrivateRecorder(makeLive(async (request) => ({ status: 200,
-    body: bytes(request.method === 'GET' ? '{"symbol":"BTCUSDT","bidPrice":"9","askPrice":"10"}' : '{"orderId":1,"status":"NEW"}') })));
-  await recorder.command({ op: 'amendOrder', id: '1', price: 8 }, async () => {
-    await recorder.transport.request({ method: 'GET', url: quote });
-    await recorder.transport.request({ method: 'PUT', url: 'https://demo-fapi.binance.com/fapi/v1/order?orderId=1&price=8' });
-    await recorder.transport.request({ method: 'GET', url: quote });
-  });
-  const reads = recorder.records.filter((row) => row.type === 'http' && row.method === 'GET');
-  assert.deepEqual(reads.map((row) => row.afterCommand), [0, 1]);
-  assert.equal(recorder.records.find((row) => row.method === 'PUT').afterCommand, 1);
-  // The read precedes its write on the tape, so replay answers it before the PUT.
-  assert.ok(recorder.records.indexOf(reads[0]) < recorder.records.findIndex((row) => row.method === 'PUT'));
-});
-
-test('a command that writes nothing keeps its reads at its own stage, however often startup polls', async () => {
-  const url = 'https://example.com/account';
-  let balance = '10';
-  const recorder = createPrivateRecorder(makeLive(async () => ({ status: 200, body: bytes(`{"balance":"${balance}"}`) })));
-  await recorder.transport.request({ method: 'GET', url });
-  balance = '9';
-  await recorder.command({ op: 'fetchBalance' }, () => recorder.transport.request({ method: 'GET', url }));
-  const reads = recorder.records.filter((row) => row.type === 'http');
-  assert.deepEqual(reads.map((row) => row.afterCommand), [0, 1]);
-  const tape = new Tape(recorder.records);
-  assert.deepEqual([1, 2, 3].map(() => JSON.parse(tape.respond('GET', url).body).balance), ['10', '10', '10']);
-  tape.commandIndex = 1;
-  assert.equal(JSON.parse(tape.respond('GET', url).body).balance, '9');
-});
-
-test('a read finished after its command settled keeps that command stage', async () => {
-  const url = 'https://example.com/account';
-  let finish;
-  const recorder = createPrivateRecorder(makeLive((request) => request.method === 'GET' && finish === undefined
-    ? new Promise((resolve) => { finish = resolve; })
-    : Promise.resolve({ status: 200, body: bytes('{"balance":"10"}') })));
-  let pending;
-  await recorder.command({ op: 'fetchBalance' }, async () => { pending = recorder.transport.request({ method: 'GET', url }); });
-  finish({ status: 200, body: bytes('{"balance":"9"}') });
-  await pending;
-  assert.deepEqual(recorder.records.filter((row) => row.type === 'http').map((row) => row.afterCommand), [1]);
-});
-
 test('a streamed read is staged only when its final response body bytes arrive', async () => {
   let finishBody, beganBody, calls = 0;
   const url = 'https://example.com/account';

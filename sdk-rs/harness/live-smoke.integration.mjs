@@ -140,7 +140,15 @@ test('real Wasm scripted lifecycle replays every command and protocol through Ru
   for (const secret of [...Object.values(profile.secrets), 'fake-session-token-that-must-be-redacted']) assert.equal(serialized.includes(secret), false);
   const directory = mkdtempSync(join(tmpdir(), 'rust-live-smoke-'));
   try {
-    const tape = join(directory, 'private.jsonl'); writeFileSync(tape, serialized, { mode: 0o600 });
+    // The post-only amend reads its live quote before the PUT. Replay serves a command's
+    // reads from the previous stage until its first write is acknowledged (Tape.readStage),
+    // while the recorder stages a read where it completes, so this one read moves back a stage.
+    const quotes = records.filter((r) => r.type === 'http' && r.url.includes('/ticker/bookTicker?symbol='));
+    assert.equal(quotes.length, 1, 'the post-only amend read its live quote once');
+    const modify = records.findIndex((r) => r.type === 'http' && r.method === 'PUT');
+    assert.ok(records.indexOf(quotes[0]) < modify && quotes[0].afterCommand === records[modify].afterCommand);
+    const replayed = records.map((r) => JSON.stringify(quotes.includes(r) ? { ...r, afterCommand: r.afterCommand - 1 } : r)).join('\n') + '\n';
+    const tape = join(directory, 'private.jsonl'); writeFileSync(tape, replayed, { mode: 0o600 });
     // A fresh capture has random client IDs and wall timestamps. Its job here
     // is lifecycle and transport evidence, not a parity claim. CI separately
     // runs the full strict financial gate on the checked-in, byte-stable

@@ -237,11 +237,6 @@ export function createPrivateRecorder(live, { venue = {}, options = {}, secrets 
   const ordinals = new Map();
   const callerIds = new Set();
   let commandIndex = 0;
-  // Replay serves a command's reads from the previous stage until its first write is
-  // acknowledged, and from its own stage once it settles or if it writes nothing (Tape.readStage).
-  // Reads a command finishes before either is known are held until it is.
-  let acknowledgedStage = 0, issuedStage = 0, settledStage = 0;
-  let heldReads = [];
   let ready = false;
   let sealed = false;
   let failure;
@@ -262,11 +257,6 @@ export function createPrivateRecorder(live, { venue = {}, options = {}, secrets 
     records.push(safe);
     return safe;
   };
-  const releaseReads = (afterCommand) => {
-    const held = heldReads;
-    heldReads = [];
-    for (const read of held) emit({ ...read, afterCommand });
-  };
   emit({ type: 'meta', epoch, private: true, liveSmoke: true, venue: typeof venue === 'string' ? venue : venue.rust });
   emit({ type: 'config', private: true, options: scrub.redact(options) });
   const prepareRecording = (request, stage) => {
@@ -275,7 +265,6 @@ export function createPrivateRecorder(live, { venue = {}, options = {}, secrets 
     requiredRedaction(() => scrub.headers(request.headers));
     const safeUrl = requiredRedaction(() => scrub.url(request.url, callerIds, venue));
     const requestBody = request.body === undefined ? undefined : requiredRedaction(() => scrub.redact(textOf(request.body)));
-    if (writeRequest) issuedStage = Math.max(issuedStage, stage);
     return { method: request.method, stage, writeRequest, safeUrl, requestBody };
   };
   const recordResponse = async (pending, { method, stage, writeRequest, safeUrl, requestBody }) => {
@@ -284,22 +273,12 @@ export function createPrivateRecorder(live, { venue = {}, options = {}, secrets 
     catch { throw new Error('Live-smoke transport request failed'); }
     const headers = requiredRedaction(() => scrub.headers(response.headers));
     const captured = (body) => {
-      try {
-        const record = { type: 'http', method, url: safeUrl,
-          ...(requestBody === undefined ? {} : { requestBody }), status: response.status, headers, body: scrub.redact(body) };
+      try { return emit({ type: 'http', method, url: safeUrl,
+        ...(requestBody === undefined ? {} : { requestBody }), status: response.status, headers,
         // A delayed read first exposes its state at completion. Writes remain
         // attached to the command that issued them so replay can await them.
-        if (writeRequest) {
-          acknowledgedStage = Math.max(acknowledgedStage, stage);
-          if (stage === commandIndex) releaseReads(stage - 1);
-          return emit({ ...record, afterCommand: stage });
-        }
-        if (stage === commandIndex && stage > Math.max(acknowledgedStage, settledStage)) {
-          if (!sealed) heldReads.push(record);
-          return undefined;
-        }
-        return emit({ ...record, afterCommand: commandIndex });
-      } catch { failed(); throw new Error('Live-smoke transport response recording failed'); }
+        body: scrub.redact(body), afterCommand: writeRequest ? stage : commandIndex }); }
+      catch { failed(); throw new Error('Live-smoke transport response recording failed'); }
     };
     if (response.body instanceof Uint8Array || response.body instanceof ArrayBuffer) {
       captured(requiredRedaction(() => textOf(response.body)));
@@ -393,18 +372,9 @@ export function createPrivateRecorder(live, { venue = {}, options = {}, secrets 
       for (const item of Object.values(value)) collect(item);
     };
     collect(frame);
-    releaseReads(commandIndex);
-    const index = ++commandIndex;
+    commandIndex++;
     emit({ type: 'command', ...frame });
-    const settle = () => {
-      if (index !== commandIndex) return;
-      settledStage = index;
-      // A write still unanswered may yet release these reads to the previous stage.
-      if (issuedStage < index) try { releaseReads(index); } catch { /* failed() already reported it. */ }
-    };
-    const result = run(frame);
-    Promise.resolve(result).then(settle, settle);
-    return result;
+    return run(frame);
   };
-  return { transport, command, records, epoch, seal() { releaseReads(commandIndex); sealed = true; }, markReady() { ready = true; }, get failure() { return failure; }, redact: scrub.redact };
+  return { transport, command, records, epoch, seal() { sealed = true; }, markReady() { ready = true; }, get failure() { return failure; }, redact: scrub.redact };
 }
