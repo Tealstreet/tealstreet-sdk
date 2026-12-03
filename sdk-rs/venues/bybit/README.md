@@ -99,7 +99,9 @@ every variant it answers the command and moves no row. Amending an order's
 price, size or trigger, and clearing an attached `stopLoss`/`takeProfit` (an
 amend to `0`), both ask for an order census (a reconciliation snapshot on
 HyroTrader). The census goes out 250 ms after the last ack, past the replica lag
-a write can leave, so a burst of acks shares one. That census and the private
+a write can leave, and one confirming census follows 2 s after it, for a replica
+that lagged past the first: frames never remove a cleared leg. A burst of acks
+shares both, so it costs two reads. That census and the private
 order frames are the only things that move order rows or their legs, under the
 existing census ordering: the fresh-row merge and the engine's per-symbol refusal
 keep anything written after the census went out. Frames keep master's rule: they add or

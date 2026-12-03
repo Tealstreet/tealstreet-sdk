@@ -313,6 +313,9 @@ pub struct AccountState {
     partial_stop_refresh: Option<TimerId>,
     /// The order census an amend ack owes, once a replica has caught up (TEAL-226).
     amend_census: Option<TimerId>,
+    /// The one confirming census after an amend burst, for a replica that lagged
+    /// past the first (TEAL-226).
+    amend_confirm: Option<TimerId>,
     position_version: u32,
     /// When each symbol's latest position frame landed.
     position_frames_at: HashMap<String, f64>,
@@ -1285,14 +1288,22 @@ impl BybitLinear {
         self.account.partial_stop_refresh = Some(cx.set_timer(250.0));
     }
 
-    /// The order census an amend ack asks for. Its row moves only through that census
-    /// or a frame, so the census waits out the replica lag a write can leave, and a
-    /// burst of acks shares one (TEAL-226).
+    /// The order censuses an amend ack asks for. Its row moves only through a census
+    /// or a frame, so the first waits out the replica lag a write can leave, and a
+    /// confirming one at 2 s catches a replica that lagged past it (frames never remove
+    /// a cleared leg). A burst of acks shares both: two reads (TEAL-226).
     pub(crate) fn schedule_amend_census(&mut self, cx: &mut Cx<'_, Pending>) {
-        if let Some(timer) = self.account.amend_census.take() {
+        for timer in [
+            self.account.amend_census.take(),
+            self.account.amend_confirm.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             cx.clear_timer(timer);
         }
         self.account.amend_census = Some(cx.set_timer(250.0));
+        self.account.amend_confirm = Some(cx.set_timer(2_000.0));
     }
 
     /// A fresh order read after the venue changed orders no row of ours names.
@@ -2178,6 +2189,11 @@ impl BybitLinear {
         }
         if self.account.amend_census == Some(timer) {
             self.account.amend_census = None;
+            self.refresh_order_source(cx);
+            return;
+        }
+        if self.account.amend_confirm == Some(timer) {
+            self.account.amend_confirm = None;
             self.refresh_order_source(cx);
             return;
         }

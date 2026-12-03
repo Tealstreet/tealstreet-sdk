@@ -8548,35 +8548,74 @@ fn the_census_an_amend_asks_for_lands_the_row_and_its_legs() {
 }
 
 #[test]
-fn an_amend_burst_coalesces_into_one_census() {
+fn an_amend_burst_costs_at_most_two_censuses() {
     let mut h = ready_with_o1(Variant::Linear, "");
     let census = |h: &Harness| h.requests.iter().filter(|r| r.url.contains(CENSUS)).count();
-    // The 200 ms write pacing spaces the acks; each pushes the one census past it,
-    // so it waits 250 ms after the last however long the burst runs.
+    let answer = |h: &mut Harness, price: &str| {
+        let row = resting_o1(price, "");
+        h.respond(
+            CENSUS,
+            200,
+            &format!(r#"{{"retCode":0,"result":{{"list":[{row}],"nextPageCursor":""}}}}"#),
+        );
+        while h.has_request("settleCoin=USDC") {
+            h.respond(
+                "settleCoin=USDC",
+                200,
+                r#"{"retCode":0,"result":{"list":[],"nextPageCursor":""}}"#,
+            );
+        }
+    };
+    // The 200 ms write pacing spaces the acks; each pushes both censuses past it.
     let start = h.now;
     for (command, price) in (10..15).zip([101.0, 102.0, 103.0, 104.0, 105.0]) {
         amend_o1(&mut h, command, price);
         assert_eq!(census(&h), 0, "{command}: {:?}", h.paths());
     }
     assert!(h.now - start >= 250.0, "the burst outlasts one delay");
+    let last = h.now;
     h.advance(250.0);
     assert_eq!(census(&h), 1, "{:?}", h.paths());
-    let row = resting_o1("105", "");
-    h.respond(
-        CENSUS,
-        200,
-        &format!(r#"{{"retCode":0,"result":{{"list":[{row}],"nextPageCursor":""}}}}"#),
-    );
-    while h.has_request("settleCoin=USDC") {
-        h.respond(
-            "settleCoin=USDC",
+    answer(&mut h, "105");
+    h.advance(last + 2_000.0 - h.now - 1.0);
+    assert_eq!(census(&h), 0, "{:?}", h.paths());
+    h.advance(1.0);
+    assert_eq!(census(&h), 1, "the confirming census: {:?}", h.paths());
+    answer(&mut h, "105");
+    h.advance(10_000.0);
+    assert_eq!(census(&h), 0, "no third read: {:?}", h.paths());
+    assert_eq!(h.engine.store().order("o1").unwrap().price, 105.0);
+}
+
+#[test]
+fn the_confirming_census_removes_a_cleared_stop_a_lagging_one_still_showed() {
+    let stop = r#","stopLoss":"90","slTriggerBy":"MarkPrice""#;
+    for variant in [Variant::Linear, Variant::Demo] {
+        let mut h = ready_with_o1(variant, stop);
+        h.command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["o1__stop_loss".into()],
+        });
+        let request = h.take("/v5/order/amend");
+        h.reply(
+            request.id,
             200,
-            r#"{"retCode":0,"result":{"list":[],"nextPageCursor":""}}"#,
+            r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"o1","orderLinkId":""}}"#,
+        );
+        // The first census reads a replica that has not applied the clear.
+        answer_order_census(&mut h, &resting_o1("100", stop));
+        assert!(
+            h.engine.store().order("o1__stop_loss").is_some(),
+            "{variant:?}"
+        );
+        h.advance(1_750.0);
+        assert!(h.has_request(CENSUS), "{variant:?}: {:?}", h.paths());
+        answer_order_census(&mut h, &resting_o1("100", r#","stopLoss":"""#));
+        assert!(
+            h.engine.store().order("o1__stop_loss").is_none(),
+            "{variant:?}"
         );
     }
-    h.advance(1_000.0);
-    assert_eq!(census(&h), 0, "no follow-up census: {:?}", h.paths());
-    assert_eq!(h.engine.store().order("o1").unwrap().price, 105.0);
 }
 
 #[test]
