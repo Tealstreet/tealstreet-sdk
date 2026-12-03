@@ -5475,3 +5475,29 @@ fn a_flat_snapshot_after_its_wallet_drops_the_closed_rows_pnl_from_the_base() {
     );
     assert_balance(&h, (1010.5, 0.0, 0.0, 1010.5));
 }
+
+#[test]
+fn a_wallet_reply_keeps_its_own_send_time_when_a_follow_up_read_goes_out() {
+    let mut h = ready();
+    h.advance(POLL_MS);
+    let wallet = h.take("/v5/account/wallet-balance");
+    respond_positions(&mut h, POSITIONS);
+    // Topics go live 2 s later: a fresh positions read, and a wallet follow-up owed.
+    h.now += 2_000.0;
+    h.message(
+        "/v5/private",
+        r#"{"success":true,"ret_msg":"","op":"subscribe","conn_id":"c"}"#,
+    );
+    // The wallet read sent at the tick (BTC at 96000) lands and sends its follow-up.
+    h.now += 500.0;
+    h.reply(wallet.id, 200, WALLET);
+    // The later positions read values BTC at 97000: not the wallet's base.
+    h.now += 100.0;
+    respond_positions(
+        &mut h,
+        &POSITIONS
+            .replace(r#""markPrice":"96000""#, r#""markPrice":"97000""#)
+            .replace(r#""unrealisedPnl":"10""#, r#""unrealisedPnl":"20""#),
+    );
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+}

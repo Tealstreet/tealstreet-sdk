@@ -3450,6 +3450,8 @@ impl BybitLinear {
                     return;
                 }
                 self.account.wallet_in_flight = false;
+                // A follow-up read below re-dates the in-flight send; this reply keeps its own.
+                let sent_at = self.wallet_read_sent_at;
                 // Stale account info can call a migrated account classic; TS retries UNIFIED once.
                 let retired = self.account.classic
                     && outcome
@@ -3502,7 +3504,6 @@ impl BybitLinear {
                             self.finish_hyro_snapshot(cx);
                         } else {
                             self.account.wallet = Some(wallet);
-                            let sent_at = self.wallet_read_sent_at;
                             self.mark_wallet(cx, Some(sent_at));
                             self.account.coins = Some(coins);
                             self.commit_balance(cx);
