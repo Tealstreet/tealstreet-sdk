@@ -875,3 +875,54 @@ fn a_venue_time_far_ahead_of_the_clock_never_freezes_the_row() {
     frame(&mut e, private, &order("39000", "4", "0", 2_000, ""), 7.0);
     assert_eq!(row(&e, "123").price, 39000.0);
 }
+
+/// The `91` algo after its stop leg went: a one-leg `conditional`.
+fn tp_only(tp: &str, sz: &str, updated: u64) -> String {
+    format!(
+        r#"{{"instId":"BTC-USDT-SWAP","algoId":"91","ordType":"conditional","state":"live","side":"sell","sz":"{sz}","slTriggerPx":"","slOrdPx":"","slTriggerPxType":"last","tpTriggerPx":"{tp}","tpOrdPx":"-1","tpTriggerPxType":"last","reduceOnly":"true","uTime":"{updated}"}}"#
+    )
+}
+
+fn census_requested(out: &[Action]) -> bool {
+    out.iter()
+        .any(|a| matches!(a, Action::Http(r) if r.url.contains("orders-pending")))
+}
+
+#[test]
+fn a_frame_at_the_stored_time_lacking_a_stored_leg_keeps_it_and_asks_for_a_census() {
+    let (mut e, _, business) = live();
+    frame(&mut e, business, &oco("42000", "2", 1_000), 5.0);
+    e.handle(
+        6.0,
+        Event::WsMessage {
+            socket: business,
+            text: &format!(
+                r#"{{"arg":{{"channel":"orders-algo"}},"data":[{}]}}"#,
+                tp_only("42000", "2", 1_000)
+            ),
+        },
+    );
+    let out = prepared(&mut e, 6.0);
+    assert!(e.store().order("91_sl").is_some());
+    assert!(census_requested(&out), "{out:?}");
+}
+
+#[test]
+fn a_read_at_the_stored_time_lacking_a_stored_leg_asks_for_a_census() {
+    let (mut e, _, business) = live();
+    frame(&mut e, business, &oco("42000", "2", 1_000), 5.0);
+    let write = amend(&mut e, "91_tp", Some(42500.0), None, 6.0);
+    let out = answer_with(&mut e, &write, 200, &algo_ack("91"), 6.5);
+    let read = read_request(&out).expect("a read-back");
+    // The stream shows the edit first, then the read at its own time lacks the stop.
+    frame(&mut e, business, &oco("42500", "2", 2_000), 7.0);
+    let out = answer_with(
+        &mut e,
+        &read,
+        200,
+        &envelope(&tp_only("42500", "2", 2_000)),
+        7.5,
+    );
+    assert!(e.store().order("91_sl").is_some());
+    assert!(census_requested(&out), "{out:?}");
+}

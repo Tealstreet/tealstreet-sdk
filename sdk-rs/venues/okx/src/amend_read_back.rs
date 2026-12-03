@@ -51,13 +51,22 @@ pub(crate) fn venue_ms(raw: &str, now: f64) -> Option<u64> {
         .filter(|ms| *ms > 0 && (*ms as f64) <= now + MAX_VENUE_TIME_AHEAD_MS)
 }
 
-/// Whether `orders` differ in price or size from the stored rows.
+/// Whether `orders` differ in price or size from the stored rows, or the stored
+/// order holds a leg `orders` lacks: membership is compared both ways.
 pub(crate) fn conflicts(store: &safe_cex_engine::Store, orders: &[Order]) -> bool {
-    orders.iter().any(|order| {
-        store
-            .order(&order.id)
-            .is_none_or(|stored| !reads(stored, (order.price, order.amount)))
-    })
+    let native = crate::trading::native_id;
+    let Some(parent) = orders.first().map(|order| native(&order.id)) else {
+        return false;
+    };
+    let missing = store.orders().iter().any(|stored| {
+        native(&stored.id) == parent && !orders.iter().any(|order| order.id == stored.id)
+    });
+    missing
+        || orders.iter().any(|order| {
+            store
+                .order(&order.id)
+                .is_none_or(|stored| !reads(stored, (order.price, order.amount)))
+        })
 }
 
 impl ReadBack {
