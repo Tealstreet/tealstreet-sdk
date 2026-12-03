@@ -355,6 +355,10 @@ pub fn apply(
         });
         return Err(error);
     }
+    // A snapshot's STATUS cannot prove a table the same frame did not carry.
+    if snapshot && !applied.positions {
+        store.invalidate_positions();
+    }
     Ok(applied)
 }
 
@@ -1115,6 +1119,36 @@ pub(crate) mod tests {
         assert!(apply(&mut store, &mut IngestState::default(), &parsed, true).is_err());
         let loaded = store.loaded();
         assert!(!loaded.orders && !loaded.positions && !loaded.balance);
+    }
+
+    #[test]
+    fn a_snapshot_status_cannot_prove_a_positions_table_it_did_not_carry() {
+        let status = |snapshot: bool, store: &mut Store| {
+            let mut writer = FrameWriter::new(Vec::new(), 0.0);
+            writer.begin(section::STATUS);
+            writer.u32(
+                crate::wire::loaded_flag::POSITIONS | crate::wire::loaded_flag::POSITIONS_COMPLETE,
+            );
+            writer.u32(0);
+            writer.f64(0.0);
+            writer.end();
+            let frame = writer.finish();
+            apply(
+                store,
+                &mut IngestState::default(),
+                &parse(&frame).unwrap(),
+                snapshot,
+            )
+            .unwrap();
+        };
+        let mut store = Store::default();
+        status(true, &mut store);
+        assert!(store.loaded().positions && !store.positions_complete());
+        status(false, &mut store);
+        assert!(
+            store.positions_complete(),
+            "a delta STATUS carries source proof"
+        );
     }
 
     #[test]

@@ -3685,7 +3685,8 @@ export class RustEngineExchange extends BaseExchange {
     const amount = nativePositionSize(position, market);
     if (amount === null || !Number.isFinite(amount) || amount < 0) throw new Error('invalid close size');
     if (amount === 0) {
-      if (position.notional !== 0) throw new Error('invalid close size');
+      // Zero is flat only when neither published quantity says otherwise.
+      if (position.notional !== 0 || position.contracts !== 0) throw new Error('invalid close size');
       return undefined;
     }
     return {

@@ -213,6 +213,16 @@ it('positions loaded without a completeness bit cannot prove flat, and status re
   expect(store.loaded.positionsComplete).toBe(false);
 });
 
+it('a sequence gap revokes published completeness until a recovery snapshot', () => {
+  const store = new FrameStore();
+  store.ingest(frame(fixtures.ready), { snapshot: true, seq: 1 });
+  store.ingest(nativeFixture({ loaded: { ...store.loaded, positionsComplete: true } }), { seq: 2 });
+  expect(store.loaded.positionsComplete).toBe(true);
+  expect(() => store.ingest(frame(fixtures.empty), { seq: 4 })).toThrow('sequence gap');
+  expect(store.loaded.positionsComplete).toBe(false);
+  expect(store.loaded.positions).toBe(true);
+});
+
 it('keeps order and position update counters monotonic through snapshot recovery and reset', () => {
   const store = new FrameStore();
   store.ingest(frame(fixtures.ready), { snapshot: true });

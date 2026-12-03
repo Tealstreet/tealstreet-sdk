@@ -410,6 +410,8 @@ export class FrameStore {
     ) {
       this.needsSnapshot = true;
       this.invalidateMarketIdentity();
+      // Dropped deltas may have changed positions: absence is unproven until a snapshot.
+      if (this.loaded.positionsComplete) this.publish({ loaded: { ...this.loaded, positionsComplete: false } });
       throw new FrameApplyError('Frame sequence gap requires snapshot');
     }
     if (snapshot) {

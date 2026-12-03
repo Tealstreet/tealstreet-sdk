@@ -32,6 +32,15 @@ unqualified success from incomplete state; explicit `skipped` answers still
 name the unrepresented exposure. Native/browser close-all and all-symbol
 leverage paths require proof before interpreting missing rows as flat.
 
+A private spot-only account (Binance, Bybit, Coinbase portfolio, Hyperliquid,
+Kraken, KuCoin and BingX spot) holds no derivative positions, so its empty table
+is reconciled complete. A snapshot frame proves completeness only when it also
+carries a decoded POSITIONS section. A FrameStore sequence gap revokes published
+proof until a recovery snapshot. Bitget treats a census cut before a later
+position message like a held one: it neither proves absence nor answers a fresh
+read, and the next read does. Failed position reads on Coinbase, KuCoin, WOO,
+TxFlow and Bitrue revoke proof as the engine's fresh-read failures do.
+
 PR #4046's Live Activity reader is a separate open change at the time of this
 audit. Its reviewed fallback returns only `open` or `unavailable`; restoring
 `flat` must require this signal in the same engine read as the position rows.

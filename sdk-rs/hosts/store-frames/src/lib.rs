@@ -307,7 +307,12 @@ impl Emitter {
             _ => PositionSide::Short,
         };
         let mut rows = Vec::new();
-        for position in data.positions.iter().filter(|p| p.contracts != 0.0) {
+        // The store keeps a zero-contract row only while it still carries exposure.
+        for position in data
+            .positions
+            .iter()
+            .filter(|p| p.contracts != 0.0 || p.notional != 0.0)
+        {
             let mut p = position.clone();
             p.contracts = p.contracts.abs();
             let side = p.side;
@@ -391,8 +396,9 @@ impl Emitter {
                             PositionSide::Short
                         }) == side
                 }),
-                has_full_stop: full_stop || stop >= p.contracts,
-                has_full_tp: full_tp || tp >= p.contracts,
+                // Coverage needs an order: zero contracts alone are not covered.
+                has_full_stop: full_stop || (stop > 0.0 && stop >= p.contracts),
+                has_full_tp: full_tp || (tp > 0.0 && tp >= p.contracts),
                 is_fake_position: None,
                 chaser_size: None,
                 position: PositionView {
