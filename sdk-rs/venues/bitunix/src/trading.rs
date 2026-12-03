@@ -1147,10 +1147,21 @@ impl BitunixFutures {
         let selected: HashSet<_> = ids.iter().map(String::as_str).collect();
         let mut replacements = vec![];
         let mut kept_steps = vec![];
+        let mut lost = HashSet::new();
         for id in ids {
-            let o = cx.store.order(id).ok_or_else(|| {
-                format!("Bitunix order {id} not found; cancellation requires a reconciled order")
-            })?;
+            let Some(o) = cx.store.order(id) else {
+                let copy = routable_lost_order(cx.store, id)
+                    .ok_or_else(|| unreconciled_cancel(cx.store, id))?;
+                if seen.insert(copy.id.clone()) {
+                    lost.insert(copy.id.clone());
+                    if let Some((_, rows)) = regular.iter_mut().find(|(s, _)| s == &copy.symbol) {
+                        rows.push(copy.id.clone());
+                    } else {
+                        regular.push((copy.symbol.clone(), vec![copy.id.clone()]));
+                    }
+                }
+                continue;
+            };
             let n = self
                 .account
                 .native
@@ -1249,7 +1260,7 @@ impl BitunixFutures {
             }
         }
         for (symbol, ids) in regular {
-            let affected: Vec<_> = ids
+            let mut affected: Vec<_> = ids
                 .iter()
                 .flat_map(|id| {
                     cx.store
@@ -1266,6 +1277,7 @@ impl BitunixFutures {
                         .map(|o| o.id.clone())
                 })
                 .collect();
+            affected.extend(ids.iter().filter(|id| lost.contains(*id)).cloned());
             job.steps.push_back(Step {
                 path: CANCEL,
                 body: text(&Cancel {
@@ -2765,6 +2777,19 @@ impl BitunixFutures {
                 });
             }
         }
+        // Cancelled or absent at Bitunix: a dropped row's kept copy ends; a census relists it if live.
+        let ended: Vec<&str> = ids
+            .iter()
+            .zip(&raw_ids)
+            .filter(|(id, raw)| {
+                canceled.contains(id)
+                    || failures.iter().any(|f| {
+                        f.order_id == raw.as_str() && f.error_code.is_some_and(|c| c.0 == 20007)
+                    })
+            })
+            .map(|(id, _)| id.as_str())
+            .collect();
+        cx.store.forget_lost_orders(&ended);
         if let Some(report) = self
             .trading
             .live
@@ -3089,6 +3114,29 @@ fn local_mutation_policy() -> Policy {
         timeout_ms: CALL_MS,
         pacing: None,
         retry: RetryPolicy::Never,
+    }
+}
+/// A row a snapshot dropped may still rest (AGT-394, TEAL-289). Only a placed plain limit
+/// or market copy proves its route: its row id is its native id. A placement still creating
+/// has a placeholder id; a TP/SL leg needs metadata the copy lacks (AGT-71).
+fn routable_lost_order<'s>(store: &'s safe_cex_engine::Store, id: &str) -> Option<&'s Order> {
+    store.lost_order(id).filter(|o| {
+        matches!(o.kind, OrderType::Limit | OrderType::Market)
+            && o.status != OrderStatus::Creating
+            && o.parent_id.is_none()
+            && !o.id.contains("__")
+    })
+}
+/// Why a cancel of `id` with no row or routable kept copy is refused unsent.
+fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
+    if store.loaded().orders {
+        format!(
+            "Order {id} isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        )
+    } else {
+        format!(
+            "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
+        )
     }
 }
 fn affected_ids(cx: &Cx<'_, Pending>, n: &NativeOrder) -> Vec<String> {

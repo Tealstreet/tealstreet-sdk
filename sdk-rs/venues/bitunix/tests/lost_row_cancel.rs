@@ -238,6 +238,11 @@ fn a_dropped_open_limit_is_cancelled_on_its_own_symbol() {
 #[test]
 fn a_dropped_row_the_venue_no_longer_has_ends_its_copy() {
     let (mut listed, _) = ready();
+    // The control is a listed plain limit: attached legs would widen its cancel.
+    listed
+        .engine
+        .store_mut()
+        .remove_orders(&["one__tp", "one__sl"]);
     listed.cancel(7, "one");
     let request = listed.take_cancel();
     listed.reply(request.id, NOT_FOUND);
@@ -305,6 +310,23 @@ fn a_dropped_protection_leg_stays_refused_unsent() {
 
 /// Bitunix answers no symbol-routed cancel: the caller's symbol never routes a
 /// dropped row's cancel, and nothing is sent (TEAL-23).
+/// A placement still creating carries a placeholder id, never a native one: its copy
+/// is not sent.
+#[test]
+fn a_dropped_placement_still_creating_is_refused_unsent() {
+    let (mut h, _) = ready();
+    let id = "creating:5:0";
+    let mut creating = h.engine.store().order("one").unwrap().clone();
+    creating.id = id.into();
+    creating.status = safe_cex_engine::model::OrderStatus::Creating;
+    h.engine.store_mut().upsert_order(creating);
+    h.engine.store_mut().set_orders(vec![]);
+    assert!(h.engine.store().lost_order(id).is_some());
+    h.cancel(9, id);
+    assert!(h.writes().is_empty(), "{:?}", h.writes());
+    assert_eq!(h.failure(9).outcome, Some(Outcome::NotSent));
+}
+
 #[test]
 fn a_named_cancel_of_a_dropped_row_is_never_routed_by_the_name() {
     let mut h = dropped();
