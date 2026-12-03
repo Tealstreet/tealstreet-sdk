@@ -1192,3 +1192,30 @@ fn legs_with_no_order_id_whose_open_orders_read_fails_are_named() {
         );
     }
 }
+
+/// Codex FINDINGS on ab4e6c3c: a leg BingX just reported open whose cancel then
+/// answers "order not exist" is not proven gone, so it is named, never settled.
+#[test]
+fn a_leg_read_open_whose_cancel_finds_no_order_is_named() {
+    for reply in [
+        r#"{"code":80016,"msg":"order does not exist"}"#,
+        r#"{"code":109421,"msg":"order not exist"}"#,
+    ] {
+        let mut p = Placed::new('s');
+        p.cancel(&[ENTRY]);
+        p.reply(&order_reply(
+            &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
+        ));
+        p.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
+        assert_eq!(p.h.requests[0].method, safe_cex_engine::Method::Delete);
+        p.reply(reply);
+        assert!(p.h.requests.is_empty(), "{reply}");
+        let message = failure(&p.h);
+        assert!(
+            message.contains(&format!(
+                "stop-loss 701 of cancelled entry {ENTRY} may still be open"
+            )),
+            "{reply}: {message}"
+        );
+    }
+}

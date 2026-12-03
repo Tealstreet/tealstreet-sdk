@@ -825,7 +825,8 @@ impl Cascade {
                             call: Call::Cancel {
                                 ids: vec![id],
                                 symbol: entry.symbol.clone(),
-                                absent_ok: true,
+                                // Just read open, so "order not exist" proves nothing.
+                                absent_ok: false,
                                 link: Some(link),
                             },
                             role: None,
