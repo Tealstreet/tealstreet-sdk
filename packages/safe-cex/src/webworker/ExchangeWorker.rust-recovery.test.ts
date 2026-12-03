@@ -548,6 +548,7 @@ describe('Rust worker engine ownership', () => {
       balance: false,
       orders: false,
       positions: false,
+      positionsComplete: false,
     });
     expect(messages.slice(boundary).some((message) => message.op === 'store')).toBe(false);
     expect(messages.some((m) => m.op === 'warning' && m.data[0].includes('Market data needs to reconnect. Reload the account.'))).toBe(true);

@@ -256,6 +256,7 @@ it.each([SECTION.MARKETS, SECTION.ORDERS, SECTION.POSITIONS, SECTION.BALANCE])(
       balance: false,
       orders: false,
       positions: false,
+      positionsComplete: false,
       tickers: false,
     });
     expect(started).toBe(false);
