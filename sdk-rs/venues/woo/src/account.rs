@@ -171,6 +171,8 @@ pub struct AlgoMeta {
     pub positional: bool,
     /// A trailing stop's last reported high-water mark: its edits measure from it (TEAL-249).
     pub extreme: Option<f64>,
+    /// The private connection epoch the mark was reported in.
+    pub extreme_epoch: u64,
 }
 struct OrdersJoin {
     token: OrderSnapshotToken,
@@ -499,7 +501,12 @@ impl Woo {
         self.account.algos.get(id).is_some_and(|m| m.positional)
     }
     pub(crate) fn account_trailing_extreme(&self, id: &str) -> Option<f64> {
-        self.account.algos.get(id).and_then(|m| m.extreme)
+        let c = &self.account.connection;
+        self.account
+            .algos
+            .get(id)
+            .filter(|m| c.open && m.extreme_epoch == c.epoch)
+            .and_then(|m| m.extreme)
     }
     pub(crate) fn account_upsert(&mut self, cx: &mut Cx<'_, Pending>, mut row: Order) {
         if let Some(old) = cx.store.order(&row.id) {
@@ -763,6 +770,7 @@ impl Woo {
         }
         let c = &mut self.account.connection;
         c.open = true;
+        c.epoch += 1;
         c.ping_at = cx.now;
         if let Some(identity) = &self.options.credentials {
             cx.send_signed(
@@ -803,6 +811,7 @@ impl Woo {
         let c = &mut self.account.connection;
         c.socket = None;
         c.open = false;
+        c.epoch += 1;
         true
     }
     fn account_classification(
@@ -823,10 +832,9 @@ impl Woo {
     ) -> AlgoMeta {
         AlgoMeta {
             positional: self.account_classification(id, row, parent),
-            extreme: row
-                .extreme_price
-                .filter(|v| v.is_finite() && *v > 0.0)
-                .or_else(|| self.account_trailing_extreme(id)),
+            // A row without a mark clears it: an older one is no proof WOO still uses it.
+            extreme: row.extreme_price.filter(|v| v.is_finite() && *v > 0.0),
+            extreme_epoch: self.account.connection.epoch,
         }
     }
     fn account_map_order(

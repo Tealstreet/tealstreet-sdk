@@ -22,6 +22,8 @@ enum Accepted {
     /// Reporting only: an entry's positional TP/SL carries its part in the split (AGT-214).
     Algo(Option<LegRole>),
     Ids(Vec<String>),
+    /// A trailing stop's in-place edit: only WOO's `EDIT_SENT` proves it (TEAL-249).
+    TrailingEdit(String),
     Canceled(String),
     CancelAll,
     Leverage {
@@ -880,12 +882,17 @@ impl Woo {
                 order.parent_id.as_deref().unwrap_or(id)
             )
         };
+        let accepted = if order.kind == OrderType::TrailingStopLoss {
+            Accepted::TrailingEdit(id.into())
+        } else {
+            Accepted::Ids(vec![id.into()])
+        };
         Ok(VecDeque::from([write(
             Method::Put,
             path,
             vec![],
             Some(json(&body)?),
-            Accepted::Ids(vec![id.into()]),
+            accepted,
         )]))
     }
     fn plan_cancel(
@@ -1739,6 +1746,19 @@ impl Woo {
                                 .extend(rows.rows.into_iter().map(|r| r.order_id));
                         }
                         Accepted::CancelAll | Accepted::Canceled(_) => (),
+                        Accepted::TrailingEdit(id) => {
+                            #[derive(Deserialize)]
+                            struct Edit {
+                                status: Option<String>,
+                            }
+                            let edit: Option<Edit> = envelope
+                                .data
+                                .and_then(|data| serde_json::from_str(data.get()).ok());
+                            if edit.and_then(|e| e.status).as_deref() != Some("EDIT_SENT") {
+                                return Err("WOO didn't confirm the trailing stop edit".into());
+                            }
+                            self.trading.active.as_mut().unwrap().ids.push(id.clone());
+                        }
                         Accepted::Ids(ids) => self
                             .trading
                             .active

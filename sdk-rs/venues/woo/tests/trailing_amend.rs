@@ -243,3 +243,47 @@ fn a_trailing_edit_without_a_closing_position_is_refused_before_sending() {
     assert!(writes(&a).is_empty());
     assert_eq!(outcome(&a).unwrap_err().outcome, Some(Outcome::NotSent));
 }
+
+#[test]
+fn a_mark_reported_before_the_stream_dropped_is_refused_before_sending() {
+    let (mut e, socket) = loaded();
+    e.handle(50.0, Event::WsClosed { socket, code: 1006 });
+    e.drain_actions().for_each(drop);
+    let a = amend(&mut e, 100.0, Some(59200.0), None);
+    assert!(writes(&a).is_empty(), "no edit from an unproven mark");
+    assert_eq!(outcome(&a).unwrap_err().outcome, Some(Outcome::NotSent));
+}
+
+#[test]
+fn a_report_without_a_mark_clears_the_old_one() {
+    let (mut e, socket) = loaded();
+    ws(
+        &mut e,
+        socket,
+        50.0,
+        r#"{"topic":"algoexecutionreportv2","data":{"symbol":"PERP_BTC_USDT","algoOrderId":500,"algoType":"TRAILING_STOP","algoStatus":"REPLACED","side":"SELL","quantity":0.02,"callbackValue":1000}}"#,
+    );
+    e.drain_actions().for_each(drop);
+    let a = amend(&mut e, 100.0, Some(59200.0), None);
+    assert!(writes(&a).is_empty(), "no edit from a carried-over mark");
+    assert_eq!(outcome(&a).unwrap_err().outcome, Some(Outcome::NotSent));
+}
+
+#[test]
+fn an_edit_answer_without_edit_sent_is_unknown_and_never_resent() {
+    for body in [
+        r#"{"success":true}"#,
+        r#"{"success":true,"data":{}}"#,
+        r#"{"success":true,"data":{"status":"PENDING"}}"#,
+    ] {
+        let (mut e, _) = loaded();
+        let a = amend(&mut e, 100.0, Some(59200.0), None);
+        let a = reply(&mut e, writes(&a)[0], 110.0, 200, body);
+        assert_eq!(
+            outcome(&a).unwrap_err().outcome,
+            Some(Outcome::Unknown),
+            "{body}"
+        );
+        assert!(writes(&a).is_empty(), "nothing is resent: {body}");
+    }
+}

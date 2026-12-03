@@ -119,12 +119,15 @@ position without its stop. The body carries `callbackValue` (on a price move) an
 a second. The high-water mark (`extremePrice`) survives the edit, so the new callback
 is measured from it, `extreme - price` for a sell, rather than from last as a fresh
 placement is: measured from last, widening a stop after a pullback could put it
-past the market. The mark comes from the latest order row (`AlgoMeta::extreme`);
-without one, or with a price on the wrong side of it, the edit is refused `NotSent`.
+past the market. The mark comes from the latest order row (`AlgoMeta::extreme`)
+and is trusted only within the private connection that reported it: a close or
+reopen voids it, and a row without a mark clears it. With no current mark, or a
+price on the wrong side of it, the edit is refused `NotSent`.
 Every refusal answered 400 synchronously and left the stop working unchanged: a
 value out of range or off the tick (`-1000`, `errorCode` 317065/317074, classified
 `Rejected` only in that exact shape) and switching between value and rate (`-1005`).
-Any other unclear answer stays Unknown and the edit is never resent.
+Only `EDIT_SENT` proves the edit: a bare success or any other status, like any other
+unclear answer, stays Unknown and the edit is never resent.
 
 ## Unknown-outcome telemetry
 
