@@ -3072,3 +3072,16 @@ gives ceil((18626379 + 10 KiB) / 1 KiB) KiB = 18636800.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18626379 | 18588672 | 18636800 |
+
+## 2026-12-03 — #4068 raises the Bitget, Bybit and combined caps at 0bb2a730
+
+After merging master `7c304680` (#4070 and #4078), #4068 head `0bb2a730` measures the Bitget
+family at 3031130 (`wasm family (bitget)` job 144534998387; bitgetusdc shares the module),
+the Bybit family at 2820330 (job 144534998525), and `replay combined consumers` at 18649335
+(job 144534996863). Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitget | 3031130 | 3024896 | 3042304 |
+| bybit | 2820330 | 2818048 | 2831360 |
+| combined | 18649335 | 18636800 | 18660352 |
