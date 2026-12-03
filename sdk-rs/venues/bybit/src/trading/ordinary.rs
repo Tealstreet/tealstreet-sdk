@@ -2546,7 +2546,15 @@ impl BybitLinear {
                             !targets.contains(echo) && own_target.as_ref() != Some(echo)
                         })
                 }
-                verdict => verdict.is_refusal() && (rows || !evidence.is_empty()),
+                // A clean native refusal may echo its own target; any other ID is malformed above.
+                verdict => {
+                    verdict.is_refusal()
+                        && (rows
+                            || evidence.iter().any(|echo| {
+                                !matches!(planned.call, Call::NativePartialStop { .. })
+                                    || own_target.as_ref() != Some(echo)
+                            }))
+                }
             };
         let Some((verdict, grant, error)) = Self::record_failure(
             cx,

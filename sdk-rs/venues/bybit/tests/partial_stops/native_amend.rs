@@ -389,3 +389,42 @@ fn native_partial_stop_rechecks_reference_before_physical_release() {
     assert_guard_refused(&h, "last price 94");
     assert!(!h.has_request("/v5/order/amend"));
 }
+
+#[test]
+fn native_partial_unsupported_refusal_echoing_its_own_order_uses_the_protected_fallback() {
+    let (mut h, profile) = native_drag();
+    let request = h.take("/v5/order/amend");
+    h.reply(
+        request.id,
+        200,
+        r#"{"retCode":110060,"retMsg":"unsupported","result":{"orderId":"partial","orderLinkId":""},"retExtInfo":{}}"#,
+    );
+    h.advance(250.);
+    assert!(
+        h.has_request(profile.cancel_path()),
+        "done={:?}, unknown={:?}",
+        h.done,
+        h.unknown
+    );
+    accept_cancel(&mut h, profile);
+    let replacement = h.take("/v5/position/trading-stop");
+    assert!(body(&replacement).contains(r#""stopLoss":"95""#));
+    h.reply(replacement.id, 200, OK);
+    assert!(matches!(h.result(91), Some(Ok(_))), "{:?}", h.done);
+}
+
+#[test]
+fn native_partial_unsupported_refusal_echoing_a_foreign_order_never_falls_back() {
+    let (mut h, profile) = native_drag();
+    let request = h.take("/v5/order/amend");
+    h.reply(
+        request.id,
+        200,
+        r#"{"retCode":110060,"retMsg":"unsupported","result":{"orderId":"other","orderLinkId":""},"retExtInfo":{}}"#,
+    );
+    h.advance(1_000.);
+    assert!(h.unknown.contains(&91), "{:?}", h.done);
+    assert!(!h.has_request(profile.cancel_path()));
+    assert!(!h.has_request("/v5/position/trading-stop"));
+    assert_eq!(h.engine.store().order("partial").unwrap().price, 90.);
+}

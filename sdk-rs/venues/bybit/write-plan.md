@@ -57,7 +57,8 @@ The ack retains the existing row and requests the normal amend census; it never
 cancels or synthesizes a replacement. Price/input refusals, gone orders, auth
 errors and uncertain replies end the edit without cancellation. Only a definite,
 uncontradicted `110060` unsupported-TP/SL-modification reply enables the guarded
-cancel/replace fallback. Its cancellation repeats the original order, position
+cancel/replace fallback. Echoing only its own `orderId` does not contradict it;
+any other ID or field does. Its cancellation repeats the original order, position
 and reference checks at release. Limit stops, inverse, HyroTrader, quantity changes
 and conversion between SL and TP retain their existing replacement semantics.
 Trigger-only native amendments would leave a Limit stop's execution price unchanged,
