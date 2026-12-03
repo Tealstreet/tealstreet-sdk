@@ -707,7 +707,9 @@ fn a_rowless_id_another_caller_names_is_refused_unsent() {
         })
         .expect("a refusal");
     assert!(
-        error.message.contains("Order 101 isn’t among your open orders"),
+        error
+            .message
+            .contains("Order 101 isn’t among your open orders"),
         "{}",
         error.message
     );
