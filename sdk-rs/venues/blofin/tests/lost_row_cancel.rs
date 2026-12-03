@@ -1,0 +1,351 @@
+//! A cancel of an order whose row a snapshot dropped while it was open still reaches
+//! BloFin, by the row's kept copy and the native route the copy itself proves
+//! (AGT-394, TEAL-289). A rowless id with no routable copy is refused unsent and never
+//! guessed onto a symbol or route (TEAL-23).
+mod support;
+use safe_cex_engine::model::CancelOrderRef;
+use safe_cex_engine::{Action, Command, Event, Method, Notice, Outcome, VenueError};
+use support::*;
+
+const EMPTY: &str = r#"{"code":"0","data":[]}"#;
+const LIMIT: &str = r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"60000","state":"live"}]}"#;
+const TRIGGER: &str = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","algoId":"81","orderType":"trigger","side":"buy","size":"3","triggerPrice":"61000","orderPrice":"60900","triggerPriceType":"mark","marginMode":"cross","positionSide":"net","state":"live"}]}"#;
+const TAKE_PROFIT: &str = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"92","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","state":"live"}]}"#;
+const BOTH_LEGS: &str = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1","state":"live"}]}"#;
+const ATTACHED: &str = r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"13","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"59000","state":"live","tpTriggerPrice":"65000"}]}"#;
+const NOT_EXISTS: &str = r#"{"code":"1","data":[{"orderId":"12","code":"1000","msg":"Cancel failed as the order has been filled, triggered, canceled or does not exist"}]}"#;
+
+fn cancel(h: &mut Harness, command: u32, ids: &[&str]) {
+    h.handle(
+        h.now.max(1.0) + 1.0,
+        Event::Command(Command::CancelOrders {
+            command,
+            ids: ids.iter().map(|id| (*id).to_owned()).collect(),
+        }),
+    );
+    h.collect();
+}
+
+fn failure(h: &Harness, command: u32) -> &VenueError {
+    h.actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandFailed { command: id, error }) if *id == command => {
+                Some(error)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("command {command} failed: {:?}", h.actions))
+}
+
+/// The command's own answer: `Ok(result)` when done, `Err(message)` when failed.
+fn answer(h: &Harness, command: u32) -> Result<String, String> {
+    h.actions
+        .iter()
+        .rev()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandDone {
+                command: id,
+                result,
+            }) if *id == command => Some(Ok(result.to_string())),
+            Action::Notice(Notice::CommandFailed { command: id, error }) if *id == command => {
+                Some(Err(error.message.clone()))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("command {command} unanswered: {:?}", h.actions))
+}
+
+fn cancels(h: &Harness) -> usize {
+    h.requests
+        .iter()
+        .filter(|(method, url)| *method == Method::Post && url.contains("/trade/cancel-"))
+        .count()
+}
+
+fn body(request: &safe_cex_engine::HttpRequest) -> serde_json::Value {
+    serde_json::from_str(request.body.as_deref().unwrap()).unwrap()
+}
+
+/// A loaded account showing `rows` from the private stream.
+fn listed(rows: &[&str]) -> Harness {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    for row in rows {
+        h.ws(row);
+    }
+    h
+}
+
+/// A census whose every family answers empty drops the listed rows and their sources.
+fn census_without_them(h: &mut Harness) {
+    h.handle(10_000.0, Event::TimerFired { timer: h.tick });
+    h.collect();
+    for path in [
+        "orders-pending",
+        "orders-tpsl-pending",
+        "orders-algo-pending",
+    ] {
+        h.reply(path, EMPTY);
+    }
+}
+
+/// `rows` listed, then dropped by a census while they still rest.
+fn dropped(rows: &[&str], ids: &[&str]) -> Harness {
+    drop_listed(listed(rows), ids)
+}
+
+fn drop_listed(mut h: Harness, ids: &[&str]) -> Harness {
+    for id in ids {
+        assert!(h.e.store().order(id).is_some(), "{id} listed");
+    }
+    census_without_them(&mut h);
+    for id in ids {
+        assert!(h.e.store().order(id).is_none(), "{id} dropped");
+        assert!(h.e.store().lost_order(id).is_some(), "{id} kept");
+    }
+    h.pending.clear();
+    h.requests.clear();
+    h.actions.clear();
+    h
+}
+
+#[test]
+fn a_dropped_open_limit_is_cancelled_on_its_own_symbol() {
+    let mut h = dropped(&[LIMIT], &["12"]);
+    cancel(&mut h, 7, &["12"]);
+    let request = h.take("cancel-batch-orders");
+    let payload = body(&request);
+    assert_eq!(payload[0]["orderId"], "12", "{payload}");
+    assert_eq!(payload[0]["instId"], "BTC-USDT", "{payload}");
+    h.respond(
+        request,
+        r#"{"code":"0","data":[{"orderId":"12","code":"0"}]}"#,
+    );
+    assert!(answer(&h, 7).is_ok(), "{:?}", answer(&h, 7));
+    assert!(h.e.store().lost_order("12").is_none());
+}
+
+/// A trigger's copy is a Conditional whose id is its algoId: it goes to cancel-algo.
+#[test]
+fn a_dropped_trigger_is_cancelled_by_its_algo_route() {
+    let mut h = dropped(&[TRIGGER], &["81"]);
+    cancel(&mut h, 7, &["81"]);
+    let request = h.take("cancel-algo");
+    let payload = body(&request);
+    assert_eq!(payload["algoId"], "81", "{payload}");
+    assert_eq!(payload["instId"], "BTC-USDT", "{payload}");
+    h.respond(
+        request,
+        r#"{"code":"0","data":[{"algoId":"81","code":"0"}]}"#,
+    );
+    assert!(answer(&h, 7).is_ok(), "{:?}", answer(&h, 7));
+    assert!(h.e.store().lost_order("81").is_none());
+}
+
+/// A standalone tpsl order's leg copy goes to cancel-tpsl by its own tpslId.
+#[test]
+fn a_dropped_take_profit_is_cancelled_by_its_tpsl_route() {
+    let mut h = dropped(&[TAKE_PROFIT], &["92__take_profit"]);
+    cancel(&mut h, 7, &["92__take_profit"]);
+    let request = h.take("cancel-tpsl");
+    let payload = body(&request);
+    assert_eq!(payload[0]["tpslId"], "92", "{payload}");
+    assert_eq!(payload[0]["instId"], "BTC-USDT", "{payload}");
+    h.respond(
+        request,
+        r#"{"code":"0","data":[{"tpslId":"92","code":"0"}]}"#,
+    );
+    assert!(answer(&h, 7).is_ok(), "{:?}", answer(&h, 7));
+    assert!(h.e.store().lost_order("92__take_profit").is_none());
+}
+
+/// One tpsl id carries both legs: cancelling it for one leg's copy would also end
+/// the other, so both copies are cancelled together or neither is sent.
+#[test]
+fn one_leg_of_a_dropped_two_leg_tpsl_is_not_cancelled_alone() {
+    let mut h = dropped(&[BOTH_LEGS], &["91__take_profit", "91__stop_loss"]);
+    cancel(&mut h, 7, &["91__take_profit"]);
+    assert_eq!(cancels(&h), 0, "{:?}", h.requests);
+    assert!(h.pending.iter().all(|r| r.method == Method::Get));
+    assert_eq!(failure(&h, 7).outcome, Some(Outcome::NotSent));
+    assert!(h.e.store().lost_order("91__stop_loss").is_some());
+
+    cancel(&mut h, 8, &["91__take_profit", "91__stop_loss"]);
+    let request = h.take("cancel-tpsl");
+    let payload = body(&request);
+    assert_eq!(payload[0]["tpslId"], "91", "{payload}");
+    assert_eq!(payload.as_array().map(Vec::len), Some(1), "{payload}");
+}
+
+/// A leg attached inline to its entry has no native target of its own: its cancel
+/// is the entry's, which the copy cannot prove still carries it.
+#[test]
+fn a_dropped_inline_leg_is_refused_unsent() {
+    // Only a census reads an entry's attached legs into rows of their own.
+    let mut h = Harness::new();
+    h.open_private();
+    h.modes();
+    h.reply("account/positions", EMPTY);
+    h.reply("balances", r#"{"code":"0","data":[]}"#);
+    h.reply("orders-pending", ATTACHED);
+    for path in [
+        "orders-pending",
+        "orders-tpsl-pending",
+        "orders-algo-pending",
+    ] {
+        h.reply(path, EMPTY);
+    }
+    let mut h = drop_listed(h, &["13", "13__take_profit"]);
+    cancel(&mut h, 7, &["13__take_profit"]);
+    assert_eq!(cancels(&h), 0, "{:?}", h.requests);
+    let error = failure(&h, 7);
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert!(
+        error.message.contains("isn’t among your open orders"),
+        "{}",
+        error.message
+    );
+    assert!(h.e.store().lost_order("13").is_some());
+}
+
+/// BloFin's "does not exist" proves the order already ended: the copy goes and the
+/// cancel answers exactly as a listed row's does.
+#[test]
+fn a_dropped_row_the_venue_no_longer_has_ends_its_copy() {
+    let mut row = listed(&[LIMIT]);
+    row.actions.clear();
+    cancel(&mut row, 7, &["12"]);
+    row.reply("cancel-batch-orders", NOT_EXISTS);
+    let listed_answer = answer(&row, 7);
+
+    let mut h = dropped(&[LIMIT], &["12"]);
+    cancel(&mut h, 7, &["12"]);
+    h.reply("cancel-batch-orders", NOT_EXISTS);
+    assert_eq!(answer(&h, 7), listed_answer);
+    assert!(h.e.store().lost_order("12").is_none());
+    assert!(h.e.store().order("12").is_none());
+}
+
+/// An unknown cancel of a kept copy is never resent: the copy stays for the census.
+#[test]
+fn an_unknown_cancel_of_a_dropped_row_is_not_resent() {
+    let mut h = dropped(&[LIMIT], &["12"]);
+    cancel(&mut h, 7, &["12"]);
+    let request = h.take("cancel-batch-orders");
+    h.handle(
+        h.now,
+        Event::HttpFailed {
+            request: request.id,
+            error: "connection reset",
+        },
+    );
+    h.collect();
+    assert_eq!(failure(&h, 7).outcome, Some(Outcome::Unknown));
+    for _ in 0..3 {
+        let timers: Vec<_> = h
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .collect();
+        h.actions.clear();
+        for (timer, at) in timers {
+            h.handle(at.max(h.now), Event::TimerFired { timer });
+            h.collect();
+        }
+    }
+    assert_eq!(cancels(&h), 1, "never resent: {:?}", h.requests);
+    assert!(h.e.store().lost_order("12").is_some());
+}
+
+#[test]
+fn a_rowless_id_with_no_copy_is_refused_unsent_and_says_so_plainly() {
+    let mut h = listed(&[]);
+    cancel(&mut h, 9, &["77"]);
+    assert_eq!(cancels(&h), 0, "{:?}", h.requests);
+    let error = failure(&h, 9);
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(
+        error.message,
+        "Order 77 isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+    );
+}
+
+/// BloFin does not answer symbol-routed cancels: a named cancel of a dropped row is
+/// refused unsent, never sent on the name's symbol (TEAL-23).
+#[test]
+fn a_named_cancel_of_a_dropped_row_is_never_sent_on_the_names_symbol() {
+    let mut h = dropped(&[LIMIT], &["12"]);
+    h.handle(
+        2.0,
+        Event::Command(Command::CancelOrdersWithSymbols {
+            command: 11,
+            orders: vec![CancelOrderRef {
+                id: "12".into(),
+                symbol: "ETHUSDT".into(),
+            }],
+            own_orders: false,
+        }),
+    );
+    h.collect();
+    assert_eq!(cancels(&h), 0, "{:?}", h.requests);
+    assert_eq!(failure(&h, 11).outcome, Some(Outcome::NotSent));
+}
+
+fn page(frames: &[&[u8]]) -> Harness {
+    let mut page = Harness::frame_fed();
+    for frame in frames {
+        page.e.apply_frame(page.now, frame, true).unwrap();
+    }
+    page.collect();
+    page.requests.clear();
+    page.actions.clear();
+    page
+}
+
+/// The page engine drops a row when a later source snapshot omits it; the user's
+/// cancel of the row it still shows reaches BloFin.
+#[test]
+fn a_page_engine_cancels_a_row_a_later_snapshot_dropped() {
+    let mut source = listed(&[LIMIT, TRIGGER]);
+    let listed = source.e.snapshot_frame(source.now).to_vec();
+    census_without_them(&mut source);
+    let without = source.e.snapshot_frame(source.now).to_vec();
+    let mut page = page(&[&listed, &without]);
+    assert!(page.e.store().order("12").is_none());
+    cancel(&mut page, 7, &["12"]);
+    let payload = body(&page.take("cancel-batch-orders"));
+    assert_eq!(payload[0]["orderId"], "12", "{payload}");
+    assert_eq!(payload[0]["instId"], "BTC-USDT", "{payload}");
+    cancel(&mut page, 8, &["81"]);
+    let payload = body(&page.take("cancel-algo"));
+    assert_eq!(payload["algoId"], "81", "{payload}");
+}
+
+/// A source snapshot without its orders leaves the page engine with none loaded: a
+/// rowless id is "still loading", not "not found". A row it dropped on the way still
+/// reaches BloFin from its kept copy.
+#[test]
+fn a_page_engine_without_its_sources_orders_says_they_are_still_loading() {
+    let mut source = listed(&[LIMIT]);
+    let listed = source.e.snapshot_frame(source.now).to_vec();
+    source.e.store_mut().reset_account();
+    let unloaded = source.e.snapshot_frame(source.now).to_vec();
+    let mut page = page(&[&listed, &unloaded]);
+    assert!(!page.e.store().loaded().orders);
+    cancel(&mut page, 9, &["77"]);
+    assert_eq!(cancels(&page), 0, "{:?}", page.requests);
+    let error = failure(&page, 9);
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert_eq!(
+        error.message,
+        "Open orders are still loading, so order 77 wasn’t cancelled. Try again in a moment."
+    );
+    cancel(&mut page, 10, &["12"]);
+    page.take("cancel-batch-orders");
+}
