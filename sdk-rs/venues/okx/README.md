@@ -373,8 +373,19 @@ next one is owed after it. The census and the private order frames move the rows
 under the existing census ordering. A frame-fed engine reads nothing: its data
 source reports the edit in its frames.
 
-Trailing edits (cancel and re-place) and leg joins or deletions through
-`amend-algos` are cancel and placement jobs, not edits, and ask for no census.
+Trailing edits (cancel and re-place) are cancel and placement jobs, not edits,
+and ask for no census.
+
+A leg join (placement) or leg deletion (cancel) through `amend-algos` is a
+placement or cancel job, but its ack is the same accepted-only ack (TEAL-231).
+It answers the command and moves no row: the deleted leg stays and the joined leg
+is absent until a frame or census shows them. An accepted ack asks for the same
+250 ms census and 2 s confirming census, sharing a burst's timers with edits. A
+`51xxx` refusal asks for none, and an unclear answer is Unknown and never resent.
+A lagging census can still briefly put back a leg a newer frame removed, within
+the same 2 s residual as edits. The `okx-legs` private tape replays both paths
+with a silent private socket, Rust only, since the TS reference had neither
+(`private-tape-okx.mjs --legs-only`).
 
 ## Reserved order margin (TEAL-271)
 
