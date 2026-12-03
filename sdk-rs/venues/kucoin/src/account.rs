@@ -547,6 +547,10 @@ pub(crate) struct Metadata<'a> {
 }
 
 impl Kucoin {
+    pub(crate) fn observe_position_notification(&mut self, cx: &mut Cx<'_, Pending>) {
+        cx.store.invalidate_positions();
+        self.account.revision += 1;
+    }
     pub(crate) fn account_revision(&self) -> u64 {
         self.account.revision
     }
@@ -996,7 +1000,9 @@ impl Kucoin {
                 });
                 cx.store.set_positions(positions);
                 cx.store.reconcile_positions(
-                    !request.unidentified && request.skipped_symbols.is_empty(),
+                    !request.unidentified
+                        && request.skipped_symbols.is_empty()
+                        && request.revision == self.account.revision,
                 );
             }
             Read::Orders(stop) => {

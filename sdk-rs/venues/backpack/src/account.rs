@@ -948,6 +948,16 @@ impl Backpack {
         cx: &mut Cx<'_, Pending>,
         text: &str,
     ) -> Result<(), String> {
+        #[derive(serde::Deserialize)]
+        struct Topic<'a> {
+            stream: &'a str,
+        }
+        if serde_json::from_str::<Topic<'_>>(text)
+            .is_ok_and(|event| event.stream.starts_with("account.positionUpdate"))
+        {
+            cx.store.invalidate_positions();
+            self.account.positions_revision += 1;
+        }
         let envelope: Envelope<'_> = serde_json::from_str(text).map_err(|e| e.to_string())?;
         if let Some(error) = envelope.error {
             if error.code == 4002 {
@@ -1066,8 +1076,6 @@ impl Backpack {
                 self.account.orders_timer = Some(cx.set_timer(10000.0));
             }
         } else if envelope.stream.starts_with("account.positionUpdate") {
-            cx.store.invalidate_positions();
-            self.account.positions_revision += 1;
             let d: PositionEvent<'_> =
                 serde_json::from_str(raw.get()).map_err(|e| e.to_string())?;
             if cx.store.market(&d.s).is_none() {

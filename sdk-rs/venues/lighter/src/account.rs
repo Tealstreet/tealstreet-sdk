@@ -2624,6 +2624,18 @@ impl Lighter {
         if self.account.connection.stream.socket != Some(socket) {
             return false;
         }
+        #[derive(Deserialize)]
+        struct Topic<'a> {
+            channel: &'a str,
+        }
+        if serde_json::from_str::<Topic<'_>>(text).is_ok_and(|event| {
+            event.channel == "account_all"
+                || event.channel.starts_with("account_all:")
+                || event.channel.starts_with("account_all/")
+        }) {
+            cx.store.invalidate_positions();
+            self.account.revision += 1;
+        }
         let Ok(frame) = serde_json::from_str::<Frame<'_>>(text) else {
             cx.notice(
                 Level::Warn,

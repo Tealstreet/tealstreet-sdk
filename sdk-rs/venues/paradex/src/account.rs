@@ -915,6 +915,24 @@ impl Account {
         if !self.handles_socket(socket) || !self.open {
             return;
         }
+        #[derive(Deserialize)]
+        struct PositionTopic<'a> {
+            method: &'a str,
+            #[serde(borrow)]
+            params: PositionChannel<'a>,
+        }
+        #[derive(Deserialize)]
+        struct PositionChannel<'a> {
+            channel: &'a str,
+        }
+        if self.authenticated
+            && serde_json::from_str::<PositionTopic<'_>>(text).is_ok_and(|event| {
+                event.method == "subscription" && event.params.channel == "positions"
+            })
+        {
+            cx.store.invalidate_positions();
+            self.bump_positions();
+        }
         let Ok(message) = serde_json::from_str::<Message<'_>>(text) else {
             return;
         };
@@ -1022,6 +1040,10 @@ impl Account {
     pub fn on_binary(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId, bytes: &[u8]) {
         if !self.handles_socket(socket) || !self.open || !self.authenticated {
             return;
+        }
+        if bytes.get(2..4).is_some_and(|id| id == 22u16.to_le_bytes()) {
+            cx.store.invalidate_positions();
+            self.bump_positions();
         }
         let result =
             crate::sbe::Frame::parse(bytes).and_then(|mut frame| self.binary(cx, &mut frame));

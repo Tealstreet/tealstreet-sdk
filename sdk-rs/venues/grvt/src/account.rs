@@ -2109,6 +2109,23 @@ impl Grvt {
             cx.send(socket, ControlFrame::heartbeat("pong"));
             return true;
         }
+        #[derive(Deserialize)]
+        struct PositionTopic<'a> {
+            #[serde(borrow, rename = "s", alias = "stream")]
+            stream: Str<'a>,
+            #[serde(borrow, default, rename = "r", alias = "result")]
+            result: Option<&'a RawValue>,
+            #[serde(borrow, default, rename = "first_sequence_number")]
+            first: Option<&'a RawValue>,
+        }
+        if self.account.authenticated
+            && serde_json::from_str::<PositionTopic<'_>>(text).is_ok_and(|event| {
+                event.stream == "v1.position" && event.result.is_none() && event.first.is_none()
+            })
+        {
+            cx.store.invalidate_positions();
+            self.account.positions_revision += 1;
+        }
         let Ok(message) = serde_json::from_str::<PrivateMessage<'_>>(text) else {
             cx.notice(
                 Level::Warn,
@@ -2225,8 +2242,6 @@ impl Grvt {
                 self.account.orders_timer = Some(cx.set_timer(1_000.));
             }
             "v1.position" => {
-                cx.store.invalidate_positions();
-                self.account.positions_revision += 1;
                 match position(feed.get(), cx.store, cx.now) {
                     Ok(record) => {
                         self.account.healthy_since.get_or_insert(cx.now);

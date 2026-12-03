@@ -1349,8 +1349,10 @@ impl Blofin {
                         *used += p.maintenance_margin.0;
                         *upnl += position.unrealized_pnl;
                         positions.push(position);
-                    } else if p.positions.0 != 0.0 {
-                        positions.reject(None);
+                    } else if p.positions.0 != 0.0
+                        && (p.inst_type.is_empty() || p.inst_type.eq_ignore_ascii_case("SWAP"))
+                    {
+                        positions.reject(Some(p.inst_id.to_string()));
                     }
                 }
                 Err(_) => {

@@ -1840,6 +1840,17 @@ impl Orderly {
         cx: &mut Cx<'_, Pending>,
         text: &str,
     ) -> Result<(), String> {
+        #[derive(serde::Deserialize)]
+        struct PositionTopic<'a> {
+            topic: &'a str,
+        }
+        if self.account.authenticated
+            && serde_json::from_str::<PositionTopic<'_>>(text)
+                .is_ok_and(|event| event.topic == "position")
+        {
+            cx.store.invalidate_positions();
+            self.account.positions_revision += 1;
+        }
         let env: Envelope<'_> = serde_json::from_str(text).map_err(|e| e.to_string())?;
         let socket = self.account.socket.socket.unwrap();
         self.account.socket.supervisor.received(cx.now);
@@ -1940,8 +1951,6 @@ impl Orderly {
                 }
             }
             "position" => {
-                cx.store.invalidate_positions();
-                self.account.positions_revision += 1;
                 let push: PositionPush<'_> =
                     serde_json::from_str(data.get()).map_err(|e| e.to_string())?;
                 let mut admission = RowAdmission::<String>::default();

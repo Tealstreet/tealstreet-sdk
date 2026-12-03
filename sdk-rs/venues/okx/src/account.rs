@@ -2397,8 +2397,6 @@ impl Okx {
                 }
             }
             "positions" => {
-                cx.store.invalidate_positions();
-                self.account.revision += 1;
                 let mut valid = false;
                 let readable = serde_json::from_str::<Vec<PositionRow<'_>>>(data.get())
                     .is_err()

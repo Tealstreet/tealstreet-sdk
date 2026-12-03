@@ -50,13 +50,13 @@ first-ever row has no previous row to retain.
 | Backpack    | REST position decode, missing/malformed catalogue, unlisted exposure; positionUpdate decode/unknown symbol                                  | Current full positions read, no rejected/held/unlisted rows                                                   |
 | Binance     | PositionRisk JSON/quantity and discovery/unlisted market; ACCOUNT_UPDATE; Options full-list decode, duplicates/unknown symbols/side/numbers | Joined current PositionRisk/settings read without rejects/unlisted rows; atomic Options list                  |
 | BingX       | REST row decode/identity, unavailable/unlisted markets; ACCOUNT_UPDATE partial/malformed positions                                          | Current full positions read without skipped/unlisted rows                                                     |
-| Bitget      | Classic/UTA position map errors, unknown symbol/quantity, incoherent position modes, rejected stream records                                | Unheld current full positions read, no skips/mode conflicts or newer population observation                   |
+| Bitget      | Classic/UTA map errors, unreadable supplied quantity aliases or zero available with locked exposure; position envelope/row rejection        | Unheld current full positions read, no skips/mode conflicts or newer population observation                   |
 | Bitrue      | Account coin/group decode, malformed/missing contract, invalid position fields and unlisted contracts                                       | Admitted account snapshot without rejected/unlisted positions                                                 |
-| Bitunix     | Position row/identity rejection, partial initial snapshot/mode disagreement; position notification decode                                   | Complete admitted position axis with no rejected rows                                                         |
-| BloFin      | Position decode/instrument/market filtering; streamed malformed or unmapped positions                                                       | Positions plus balance census, no rejected/unlisted rows; streams do not grant proof                          |
+| Bitunix     | Position row/identity/native value rejection, partial snapshot/mode disagreement; missing or malformed position notification                | Complete admitted position axis with no rejected rows                                                         |
+| BloFin      | Missing/unreadable authoritative size, instrument/market filtering; streamed malformed or unmapped positions                                | Positions plus balance census, no rejected/unlisted rows; streams do not grant proof                          |
 | Bybit       | Unreadable size/identity/numbers, malformed frames, Greeks/inactive row filtering, uncatalogued exposure; Hyro atomic snapshot rejection    | Every enabled category and settle-coin join clean and unheld, including degraded Options; Hyro clean snapshot |
 | Coinbase    | INTX/CFM position mapping/identity and partial snapshots; DRB array/row/duplicate/market/overlay validation and changes notifications       | Current complete positions response; DRB validated full population plus bounded post-issue overlay            |
-| Crypto.com  | REST decode/quantity/identity/market; user.positions malformed/unlisted rows and closure filters                                            | Full positions read without rejected/unlisted or held rows                                                    |
+| Crypto.com  | REST decode/strict quantity and native cost/identity/market; user.positions nested envelopes, rows and closure filters                      | Full positions read without rejected/unlisted or held rows                                                    |
 | GRVT        | REST position decode/instrument/numeric mapping; v1.position decode and stale-read fallback                                                 | Current full positions census with no rejected records                                                        |
 | Hyperliquid | AssetPosition decode/unknown coin/excluded exposure, size/value mismatch; dex and fill-derived partial populations                          | Core and every discovered dex have a clean authoritative/full population                                      |
 | Kraken      | REST/WS position decode/identity/market/economics, partial open_positions arrays                                                            | Current clean REST census or complete clean WS snapshot, with no unlisted exposure                            |
@@ -79,11 +79,34 @@ proof for its dropped inconsistent row). Other post-map zero-size filters now
 retain nonzero notional. Venue formulas that derive notional from a validated
 zero quantity still produce an ordinary zero-exposure closure.
 
+The outer-envelope audit also covers missing/null payloads before typed row
+mapping on ApeX, Backpack, Crypto.com, GRVT, KuCoin, Lighter, OKX, Orderly,
+Paradex, Phemex, TxFlow and WEEX, and unreadable AsterDEX account updates.
+Paradex template 22 revokes proof before even the binary frame/body decoder can
+fail. Phemex captures a separate account population observation for both settlement
+slices, preserving unrelated valid rows while withholding stale proof. ApeX and
+KuCoin require the REST census's account revision to remain current, so an unnamed first rejected stream row also fences an older census.
+
 The regression tests first fail on both Bybit cases and MEXC's rejected first
 position. Additional controls cover a clean census restoring proof, a rejected
 stream revoking it, STATUS propagation/readiness clamping, explicit closure and
 STATUS-only risk invalidation. Held-census regressions cover rejected/missing
 notifications on Binance, Bitget, Bitunix, Hyperliquid, Kraken and OKX; MEXC and
 BingX also cover malformed-envelope revocation. Kraken tests both REST and WS
-unlisted exposure; Backpack also covers a malformed unlisted first row. Bybit keeps proof false while an enabled Options catalogue
-is degraded.
+unlisted exposure; Backpack also covers a malformed unlisted first row. Bybit
+keeps proof false while an enabled Options catalogue is degraded.
+
+Authoritative numeric decoding is separate from tolerant valuation fields:
+BloFin requires explicit finite size; Crypto.com requires finite quantity and
+native cost; Bitget rejects unreadable supplied quantity aliases and cannot infer
+zero from available contracts while locked exposure remains; Bitunix rejects
+unreadable supplied native position value. Explicit readable zero remains a
+closure control in the regressions.
+
+The final guard regressions include ApeX malformed account population, AsterDEX
+unreadable account updates, Backpack/Crypto.com missing position payloads, GRVT
+missing feed with an older census, Lighter unreadable nested data, Orderly/WEEX
+missing data, Paradex missing JSON and truncated binary template 22, Phemex
+rejected first rows fencing both older slices, and TxFlow malformed state.
+BloFin/Crypto.com/Bitget numeric failures were observed before the strict mapping
+fixes, alongside the original red-first Bybit/MEXC and later Bitunix regressions.

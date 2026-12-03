@@ -1795,3 +1795,16 @@ fn zero_size_stream_with_native_value_is_retained_and_revokes_completeness() {
     assert_eq!((row.contracts, row.notional), (0.0, 100.0));
     assert!(!e.store().positions_complete());
 }
+
+#[test]
+fn unreadable_nested_account_population_revokes_completeness() {
+    let (mut e, socket) = ready();
+    assert!(e.store().positions_complete());
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        r#"{"channel":"account_all:718895","data":{"positions":"bad"}}"#,
+    );
+    assert!(!e.store().positions_complete());
+}

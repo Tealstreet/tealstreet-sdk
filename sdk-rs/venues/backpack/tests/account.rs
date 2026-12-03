@@ -1452,3 +1452,19 @@ fn malformed_unlisted_position_cannot_certify_empty_population() {
     assert!(e.store().positions().is_empty());
     assert!(!e.store().positions_complete());
 }
+
+#[test]
+fn missing_position_payload_revokes_completeness() {
+    let (mut e, socket) = ready();
+    e.handle(1000.0, Event::WsOpened { socket });
+    seed_requests(&mut e, 1000.0);
+    assert!(e.store().positions_complete());
+    e.handle(
+        2000.0,
+        Event::WsMessage {
+            socket,
+            text: r#"{"stream":"account.positionUpdate.SOL_USDC_PERP"}"#,
+        },
+    );
+    assert!(!e.store().positions_complete());
+}

@@ -1214,6 +1214,16 @@ impl TxFlow {
         if !self.account.started {
             return;
         }
+        #[derive(Deserialize)]
+        struct Topic<'a> {
+            channel: &'a str,
+        }
+        if serde_json::from_str::<Topic<'_>>(text)
+            .is_ok_and(|event| event.channel == "clearinghouseState")
+        {
+            cx.store.invalidate_positions();
+            self.account.state_revision = self.account.state_revision.saturating_add(1);
+        }
         let Ok(frame) = serde_json::from_str::<Frame<'_>>(text) else {
             return;
         };

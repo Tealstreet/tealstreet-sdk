@@ -1409,3 +1409,15 @@ fn rejected_first_stream_population_fences_an_older_empty_census() {
         }
     }
 }
+
+#[test]
+fn unreadable_total_or_locked_exposure_cannot_fall_through_to_available_zero() {
+    for total in ["bad", "0"] {
+        let mut h = row_engine(false);
+        let mut row = hedge_row("long", serde_json::json!(total));
+        row["available"] = serde_json::json!("0");
+        row["locked"] = serde_json::json!("0.552");
+        position_census(&mut h, false, serde_json::json!([row]));
+        assert!(!h.engine.store().positions_complete());
+    }
+}

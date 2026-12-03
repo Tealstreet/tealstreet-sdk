@@ -1091,6 +1091,7 @@ fn reporter_zero_quantity_does_not_forget_and_once_does_not_upgrade_severity() {
     );
     let mut zero = valid.clone();
     zero["position"]["szi"] = "0".into();
+    zero["position"]["positionValue"] = "0".into();
     assert!(
         reporter_state_cycle(
             &mut e,
@@ -1103,4 +1104,38 @@ fn reporter_zero_quantity_does_not_forget_and_once_does_not_upgrade_severity() {
     );
     e.store_mut().set_positions(vec![]);
     assert!(reporter_state_cycle(&mut e, &mut timer, &mut now, rejected, false).is_empty());
+}
+
+#[test]
+fn malformed_state_population_revokes_completeness() {
+    let (mut e, socket, reads, _) = bootstrap();
+    answer(&mut e, reads);
+    assert!(e.store().positions_complete());
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        r#"{"channel":"clearinghouseState","data":{"assetPositions":"bad"}}"#,
+    );
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
+fn zero_contract_position_with_native_value_remains_incomplete() {
+    let (mut e, _, reads, mut timer) = bootstrap();
+    answer(&mut e, reads);
+    e.drain_actions().for_each(drop);
+    let mut now = NOW + 25.0;
+    let mut row = reporter_position();
+    row["position"]["szi"] = "0".into();
+    reporter_state_cycle(
+        &mut e,
+        &mut timer,
+        &mut now,
+        serde_json::json!([row]),
+        false,
+    );
+    assert_eq!(e.store().positions()[0].contracts, 0.0);
+    assert_eq!(e.store().positions()[0].notional, 200.0);
+    assert!(!e.store().positions_complete());
 }

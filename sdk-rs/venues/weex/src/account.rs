@@ -960,6 +960,15 @@ impl WeexFutures {
             #[serde(borrow, default)]
             d: Option<&'a RawValue>,
         }
+        #[derive(Deserialize)]
+        struct PositionTopic<'a> {
+            e: &'a str,
+        }
+        if serde_json::from_str::<PositionTopic<'_>>(text).is_ok_and(|event| event.e == "positions")
+        {
+            cx.store.invalidate_positions();
+            self.account.revision += 1;
+        }
         let Ok(event) = serde_json::from_str::<Event<'_>>(text) else {
             return true;
         };
@@ -988,8 +997,6 @@ impl WeexFutures {
         cx.record_socket_topic(&[event.e]);
         match event.e {
             "positions" => {
-                cx.store.invalidate_positions();
-                self.account.revision += 1;
                 if let Ok(rows) = serde_json::from_str::<Vec<PositionRow<'_>>>(data.get()) {
                     for row in rows {
                         if let Some(position) = StagedPosition::new(&row, cx.store)

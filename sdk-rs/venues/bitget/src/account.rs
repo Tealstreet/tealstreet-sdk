@@ -3306,7 +3306,10 @@ impl BitgetFutures {
             raw.available,
         ])
         .ok_or("Bitget position has no size")?;
-        if cx.store.market(&symbol).is_none() || native_contracts < 0.0 {
+        if cx.store.market(&symbol).is_none()
+            || native_contracts < 0.0
+            || (native_contracts == 0.0 && raw.locked.get() != 0.0)
+        {
             return Err("invalid Bitget position symbol/size".into());
         }
         let side = if matches!(

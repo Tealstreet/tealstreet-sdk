@@ -233,7 +233,9 @@ impl OrderRow<'_> {
 #[derive(Deserialize)]
 struct PositionRow<'a> {
     instrument_name: &'a str,
+    #[serde(borrow, deserialize_with = "position_number")]
     quantity: &'a str,
+    #[serde(borrow, deserialize_with = "position_number")]
     cost: &'a str,
     #[serde(default)]
     open_position_pnl: Option<&'a str>,
@@ -247,6 +249,12 @@ struct PositionRow<'a> {
     liquidation_price: Option<&'a str>,
     #[serde(default)]
     update_timestamp_ms: Option<f64>,
+}
+fn position_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'de str, D::Error> {
+    let value = <&str>::deserialize(d)?;
+    num::parse_decimal(value)
+        .ok_or_else(|| serde::de::Error::custom("unreadable position number"))?;
+    Ok(value)
 }
 impl PositionRow<'_> {
     fn position(&self, now: f64) -> Position {

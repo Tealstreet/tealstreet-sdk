@@ -1069,7 +1069,9 @@ impl ApexOmni {
                     self.commit_snapshot(cx);
                 } else {
                     let held = self.commit_positions(cx, rows, revision);
-                    cx.store.reconcile_positions(!rejected && !held);
+                    cx.store.reconcile_positions(
+                        !rejected && !held && revision == self.account.revision,
+                    );
                     self.settle_fresh_positions(cx, read, rejected, held);
                     self.account.account_id = metadata.id;
                     self.account.maker_fee = fees.0;
@@ -1272,7 +1274,9 @@ impl ApexOmni {
             snapshot.positions.expect("positions"),
             snapshot.revision,
         );
-        cx.store.reconcile_positions(!snapshot.rejected && !held);
+        cx.store.reconcile_positions(
+            !snapshot.rejected && !held && snapshot.revision == self.account.revision,
+        );
         self.settle_fresh_positions(cx, snapshot.read, snapshot.rejected, held);
         self.commit_orders(cx, snapshot.orders.expect("orders"), snapshot.revision);
         if let Some((id, maker, taker)) = snapshot.metadata {
@@ -1491,6 +1495,17 @@ impl ApexOmni {
     ) -> bool {
         if self.account.socket != Some(socket) {
             return false;
+        }
+        #[derive(serde::Deserialize)]
+        struct Topic<'a> {
+            topic: &'a str,
+        }
+        if self.account.authenticated
+            && serde_json::from_str::<Topic<'_>>(text)
+                .is_ok_and(|event| event.topic == "ws_zk_accounts_v3")
+        {
+            cx.store.invalidate_positions();
+            self.account.revision += 1;
         }
         let Ok(message) = serde_json::from_str::<wire::Message<'_>>(text) else {
             return true;

@@ -1111,6 +1111,17 @@ impl Venue for Kucoin {
             return;
         };
         self.connections[channel].supervisor.received(cx.now);
+        #[derive(serde::Deserialize)]
+        struct Topic<'a> {
+            topic: &'a str,
+        }
+        if self.connections[channel].ready
+            && matches!(self.connections[channel].role, Role::Private)
+            && serde_json::from_str::<Topic<'_>>(text)
+                .is_ok_and(|event| event.topic.starts_with("/contract/position"))
+        {
+            self.observe_position_notification(cx);
+        }
         let Ok(message) = serde_json::from_str::<Message>(text) else {
             return;
         };

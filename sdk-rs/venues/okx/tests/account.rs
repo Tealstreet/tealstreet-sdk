@@ -1478,3 +1478,18 @@ fn malformed_position_notification_fences_an_older_census() {
     complete_inflight(&mut e, pending, ORDER, 7.0);
     assert!(!e.store().positions_complete());
 }
+
+#[test]
+fn missing_position_data_revokes_completeness() {
+    let (mut e, socket, _, pending) = startup();
+    complete(&mut e, pending, ORDER, 5.0);
+    assert!(e.store().positions_complete());
+    e.handle(
+        6.0,
+        Event::WsMessage {
+            socket,
+            text: r#"{"arg":{"channel":"positions"}}"#,
+        },
+    );
+    assert!(!e.store().positions_complete());
+}
