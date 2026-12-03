@@ -1470,6 +1470,7 @@ export class RustEngineExchange extends BaseExchange {
   private feedPageEngine(host: EngineHostType, frame: ArrayBuffer, snapshot: boolean): boolean {
     this.noteSourceClock(host, frame);
     let accepted: boolean;
+    let published = true;
     try {
       host.applyFrame(frame, snapshot);
       host.flush();
@@ -1484,12 +1485,15 @@ export class RustEngineExchange extends BaseExchange {
       try {
         host.flush();
       } catch (flushError) {
+        // Its loaded bits never reached the page: they cannot vouch for its orders.
+        published = false;
+        this.pageOrdersStale = true;
         diagnosticConsole.error(`${this.name} flush after a refused source frame failed`, flushError);
       }
     }
     // Even a refused snapshot replaces the engine's orders or unloads them; release held
     // writes only now, once its loaded bits have reached the page.
-    if (snapshot && this.pageOrdersStale) {
+    if (snapshot && published && this.pageOrdersStale) {
       this.pageOrdersStale = false;
       for (const wake of this.startupWaiters) wake();
     }
