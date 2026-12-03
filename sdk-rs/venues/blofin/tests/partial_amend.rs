@@ -1,14 +1,18 @@
-//! A partly filled order's resize re-places only its unfilled remainder; a
-//! price-only edit, or one restating the total, moves it in place.
+//! A partly filled order's resize and price move are both edited in place; a
+//! resize sends the new total, fills included.
 mod support;
-use safe_cex_engine::{Action, Command, Event};
+use safe_cex_engine::{Command, Event, Outcome};
 use support::*;
 
-fn amend_replacement(seed: &str, amount: Option<f64>) -> serde_json::Value {
+/// The native edit a resize sends: amend-order's `newSize` is the new total,
+/// which BloFin says may not be less than the filled size.
+fn resize_body(seed: &[&str], amount: Option<f64>) -> serde_json::Value {
     let mut h = Harness::new();
     h.open_private();
     h.seed();
-    h.ws(seed);
+    for frame in seed {
+        h.ws(frame);
+    }
     h.handle(
         1.0,
         Event::Command(Command::AmendOrder {
@@ -19,23 +23,8 @@ fn amend_replacement(seed: &str, amount: Option<f64>) -> serde_json::Value {
         }),
     );
     h.collect();
-    h.reply(
-        "cancel-batch-orders",
-        r#"{"code":"0","msg":"success","data":[{"orderId":"12","clientOrderId":"","code":"0","msg":"Order canceled"}]}"#,
-    );
-    let (timer, at) = h
-        .actions
-        .iter()
-        .rev()
-        .find_map(|a| match a {
-            Action::SetTimer { timer, at_ms } if *at_ms > h.now => Some((*timer, *at_ms)),
-            _ => None,
-        })
-        .expect("the verify delay");
-    h.handle(at, Event::TimerFired { timer });
-    h.collect();
-    h.reply("order-detail", DETAIL);
-    let r = h.take("batch-orders");
+    assert!(!h.pending.iter().any(|r| r.url.contains("cancel")));
+    let r = h.take("amend-order");
     serde_json::from_str(r.body.as_ref().unwrap()).unwrap()
 }
 
@@ -67,66 +56,36 @@ fn a_price_edit_moves_the_order_in_place() {
 }
 
 #[test]
-fn an_edit_growing_the_total_replaces_total_less_filled() {
-    assert_eq!(amend_replacement(PARTIAL, Some(8.0))[0]["size"], "6");
+fn an_edit_growing_the_total_sends_the_new_total() {
+    assert_eq!(resize_body(&[PARTIAL], Some(8.0))["newSize"], "8");
 }
 
 const LIVE: &str = r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"6","filledSize":"0","price":"60000","state":"live"}]}"#;
 
-fn after_live(amount: Option<f64>) -> Result<serde_json::Value, String> {
+/// A fill seen after the order was placed changes nothing sent: the total is the total.
+#[test]
+fn a_fill_seen_after_placement_still_sends_the_new_total() {
+    assert_eq!(resize_body(&[LIVE, PARTIAL], Some(7.0))["newSize"], "7");
+}
+
+#[test]
+fn a_total_that_rounds_down_to_the_fill_is_refused_before_sending() {
+    // 2.04 clears the 2 filled, but the 0.1 lot step sends 2: no remainder.
     let mut h = Harness::new();
     h.open_private();
     h.seed();
-    h.ws(LIVE);
     h.ws(PARTIAL);
-    let o = h.e.store().order("12").unwrap();
-    let extra = o.extra.as_ref().unwrap();
-    eprintln!(
-        "filled={} remaining={} remaining_native={:?} filled_units={:?}",
-        o.filled, o.remaining, extra.remaining_native, extra.filled_in_placement_units
-    );
+    h.requests.clear();
     h.handle(
         1.0,
         Event::Command(Command::AmendOrder {
             command: 7,
             id: "12".into(),
             price: Some(61000.0),
-            amount,
+            amount: Some(2.04),
         }),
     );
     h.collect();
-    h.reply(
-        "cancel-batch-orders",
-        r#"{"code":"0","data":[{"orderId":"12","code":"0","msg":null}]}"#,
-    );
-    let (timer, at) = h
-        .actions
-        .iter()
-        .rev()
-        .find_map(|a| match a {
-            Action::SetTimer { timer, at_ms } if *at_ms > h.now => Some((*timer, *at_ms)),
-            _ => None,
-        })
-        .ok_or("no verify delay")?;
-    h.handle(at, Event::TimerFired { timer });
-    h.collect();
-    h.reply("order-detail", DETAIL);
-    let i = h
-        .pending
-        .iter()
-        .position(|r| r.url.contains("batch-orders"))
-        .ok_or_else(|| {
-            format!(
-                "no replacement: {:?}",
-                h.pending.iter().map(|r| &r.url).collect::<Vec<_>>()
-            )
-        })?;
-    Ok(serde_json::from_str(h.pending.remove(i).body.as_ref().unwrap()).unwrap())
+    assert!(h.requests.is_empty(), "{:?}", h.requests);
+    assert_eq!(h.failures.last().unwrap().outcome, Some(Outcome::NotSent));
 }
-
-#[test]
-fn a_fill_seen_after_placement_still_sizes_the_remainder() {
-    assert_eq!(after_live(Some(7.0)).unwrap()[0]["size"], "5");
-}
-
-const DETAIL: &str = r#"{"code":"0","msg":"success","data":{"instId":"BTC-USDT","orderId":"12","state":"partially_canceled","size":"6","filledSize":"2"}}"#;

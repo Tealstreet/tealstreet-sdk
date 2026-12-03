@@ -175,6 +175,22 @@ impl Journals {
         self.plan.attach(error)
     }
 
+    /// A placement with this client ID was sent and its outcome isn't proven yet.
+    pub(super) fn unresolved(&self, client: &str) -> bool {
+        self.plan.outcomes().iter().any(|row| {
+            row.element.client_order_id.as_deref() == Some(client)
+                && matches!(row.result, ElementResult::Unknown { .. })
+        })
+    }
+
+    /// Some call was sent and its outcome isn't proven yet.
+    pub(super) fn any_unresolved(&self) -> bool {
+        self.plan
+            .outcomes()
+            .iter()
+            .any(|row| matches!(row.result, ElementResult::Unknown { .. }))
+    }
+
     pub(super) fn placed_count(&self, end: usize) -> usize {
         self.plan.outcomes().into_iter().take(end).filter(|row| {
             matches!(&row.result, ElementResult::Placed { order_ids } if !order_ids.is_empty())

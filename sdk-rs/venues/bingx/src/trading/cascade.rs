@@ -1,6 +1,8 @@
 //! Entry-cancel TP/SL cascade (TEAL-19 option c, TEAL-179). BingX places attached
 //! legs as standalone TRIGGER_MARKET orders, so a single-lot bracket shares one
 //! client ID stem and cancelling its unfilled entry cancels them in the same command.
+//! BingX keeps `clientOrderId` on LIMIT and MARKET orders only (ET2), so a leg is
+//! found by the order ID it was placed with, or else by the symbol's open orders.
 use super::*;
 
 /// Every link starts here. Generated plain IDs are 24 characters and caller IDs
@@ -62,6 +64,15 @@ fn leg_name(kind: OrderType) -> &'static str {
 pub(super) fn reserved(id: &str) -> bool {
     id.starts_with(LINK_PREFIX)
 }
+/// A leg's link: the stem and its own mark.
+fn leg_link(id: &str) -> bool {
+    id.len() == STEM_LEN + 1
+        && reserved(id)
+        && id.as_bytes()[LINK_PREFIX.len()..STEM_LEN]
+            .iter()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+        && matches!(id.as_bytes()[STEM_LEN], b's' | b't')
+}
 /// A linked entry's stem and the legs it names.
 fn entry_link(client: Option<&str>) -> Option<(&str, &'static [OrderType])> {
     let id = client.filter(|id| id.len() == STEM_LEN + 2 && reserved(id))?;
@@ -81,13 +92,17 @@ fn entry_link(client: Option<&str>) -> Option<(&str, &'static [OrderType])> {
     Some((&id[..STEM_LEN], legs))
 }
 /// The links this client placed, by native ID: a store row whose update omitted
-/// the client ID still finds its legs. Bounded; a row never seen ages out.
+/// the client ID still finds its legs, and each leg is found by its native ID,
+/// since BingX drops a TRIGGER_MARKET order's client ID. Bounded to the last 256
+/// brackets (an entry and two legs each); old ones age out.
 #[derive(Default)]
 pub(super) struct Links(VecDeque<(String, String)>);
 impl Links {
-    const CAP: usize = 256;
+    const CAP: usize = 3 * 256;
     pub(super) fn remember(&mut self, id: &str, client: Option<&str>) {
-        let Some(client) = client.filter(|client| entry_link(Some(client)).is_some()) else {
+        let Some(client) =
+            client.filter(|client| entry_link(Some(client)).is_some() || leg_link(client))
+        else {
             return;
         };
         self.0.retain(|(known, _)| known != id);
@@ -101,6 +116,118 @@ impl Links {
             .iter()
             .find(|(known, _)| known == id)
             .map(|(_, client)| client.as_str())
+    }
+    /// A moved leg's replacement takes over its link (the move cancels the old one).
+    pub(super) fn rekey(&mut self, old: &str, new: &str) {
+        if let Some(known) = self
+            .0
+            .iter_mut()
+            .find(|(known, client)| known == old && leg_link(client))
+        {
+            known.0 = new.to_owned();
+        }
+    }
+    /// The native ID a leg this client placed was given.
+    fn native(&self, client: &str) -> Option<&str> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(_, known)| known == client)
+            .map(|(id, _)| id.as_str())
+    }
+}
+/// What this client knows of a leg's placement once its entry's cancel is proven.
+#[derive(Clone, PartialEq)]
+pub(super) enum Placement {
+    /// BingX gave it this order ID (or its move's replacement's).
+    Placed(String),
+    /// Its placement is still queued, in flight or unconfirmed: it may yet exist.
+    Pending,
+    /// Not placed by this client, refused, or long forgotten.
+    Unplaced,
+}
+/// Every cascaded leg's placement, and this client's stop moves still in
+/// progress, gathered afresh for each cascade callback.
+#[derive(Default)]
+pub(super) struct LegFacts {
+    legs: Vec<(String, Placement)>,
+    /// Moved orders (native ID, symbol) whose replacement isn't settled yet.
+    moving: Vec<(String, String)>,
+    /// Stop moves this client has admitted, by market.
+    moves: HashMap<String, u64>,
+}
+/// A market or symbol as `moves` keys it.
+pub(super) fn move_key(market: &str) -> String {
+    market.replace('-', "")
+}
+impl LegFacts {
+    pub(super) fn gather(
+        command: CommandId,
+        jobs: &HashMap<CommandId, Run>,
+        links: &Links,
+        moves: &HashMap<String, u64>,
+    ) -> Self {
+        let Some(cascade) = jobs.get(&command).and_then(|run| run.job.cascade.as_ref()) else {
+            return Self::default();
+        };
+        let facts = cascade
+            .entries
+            .iter()
+            .flat_map(|entry| entry.legs.iter().map(|&kind| leg_id(&entry.stem, kind)))
+            .map(|client| {
+                let placement = if let Some(id) = links.native(&client) {
+                    Placement::Placed(id.to_owned())
+                } else if jobs.values().any(|run| {
+                    run.job.steps.iter().any(|step| {
+                        matches!(step.call, Call::Place)
+                            && step.params.text_value("clientOrderId") == Some(client.as_str())
+                    }) || run.writes.unresolved(&client)
+                }) {
+                    Placement::Pending
+                } else {
+                    Placement::Unplaced
+                };
+                (client, placement)
+            })
+            .collect();
+        let moving = jobs
+            .values()
+            .filter(|run| run.job.replaces_cancelled.is_some())
+            .filter(|run| {
+                run.job
+                    .steps
+                    .iter()
+                    .any(|step| matches!(step.call, Call::Place))
+                    || run.writes.any_unresolved()
+            })
+            .filter_map(|run| run.job.guard.as_ref())
+            .map(|guard| (guard.order.id.clone(), guard.order.symbol.clone()))
+            .collect();
+        Self {
+            legs: facts,
+            moving,
+            moves: moves.clone(),
+        }
+    }
+    fn moves_on(&self, market: &str) -> u64 {
+        self.moves.get(&move_key(market)).copied().unwrap_or(0)
+    }
+    /// The order this client is moving: its replacement may land later.
+    fn moving(&self, id: &str) -> bool {
+        self.moving.iter().any(|(moving, _)| moving == id)
+    }
+    /// Some stop on this market is being moved; an open-orders read can't see
+    /// a replacement that hasn't landed.
+    fn moving_on(&self, market: &str) -> bool {
+        self.moving
+            .iter()
+            .any(|(_, symbol)| symbol.replace('-', "") == market.replace('-', ""))
+    }
+    fn get(&self, client: &str) -> Placement {
+        self.legs
+            .iter()
+            .find(|(known, _)| known == client)
+            .map_or(Placement::Unplaced, |(_, placement)| placement.clone())
     }
 }
 /// Case is folded, as for reply rows: BingX lower-cases client IDs, so a
@@ -203,13 +330,21 @@ struct Unidentified {
     market: String,
 }
 /// One read of a symbol's open orders, deciding the confirmed cancels of its
-/// unidentified entries: no conditional order open means no leg can be left.
+/// unidentified entries, or the legs of linked entries this client has no order
+/// ID for: no conditional order open means no leg can be left.
 struct Probe {
     market: String,
+    /// Why these entries' legs can't be read one by one.
+    cause: &'static str,
     entries: Vec<String>,
     /// Queued or in flight; once read, any warning is in `notes`.
     reading: bool,
     warned: bool,
+    /// A stop move on the market was unsettled when this read was queued.
+    moving: bool,
+    /// Stop moves admitted on the market when this read was queued: a move
+    /// admitted since may have landed its replacement after the snapshot.
+    moves: u64,
 }
 impl Probe {
     fn note(&self, reason: &str) -> String {
@@ -224,6 +359,10 @@ pub(super) struct Cascade {
     probes: Vec<Probe>,
     /// Native IDs this command cancels anyway.
     cancelling: Vec<String>,
+    /// Legs read by their native ID, reported on their own path.
+    placed: Vec<String>,
+    /// Probes, queued after every cancel already in the command.
+    deferred: Vec<Step>,
     notes: Vec<String>,
 }
 
@@ -490,31 +629,55 @@ fn open_rows(data: Option<&serde_json::value::RawValue>) -> Result<Vec<Row>, Str
 impl Cascade {
     /// A confirmed cancel of an unidentified entry joins its symbol's one
     /// open-orders read, queued after every cancel when it is the first.
-    pub(super) fn probe(&mut self, id: &str) -> Option<Step> {
-        let Some(entry) = self.unidentified.iter().find(|entry| entry.id == id) else {
+    pub(super) fn probe(&mut self, id: &str, facts: &LegFacts) -> Option<Step> {
+        let Some(market) = self
+            .unidentified
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.market.clone())
+        else {
             // Never noted at admission: fail closed.
             self.notes.push(unreported(id));
             return None;
         };
+        self.join_probe(id, &market, UNREPORTED, facts)
+    }
+
+    /// One open-orders read per symbol and cause; later entries join it.
+    fn join_probe(
+        &mut self,
+        id: &str,
+        market: &str,
+        cause: &'static str,
+        facts: &LegFacts,
+    ) -> Option<Step> {
         if let Some(probe) = self
             .probes
             .iter_mut()
-            .find(|probe| probe.reading && probe.market == entry.market)
+            .find(|probe| probe.reading && probe.market == market && probe.cause == cause)
         {
-            probe.entries.push(entry.id.clone());
+            probe.entries.push(id.to_owned());
             return None;
         }
         let index = self.probes.len();
         self.probes.push(Probe {
-            market: entry.market.clone(),
-            entries: vec![entry.id.clone()],
+            market: market.to_owned(),
+            cause,
+            entries: vec![id.to_owned()],
             reading: true,
             warned: false,
+            moving: facts.moving_on(market),
+            moves: facts.moves_on(market),
         });
         Some(read_step(
             Link::Probe(index),
-            Params::new().str("symbol", &entry.market),
+            Params::new().str("symbol", market),
         ))
+    }
+
+    /// Probes a linked entry's cancel queued, to follow every cancel in the command.
+    pub(super) fn deferred(&mut self) -> Vec<Step> {
+        std::mem::take(&mut self.deferred)
     }
 
     pub(super) fn sent(&mut self, link: Link) {
@@ -544,7 +707,13 @@ impl Cascade {
     }
 
     /// Decides from the entry's proven row: only a cancel with zero fill reads its legs.
-    fn decide(&mut self, index: usize, row: &Row, steps: &mut Vec<Step>) -> Result<(), String> {
+    fn decide(
+        &mut self,
+        index: usize,
+        row: &Row,
+        steps: &mut Vec<Step>,
+        facts: &LegFacts,
+    ) -> Result<(), String> {
         let entry = &mut self.entries[index];
         entry.state = State::Settled;
         if row.id() != entry.id {
@@ -563,14 +732,32 @@ impl Cascade {
         if !row.cancelled() {
             return Err(format!("its status is {}", row.status));
         }
+        let mut unplaced = false;
         for &kind in entry.legs {
-            entry.owed.push((kind, None));
-            steps.push(read_step(
-                Link::Leg(index, kind),
-                Params::new()
-                    .str("symbol", &entry.market)
-                    .str("clientOrderId", &leg_id(&entry.stem, kind)),
-            ));
+            match facts.get(&leg_id(&entry.stem, kind)) {
+                Placement::Placed(id) => {
+                    steps.push(read_step(
+                        Link::Leg(index, kind),
+                        Params::new()
+                            .str("symbol", &entry.market)
+                            .str("orderId", &id),
+                    ));
+                    self.placed.push(id.clone());
+                    entry.owed.push((kind, Some(id)));
+                }
+                // An open-orders read can't see a leg that isn't placed yet.
+                Placement::Pending => self.notes.push(entry.leg_unknown(
+                    kind,
+                    None,
+                    "its placement hasn’t been confirmed yet",
+                )),
+                Placement::Unplaced => unplaced = true,
+            }
+        }
+        if unplaced {
+            let (id, market) = (entry.id.clone(), entry.market.clone());
+            let probe = self.join_probe(&id, &market, UNPLACED, facts);
+            self.deferred.extend(probe);
         }
         Ok(())
     }
@@ -581,6 +768,7 @@ impl Cascade {
         index: usize,
         body: &str,
         result: &Result<Vec<String>, VenueError>,
+        facts: &LegFacts,
     ) -> Vec<Step> {
         let mut steps = Vec::new();
         match result {
@@ -598,7 +786,7 @@ impl Cascade {
                     });
                 match proof {
                     Some(row) => {
-                        if let Err(reason) = self.decide(index, &row, &mut steps) {
+                        if let Err(reason) = self.decide(index, &row, &mut steps, facts) {
                             let note = self.entries[index].unconfirmed(&reason);
                             self.notes.push(note);
                         }
@@ -654,7 +842,13 @@ impl Cascade {
     }
 
     /// A cascade read's reply: the entry's own row, or one leg's.
-    pub(super) fn after_read(&mut self, link: Link, status: u16, body: &str) -> Vec<Step> {
+    pub(super) fn after_read(
+        &mut self,
+        link: Link,
+        status: u16,
+        body: &str,
+        facts: &LegFacts,
+    ) -> Vec<Step> {
         let mut steps = Vec::new();
         let parsed = reply(status, body);
         match link {
@@ -671,20 +865,29 @@ impl Cascade {
                         .filter(|row| {
                             !matches!(row.kind.as_str(), "LIMIT" | "MARKET")
                                 && !self.cancelling.contains(&row.id())
+                                && !self.placed.contains(&row.id())
                         })
                         .map(|row| format!("{} ({} {})", row.id(), row.kind, row.side))
                         .collect::<Vec<_>>()
                 });
                 let probe = &mut self.probes[index];
                 probe.reading = false;
+                let cause = probe.cause;
+                // Any move overlapping this read may land a replacement it can't see.
+                let moving = probe.moving
+                    || facts.moving_on(&probe.market)
+                    || facts.moves_on(&probe.market) != probe.moves;
                 let note = match candidates {
-                    Ok(candidates) if candidates.is_empty() => None,
+                    Ok(candidates) if candidates.is_empty() && !moving => None,
+                    Ok(candidates) if candidates.is_empty() => Some(probe.note(&format!(
+                        "{cause}, and a stop-loss or take-profit on the symbol was being moved during the check"
+                    ))),
                     Ok(candidates) => Some(probe.note(&format!(
-                        "{UNREPORTED}, and BingX reports these conditional orders open on the symbol: {}",
+                        "{cause}, and BingX reports these conditional orders open on the symbol: {}",
                         listed(&candidates)
                     ))),
                     Err(reason) => Some(probe.note(&format!(
-                        "{UNREPORTED}, and its open orders couldn’t be checked ({reason})"
+                        "{cause}, and its open orders couldn’t be checked ({reason})"
                     ))),
                 };
                 if let Some(note) = note {
@@ -699,7 +902,7 @@ impl Cascade {
                     }
                     row(reply.data).ok_or_else(|| "unreadable order row".to_owned())
                 });
-                let decided = decided.and_then(|row| self.decide(index, &row, &mut steps));
+                let decided = decided.and_then(|row| self.decide(index, &row, &mut steps, facts));
                 self.entries[index].state = State::Settled;
                 if let Err(reason) = decided {
                     let note = self.entries[index].unconfirmed(&reason);
@@ -709,20 +912,29 @@ impl Cascade {
             Link::Leg(index, kind) => {
                 let entry = &self.entries[index];
                 let expected = leg_id(&entry.stem, kind);
+                let placed = entry
+                    .owed
+                    .iter()
+                    .find(|(owed, _)| *owed == kind)
+                    .and_then(|(_, id)| id.clone());
                 let live = parsed.and_then(|reply| {
                     if absent(&reply) {
-                        // The entry names this leg, so it was placed or may still be in
-                        // flight. Unconfirmed live, an absence never proves it gone.
+                        // BingX gave this leg its ID, so an absence never proves it gone.
                         return Err("BingX has no record of it".to_owned());
                     }
                     if reply.code != 0 {
                         return Err(format!("BingX {}: {}", reply.code, reply.msg));
                     }
                     let row = row(reply.data).ok_or("unreadable order row")?;
-                    if row.id().is_empty()
-                        || row.client_order_id != expected
+                    // BingX drops a TRIGGER_MARKET order's client ID; any it keeps must match.
+                    if placed.as_ref() != Some(&row.order_id)
+                        || !(row.client_order_id.is_empty() || row.client_order_id == expected)
                         || row.symbol.replace('-', "") != entry.market.replace('-', "")
-                        || row.kind != "TRIGGER_MARKET"
+                        // A leg this client moved is placed as placement picks today.
+                        || !matches!(
+                            row.kind.as_str(),
+                            "TRIGGER_MARKET" | "STOP_MARKET" | "TAKE_PROFIT_MARKET"
+                        )
                         || row.side.is_empty()
                         || row.side == entry.side
                         // Hedge mode closes through the entry's own position side instead.
@@ -732,15 +944,16 @@ impl Cascade {
                     }
                     match row.status.as_str() {
                         "NEW" | "PENDING" | "WORKING" | "PARTIALLY_FILLED" | "PARTIALLYFILLED" => {
-                            Ok(Some(row.id()))
+                            Ok(Leg::Open(row.id()))
                         }
-                        "FILLED" | "CANCELED" | "CANCELLED" | "EXPIRED" | "FAILED" => Ok(None),
+                        "FILLED" | "FAILED" => Ok(Leg::Gone),
+                        "CANCELED" | "CANCELLED" | "EXPIRED" => Ok(Leg::Cancelled(row.id())),
                         status => Err(format!("its status is {status}")),
                     }
                 });
                 let entry = &mut self.entries[index];
                 match live {
-                    Ok(Some(id)) if !self.cancelling.contains(&id) => {
+                    Ok(Leg::Open(id)) if !self.cancelling.contains(&id) => {
                         if let Some(owed) = entry.owed.iter_mut().find(|(owed, _)| *owed == kind) {
                             owed.1 = Some(id.clone());
                         }
@@ -754,16 +967,33 @@ impl Cascade {
                             call: Call::Cancel {
                                 ids: vec![id],
                                 symbol: entry.symbol.clone(),
-                                absent_ok: true,
+                                // Just read open, so "order not exist" proves nothing.
+                                absent_ok: false,
                                 link: Some(link),
                             },
                             role: None,
                         });
                     }
+                    // Cancelled elsewhere, perhaps moved: whatever replaced it is unknown here.
+                    // Moved by this client: its replacement is open or still landing.
+                    Ok(Leg::Cancelled(id))
+                        if facts.moving(&id)
+                            || matches!(facts.get(&expected), Placement::Placed(now) if now != id) =>
+                    {
+                        let note = entry.leg_unknown(kind, Some(&id), "it is being moved");
+                        entry.settle_leg(kind);
+                        self.notes.push(note);
+                    }
+                    Ok(Leg::Cancelled(id)) if !self.cancelling.contains(&id) => {
+                        entry.settle_leg(kind);
+                        let (id, market) = (entry.id.clone(), entry.market.clone());
+                        let probe = self.join_probe(&id, &market, UNPLACED, facts);
+                        self.deferred.extend(probe);
+                    }
                     // Gone, or this command's own cancel of it reports it.
                     Ok(_) => entry.settle_leg(kind),
                     Err(reason) => {
-                        let note = entry.leg_unknown(kind, None, &reason);
+                        let note = entry.leg_unknown(kind, placed.as_deref(), &reason);
                         entry.settle_leg(kind);
                         self.notes.push(note);
                     }
@@ -788,7 +1018,8 @@ impl Cascade {
         }
         for probe in self.probes.iter().filter(|probe| probe.reading) {
             notes.push(probe.note(&format!(
-                "{UNREPORTED}, and its open orders weren’t checked"
+                "{}, and its open orders weren’t checked",
+                probe.cause
             )));
         }
         notes
@@ -816,7 +1047,9 @@ impl Cascade {
                 self.probes
                     .iter()
                     .filter(|probe| probe.reading || probe.warned)
-                    .flat_map(|probe| probe.entries.iter().map(String::as_str)),
+                    .flat_map(|probe| probe.entries.iter().map(String::as_str))
+                    // A linked entry's own probe names it once, with the entries.
+                    .filter(|id| !self.entries.iter().any(|entry| entry.id == *id)),
             )
             .collect();
         let mut listed = 0;
@@ -884,6 +1117,15 @@ fn skipped_note(steps: &[&Step], cause: &str, budget: usize) -> Option<String> {
     Some(text)
 }
 const UNREPORTED: &str = "BingX didn’t report its client ID";
+/// A linked entry's leg this client has no current order ID for; BingX can't
+/// find a TRIGGER_MARKET order by its client ID.
+const UNPLACED: &str = "their order IDs aren’t known here";
+/// A placed leg's row, as Query Order reports it.
+enum Leg {
+    Open(String),
+    Gone,
+    Cancelled(String),
+}
 /// Candidate orders, named up to a bound and then counted.
 fn listed(names: &[String]) -> String {
     const SHOWN: usize = 12;
