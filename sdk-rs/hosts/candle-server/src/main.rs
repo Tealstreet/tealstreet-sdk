@@ -1,7 +1,8 @@
 //! Native candle server: the HTTP contract of NX
 //! `mobile-services/candle-server/src/server.ts`, served directly at
-//! `data.tealstreet.io/candles` (the retired `workers/data-candles` routing,
-//! closed-range Cache-Control and public `verbose` stripping are folded in).
+//! `data-tyo.tealstreet.io` (`data.tealstreet.io/candles` was retired 2026-12-02;
+//! the deleted `workers/data-candles` routing, closed-range Cache-Control and
+//! public `verbose` stripping are folded in).
 //! Upstream data comes from public-only native engines; candles go through the
 //! `candle-cache-owner` Redis/memory cache.
 

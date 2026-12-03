@@ -213,3 +213,52 @@ fn a_reduce_only_refusal_reads_as_the_engine_reason() {
         "{error:?}"
     );
 }
+
+// 43005 is the venue's post-only refusal; only a definitive one carries the engine reason.
+#[test]
+fn a_post_only_refusal_keeps_its_text_and_ends_with_the_engine_reason() {
+    use safe_cex_engine::error::POST_ONLY_REFUSED;
+    for (status, outcome) in [(200, Outcome::Rejected), (503, Outcome::Unknown)] {
+        let mut h = Harness::new();
+        h.load();
+        h.actions.clear();
+        h.event(Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: vec![order()],
+        }));
+        let r = h.http("private/create-order");
+        h.event(Event::HttpResponse {
+            request: r.id,
+            response: Response {
+                status,
+                headers: "",
+                body: r#"{"code":43005,"message":"POST_ONLY_REJ"}"#,
+            },
+        });
+        pace(&mut h);
+        let error = h.failures.first().cloned().expect("a failure");
+        assert_eq!(error.outcome, Some(outcome), "{status}");
+        if status == 200 {
+            assert!(
+                error
+                    .message
+                    .starts_with("Crypto.com API Error 43005: POST_ONLY_REJ"),
+                "{}",
+                error.message
+            );
+            assert!(
+                error.message.ends_with(POST_ONLY_REFUSED),
+                "{}",
+                error.message
+            );
+            assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+            assert_eq!(error.venue_code.as_deref(), Some("43005"));
+        } else {
+            assert!(
+                !error.message.contains(POST_ONLY_REFUSED),
+                "{}",
+                error.message
+            );
+        }
+    }
+}

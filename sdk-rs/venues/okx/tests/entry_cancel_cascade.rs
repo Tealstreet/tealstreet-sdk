@@ -4,7 +4,7 @@
 mod support;
 
 use safe_cex_engine::model::*;
-use safe_cex_engine::{Action, Command, Engine, Event, Method, Notice};
+use safe_cex_engine::{Action, Command, Engine, Event, Method, Notice, Outcome};
 use safe_cex_venue_okx::Okx;
 use support::*;
 
@@ -1092,4 +1092,354 @@ fn a_conflicting_stored_link_never_redirects_the_cascade() {
         message.contains("entry 1") && message.contains("may still be open"),
         "{message}"
     );
+}
+
+/// Lead, after 5160f6a1 (ruling 6a): an unfilled entry whose row has no client ID
+/// may be another client's bracket, so its cancel reads it back once by ordId.
+fn id_less_cancel(read_back: &str) -> Vec<Action> {
+    let mut e = trading_engine();
+    e.store_mut()
+        .upsert_order(order("1", OrderType::Limit, None, 0.));
+    let out = cancel(&mut e, &["1"]);
+    let out = ok_cancel(&mut e, &out, 6.);
+    let r = request(&out).clone();
+    assert!(
+        r.method == Method::Get
+            && r.url.contains("/api/v5/trade/order?")
+            && r.url.contains("ordId=1"),
+        "{}",
+        r.url
+    );
+    reply(&mut e, &Action::Http(r), read_back, 6.);
+    prepared(&mut e, 6.)
+}
+
+#[test]
+fn an_id_less_entry_whose_read_back_carries_a_link_cascades() {
+    let row = format!(
+        r#"{{"instId":"BTC-USDT-SWAP","ordId":"1","clOrdId":"{LINK}B","state":"canceled","accFillSz":"0","sz":"1","side":"buy","ordType":"limit"}}"#
+    );
+    let out = id_less_cancel(&envelope(&row));
+    assert!(
+        request(&out).url.ends_with(&format!("algoClOrdId={LINK}s")),
+        "{}",
+        request(&out).url
+    );
+}
+
+#[test]
+fn an_id_less_entry_whose_read_back_has_no_client_id_is_not_ours() {
+    let row = r#"{"instId":"BTC-USDT-SWAP","ordId":"1","state":"canceled","accFillSz":"0","sz":"1","side":"buy","ordType":"limit"}"#;
+    let out = id_less_cancel(&envelope(row));
+    assert!(done(&out), "{out:?}");
+    assert!(failed(&out).is_none(), "{out:?}");
+}
+
+#[test]
+fn an_id_less_entry_whose_read_back_fails_names_its_legs() {
+    let out =
+        id_less_cancel(r#"{"code":"50001","msg":"Service temporarily unavailable","data":[]}"#);
+    let message = failed(&out).unwrap_or_else(|| panic!("{out:?}"));
+    assert!(
+        message.contains("entry 1") && message.contains("may still be open"),
+        "{message}"
+    );
+}
+
+/// A cancel row that already shows the order's (empty) client ID needs no read.
+#[test]
+fn an_id_less_entry_whose_cancel_row_shows_no_client_id_is_not_read_back() {
+    let mut e = trading_engine();
+    e.store_mut()
+        .upsert_order(order("1", OrderType::Limit, None, 0.));
+    let out = cancel(&mut e, &["1"]);
+    let r = request(&out).clone();
+    reply(
+        &mut e,
+        &Action::Http(r),
+        r#"{"code":"0","data":[{"ordId":"1","clOrdId":"","sCode":"0","sMsg":""}]}"#,
+        6.,
+    );
+    let out = prepared(&mut e, 6.);
+    assert!(done(&out), "{out:?}");
+}
+
+/// Codex FINDINGS at 5160f6a1 (ruling 6b): a read-back with another bracket's
+/// link warns and keeps the placed link, so a retry can't adopt the stale store's.
+#[test]
+fn a_retry_after_a_conflicting_read_back_still_fails_closed() {
+    let mut e = trading_engine();
+    e.handle(
+        5.,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: vec![
+                serde_json::from_str(
+                    r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":38000,"stopLoss":30000,"takeProfit":45000}"#,
+                )
+                .unwrap(),
+            ],
+        }),
+    );
+    let out = prepared(&mut e, 5.);
+    let placed = request(&out).clone();
+    reply(
+        &mut e,
+        &Action::Http(placed),
+        &envelope(r#"{"ordId":"1","sCode":"0","sMsg":""}"#),
+        5.5,
+    );
+    prepared(&mut e, 5.5);
+    let other = format!("{LINK}B");
+    e.store_mut()
+        .set_orders(vec![order("1", OrderType::Limit, Some(other.clone()), 0.)]);
+    let conflicting = format!(
+        r#"{{"instId":"BTC-USDT-SWAP","ordId":"1","clOrdId":"{other}","state":"canceled","accFillSz":"0","sz":"1","side":"buy","ordType":"limit"}}"#
+    );
+    for attempt in 0..2 {
+        let out = cancel(&mut e, &["1"]);
+        let out = ok_cancel(&mut e, &out, 6.);
+        let r = request(&out).clone();
+        reply(&mut e, &Action::Http(r), &envelope(&conflicting), 6.);
+        let out = prepared(&mut e, 6.);
+        let message = failed(&out).unwrap_or_else(|| panic!("attempt {attempt}: {out:?}"));
+        assert!(
+            message.contains("may still be open"),
+            "attempt {attempt}: {message}"
+        );
+    }
+}
+
+/// Places one take-profit-only bracket per price in a single command, accepts
+/// the entry batch as ordIds `1..`, and returns the entries' client IDs with the
+/// actions asking for the first leg write.
+fn take_profit_ladder(e: &mut Engine<Okx>, prices: &[&str]) -> (Vec<String>, Vec<Action>) {
+    e.handle(
+        5.,
+        Event::Command(Command::PlaceOrders {
+            command: 7,
+            orders: prices
+                .iter()
+                .map(|price| {
+                    serde_json::from_str(&format!(
+                        r#"{{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":{price},"takeProfit":45000}}"#
+                    ))
+                    .unwrap()
+                })
+                .collect(),
+        }),
+    );
+    let out = prepared(e, 5.);
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(request(&out).body.as_deref().unwrap()).unwrap();
+    let entries: Vec<String> = rows
+        .iter()
+        .map(|row| row["clOrdId"].as_str().unwrap().to_owned())
+        .collect();
+    let acks: Vec<_> = (1..=prices.len())
+        .map(|n| serde_json::json!({"ordId": n.to_string(), "sCode": "0", "sMsg": ""}))
+        .collect();
+    let action = Action::Http(request(&out).clone());
+    reply(
+        e,
+        &action,
+        &serde_json::json!({"code":"0","data":acks}).to_string(),
+        5.5,
+    );
+    (entries, prepared(e, 5.5))
+}
+
+/// Cancels the ladder's entries, answering each entry read as cancelled unfilled
+/// and each leg read with OKX's "Order does not exist", all inside the window.
+fn cancel_ladder_with_absent_legs(e: &mut Engine<Okx>, entries: &[String]) -> Vec<Action> {
+    let ids: Vec<String> = (1..=entries.len()).map(|n| n.to_string()).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let out = cancel(e, &ids);
+    let mut out = ok_cancel(e, &out, 6.);
+    while let Some(r) = out.iter().find_map(|a| match a {
+        Action::Http(r) if r.method == Method::Get && !r.url.contains("orders-pending") => {
+            Some(r.clone())
+        }
+        _ => None,
+    }) {
+        let body = if r.url.contains("/api/v5/trade/order?") {
+            let id = r.url.split("ordId=").nth(1).unwrap();
+            let client = &entries[id.parse::<usize>().unwrap() - 1];
+            envelope(&format!(
+                r#"{{"instId":"BTC-USDT-SWAP","ordId":"{id}","clOrdId":"{client}","state":"canceled","accFillSz":"0","side":"buy"}}"#
+            ))
+        } else {
+            assert!(r.url.contains("/api/v5/trade/order-algo?"), "{}", r.url);
+            r#"{"code":"51603","msg":"Order does not exist","data":[]}"#.into()
+        };
+        reply(e, &Action::Http(r), &body, 6.);
+        out = prepared(e, 6.);
+    }
+    out
+}
+
+#[test]
+fn a_leg_okx_refused_at_placement_is_absent_not_unknown() {
+    // TEALSTREET-NEXT-ES8: a take-profit ladder whose first leg OKX refused, then
+    // cancelled at once. The refused leg and the one never sent after it can't exist.
+    let mut e = trading_engine();
+    let (entries, out) = take_profit_ladder(&mut e, &["38000", "37000"]);
+    let r = request(&out).clone();
+    assert!(r.url.ends_with("/api/v5/trade/order-algo"), "{}", r.url);
+    reply(
+        &mut e,
+        &Action::Http(r),
+        r#"{"code":"1","msg":"","data":[{"algoId":"","sCode":"51279","sMsg":"TP trigger price cannot be lower than the last price"}]}"#,
+        5.6,
+    );
+    let out = prepared(&mut e, 5.6);
+    let error = out
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 7, error }) => Some(error.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the refused leg ends the placement: {out:?}"));
+    // The engine itself reports both take-profits as not placed.
+    let legs: Vec<_> = error
+        .elements
+        .iter()
+        .flat_map(|elements| elements.0.iter())
+        .filter(|leg| {
+            leg.element
+                .client_order_id
+                .as_deref()
+                .is_some_and(|id| id.ends_with('t'))
+        })
+        .collect();
+    assert_eq!(legs.len(), 2, "{error:?}");
+    assert!(
+        legs.iter().all(|leg| matches!(
+            leg.result,
+            safe_cex_engine::write_plan::ElementResult::NotSent { .. }
+        )),
+        "{error:?}"
+    );
+    let out = cancel_ladder_with_absent_legs(&mut e, &entries);
+    assert!(failed(&out).is_none(), "{:?}", failed(&out));
+    assert!(done(&out), "{out:?}");
+}
+
+#[test]
+fn a_leg_placed_or_lost_and_not_yet_seen_is_still_named() {
+    // Control: an accepted leg OKX doesn't show yet, a placement whose answer was
+    // lost, or one a rate limit (50011) answered without proving it refused, may
+    // still be open.
+    for case in ["accepted", "lost", "rate limited"] {
+        let mut e = trading_engine();
+        let (entries, out) = take_profit_ladder(&mut e, &["38000"]);
+        let r = request(&out).clone();
+        match case {
+            "accepted" => reply(
+                &mut e,
+                &Action::Http(r),
+                &envelope(r#"{"algoId":"11","sCode":"0","sMsg":""}"#),
+                5.6,
+            ),
+            "lost" => e.handle(
+                5.6,
+                Event::HttpFailed {
+                    request: r.id,
+                    error: "connection lost",
+                },
+            ),
+            _ => reply(
+                &mut e,
+                &Action::Http(r),
+                r#"{"code":"50011","msg":"Rate limit reached","data":[]}"#,
+                5.6,
+            ),
+        }
+        prepared(&mut e, 5.6);
+        let out = cancel_ladder_with_absent_legs(&mut e, &entries);
+        let message = failed(&out).expect("a leg that may exist is named");
+        assert!(
+            message.contains("take-profit of cancelled entry 1"),
+            "{case}: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_refusal_whose_row_names_the_created_leg_is_unknown_not_absent() {
+    // A failure whose row names the leg's algoId contradicts itself, at any HTTP
+    // status and any row code: the leg may exist, so the placement is Unknown
+    // and its cancel names it.
+    for (status, body) in [
+        (
+            200,
+            r#"{"code":"51000","msg":"Parameter error","data":[{"algoId":"11","sCode":"0","sMsg":""}]}"#,
+        ),
+        (
+            400,
+            r#"{"code":"51000","msg":"Parameter error","data":[{"algoId":"11","sCode":"0","sMsg":""}]}"#,
+        ),
+        (
+            200,
+            r#"{"code":"1","msg":"","data":[{"algoId":"11","sCode":"51279","sMsg":"TP trigger price cannot be lower than the last price"}]}"#,
+        ),
+        (
+            200,
+            r#"{"code":"2","msg":"","data":[{"algoId":"11","sCode":"51279","sMsg":"TP trigger price cannot be lower than the last price"}]}"#,
+        ),
+    ] {
+        let mut e = trading_engine();
+        let (entries, out) = take_profit_ladder(&mut e, &["38000"]);
+        let r = request(&out).clone();
+        e.handle(
+            5.6,
+            Event::HttpResponse {
+                request: r.id,
+                response: safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body,
+                },
+            },
+        );
+        let out = prepared(&mut e, 5.6);
+        let outcome = out.iter().find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 7, error }) => Some(error.outcome),
+            _ => None,
+        });
+        assert_eq!(
+            outcome,
+            Some(Some(Outcome::Unknown)),
+            "{status} {body}: {out:?}"
+        );
+        let out = cancel_ladder_with_absent_legs(&mut e, &entries);
+        let message = failed(&out).expect("a leg that may exist is named");
+        assert!(
+            message.contains("take-profit of cancelled entry 1"),
+            "{status} {body}: {message}"
+        );
+    }
+}
+
+#[test]
+fn only_a_row_refusing_the_leg_proves_it_absent() {
+    // A whole-reply refusal with no row of its own for the leg proves nothing
+    // about that leg's existence, however the outcome is classified.
+    for body in [
+        r#"{"code":"51000","msg":"Parameter error","data":[{"sCode":"0","sMsg":""}]}"#,
+        r#"{"code":"51000","msg":"Parameter error","data":null}"#,
+        r#"{"code":"51000","msg":"Parameter error"}"#,
+    ] {
+        let mut e = trading_engine();
+        let (entries, out) = take_profit_ladder(&mut e, &["38000"]);
+        let r = request(&out).clone();
+        reply(&mut e, &Action::Http(r), body, 5.6);
+        prepared(&mut e, 5.6);
+        let out = cancel_ladder_with_absent_legs(&mut e, &entries);
+        let message = failed(&out).expect("a leg that may exist is named");
+        assert!(
+            message.contains("take-profit of cancelled entry 1"),
+            "{body}: {message}"
+        );
+    }
 }

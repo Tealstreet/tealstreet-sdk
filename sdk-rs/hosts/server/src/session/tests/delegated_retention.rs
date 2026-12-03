@@ -98,10 +98,11 @@ async fn restart_notice_precedes_handover_and_echoes_only_the_current_registrati
                 .unwrap()
                 .contains("needs your key again")
         );
-        let expected = envelope::algo_notice(
+        let expected = envelope::server_notice(
             "acct",
             "Trading on the previous server (01) was interrupted and needs your key again. Saved TWAPs can be restored paused. Check your open orders before restarting automated orders.",
-            None,
+            envelope::NoticeCode::ServerInterruptedKeyNeeded,
+            &now.to_string(),
         );
         let expected = id.filter(|id| !id.is_empty()).map_or_else(
             || expected.clone(),

@@ -721,7 +721,8 @@ timer. Retention arms `delegated.shutdownWarning` in its own task and emits
 emits `fill` (every fill, with a venue-account-scoped, user-independent `fillKey` and `placedHere`
 from the native host's `own_placements` ledger, so the gateway can withhold a
 fill another user's resident placed on a shared venue account; the box never
-withholds, AGT-196), `orderRejected` (chase/TWAP placements only, through
+withholds, AGT-196, and `fillTokens`, hashes of the user, the init's exchange and account names and each framed fill the
+push covers, so the phone can pair it with its own fill toast, TEAL-160), `orderRejected` (chase/TWAP placements only, through
 `RejectTap`) and `algoStopped`; it holds the signer weakly, so it never extends
 the key owner's life. The gateway only logs the drain's `serverRestart`
 shutdown, so a box stop (drain, SIGTERM, forced user drain) marks its

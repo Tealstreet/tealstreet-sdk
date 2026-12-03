@@ -224,11 +224,14 @@ impl Hyperliquid {
             ),
             false => Ok(fact),
         };
-        let Ok(fact) = fact else {
+        let Ok(mut fact) = fact else {
             self.schedule_orders(cx);
             self.finish_trade(cx, Err(unproven("Invalid Hyperliquid modify response")));
             return;
         };
+        if native.message == NOT_MODIFIABLE {
+            fact = fact.order_gone();
+        }
         let error = fact.error().clone();
         let recorded = cx.http_write_fact(
             &request.context,

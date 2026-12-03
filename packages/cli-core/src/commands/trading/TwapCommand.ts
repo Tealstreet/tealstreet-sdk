@@ -254,7 +254,8 @@ export class TwapCommand extends TradingBaseCommand {
         options.ordersCount > 0 ? ((state.ordersExecuted / options.ordersCount) * 100).toFixed(1) : '0.0';
 
       // Time remaining (use nextOrderAt to estimate remaining time)
-      const sliceInterval = options.duration / options.ordersCount;
+      // options.duration is minutes (TwapOptions); formatDuration takes ms.
+      const sliceInterval = (options.duration * 60_000) / options.ordersCount;
       const remainingSlices = options.ordersCount - state.ordersExecuted;
       const remaining = Math.max(0, remainingSlices * sliceInterval);
       const remainingStr = remaining > 0 ? formatDuration(remaining) : 'done';

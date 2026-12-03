@@ -229,6 +229,12 @@ fn a_modify_refused_in_validation_leaves_the_order_unchanged() {
         let actions = prepared_now(&mut e);
         let error = failed(&actions).expect("refused");
         assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+        // TEALSTREET-NEXT-ENQ: only the gone-order refusal is an expected one.
+        assert_eq!(
+            error.cause_code == Some(safe_cex_engine::error::ErrorCause::OrderGone),
+            refusal.starts_with("Cannot modify"),
+            "{error:?}"
+        );
         assert!(
             error
                 .message

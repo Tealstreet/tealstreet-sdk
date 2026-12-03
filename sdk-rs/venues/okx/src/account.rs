@@ -385,6 +385,22 @@ impl Okx {
         }
     }
 
+    /// Re-reads one setting after an unconfirmed settings write: the symbol's
+    /// leverage, else the account config (position mode). The engine reconciles the rest.
+    pub(crate) fn account_reread_setting(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        symbol: Option<&str>,
+    ) {
+        if cx.frame_fed() || !self.account.configured {
+            return;
+        }
+        match symbol {
+            Some(symbol) => self.refresh_leverage(cx, symbol),
+            None => self.account_start(cx),
+        }
+    }
+
     fn refresh_leverage(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
         let Some(inst_id) = cx.store.market(symbol).map(|m| m.id.clone()) else {
             return;

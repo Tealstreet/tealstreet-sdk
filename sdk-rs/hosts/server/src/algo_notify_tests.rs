@@ -32,7 +32,8 @@ fn tap_for(
     let notifier = HostNotifier::unstarted();
     let notify = AlgoNotify::new(
         notifier.clone(),
-        Scope::new(user, "bybit", "synthetic-main", "venue-account"),
+        Scope::new(user, "bybit", "synthetic-main", "venue-account")
+            .with_push_account("bybit", "synthetic-main"),
         Arc::new(move || delegated),
         Arc::new(AtomicBool::new(held)),
     );
@@ -950,5 +951,186 @@ async fn a_fill_key_is_shared_on_one_venue_account_and_distinct_across_accounts(
         on("auth0|a", "venue-account-1", "ETHUSDT").await,
         shared,
         "the same id on another symbol is another order"
+    );
+}
+
+fn tokens_of(notification: &Value) -> Vec<String> {
+    notification["fillTokens"]
+        .as_array()
+        .expect("fillTokens")
+        .iter()
+        .map(|token| token.as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn push_account(exchange: &str, account: &str) -> crate::host_notify::PushAccount {
+    crate::host_notify::PushAccount {
+        exchange: exchange.into(),
+        account: account.into(),
+    }
+}
+
+fn token(user: &str, fill: &Fill) -> String {
+    crate::host_notify::fill_push_token(user, &push_account("bybit", "synthetic-main"), fill)
+}
+
+/// TEAL-160: the token is the phone's, byte for byte. The mobile client pins the same vector.
+#[test]
+fn the_fill_push_token_matches_the_mobile_client() {
+    let fill = Fill {
+        id: Some("exec-1".into()),
+        order_id: "order-1".into(),
+        symbol: "BTCUSDT".into(),
+        side: OrderSide::Buy,
+        price: 97_000.5,
+        amount: 0.001,
+    };
+    let main = push_account("bybit", "main");
+    assert_eq!(
+        crate::host_notify::fill_push_token("auth0|u1", &main, &fill),
+        "e863bfd8802f9797f8f6a2c89ba28ad9"
+    );
+    // A fill without its own id is framed under its order id, and hashed so.
+    let order_only = Fill {
+        id: None,
+        ..fill.clone()
+    };
+    let framed = Fill {
+        id: Some("order-1".into()),
+        ..fill.clone()
+    };
+    assert_eq!(token("auth0|u1", &order_only), token("auth0|u1", &framed));
+    assert_ne!(token("auth0|u2", &fill), token("auth0|u1", &fill));
+}
+
+/// Order and execution ids repeat across venues and accounts (Binance spot client ids
+/// and USD-M order ids): identical fill fields on two accounts are two tokens (review).
+#[test]
+fn identical_fills_on_two_accounts_or_venues_are_two_tokens() {
+    let fill = fill("7", 1.0);
+    let tokens = [
+        push_account("binance", "spot"),
+        push_account("binance", "futures"),
+        push_account("binancespot", "spot"),
+    ]
+    .map(|account| crate::host_notify::fill_push_token("auth0|u1", &account, &fill));
+    assert_ne!(tokens[0], tokens[1]);
+    assert_ne!(tokens[0], tokens[2]);
+    assert_ne!(tokens[1], tokens[2]);
+}
+
+/// A scope that never learned the init's account names sends no tokens, so its pushes show.
+#[tokio::test(start_paused = true)]
+async fn a_scope_without_the_init_account_sends_no_tokens() {
+    let notifier = HostNotifier::unstarted();
+    let notify = AlgoNotify::new(
+        notifier.clone(),
+        Scope::new("auth0|u1", "bybit", "synthetic-main", "venue-account"),
+        Arc::new(|| true),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let tap = Tap::new(notify, Placements::default());
+    tap.record_fills(&[fill("order-2", 0.1)], &store(Vec::new()));
+    tap.flush_fills(&store(Vec::new()), true);
+    let queued = sent(&notifier);
+    assert_eq!(queued.len(), 1);
+    assert!(queued[0].get("fillTokens").is_none(), "{}", queued[0]);
+}
+
+/// TEAL-160: a debounced burst lists one token per fill it covers, in order.
+#[tokio::test(start_paused = true)]
+async fn a_debounced_burst_carries_one_push_token_per_fill() {
+    let (tap, notifier) = tap(true, false);
+    let fills = [0.1, 0.2, 0.3].map(|amount| fill("order-2", amount));
+    for fill in &fills {
+        tap.record_fills(std::slice::from_ref(fill), &store(Vec::new()));
+    }
+    tap.flush_fills(&store(Vec::new()), true);
+    let sent = sent(&notifier);
+    assert_eq!(sent.len(), 1);
+    let expected: Vec<String> = fills.iter().map(|fill| token("auth0|u1", fill)).collect();
+    assert_eq!(tokens_of(&sent[0]), expected);
+}
+
+/// A fill without its own execution id can share its token with another partial of
+/// the same order, so any such fill in a burst withholds every token (Codex review).
+#[tokio::test(start_paused = true)]
+async fn a_fill_without_an_execution_id_withholds_the_bursts_tokens() {
+    for id in [None, Some("order-2".to_string())] {
+        let (tap, notifier) = tap(true, false);
+        let loose = Fill {
+            id,
+            ..fill("order-2", 0.5)
+        };
+        tap.record_fills(&[fill("order-2", 0.1), loose], &store(Vec::new()));
+        tap.flush_fills(&store(Vec::new()), true);
+        let queued = sent(&notifier);
+        assert_eq!(queued.len(), 1);
+        assert!(queued[0].get("fillTokens").is_none(), "{}", queued[0]);
+    }
+}
+
+/// Two partials with distinct execution ids but equal size and price are two tokens.
+#[tokio::test(start_paused = true)]
+async fn equal_partials_with_execution_ids_list_two_tokens() {
+    let (tap, notifier) = tap(true, false);
+    let first = Fill {
+        id: Some("exec-a".into()),
+        ..fill("order-2", 0.5)
+    };
+    let second = Fill {
+        id: Some("exec-b".into()),
+        ..first.clone()
+    };
+    tap.record_fills(&[first.clone(), second.clone()], &store(Vec::new()));
+    tap.flush_fills(&store(Vec::new()), true);
+    let tokens = tokens_of(&sent(&notifier)[0]);
+    assert_eq!(tokens.len(), 2);
+    assert_ne!(tokens[0], tokens[1]);
+}
+
+/// Past the cap a push lists no tokens, so the phone always shows it.
+#[tokio::test(start_paused = true)]
+async fn a_burst_past_the_token_cap_carries_none() {
+    let (over, notifier) = tap(true, false);
+    let fills: Vec<Fill> = (0..=crate::host_notify::MAX_FILL_TOKENS)
+        .map(|n| Fill {
+            id: Some(format!("exec-{n}")),
+            ..fill("order-2", 0.01)
+        })
+        .collect();
+    over.record_fills(&fills, &store(Vec::new()));
+    over.flush_fills(&store(Vec::new()), true);
+    let queued = sent(&notifier);
+    assert_eq!(queued.len(), 1);
+    assert!(queued[0].get("fillTokens").is_none(), "{}", queued[0]);
+
+    let (capped, capped_notifier) = tap(true, false);
+    capped.record_fills(
+        &fills[..crate::host_notify::MAX_FILL_TOKENS],
+        &store(Vec::new()),
+    );
+    capped.flush_fills(&store(Vec::new()), true);
+    assert_eq!(
+        tokens_of(&sent(&capped_notifier)[0]).len(),
+        crate::host_notify::MAX_FILL_TOKENS
+    );
+}
+
+/// Only fills carry tokens.
+#[test]
+fn other_kinds_carry_no_push_tokens() {
+    let scope = Scope::new("auth0|u1", "bybit", "synthetic-main", "venue-account");
+    let notification = HostNotification::build(
+        &scope,
+        crate::host_notify::shutdown_warning(false, 1_795_103_600_000),
+        false,
+        1,
+    );
+    assert!(
+        serde_json::to_value(&notification)
+            .unwrap()
+            .get("fillTokens")
+            .is_none()
     );
 }

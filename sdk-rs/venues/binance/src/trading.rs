@@ -1520,6 +1520,8 @@ impl BinanceFutures {
                                         .unwrap_or("Binance batch order rejected");
                                     let mut detail = if code == REDUCE_ONLY_REJECT {
                                         VenueError::reduce_only_refused(message)
+                                    } else if code == POST_ONLY_REJECTED {
+                                        VenueError::post_only_refused(message, message)
                                     } else {
                                         VenueError::new(message).venue_message(message)
                                     }
@@ -1771,6 +1773,9 @@ impl BinanceFutures {
                     (Some(gone), None) => safe_cex_engine::error::with_detail(gone, &detail),
                     _ => match &modify_symbol {
                         Some(symbol) if refused => self.modify_refusal_text(symbol, code, &detail),
+                        None if refused && code == POST_ONLY_REJECTED => {
+                            safe_cex_engine::error::post_only_refused_text(&detail)
+                        }
                         _ => detail,
                     },
                 };
@@ -1798,9 +1803,13 @@ impl BinanceFutures {
                         ..VenueError::new(told.clone())
                     });
                 }
-                let Ok(fact) = cx.classify_write(&context, &BINANCE, native.as_ref(), &told) else {
+                let Ok(mut fact) = cx.classify_write(&context, &BINANCE, native.as_ref(), &told)
+                else {
                     return;
                 };
+                if matches!(code, UNKNOWN_ORDER | NO_SUCH_ORDER) && gone.is_none() {
+                    fact = fact.order_gone();
+                }
                 native_fact = Some(if unproven { fact.unproven() } else { fact });
             }
             if let Some(job) = self.trading.jobs.get_mut(&command)

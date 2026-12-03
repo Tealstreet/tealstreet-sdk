@@ -279,6 +279,7 @@ it('keeps closed history row evidence through worker serialization without extra
 
 describe('closed history diagnostic tags', () => {
   it.each([
+    'ORDER_GONE',
     'HISTORY_RATE_LIMITED',
     'HISTORY_AUTH_INVALID',
     'HISTORY_AUTH_PERMISSION',

@@ -150,6 +150,17 @@ never from a snapshot or a rejoin replay:
   IOC or capped market order whose remainder was cancelled in the fill's own
   batch, and a full fill whose row the venue removed in that batch. It collapses per order through an
   opaque hash; order ids, prices and sizes stay on the box.
+  **Each fill lists its push tokens (TEAL-160).** `fillTokens` holds one
+  `host_notify::fill_push_token` per fill the debounced notification covers, in
+  order, at most `MAX_FILL_TOKENS` (16; a longer burst sends none). A burst
+  holding a fill without its own execution id (none, or the order id) sends
+  none either: equal partials of one order would share a token. A token is the first 16 bytes of a domain-separated SHA-256
+  (`fill-push/v2`) of the Auth0 subject, the init's exchange and account names
+  (order and execution ids repeat across venues and accounts: Binance spot client
+  ids and USD-M order ids) and the fill exactly as its flush frame carries it
+  (symbol, order id, event id, side, f64 price and amount bits), so the user's phone
+  derives the same token from the fill it decoded and hides the push only when
+  it already toasted every one of them. Ids never leave the box.
   **Each fill carries a placement claim (AGT-196).** Two Tealstreet users can
   connect the same venue account; each gets its own resident and both private
   streams carry every fill on it. The box reports every fill, as before, plus

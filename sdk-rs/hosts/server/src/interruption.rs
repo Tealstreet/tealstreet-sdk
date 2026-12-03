@@ -1,4 +1,6 @@
-//! One-shot, user-owned interruption notices. No socket or box owns the pending notice.
+//! User-owned interruption notices. No socket or box owns the pending notice.
+//! An opted-in join (`serverNoticesPerDevice`) hears it on every join until the
+//! marker expires and dedupes it by `noticeId`; any other join hears it once per user.
 use crate::{envelope, out::Out};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -49,27 +51,27 @@ impl Marker {
         Some(marker)
     }
     fn notice(&self, account: &str, display: &str) -> String {
-        if self.reason == Reason::WaitingForKey {
-            return envelope::algo_notice(
-                account,
-                &format!(
+        let (text, code) = if self.reason == Reason::WaitingForKey {
+            (
+                format!(
                     "Trading on the previous server ({display}) was interrupted and needs your key again. Saved TWAPs can be restored paused. Check your open orders before restarting automated orders."
                 ),
-                None,
-            );
-        }
-        envelope::algo_notice(
-            account,
-            &format!(
-                "Your automated orders on the previous server ({}) were stopped. Check your open orders before restarting them.",
-                display
-            ),
-            None,
-        )
+                envelope::NoticeCode::ServerInterruptedKeyNeeded,
+            )
+        } else {
+            (
+                format!(
+                    "Your automated orders on the previous server ({display}) were stopped. Check your open orders before restarting them."
+                ),
+                envelope::NoticeCode::ServerOwnerReleased,
+            )
+        };
+        envelope::server_notice(account, &text, code, &self.at.to_string())
     }
 }
 struct Pending {
     marker: Marker,
+    /// Some join heard it, which ends the one-shot for joins that did not opt in.
     sent: bool,
     until: Instant,
 }
@@ -250,19 +252,36 @@ impl Notices {
         ))
     }
 
-    pub fn deliver(&self, user: &str, account: &str, out: &Out) -> bool {
-        self.deliver_for(user, account, out, None)
+    /// `per_device`: the join opted in with `serverNoticesPerDevice`, so it hears the notice
+    /// whether or not another join did (TEAL-206).
+    pub fn deliver(&self, user: &str, account: &str, out: &Out, per_device: bool) -> bool {
+        self.deliver_for(user, account, out, None, per_device)
     }
-    pub(crate) fn deliver_waiting_for_key(&self, user: &str, account: &str, out: &Out) -> bool {
-        self.deliver_for(user, account, out, Some(Reason::WaitingForKey))
+    pub(crate) fn deliver_waiting_for_key(
+        &self,
+        user: &str,
+        account: &str,
+        out: &Out,
+        per_device: bool,
+    ) -> bool {
+        self.deliver_for(user, account, out, Some(Reason::WaitingForKey), per_device)
     }
-    fn deliver_for(&self, user: &str, account: &str, out: &Out, reason: Option<Reason>) -> bool {
+    fn deliver_for(
+        &self,
+        user: &str,
+        account: &str,
+        out: &Out,
+        reason: Option<Reason>,
+        per_device: bool,
+    ) -> bool {
         let mut entries = self.users.lock().unwrap();
         prune(&mut entries);
         let Some(pending) = entries.get_mut(user).and_then(|user| user.marker.as_mut()) else {
             return false;
         };
-        if pending.sent || reason.is_some_and(|reason| pending.marker.reason != reason) {
+        if (pending.sent && !per_device)
+            || reason.is_some_and(|reason| pending.marker.reason != reason)
+        {
             return false;
         }
         let display = self
@@ -301,6 +320,21 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("needs your key again")
+        );
+        assert_eq!(
+            notice["d"]["data"][1]["noticeCode"],
+            "server_interrupted_key_needed"
+        );
+        let released = Marker {
+            reason: Reason::OwnerReleased,
+            from_box: "01".into(),
+            at: 1000,
+        };
+        let notice: serde_json::Value =
+            serde_json::from_str(&released.notice("acct", "01")).unwrap();
+        assert_eq!(
+            notice["d"]["data"][1]["noticeCode"],
+            "server_owner_released"
         );
     }
     #[tokio::test(start_paused = true)]
@@ -360,7 +394,7 @@ mod tests {
         tokio::time::advance(RETENTION + Duration::from_millis(1)).await;
         assert!(!a.must_pause("job-a", a.epoch(None)));
         let (out, _messages, _) = Out::channel(1);
-        assert!(!notices.deliver("u", "account-a", &out));
+        assert!(!notices.deliver("u", "account-a", &out, false));
         assert!(notices.users.lock().unwrap().is_empty());
     }
 
@@ -373,9 +407,9 @@ mod tests {
             at: crate::accounts::now_ms(),
         };
         let (out, mut messages, _) = Out::channel(4);
-        assert!(!notices.deliver("u", "acct", &out));
+        assert!(!notices.deliver("u", "acct", &out, false));
         notices.record("u", marker.clone()).unwrap();
-        assert!(notices.deliver("u", "acct", &out));
+        assert!(notices.deliver("u", "acct", &out, false));
         let message: serde_json::Value =
             serde_json::from_str(&messages.recv().await.unwrap()).unwrap();
         assert_eq!(message["d"]["op"], "error");
@@ -387,8 +421,67 @@ mod tests {
                 .contains("previous server")
         );
         notices.record("u", marker).unwrap();
-        assert!(!notices.deliver("u", "other-account", &out));
-        assert!(!notices.deliver("other-user", "acct", &out));
+        assert!(!notices.deliver("u", "other-account", &out, false));
+        assert!(!notices.deliver("other-user", "acct", &out, false));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn per_device_joins_each_hear_the_notice_until_its_marker_expires() {
+        // TEAL-206: a fresh browser with no algos must not use up the device that has them.
+        let notices = Notices::default();
+        let at = crate::accounts::now_ms();
+        notices
+            .record(
+                "u",
+                Marker {
+                    reason: Reason::LeaseExpired,
+                    from_box: "01".into(),
+                    at,
+                },
+            )
+            .unwrap();
+        let (out, mut messages, _) = Out::channel(8);
+        for _ in 0..2 {
+            assert!(notices.deliver("u", "acct", &out, true));
+            let message: serde_json::Value =
+                serde_json::from_str(&messages.recv().await.unwrap()).unwrap();
+            assert_eq!(message["d"]["data"][1]["noticeId"], at.to_string());
+            assert_eq!(
+                message["d"]["data"][1]["noticeCode"],
+                "server_owner_released"
+            );
+        }
+        assert!(
+            !notices.deliver("u", "acct", &out, false),
+            "a per-device delivery uses up the legacy one-shot"
+        );
+        assert!(!notices.deliver("other-user", "acct", &out, true));
+        tokio::time::advance(RETENTION).await;
+        assert!(
+            !notices.deliver("u", "acct", &out, true),
+            "the marker's TTL ends it"
+        );
+    }
+    #[tokio::test]
+    async fn a_legacy_delivery_leaves_the_notice_for_per_device_joins() {
+        let notices = Notices::default();
+        notices
+            .record(
+                "u",
+                Marker {
+                    reason: Reason::WaitingForKey,
+                    from_box: "01".into(),
+                    at: crate::accounts::now_ms(),
+                },
+            )
+            .unwrap();
+        let (out, _messages, _) = Out::channel(8);
+        assert!(notices.deliver("u", "acct", &out, false));
+        assert!(
+            !notices.deliver("u", "acct", &out, false),
+            "legacy stays once per user"
+        );
+        assert!(notices.deliver_waiting_for_key("u", "acct", &out, true));
+        assert!(notices.deliver("u", "acct", &out, true));
     }
     #[tokio::test]
     async fn failed_enqueue_keeps_the_notice_for_the_next_connection() {
@@ -404,9 +497,9 @@ mod tests {
             )
             .unwrap();
         let (out, _, _) = Out::channel(1);
-        assert!(!notices.deliver("u", "acct", &out));
+        assert!(!notices.deliver("u", "acct", &out, false));
         let (out, _messages, _) = Out::channel(1);
-        assert!(notices.deliver("u", "acct", &out));
+        assert!(notices.deliver("u", "acct", &out, false));
     }
     #[tokio::test]
     async fn opaque_router_ids_are_displayed_without_display_name_validation() {
@@ -419,7 +512,7 @@ mod tests {
             )
             .unwrap();
             notices.record(user, marker).unwrap();
-            assert!(notices.deliver(user, "acct", &out));
+            assert!(notices.deliver(user, "acct", &out, false));
             assert!(
                 messages
                     .recv()
