@@ -5640,7 +5640,14 @@ impl<V: Venue> Engine<V> {
         let parsed = crate::ingest::parse(frame)?;
         let expired = self.io.core.setting_holds.expire(now);
         let kept = self.io.core.setting_holds.keep(&self.store);
-        let applied = crate::ingest::apply(&mut self.store, &mut self.ingest, &parsed, snapshot)?;
+        let applied =
+            match crate::ingest::apply(&mut self.store, &mut self.ingest, &parsed, snapshot) {
+                Ok(applied) => applied,
+                Err(error) => {
+                    crate::setting_holds::SettingHolds::reimpose(&mut self.store, kept);
+                    return Err(error);
+                }
+            };
         // Only a frame carrying CAPABILITIES (a snapshot) says; others keep it.
         if let Some(read_covers) = applied.read_covers {
             self.source_read_covers = read_covers;
