@@ -191,22 +191,50 @@ impl BybitLinear {
             .store
             .order(&read.order_id)
             .map(|order| order.filled.max(mapped.orders[0].filled));
+        // A timed read fences the whole order, so it reconciles every row the order
+        // has, stored or read, not only those the amend named (Codex on #4026).
+        let mut ids: Vec<String> = read.rows.iter().map(|row| row.id.clone()).collect();
+        if ordered {
+            let stored = cx
+                .store
+                .orders()
+                .iter()
+                .filter(|order| order.parent_id.as_deref() == Some(read.order_id.as_str()))
+                .map(|order| order.id.clone());
+            for id in mapped
+                .orders
+                .iter()
+                .map(|order| order.id.clone())
+                .chain(stored)
+            {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
         let mut behind = false;
-        for row in &read.rows {
-            let shown = mapped.orders.iter().find(|order| order.id == row.id);
-            let stored = cx.store.order(&row.id);
+        for id in &ids {
+            let observed = read
+                .rows
+                .iter()
+                .find(|row| row.id == *id)
+                .map(|row| row.observed);
+            let shown = mapped.orders.iter().find(|order| order.id == *id);
+            let stored = cx.store.order(id);
             let already = match (stored, shown) {
                 (None, None) => true,
                 (Some(stored), Some(shown)) => reads(stored, (shown.price, shown.amount)),
                 _ => false,
             };
             let movable = stored.is_some_and(|order| {
-                order.status == OrderStatus::Open && (ordered || reads(order, row.observed))
+                order.status == OrderStatus::Open
+                    && (ordered || observed.is_some_and(|observed| reads(order, observed)))
             });
             if already {
                 continue;
             }
-            // Untimed and changed since the send, or no longer resting: re-read.
+            // Untimed and changed since the send, no longer resting, or a row the
+            // store lacks: re-read.
             if !movable {
                 behind = true;
                 continue;
@@ -216,7 +244,7 @@ impl BybitLinear {
                     last_update: now,
                     ..order.clone()
                 }),
-                None => cx.store.remove_orders(&[row.id.as_str()]),
+                None => cx.store.remove_orders(&[id.as_str()]),
             }
         }
         if let Some(filled) = filled {
@@ -228,9 +256,10 @@ impl BybitLinear {
                 },
             );
         }
-        // Moved or already shown, the read's time joins the order's writes.
-        self.account
-            .note_amend_proven(&read.order_id, mapped.updated);
+        // Moved or already shown, the read's time joins the order's writes. Left
+        // behind, it fences nothing, so the re-read's rows can land.
+        let at = mapped.updated.filter(|_| !behind);
+        self.account.note_amend_proven(&read.order_id, at);
         if behind {
             self.refresh_order_source(cx);
         }

@@ -975,3 +975,39 @@ fn a_frame_at_the_stored_time_lacking_a_stored_leg_keeps_it_and_re_reads() {
         h.paths()
     );
 }
+
+#[test]
+fn a_confirming_read_applies_an_independent_leg_change_it_fences() {
+    let stop = |level: &str| format!(r#","stopLoss":"{level}","slTriggerBy":"MarkPrice""#);
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, &stop("90")));
+    h.requests.clear();
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    // The stop moved elsewhere meanwhile; the read shows both.
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, &stop("95")));
+    assert_eq!(shape(&h, "o1").0, 101.0);
+    assert_eq!(h.engine.store().order("o1__stop_loss").unwrap().price, 95.0);
+    // The same state's frame at the fenced time is no conflict.
+    h.requests.clear();
+    h.message("/v5/private", &row("101", "1", "0", 2_000, &stop("95")));
+    assert_eq!(h.engine.store().order("o1__stop_loss").unwrap().price, 95.0);
+    assert!(
+        !h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT"),
+        "{:?}",
+        h.paths()
+    );
+}
+
+#[test]
+fn a_confirming_leg_read_applies_an_independent_parent_change_it_fences() {
+    let stop = |level: &str| format!(r#","stopLoss":"{level}","slTriggerBy":"MarkPrice""#);
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, &stop("90")));
+    h.requests.clear();
+    let request = amend(&mut h, "o1__stop_loss", Some(92.0), None);
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("102", "1", "0", 2_000, &stop("92")));
+    assert_eq!(h.engine.store().order("o1__stop_loss").unwrap().price, 92.0);
+    assert_eq!(shape(&h, "o1").0, 102.0);
+}
