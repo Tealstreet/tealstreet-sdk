@@ -321,6 +321,8 @@ struct Job {
     brackets: Vec<Bracket>,
     /// Native ids of every regular order this command cancels, cascade read or not.
     cancelling_regular: Vec<String>,
+    /// Ids cancelled from a kept copy, whose row a snapshot dropped (TEAL-289).
+    lost: Vec<String>,
 }
 /// An entry cancelled with zero fill takes its standalone TP/SL legs with it.
 struct Cascade {
@@ -1669,13 +1671,26 @@ impl Okx {
         let mut legs = Vec::new();
         let mut seen = HashSet::new();
         let mut optimistic = Vec::new();
+        let mut lost = Vec::new();
+        // A row a snapshot dropped may still rest: its kept copy names its instrument
+        // and algo family (AGT-394, TEAL-289).
+        let row = |id: &str| cx.store.order(id).or_else(|| cx.store.lost_order(id));
         for id in &ids {
-            let (inst_id, native, algo) = if let Some(o) = cx.store.order(id) {
+            let (inst_id, native, algo) = if let Some(o) = row(id) {
                 let m = cx
                     .store
                     .market(&o.symbol)
                     .ok_or_else(|| "unknown market".to_owned())?;
-                optimistic.push((id.clone(), o.status));
+                if cx.store.order(id).is_some() {
+                    optimistic.push((id.clone(), o.status));
+                } else {
+                    lost.push(id.clone());
+                    if kept_sibling(cx, &ids, o) {
+                        return Err(format!(
+                            "Order {id} is one leg of an OKX stop-loss and take-profit pair that isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+                        ));
+                    }
+                }
                 if let Some(stop) = lone_leg(cx, &ids, o, &self.trading.algo_orders) {
                     // Cancel-algos would take the sibling leg with it.
                     if seen.insert((m.id.as_str(), native_id(id))) {
@@ -1687,9 +1702,7 @@ impl Okx {
             } else if let Some(order) = self.trading.acknowledged.get(id) {
                 (order.inst_id.as_str(), id.as_str(), order.algo)
             } else {
-                return Err(format!(
-                    "Order {id} not found; cancellation requires a reconciled order"
-                ));
+                return Err(unreconciled_cancel(cx.store, id));
             };
             if !seen.insert((inst_id, native)) {
                 continue;
@@ -1739,7 +1752,7 @@ impl Okx {
         let cancelling: Vec<String> = ids
             .iter()
             .filter(|id| {
-                cx.store.order(id).map_or_else(
+                row(id).map_or_else(
                     || self.trading.acknowledged.get(*id).is_some_and(|a| a.algo),
                     |o| is_algo(o.kind),
                 )
@@ -1752,7 +1765,7 @@ impl Okx {
         for id in &ids {
             // A lot of a bracket too large to link: its legs stay, so say so.
             let client = self.trading.link(id).map(str::to_owned).or_else(|| {
-                cx.store.order(id).map_or_else(
+                row(id).map_or_else(
                     || {
                         self.trading
                             .acknowledged
@@ -1763,11 +1776,7 @@ impl Okx {
                 )
             });
             if client.as_deref().is_some_and(unlinked_lot) {
-                if cx
-                    .store
-                    .order(id)
-                    .is_none_or(|o| o.filled == 0.0 && !is_algo(o.kind))
-                {
+                if row(id).is_none_or(|o| o.filled == 0.0 && !is_algo(o.kind)) {
                     unlinked.push(format!(
                         "Entry {id} is one part of an order split into more than {MAX_LINKED_LOTS} parts, which OKX can’t link to its stop-loss and take-profit, so they may still be open. Cancel them if you no longer want them"
                     ));
@@ -1788,7 +1797,7 @@ impl Okx {
                     })
                     .map(str::to_owned)
             };
-            let (inst_id, known) = match cx.store.order(id) {
+            let (inst_id, known) = match row(id) {
                 Some(entry)
                     if !is_algo(entry.kind)
                         && entry.filled == 0.0
@@ -1854,6 +1863,7 @@ impl Okx {
         result.continue_cancel_errors = true;
         result.cascade = cascade;
         result.cancelling_regular = cancelling_regular;
+        result.lost = lost;
         result.cancel_report.unconfirmed = unlinked;
         result.cancel_report.unlinked = unlinked_entries;
         Ok(result)
@@ -3352,6 +3362,18 @@ impl Okx {
                 &requested,
             );
             job.effective |= acks.iter().any(|a| matches!(a.s_code, "" | "0"));
+            // Cancelled or absent at OKX (51400): a kept copy ends; a read relists it if live.
+            let ended: Vec<&str> = job
+                .lost
+                .iter()
+                .filter(|id| {
+                    acks.iter().zip(&requested).any(|(ack, target)| {
+                        matches!(ack.s_code, "" | "0" | "51400") && target.id() == native_id(id)
+                    })
+                })
+                .map(String::as_str)
+                .collect();
+            cx.store.forget_lost_orders(&ended);
             // An ID-less entry is read back only once OKX accepted its cancel (a
             // refused or already-gone row left nothing this client orphaned) and
             // only if the cancel row itself didn't already show a non-bracket id.
@@ -4390,6 +4412,7 @@ fn job(steps: Vec<Step>, finish: Finish) -> Job {
         cascade: Vec::new(),
         brackets: Vec::new(),
         cancelling_regular: Vec::new(),
+        lost: Vec::new(),
     }
 }
 /// `Some(true)` when cancelling `order`, the SL leg of a two-leg OKX algo whose
@@ -4418,6 +4441,34 @@ fn lone_leg(
             && !observed.get(&sibling).is_some_and(|algo| algo.trigger)
     });
     (held && !cancelling.contains(&sibling)).then_some(stop)
+}
+/// A kept leg whose sibling is known only from its own kept copy: cancel-algos could
+/// take that sibling too, and a leg deletion needs a two-leg algo OKX may not hold.
+fn kept_sibling(cx: &Cx<'_, Pending>, cancelling: &[String], order: &Order) -> bool {
+    let sibling = match order.kind {
+        OrderType::StopLoss => order.id.strip_suffix("_sl").map(|a| format!("{a}_tp")),
+        OrderType::TakeProfit => order.id.strip_suffix("_tp").map(|a| format!("{a}_sl")),
+        _ => None,
+    };
+    sibling.is_some_and(|sibling| {
+        !cancelling.contains(&sibling)
+            && cx
+                .store
+                .lost_order(&sibling)
+                .is_some_and(|o| o.symbol == order.symbol)
+    })
+}
+/// Why a cancel of `id` with no row, kept copy or acknowledgement is refused unsent.
+fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
+    if store.loaded().orders {
+        format!(
+            "Order {id} isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        )
+    } else {
+        format!(
+            "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
+        )
+    }
 }
 fn is_algo(kind: OrderType) -> bool {
     !matches!(kind, OrderType::Limit | OrderType::Market)
