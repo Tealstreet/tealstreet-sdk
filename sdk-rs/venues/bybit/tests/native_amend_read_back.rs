@@ -1076,3 +1076,57 @@ fn a_read_back_older_than_the_stored_row_still_takes_its_fill() {
     read_back(&mut h, "o1", &listed("101", "1", "0.4", 2_000, ""));
     assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.4, 0.6));
 }
+
+#[test]
+fn a_cleared_leg_goes_with_the_frame_before_its_read_back_without_a_re_read_loop() {
+    let stop = r#","stopLoss":"90","slTriggerBy":"MarkPrice""#;
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, stop));
+    h.requests.clear();
+    h.command(Command::CancelOrders {
+        command: 7,
+        ids: vec!["o1__stop_loss".into()],
+    });
+    let request = h.take("/v5/order/amend");
+    ack(&mut h, &request, "o1");
+    // The venue's frame and the read-back both carry the clear's time.
+    h.message(
+        "/v5/private",
+        &row("100", "1", "0", 2_000, r#","stopLoss":"""#),
+    );
+    assert!(h.engine.store().order("o1__stop_loss").is_none());
+    read_back(
+        &mut h,
+        "o1",
+        &listed("100", "1", "0", 2_000, r#","stopLoss":"""#),
+    );
+    assert!(h.engine.store().order("o1__stop_loss").is_none());
+    assert!(
+        !h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT"),
+        "{:?}",
+        h.paths()
+    );
+}
+
+#[test]
+fn a_read_back_older_than_a_frame_that_cleared_the_leg_leaves_it_gone() {
+    let stop = r#","stopLoss":"90","slTriggerBy":"MarkPrice""#;
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, stop));
+    h.command(Command::CancelOrders {
+        command: 7,
+        ids: vec!["o1__stop_loss".into()],
+    });
+    let request = h.take("/v5/order/amend");
+    ack(&mut h, &request, "o1");
+    h.message(
+        "/v5/private",
+        &row("100", "1", "0", 3_000, r#","stopLoss":"""#),
+    );
+    read_back(
+        &mut h,
+        "o1",
+        &listed("100", "1", "0", 2_000, r#","stopLoss":"""#),
+    );
+    assert!(h.engine.store().order("o1__stop_loss").is_none());
+}

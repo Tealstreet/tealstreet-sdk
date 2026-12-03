@@ -118,7 +118,8 @@ These cases move nothing and re-read the orders:
 - a read at a write's own time that shows something else.
 
 A read older than a recorded write moves nothing and needs no re-read, since the
-newer write already stands. A confirming read keeps the larger of its own fill
+newer write already stands: a timed resting frame carries the order's whole state,
+so it also removes a stored leg it no longer shows, as a census row does. A confirming read keeps the larger of its own fill
 and the stored one, even when the row already showed it, and records its time.
 The proof also bumps the order revision, so a Hyro snapshot read before it is
 read again.

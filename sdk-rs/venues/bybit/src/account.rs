@@ -2812,6 +2812,24 @@ impl BybitLinear {
             }
             self.account.note_order_write(&parent, mapped.updated);
             keep_larger_fill(cx.store, &mut mapped);
+            // A timed resting frame is the order's whole state, as a census row is:
+            // a stored leg it no longer carries is gone (Claude on #4026).
+            if mapped.updated.is_some() {
+                let gone: Vec<String> = cx
+                    .store
+                    .orders()
+                    .iter()
+                    .filter(|order| {
+                        order.parent_id.as_deref() == Some(parent.as_str())
+                            && !mapped.orders.iter().any(|shown| shown.id == order.id)
+                    })
+                    .map(|order| order.id.clone())
+                    .collect();
+                if !gone.is_empty() {
+                    let ids: Vec<&str> = gone.iter().map(String::as_str).collect();
+                    cx.store.remove_orders(&ids);
+                }
+            }
         } else if mapped.terminal {
             self.account.note_order_write(&parent, mapped.updated);
         }
