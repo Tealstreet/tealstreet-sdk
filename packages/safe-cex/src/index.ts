@@ -259,8 +259,8 @@ export const createPublicExchange = async (
   return createExchange(exchangeName, buildPublicExchangeOptions(exchangeName, options), store);
 };
 
-export { setTelemetrySink } from './telemetry';
-export type { CommandTelemetryIdentity, CommandTelemetryObserver, TelemetryContext, TelemetrySink } from './telemetry';
+export { createCancelTelemetry, setTelemetrySink } from './telemetry';
+export type { CancelTelemetry, TelemetryContext, TelemetrySink } from './telemetry';
 
 /**
  * Account-based exchange creation

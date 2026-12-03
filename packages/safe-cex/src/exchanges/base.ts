@@ -6,7 +6,7 @@ import type { JoinProofResponse } from '../joinProof.types';
 import type { PositionRecord } from '../journal/position.types';
 import type { FrameStore } from '../store/frameStore';
 import type { WorkerFrameRejection } from '../store/workerFrameRecoveryScopes';
-import type { CommandTelemetryObserver } from '../telemetry';
+import type { CancelTelemetry } from '../telemetry';
 import type { EnhancedAxiosError } from '../utils/axiosErrorEnhancer';
 import type { HttpFailureRecord } from '../utils/httpFailureContext';
 import type {
@@ -534,7 +534,7 @@ export interface Exchange {
   mintClientOrderId: (opts: PlaceOrderOpts) => string | undefined;
   findOrderByClientOrderId: (symbol: string, clientOrderId: string) => Promise<ClientOrderLookup>;
   updateOrder: (opts: UpdateOrderOpts) => Promise<string[]>;
-  cancelOrders: (orders: Order[], onCommandIdentity?: CommandTelemetryObserver) => Promise<void>;
+  cancelOrders: (orders: Order[], telemetry?: CancelTelemetry) => Promise<void>;
   cancelSymbolOrders: (symbol: string) => Promise<void>;
   cancelAllOrders: () => Promise<void>;
   scheduleCancel: (time?: number | null) => Promise<void>;
@@ -1257,7 +1257,7 @@ export class BaseExchange implements Exchange {
     return [] as string[];
   };
 
-  cancelOrders = async (_orders: Order[], _onCommandIdentity?: CommandTelemetryObserver) => {
+  cancelOrders = async (_orders: Order[], _telemetry?: CancelTelemetry) => {
     await Promise.reject(new Error('Not implemented'));
   };
 
@@ -2099,7 +2099,7 @@ export class BaseExchange implements Exchange {
       };
       this.emitter.on('callMethod:done', handleDone);
       try {
-        // Cancel identity observers belong to the page engine and cannot cross structured clone.
+        // Cancel telemetry belongs to the page request, never the worker's command.
         const workerArgs = method === 'cancelOrders' ? args.slice(0, 1) : args;
         this.emitter.dispatch('callMethod', {
           method,
@@ -2286,6 +2286,7 @@ export class BaseExchange implements Exchange {
           key !== 'sentryExtra' &&
           key !== 'suppressConsoleLog' &&
           key !== 'transientRead' &&
+          key !== 'cancelRequestId' &&
           key !== 'engineEvent' &&
           key !== 'classified',
       ),
@@ -2411,6 +2412,9 @@ export class BaseExchange implements Exchange {
         reportException(errorObject, {
           engine: {
             instanceId: this.engineInstanceId,
+            ...(typeof structuredExtraData.cancelRequestId === 'string'
+              ? { requestId: structuredExtraData.cancelRequestId }
+              : {}),
             ...(typeof commandId === 'number' && Number.isSafeInteger(commandId) && commandId > 0 ? { commandId } : {}),
           },
           tags: {

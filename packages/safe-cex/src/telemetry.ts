@@ -1,7 +1,20 @@
+import { nanoid } from 'nanoid';
+
 import { diagnosticText, redactDiagnosticData } from './utils/diagnosticRedaction';
 
-export type CommandTelemetryIdentity = Readonly<{ instanceId: string; commandId: number }>;
-export type CommandTelemetryObserver = (identity: CommandTelemetryIdentity) => void;
+export type CancelTelemetry = Readonly<{ requestId: string }>;
+const cancelRequests = new WeakMap<object, string>();
+
+/** Mint before calling cancelOrders, so the host can mark this exact request before capture. */
+export const createCancelTelemetry = (): CancelTelemetry => {
+  const telemetry = Object.freeze({ requestId: nanoid() });
+  cancelRequests.set(telemetry, telemetry.requestId);
+  return telemetry;
+};
+
+/** Read only SDK-minted objects, without evaluating caller properties or callbacks. */
+export const cancelTelemetryId = (value: unknown): string | undefined =>
+  value !== null && typeof value === 'object' ? cancelRequests.get(value) : undefined;
 
 /**
  * Where safe-cex reports errors and product events. Nothing is sent unless the host
@@ -9,7 +22,7 @@ export type CommandTelemetryObserver = (identity: CommandTelemetryIdentity) => v
  */
 export interface TelemetryContext {
   /** Page-engine correlation only; never derived from an account or its credentials. */
-  engine?: { instanceId: string; commandId?: number };
+  engine?: { instanceId: string; requestId?: string; commandId?: number };
   tags?: Record<string, unknown>;
   extra?: Record<string, unknown>;
 }

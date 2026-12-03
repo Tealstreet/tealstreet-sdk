@@ -678,9 +678,6 @@ export class EngineHost {
       // work that should not outlive it (RUST_COMMAND_TIMEOUT.md).
       const json = JSON.stringify(reply === undefined ? command : { ...command, command: reply, timeoutMs });
       const actions = this.invoke(this.engine.command, json, startedAt);
-      if (reply !== undefined) {
-        try { options?.onCommandId?.(reply); } catch { /* Telemetry cannot change the command outcome. */ }
-      }
       this.stage(reply, 'accepted');
       this.runFor(reply, actions);
       if (reply === undefined && this.deadError) return Promise.reject(this.deadError);

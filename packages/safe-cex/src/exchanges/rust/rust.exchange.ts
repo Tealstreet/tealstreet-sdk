@@ -15,7 +15,7 @@ import type {
 } from '@tealstreet/safe-cex-wasm/host';
 import type { ExchangeErrorKind } from '../../commandOutcome';
 import type { JoinProofResponse } from '../../joinProof.types';
-import type { CommandTelemetryObserver } from '../../telemetry';
+import type { CancelTelemetry } from '../../telemetry';
 import type {
   AccountGreeks,
   Candle,
@@ -86,6 +86,7 @@ import { wooOrdersToPositionRecords } from '../../journal/woo.position-adapter';
 import { SECONDARY_READ_KEYS_ENABLED } from '../../secondaryReadKeys';
 import { FrameApplyError, FrameStore } from '../../store/frameStore';
 import { WorkerFrameRecoveryScopes } from '../../store/workerFrameRecoveryScopes';
+import { cancelTelemetryId } from '../../telemetry';
 import { bybitPublicRateLimitReport } from '../../transport/bybitPublicRateLimitTelemetry';
 import { assertEngineAccountRouting, createEngineTransport, withSecondaryReadKeyPolicy } from '../../transport/engine';
 import { withRequestsLog } from '../../transport/requestsLog';
@@ -2343,7 +2344,8 @@ export class RustEngineExchange extends BaseExchange {
       const callerReports =
         this.options.callerReportsPlacementFailures &&
         (method === 'placeOrder' || method === 'placeOrders' || method === 'placeOrderWithClientOrderId');
-      if (!callerReports) this.reportCommandError(error);
+      if (!callerReports)
+        this.reportCommandError(error, undefined, method === 'cancelOrders' ? cancelTelemetryId(args[1]) : undefined);
       throw error;
     }
   };
@@ -3197,7 +3199,7 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   /** `op` is the failed command's, when known: only a listed read is tagged transient. */
-  private reportCommandError = (error: unknown, op?: string): void => {
+  private reportCommandError = (error: unknown, op?: string, cancelRequestId?: string): void => {
     // The terminal engine notification already reports all interrupted commands.
     if (this.engineFailure) {
       markErrorReported(error);
@@ -3208,11 +3210,10 @@ export class RustEngineExchange extends BaseExchange {
     try {
       const transientRead =
         op !== undefined && TRANSIENT_READ_OPS.has(op) && isTransportFailure(classifiedError(error));
-      this.emitAndLogError(
-        error instanceof Error ? error : String(error),
-        undefined,
-        transientRead ? { transientRead, sentryTags: { transient_read_op: op } } : undefined,
-      );
+      this.emitAndLogError(error instanceof Error ? error : String(error), undefined, {
+        ...(transientRead ? { transientRead, sentryTags: { transient_read_op: op } } : {}),
+        ...(cancelRequestId ? { cancelRequestId } : {}),
+      });
     } catch {
       /* Diagnostic listeners cannot replace the original write outcome. */
     }
@@ -3226,13 +3227,13 @@ export class RustEngineExchange extends BaseExchange {
       timing,
       timeoutMs,
       assertCurrent,
-      onCommandId,
+      cancelRequestId,
     }: {
       report?: boolean;
       timing?: WriteTiming;
       timeoutMs?: number;
       assertCurrent?: () => void;
-      onCommandId?: (commandId: number) => void;
+      cancelRequestId?: string;
     } = {},
   ): Promise<T> => {
     // Unreported: the account has nothing to read, which is not an error the user caused.
@@ -3257,7 +3258,6 @@ export class RustEngineExchange extends BaseExchange {
         ...(assertCurrent ? { assertCurrent } : {}),
         ...(timing ? { onStage: timing.mark } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        ...(onCommandId ? { onCommandId } : {}),
       };
       // A call admitted before readiness must still belong to this engine at handoff.
       if (!this.algoOwnerCurrent(this.twapOwnerBinding)) {
@@ -3284,7 +3284,8 @@ export class RustEngineExchange extends BaseExchange {
         markErrorReported(error);
         const label = candleKind === 'rateLimited' ? 'candle read rate limited' : 'candle read unavailable';
         diagnosticConsole.warn(label, error);
-      } else if (report && !callerReports && !unsupportedHistory) this.reportCommandError(error, command.op);
+      } else if (report && !callerReports && !unsupportedHistory)
+        this.reportCommandError(error, command.op, cancelRequestId);
       throw error;
     }
   };
@@ -3301,10 +3302,10 @@ export class RustEngineExchange extends BaseExchange {
     claimed: ReturnType<typeof claimWriteTiming>,
     command: { op: string; [field: string]: unknown },
     assertCurrent?: () => void,
-    onCommandId?: (commandId: number) => void,
+    cancelRequestId?: string,
   ): Promise<T> => {
     try {
-      const result = await this.command<T>(command, { timing: claimed.timing, assertCurrent, onCommandId });
+      const result = await this.command<T>(command, { timing: claimed.timing, assertCurrent, cancelRequestId });
       if (claimed.owned) emitWriteTiming(this, claimed.timing, 'ok');
       return result;
     } catch (error) {
@@ -3415,14 +3416,17 @@ export class RustEngineExchange extends BaseExchange {
     return Array.isArray(result) ? result : withReplacementClientOrderId(result.orderIds, result.clientOrderId);
   };
 
-  cancelOrders = async (orders: Order[], onCommandIdentity?: CommandTelemetryObserver) => {
+  cancelOrders = async (orders: Order[], telemetry?: CancelTelemetry) => {
     const timing = claimWriteTiming('cancelOrders');
-    const onCommandId = onCommandIdentity
-      ? (commandId: number) => onCommandIdentity(Object.freeze({ instanceId: this.engineInstanceId, commandId }))
-      : undefined;
+    const cancelRequestId = cancelTelemetryId(telemetry);
     const descriptors = orders.map(({ id, symbol, type }) => ({ id, symbol, type }));
     if (this.capabilityRecord?.cancelWithSymbols) {
-      await this.writeCommand(timing, { op: 'cancelOrdersWithSymbols', orders: descriptors }, undefined, onCommandId);
+      await this.writeCommand(
+        timing,
+        { op: 'cancelOrdersWithSymbols', orders: descriptors },
+        undefined,
+        cancelRequestId,
+      );
     } else
       await this.writeCommand(
         timing,
@@ -3432,7 +3436,7 @@ export class RustEngineExchange extends BaseExchange {
           orders: descriptors,
         },
         undefined,
-        onCommandId,
+        cancelRequestId,
       );
   };
 

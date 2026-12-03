@@ -10,6 +10,7 @@ import { betaVenueFamily } from '@tealstreet/safe-cex-wasm/beta-venues';
 import { BETA_VENUES } from '../../exchanges/rust/betaVenues';
 import { RustEngineExchange, setWasmEngineLoader } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
+import { createCancelTelemetry } from '../../telemetry';
 import { OrderSide, OrderStatus, OrderType } from '../../types';
 
 // Read the native capability roster, not a second list of selected test venues.
@@ -125,14 +126,13 @@ describe('Every non-frame-fed beta venue keeps a manual writer', () => {
     expect(new Set(sourceVenues).size).toBe(sourceVenues.length);
   });
 
-  it.each(entries)('keeps cancel telemetry observers out of source RPCs through %s', async (entry) => {
+  it.each(entries)('keeps cancel telemetry out of source RPCs through %s', async (entry) => {
     const { exchange, senders } = mirror(sourceVenues[0], { signingMode: 'local' }, 'worker');
-    const onIdentity = vi.fn();
+    const telemetry = createCancelTelemetry();
     await (entry === 'direct'
-      ? exchange.cancelOrders(cancellations, onIdentity)
-      : exchange.callMethodInWorker('cancelOrders', cancellations, onIdentity));
+      ? exchange.cancelOrders(cancellations, telemetry)
+      : exchange.callMethodInWorker('cancelOrders', cancellations, telemetry));
     expect(senders.worker).toHaveBeenCalledExactlyOnceWith({ method: 'cancelOrders', args: [cancellations] });
-    expect(onIdentity).not.toHaveBeenCalled();
   });
 
   for (const venue of sourceVenues) {

@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { BaseExchange } from '../../exchanges/base';
 import { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
-import { setTelemetrySink } from '../../telemetry';
+import { cancelTelemetryId, createCancelTelemetry, setTelemetrySink } from '../../telemetry';
 
 const exchanges: BaseExchange[] = [];
 const createExchange = (kind: 'base' | 'rust' = 'base'): BaseExchange => {
@@ -19,17 +19,35 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it.each(['base', 'rust'] as const)('keeps a %s cancel observer out of the structured-clone worker bridge', async (kind) => {
-  const exchange = createExchange(kind);
-  const onIdentity = vi.fn();
-  const requests: unknown[] = [];
-  exchange.on('callMethod', (event: { requestId: string; method: string; args: unknown[] }) => {
-    requests.push(structuredClone(event));
-    exchange.emitter.emit('callMethod:done', { requestId: event.requestId, success: true });
+it.each(['base', 'rust'] as const)(
+  'keeps %s cancel telemetry out of the structured-clone worker bridge',
+  async (kind) => {
+    const exchange = createExchange(kind);
+    const telemetry = createCancelTelemetry();
+    const requests: unknown[] = [];
+    exchange.on('callMethod', (event: { requestId: string; method: string; args: unknown[] }) => {
+      requests.push(structuredClone(event));
+      exchange.emitter.emit('callMethod:done', { requestId: event.requestId, success: true });
+    });
+    await exchange.callMethodInWorker('cancelOrders', [], telemetry);
+    expect(requests).toEqual([expect.objectContaining({ method: 'cancelOrders', args: [[]] })]);
+  },
+);
+
+it('mints frozen, distinct request identities and never inspects untrusted properties', () => {
+  const first = createCancelTelemetry();
+  const second = createCancelTelemetry();
+  expect(Object.isFrozen(first)).toBe(true);
+  expect(first.requestId).toMatch(/^[A-Za-z0-9_-]{21}$/);
+  expect(second.requestId).not.toBe(first.requestId);
+  expect(cancelTelemetryId(first)).toBe(first.requestId);
+  const getter = vi.fn(() => {
+    throw new Error('must not inspect caller data');
   });
-  await exchange.callMethodInWorker('cancelOrders', [], onIdentity);
-  expect(requests).toEqual([expect.objectContaining({ method: 'cancelOrders', args: [[]] })]);
-  expect(onIdentity).not.toHaveBeenCalled();
+  const forged = Object.defineProperty({}, 'requestId', { get: getter });
+  expect(cancelTelemetryId(forged)).toBeUndefined();
+  expect(cancelTelemetryId({ ...first })).toBeUndefined();
+  expect(getter).not.toHaveBeenCalled();
 });
 
 it('gives identical account instances distinct stable opaque identities', () => {

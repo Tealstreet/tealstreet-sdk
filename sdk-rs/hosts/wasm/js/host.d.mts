@@ -460,8 +460,6 @@ export interface EngineHostOptions {
 export type EntropyProvider = (length: number) => Uint8Array;
 
 export interface CommandOptions {
-  /** Called after native admission, before processing actions/replies. Observer failures are ignored. */
-  onCommandId?(commandId: number): void;
   /** Synchronously return undefined or throw if the captured owner retired.
    * Checked at command-owned managed HTTP continuations/handoffs until native terminal, even after caller timeout.
    * Requires native httpCommandOwner metadata. */
