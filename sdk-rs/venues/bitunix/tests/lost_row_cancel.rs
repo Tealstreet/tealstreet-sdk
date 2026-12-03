@@ -137,6 +137,11 @@ fn ready() -> (Harness, SocketId) {
 /// `ready()` lists the BTCUSDT limit `one` (with its attached legs) and the position
 /// TP/SL `protect`; Bitunix's own order census without them drops every row.
 fn dropped() -> Harness {
+    dropped_on().0
+}
+
+/// `dropped()` with the private socket that can still push rows.
+fn dropped_on() -> (Harness, SocketId) {
     let (mut h, socket) = ready();
     h.now += 100.0;
     h.engine.handle(
@@ -174,7 +179,7 @@ fn dropped() -> Harness {
             .is_some()
     );
     h.actions.clear();
-    h
+    (h, socket)
 }
 
 fn page(frames: &[&[u8]]) -> Harness {
@@ -383,4 +388,154 @@ fn a_page_engine_without_its_sources_orders_says_they_are_still_loading() {
     );
     page.cancel(10, "one");
     page.take_cancel();
+}
+
+const ACCEPTED: &str = r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#;
+/// The private CREATE of `one` with both attached legs, as Bitunix pushes it.
+const RESTORED: &str = r#"{"ch":"order","data":{"event":"CREATE","symbol":"BTCUSDT","orderId":"one","side":"SELL","orderType":"LIMIT","qty":"3","price":"100","dealAmount":"1","tpPrice":"80","slPrice":"110"}}"#;
+const TREE: [&str; 3] = ["one", "one__tp", "one__sl"];
+
+/// Neither a row nor a kept copy of `id` is still open.
+fn ended(h: &Harness, id: &str) -> bool {
+    use safe_cex_engine::model::OrderStatus;
+    h.engine.store().lost_order(id).is_none()
+        && h.engine
+            .store()
+            .order(id)
+            .is_none_or(|o| matches!(o.status, OrderStatus::Canceled | OrderStatus::Closed))
+}
+
+/// One native cancel of a dropped entry takes its attached legs with it: its answer ends
+/// the whole kept tree, and nothing is sent for the legs.
+fn dropped_tree_ends_on(answer: &str) -> Harness {
+    let mut h = dropped();
+    h.cancel(7, "one");
+    let request = h.take_cancel();
+    assert_eq!(
+        body(&request).matches(r#""orderId""#).count(),
+        1,
+        "{}",
+        body(&request)
+    );
+    h.reply(request.id, answer);
+    assert!(h.result(7).is_some());
+    for id in TREE {
+        assert!(ended(&h, id), "{id} still open");
+    }
+    assert_eq!(h.cancels(), 0, "legs never cancelled again");
+    h
+}
+
+#[test]
+fn an_accepted_cancel_of_a_dropped_entry_ends_its_kept_legs() {
+    let h = dropped_tree_ends_on(ACCEPTED);
+    assert!(matches!(h.result(7), Some(Ok(_))), "{:?}", h.result(7));
+}
+
+#[test]
+fn an_already_gone_dropped_entry_ends_its_kept_legs() {
+    let h = dropped_tree_ends_on(NOT_FOUND);
+    assert!(matches!(h.result(7), Some(Err(_))), "{:?}", h.result(7));
+}
+
+/// A requested kept leg rides its entry's cancel rather than being refused.
+#[test]
+fn a_dropped_leg_requested_with_its_entry_rides_the_entry_cancel() {
+    let mut h = dropped();
+    h.command(Command::CancelOrders {
+        command: 7,
+        ids: TREE.map(String::from).to_vec(),
+    });
+    let request = h.take_cancel();
+    assert_eq!(body(&request).matches(r#""orderId""#).count(), 1);
+    h.reply(request.id, ACCEPTED);
+    assert!(matches!(h.result(7), Some(Ok(_))), "{:?}", h.result(7));
+    for id in TREE {
+        assert!(ended(&h, id), "{id} still open");
+    }
+    assert_eq!(h.cancels(), 0);
+}
+
+/// A CREATE that restores the entry and its legs before the accepted reply: the reply
+/// ends every restored row, keeping the fill the push carried.
+#[test]
+fn a_tree_restored_before_the_reply_ends_with_it() {
+    let (mut h, socket) = dropped_on();
+    h.cancel(7, "one");
+    let request = h.take_cancel();
+    h.now += 100.0;
+    h.engine.handle(
+        h.now,
+        Event::WsMessage {
+            socket,
+            text: RESTORED,
+        },
+    );
+    h.pump();
+    for id in TREE {
+        assert!(h.engine.store().order(id).is_some(), "{id} restored");
+    }
+    h.reply(request.id, ACCEPTED);
+    assert!(matches!(h.result(7), Some(Ok(_))), "{:?}", h.result(7));
+    for id in TREE {
+        assert!(ended(&h, id), "{id} still open");
+    }
+    assert_eq!(h.engine.store().order("one").unwrap().filled, 1.0);
+    assert_eq!(h.cancels(), 0);
+}
+
+/// An Unknown cancel keeps the whole kept tree for the census.
+#[test]
+fn an_unknown_cancel_keeps_the_dropped_tree() {
+    let mut h = dropped();
+    h.cancel(7, "one");
+    let request = h.take_cancel();
+    h.now += 100.0;
+    h.engine.handle(
+        h.now,
+        Event::HttpFailed {
+            request: request.id,
+            error: "connection reset",
+        },
+    );
+    h.pump();
+    assert_eq!(h.failure(7).outcome, Some(Outcome::Unknown));
+    for id in TREE {
+        assert!(h.engine.store().lost_order(id).is_some(), "{id} kept");
+    }
+}
+
+/// A kept entry whose attached legs are still listed: asking for all three sends one
+/// cancel, in either order, and its acceptance ends every row and copy.
+#[test]
+fn listed_legs_asked_with_their_kept_entry_ride_its_cancel() {
+    for ids in [TREE, ["one__sl", "one__tp", "one"]] {
+        let (mut h, _) = ready();
+        let legs = h
+            .engine
+            .store()
+            .orders()
+            .iter()
+            .filter(|o| o.id != "one")
+            .cloned()
+            .collect();
+        h.engine.store_mut().set_orders(legs);
+        assert!(h.engine.store().lost_order("one").is_some());
+        h.command(Command::CancelOrders {
+            command: 7,
+            ids: ids.map(String::from).to_vec(),
+        });
+        let request = h.take_cancel();
+        assert_eq!(body(&request).matches(r#""orderId""#).count(), 1);
+        h.reply(request.id, ACCEPTED);
+        assert!(
+            matches!(h.result(7), Some(Ok(_))),
+            "{ids:?}: {:?}",
+            h.result(7)
+        );
+        for id in TREE {
+            assert!(ended(&h, id), "{ids:?}: {id} still open");
+        }
+        assert_eq!(h.cancels(), 0);
+    }
 }
