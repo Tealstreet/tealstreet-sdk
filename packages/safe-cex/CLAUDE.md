@@ -946,8 +946,9 @@ the next write sends normally; the refused write is never resent. Markets still
 missing `PAGE_MARKETS_GIVE_UP_MS` (2 min) after that refusal report once as
 `PAGE_MARKETS_MISSING`, an error. Keep both texts static. An order cancel or
 amend also waits up to `PAGE_ORDERS_WAIT_MS` (10 s) while the page engine's own frames
-say its orders are unloaded, or from a skipped orders delta until its next snapshot,
-then sends anyway (TEAL-290); a symbol cancel, which a
+say its orders are unloaded, or from a skipped orders delta until its next snapshot;
+then a cancel sends anyway and an amend is refused `notSent` with the static
+`PAGE_ORDERS_LOADING` (TEAL-290); a symbol cancel, which a
 nuke sends per symbol, never waits. The host feeds it
 the data source's SCXF frames with `ingestSourceFrame(bytes, snapshot)` (a
 delta before the first snapshot is dropped, so it asks the source for one) and

@@ -524,6 +524,9 @@ export const PAGE_MARKETS_LOADING = 'Not sent: market details are still loading.
  * before sending anyway, for the engine to answer (TEAL-290).
  */
 export const PAGE_ORDERS_WAIT_MS = 10_000;
+/** Static text, like PAGE_MARKETS_LOADING: an amend the page orders wait could not clear. */
+export const PAGE_ORDERS_LOADING =
+  "Not sent: open orders are still loading, so the order wasn't changed. Try again in a moment.";
 /**
  * Page writes that find their target in the page engine's orders. A symbol cancel names
  * no order, and a nuke sends one per symbol, so it never waits.
@@ -2305,7 +2308,15 @@ export class RustEngineExchange extends BaseExchange {
         throw this.pageWriterUnavailable(method);
       }
       await this.untilPageMarkets();
-      if (PAGE_ORDER_WRITES.has(method)) await this.untilPageOrders();
+      if (PAGE_ORDER_WRITES.has(method)) {
+        await this.untilPageOrders();
+        // A cancel names its order and is safe to send; an amend would be sized from rows
+        // the page engine knows are unloaded or stale, and could over-fill.
+        if (method === 'updateOrder' && (this.pageOrdersLoaded === false || this.pageOrdersStale)) {
+          const message = PAGE_ORDERS_LOADING;
+          throw new ExchangeError(message, { message, kind: 'timeout', outcome: 'notSent' });
+        }
+      }
       admitted?.(method, args);
       if (this.isDisposed) throw this.workerOwnerChanged(method, args);
       if (this.isDelegatedMirror) throw this.pageWriterUnavailable(method);
