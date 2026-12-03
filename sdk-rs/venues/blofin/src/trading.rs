@@ -3826,7 +3826,7 @@ fn setting_failure(path: &str, status: u16, detail: Option<(&str, &str)>) -> Ven
     let message = match detail {
         // BloFin answers 400 to every set-position-mode body from a Tealstreet key,
         // `{}` included, before validating it; its other setters validate (TEAL-230).
-        Some(("400", _)) if setting == "position mode" => {
+        Some(("400", "Bad Request")) if setting == "position mode" && status == 200 => {
             "BloFin refused the position mode change from Tealstreet (venue code 400). \
              Change position mode on BloFin, then reload this account."
                 .to_owned()
