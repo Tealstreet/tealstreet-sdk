@@ -3924,7 +3924,7 @@ enum VerifyRead {
     Cancelled,
     /// Not readable, not listed, or still resting: the cancel may not have landed yet.
     Pending,
-    /// Filled, or cancelled after more fills: the replacement would be mis-sized.
+    /// Filled, or more fills in any state: the replacement would be mis-sized.
     Progressed,
 }
 
@@ -3953,6 +3953,11 @@ fn verify_read(response: &Response<'_>, target: &Target) -> VerifyRead {
     let same_fills = filled.is_some_and(|filled| {
         (filled - target.filled_native).abs() <= target.filled_native.abs() * 1e-9 + 1e-12
     });
+    // More fills than planned stop the edit whatever the state, so a later stale read
+    // cannot pass a replacement sized from the planned fill.
+    if filled.is_some_and(|filled| filled > target.filled_native && !same_fills) {
+        return VerifyRead::Progressed;
+    }
     match row.state.as_ref() {
         "canceled" | "partially_canceled" if same_fills => VerifyRead::Cancelled,
         "canceled" | "partially_canceled" | "filled" => VerifyRead::Progressed,

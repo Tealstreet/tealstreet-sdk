@@ -149,3 +149,24 @@ fn a_cancelled_order_with_new_fills_aborts_without_another_read() {
             .any(|r| r.url.contains("batch-orders") || r.url.contains("order-detail"))
     );
 }
+
+#[test]
+fn a_live_read_with_new_fills_aborts_before_a_stale_cancelled_read() {
+    let mut h = Harness::new();
+    cancelled_for_replacement(&mut h);
+    h.reply(
+        "order-detail",
+        r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"partially_filled","filledSize":"5"}}"#,
+    );
+    assert!(
+        failure(&h).is_some(),
+        "a fifth fill read live stops the edit"
+    );
+    assert!(
+        !h.pending
+            .iter()
+            .any(|r| r.url.contains("batch-orders") || r.url.contains("order-detail")),
+        "no replacement and no further read: {:?}",
+        h.pending.iter().map(|r| &r.url).collect::<Vec<_>>()
+    );
+}
