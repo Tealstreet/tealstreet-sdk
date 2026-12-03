@@ -124,7 +124,8 @@ re-read, since the newer write already stands. A confirming read keeps the large
 of its own fill and the stored one, even when the row already showed it, and
 records its time. A timed read also adds a leg it shows that the store lacks to
 the resting parent. A read whose row the frame and census paths would refuse (a
-negative or non-finite number) confirms nothing.
+negative, non-finite or malformed number, a leg level included) confirms nothing,
+so a malformed leg never proves a clear.
 The proof also bumps the order revision, so a Hyro snapshot read before it is
 read again.
 
@@ -153,7 +154,8 @@ lists untimed or no newer than that write. A census or snapshot refused whole (i
 revision moved, or the guard turned it away) still advances the larger fills of
 the rows it mapped.
 Terminal frames always apply. An untimed frame applies but keeps the recorded
-time, so an older frame still cannot undo a proof. A census or snapshot prunes
+time, so an older frame still cannot undo a proof; displacing a timed write, it
+also asks for one census, which settles the order at that time. A census or snapshot prunes
 the records of orders it removed.
 
 Demo, HyroTrader and Brazil used to publish the amend from the ack

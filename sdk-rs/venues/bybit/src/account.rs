@@ -108,7 +108,7 @@ fn parent_order_id(id: &str) -> &str {
         .unwrap_or(id)
 }
 
-fn admitted_order_numbers(row: &OrderRow<'_>, hyro: bool) -> bool {
+pub(crate) fn admitted_order_numbers(row: &OrderRow<'_>, hyro: bool) -> bool {
     !(hyro && !valid_hyro_order(row))
         && float_of(&row.qty).is_finite()
         && float_of(&row.qty) >= 0.0
@@ -2855,6 +2855,11 @@ impl BybitLinear {
                     self.refresh_order_source(cx);
                 }
                 return;
+            }
+            // An untimed row cannot be ordered against a timed write it displaces:
+            // one census settles it at that time, which the kept bound allows.
+            if mapped.updated.is_none() && self.account.newest_write(&parent).is_some() {
+                self.refresh_order_source(cx);
             }
             self.account.note_order_write(&parent, mapped.updated);
             keep_larger_fill(cx.store, &mut mapped);

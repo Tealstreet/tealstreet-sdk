@@ -3,8 +3,8 @@
 //! their reasons: the README's "Amend read-back".
 use super::{STOP_LOSS_SUFFIX, TAKE_PROFIT_SUFFIX, spot_order_filter};
 use crate::account::{
-    Mapped, ReadOrder, Request, advance_fill, advance_mapped_fills, conflicts, map_order,
-    valid_order,
+    Mapped, ReadOrder, Request, admitted_order_numbers, advance_fill, advance_mapped_fills,
+    conflicts, map_order, valid_order,
 };
 use crate::sign::Query;
 use crate::wire::{Listed, OrderRow};
@@ -166,6 +166,9 @@ impl BybitLinear {
                 page.list
                     .iter()
                     .find(|row| row.order_id.as_ref() == read.order_id)
+                    // A malformed number (a leg level among them) proves nothing,
+                    // under the frame and census paths' own admission (Codex on #4026).
+                    .filter(|row| admitted_order_numbers(row, hyro))
                     .and_then(|row| map_order(row, cx.store, cx.now, hyro))
             });
         // A row the frame and census paths would refuse confirms nothing either.

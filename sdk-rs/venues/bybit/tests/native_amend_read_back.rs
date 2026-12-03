@@ -1320,3 +1320,42 @@ fn an_overtaken_hyro_snapshot_with_an_untimed_row_keeps_the_newer_write() {
         }
     }
 }
+
+#[test]
+fn an_untimed_frame_displacing_a_proof_asks_for_a_census_that_settles_it() {
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, ""));
+    h.requests.clear();
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    h.requests.clear();
+    h.message(
+        "/v5/private",
+        &row("100", "1", "0", 0, "").replace(r#","updatedTime":"0""#, ""),
+    );
+    assert!(h.has_request("settleCoin=USDT&limit=50"), "{:?}", h.paths());
+    settle_startup_reads(&mut h, &listed("101", "1", "0", 2_000, ""));
+    assert_eq!(shape(&h, "o1").0, 101.0);
+}
+
+#[test]
+fn a_read_back_with_a_malformed_leg_level_keeps_the_leg() {
+    let stop = r#","stopLoss":"90","slTriggerBy":"MarkPrice""#;
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, stop));
+    h.requests.clear();
+    h.command(Command::CancelOrders {
+        command: 7,
+        ids: vec!["o1__stop_loss".into()],
+    });
+    let request = h.take("/v5/order/amend");
+    ack(&mut h, &request, "o1");
+    read_back(
+        &mut h,
+        "o1",
+        &listed("100", "1", "0", 2_000, r#","stopLoss":"broken""#),
+    );
+    assert!(h.engine.store().order("o1__stop_loss").is_some());
+    assert!(h.has_request("settleCoin=USDT&limit=50"), "{:?}", h.paths());
+}
