@@ -1076,7 +1076,12 @@ impl Cryptocom {
         }
         if accepted {
             match request.step.call {
-                Call::Place(_) | Call::Amend | Call::Cancel | Call::CancelSymbol => {
+                Call::Amend => {
+                    cx.store.invalidate_order_snapshots();
+                    // The ack answers the command and moves no row (TEAL-226).
+                    self.schedule_amend_census(cx);
+                }
+                Call::Place(_) | Call::Cancel | Call::CancelSymbol => {
                     cx.store.invalidate_order_snapshots()
                 }
                 Call::Leverage { leverage } => {
