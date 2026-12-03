@@ -731,7 +731,12 @@ impl Store {
         order: &Order,
     ) -> bool {
         let open = |row: &Order| !matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled);
-        if order.id.is_empty() || order.symbol.is_empty() || !open(order) {
+        // A creating row's id is a placeholder, not the venue's order.
+        if order.id.is_empty()
+            || order.symbol.is_empty()
+            || !open(order)
+            || order.status == OrderStatus::Creating
+        {
             return false;
         }
         if self
@@ -755,10 +760,6 @@ impl Store {
     pub(crate) fn retain_visible_cancels(&mut self, commands: &[crate::CommandId]) {
         self.visible_cancel_orders
             .retain(|command, _| commands.contains(command));
-    }
-
-    pub(crate) fn finish_visible_cancel(&mut self, command: crate::CommandId) {
-        self.visible_cancel_orders.remove(&command);
     }
 
     /// Capacity eviction makes absence of a lost copy inconclusive for a day.
@@ -797,6 +798,9 @@ impl Store {
         let clock = self.clock;
         let orders = &self.orders;
         let listed = |id: &str| orders.iter().any(|order| order.id == id);
+        // A listed native row supersedes a UI pin for good, terminal or not.
+        self.visible_cancel_orders
+            .retain(|_, order| !listed(&order.id));
         self.lost_orders
             .retain(|(at, order)| clock - at < LOST_ORDER_KEPT_MS && !listed(&order.id));
         self.reset_orders

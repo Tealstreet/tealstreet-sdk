@@ -6192,8 +6192,12 @@ impl<V: Venue> Engine<V> {
         Ok(())
     }
 
+    /// Retire every active extra cancel before a bulk cancel: unsent ones NotSent,
+    /// sent ones Unknown. One with no retirable phase keeps its pin until it runs,
+    /// so it never runs without its row.
     fn preempt_visible_cancels(&mut self, now: f64) {
         let pending = std::mem::take(&mut self.io.core.visible_cancel_commands);
+        let mut kept = Vec::new();
         for command in pending {
             let authority = self.io.core.request_contexts.cancel_authority(command);
             let mut cx = Cx {
@@ -6202,25 +6206,27 @@ impl<V: Venue> Engine<V> {
                 io: &mut self.io,
             };
             let error = VenueError::new("Extra cancellation interrupted by a bulk cancel");
-            let result = match authority {
+            let retired = match authority {
                 Some(request_context_registry::CancelAuthority::Context(context)) => {
                     cx.fail_context(&context, error)
                 }
                 #[cfg(feature = "http-plans")]
                 Some(request_context_registry::CancelAuthority::Preflight(preflight)) => {
+                    // A read before the first send (Lighter's nextNonce) would refuse the seal.
+                    cx.io.core_io().discard_unsent_preflight_reads(&preflight);
                     cx.fail_preflight(&preflight, error)
                 }
                 #[cfg(feature = "http-plans")]
                 Some(request_context_registry::CancelAuthority::Plan(plan)) => {
                     cx.fail_plan_owned(&plan, error)
                 }
-                None => {
-                    cx.store.finish_visible_cancel(command);
-                    Ok(())
-                }
+                None => Err(crate::request_context::Error::State),
             };
-            result.expect("extra cancellation retirement outside callback");
+            if retired.is_err() {
+                kept.push(command);
+            }
         }
+        self.io.core.visible_cancel_commands.extend(kept);
         self.flush_http_owner_retirements();
         self.store
             .retain_visible_cancels(&self.io.core.visible_cancel_commands);
@@ -6910,7 +6916,11 @@ impl<V: Venue> Engine<V> {
             }
             Event::Command(command) => {
                 let command = if let Command::CancelVisibleOrder { command, order } = command {
-                    if !cx.io.core.frame_fed || !cx.store.keep_visible_cancel_order(command, &order)
+                    // Only opted-in venues: a row decoded from JSON loses Rust-only routing
+                    // evidence (Binance's `native_algo`), so no other route may be guessed.
+                    if !cx.io.core.frame_fed
+                        || !self.venue.capabilities().symbol_cancel_misses_unseen
+                        || !cx.store.keep_visible_cancel_order(command, &order)
                     {
                         cx.refuse_before_entry(
                             command,
@@ -9605,6 +9615,7 @@ mod streaming_tests {
         fn capabilities(&self) -> Capabilities {
             Capabilities {
                 amend_with_symbol: self.symbol_amend,
+                symbol_cancel_misses_unseen: true,
                 ..Capabilities::BASE
             }
         }
@@ -10414,6 +10425,64 @@ mod streaming_tests {
             scoped: true,
             commands: Vec::new(),
         })
+    }
+
+    /// This venue holds a command with no retirable phase. A bulk cancel cannot
+    /// retire it, so it keeps its pinned row: it must never run without that row.
+    #[test]
+    fn a_bulk_cancel_keeps_the_row_of_an_extra_cancel_it_cannot_retire() {
+        let mut engine = frame_engine();
+        engine.set_frame_fed().unwrap();
+        engine.store.set_markets(vec![market("A")]);
+        let row = crate::model::Order {
+            id: "ui".into(),
+            parent_id: None,
+            status: crate::model::OrderStatus::Open,
+            symbol: "A".into(),
+            kind: crate::model::OrderType::Limit,
+            side: crate::model::OrderSide::Buy,
+            price: 1.,
+            amount: 1.,
+            filled: 0.,
+            remaining: 1.,
+            reduce_only: false,
+            close: None,
+            client_order_id: None,
+            time_in_force: None,
+            last_update: 0.,
+            trigger_type: None,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        };
+        engine.handle(
+            0.,
+            Event::Command(Command::CancelVisibleOrder {
+                command: 1,
+                order: Box::new(row),
+            }),
+        );
+        assert!(matches!(
+            engine.venue.commands.last(),
+            Some(Command::CancelOrders { command: 1, .. })
+        ));
+        assert!(engine.store.lost_order("ui").is_some());
+        engine.handle(
+            0.,
+            Event::Command(Command::CancelSymbolOrders {
+                command: 2,
+                symbol: "A".into(),
+            }),
+        );
+        assert!(
+            engine.store.lost_order("ui").is_some(),
+            "the held cancel keeps its row"
+        );
+        assert!(
+            !engine
+                .drain_actions()
+                .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 1, .. })))
+        );
     }
 
     #[test]

@@ -679,3 +679,30 @@ fn a_dropped_entrys_cancel_leaves_another_entrys_kept_legs() {
         assert!(h.engine.store().lost_order(id).is_some(), "{id}");
     }
 }
+
+/// A pin is UI evidence: a later native row of the order supersedes it for good, so
+/// a terminal snapshot followed by one that omits the order never revives the pin.
+#[test]
+fn a_native_terminal_row_retires_a_visible_cancel_pin() {
+    let mut source = Harness::classic();
+    let visible = source.engine.store().order("1").unwrap().clone();
+    source.engine.store_mut().set_orders(vec![]);
+    let snapshot = source.engine.snapshot_frame(source.now).to_vec();
+    let mut h = page(Some(&snapshot));
+    visible_cancel(&mut h, 93, &visible);
+    h.take("/batch-cancel-orders");
+    assert!(h.engine.store().lost_order("1").is_some(), "pinned");
+    let mut canceled = visible.clone();
+    canceled.status = OrderStatus::Canceled;
+    source.engine.store_mut().set_orders(vec![canceled]);
+    let terminal = source.engine.snapshot_frame(source.now).to_vec();
+    h.engine.apply_frame(h.now, &terminal, true).unwrap();
+    assert!(h.engine.store().lost_order("1").is_none());
+    source.engine.store_mut().set_orders(vec![]);
+    let empty = source.engine.snapshot_frame(source.now).to_vec();
+    h.engine.apply_frame(h.now, &empty, true).unwrap();
+    assert!(
+        h.engine.store().lost_order("1").is_none(),
+        "native terminal evidence wins permanently"
+    );
+}
