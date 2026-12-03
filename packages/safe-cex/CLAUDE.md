@@ -1947,6 +1947,15 @@ tag typed engine errors with `error_kind`, `error_category`, `error_outcome`
 and `venue_code` (`exchangeErrorTags`, closed set only), so filters can key on
 the kind rather than venue text.
 
+Page-path exceptions also carry `context.engine.instanceId`, a random opaque ID
+minted once per exchange instance and exposed as `exchange.engineInstanceId`.
+When the refusing error has a valid host `commandId`, `context.engine.commandId`
+identifies that exact command on that engine. Consumers must match both fields
+to correlate concurrent cancels, including cancels of the same order; an instance
+or order match alone is insufficient. Read the live mark on that exact exchange
+at capture time. These fields are correlation context, not account identity or
+Sentry grouping tags. The existing redacted copy and worker reports are unchanged.
+
 **A transient read is still reported, tagged `transient_read_op: <op>`**, and logged
 at warning level. Only the caller can say it was a read: `RustEngineExchange.command`
 passes `{ transientRead: true, sentryTags: { transient_read_op } }` for an op in

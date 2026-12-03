@@ -145,6 +145,50 @@ it('reports pure native DoneErr once and preserves the original host rejection a
   expect(serializeCommandError(error)).toMatchObject({ message: 'venue rejected', errorReported: true, commandId: 1 });
 });
 
+it.each(['same-order', 'another-order'])(
+  'correlates overlapping cancel batches to their own engine command (ordinary target %s)',
+  async (ordinaryId) => {
+    const r = await fixture();
+    const captureException = vi.fn();
+    setTelemetrySink({ captureException });
+    r.onCommand(() => []);
+    const target = {
+      ...order,
+      id: 'same-order',
+      status: OrderStatus.Open,
+      filled: 0,
+      remaining: 1,
+      reduceOnly: false,
+      lastUpdate: 0,
+    };
+    const cleanup = r.exchange.cancelOrders([target]).catch((error: unknown) => error);
+    const ordinary = r.exchange.cancelOrders([{ ...target, id: ordinaryId }]).catch((error: unknown) => error);
+    const commands = r.commands.filter(({ op }) => op === 'cancelOrders');
+    expect(commands).toHaveLength(2);
+    const [cleanupCommand, ordinaryCommand] = commands;
+    expect(cleanupCommand.command).not.toBe(ordinaryCommand.command);
+    const detail: VenueErrorDetail = { message: 'order already gone', kind: 'rejected', outcome: 'notSent' };
+
+    r.deliver([{ op: 'done', command: ordinaryCommand.command, error: detail.message, detail }]);
+    const ordinaryError = await ordinary;
+    expect(captureException).toHaveBeenCalledTimes(1);
+    expect(captureException.mock.calls[0][1].engine).toEqual({
+      instanceId: r.exchange.engineInstanceId,
+      commandId: ordinaryCommand.command,
+    });
+    expect(ordinaryError).toMatchObject({ commandId: ordinaryCommand.command, outcome: 'notSent' });
+
+    r.deliver([{ op: 'done', command: cleanupCommand.command, error: detail.message, detail }]);
+    const cleanupError = await cleanup;
+    expect(captureException).toHaveBeenCalledTimes(2);
+    expect(captureException.mock.calls[1][1].engine).toEqual({
+      instanceId: r.exchange.engineInstanceId,
+      commandId: cleanupCommand.command,
+    });
+    expect(cleanupError).toMatchObject({ commandId: cleanupCommand.command, outcome: 'notSent' });
+  },
+);
+
 it('retains applied cancel batch counts and the unknown index without created order IDs', async () => {
   const r = await fixture();
   const detail: VenueErrorDetail = {

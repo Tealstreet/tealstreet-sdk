@@ -5,6 +5,8 @@ import { diagnosticText, redactDiagnosticData } from './utils/diagnosticRedactio
  * registers a sink with `setTelemetrySink`; the SDK never ships telemetry itself.
  */
 export interface TelemetryContext {
+  /** Page-engine correlation only; never derived from an account or its credentials. */
+  engine?: { instanceId: string; commandId?: number };
   tags?: Record<string, unknown>;
   extra?: Record<string, unknown>;
 }

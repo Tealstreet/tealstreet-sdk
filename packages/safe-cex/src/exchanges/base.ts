@@ -480,6 +480,8 @@ export interface Exchange {
   externalPublicDataProvider?: ExternalPublicDataProvider | InProcessPublicDataProvider;
 
   get name(): ExchangeName;
+  /** Opaque identity for this instance's page telemetry, stable for its lifetime. */
+  get engineInstanceId(): string;
   get isOnline(): boolean;
   /** What this venue can answer. Rust venues know theirs once the engine exists. */
   get capabilities(): ExchangeCapabilities;
@@ -619,6 +621,12 @@ export interface Exchange {
 export type AccountMarketOverlay = (markets: Market[]) => Market[];
 
 export class BaseExchange implements Exchange {
+  private readonly _engineInstanceId = nanoid();
+
+  get engineInstanceId(): string {
+    return this._engineInstanceId;
+  }
+
   isDemo = false;
   isSpot = false;
   initTime = Date.now();
@@ -2391,7 +2399,12 @@ export class BaseExchange implements Exchange {
     } else {
       // In main thread: report directly for a better stack trace (to the host's sink).
       if (errorObject) {
+        const commandId = (errorObject as { commandId?: unknown }).commandId;
         reportException(errorObject, {
+          engine: {
+            instanceId: this.engineInstanceId,
+            ...(typeof commandId === 'number' && Number.isSafeInteger(commandId) && commandId > 0 ? { commandId } : {}),
+          },
           tags: {
             exchange: this.name,
             module: 'Exchange',
