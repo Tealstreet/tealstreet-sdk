@@ -300,7 +300,10 @@ pub struct Filters {
 #[serde(rename_all = "camelCase")]
 pub struct PriceFilter {
     pub min_price: Option<Number>,
+    pub max_price: Option<Number>,
     pub tick_size: Option<Number>,
+    pub min_multiplier: Option<Number>,
+    pub max_multiplier: Option<Number>,
 }
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]

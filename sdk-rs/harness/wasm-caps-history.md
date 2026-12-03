@@ -3118,6 +3118,16 @@ ceil((18627041 + 10 KiB) / 1 KiB) KiB = 18637824.
 | --- | ---: | ---: | ---: |
 | combined | 18627041 | 18624512 | 18637824 |
 
+## 2026-12-03 — #4084 raises the combined cap at 7e86ddba
+
+TEAL-239 adds Backpack's limit-amend price-band check. After merging master `9e458bbf`, #4084 head `7e86ddba`
+measures `replay combined consumers` at 18626113 (job 144588840621); every venue family passes. Rule 17 gives
+ceil((18626113 + 10 KiB) / 1 KiB) KiB = 18636800.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18626113 | 18624512 | 18636800 |
+
 | combined | 18664597 (job 144568594989) | 18608128 | 18675712 |
 | apexomni | 2332787 (job 144568595538) | 2318336 | 2343936 |
 | asterdex | 2496332 (job 144568595487) | 2480128 | 2506752 |
