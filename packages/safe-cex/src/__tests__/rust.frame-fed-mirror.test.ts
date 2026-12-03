@@ -32,6 +32,8 @@ type Fake = {
   started: number;
   constructed: number;
   refuseNext?: boolean;
+  /** The next flush throws before the engine publishes its frame. */
+  flushFailsNext?: boolean;
   /** The next placement leaves an uncertain write, held as its engine names it. */
   holdOrders?: { symbols: string; liftAfterMs: number };
   offsets: Array<number | undefined>;
@@ -117,7 +119,13 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
       fake.offsets.push(offset);
     },
     snapshotFrame: frame,
-    takeFrame: frame,
+    takeFrame: () => {
+      if (fake.flushFailsNext) {
+        fake.flushFailsNext = false;
+        throw new Error('flush failed');
+      }
+      return frame();
+    },
   };
   const construct = function () {
     fake.constructed += 1;
@@ -1195,6 +1203,32 @@ describe('frame-fed main-thread mirror', () => {
     fake.refuseNext = true;
     const whole = new Uint8Array(consumerFrame({ orders: [] }));
     expect(exchange.ingestSourceFrame(whole.slice(0, whole.length - 8).buffer, false)).toBe(false);
+    vi.useFakeTimers();
+    try {
+      const amend = exchange.updateOrder({
+        order: { ...order, id: 'placed-1', status: OrderStatus.Open, filled: 0, remaining: 1, reduceOnly: false },
+        update: { price: 3 },
+      } as never);
+      const refused = expect(amend).rejects.toMatchObject({ outcome: 'notSent', message: PAGE_ORDERS_LOADING });
+      await vi.advanceTimersByTimeAsync(PAGE_ORDERS_WAIT_MS);
+      await refused;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // #4063 review: a refused snapshot ends a stale hold only once its loaded bits are published.
+  it('keeps page orders stale when the flush after a refused snapshot fails', async () => {
+    const fake = fakeEngine();
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    fake.refuseNext = true;
+    exchange.ingestSourceFrame(consumerFrame({ orders: [] }), false);
+    fake.ordersLoaded = false;
+    fake.refuseNext = true;
+    fake.flushFailsNext = true;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
     vi.useFakeTimers();
     try {
       const amend = exchange.updateOrder({
