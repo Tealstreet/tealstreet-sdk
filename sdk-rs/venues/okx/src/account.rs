@@ -1475,11 +1475,18 @@ impl Okx {
                     })
                     .map(|(id, _)| id.as_str())
                     .collect();
-                let stale_fills: Vec<Order> = rows
+                let mut stale_fills: Vec<Order> = rows
                     .iter()
                     .filter(|o| stale.contains(native(&o.id)))
                     .cloned()
                     .collect();
+                // An admitted resting row keeps a larger stored fill too.
+                stale_fills.extend(
+                    rows.iter()
+                        .filter(|o| !stale.contains(native(&o.id)) && o.status == OrderStatus::Open)
+                        .filter_map(|o| cx.store.order(&o.id).filter(|stored| stored.filled > o.filled))
+                        .cloned(),
+                );
                 if !stale.is_empty() {
                     rows.retain(|o| !stale.contains(native(&o.id)));
                     let kept: Vec<Order> = cx
@@ -2580,7 +2587,13 @@ impl Okx {
                                     self.order_margin_currency(&row),
                                 ),
                             );
+                            // A cumulative fill never runs backwards, even from a
+                            // frame at the stored row's own time (Codex on #4026).
+                            let stored = cx.store.order(&order.id).cloned();
                             cx.store.upsert_order(order);
+                            if let Some(stored) = stored {
+                                self.advance_fill(cx, &[stored]);
+                            }
                         }
                     }
                 });

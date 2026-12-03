@@ -965,3 +965,31 @@ fn a_confirming_read_applies_an_independent_leg_change_it_fences() {
     assert_eq!(row(&e, "91_sl").price, 36500.0);
     assert!(!census_requested(&out), "{out:?}");
 }
+
+#[test]
+fn an_equal_time_frame_never_lowers_the_fill() {
+    let (mut e, private, _) = live();
+    frame(&mut e, private, &order("38000", "4", "2", 1_000, ""), 5.0);
+    frame(&mut e, private, &order("38000", "4", "1", 1_000, ""), 6.0);
+    let kept = row(&e, "123");
+    assert!((kept.filled - 0.02).abs() < 1e-12, "{kept:?}");
+}
+
+#[test]
+fn an_equal_time_census_row_never_lowers_the_fill() {
+    let (mut e, private, _) = live();
+    frame(&mut e, private, &order("38000", "4", "2", 2_000, ""), 5.0);
+    // An edit's read fails, so a census goes out after the frame landed.
+    let write = amend(&mut e, "123", Some(38500.0), None, 6.0);
+    let out = answer_with(&mut e, &write, 200, &ord_ack(), 6.5);
+    let read = read_request(&out).expect("a read-back");
+    let out = answer_with(&mut e, &read, 500, "gateway", 7.0);
+    let census: Vec<Action> = out
+        .into_iter()
+        .filter(|a| matches!(a, Action::Http(r) if r.url.contains("orders-pending")))
+        .collect();
+    assert!(!census.is_empty());
+    answer(&mut e, census, &order("38000", "4", "1", 2_000, ""), 8.0);
+    let kept = row(&e, "123");
+    assert!((kept.filled - 0.02).abs() < 1e-12, "{kept:?}");
+}
