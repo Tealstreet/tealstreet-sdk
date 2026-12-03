@@ -871,6 +871,28 @@ describe('frame-fed main-thread mirror', () => {
     expect(fake.applied.at(-1)).toEqual({ snapshot: false, bytes: later.byteLength });
   });
 
+  // #4061 review: NX treats an accepted delta as a proven baseline and cancels its snapshot
+  // re-ask, so a delta the page engine skipped for want of one must not read as accepted.
+  it('keeps asking for a snapshot while the page engine lacks one, even as the UI takes deltas', async () => {
+    const fake = fakeEngine();
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    expect(exchange.ingestSourceFrame(consumerFrame({}), true)).toBe(true);
+    const needsSnapshot = vi.fn();
+    exchange.on('frameFed:needsSnapshot', needsSnapshot);
+    fake.refuseNext = true;
+    expect(exchange.ingestSourceFrame(consumerFrame({}), false)).toBe(false);
+    fake.refuseNext = true;
+    expect(exchange.ingestSourceFrame(consumerFrame({}), true)).toBe(false);
+    expect(needsSnapshot).toHaveBeenCalledTimes(2);
+    const applied = fake.applied.length;
+    expect(exchange.ingestSourceFrame(consumerFrame({}), false)).toBe(false);
+    expect(fake.applied).toHaveLength(applied);
+    expect(needsSnapshot).toHaveBeenCalledTimes(3);
+    expect(exchange.ingestSourceFrame(consumerFrame({}), true)).toBe(true);
+    expect(exchange.ingestSourceFrame(consumerFrame({}), false)).toBe(true);
+  });
+
   it("measures its data source's clock from the frames it ingests", async () => {
     vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
     vi.spyOn(performance, 'now').mockReturnValue(0);
