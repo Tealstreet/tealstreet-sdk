@@ -2995,3 +2995,16 @@ keeps its cap.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18530573 | 18505728 | 18541568 |
+
+## 2026-12-03 — #3809 raises the Hyperliquid family cap
+
+At #3809 head `b2f20691`, Rust SDK run 47042754561 fails `wasm family (hyperliquid)`
+(job 144035656687) with `web hyperliquid: venue wasm 2550706 exceeds 2540544 bytes`.
+The growth is TEAL-238's batched placement: row-attributed planned executions in the
+engine and the Hyperliquid batch path. Rule 17 gives ceil((2550706 + 10 KiB) / 1 KiB)
+KiB = 2561024; every other family keeps its cap. The combined cap is sized separately
+once its job measures this head.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| hyperliquid | 2550706 | 2540544 | 2561024 |
