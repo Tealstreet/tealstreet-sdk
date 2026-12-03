@@ -403,6 +403,8 @@ fn live_batch_modify_capture_matches_the_request_and_reads_each_answer() {
         ("accepted_new_oid_original_cancelled", None),
         ("far_below_oracle_accepted", None),
         ("refused_min_value_cancels_original", Some(Outcome::Unknown)),
+        ("refused_margin_cancels_original", Some(Outcome::Unknown)),
+        ("min_value_uses_limit_price", None),
         ("refused_tick_size_keeps_original", Some(Outcome::Rejected)),
         (
             "refused_unknown_oid_keeps_original",
@@ -420,6 +422,15 @@ fn live_batch_modify_capture_matches_the_request_and_reads_each_answer() {
                 assert_eq!(error.outcome, Some(outcome), "{name}: {error:?}");
                 // HL said whether the original survived: no unknown telemetry for either.
                 assert!(!unknown_event(&actions), "{name}: {actions:?}");
+                if name == "refused_margin_cancels_original" {
+                    assert!(
+                        error
+                            .message
+                            .contains("cancelled and its replacement was declined")
+                            && error.message.contains("Insufficient margin"),
+                        "{error:?}"
+                    );
+                }
             }
         }
         assert_eq!(exchange_writes(&actions), 0, "{name}");
@@ -933,4 +944,53 @@ fn an_unlisted_top_level_refusal_of_the_modify_stays_unknown() {
     assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
     assert!(!error.message.contains("not changed"), "{error:?}");
     assert_eq!(exchange_writes(&actions), 0);
+}
+
+/// TEAL-246: HL values a replacement at the price it receives, so the $10 check uses the wire price.
+#[test]
+fn an_amend_worth_under_ten_dollars_at_the_sent_price_is_not_sent() {
+    let (mut e, socket) = ready("disabled");
+    resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+    // 0.11 at 90.94 is $10.0034, but BTC prices carry one decimal: HL gets 90.9, $9.999.
+    amend(&mut e, 90.94, Some(0.11));
+    let actions = fire_timers(&mut e);
+    let read = order_status_read(&actions).expect("the sizing read");
+    answer_order_status(&mut e, &read);
+    let mut actions = prepared_now(&mut e);
+    actions.extend(fire_timers(&mut e));
+    let error = failed(&actions).expect("refused before any write");
+    assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+    assert!(error.message.contains("worth under $10"), "{error:?}");
+    assert_eq!(exchange_writes(&actions), 0, "{actions:?}");
+    assert_eq!(e.store().order("9").unwrap().price, 90.0);
+
+    // At a price that stays $10 once sent, the same amend is one modify.
+    let (mut e, socket) = ready("disabled");
+    resting(&mut e, socket, limit("B", "90", "1", "1", "Gtc"));
+    amend(&mut e, 91.0, Some(0.11));
+    let request = write(&mut e);
+    assert_eq!(body(&request)["action"]["modifies"][0]["order"]["p"], "91");
+}
+
+/// HL values an order at its limit price, not the mark (live, `min_value_uses_limit_price`):
+/// a sell above the mark worth $10 there is modified, one under $10 there is not sent.
+#[test]
+fn a_sell_above_the_mark_is_valued_at_its_limit_price() {
+    for (amount, sent) in [(0.09, true), (0.08, false)] {
+        let (mut e, socket) = ready("disabled");
+        resting(&mut e, socket, limit("A", "110", "1", "1", "Gtc"));
+        // At 120 the mark (100) values both under $10; the limit price values 0.09 at $10.80.
+        amend(&mut e, 120.0, Some(amount));
+        let actions = fire_timers(&mut e);
+        let read = order_status_read(&actions).expect("the sizing read");
+        answer_order_status(&mut e, &read);
+        let mut actions = prepared_now(&mut e);
+        actions.extend(fire_timers(&mut e));
+        let modify = actions.iter().any(|a| matches!(a, Action::Http(r) if r.url.ends_with("/exchange") && body(r)["action"]["type"] == "batchModify"));
+        assert_eq!(modify, sent, "{amount}: {actions:?}");
+        if !sent {
+            let error = failed(&actions).expect("refused");
+            assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+        }
+    }
 }
