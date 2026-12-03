@@ -546,10 +546,7 @@ impl BybitLinear {
                     {
                         Some(order) => Ok(order.clone()),
                         None if *own_orders => Ok(named.limit_stand_in()),
-                        None => Err(format!(
-                            "Order {} not found; cancellation requires its row",
-                            named.id
-                        )),
+                        None => Err(unreconciled_cancel(cx.store, &named.id)),
                     }
                 })
                 .collect::<Result<Vec<Order>, String>>()
@@ -1868,6 +1865,28 @@ fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
         format!(
             "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
         )
+    }
+}
+
+/// Bybit answered these orders absent: their kept copies end, with each one's attached
+/// legs' copies, proven by the derived id and its parent. A listed row stays for the read.
+fn forget_lost_trees(cx: &mut Cx<'_, Pending>, ids: &[&str]) {
+    for id in ids {
+        let legs = [
+            format!("{id}{STOP_LOSS_SUFFIX}"),
+            format!("{id}{TAKE_PROFIT_SUFFIX}"),
+        ];
+        let kept_legs: Vec<&str> = legs
+            .iter()
+            .map(String::as_str)
+            .filter(|leg| {
+                cx.store
+                    .lost_order(leg)
+                    .is_some_and(|o| o.parent_id.as_deref() == Some(*id))
+            })
+            .collect();
+        cx.store.forget_lost_orders(&[id]);
+        cx.store.forget_lost_orders(&kept_legs);
     }
 }
 

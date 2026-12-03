@@ -426,6 +426,71 @@ fn an_account_read_the_ip_whitelist_refuses_is_a_named_auth_failure() {
     );
 }
 
+/// The last read failure the engine reported, as its code and closed `kind` field.
+fn read_failure_notice(actions: &[Action]) -> Option<(&'static str, Option<String>)> {
+    actions.iter().rev().find_map(|a| match a {
+        Action::Notice(safe_cex_engine::Notice::Event(event))
+            if event.code == "auth.rejected" || event.code == "request.failed" =>
+        {
+            let kind = event
+                .fields
+                .iter()
+                .find(|(name, _)| *name == "kind")
+                .and_then(|(_, value)| value.as_str().map(str::to_owned));
+            Some((event.code, kind))
+        }
+        _ => None,
+    })
+}
+#[test]
+fn an_account_read_refusing_the_key_is_a_classified_auth_failure() {
+    // KuCoin common errors (https://www.kucoin.com/docs-new/errors): 400003 the key does not
+    // exist, 400004 its passphrase is wrong, 400007 it lacks the permission.
+    for (code, kind) in [
+        ("400003", "authInvalid"),
+        ("400004", "authInvalid"),
+        ("400007", "authPermission"),
+    ] {
+        for status in [400, 401] {
+            let mut h = Harness::new();
+            h.ready();
+            h.poll();
+            let body = format!(r#"{{"code":"{code}","msg":"Invalid KC-API-PASSPHRASE."}}"#);
+            for _ in 0..3 {
+                let r = h.http("/positions");
+                h.respond(&r, status, &body);
+            }
+            assert_eq!(
+                read_failure_notice(&h.actions),
+                Some(("auth.rejected", Some(kind.to_owned()))),
+                "{code} at HTTP {status}: {:?}",
+                h.actions
+            );
+        }
+    }
+}
+#[test]
+fn an_account_read_our_request_or_clock_failed_stays_a_failed_read() {
+    // A missing header or a signature refusal can be our own request; each is sent as often as
+    // `account_result` retries it. 400002 (timestamp) first resyncs the clock and replays (clock.rs).
+    for (code, attempts) in [("400001", 3), ("400005", 2)] {
+        let mut h = Harness::new();
+        h.ready();
+        h.poll();
+        let body = format!(r#"{{"code":"{code}","msg":"refused"}}"#);
+        for _ in 0..attempts {
+            let r = h.http("/positions");
+            h.respond(&r, 400, &body);
+        }
+        assert_eq!(
+            read_failure_notice(&h.actions),
+            Some(("request.failed", None)),
+            "{code}: {:?}",
+            h.actions
+        );
+    }
+}
+
 #[test]
 fn failed_positions_snapshot_never_becomes_empty() {
     let mut h = Harness::new();

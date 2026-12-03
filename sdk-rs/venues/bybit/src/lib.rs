@@ -360,7 +360,7 @@ pub struct BybitLinear {
     /// Each position's mark and engine time when its unrealized PnL was read
     /// (`account::open_upnl`).
     valued_at: HashMap<String, (f64, f64)>,
-    /// Each open position's mark when the current wallet arrived (`account::wallet_moved`).
+    /// Each open position's wallet mark, rebased for added contracts (`account::wallet_moved`).
     wallet_marks: HashMap<String, f64>,
     /// When the current wallet arrived, to tell a positions read sent alongside it.
     wallet_arrived_at: f64,
