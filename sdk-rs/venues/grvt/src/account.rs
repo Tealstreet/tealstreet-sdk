@@ -107,10 +107,22 @@ pub(crate) struct Account {
     placement_created: HashMap<String, u64>,
     pending_placements: HashSet<String>,
     prior_lifecycle: HashMap<String, (u64, Option<String>)>,
+    /// Lifecycles (native id, creation ns) whose cancel GRVT acknowledged while an
+    /// execution was pending (TEAL-278): a census tombstone never drops their frames.
+    acked_cancels: HashMap<String, (Option<String>, Option<u64>)>,
     /// `position:`/`order:`/`coin:` + identity (empty when unreadable) of skips already logged.
     skip_logged: RowReports<String>,
 }
 impl Account {
+    pub(crate) fn cancel_acknowledged(
+        &mut self,
+        client: &str,
+        native: Option<String>,
+        created_ns: Option<u64>,
+    ) {
+        self.acked_cancels
+            .insert(client.to_owned(), (native, created_ns));
+    }
     pub(crate) fn cancellation_evidence(&self) -> HashMap<String, (Option<String>, Option<u64>)> {
         self.order_created
             .keys()
@@ -154,6 +166,7 @@ impl Account {
             }
             self.terminal.remove(client);
             self.terminal_queue.retain(|id| id != client);
+            self.acked_cancels.remove(client);
             self.native_ids.remove(client);
             self.progress.remove(client);
             self.order_times.remove(client);
@@ -1530,13 +1543,22 @@ impl Grvt {
                     && decoded.created_ns >= created)
             {
                 new_lifecycle = true;
-            } else {
+            } else if !self
+                .account
+                .acked_cancels
+                .get(id)
+                .is_some_and(|(native, created_ns)| {
+                    (native.is_some() && *native == decoded.native_id)
+                        || created_ns.is_some_and(|ns| ns > 0 && ns == decoded.created_ns)
+                })
+            {
                 return false;
             }
         }
         if new_lifecycle {
             self.account.terminal.remove(id);
             self.account.terminal_queue.retain(|old| old != id);
+            self.account.acked_cancels.remove(id);
             self.account.order_times.remove(id);
             self.account.native_ids.remove(id);
             self.account.identity_queue.retain(|old| old != id);
@@ -1588,6 +1610,7 @@ impl Grvt {
         while self.account.terminal_queue.len() > RECENT_LIMIT {
             if let Some(id) = self.account.terminal_queue.pop_front() {
                 self.account.terminal.remove(&id);
+                self.account.acked_cancels.remove(&id);
             }
         }
     }
@@ -2223,8 +2246,23 @@ impl Grvt {
                         self.remember_identity(&decoded);
                         let updated_ns = decoded.updated_ns;
                         let native = decoded.native_id;
-                        let order = decoded.order;
+                        let mut order = decoded.order;
                         if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                            // A sparse terminal frame keeps the lifecycle's known native id:
+                            // a None would let its later frames pass as a new lifecycle.
+                            let native = native.or_else(|| {
+                                self.account
+                                    .acked_cancels
+                                    .remove(&order.id)
+                                    .and_then(|(native, _)| native)
+                                    .or_else(|| {
+                                        self.account
+                                            .terminal
+                                            .get(&order.id)
+                                            .and_then(|(_, native)| native.clone())
+                                    })
+                            });
+                            self.account.acked_cancels.remove(&order.id);
                             self.remember_terminal(order.id.clone(), updated_ns, native);
                             cx.store.remove_orders(&[&order.id]);
                         } else if !self.account.terminal.contains_key(&order.id)
@@ -2232,6 +2270,9 @@ impl Grvt {
                                 old.last_update <= order.last_update && old.filled <= order.filled
                             })
                         {
+                            if self.account.acked_cancels.contains_key(&order.id) {
+                                order.status = OrderStatus::Canceling;
+                            }
                             cx.store.upsert_order(order);
                         }
                     }

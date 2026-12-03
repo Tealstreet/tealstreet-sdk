@@ -1565,7 +1565,22 @@ impl Grvt {
                     .order(id)
                     .is_some_and(|o| o.status == OrderStatus::Canceling)
             {
-                cx.store.set_order_status(id, OrderStatus::Open);
+                // An amend's only write before its replacement is the cancel: once
+                // GRVT acknowledged it the order is going, whatever execution it raced.
+                match plan
+                    .guard
+                    .as_ref()
+                    .filter(|t| plan.effective && t.id == *id)
+                {
+                    Some(target) => self.account.cancel_acknowledged(
+                        id,
+                        target.native.clone(),
+                        target.created_ns,
+                    ),
+                    None => {
+                        cx.store.set_order_status(id, OrderStatus::Open);
+                    }
+                }
             }
         }
         self.account.orders_revision += 1;
