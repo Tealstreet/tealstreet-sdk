@@ -103,7 +103,7 @@ impl Coinbase {
                 reason: PrimaryReason::Catalog,
                 scope: None,
             },
-            Pending::Trading(pending) => pending.signing_role(),
+            Pending::Trading(_) => CredentialRole::Mutation,
             Pending::TradingDrb(_) | Pending::PrivateDrb(_) => {
                 self.fail_unsent(
                     cx,

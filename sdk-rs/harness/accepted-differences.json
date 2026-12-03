@@ -10657,16 +10657,10 @@
             "checkpoint 6 account.balance.free: ts=44330.66 rust=44283.73",
             "checkpoint 7 account.balance.currencies.USDT.free: ts=3585.664769 rust=3538.727648",
             "checkpoint 7 account.balance.currencies.USDT.used: ts=414.335231 rust=461.272352",
-            "checkpoint 7 account.balance.free: ts=44330.66 rust=44283.73",
-            "checkpoint 8 account.balance.currencies.BTC.free: ts=0.997375 rust=0.9971020573566085",
-            "checkpoint 8 account.balance.currencies.BTC.used: ts=0.002625 rust=0.002897942643391521",
-            "checkpoint 8 account.balance.free: ts=44283.73 rust=44272.73",
-            "checkpoint 9 account.balance.currencies.BTC.free: ts=0.997375 rust=0.9971020573566085",
-            "checkpoint 9 account.balance.currencies.BTC.used: ts=0.002625 rust=0.002897942643391521",
-            "checkpoint 9 account.balance.free: ts=44283.73 rust=44272.73"
+            "checkpoint 7 account.balance.free: ts=44330.66 rust=44283.73"
           ],
           "category": "rust-better",
-          "rationale": "TEAL-226: an OKX amend ack answers the command and moves no row; Rust asks for an order census 250 ms after it, and that census shows the amended order. In the checkpoints between the amends and the order frames, Rust therefore already holds the venue-proven amended price and size and the order margin they reserve, while the TypeScript reference still shows the pre-amend row until a frame arrives.",
+          "rationale": "TEAL-226: an OKX amend ack answers the command and moves no row; Rust asks for an order census 250 ms after it. When that census lands, Rust recomputes the margin the amended orders reserve, and in these checkpoints it also holds the census-proven amended row where no order frame has reached TS yet. The TypeScript reference recomputes order margin only on its own later events, so between the census and those events Rust's balance matches the venue's open orders and TS's does not.",
           "evidence": "sdk-rs/harness/tapes/okx-private.jsonl answers each amend's census with the venue's open set after that amend; sdk-rs/venues/okx/tests/amend_census.rs pins the ack moving no row and the census landing it. The leverage-change balance differences keep their own known-failure label."
         }
       ]
@@ -10763,16 +10757,10 @@
             "checkpoint 6 account.balance.free: ts=44330.66 rust=44283.73",
             "checkpoint 7 account.balance.currencies.USDT.free: ts=3585.664769 rust=3538.727648",
             "checkpoint 7 account.balance.currencies.USDT.used: ts=414.335231 rust=461.272352",
-            "checkpoint 7 account.balance.free: ts=44330.66 rust=44283.73",
-            "checkpoint 8 account.balance.currencies.BTC.free: ts=0.997375 rust=0.9971020573566085",
-            "checkpoint 8 account.balance.currencies.BTC.used: ts=0.002625 rust=0.002897942643391521",
-            "checkpoint 8 account.balance.free: ts=44283.73 rust=44272.73",
-            "checkpoint 9 account.balance.currencies.BTC.free: ts=0.997375 rust=0.9971020573566085",
-            "checkpoint 9 account.balance.currencies.BTC.used: ts=0.002625 rust=0.002897942643391521",
-            "checkpoint 9 account.balance.free: ts=44283.73 rust=44272.73"
+            "checkpoint 7 account.balance.free: ts=44330.66 rust=44283.73"
           ],
           "category": "rust-better",
-          "rationale": "TEAL-226: an OKX amend ack answers the command and moves no row; Rust asks for an order census 250 ms after it, and that census shows the amended order. In the checkpoints between the amends and the order frames, Rust therefore already holds the venue-proven amended price and size and the order margin they reserve, while the TypeScript reference still shows the pre-amend row until a frame arrives.",
+          "rationale": "TEAL-226: an OKX amend ack answers the command and moves no row; Rust asks for an order census 250 ms after it. When that census lands, Rust recomputes the margin the amended orders reserve, and in these checkpoints it also holds the census-proven amended row where no order frame has reached TS yet. The TypeScript reference recomputes order margin only on its own later events, so between the census and those events Rust's balance matches the venue's open orders and TS's does not.",
           "evidence": "sdk-rs/harness/tapes/okxdemo-private.jsonl answers each amend's census with the venue's open set after that amend; sdk-rs/venues/okx/tests/amend_census.rs pins the ack moving no row and the census landing it. The leverage-change balance differences keep their own known-failure label."
         }
       ]
@@ -10917,9 +10905,6 @@
         },
         {
           "failures": [
-            "checkpoint 10 account.balance.currencies.USD.free: ts=91.6 rust=91.1567",
-            "checkpoint 10 account.balance.currencies.USD.used: ts=8.4 rust=8.8433",
-            "checkpoint 10 account.balance.free: ts=44375.33 rust=44374.88",
             "checkpoint 6 account.balance.currencies.USD.free: ts=92.48 rust=91.6",
             "checkpoint 6 account.balance.currencies.USD.used: ts=7.52 rust=8.4",
             "checkpoint 6 account.balance.currencies.USDT.free: ts=3585.664769 rust=3538.727648",
@@ -10930,13 +10915,10 @@
             "checkpoint 8 account.balance.free: ts=44375.33 rust=44364.33",
             "checkpoint 8 account.orders[0].amount: ts=2 rust=3",
             "checkpoint 8 account.orders[0].price: ts=40000 rust=40100",
-            "checkpoint 8 account.orders[0].remaining: ts=0.005 rust=0.007481296758104738",
-            "checkpoint 9 account.balance.currencies.USD.free: ts=91.6 rust=91.1567",
-            "checkpoint 9 account.balance.currencies.USD.used: ts=8.4 rust=8.8433",
-            "checkpoint 9 account.balance.free: ts=44375.33 rust=44374.88"
+            "checkpoint 8 account.orders[0].remaining: ts=0.005 rust=0.007481296758104738"
           ],
           "category": "rust-better",
-          "rationale": "TEAL-226: an OKX amend ack answers the command and moves no row; Rust asks for an order census 250 ms after it, and that census shows the amended order. In the checkpoints between the amends and the order frames, Rust therefore already holds the venue-proven amended price and size and the order margin they reserve, while the TypeScript reference still shows the pre-amend row until a frame arrives.",
+          "rationale": "TEAL-226: an OKX amend ack answers the command and moves no row; Rust asks for an order census 250 ms after it. When that census lands, Rust recomputes the margin the amended orders reserve, and in these checkpoints it also holds the census-proven amended row where no order frame has reached TS yet. The TypeScript reference recomputes order margin only on its own later events, so between the census and those events Rust's balance matches the venue's open orders and TS's does not.",
           "evidence": "sdk-rs/harness/tapes/okxeu-private.jsonl answers each amend's census with the venue's open set after that amend; sdk-rs/venues/okx/tests/amend_census.rs pins the ack moving no row and the census landing it. The leverage-change balance differences keep their own known-failure label."
         }
       ]
@@ -11081,9 +11063,6 @@
         },
         {
           "failures": [
-            "checkpoint 10 account.balance.currencies.USD.free: ts=91.6 rust=91.1567",
-            "checkpoint 10 account.balance.currencies.USD.used: ts=8.4 rust=8.8433",
-            "checkpoint 10 account.balance.free: ts=44375.33 rust=44374.88",
             "checkpoint 6 account.balance.currencies.USD.free: ts=92.48 rust=91.6",
             "checkpoint 6 account.balance.currencies.USD.used: ts=7.52 rust=8.4",
             "checkpoint 6 account.balance.currencies.USDT.free: ts=3585.664769 rust=3538.727648",
@@ -11094,13 +11073,10 @@
             "checkpoint 8 account.balance.free: ts=44375.33 rust=44364.33",
             "checkpoint 8 account.orders[0].amount: ts=2 rust=3",
             "checkpoint 8 account.orders[0].price: ts=40000 rust=40100",
-            "checkpoint 8 account.orders[0].remaining: ts=0.005 rust=0.007481296758104738",
-            "checkpoint 9 account.balance.currencies.USD.free: ts=91.6 rust=91.1567",
-            "checkpoint 9 account.balance.currencies.USD.used: ts=8.4 rust=8.8433",
-            "checkpoint 9 account.balance.free: ts=44375.33 rust=44374.88"
+            "checkpoint 8 account.orders[0].remaining: ts=0.005 rust=0.007481296758104738"
           ],
           "category": "rust-better",
-          "rationale": "TEAL-226: an OKX amend ack answers the command and moves no row; Rust asks for an order census 250 ms after it, and that census shows the amended order. In the checkpoints between the amends and the order frames, Rust therefore already holds the venue-proven amended price and size and the order margin they reserve, while the TypeScript reference still shows the pre-amend row until a frame arrives.",
+          "rationale": "TEAL-226: an OKX amend ack answers the command and moves no row; Rust asks for an order census 250 ms after it. When that census lands, Rust recomputes the margin the amended orders reserve, and in these checkpoints it also holds the census-proven amended row where no order frame has reached TS yet. The TypeScript reference recomputes order margin only on its own later events, so between the census and those events Rust's balance matches the venue's open orders and TS's does not.",
           "evidence": "sdk-rs/harness/tapes/okxeudemo-private.jsonl answers each amend's census with the venue's open set after that amend; sdk-rs/venues/okx/tests/amend_census.rs pins the ack moving no row and the census landing it. The leverage-change balance differences keep their own known-failure label."
         }
       ]
