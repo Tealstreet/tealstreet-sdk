@@ -2964,3 +2964,21 @@ ceil((measured + 10 KiB) / 1 KiB) KiB for each.
 | woo | 3034264 | 3044352 | 3045376 |
 | okx | 2307717 | 2313216 | 2318336 |
 | combined | 18494919 | 18492416 | 18505728 |
+
+## 2026-12-03 — #3962 raises the Binance family cap
+
+At #3962 head `0e968d43`, Rust SDK run 47023385496 fails `wasm family (binance)`
+(job 143971078044) and the five Binance `replay measurement` rows with
+`venue wasm 2547226 exceeds 2532352 bytes`. The growth is the TEAL-178
+entry-cancel TP/SL cascade: bracket links, the entry and leg read-backs, the leg
+cancels and their diagnostics. Rule 17 gives ceil((2547226 + 10 KiB) / 1 KiB)
+KiB = 2557952; every other family keeps its cap.
+
+The same run's `replay combined consumers` (job 143971077674) measured 18520390
+bytes against 18492416. The combined cap is not raised here; it is handed to the
+SDK shepherd. Against master's 18505728 it needs ceil((18520390 + 10 KiB) / 1 KiB)
+KiB = 18531328.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| binance | 2547226 | 2532352 | 2557952 |
