@@ -11108,20 +11108,12 @@
     {
       "venue": "bybit",
       "tape": "sdk-rs/harness/tapes/bybit-private.jsonl",
-      "tapeSha256": "56798558c75cb19e17c87699cdac6e458702c96fe225fdf77fddf3861208990b",
+      "tapeSha256": "793bd01bc9fde94878ff461785282407d8bcfa16680554b7aa198a3cd891407c",
       "diagnostics": [
         {
           "failures": [
             "account fills[0].executionId: ts=null rust=\"exec-0.40\"",
             "account fills[1].executionId: ts=null rust=\"exec-0.60\"",
-            "checkpoint 2 account.fills[0].executionId: ts=null rust=\"exec-0.40\"",
-            "checkpoint 2 account.fills[1].executionId: ts=null rust=\"exec-0.60\"",
-            "checkpoint 3 account.fills[0].executionId: ts=null rust=\"exec-0.40\"",
-            "checkpoint 3 account.fills[1].executionId: ts=null rust=\"exec-0.60\"",
-            "checkpoint 4 account.fills[0].executionId: ts=null rust=\"exec-0.40\"",
-            "checkpoint 4 account.fills[1].executionId: ts=null rust=\"exec-0.60\"",
-            "checkpoint 5 account.fills[0].executionId: ts=null rust=\"exec-0.40\"",
-            "checkpoint 5 account.fills[1].executionId: ts=null rust=\"exec-0.60\"",
             "checkpoint 6 account.fills[0].executionId: ts=null rust=\"exec-0.40\"",
             "checkpoint 6 account.fills[1].executionId: ts=null rust=\"exec-0.60\"",
             "checkpoint 7 account.fills[0].executionId: ts=null rust=\"exec-0.40\"",
@@ -11138,19 +11130,12 @@
     {
       "venue": "bybitinverse",
       "tape": "sdk-rs/harness/tapes/bybitinverse-private.jsonl",
-      "tapeSha256": "f9253b219a9a58c3bb6ec891ace5540d156a31bef858789e3567dc9fc7afb719",
+      "tapeSha256": "0b122a4401c543bca09614d4379f95d1e44c907fa2b8684efff002b226eb4c55",
       "diagnostics": [
         {
           "failures": [
             "account fills[0].executionId: ts=null rust=\"exec-1\"",
             "account fills[1].executionId: ts=null rust=\"exec-2\"",
-            "checkpoint 2 account.fills[0].executionId: ts=null rust=\"exec-1\"",
-            "checkpoint 3 account.fills[0].executionId: ts=null rust=\"exec-1\"",
-            "checkpoint 3 account.fills[1].executionId: ts=null rust=\"exec-2\"",
-            "checkpoint 4 account.fills[0].executionId: ts=null rust=\"exec-1\"",
-            "checkpoint 4 account.fills[1].executionId: ts=null rust=\"exec-2\"",
-            "checkpoint 5 account.fills[0].executionId: ts=null rust=\"exec-1\"",
-            "checkpoint 5 account.fills[1].executionId: ts=null rust=\"exec-2\"",
             "checkpoint 6 account.fills[0].executionId: ts=null rust=\"exec-1\"",
             "checkpoint 6 account.fills[1].executionId: ts=null rust=\"exec-2\""
           ],
@@ -11163,21 +11148,15 @@
     {
       "venue": "bybitspot",
       "tape": "sdk-rs/harness/tapes/bybitspot-private.jsonl",
-      "tapeSha256": "c0cf53f0f968673ce7878e2728f0623c6821257299e8849c3cbf309a58b312f8",
+      "tapeSha256": "82d065a3c23c310d0cba854f9e590a28e54a3b86a191ecbdecc6e8f7362ee223",
       "diagnostics": [
         {
           "failures": [
             "account fills[0].executionId: ts=null rust=\"exec-1\"",
             "account fills[1].executionId: ts=null rust=\"exec-2\"",
-            "checkpoint 2 account.fills[0].executionId: ts=null rust=\"exec-1\"",
-            "checkpoint 3 account.fills[0].executionId: ts=null rust=\"exec-1\"",
-            "checkpoint 3 account.fills[1].executionId: ts=null rust=\"exec-2\"",
             "checkpoint 4 account.fills[0].executionId: ts=null rust=\"exec-1\"",
-            "checkpoint 4 account.fills[1].executionId: ts=null rust=\"exec-2\"",
             "checkpoint 5 account.fills[0].executionId: ts=null rust=\"exec-1\"",
-            "checkpoint 5 account.fills[1].executionId: ts=null rust=\"exec-2\"",
-            "checkpoint 6 account.fills[0].executionId: ts=null rust=\"exec-1\"",
-            "checkpoint 6 account.fills[1].executionId: ts=null rust=\"exec-2\""
+            "checkpoint 5 account.fills[1].executionId: ts=null rust=\"exec-2\""
           ],
           "category": "ts-unsupported",
           "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The bybitspot TypeScript reference emits the order id as the fill id and carries no execution identity.",
@@ -11188,32 +11167,48 @@
     {
       "venue": "bybitdemo",
       "tape": "sdk-rs/harness/tapes/bybitdemo-private.jsonl",
-      "tapeSha256": "54fb571d1e33aea9a1f14c235ed45c69c3b2198cb40e82cad27fdfc634bcab14",
+      "tapeSha256": "8a8f049e1a1c31dfbbd4b7b89a6a92eed31f100b479c1a695dbd390cfd8f38aa",
       "diagnostics": [
         {
           "failures": [
             "account fills[0].executionId: ts=null rust=\"exec-1\"",
             "account fills[1].executionId: ts=null rust=\"exec-2\"",
-            "checkpoint 2 account.fills[0].executionId: ts=null rust=\"exec-1\"",
-            "checkpoint 3 account.fills[0].executionId: ts=null rust=\"exec-1\"",
-            "checkpoint 3 account.fills[1].executionId: ts=null rust=\"exec-2\"",
-            "checkpoint 4 account.fills[0].executionId: ts=null rust=\"exec-1\"",
-            "checkpoint 4 account.fills[1].executionId: ts=null rust=\"exec-2\"",
-            "checkpoint 5 account.fills[0].executionId: ts=null rust=\"exec-1\"",
-            "checkpoint 5 account.fills[1].executionId: ts=null rust=\"exec-2\"",
             "checkpoint 6 account.fills[0].executionId: ts=null rust=\"exec-1\"",
             "checkpoint 6 account.fills[1].executionId: ts=null rust=\"exec-2\""
           ],
           "category": "ts-unsupported",
           "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The bybitdemo TypeScript reference emits the order id as the fill id and carries no execution identity.",
           "evidence": "sdk-rs/harness/tapes/bybitdemo-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        },
+        {
+          "failures": [
+            "checkpoint 2 account.orders[1].price: ts=2810 rust=2800"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-226: a Bybit amend ack only means the venue accepted the edit, so Rust answers the command and keeps the stored price until the order census it asks for 250 ms later shows the edit. The TypeScript reference moves the row at the ack. Demo and HyroTrader have no reliable private order stream, so at the checkpoint right after the ack Rust still shows the venue-proven 2800.",
+          "evidence": "sdk-rs/harness/tapes/bybitdemo-private.jsonl answers that census with the amended row; the final checkpoints match. sdk-rs/venues/bybit/tests/trading_variants.rs pins the ack moving no row and the census landing it (TEAL-226)."
+        }
+      ]
+    },
+    {
+      "venue": "hyrotrader",
+      "tape": "sdk-rs/harness/tapes/hyrotrader-private.jsonl",
+      "tapeSha256": "fda841cb48d50607465f2fcc3e49276600ad9407bc71861edd6bdecb14281976",
+      "diagnostics": [
+        {
+          "failures": [
+            "checkpoint 3 account.orders[1].price: ts=2810 rust=2800"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-226: a Bybit amend ack only means the venue accepted the edit, so Rust answers the command and keeps the stored price until the order census it asks for 250 ms later shows the edit. The TypeScript reference moves the row at the ack. Demo and HyroTrader have no reliable private order stream, so at the checkpoint right after the ack Rust still shows the venue-proven 2800.",
+          "evidence": "sdk-rs/harness/tapes/hyrotrader-private.jsonl answers that census with the amended row; the final checkpoints match. sdk-rs/venues/bybit/tests/trading_variants.rs pins the ack moving no row and the census landing it (TEAL-226)."
         }
       ]
     },
     {
       "venue": "cryptocom",
       "tape": "sdk-rs/harness/tapes/cryptocom-private.jsonl",
-      "tapeSha256": "4f8906f32518d5ef67894073bc93b78897dda4aa6a66cb5e9738b8e41e6894fd",
+      "tapeSha256": "62119668def8c4b62d86061205ad9ab8fdc37cfe184ccb18e22f8903139b170f",
       "diagnostics": [
         {
           "failures": [
@@ -11223,6 +11218,17 @@
           "category": "ts-unsupported",
           "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The cryptocom TypeScript reference emits the order id as the fill id and carries no execution identity.",
           "evidence": "sdk-rs/harness/tapes/cryptocom-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        },
+        {
+          "failures": [
+            "checkpoint 4 account.balance.upnl: ts=10 rust=12.5",
+            "checkpoint 5 account.balance.upnl: ts=10 rust=12.5",
+            "checkpoint 6 account.balance.upnl: ts=10 rust=12.5",
+            "checkpoint 7 account.balance.upnl: ts=10 rust=12.5"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-226: the amend ack asks Rust for a census, which on Crypto.com is the full reconcile cycle (positions, balance, then order lists), as master's 10 s poll already runs. After it, Rust reports unrealized PnL from the positions it holds, 12.5 from the newer user.positions frame. The TypeScript reference keeps the startup balance figure, 10, until the user.balance frame, although its own position row already shows 12.5.",
+          "evidence": "sdk-rs/harness/tapes/cryptocom-private.jsonl streams the BTCUSD-PERP position at open_position_pnl 12.5 before the amend; both implementations show that position row at these checkpoints, and both converge on the user.balance frame (20) at the final checkpoint."
         }
       ]
     },
