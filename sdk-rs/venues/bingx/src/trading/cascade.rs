@@ -153,12 +153,19 @@ pub(super) struct LegFacts {
     legs: Vec<(String, Placement)>,
     /// Moved orders (native ID, symbol) whose replacement isn't settled yet.
     moving: Vec<(String, String)>,
+    /// Stop moves this client has admitted, by market.
+    moves: HashMap<String, u64>,
+}
+/// A market or symbol as `moves` keys it.
+pub(super) fn move_key(market: &str) -> String {
+    market.replace('-', "")
 }
 impl LegFacts {
     pub(super) fn gather(
         command: CommandId,
         jobs: &HashMap<CommandId, Run>,
         links: &Links,
+        moves: &HashMap<String, u64>,
     ) -> Self {
         let Some(cascade) = jobs.get(&command).and_then(|run| run.job.cascade.as_ref()) else {
             return Self::default();
@@ -199,7 +206,11 @@ impl LegFacts {
         Self {
             legs: facts,
             moving,
+            moves: moves.clone(),
         }
+    }
+    fn moves_on(&self, market: &str) -> u64 {
+        self.moves.get(&move_key(market)).copied().unwrap_or(0)
     }
     /// The order this client is moving: its replacement may land later.
     fn moving(&self, id: &str) -> bool {
@@ -329,6 +340,11 @@ struct Probe {
     /// Queued or in flight; once read, any warning is in `notes`.
     reading: bool,
     warned: bool,
+    /// A stop move on the market was unsettled when this read was queued.
+    moving: bool,
+    /// Stop moves admitted on the market when this read was queued: a move
+    /// admitted since may have landed its replacement after the snapshot.
+    moves: u64,
 }
 impl Probe {
     fn note(&self, reason: &str) -> String {
@@ -613,7 +629,7 @@ fn open_rows(data: Option<&serde_json::value::RawValue>) -> Result<Vec<Row>, Str
 impl Cascade {
     /// A confirmed cancel of an unidentified entry joins its symbol's one
     /// open-orders read, queued after every cancel when it is the first.
-    pub(super) fn probe(&mut self, id: &str) -> Option<Step> {
+    pub(super) fn probe(&mut self, id: &str, facts: &LegFacts) -> Option<Step> {
         let Some(market) = self
             .unidentified
             .iter()
@@ -624,11 +640,17 @@ impl Cascade {
             self.notes.push(unreported(id));
             return None;
         };
-        self.join_probe(id, &market, UNREPORTED)
+        self.join_probe(id, &market, UNREPORTED, facts)
     }
 
     /// One open-orders read per symbol and cause; later entries join it.
-    fn join_probe(&mut self, id: &str, market: &str, cause: &'static str) -> Option<Step> {
+    fn join_probe(
+        &mut self,
+        id: &str,
+        market: &str,
+        cause: &'static str,
+        facts: &LegFacts,
+    ) -> Option<Step> {
         if let Some(probe) = self
             .probes
             .iter_mut()
@@ -644,6 +666,8 @@ impl Cascade {
             entries: vec![id.to_owned()],
             reading: true,
             warned: false,
+            moving: facts.moving_on(market),
+            moves: facts.moves_on(market),
         });
         Some(read_step(
             Link::Probe(index),
@@ -732,7 +756,7 @@ impl Cascade {
         }
         if unplaced {
             let (id, market) = (entry.id.clone(), entry.market.clone());
-            let probe = self.join_probe(&id, &market, UNPLACED);
+            let probe = self.join_probe(&id, &market, UNPLACED, facts);
             self.deferred.extend(probe);
         }
         Ok(())
@@ -849,11 +873,14 @@ impl Cascade {
                 let probe = &mut self.probes[index];
                 probe.reading = false;
                 let cause = probe.cause;
-                let moving = facts.moving_on(&probe.market);
+                // Any move overlapping this read may land a replacement it can't see.
+                let moving = probe.moving
+                    || facts.moving_on(&probe.market)
+                    || facts.moves_on(&probe.market) != probe.moves;
                 let note = match candidates {
                     Ok(candidates) if candidates.is_empty() && !moving => None,
                     Ok(candidates) if candidates.is_empty() => Some(probe.note(&format!(
-                        "{cause}, and a stop-loss or take-profit move on the symbol hasn’t finished"
+                        "{cause}, and a stop-loss or take-profit on the symbol was being moved during the check"
                     ))),
                     Ok(candidates) => Some(probe.note(&format!(
                         "{cause}, and BingX reports these conditional orders open on the symbol: {}",
@@ -960,7 +987,7 @@ impl Cascade {
                     Ok(Leg::Cancelled(id)) if !self.cancelling.contains(&id) => {
                         entry.settle_leg(kind);
                         let (id, market) = (entry.id.clone(), entry.market.clone());
-                        let probe = self.join_probe(&id, &market, UNPLACED);
+                        let probe = self.join_probe(&id, &market, UNPLACED, facts);
                         self.deferred.extend(probe);
                     }
                     // Gone, or this command's own cancel of it reports it.

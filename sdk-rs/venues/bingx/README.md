@@ -160,9 +160,11 @@ Moving a leg here cancels it and places a replacement with no client ID, which
 takes over the link, so cancelling the entry cancels the moved leg. A move needs
 a position on the leg's side, so the replacement may be STOP_MARKET or
 TAKE_PROFIT_MARKET; step 3 accepts those types only for an order ID it holds.
-A leg read cancelled while this client's move of it is still landing is named,
-and an open-orders read that finds nothing while a stop move on the symbol is
-unsettled keeps its warning: the replacement may not be visible yet.
+A leg read cancelled while this client's move of it is still landing (or once
+its link points elsewhere) is named. An open-orders read keeps its warning when
+any stop move on the symbol overlapped it: one unsettled when the read was
+queued or answered, or one admitted in between, since its replacement may have
+landed after the snapshot.
 
 The link is read from the entry's store row. A BingX client ID never changes,
 so an order update or snapshot row that omits the optional field keeps the

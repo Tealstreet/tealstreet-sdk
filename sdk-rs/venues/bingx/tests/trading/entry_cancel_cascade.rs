@@ -1489,8 +1489,67 @@ fn an_open_orders_read_during_a_stop_move_on_the_symbol_still_warns() {
     assert!(
         message.contains("Entry 800 was cancelled")
             && message.contains("may still be open")
-            && message.contains("move on the symbol hasn’t finished"),
+            && message.contains("was being moved during the check"),
         "{message}"
     );
     h.requests.push(replacement);
+}
+
+/// Codex FINDINGS on 7734d80d: an open-orders snapshot taken mid-move can be
+/// answered only after the move's replacement landed and the move settled. A
+/// move admitted while the read was outstanding keeps the warning.
+#[test]
+fn a_stop_move_that_settles_while_the_open_orders_read_is_out_still_warns() {
+    let mut leg = order();
+    leg.kind = OrderType::StopLoss;
+    leg.side = OrderSide::Sell;
+    leg.price = 90.0;
+    leg.reduce_only = true;
+    leg.client_order_id = None;
+    leg.trigger_type = Some(StopTriggerType::MarkPrice);
+    let mut h = Harness::new(Some((leg.clone(), "TRIGGER_MARKET")));
+    h.engine.store_mut().set_positions(vec![position()]);
+    h.engine.store_mut().set_orders(vec![
+        leg,
+        Order {
+            id: "800".into(),
+            ..linked('b')
+        },
+    ]);
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: vec!["800".into()],
+    });
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace(ENTRY, "800"),
+    ));
+    assert_open_orders_read(&h);
+    let read = h.requests.remove(0);
+
+    // The whole move runs while the read is out.
+    h.command(Command::AmendOrder {
+        command: 2,
+        id: ENTRY.into(),
+        price: Some(91.0),
+        amount: None,
+    });
+    assert!(
+        url(&h).contains(&format!("orderId={ENTRY}")),
+        "{:?}",
+        h.done
+    );
+    h.reply(&serde_json::json!({"code":0,"data":{"orderId":ENTRY,"status":"CANCELED","executedQty":"0"}}).to_string());
+    h.reply(r#"{"code":0,"data":{"order":{"orderId":"5","status":"NEW"}}}"#);
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+
+    h.requests.push(read);
+    h.reply(&open_orders(&[]));
+    assert!(h.requests.is_empty(), "{:?}", h.requests);
+    let message = failure(&h);
+    assert!(
+        message.contains("Entry 800 was cancelled")
+            && message.contains("may still be open")
+            && message.contains("was being moved during the check"),
+        "{message}"
+    );
 }
