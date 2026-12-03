@@ -1397,6 +1397,7 @@ impl Trading {
             }
             on_effects(cx, &request);
         }
+        let facts = cascade::LegFacts::gather(request.command, &self.jobs, &self.links);
         let Some(run) = self
             .jobs
             .get_mut(&request.command)
@@ -1453,7 +1454,7 @@ impl Trading {
         {
             match *link {
                 cascade::Link::Entry(index) => {
-                    let follow = cascade.after_entry_cancel(index, response.body, &result);
+                    let follow = cascade.after_entry_cancel(index, response.body, &result, &facts);
                     for (offset, step) in follow.into_iter().enumerate() {
                         run.job.steps.insert(offset, step);
                     }
@@ -1471,6 +1472,11 @@ impl Trading {
         if let (Call::Place, Ok([id])) = (&request.call, result.as_deref()) {
             self.links
                 .remember(id, request.params.text_value("clientOrderId"));
+            if run.job.replaces_cancelled.is_some()
+                && let Some(guard) = &run.job.guard
+            {
+                self.links.rekey(&guard.order.id, id);
+            }
         }
         match result {
             Ok(ids) => run.native_ids.extend(ids),
@@ -1534,6 +1540,7 @@ impl Trading {
         link: cascade::Link,
         response: Response<'_>,
     ) {
+        let facts = cascade::LegFacts::gather(request.command, &self.jobs, &self.links);
         let Some(run) = self
             .jobs
             .get_mut(&request.command)
@@ -1543,7 +1550,7 @@ impl Trading {
             return;
         };
         if let Some(cascade) = run.job.cascade.as_mut() {
-            let follow = cascade.after_read(link, response.status, response.body);
+            let follow = cascade.after_read(link, response.status, response.body, &facts);
             for (offset, step) in follow.into_iter().enumerate() {
                 run.job.steps.insert(offset, step);
             }

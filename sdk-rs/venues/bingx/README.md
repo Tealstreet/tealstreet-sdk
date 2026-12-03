@@ -142,13 +142,24 @@ calls, and its preflight carries a read role. After each linked entry's cancel:
    BingX gave it (`GET /openApi/swap/v2/trade/order?orderId`). It is cancelled
    only if BingX reports it NEW, PENDING, WORKING or PARTIALLY_FILLED, with that
    order ID, no client ID or the exact linked one, the entry's contract,
-   TRIGGER_MARKET, the opposite side, and either `reduceOnly` or the entry's
-   hedge position side, and this command does not already cancel it.
-4. A leg this client has no order ID for (placed before a reload, from another
-   client, or refused at placement) is decided by the symbol's open orders, as
-   for an entry with no client ID below: no conditional order open (other than
-   this command's cancels and the legs step 3 reads) settles it quietly; any
-   other conditional order open is named as a candidate.
+   TRIGGER_MARKET (or STOP_MARKET/TAKE_PROFIT_MARKET, see below), the opposite
+   side, and either `reduceOnly` or the entry's hedge position side, and this
+   command does not already cancel it. A leg read open whose cancel then
+   answers "order not exist" is named, never settled.
+4. A leg whose placement this client still has queued, in flight or unconfirmed
+   is named "may still be open": an open-orders read can't see it yet.
+5. A leg this client has no order ID for (placed before a reload, from another
+   client, or refused at placement), or whose remembered order BingX reports
+   cancelled by something other than this command (moved in the BingX app, say),
+   is decided by the symbol's open orders, as for an entry with no client ID
+   below: no conditional order open (other than this command's cancels and the
+   legs step 3 reads) settles it quietly; any other conditional order open is
+   named as a candidate.
+
+Moving a leg here cancels it and places a replacement with no client ID, which
+takes over the link, so cancelling the entry cancels the moved leg. A move needs
+a position on the leg's side, so the replacement may be STOP_MARKET or
+TAKE_PROFIT_MARKET; step 3 accepts those types only for an order ID it holds.
 
 The link is read from the entry's store row. A BingX client ID never changes,
 so an order update or snapshot row that omits the optional field keeps the
@@ -219,9 +230,9 @@ without this change. Warning on every already-gone ID-less cancel, or reading
 each one back serially, was tried and dropped: both change ordinary cancels.
 
 A third residual (TEAL-196): the open-orders read can't see a leg whose placement
-is still in flight from another client, so an ID-less entry, or a linked entry
-whose legs another client is placing, cancelled within that window can succeed
-while its leg is placed after the read.
+is still in flight from another client (this client's own are named, step 4), so
+an ID-less entry, or a linked entry whose legs another client is placing,
+cancelled within that window can succeed while its leg is placed after the read.
 
 **Live check: not yet run.** No team BingX key is available (KYB pending), so this
 ships on fixture tests built from BingX's published Cancel Order and Query Order

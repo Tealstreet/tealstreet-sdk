@@ -1187,7 +1187,7 @@ fn legs_with_no_order_id_whose_open_orders_read_fails_are_named() {
         assert!(
             message.contains(&format!("Entry {ENTRY} was cancelled"))
                 && message.contains("may still be open")
-                && message.contains("can’t find them by their link"),
+                && message.contains("their order IDs aren’t known here"),
             "{lost}: {message}"
         );
     }
@@ -1218,4 +1218,155 @@ fn a_leg_read_open_whose_cancel_finds_no_order_is_named() {
             "{reply}: {message}"
         );
     }
+}
+
+/// Claude FINDINGS on ab4e6c3c: a remembered leg cancelled elsewhere (moved in
+/// the BingX app, say) may have a replacement open, so it is not settled quietly:
+/// the symbol's open orders decide, as for a leg with no order ID.
+#[test]
+fn a_placed_leg_cancelled_elsewhere_is_decided_by_the_symbol_open_orders() {
+    for (open, warns) in [
+        (vec![], false),
+        (vec![open_row(990, "STOP_MARKET", "SELL")], true),
+    ] {
+        let mut p = Placed::new('s');
+        p.cancel(&[ENTRY]);
+        p.reply(&order_reply(
+            &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
+        ));
+        assert!(url(&p.h).contains("orderId=701"), "{}", url(&p.h));
+        p.reply(&order_reply(&leg_row('s', 701, "SELL", "CANCELLED")));
+        assert_open_orders_read(&p.h);
+        p.reply(&open_orders(&open));
+        assert!(p.h.requests.is_empty(), "{:?}", p.h.requests);
+        if warns {
+            let message = failure(&p.h);
+            assert!(
+                message.contains(&format!("Entry {ENTRY} was cancelled"))
+                    && message.contains("may still be open")
+                    && message.contains("990 (STOP_MARKET SELL)"),
+                "{message}"
+            );
+        } else {
+            assert!(p.h.done[1].is_ok(), "{:?}", p.h.done);
+        }
+    }
+}
+
+/// Claude FINDINGS on ab4e6c3c: an entry cancelled while this client is still
+/// placing its legs can't rule them out with an open-orders read: each leg whose
+/// placement is in flight or still queued is named.
+#[test]
+fn a_leg_this_client_is_still_placing_is_named() {
+    let mut h = Harness::new(None);
+    h.place(vec![PlaceOrderOpts {
+        stop_loss: Some(90.0),
+        take_profit: Some(110.0),
+        ..opts()
+    }]);
+    let client = serde_json::from_str::<serde_json::Value>(h.body()).unwrap()["clientOrderId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{ENTRY}}}}}"#));
+    // The stop-loss placement is in flight; the take-profit is still queued.
+    assert!(
+        h.body().contains("\"type\":\"TRIGGER_MARKET\""),
+        "{}",
+        h.body()
+    );
+    let in_flight = h.requests.remove(0);
+    h.engine.store_mut().set_orders(vec![Order {
+        client_order_id: Some(client.clone()),
+        ..order()
+    }]);
+    h.command(Command::CancelOrders {
+        command: 2,
+        ids: vec![ENTRY.into()],
+    });
+    assert!(url(&h).contains(&format!("orderId={ENTRY}")), "{}", url(&h));
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED).replace(&format!("{STEM}eb"), &client),
+    ));
+    assert!(h.requests.is_empty(), "{:?}", h.requests);
+    let message = failure(&h);
+    for leg in ["stop-loss", "take-profit"] {
+        assert!(
+            message.contains(&format!(
+                "{leg} of cancelled entry {ENTRY} may still be open (its placement hasn’t been confirmed yet)"
+            )),
+            "{leg}: {message}"
+        );
+    }
+    h.requests.push(in_flight);
+}
+
+/// Claude FINDINGS on ab4e6c3c: moving a leg this client placed cancels it and
+/// places a replacement with no client ID; the link follows the replacement, so
+/// cancelling the entry cancels the moved leg.
+#[test]
+fn a_moved_leg_is_followed_to_its_replacement() {
+    let mut leg = order();
+    leg.kind = OrderType::StopLoss;
+    leg.side = OrderSide::Sell;
+    leg.price = 90.0;
+    leg.reduce_only = true;
+    leg.client_order_id = None;
+    leg.trigger_type = Some(StopTriggerType::MarkPrice);
+    let mut h = Harness::new(Some((leg, "TRIGGER_MARKET")));
+    h.place(vec![PlaceOrderOpts {
+        stop_loss: Some(90.0),
+        ..opts()
+    }]);
+    let client = serde_json::from_str::<serde_json::Value>(h.body()).unwrap()["clientOrderId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.reply(r#"{"code":0,"data":{"orderId":800}}"#);
+    h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{ENTRY}}}}}"#));
+    assert!(h.done[0].is_ok(), "{:?}", h.done);
+
+    // The stop-loss moves; a position on its side lets the move through.
+    h.engine.store_mut().set_positions(vec![position()]);
+    h.command(Command::AmendOrder {
+        command: 2,
+        id: ENTRY.into(),
+        price: Some(91.0),
+        amount: None,
+    });
+    assert!(
+        url(&h).contains(&format!("orderId={ENTRY}")),
+        "{:?}",
+        h.done
+    );
+    h.reply(&serde_json::json!({"code":0,"data":{"orderId":ENTRY,"status":"CANCELED","executedQty":"0"}}).to_string());
+    h.reply(r#"{"code":0,"data":{"order":{"orderId":"5","status":"NEW"}}}"#);
+    assert!(h.done[1].is_ok(), "{:?}", h.done);
+
+    h.engine.store_mut().set_orders(vec![Order {
+        id: "800".into(),
+        client_order_id: Some(client.clone()),
+        ..order()
+    }]);
+    h.command(Command::CancelOrders {
+        command: 3,
+        ids: vec!["800".into()],
+    });
+    h.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED)
+            .replace(ENTRY, "800")
+            .replace(&format!("{STEM}es"), &client)
+            .replace(&format!("{STEM}eb"), &client),
+    ));
+    assert!(url(&h).contains("orderId=5"), "{}", url(&h));
+    h.reply(&order_reply(
+        &leg_row('s', 5, "SELL", "NEW")
+            .replace("TRIGGER_MARKET", "STOP_MARKET")
+            .replace(&format!("{STEM}s"), ""),
+    ));
+    assert_eq!(h.requests[0].method, safe_cex_engine::Method::Delete);
+    assert!(url(&h).contains("orderId=5"), "{}", url(&h));
+    h.reply(&leg_cancelled(5));
+    assert!(h.requests.is_empty(), "{:?}", h.requests);
+    assert!(h.done[2].is_ok(), "{:?}", h.done);
 }

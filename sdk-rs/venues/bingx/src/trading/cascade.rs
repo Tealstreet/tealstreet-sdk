@@ -117,6 +117,16 @@ impl Links {
             .find(|(known, _)| known == id)
             .map(|(_, client)| client.as_str())
     }
+    /// A moved leg's replacement takes over its link (the move cancels the old one).
+    pub(super) fn rekey(&mut self, old: &str, new: &str) {
+        if let Some(known) = self
+            .0
+            .iter_mut()
+            .find(|(known, client)| known == old && leg_link(client))
+        {
+            known.0 = new.to_owned();
+        }
+    }
     /// The native ID a leg this client placed was given.
     fn native(&self, client: &str) -> Option<&str> {
         self.0
@@ -124,6 +134,57 @@ impl Links {
             .rev()
             .find(|(_, known)| known == client)
             .map(|(id, _)| id.as_str())
+    }
+}
+/// What this client knows of a leg's placement once its entry's cancel is proven.
+#[derive(Clone, PartialEq)]
+pub(super) enum Placement {
+    /// BingX gave it this order ID (or its move's replacement's).
+    Placed(String),
+    /// Its placement is still queued, in flight or unconfirmed: it may yet exist.
+    Pending,
+    /// Not placed by this client, refused, or long forgotten.
+    Unplaced,
+}
+/// Every cascaded leg's placement, gathered before the cascade's run is borrowed.
+#[derive(Default)]
+pub(super) struct LegFacts(Vec<(String, Placement)>);
+impl LegFacts {
+    pub(super) fn gather(
+        command: CommandId,
+        jobs: &HashMap<CommandId, Run>,
+        links: &Links,
+    ) -> Self {
+        let Some(cascade) = jobs.get(&command).and_then(|run| run.job.cascade.as_ref()) else {
+            return Self::default();
+        };
+        let facts = cascade
+            .entries
+            .iter()
+            .flat_map(|entry| entry.legs.iter().map(|&kind| leg_id(&entry.stem, kind)))
+            .map(|client| {
+                let placement = if let Some(id) = links.native(&client) {
+                    Placement::Placed(id.to_owned())
+                } else if jobs.values().any(|run| {
+                    run.job.steps.iter().any(|step| {
+                        matches!(step.call, Call::Place)
+                            && step.params.text_value("clientOrderId") == Some(client.as_str())
+                    }) || run.writes.unresolved(&client)
+                }) {
+                    Placement::Pending
+                } else {
+                    Placement::Unplaced
+                };
+                (client, placement)
+            })
+            .collect();
+        Self(facts)
+    }
+    fn get(&self, client: &str) -> Placement {
+        self.0
+            .iter()
+            .find(|(known, _)| known == client)
+            .map_or(Placement::Unplaced, |(_, placement)| placement.clone())
     }
 }
 /// Case is folded, as for reply rows: BingX lower-cases client IDs, so a
@@ -186,8 +247,6 @@ struct Linked {
     market: String,
     stem: String,
     legs: &'static [OrderType],
-    /// The native IDs of the legs this client placed.
-    placed: Vec<(OrderType, String)>,
     /// The entry's native side; its legs close it from the other side.
     side: &'static str,
     sent: bool,
@@ -299,17 +358,12 @@ pub(super) fn attach(
             continue;
         }
         *link = Some(Link::Entry(cascade.entries.len()));
-        let placed = legs
-            .iter()
-            .filter_map(|&kind| Some((kind, links.native(&leg_id(&stem, kind))?.to_owned())))
-            .collect();
         cascade.entries.push(Linked {
             id: order.id.clone(),
             symbol: order.symbol.clone(),
             market: market.id.clone(),
             stem: stem.to_owned(),
             legs,
-            placed,
             side: side(order.side),
             sent: false,
             state: State::Cancelling,
@@ -597,7 +651,13 @@ impl Cascade {
     }
 
     /// Decides from the entry's proven row: only a cancel with zero fill reads its legs.
-    fn decide(&mut self, index: usize, row: &Row, steps: &mut Vec<Step>) -> Result<(), String> {
+    fn decide(
+        &mut self,
+        index: usize,
+        row: &Row,
+        steps: &mut Vec<Step>,
+        facts: &LegFacts,
+    ) -> Result<(), String> {
         let entry = &mut self.entries[index];
         entry.state = State::Settled;
         if row.id() != entry.id {
@@ -618,18 +678,25 @@ impl Cascade {
         }
         let mut unplaced = false;
         for &kind in entry.legs {
-            let Some((_, id)) = entry.placed.iter().find(|(placed, _)| *placed == kind) else {
-                unplaced = true;
-                continue;
-            };
-            entry.owed.push((kind, Some(id.clone())));
-            self.placed.push(id.clone());
-            steps.push(read_step(
-                Link::Leg(index, kind),
-                Params::new()
-                    .str("symbol", &entry.market)
-                    .str("orderId", id),
-            ));
+            match facts.get(&leg_id(&entry.stem, kind)) {
+                Placement::Placed(id) => {
+                    steps.push(read_step(
+                        Link::Leg(index, kind),
+                        Params::new()
+                            .str("symbol", &entry.market)
+                            .str("orderId", &id),
+                    ));
+                    self.placed.push(id.clone());
+                    entry.owed.push((kind, Some(id)));
+                }
+                // An open-orders read can't see a leg that isn't placed yet.
+                Placement::Pending => self.notes.push(entry.leg_unknown(
+                    kind,
+                    None,
+                    "its placement hasn’t been confirmed yet",
+                )),
+                Placement::Unplaced => unplaced = true,
+            }
         }
         if unplaced {
             let (id, market) = (entry.id.clone(), entry.market.clone());
@@ -645,6 +712,7 @@ impl Cascade {
         index: usize,
         body: &str,
         result: &Result<Vec<String>, VenueError>,
+        facts: &LegFacts,
     ) -> Vec<Step> {
         let mut steps = Vec::new();
         match result {
@@ -662,7 +730,7 @@ impl Cascade {
                     });
                 match proof {
                     Some(row) => {
-                        if let Err(reason) = self.decide(index, &row, &mut steps) {
+                        if let Err(reason) = self.decide(index, &row, &mut steps, facts) {
                             let note = self.entries[index].unconfirmed(&reason);
                             self.notes.push(note);
                         }
@@ -718,7 +786,13 @@ impl Cascade {
     }
 
     /// A cascade read's reply: the entry's own row, or one leg's.
-    pub(super) fn after_read(&mut self, link: Link, status: u16, body: &str) -> Vec<Step> {
+    pub(super) fn after_read(
+        &mut self,
+        link: Link,
+        status: u16,
+        body: &str,
+        facts: &LegFacts,
+    ) -> Vec<Step> {
         let mut steps = Vec::new();
         let parsed = reply(status, body);
         match link {
@@ -765,7 +839,7 @@ impl Cascade {
                     }
                     row(reply.data).ok_or_else(|| "unreadable order row".to_owned())
                 });
-                let decided = decided.and_then(|row| self.decide(index, &row, &mut steps));
+                let decided = decided.and_then(|row| self.decide(index, &row, &mut steps, facts));
                 self.entries[index].state = State::Settled;
                 if let Err(reason) = decided {
                     let note = self.entries[index].unconfirmed(&reason);
@@ -793,7 +867,11 @@ impl Cascade {
                     if placed.as_ref() != Some(&row.order_id)
                         || !(row.client_order_id.is_empty() || row.client_order_id == expected)
                         || row.symbol.replace('-', "") != entry.market.replace('-', "")
-                        || row.kind != "TRIGGER_MARKET"
+                        // A leg this client moved is placed as placement picks today.
+                        || !matches!(
+                            row.kind.as_str(),
+                            "TRIGGER_MARKET" | "STOP_MARKET" | "TAKE_PROFIT_MARKET"
+                        )
                         || row.side.is_empty()
                         || row.side == entry.side
                         // Hedge mode closes through the entry's own position side instead.
@@ -803,15 +881,16 @@ impl Cascade {
                     }
                     match row.status.as_str() {
                         "NEW" | "PENDING" | "WORKING" | "PARTIALLY_FILLED" | "PARTIALLYFILLED" => {
-                            Ok(Some(row.id()))
+                            Ok(Leg::Open(row.id()))
                         }
-                        "FILLED" | "CANCELED" | "CANCELLED" | "EXPIRED" | "FAILED" => Ok(None),
+                        "FILLED" | "FAILED" => Ok(Leg::Gone),
+                        "CANCELED" | "CANCELLED" | "EXPIRED" => Ok(Leg::Cancelled(row.id())),
                         status => Err(format!("its status is {status}")),
                     }
                 });
                 let entry = &mut self.entries[index];
                 match live {
-                    Ok(Some(id)) if !self.cancelling.contains(&id) => {
+                    Ok(Leg::Open(id)) if !self.cancelling.contains(&id) => {
                         if let Some(owed) = entry.owed.iter_mut().find(|(owed, _)| *owed == kind) {
                             owed.1 = Some(id.clone());
                         }
@@ -831,6 +910,13 @@ impl Cascade {
                             },
                             role: None,
                         });
+                    }
+                    // Cancelled elsewhere, perhaps moved: whatever replaced it is unknown here.
+                    Ok(Leg::Cancelled(id)) if !self.cancelling.contains(&id) => {
+                        entry.settle_leg(kind);
+                        let (id, market) = (entry.id.clone(), entry.market.clone());
+                        let probe = self.join_probe(&id, &market, UNPLACED);
+                        self.deferred.extend(probe);
                     }
                     // Gone, or this command's own cancel of it reports it.
                     Ok(_) => entry.settle_leg(kind),
@@ -959,9 +1045,15 @@ fn skipped_note(steps: &[&Step], cause: &str, budget: usize) -> Option<String> {
     Some(text)
 }
 const UNREPORTED: &str = "BingX didn’t report its client ID";
-/// A linked entry's leg this client has no order ID for; BingX can't find a
-/// TRIGGER_MARKET order by its client ID.
-const UNPLACED: &str = "BingX can’t find them by their link";
+/// A linked entry's leg this client has no current order ID for; BingX can't
+/// find a TRIGGER_MARKET order by its client ID.
+const UNPLACED: &str = "their order IDs aren’t known here";
+/// A placed leg's row, as Query Order reports it.
+enum Leg {
+    Open(String),
+    Gone,
+    Cancelled(String),
+}
 /// Candidate orders, named up to a bound and then counted.
 fn listed(names: &[String]) -> String {
     const SHOWN: usize = 12;
