@@ -120,8 +120,11 @@ struct Reconcile {
     resting: Vec<String>,
     /// Lost placements a later cancel-all must still cancel if the read reveals them.
     cancel: Vec<(String, u64)>,
-    /// Amended orders an amend census owes a listed price (TEAL-226).
-    amended: Vec<String>,
+    /// An outrun census already asked its orders again; a second outrun waits for frames.
+    amend_reasked: bool,
+    /// Amended orders an amend census owes a listed price, tagged with the generation
+    /// that owes them: a read only settles what was owed when it went out (TEAL-226).
+    amended: Vec<(String, u64)>,
 }
 /// The census a symbol's amend burst asks for 250 ms after its last ack, and the
 /// confirming one 2 s after it, for a replica that lagged past the first (TEAL-226).
@@ -2043,7 +2046,11 @@ impl PhemexPerpetuals {
                 symbol: symbol.clone(),
                 generation,
                 snapshot: cx.store.begin_orders_snapshot(),
-                amended: self.account.reconcile[&symbol].amended.clone(),
+                amended: self.account.reconcile[&symbol]
+                    .amended
+                    .iter()
+                    .map(|(id, _)| id.clone())
+                    .collect(),
             };
             let read = match self.background_read(
                 cx,
@@ -2107,13 +2114,14 @@ impl PhemexPerpetuals {
         };
         // Before this response's own writes: whether the stream changed the
         // symbol after the read went out, so its census is older than the rows.
+        // A refusal of the whole read (a newer snapshot) outran it too.
         let outran = cx
             .orders_read_refusals(
                 safe_cex_engine::order_read_cover::OrderReadScope::Symbols(&[&read.symbol]),
                 |_| true,
                 &[],
             )
-            .is_some_and(|refused| !refused.is_empty());
+            .is_none_or(|refused| !refused.is_empty());
         let data = envelope
             .data
             .map(RawValue::get)
@@ -2236,6 +2244,8 @@ impl PhemexPerpetuals {
         self.cancel_late_orders(cx, &read, complete);
         if !outran {
             self.apply_amend_census(cx, &read, &amended_prices, complete && !foreign);
+        } else {
+            self.amend_census_outran(&read);
         }
         let symbol = read.symbol.clone();
         if !complete {
@@ -2416,13 +2426,36 @@ impl PhemexPerpetuals {
         };
         let entry = self.account.reconcile.entry(symbol).or_default();
         entry.generation += 1;
+        let generation = entry.generation;
         for id in ids {
-            if !entry.amended.contains(&id) {
-                entry.amended.push(id);
+            match entry.amended.iter_mut().find(|(owed, _)| *owed == id) {
+                Some((_, owed)) => *owed = generation,
+                None => entry.amended.push((id, generation)),
             }
         }
         self.orders_reconcile(cx);
         true
+    }
+    /// A census the stream outran settles nothing: its orders are asked again once,
+    /// unless a newer read already owes them.
+    fn amend_census_outran(&mut self, read: &OrdersRead) {
+        let Some(entry) = self.account.reconcile.get_mut(&read.symbol) else {
+            return;
+        };
+        let owed = entry
+            .amended
+            .iter()
+            .any(|(id, generation)| *generation == read.generation && read.amended.contains(id));
+        if owed && entry.generation == read.generation && !entry.amend_reasked {
+            entry.amend_reasked = true;
+            entry.generation += 1;
+            let generation = entry.generation;
+            for (id, owed) in &mut entry.amended {
+                if read.amended.contains(id) {
+                    *owed = generation;
+                }
+            }
+        }
     }
     /// A census that went out after the acks moves each amended open row to its
     /// listed price. An unlisted one stays: absence here proves nothing (TEAL-212).
@@ -2444,9 +2477,12 @@ impl PhemexPerpetuals {
             }
         }
         if let Some(entry) = self.account.reconcile.get_mut(&read.symbol) {
-            entry
-                .amended
-                .retain(|id| !read.amended.contains(id) || !whole && !listed.contains_key(id));
+            entry.amend_reasked = false;
+            entry.amended.retain(|(id, owed)| {
+                *owed > read.generation
+                    || !read.amended.contains(id)
+                    || !whole && !listed.contains_key(id)
+            });
         }
     }
     pub(crate) fn orders_read_failed(

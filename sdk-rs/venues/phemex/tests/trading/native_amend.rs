@@ -528,3 +528,68 @@ fn a_snapshot_after_a_replace_keeps_the_order() {
     e.drain_actions().for_each(drop);
     assert_open_at(&e, 67900.);
 }
+
+/// Review on #4042 at f1b98ee4: a whole private snapshot that lands while the census
+/// is out is newer than its rows, so the stale listed price never overwrites it.
+#[test]
+fn a_snapshot_after_the_census_went_out_outranks_it() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, _) = census_timers(&a, 1001.);
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    let mut amended = e.store().order("old").unwrap().clone();
+    amended.price = 67900.;
+    e.store_mut().set_orders(vec![amended]);
+    let mut seen = reply(&mut e, 1300., &read[0], 200, &listed("69000"));
+    assert_eq!(e.store().order("old").unwrap().price, 67900.);
+    // The outrun census settled nothing, so the order is asked again.
+    for _ in 0..4 {
+        if !open_order_reads(&seen).is_empty() {
+            break;
+        }
+        let Some((timer, at_ms)) = latest_timer(&seen) else {
+            break;
+        };
+        e.handle(at_ms, Event::TimerFired { timer });
+        seen = e.drain_actions().collect();
+    }
+    let again = open_order_reads(&seen);
+    assert_eq!(again.len(), 1, "{seen:?}");
+    reply(&mut e, 1500., &again[0], 200, &listed("67900"));
+    assert_eq!(e.store().order("old").unwrap().price, 67900.);
+}
+
+/// Review on #4042 at f1b98ee4: the confirming census that comes due while the first
+/// read is out still owes the amended order, so the read after it can correct it.
+#[test]
+fn a_confirming_census_due_during_the_first_read_still_moves_the_row() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, confirm) = census_timers(&a, 1001.);
+    let first = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    assert!(
+        open_order_reads(&at(&mut e, 3001., Event::TimerFired { timer: confirm })).is_empty(),
+        "one read at a time"
+    );
+    let a = reply(&mut e, 3050., &first[0], 200, &listed("69000"));
+    assert_eq!(e.store().order("old").unwrap().price, 69000.);
+    let mut seen = a;
+    for _ in 0..4 {
+        if !open_order_reads(&seen).is_empty() {
+            break;
+        }
+        let Some((timer, at_ms)) = latest_timer(&seen) else {
+            break;
+        };
+        e.handle(at_ms, Event::TimerFired { timer });
+        seen = e.drain_actions().collect();
+    }
+    let follow = open_order_reads(&seen);
+    assert_eq!(follow.len(), 1, "{seen:?}");
+    reply(&mut e, 3200., &follow[0], 200, &listed("67900"));
+    assert_eq!(e.store().order("old").unwrap().price, 67900.);
+}
