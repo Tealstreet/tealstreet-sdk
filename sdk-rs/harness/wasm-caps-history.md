@@ -3072,3 +3072,13 @@ ceil((measured + 10 KiB) / 1 KiB) KiB for each.
 | --- | ---: | ---: | ---: |
 | phemex | 2347801 | 2343936 | 2358272 |
 | combined | 18592417 | 18588672 | 18603008 |
+
+## 2026-12-03 — #4042 raises the combined cap at 69544ac6
+
+After merging master `7c304680` (#4070 and #4078), #4042 head `69544ac6` measures
+`replay combined consumers` at 18613252 (job 144538209930); the Phemex family passes its
+2358272 cap. Rule 17 gives ceil((18613252 + 10 KiB) / 1 KiB) KiB = 18624512.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18613252 | 18608128 | 18624512 |
