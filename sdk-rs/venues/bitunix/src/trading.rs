@@ -2835,15 +2835,22 @@ impl BitunixFutures {
             .zip(raw_ids.iter().map(String::as_str))
             .chain(covered.iter().zip(covered_raw.iter().copied()))
             .collect();
+        // Absent at Bitunix only on a well-formed reply whose sole answer for the target is
+        // `20007`; contradictory or malformed replies prove nothing, so the copies stay.
+        let not_found = |raw: &str| {
+            let mut answers = failures.iter().filter(|f| f.order_id == raw);
+            !malformed
+                && !succeeded.iter().any(|id| id.as_str() == raw)
+                && answers
+                    .next()
+                    .is_some_and(|f| f.error_code.is_some_and(|c| c.0 == 20007))
+                && answers.next().is_none()
+        };
         // Cancelled or absent at Bitunix: a dropped row's kept copy ends; a census relists it if live.
         let ended: Vec<&str> = reported
             .iter()
             .filter(|(id, raw)| {
-                canceled.contains(id)
-                    || canceled_covered.contains(id)
-                    || failures
-                        .iter()
-                        .any(|f| f.order_id == *raw && f.error_code.is_some_and(|c| c.0 == 20007))
+                canceled.contains(id) || canceled_covered.contains(id) || not_found(raw)
             })
             .map(|(id, _)| id.as_str())
             .collect();

@@ -505,6 +505,34 @@ fn an_unknown_cancel_keeps_the_dropped_tree() {
     }
 }
 
+/// A `20007` row ends the kept tree only as valid, uniquely correlated evidence for its
+/// target: a contradictory or malformed reply ends Unknown and keeps every copy.
+fn dropped_tree_kept_on(answer: &str) {
+    let mut h = dropped();
+    h.cancel(7, "one");
+    let request = h.take_cancel();
+    h.reply(request.id, answer);
+    assert_eq!(h.failure(7).outcome, Some(Outcome::Unknown));
+    for id in TREE {
+        assert!(h.engine.store().lost_order(id).is_some(), "{id} kept");
+    }
+    assert_eq!(h.cancels(), 0, "never resent");
+}
+
+#[test]
+fn a_contradicted_not_found_row_keeps_the_dropped_tree() {
+    dropped_tree_kept_on(
+        r#"{"code":0,"data":{"successList":[],"failureList":[{"orderId":"one","errorCode":20007,"errorMsg":"Order not found"},{"orderId":"one","errorCode":10001,"errorMsg":"Network error"}]}}"#,
+    );
+}
+
+#[test]
+fn a_not_found_row_in_a_malformed_reply_keeps_the_dropped_tree() {
+    dropped_tree_kept_on(
+        r#"{"code":0,"data":{"successList":42,"failureList":[{"orderId":"one","errorCode":20007,"errorMsg":"Order not found"}]}}"#,
+    );
+}
+
 /// A kept entry whose attached legs are still listed: asking for all three sends one
 /// cancel, in either order, and its acceptance ends every row and copy.
 #[test]

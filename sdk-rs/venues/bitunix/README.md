@@ -21,8 +21,10 @@ second time. Asked for alone, a kept leg is still refused, as above.
 
 An accepted cancel ends every covered row and copy, including rows a private CREATE
 restored before the reply; a Closed row and its fill stay. A failure row with `20007`
-(order not found) ends every covered copy and answers the same as it does for a listed
-row; rows it covers are left to the census, as listed rows are. An Unknown answer keeps
+(order not found) ends every covered copy only in a well-formed reply where it is that
+target's only answer, and answers the same as it does for a listed row; rows it covers
+are left to the census, as listed rows are. A malformed reply, or one that also accepts
+or fails the same target, proves nothing about it. An Unknown answer keeps
 them all and is never resent. Rowless copies are never marked Canceling, so there is nothing to
 restore afterwards. An id with no row and no routable copy is refused NotSent and never
 guessed onto a symbol. While the store's orders are unloaded the message says "Open
