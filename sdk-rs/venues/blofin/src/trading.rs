@@ -341,8 +341,9 @@ struct ProvenRow {
     /// The (price, amount) it showed when the edit was planned.
     observed: (f64, f64),
     price: f64,
-    /// A size edit: the amount in base units and the native size left.
-    size: Option<(f64, f64)>,
+    /// A size edit: the proven total in base units and in native size, and the
+    /// contract size. What is left counts fills seen when the proof lands.
+    size: Option<(f64, f64, f64)>,
 }
 #[derive(Default)]
 enum Commit {
@@ -1530,10 +1531,9 @@ impl Blofin {
         let mut texts = Vec::new();
         let mut rows = Vec::new();
         let mut leg_edit = None;
-        // A size edit leaves the total asked for; `size` is what is left of it.
-        let proven_size = amount
-            .zip(size)
-            .map(|(total, size)| (crate::account::clean(total * contract), size));
+        // A size edit leaves the total asked for.
+        let proven_size =
+            amount.map(|total| (crate::account::clean(total * contract), total, contract));
         let (path, read, key) = if leg && !source.tpsl_id.is_empty() {
             // A standalone TP/SL order: its legs and size.
             if let Some(trigger) = trigger {
@@ -1690,7 +1690,8 @@ impl Blofin {
                     id: order.id.clone(),
                     observed: (order.price, order.amount),
                     price: trigger.unwrap_or(order.price),
-                    size: resize.and(proven_size),
+                    size: resize
+                        .map(|total| (crate::account::clean(total * contract), total, contract)),
                 });
             }
             // The legs must read as stored: each trigger, and the execution price
@@ -1810,20 +1811,26 @@ impl Blofin {
             }
             cx.store.update_order(&row.id, |order| {
                 order.price = row.price;
-                if let Some((amount, native)) = row.size {
+                if let Some((amount, total, contract)) = row.size {
+                    // A fill that landed while the edit was in flight counts against the new total.
+                    let filled = order
+                        .extra
+                        .as_ref()
+                        .and_then(|e| e.filled_in_placement_units)
+                        .unwrap_or(order.filled / contract);
                     order.amount = amount;
-                    order.remaining = crate::account::clean(amount - order.filled);
+                    order.remaining = crate::account::clean((amount - order.filled).max(0.0));
                     order.close = None;
                     order
                         .extra
                         .get_or_insert_with(OrderExtra::default)
-                        .remaining_native = Some(native);
+                        .remaining_native = Some(crate::account::clean((total - filled).max(0.0)));
                 }
                 order.last_update = now;
             });
             let after = (
                 row.price,
-                row.size.map_or(before.amount, |(amount, _)| amount),
+                row.size.map_or(before.amount, |(amount, ..)| amount),
             );
             if changed(before.price, after.0).is_some() || changed(before.amount, after.1).is_some()
             {
