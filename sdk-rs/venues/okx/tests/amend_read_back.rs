@@ -926,3 +926,42 @@ fn a_read_at_the_stored_time_lacking_a_stored_leg_asks_for_a_census() {
     assert!(e.store().order("91_sl").is_some());
     assert!(census_requested(&out), "{out:?}");
 }
+
+/// The `91` oco with both legs at the given levels.
+fn oco_at(sl: &str, tp: &str, updated: u64) -> String {
+    oco(tp, "2", updated).replace(
+        r#""slTriggerPx":"36000""#,
+        &format!(r#""slTriggerPx":"{sl}""#),
+    )
+}
+
+#[test]
+fn a_confirming_read_applies_an_independent_leg_change_it_fences() {
+    let (mut e, _, business) = live();
+    frame(&mut e, business, &oco_at("36000", "42000", 1_000), 5.0);
+    let write = amend(&mut e, "91_tp", Some(42500.0), None, 6.0);
+    // The stop moved elsewhere meanwhile; the read shows both.
+    ack_and_read(
+        &mut e,
+        &write,
+        &algo_ack("91"),
+        &oco_at("36500", "42500", 2_000),
+        7.0,
+    );
+    assert_eq!(row(&e, "91_tp").price, 42500.0);
+    assert_eq!(row(&e, "91_sl").price, 36500.0);
+    // The same state's frame at the fenced time is no conflict.
+    e.handle(
+        8.0,
+        Event::WsMessage {
+            socket: business,
+            text: &format!(
+                r#"{{"arg":{{"channel":"orders-algo"}},"data":[{}]}}"#,
+                oco_at("36500", "42500", 2_000)
+            ),
+        },
+    );
+    let out = prepared(&mut e, 8.0);
+    assert_eq!(row(&e, "91_sl").price, 36500.0);
+    assert!(!census_requested(&out), "{out:?}");
+}

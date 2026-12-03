@@ -169,10 +169,33 @@ impl Okx {
                 })
             })
             .collect();
+        // A timed read fences the whole order, so it reconciles every row the order
+        // has, stored or read, not only those the amend named (Codex on #4026).
+        let mut ids: Vec<String> = read.rows.iter().map(|(id, _)| id.clone()).collect();
+        if ordered {
+            let native = crate::trading::native_id;
+            let stored = cx
+                .store
+                .orders()
+                .iter()
+                .filter(|order| native(&order.id) == read.native)
+                .map(|order| order.id.clone());
+            for id in mapped.iter().map(|order| order.id.clone()).chain(stored) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
         let (mut moved, mut behind) = (Vec::new(), false);
-        for (id, observed) in &read.rows {
+        for id in &ids {
+            let observed = read
+                .rows
+                .iter()
+                .find(|(row, _)| row == id)
+                .map(|(_, observed)| *observed);
             let Some(shown) = mapped.iter().find(|order| order.id == *id) else {
-                // Filed under another id (a trigger's new kind): its frame or census moves it.
+                // Filed under another id (a trigger's new kind) or gone from the read:
+                // its frame or census moves it.
                 behind = true;
                 continue;
             };
@@ -182,7 +205,7 @@ impl Okx {
             }
             let movable = stored.is_some_and(|order| {
                 matches!(order.status, OrderStatus::Open | OrderStatus::Updating)
-                    && (ordered || reads(order, *observed))
+                    && (ordered || observed.is_some_and(|observed| reads(order, observed)))
             });
             // Untimed and changed since planning, or no longer resting: re-read.
             if !movable {
@@ -194,8 +217,10 @@ impl Okx {
                 ..shown.clone()
             });
         }
-        // Moved or already shown, the read's time joins the order's writes.
-        self.apply_amend_rows(cx, row, &read.native, at, moved);
+        // Moved or already shown, the read's time joins the order's writes. Left
+        // behind, it fences nothing, so the census's rows can land.
+        let fence = at.filter(|_| !behind);
+        self.apply_amend_rows(cx, row, &read.native, fence, moved);
         self.advance_fill(cx, &fills);
         if behind {
             self.census(cx);
