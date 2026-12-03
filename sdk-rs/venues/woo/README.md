@@ -107,6 +107,35 @@ fresh one removed the algo, confirmed by independent REST reads. With a 0.0001
 BTC position open, cancelling an entry kept the positional algo and the command
 said why. The account was left flat.
 
+## Trailing-stop amends (TEAL-249)
+
+A trailing stop is edited in place with `PUT /v3/algo/order/{id}`, never cancelled
+and placed again: under the old cancel-then-place, a refused replacement left the
+position without its stop. The body carries `callbackValue` (on a price move) and
+`quantity`, which stays the whole closing-side position as legacy's replacement did.
+
+**Live check (team key, PERP_BTC_USDT, 2026-12-03).** An edit answers
+`{"status":"EDIT_SENT"}` and keeps the algo id; callback and quantity edits apply in
+a second. The high-water mark (`extremePrice`) survives the edit, so the new callback
+is measured from it, `extreme - price` for a sell, rather than from last as a fresh
+placement is: measured from last, widening a stop after a pullback could put it
+past the market. A price edit first reads the stop (`GET /v3/algo/order/{id}`) and
+measures from the `extremePrice` WOO reports then, never from a stored mark: WOO is
+not shown to push a row on every advance, so a stored mark can be stale. A read that
+fails, omits the mark or no longer shows a working trailing stop refuses `NotSent`,
+as does a mark behind the market (a sell's below its trigger reference, a buy's
+above it), which would put the trigger past the market; the user is told to cancel
+and re-place. WOO can still move the mark in the milliseconds between the read and
+the edit; that window is an accepted residual. A price on the wrong side of the
+mark is refused `NotSent` too, and so is a trigger at or through the market. That
+check uses the trigger WOO will apply, the mark less the tick-rounded callback, so
+rounding can't move a trigger that cleared the market onto it.
+Every refusal answered 400 synchronously and left the stop working unchanged: a
+value out of range or off the tick (`-1000`, `errorCode` 317065/317074, classified
+`Rejected` only in that exact shape) and switching between value and rate (`-1005`).
+Only `EDIT_SENT` proves the edit: a bare success or any other status, like any other
+unclear answer, stays Unknown and the edit is never resent.
+
 ## Unknown-outcome telemetry
 
 Unknown-outcome telemetry uses the optional static engine hook and a common

@@ -1,0 +1,16 @@
+# Hyperliquid agent notes
+
+Hyperliquid candle reads retain their original deadline while a requested public
+catalogue row is pending and its discovery is reading or retrying; stalled
+discovery refuses at once as unavailable. Known markets stay immediate; settled
+missing or explicitly excluded rows refuse. See `sdk-rs/venues/hyperliquid/README.md`.
+
+Hyperliquid amends a passive plain limit with one `batchModify` (TEAL-33). HL cancels
+first, so "Error placing new order during modify" is the lost-order outcome; only its
+captured validation refusals leave the order unchanged. A GTC price that may execute keeps
+cancel-then-replace; a post-only one, or an ALO row of unknown intent after a reload, is
+refused `notSent`, never switched to GTC. See `sdk-rs/venues/hyperliquid/README.md` "Native limit amends".
+
+Hyperliquid pre-send `/info` admission diagnostics retain timeout/NotSent with the
+closed `info_admission` cause. The relay/post-handoff boundary is documented in
+`sdk-rs/README.md` under Browser request-failure diagnostics.

@@ -1,0 +1,21 @@
+# Bybit agent notes
+
+Bybit's sparse ticker freshness contract lives in
+[`sdk-rs/README.md`](../../README.md#bybit-ticker-reference-freshness).
+
+Bybit REST mutation release budgets and their per-order batch floor
+are documented in [`sdk-rs/venues/bybit/README.md`](README.md#bybit-rest-write-pacing).
+The engine owns the clocks and fences; only a validated native `10006` rejection
+is known, never resendable. Contradictory and unproven responses remain Unknown.
+
+A Bybit amend ack answers the command but never moves a row or removes a leg: it asks
+for an order census (a snapshot on HyroTrader), and only that census and private frames
+move rows (TEAL-226). See [`sdk-rs/venues/bybit/README.md`](README.md#amend-acknowledgements-teal-226).
+
+Bybit's closed later-page read diagnostics and owning-result completeness bridge
+are documented in `sdk-rs/venues/bybit/README.md` under Later-page history failure
+diagnostics. They add no pagination, retry or write authority.
+
+Balance between wallet events (Bybit never pushes wallet/position on mark moves): 5 s
+wallet+position reads while open, mark-anchored live PnL, `total` against the PnL each
+wallet saw, `free` moved only by marks. See [`sdk-rs/venues/bybit/README.md`](README.md#balance-between-wallet-events).

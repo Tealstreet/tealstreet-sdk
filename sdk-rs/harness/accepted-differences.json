@@ -11702,6 +11702,21 @@
           "evidence": "sdk-rs/harness/tapes/binancepm-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
         }
       ]
+    },
+    {
+      "venue": "woo",
+      "tape": "sdk-rs/harness/tapes/woo-private.jsonl",
+      "tapeSha256": "8c7925df9c084d4f5f3859a774917491b8729f828ab8cb169a2efb927d06d6b2",
+      "diagnostics": [
+        {
+          "failures": [
+            "command results[7].ok[0]: ts=\"501\" rust=\"500\""
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-249: Rust edits a trailing stop in place with PUT /v3/algo/order and keeps its id; TS cancels it and places a replacement under a new id, so a refused replacement left the position without its stop.",
+          "evidence": "sdk-rs/harness/private-tape-woo.mjs amendOrder 500, tagged impl rust (PUT callbackValue 800) and ts (cancel and place 501); sdk-rs/venues/woo/tests/trailing_amend.rs; live edit on the team key, 2026-12-03."
+        }
+      ]
     }
   ]
 }

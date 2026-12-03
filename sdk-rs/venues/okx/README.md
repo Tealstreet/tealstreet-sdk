@@ -206,6 +206,25 @@ With no refused rows the command completes. Rows that are
 unproven, identity-mismatched or timed out (`51412`, etc.) still stop as Unknown,
 and nothing is retried. Pins: `tests/cancel_partial.rs`.
 
+## Cancelling a dropped row (TEAL-289)
+
+A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or
+a page engine's later source snapshot) is cancelled from that kept copy by
+`CancelOrders`, on its own instrument and by its own kind's route: an ordinary
+order through `cancel-batch-orders`, an algo (including a size-0 entire-position
+TP/SL) through `cancel-algos` by its algoId (AGT-394). A kept leg whose sibling
+leg is held as a row takes the leg deletion above; one whose sibling is known only
+from its own kept copy is refused NotSent, since `cancel-algos` could take both
+legs. An accepted cancel or a `51400` answer ends the copy; an Unknown answer
+keeps it and is never resent. A copy is never marked `Canceling`, so nothing
+restores it. An id with no row, kept copy or placement ack is still refused
+NotSent and never guessed onto an instrument (TEAL-23): "Open orders are still
+loading" while the store's orders are unloaded, otherwise "isn’t among your open
+orders". OKX's account-readiness gate still refuses every write first, so a page
+engine whose source arrived without orders cancels nothing until they arrive.
+`CancelOrdersWithSymbols` stays unplanned and refused (#3850). Pins:
+`tests/trading/lost_row_cancel.rs`.
+
 ## Entry-cancel TP/SL cascade (TEAL-19)
 
 OKX keeps attached TP/SL as standalone `order-algo` writes, so cancelling only
@@ -354,8 +373,19 @@ next one is owed after it. The census and the private order frames move the rows
 under the existing census ordering. A frame-fed engine reads nothing: its data
 source reports the edit in its frames.
 
-Trailing edits (cancel and re-place) and leg joins or deletions through
-`amend-algos` are cancel and placement jobs, not edits, and ask for no census.
+Trailing edits (cancel and re-place) are cancel and placement jobs, not edits,
+and ask for no census.
+
+A leg join (placement) or leg deletion (cancel) through `amend-algos` is a
+placement or cancel job, but its ack is the same accepted-only ack (TEAL-231).
+It answers the command and moves no row: the deleted leg stays and the joined leg
+is absent until a frame or census shows them. An accepted ack asks for the same
+250 ms census and 2 s confirming census, sharing a burst's timers with edits. A
+`51xxx` refusal asks for none, and an unclear answer is Unknown and never resent.
+A lagging census can still briefly put back a leg a newer frame removed, within
+the same 2 s residual as edits. The `okx-legs` private tape replays both paths
+with a silent private socket, Rust only, since the TS reference had neither
+(`private-tape-okx.mjs --legs-only`).
 
 ## Reserved order margin (TEAL-271)
 
