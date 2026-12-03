@@ -4038,13 +4038,17 @@ mod tests {
         let positions = store.positions.clone();
         store.set_positions(positions.clone());
         assert_eq!(store.prediction_holdings(), Some([holding].as_slice()));
-        store.update_positions(|position| position.contracts = 0.0);
+        store.update_positions(|position| {
+            position.contracts = 0.0;
+            position.notional = 0.0;
+        });
         assert_eq!(store.prediction_holdings(), Some([].as_slice()));
         store.set_positions(positions);
         assert_eq!(store.prediction_holdings(), Some([].as_slice()));
         store.set_prediction_holdings(vec![holding]);
         let mut closed = store.positions[0].clone();
         closed.contracts = 0.0;
+        closed.notional = 0.0;
         store.upsert_position(closed);
         assert_eq!(store.prediction_holdings(), Some([].as_slice()));
         store.set_prediction_markets(vec![]);
