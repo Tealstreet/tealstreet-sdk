@@ -2211,8 +2211,10 @@ impl Bitrue {
                 data: Option<&'a serde_json::value::RawValue>,
             }
             let parsed = serde_json::from_str::<Rejected<'_>>(response.body).ok();
-            let guarded =
-                work.stop.is_some() && matches!(request.step.effect, Effect::Place { .. });
+            // Every amend's replacement and put-back: a documented refusal with
+            // no order data proves nothing rests (TEAL-240).
+            let replacement =
+                work.amend.is_some() && matches!(request.step.effect, Effect::Place { .. });
             let no_order_data = parsed
                 .as_ref()
                 .is_some_and(|reply| reply.data.is_none_or(|data| data.get() == "null"));
@@ -2230,7 +2232,7 @@ impl Bitrue {
                 .as_ref()
                 .and_then(|reply| decode_int(&reply.code))
                 .filter(|_| {
-                    if guarded {
+                    if replacement {
                         // A rate status cannot become a refusal through its body.
                         !matches!(response.status, 418 | 429)
                     } else {
@@ -2242,20 +2244,20 @@ impl Bitrue {
                 message: "",
             });
             let mut error = answer_failure(response, message, rejected);
-            let table = if guarded {
-                &codes::GUARDED_REPLACEMENT
+            let table = if replacement {
+                &codes::REPLACEMENT
             } else {
                 &codes::BITRUE
             };
             let answer =
                 match cx.classify_write(context, table, native.as_ref(), error.message.clone()) {
                     Ok(fact) => {
-                        let fact = if guarded && !no_order_data {
+                        let fact = if replacement && !no_order_data {
                             fact.unproven()
                         } else {
                             fact
                         };
-                        if guarded {
+                        if replacement {
                             rejected = matches!(
                                 fact.verdict(),
                                 safe_cex_engine::classify::Verdict::Refused(_)

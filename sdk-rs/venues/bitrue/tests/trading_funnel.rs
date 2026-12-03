@@ -700,26 +700,32 @@ fn a_stop_whose_replacement_is_refused_says_the_position_is_unprotected() {
 }
 #[test]
 fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
-    let mut h = Harness::new();
-    h.order(0.0);
-    h.amend();
-    let inspect = h.take(Method::Get, "/fapi/v2/order?");
-    h.reply(inspect, &detail("NEW", 0.0, ""));
-    let cancel = h.take(Method::Post, "/fapi/v2/cancel");
-    h.reply(
-        cancel,
-        &format!(r#"{{"code":"0","data":{{"orderId":{ORDER}}}}}"#),
-    );
-    let verify = h.take(Method::Get, "/fapi/v2/order?");
-    h.reply(verify, &detail("CANCELED", 0.0, ""));
-    let create = h.take(Method::Post, "/fapi/v2/order");
-    h.reply(create, r#"{"code":"-2019","msg":"insufficient margin"}"#);
-    let error = failure(&h, 7).expect("a failure");
-    assert!(
-        error
-            .message
-            .contains("Your E-BTC-USDT order was cancelled and its replacement was declined"),
-        "{}",
-        error.message
-    );
+    // -2017 is a documented refusal; -2019 is not, so it stays unconfirmed (TEAL-240).
+    for (reply, words) in [
+        (
+            r#"{"code":"-2017","msg":"insufficient balance"}"#,
+            "Your E-BTC-USDT order was cancelled and its replacement was declined",
+        ),
+        (
+            r#"{"code":"-2019","msg":"insufficient margin"}"#,
+            "Your E-BTC-USDT order was cancelled, but its replacement wasn’t confirmed",
+        ),
+    ] {
+        let mut h = Harness::new();
+        h.order(0.0);
+        h.amend();
+        let inspect = h.take(Method::Get, "/fapi/v2/order?");
+        h.reply(inspect, &detail("NEW", 0.0, ""));
+        let cancel = h.take(Method::Post, "/fapi/v2/cancel");
+        h.reply(
+            cancel,
+            &format!(r#"{{"code":"0","data":{{"orderId":{ORDER}}}}}"#),
+        );
+        let verify = h.take(Method::Get, "/fapi/v2/order?");
+        h.reply(verify, &detail("CANCELED", 0.0, ""));
+        let create = h.take(Method::Post, "/fapi/v2/order");
+        h.reply(create, reply);
+        let error = failure(&h, 7).expect("a failure");
+        assert!(error.message.contains(words), "{}", error.message);
+    }
 }
