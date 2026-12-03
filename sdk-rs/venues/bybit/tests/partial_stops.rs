@@ -18,6 +18,9 @@ mod post_cancel_change;
 #[path = "partial_stops/stale_reference.rs"]
 mod stale_reference;
 
+#[path = "partial_stops/price_through_both.rs"]
+mod price_through_both;
+
 #[path = "partial_stops/own_cancel_frame.rs"]
 mod own_cancel_frame;
 
