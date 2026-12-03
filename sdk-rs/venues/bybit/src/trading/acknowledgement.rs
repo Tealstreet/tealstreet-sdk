@@ -415,6 +415,7 @@ fn created_with_peers(
     }
     let mut matched: Vec<Option<Row>> = links.iter().map(|_| None).collect();
     let mut unnamed = Vec::new();
+    let mut resized = false;
     for (identity, status) in identities.into_iter().zip(statuses) {
         let id = identity.order_id.as_deref().filter(|id| !id.is_empty());
         if let Some(id) = id
@@ -430,6 +431,7 @@ fn created_with_peers(
             if status.code != 0 || echo.is_some_and(|echo| links.contains(&Some(echo))) {
                 return Err(Malformed);
             }
+            resized = true;
             continue;
         }
         let target = echo.and_then(|echo| links.iter().position(|link| *link == Some(echo)));
@@ -465,10 +467,16 @@ fn created_with_peers(
         }
         matched[target] = Some(row);
     }
-    matched
+    let rows: Vec<Row> = matched
         .into_iter()
         .map(|row| row.ok_or(Malformed))
-        .collect()
+        .collect::<Result<_, _>>()?;
+    // Only an accepted caller row can have resized a peer; a resize beside
+    // nothing but refusals contradicts itself.
+    if resized && !rows.iter().any(|row| matches!(row, Row::Accepted(_))) {
+        return Err(Malformed);
+    }
+    Ok(rows)
 }
 
 /// Bounded shape and native status codes, never identity/message values.

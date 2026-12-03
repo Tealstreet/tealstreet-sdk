@@ -138,6 +138,8 @@ fn create_batch_peer_proof_keeps_misaligned_foreign_and_contradictory_rows_unkno
         (vec![SLICE, "unknown-foreign"], vec![0, 0]),
         (vec![SLICE, SLICE], vec![0, 0]),
         (vec![SLICE, PEER], vec![0, 110007]),
+        (vec![SLICE, PEER], vec![110007, 0]),
+        (vec![PEER, SLICE], vec![0, 110007]),
     ] {
         for reduce_only in [true, false] {
             let mut h = protected_position(false);

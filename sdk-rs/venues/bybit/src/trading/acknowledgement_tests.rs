@@ -194,6 +194,34 @@ fn a_single_identity_needs_its_bounded_id_and_consistent_echoes() {
 }
 
 #[test]
+fn a_peer_resize_needs_an_accepted_caller_row() {
+    let body = r#"{"retCode":0,"result":{"list":[
+        {"orderId":"n1","orderLinkId":"c1"},{"orderId":"","orderLinkId":"c2"},
+        {"orderId":"peer","orderLinkId":""}]},
+        "retExtInfo":{"list":[{"code":0},{"code":110007,"msg":"no balance"},{"code":0}]}}"#;
+    let (result, ext) = success(body);
+    assert_eq!(
+        created_rows(result, ext, &[Some("c1"), Some("c2")], &["peer"]),
+        Ok(vec![
+            Row::Accepted("n1".into()),
+            Row::Refused {
+                code: 110007,
+                message: "no balance".into()
+            }
+        ])
+    );
+    let body = r#"{"retCode":0,"result":{"list":[
+        {"orderId":"","orderLinkId":""},{"orderId":"peer","orderLinkId":""}]},
+        "retExtInfo":{"list":[{"code":110007,"msg":"no balance"},{"code":0}]}}"#;
+    let (result, ext) = success(body);
+    assert_eq!(
+        created_rows(result, ext, &[None], &["peer"]),
+        Err(Malformed),
+        "a refused order cannot have resized a peer"
+    );
+}
+
+#[test]
 fn created_rows_match_by_count_echo_and_unique_ids() {
     let body = r#"{"retCode":0,"result":{"list":[
         {"orderId":"n1","orderLinkId":"c1"},{"orderId":"","orderLinkId":""}]},
