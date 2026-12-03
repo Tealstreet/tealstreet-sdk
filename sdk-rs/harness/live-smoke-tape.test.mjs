@@ -465,6 +465,22 @@ test('a delayed HTTP read is unavailable before the command stage where it compl
   assertReadStages(recorder.records, url);
 });
 
+test('a read a command issues and finishes before its first write is acknowledged keeps the previous stage', async () => {
+  // A Binance post-only modify reads the live quote before its PUT; replay serves that read
+  // from the previous stage until the PUT is acknowledged (Tape.readStage).
+  const quote = 'https://demo-fapi.binance.com/fapi/v1/ticker/bookTicker?symbol=BTCUSDT';
+  const recorder = createPrivateRecorder(makeLive(async (request) => ({ status: 200,
+    body: bytes(request.method === 'GET' ? '{"symbol":"BTCUSDT","bidPrice":"9","askPrice":"10"}' : '{"orderId":1,"status":"NEW"}') })));
+  await recorder.command({ op: 'amendOrder', id: '1', price: 8 }, async () => {
+    await recorder.transport.request({ method: 'GET', url: quote });
+    await recorder.transport.request({ method: 'PUT', url: 'https://demo-fapi.binance.com/fapi/v1/order?orderId=1&price=8' });
+    await recorder.transport.request({ method: 'GET', url: quote });
+  });
+  const reads = recorder.records.filter((row) => row.type === 'http' && row.method === 'GET');
+  assert.deepEqual(reads.map((row) => row.afterCommand), [0, 1]);
+  assert.equal(recorder.records.find((row) => row.method === 'PUT').afterCommand, 1);
+});
+
 test('a streamed read is staged only when its final response body bytes arrive', async () => {
   let finishBody, beganBody, calls = 0;
   const url = 'https://example.com/account';

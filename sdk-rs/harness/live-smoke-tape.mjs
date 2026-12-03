@@ -237,6 +237,8 @@ export function createPrivateRecorder(live, { venue = {}, options = {}, secrets 
   const ordinals = new Map();
   const callerIds = new Set();
   let commandIndex = 0;
+  // The latest command stage whose write has been acknowledged.
+  let acknowledgedStage = 0;
   let ready = false;
   let sealed = false;
   let failure;
@@ -273,11 +275,15 @@ export function createPrivateRecorder(live, { venue = {}, options = {}, secrets 
     catch { throw new Error('Live-smoke transport request failed'); }
     const headers = requiredRedaction(() => scrub.headers(response.headers));
     const captured = (body) => {
+      // Replay serves a command's reads from the previous stage until its first write
+      // is acknowledged (Tape.readStage), so a read it issued and finished before then is staged there.
+      const readStage = stage === commandIndex && commandIndex > acknowledgedStage ? commandIndex - 1 : commandIndex;
+      if (writeRequest) acknowledgedStage = Math.max(acknowledgedStage, stage);
       try { return emit({ type: 'http', method, url: safeUrl,
         ...(requestBody === undefined ? {} : { requestBody }), status: response.status, headers,
         // A delayed read first exposes its state at completion. Writes remain
         // attached to the command that issued them so replay can await them.
-        body: scrub.redact(body), afterCommand: writeRequest ? stage : commandIndex }); }
+        body: scrub.redact(body), afterCommand: writeRequest ? stage : readStage }); }
       catch { failed(); throw new Error('Live-smoke transport response recording failed'); }
     };
     if (response.body instanceof Uint8Array || response.body instanceof ArrayBuffer) {

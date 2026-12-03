@@ -62,7 +62,11 @@ function fakeBinance({ startupOrders = [], losePlacement = false, failAmend = fa
       if (path.endsWith('/exchangeInfo')) body = { timezone: 'UTC', symbols: [symbol] };
       else if (path.endsWith('/leverageBracket')) body = [{ symbol: 'BTCUSDT', brackets: [{ initialLeverage: 125, notionalCap: 1000000, notionalFloor: 0, maintMarginRatio: 0.004, cum: 0 }] }];
       else if (path.endsWith('/ticker/24hr')) body = [{ symbol: 'BTCUSDT', lastPrice: '100000', priceChangePercent: '0', volume: '100', quoteVolume: '10000000' }];
-      else if (path.endsWith('/ticker/bookTicker')) body = [{ symbol: 'BTCUSDT', bidPrice: '99999.9', askPrice: '100000' }];
+      else if (path.endsWith('/ticker/bookTicker')) {
+        // A post-only modify reads one symbol, which USD-M answers as an object.
+        const quote = { symbol: 'BTCUSDT', bidPrice: '99999.9', askPrice: '100000' };
+        body = p.get('symbol') ? quote : [quote];
+      }
       else if (path.endsWith('/premiumIndex')) body = [{ symbol: 'BTCUSDT', markPrice: '100000', indexPrice: '100000', lastFundingRate: '0', nextFundingTime: Date.now() + 1000000 }];
       else if (path.endsWith('/time')) body = { serverTime: Date.now() };
       else if (path.endsWith('/listenKey')) body = { listenKey: 'fake-session-token-that-must-be-redacted' };
