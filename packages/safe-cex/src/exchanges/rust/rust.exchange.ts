@@ -524,8 +524,11 @@ export const PAGE_MARKETS_LOADING = 'Not sent: market details are still loading.
  * before sending anyway, for the engine to answer (TEAL-290).
  */
 export const PAGE_ORDERS_WAIT_MS = 10_000;
-/** Page writes that find their target in the page engine's orders. */
-const PAGE_ORDER_WRITES: ReadonlySet<string> = new Set(['updateOrder', 'cancelOrders', 'cancelSymbolOrders']);
+/**
+ * Page writes that find their target in the page engine's orders. A symbol cancel names
+ * no order, and a nuke sends one per symbol, so it never waits.
+ */
+const PAGE_ORDER_WRITES: ReadonlySet<string> = new Set(['updateOrder', 'cancelOrders']);
 export const PAGE_MARKETS_MISSING =
   "Market details did not load, so orders can't be sent. Reconnect the account to try again.";
 /** After a write is refused for them, how long page markets may still arrive before that is an error. */
