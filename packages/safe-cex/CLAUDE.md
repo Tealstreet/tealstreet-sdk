@@ -1947,6 +1947,25 @@ tag typed engine errors with `error_kind`, `error_category`, `error_outcome`
 and `venue_code` (`exchangeErrorTags`, closed set only), so filters can key on
 the kind rather than venue text.
 
+Page-path exceptions also carry `context.engine.instanceId`, a random opaque ID
+minted once per exchange instance and exposed as `exchange.engineInstanceId`.
+The getter is always present on `BaseExchange`; the `Exchange` interface makes
+it optional so external implementations such as NX's DELEGATED proxy remain
+compatible. Only install a page-engine cleanup mark when the ID is present.
+When the refusing error has a valid host `commandId`, `context.engine.commandId`
+identifies the native command, but the caller learns it after capture. To mark a
+cleanup before calling it, mint a fresh `createCancelTelemetry()` object, record
+its `requestId` with `exchange.engineInstanceId`, then pass it as the second
+argument to `exchange.cancelOrders(orders, telemetry)`. The page exception carries
+that ID as `context.engine.requestId`, including across page-readiness waits.
+Match both instance and request IDs against the live cleanup mark, never account,
+order, or another batch's held state. Use a fresh object for each cancel call.
+Only SDK-minted objects are read, via weak identity lookup; caller properties,
+getters and functions are never invoked. The passive object is omitted from
+worker/source RPCs, and absent request identity is not evidence of cleanup.
+These are correlation fields, not grouping tags. Redaction, worker reports,
+existing tags/extra and native command dispatch are unchanged.
+
 **A transient read is still reported, tagged `transient_read_op: <op>`**, and logged
 at warning level. Only the caller can say it was a read: `RustEngineExchange.command`
 passes `{ transientRead: true, sentryTags: { transient_read_op } }` for an op in
