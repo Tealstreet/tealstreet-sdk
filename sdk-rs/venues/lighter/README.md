@@ -118,13 +118,13 @@ and keeps the sequence.
 
 ## Cancel ids (TEAL-303)
 
-A cancel id is a native order index or the client index a placement returned. It
-resolves to a current row first, then a client index's native mapping, then a lost
-copy kept after a snapshot dropped the row. A frame-fed UI cancel's pinned row names
-its native order. A lost copy of our own placement row (no venue client index, under a
-client index this session placed) is that placement, so the id still signs its native
-order. Only when a client mapping and a provably different lost order both claim the
-id is the cancel refused NotSent instead of guessing which order to sign.
+A cancel id is a native order index or the client index a placement returned. A
+current row under the id wins, then a frame-fed UI cancel's pinned row. A client
+index's mapping resolves only to its native order's current row (or an unnamed
+placement); when that row is gone, the cancel is refused NotSent and open orders are
+re-read, as before TEAL-303. A lost copy kept after a snapshot is never consulted for a
+mapped id, so another order's copy under the same number cannot be signed. Only an id
+with no current row and no client mapping cancels through its lost copy.
 
 ## Stop-entry brackets (AGT-115)
 

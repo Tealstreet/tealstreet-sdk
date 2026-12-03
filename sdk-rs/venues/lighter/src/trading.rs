@@ -393,32 +393,25 @@ impl Lighter {
         }
     }
 
-    /// The order index a cancel id names: a current row, then a placement's client
-    /// mapping, then a kept copy. A UI cancel's pin is the native order itself; a client
-    /// mapping and a provably different kept order both claiming the id is refused.
+    /// The order index a cancel id names, and whether a lost copy may stand in for its
+    /// row: a current row, then a UI cancel's pin, then a client mapping, which resolves
+    /// only to its current native row, never to a lost copy kept under either id.
     fn cancel_index(
         &self,
         store: &safe_cex_engine::Store,
         command: CommandId,
         id: String,
-    ) -> Result<String, String> {
+    ) -> (String, bool) {
         if store.order(&id).is_some()
             || store
                 .visible_cancel_order(command)
                 .is_some_and(|pinned| pinned.id == id)
         {
-            return Ok(id);
+            return (id, true);
         }
-        // A kept copy of our own placement row is the order its client mapping names.
-        let other_lost = store.lost_order(&id).is_some_and(|lost| {
-            lost.client_order_id.is_some() || !self.account.placed_clients.contains(&id)
-        });
         match self.account.client_orders.get(&id) {
-            Some(native) if *native != id && other_lost => Err(format!(
-                "Lighter order {id} names both a placement and another order, so it wasn’t cancelled. Check Open Orders."
-            )),
-            Some(native) => Ok(native.clone()),
-            None => Ok(id),
+            Some(native) => (native.clone(), false),
+            None => (id, true),
         }
     }
 
@@ -449,13 +442,7 @@ impl Lighter {
                 for id in ids {
                     // The ID a placement returned is its client index.
                     let known_client = self.account.client_orders.contains_key(&id);
-                    let id = match self.cancel_index(cx.store, command, id) {
-                        Ok(id) => id,
-                        Err(error) => {
-                            refuse(cx, not_sent(error));
-                            return;
-                        }
-                    };
+                    let (id, lost_stands_in) = self.cancel_index(cx.store, command, id);
                     if self.group_pending(&id) {
                         refuse(
                             cx,
@@ -473,7 +460,7 @@ impl Lighter {
                     let row = cx
                         .store
                         .order(&id)
-                        .or_else(|| cx.store.lost_order(&id))
+                        .or_else(|| lost_stands_in.then(|| cx.store.lost_order(&id)).flatten())
                         .cloned();
                     let Some(order) =
                         row.or_else(|| self.account.unnamed_placements.get(&id).cloned())
@@ -1873,7 +1860,6 @@ impl Lighter {
                             // heal snapshot can drop this row first.
                             let placed = p.order.id.clone();
                             self.note_client_order(&placed, &placed);
-                            self.account.placed_clients.insert(placed.clone());
                             self.account
                                 .unnamed_placements
                                 .insert(placed, p.order.clone());

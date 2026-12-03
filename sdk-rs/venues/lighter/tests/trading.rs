@@ -2597,34 +2597,17 @@ fn client_index_42_maps_to_native_99(lost_42: bool) -> Engine<Lighter> {
     e
 }
 
-/// A lost copy of native order 42 must not replace client index 42's mapping to 99:
-/// both claim the id, so the cancel is refused unsent rather than guessed.
+/// A lost copy of native order 42 never replaces client index 42's mapping: the
+/// mapping wins, as before TEAL-303, so the cancel signs 99 and never 42.
 #[test]
 fn a_lost_native_row_never_overrides_a_different_orders_client_index() {
     let mut e = client_index_42_maps_to_native_99(true);
-    let mut actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
-    let nonce = actions.iter().find_map(|a| match a {
-        Action::Http(r) if r.url.contains("nextNonce") => Some(r.clone()),
-        _ => None,
-    });
-    if let Some(nonce) = nonce {
-        reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
-        actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
-    }
-    let signed: Vec<Value> = actions
-        .iter()
-        .filter_map(|a| match a {
-            Action::Http(r) if r.url.contains("sendTx") => Some(wire(r)["Index"].clone()),
-            _ => None,
-        })
-        .collect();
-    assert!(signed.is_empty(), "signed cancel Index {signed:?}");
-    let failed = actions.iter().find_map(|a| match a {
-        Action::Notice(Notice::CommandFailed { command: 8, error }) => Some(error.clone()),
-        _ => None,
-    });
-    let failed = failed.unwrap_or_else(|| panic!("refused: {actions:?}"));
-    assert_eq!(failed.outcome, Some(Outcome::NotSent), "{failed:?}");
+    let nonce = http(&mut e, "nextNonce");
+    reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let cancel = http(&mut e, "sendTx");
+    assert_eq!(param(&cancel, "tx_type"), "15");
+    assert_eq!(wire(&cancel)["Index"], 99);
+    assert!(e.store().lost_order("42").is_some(), "42 is untouched");
 }
 
 /// Control: with no other order claiming 42, the client index cancels native 99.
@@ -2780,4 +2763,116 @@ fn a_post_write_census_keeps_the_returned_id_cancelling_its_native_order() {
         cancel_signs(&mut e, now, &client),
         NAMED_NATIVE.parse::<u64>().unwrap()
     );
+}
+
+/// Cancels `id` at `now` expecting a refusal: nothing is signed, and the refusal
+/// is NotSent.
+fn cancel_refused(e: &mut Engine<Lighter>, now: f64, id: &str) -> String {
+    e.handle(
+        now,
+        Event::Command(Command::CancelOrders {
+            command: 8,
+            ids: vec![id.into()],
+        }),
+    );
+    let actions = safe_cex_engine::test_support::prepared_actions(e, now);
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.contains("sendTx") || r.url.contains("nextNonce"))),
+        "nothing is signed: {actions:?}"
+    );
+    let failed = actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 8, error }) => Some(error.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("refused: {actions:?}"));
+    assert_eq!(failed.outcome, Some(Outcome::NotSent), "{failed:?}");
+    failed.message
+}
+
+/// A different native order later arrives under our placement's client index, then a
+/// snapshot drops both. The returned id still maps to the named native order, whose
+/// row is gone, so the cancel is refused unsent exactly as before TEAL-303; neither
+/// lost copy is signed.
+#[test]
+fn a_stale_placement_id_never_routes_a_different_native_orders_cancel() {
+    let (mut e, socket) = ready_unattributed();
+    let client = placed_and_named(&mut e, socket);
+    let other = json!({"order_index":client,"client_order_index":0,"market_id":1,"status":"open",
+        "type":"limit","time_in_force":1,"is_ask":false,"initial_base_amount":"0.3","filled_base_amount":"0",
+        "remaining_base_amount":"0.3","price":"95"});
+    message(
+        &mut e,
+        socket,
+        NOW,
+        &json!({"channel":"account_all_orders:718895","orders":{"1":[other]}}).to_string(),
+    );
+    assert_eq!(
+        e.store().order(&client).unwrap().price,
+        95.0,
+        "the native row"
+    );
+    e.store_mut().set_orders(vec![]);
+    assert!(e.store().lost_order(&client).is_some());
+    assert!(e.store().lost_order(NAMED_NATIVE).is_some());
+    let message = cancel_refused(&mut e, NOW, &client);
+    assert!(message.contains("has no row yet"), "{message}");
+    assert!(e.store().lost_order(&client).is_some());
+    assert!(e.store().lost_order(NAMED_NATIVE).is_some());
+}
+
+/// The bounded client mapping table cycles while our placement's row is a lost copy;
+/// a later stream row restores the mapping, and the returned id signs its native order.
+#[test]
+fn a_cycled_client_mapping_keeps_the_returned_id_cancelling_its_native_order() {
+    let (mut e, socket) = ready_unattributed();
+    let client = placed_and_named(&mut e, socket);
+    let named = e.store().order(NAMED_NATIVE).unwrap().clone();
+    e.store_mut().set_orders(vec![named]);
+    assert!(e.store().lost_order(&client).is_some());
+    let others: Vec<Value> = (0..1_001u64)
+        .map(|i| {
+            json!({"order_index":(3_000_000_000_000_000 + i).to_string(),"client_order_index":(1_000 + i).to_string(),
+                "market_id":1,"status":"open","type":"limit","time_in_force":1,"is_ask":false,
+                "initial_base_amount":"0.1","filled_base_amount":"0","remaining_base_amount":"0.1","price":"80"})
+        })
+        .collect();
+    message(
+        &mut e,
+        socket,
+        NOW,
+        &json!({"channel":"account_all_orders:718895","orders":{"1":others}}).to_string(),
+    );
+    assert!(
+        e.store().lost_order(&client).is_some(),
+        "the copy outlives the cycle"
+    );
+    let row = json!({"order_index":NAMED_NATIVE,"client_order_index":client,"market_id":1,"status":"open",
+        "type":"limit","time_in_force":1,"is_ask":false,"initial_base_amount":"0.2","filled_base_amount":"0",
+        "remaining_base_amount":"0.2","price":"90"});
+    message(
+        &mut e,
+        socket,
+        NOW,
+        &json!({"channel":"account_all_orders:718895","orders":{"1":[row]}}).to_string(),
+    );
+    assert_eq!(
+        cancel_signs(&mut e, NOW, &client),
+        NAMED_NATIVE.parse::<u64>().unwrap()
+    );
+}
+
+/// TEAL-303: an id with no current row and no client mapping cancels through its
+/// lost copy.
+#[test]
+fn an_unmapped_id_with_only_a_lost_copy_cancels_through_it() {
+    let (mut e, _socket) = ready_unattributed();
+    assert!(e.store().order("42").is_some(), "native order 42 rests");
+    e.store_mut().set_orders(vec![]);
+    assert!(e.store().order("42").is_none());
+    assert!(e.store().lost_order("42").is_some(), "kept as a lost copy");
+    assert_eq!(cancel_signs(&mut e, NOW, "42"), 42);
 }
