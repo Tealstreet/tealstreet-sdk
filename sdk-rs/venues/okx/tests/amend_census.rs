@@ -343,3 +343,113 @@ fn a_census_running_at_the_timer_owes_one_after_it() {
     answer(&mut e, next, &order("38500", "4", "0", 2_000, ""), 2_020.0);
     assert_eq!(row(&e, "123").price, 38500.0);
 }
+
+fn algo_ack(id: &str) -> String {
+    envelope(&format!(
+        r#"{{"algoId":"{id}","algoClOrdId":"","reqId":"","sCode":"0","sMsg":""}}"#
+    ))
+}
+
+/// Answers a census whose `ordType` page lists `row`; every other page is empty.
+fn answer_algos(e: &mut Engine<Okx>, mut requests: Vec<Action>, kind: &str, row: &str, at: f64) {
+    while let Some(a) = requests.pop() {
+        let Action::Http(r) = &a else { continue };
+        let body = if r.url.contains(&format!("ordType={kind}")) {
+            envelope(row)
+        } else {
+            envelope("")
+        };
+        reply(e, &a, &body, at);
+        requests.extend(
+            prepared(e, at)
+                .into_iter()
+                .filter(|a| matches!(a, Action::Http(_))),
+        );
+    }
+}
+
+#[test]
+fn a_trigger_algo_amend_ack_waits_for_its_census() {
+    let (mut e, _, business) = live();
+    frame(&mut e, business, &trigger("41000", 1_000), 5.0);
+    let id = e
+        .store()
+        .orders()
+        .iter()
+        .find(|o| o.id.starts_with("88"))
+        .map(|o| o.id.clone())
+        .expect("trigger row");
+    let write = amend(&mut e, &id, Some(41500.0), None, 6.0);
+    assert!(matches!(&write, Action::Http(r) if r.url.ends_with("/api/v5/trade/amend-algos")));
+    let out = answer_with(&mut e, &write, 200, &algo_ack("88"), 7.0);
+    assert!(done(&out), "{out:?}");
+    assert_eq!(row(&e, &id).price, 41000.0, "the ack moves nothing");
+    let pages = census(&fire(&mut e, timer_at(&out, 257.0), 257.0));
+    assert!(!pages.is_empty(), "a census at 250 ms");
+    answer_algos(&mut e, pages, "trigger", &trigger("41500", 2_000), 260.0);
+    assert_eq!(row(&e, &id).price, 41500.0);
+}
+
+#[test]
+fn an_oco_leg_amend_ack_waits_for_its_census() {
+    let (mut e, _, business) = live();
+    frame(&mut e, business, &oco("42000", "2", 1_000), 5.0);
+    let write = amend(&mut e, "91_tp", Some(42500.0), Some(3.0), 6.0);
+    assert!(matches!(&write, Action::Http(r) if r.url.ends_with("/api/v5/trade/amend-algos")));
+    let out = answer_with(&mut e, &write, 200, &algo_ack("91"), 7.0);
+    assert!(done(&out), "{out:?}");
+    let tp = row(&e, "91_tp");
+    assert_eq!(
+        (tp.price, tp.amount),
+        (42000.0, 2.0),
+        "the ack moves nothing"
+    );
+    let pages = census(&fire(&mut e, timer_at(&out, 257.0), 257.0));
+    assert!(!pages.is_empty(), "a census at 250 ms");
+    answer_algos(&mut e, pages, "oco", &oco("42500", "3", 2_000), 260.0);
+    let (tp, sl) = (row(&e, "91_tp"), row(&e, "91_sl"));
+    assert_eq!((tp.price, tp.amount), (42500.0, 3.0));
+    assert_eq!(sl.amount, 3.0);
+}
+
+#[test]
+fn a_census_started_before_an_ack_owes_one_after_it() {
+    let (mut e, out) = acked();
+    // The first amend's census goes out and stays unanswered.
+    let before = census(&fire(&mut e, timer_at(&out, 257.0), 257.0));
+    assert!(!before.is_empty());
+    // A second amend is acknowledged while it is out, so it may predate this edit.
+    let write = amend(&mut e, "123", Some(38600.0), None, 300.0);
+    let out = answer_with(&mut e, &write, 200, &ord_ack(), 301.0);
+    assert!(
+        census(&fire(&mut e, timer_at(&out, 551.0), 551.0)).is_empty(),
+        "one census at a time"
+    );
+    let mut next = Vec::new();
+    let mut pending = before;
+    while let Some(page) = pending.pop() {
+        let Action::Http(r) = &page else { continue };
+        let body = if r.url.contains("/orders-pending?") {
+            envelope(&order("38500", "4", "0", 2_000, ""))
+        } else {
+            envelope("")
+        };
+        let out = answer_with(&mut e, &page, 200, &body, 560.0);
+        let pages = census(&out);
+        if pages
+            .iter()
+            .any(|a| matches!(a, Action::Http(r) if r.url.contains("/orders-pending?")))
+        {
+            next = pages;
+        } else {
+            pending.extend(pages);
+        }
+        pending.extend(out.into_iter().filter(|a| matches!(a, Action::Http(r) if r.method == Method::Get && !r.url.contains("pending"))));
+    }
+    assert!(
+        !next.is_empty(),
+        "the census that predates the ack is followed by one after it"
+    );
+    answer(&mut e, next, &order("38600", "4", "0", 3_000, ""), 570.0);
+    assert_eq!(row(&e, "123").price, 38600.0);
+}
