@@ -21,6 +21,8 @@ An account reset keeps its previous open rows separately until a valid `ORDERS`
 section confirms which were dropped. These candidates cannot evict confirmed
 lost copies, even across unreadable snapshots. Candidate storage is bounded by
 the largest reset batch still pending, and all copies expire after one day.
+Capacity eviction leaves one timestamp for the same retention window, so venues
+can refuse a cancel that could also cancel an evicted, now-hidden sibling.
 
 Venue-reported positive position leverage is authoritative. Market settings,
 including successful settings writes, only fill unknown position leverage;

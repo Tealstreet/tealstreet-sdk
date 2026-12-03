@@ -225,6 +225,14 @@ engine whose source arrived without orders cancels nothing until they arrive.
 `CancelOrdersWithSymbols` stays unplanned and refused (#3850). Pins:
 `tests/trading/lost_row_cancel.rs`.
 
+After capacity eviction of any lost or pending row, the engine remembers for one
+day that a missing copy may have been evicted (TEAL-307). During that window a
+lost TP/SL leg with no live sibling for safe leg deletion is refused NotSent,
+unless both sibling IDs are explicitly being cancelled and remain routable.
+This also conservatively refuses a standalone lost TP/SL after cache pressure:
+absence no longer proves that `cancel-algos` cannot take a hidden sibling.
+Ordinary cancels and leg deletion with a live sibling are unchanged.
+
 ## Entry-cancel TP/SL cascade (TEAL-19)
 
 OKX keeps attached TP/SL as standalone `order-algo` writes, so cancelling only

@@ -80,6 +80,9 @@ pub struct Store {
     /// Rows cleared by reset, pending an authoritative ORDERS section. Separate
     /// from confirmed losses so an unreadable snapshot cannot evict their copies.
     reset_orders: VecDeque<(f64, Order)>,
+    /// A missing copy may have been a native algo's sibling. Keep that uncertainty
+    /// through the copy retention window, without retaining unbounded evicted IDs.
+    lost_order_evicted_at: Option<f64>,
     /// Selective read fence: only `invalidate_order_snapshots` advances it.
     order_snapshot_epoch: Epoch,
     /// Which read the rows are as fresh as, and which reads may replace them.
@@ -712,6 +715,12 @@ impl Store {
             .map(|(_, order)| order)
     }
 
+    /// Capacity eviction makes absence of a lost copy inconclusive for a day.
+    pub fn lost_order_copies_evicted(&self) -> bool {
+        self.lost_order_evicted_at
+            .is_some_and(|at| self.clock - at < LOST_ORDER_KEPT_MS)
+    }
+
     /// A venue reported these orders finished: their kept copies, if any, end.
     pub fn forget_lost_orders(&mut self, ids: &[&str]) {
         self.reset_orders
@@ -738,6 +747,7 @@ impl Store {
             if open && !listed(&order.id) && clock - at < LOST_ORDER_KEPT_MS {
                 if self.lost_orders.len() == LOST_ORDERS_KEPT {
                     self.lost_orders.pop_front();
+                    self.lost_order_evicted_at = Some(clock);
                 }
                 self.lost_orders.push_back((at, order));
             }
@@ -956,6 +966,7 @@ impl Store {
             if !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
                 if self.reset_orders.len() == limit {
                     self.reset_orders.pop_front();
+                    self.lost_order_evicted_at = Some(clock);
                 }
                 self.reset_orders.push_back((clock, order));
             }
@@ -2206,6 +2217,35 @@ mod tests {
             take_profit: None,
             stop_loss: None,
             extra: None,
+        }
+    }
+
+    #[test]
+    fn capacity_eviction_leaves_bounded_evidence_for_a_day() {
+        for pending in [false, true] {
+            let mut store = Store::default();
+            store.set_orders(vec![snapshot_order("first")]);
+            store.reset_account();
+            assert!(!store.lost_order_copies_evicted());
+            store.set_clock(100.);
+            if pending {
+                store.upsert_order(snapshot_order("second"));
+                store.reset_account();
+            } else {
+                store.set_orders(vec![]);
+                store.set_orders(
+                    (0..LOST_ORDERS_KEPT)
+                        .map(|i| snapshot_order(&i.to_string()))
+                        .collect(),
+                );
+                store.set_orders(vec![]);
+            }
+            assert!(store.lost_order("first").is_none());
+            assert!(store.lost_order_copies_evicted());
+            store.set_clock(100. + LOST_ORDER_KEPT_MS - 1.);
+            assert!(store.lost_order_copies_evicted());
+            store.set_clock(100. + LOST_ORDER_KEPT_MS);
+            assert!(!store.lost_order_copies_evicted());
         }
     }
 
