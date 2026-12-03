@@ -123,6 +123,19 @@ sending (TEAL-25): a Classic batch cancel answering 24056 (not existed) on a wro
 symbol would count as done while the order rests on its real one. A listed row's
 own symbol routes its cancel.
 
+A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or a
+page engine's later source snapshot) is cancelled from that kept copy, by its own
+symbol and plan type, in `CancelOrders` and `CancelOrdersWithSymbols` alike
+(AGT-394; Sentry TEALSTREET-NEXT-DZG, where Bitget LOCAL users could not cancel
+orders their Open Orders still showed). A trigger order's copy is used only while
+its plan entry still names its route; a later source frame without it leaves the
+copy unsent rather than guessing a plan type or endpoint. 25204 ends it as done,
+like a listed row; an Unknown or refused answer keeps the copy and is never
+resent. An id with no row, acknowledgement or kept copy
+is still refused NotSent and never guessed onto a symbol: "Open orders are still
+loading" while the store's orders are unloaded, otherwise "isn’t among your open
+orders".
+
 Classic entry presets expose no documented trigger selector; their default is
 UNPROVEN without a DEMO capture. Explicit selections refuse before send, and
 preset children retain only their returned `fill_price` / `mark_price` reference.
