@@ -53,6 +53,13 @@ in `docs/plans/callers/public-key-admission.md`. The pure crypto helpers do not
 enable Session admission or venue readiness. The separate SDK/WASM device dispatch
 retains the original signing host and owner; it does not activate any server venue.
 
+A venue's post-only refusal or post-only auto-cancel keeps the words it always read and ends
+with `POST_ONLY_REFUSED` (`VenueError::post_only_refused`, TEAL-209), on the command error and the
+`order.rejected` notice alike; consumers test `ends_with`, like `REDUCE_ONLY_REFUSED`, and a message
+naming a replacement stays an error. An amend whose post-only refusal cancelled the resting order
+(Kraken edit `postWouldExecute`, Binance GTX native modify) is a loss and carries no suffix, nor do
+SDK-side NotSent post-only pre-checks.
+
 A reduce-only or `close` order carrying a non-zero stop-loss or take-profit is refused
 `NotSent` by the engine, for every venue, before any lock, fence or venue sees it
 (`PlaceOrderOpts::reduce_only_with_attached_legs`, AGT-120). The TS reference mirrors it in
@@ -77,6 +84,16 @@ may have been cancelled and end Unknown, so the orders are re-read (TEAL-32). Se
 A refused Bitget Classic `modify-order` falls back to cancel-then-place only on 40922 (not a
 `live` limit) over a fill the store already holds; every other refusal leaves the order untouched. Every limit amend first checks
 the published `buy/sellLimitPriceRatio` band (TEAL-31). See `sdk-rs/venues/bitget/README.md`.
+
+Phemex moves a plain limit's price with one native `/g-orders/replace`, which keeps the order id;
+the command reports that id, so a DELEGATED receipt settles applied, not Unknown (TEAL-212). Its
+private frame reports the replaced version as `ReplaceToCanceled`/Canceled before the same id
+`ReAdded`: that row never ends the order (`OrderRow::replaced_out`). Taken as terminal, it hid live orders.
+
+MEXC has no regular-limit modify. A limit amend that would cancel first reads the live band
+(`maxBidPrice`/`minAskPrice` from the contract ticker) and refuses `NotSent` past it or when it
+cannot be read; computing it from cached quotes failed live (TEAL-29).
+See `sdk-rs/venues/mexc/README.md` "Limit amends".
 
 ApeX Omni has no order modify and enforces no limit-price band (live, TEAL-29), so amends keep
 cancel-then-replace with no band check. A code 3 replacement refusal is proven only by its exact
@@ -164,6 +181,14 @@ Cancelling an unfilled Backpack limit bracket entry also cancels its linked TP/S
 Bybit's closed later-page read diagnostics and owning-result completeness bridge
 are documented in `sdk-rs/venues/bybit/README.md` under Later-page history failure
 diagnostics. They add no pagination, retry or write authority.
+
+Cancelling an unfilled single-lot BingX bracket entry also cancels its linked TP/SL legs
+(TEAL-179), as on OKX; a partly filled entry keeps them. Link and failure rules:
+`sdk-rs/venues/bingx/README.md` "Entry-cancel TP/SL cascade".
+
+Cancelling an unfilled single-lot WOO bracket entry also cancels its linked positional
+TP/SL (TEAL-182), unless a position on that side is open; a partly filled entry keeps it.
+Link and failure rules: `sdk-rs/venues/woo/README.md` "Entry-cancel TP/SL cascade".
 
 BingX sent cancel/amend invalid-input diagnostics carry only closed request shape;
 its bounds and replacement-provenance semantics live in `sdk-rs/venues/bingx/README.md`.

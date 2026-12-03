@@ -1,10 +1,15 @@
 import type { CLIPlatformAdapter, ExchangeAccountConfig, ExchangeLike } from '@tealstreet/cli-core';
 import type { CrossTradeConfig } from '@tealstreet/safe-cex/src/crossTrade/types';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
-import { deferred, evaluate, sessionFixture, sourceFunction } from './deferred-test.fixture';
+import {
+  deferred,
+  evaluate,
+  removeTempConfigRoots,
+  sessionFixture,
+  sourceFunction,
+  tempConfigRoot,
+} from './deferred-test.fixture';
 
 const factory = vi.hoisted(() => ({ create: vi.fn<(account: ExchangeAccountConfig) => Promise<ExchangeLike>>() }));
 vi.mock('@tealstreet/safe-cex/src/createExchangeFromAccount', () => ({ createExchangeFromAccount: factory.create }));
@@ -30,10 +35,11 @@ vi.mock('../../../packages/safe-cex/src/health/ExchangeHealthMonitor', () => ({
 beforeEach(() => {
   vi.resetModules();
   factory.create.mockReset();
-  const root = mkdtempSync(join(tmpdir(), 'cli-daemon-startup-'));
+  const root = tempConfigRoot('cli-daemon-startup-');
   vi.stubEnv('TEALSTREET_CONFIG_DIR', root);
   vi.stubEnv('TEALSTREET_CONFIG_FILE', join(root, 'config.json'));
 });
+afterAll(removeTempConfigRoots);
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();

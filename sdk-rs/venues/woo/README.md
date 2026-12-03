@@ -30,6 +30,83 @@ Legs are placed as a separate positional TP/SL only after a limit/market entry. 
 take-profit (sized or whole-position) and trailing entries used to drop them;
 `validate_places` now refuses the whole command before any request with the engine's shared `stop_entry_legs_refusal` copy.
 
+## Entry-cancel TP/SL cascade (TEAL-182)
+
+WOO keeps an entry's TP/SL as one separate `POSITIONAL_TP_SL` algo, so cancelling
+only the entry used to leave it live (live control on the team key, TEAL-182).
+Under TEAL-19 option c, cancelling an entry that has not filled at all also
+cancels that algo; a partly filled entry keeps it. The design follows OKX's
+(`../okx/README.md`, "Entry-cancel TP/SL cascade") and BingX's.
+
+**The link.** WOO client IDs are integers. A single-lot bracket draws a random
+15-digit stem starting with 8; the entry's `client_order_id` is the stem plus `1`
+and the algo's `clientOrderId` the stem plus `2` (the highest, 8999999999999992,
+stays below 2^53 − 1). Caller client IDs from 8000000000000000 to
+8999999999999999 are refused before any write, and nothing else in the SDK mints
+WOO client IDs. This client also remembers the links it placed, by native entry
+ID, until the entry's row turns terminal, so a row that arrives without its
+client ID still cascades. Ingestion marks every ordinary row that carried
+`client_order_id` (null or 0 for a plain order); an entry never seen with the
+field, or with a reserved ID that isn't an entry link, is read back after its
+cancel, and WOO's row names its link or proves it
+plain (null, 0 or a caller ID outside the range); a read-back that omits the
+field warns.
+
+**The cascade.** Only `CancelOrders` cascades; cancel-all already covers algos.
+For a linked entry with no fill in the store, the entry's cancel is followed, in
+the same command, by:
+
+1. `GET /v1/order/{id}`: the entry must be `CANCELLED` with `executed` 0, with its
+   own order ID, symbol and exact linked client ID. A fill above 0 ends the
+   cascade and the algo stays. An entry still pending cancel is re-read twice,
+   300 ms apart.
+2. `GET /v3/positions`: WOO's positional TP/SL closes the whole position, and WOO
+   allows only one per side and symbol, so one placed while a position was open
+   protects that position too (ruling 6(b)). Any open position on the entry's
+   symbol keeps the algo, and the command says it was kept. In hedge mode only
+   a row whose `positionSide` and holding sign both name the other leg is let
+   through. A failed or lost read, or a row without its symbol, keeps it too.
+3. `GET /v3/algo/orders?symbol&algoType=POSITIONAL_TP_SL&status=INCOMPLETE`:
+   exactly one row must carry the linked client ID. It is cancelled
+   (`DELETE /v3/algo/order/{root}`) only if it is `NEW`, on the entry's symbol,
+   reduce-only, on the closing side and the entry's position side, and every
+   child is a reduce-only `CLOSE_POSITION` `STOP_LOSS`/`TAKE_PROFIT` on that side
+   under the same root. An algo this command already cancels is not cancelled
+   again. WOO's by-client-ID algo read answers 500, so the list is used. A
+   nested `success: false` on the cancel is a refusal, as for any WOO mutation,
+and a nested result that doesn't parse leaves the algo named as possibly open.
+
+Nothing is left open silently. Each of these ends the command naming the entry
+or algo that "may still be open": an entry not proven cancelled unfilled, a
+read-back with another link or an unreadable fill, no linked algo or more than
+one, an algo row failing the checks, a refused or lost algo cancel, and a lost
+read (which keeps an Unknown outcome). A cancel that fails before its cascade
+runs names that entry's TP/SL too when its link is already known (an entry
+still to be read back has only the cancel's own failure), and past about 3.5 KB of detail the entries
+are listed with "and N more". When a lost read or an unproven algo cancel makes
+the outcome Unknown, its `order.outcome_unknown` event names that cascade
+call's request (and the algo cancel's HTTP status), not the entry cancel, which
+succeeded (TEAL-200).
+
+Entries placed before this change, split entries (TEAL-185) and entries whose
+algo was replaced by a later standalone stop (the replacement has no link) keep
+today's behaviour or end with the warning.
+
+**Residual.** As on OKX and BingX, a plain order whose caller ID was crafted in
+the link range before this change reads as linked; only a matching reduce-only
+positional algo carrying the exact linked leg ID would be cancelled. Between the
+position read and the algo cancel, a position opened elsewhere could be left
+unprotected. An entry cancelled by anything but this SDK (during the live check
+a BTC entry on the shared team key was cancelled from outside the test, cause
+unknown) leaves its algo open, and WOO then refuses the next bracket's TP/SL on
+that side (-1012).
+
+**Live check (team key, 2026-12-01).** A control on master left the algo open.
+With this change, a DOGE bracket placed by one process and cancelled from a
+fresh one removed the algo, confirmed by independent REST reads. With a 0.0001
+BTC position open, cancelling an entry kept the positional algo and the command
+said why. The account was left flat.
+
 ## Unknown-outcome telemetry
 
 Unknown-outcome telemetry uses the optional static engine hook and a common

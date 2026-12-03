@@ -157,6 +157,10 @@ pub struct Contract<'a> {
     pub maker_fee_rate: f64,
     #[serde(default, deserialize_with = "number")]
     pub taker_fee_rate: f64,
+    #[serde(default, deserialize_with = "number")]
+    pub bid_limit_price_rate: f64,
+    #[serde(default, deserialize_with = "number")]
+    pub ask_limit_price_rate: f64,
 }
 
 #[derive(Deserialize)]

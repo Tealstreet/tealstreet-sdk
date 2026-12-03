@@ -1,9 +1,15 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CLISession, ExchangeLike, ExchangeAccountConfig } from '@tealstreet/cli-core';
-import { deferred, evaluate, sessionFixture, sourceFunction } from './deferred-test.fixture';
+import {
+  deferred,
+  evaluate,
+  removeTempConfigRoots,
+  sessionFixture,
+  sourceFunction,
+  tempConfigRoot,
+} from './deferred-test.fixture';
 vi.mock('./logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
   originalConsoleLog: vi.fn(),
@@ -19,10 +25,11 @@ vi.mock('../../../packages/safe-cex/src/health/ExchangeHealthMonitor', () => ({
 }));
 beforeEach(() => {
   vi.resetModules();
-  const root = mkdtempSync(join(tmpdir(), 'cli-owner-deferred-'));
+  const root = tempConfigRoot('cli-owner-deferred-');
   vi.stubEnv('TEALSTREET_CONFIG_DIR', root);
   vi.stubEnv('TEALSTREET_CONFIG_FILE', join(root, 'config.json'));
 });
+afterAll(removeTempConfigRoots);
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();

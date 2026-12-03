@@ -1082,6 +1082,15 @@ fn an_already_gone_amend_reports_plain_words_without_a_replacement() {
             "Binance order was already filled or cancelled; check Open Orders"
         );
         assert_eq!(h.failures[0].1.venue_code.as_deref(), Some("-2011"));
+        // An expected refusal (TEALSTREET-NEXT-ENQ): reported with its closed cause.
+        assert_eq!(
+            h.failures[0].1.outcome,
+            Some(safe_cex_engine::Outcome::Rejected)
+        );
+        assert_eq!(
+            h.failures[0].1.cause_code,
+            Some(safe_cex_engine::error::ErrorCause::OrderGone)
+        );
         assert_eq!(
             h.engine.store().order(id(variant)).unwrap().status,
             OrderStatus::Open

@@ -70,6 +70,9 @@ jobs:
           NX_RESULT: ${{ needs.nx-integration.result }}
         run: |
           printf 'SDK checks=%s; NX callers=%s; event=%s\n' "$CHECKS_RESULT" "$NX_RESULT" "$CI_EVENT"
+          if [ "$NX_RESULT" = failure ]; then
+            printf '%s\n' 'NX callers diagnosis: see the "NX / SDK PR callers" job log or this run summary'
+          fi
           test "$CHECKS_RESULT" = success
           if [ "$CI_EVENT" = pull_request ]; then
             test "$NX_RESULT" = success

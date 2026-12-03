@@ -1109,6 +1109,11 @@ action, dispose the engine or retry a write. `COMMAND_TIMEOUT` and
 `ENGINE_DISPOSED` preserve unknown outcomes for interrupted writes and currently
 known caller client IDs. Native-generated identity receipts are tracked by the
 bridge-fixes plan; caller IDs alone do not establish complete attribution.
+A timed command's `COMMAND_TIMEOUT` also carries closed `timeoutEvidence`
+(furthest stage, a managed send the engine says it owns, a legacy or ownerless HTTP
+send, any socket send while pending), tagged `timeout_*` through `exchangeErrorTags`
+(TEALSTREET-NEXT-ES4). It is diagnostic only: the outcome stays unknown, and
+`ownedSent: false` is not proof of notSent, because those other sends carry no owner.
 Native rejections retain known partial-order results. SDK worker and outer CLI
 executor error boundaries copy an explicit allowlist of command fields, including IDs and
 partial counts, instead of flattening them or copying arbitrary error objects.
@@ -1944,6 +1949,16 @@ write command, outcome not `unknown`). The host's Sentry sink is the one layer t
 demotes or escalates on that tag (TEALSTREET-NEXT-EGZ; NX #10534); safe-cex never drops
 the report. **Never infer a read from a missing write command**: PAGE_MARKETS_MISSING and
 the startup write wait are timeout/notSent refusals with no command and stay untagged.
+A page engine's host rejection with no typed kind (the engine's `CommandFailed` detail, or older
+message-only text) gets that kind only for a `fetch*`/`refresh*` op whose text is an unanswered
+request (`Request timed out`, transport `disconnect`/`direct-fetch`/`timeout`), as the soft shape
+does. A typed kind stands, and writes stay unclassified (TEALSTREET-NEXT-EQV/EQZ).
+
+**An edit or cancel of an order the venue says is already filled or cancelled carries
+`cause_code: ORDER_GONE`** (engine `ErrorCause::OrderGone`, set through
+`Fact::order_gone`, TEALSTREET-NEXT-ENQ). Only a proven refusal carries it: the write
+changed nothing, so the host sink may report it as a warning. The toast and the
+rejection are unchanged, and an Unknown outcome never carries it.
 
 **A rate-limited candle read is not reported at all** (TEALSTREET-NEXT-ECD): a `fetchCandles`
 failure classified `rateLimited` rejects to its caller, is marked reported and leaves one

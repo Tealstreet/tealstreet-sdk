@@ -87,3 +87,10 @@ An auth-frame status is a vendor status, not a measured HTTP upgrade response.
 An exact `errorMsg: "signature error"` supplies the closed `invalid signature`
 reason only when no recognized numeric code supplies one. Other message values
 remain discarded; this diagnostic grants no retry or recovery authority.
+An exact `"timestamp invalid"` supplies the closed `timestamp rejected (check this
+device's clock)`.
+
+The auth frame's `timestamp` is a JSON integer. WOO refuses the f64 form
+(`1700000000000.0`) with `"timestamp invalid"`; until TEAL-192 every Rust-build
+private stream sent it, so no WOO account received live order updates. Tests
+compare the raw frame, because parsed `Value`s can't tell the two forms apart.
