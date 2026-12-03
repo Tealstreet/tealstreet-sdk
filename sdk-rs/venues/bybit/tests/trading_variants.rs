@@ -1777,6 +1777,26 @@ fn hyro_trailing_stop_noop_succeeds_and_definitive_rejection_allows_retry() {
     );
 }
 
+/// Answers the order census an amend ack asks for, once its replica delay has passed:
+/// `row` under USDT, nothing else.
+fn answer_order_census(h: &mut Harness, row: &str) {
+    h.advance(250.0);
+    while h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT") {
+        h.respond(
+            "/v5/order/realtime?category=linear&settleCoin=USDT",
+            200,
+            &format!(r#"{{"retCode":0,"result":{{"list":[{row}],"nextPageCursor":""}}}}"#),
+        );
+    }
+    while h.has_request("/v5/order/realtime?category=linear&settleCoin=USDC") {
+        h.respond(
+            "/v5/order/realtime?category=linear&settleCoin=USDC",
+            200,
+            r#"{"retCode":0,"result":{"list":[],"nextPageCursor":""}}"#,
+        );
+    }
+}
+
 #[test]
 fn demo_limit_ack_and_amend_publish_without_private_events_but_markets_do_not() {
     let mut h = ready(Variant::Demo);
@@ -1794,6 +1814,12 @@ fn demo_limit_ack_and_amend_publish_without_private_events_but_markets_do_not() 
         "/v5/order/amend",
         200,
         r#"{"retCode":0,"result":{"orderId":"local"}}"#,
+    );
+    // The amend ack is only "accepted" (TEAL-226): the census it asks for moves the row.
+    assert_eq!(h.engine.store().order("local").unwrap().price, 100.0);
+    answer_order_census(
+        &mut h,
+        r#"{"category":"linear","symbol":"BTCUSDT","orderId":"local","orderStatus":"New","orderType":"Limit","side":"Buy","price":"101","qty":"2","cumExecQty":"0","leavesQty":"2"}"#,
     );
     let row = h.engine.store().order("local").unwrap();
     assert_eq!((row.price, row.amount, row.remaining), (101.0, 2.0, 2.0));
@@ -3607,11 +3633,32 @@ fn managed_single_target_only_requests_accept_the_existing_returned_client_ident
         );
         assert!(h.result(110).unwrap().is_ok(), "{mode}");
         assert!(!h.unknown.contains(&110));
-        let order = h.engine.store().order(target).unwrap();
         if mode == "cancel" {
+            let order = h.engine.store().order(target).unwrap();
             assert_eq!(order.status, safe_cex_engine::model::OrderStatus::Canceled);
         } else {
-            assert_eq!(order.price, 110.);
+            // The amend ack moves nothing (TEAL-226); the census it asks for does.
+            assert_ne!(
+                h.engine.store().order(target).unwrap().price,
+                110.,
+                "{mode}"
+            );
+            let field = if mode == "attached" {
+                r#""price":"100","stopLoss":"110""#
+            } else {
+                r#""price":"110""#
+            };
+            answer_order_census(
+                &mut h,
+                &format!(
+                    r#"{{"category":"linear","symbol":"BTCUSDT","orderId":"parent","orderStatus":"New","orderType":"Limit","side":"Buy",{field},"qty":"1","leavesQty":"1"}}"#
+                ),
+            );
+            assert_eq!(
+                h.engine.store().order(target).unwrap().price,
+                110.,
+                "{mode}"
+            );
         }
     }
 }
@@ -8427,4 +8474,174 @@ fn an_inverse_size_under_half_a_contract_is_refused_instead_of_raised_to_one() {
     );
     let sent = h.take("/v5/order/create");
     assert!(body(&sent).contains("\"qty\":\"1\""), "{}", body(&sent));
+}
+
+/// One resting `o1` BTCUSDT limit, as an order frame carries it; `extra` is spliced in.
+fn resting_o1(price: &str, extra: &str) -> String {
+    format!(
+        r#"{{"category":"linear","symbol":"BTCUSDT","orderId":"o1","orderStatus":"New","orderType":"Limit","side":"Buy","price":"{price}","qty":"1","cumExecQty":"0","leavesQty":"1"{extra}}}"#
+    )
+}
+
+/// A ready account whose startup census listed `o1` (`extra` spliced in), so no
+/// census is in flight, with `o1` also on the stream.
+fn ready_with_o1(variant: Variant, extra: &str) -> Harness {
+    let row = resting_o1("100", extra);
+    let mut h = ready_listing(
+        options(variant),
+        &format!(r#"{{"retCode":0,"result":{{"list":[{row}],"nextPageCursor":""}}}}"#),
+    );
+    h.message(
+        "/v5/private",
+        &format!(r#"{{"topic":"order","data":[{row}]}}"#),
+    );
+    h.requests.clear();
+    h
+}
+
+fn amend_o1(h: &mut Harness, command: u32, price: f64) {
+    h.command(Command::AmendOrder {
+        command,
+        id: "o1".into(),
+        price: Some(price),
+        amount: None,
+    });
+    if h.has_request("/v5/position/list") {
+        resolve_mode(h, "BTCUSDT");
+    }
+    let request = h.take("/v5/order/amend");
+    h.reply(
+        request.id,
+        200,
+        r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"o1","orderLinkId":""}}"#,
+    );
+    assert!(h.result(command).unwrap().is_ok(), "{command}");
+}
+
+const CENSUS: &str = "/v5/order/realtime?category=linear&settleCoin=USDT";
+
+/// TEAL-226: an amend ack is only "accepted". On every variant it answers the
+/// command, moves nothing, and asks for the order census (a snapshot on Hyro)
+/// once the replica lag a write can leave has passed.
+#[test]
+fn an_amend_ack_answers_the_command_but_never_moves_the_row() {
+    for variant in [Variant::Linear, Variant::Demo, Variant::Hyrotrader] {
+        let mut h = ready_with_o1(variant, "");
+        amend_o1(&mut h, 7, 101.0);
+        let price = h.engine.store().order("o1").unwrap().price;
+        assert_eq!(price, 100.0, "{variant:?}");
+        assert!(!h.has_request(CENSUS), "{variant:?}: {:?}", h.paths());
+        h.advance(250.0);
+        assert!(h.has_request(CENSUS), "{variant:?}: {:?}", h.paths());
+    }
+}
+
+#[test]
+fn the_census_an_amend_asks_for_lands_the_row_and_its_legs() {
+    let stop = |level: &str| format!(r#","stopLoss":"{level}","slTriggerBy":"MarkPrice""#);
+    let mut h = ready_with_o1(Variant::Demo, &stop("90"));
+    amend_o1(&mut h, 7, 101.0);
+    assert_eq!(h.engine.store().order("o1__stop_loss").unwrap().price, 90.0);
+    answer_order_census(&mut h, &resting_o1("101", &stop("95")));
+    assert_eq!(h.engine.store().order("o1").unwrap().price, 101.0);
+    assert_eq!(h.engine.store().order("o1__stop_loss").unwrap().price, 95.0);
+}
+
+#[test]
+fn an_amend_burst_costs_at_most_two_censuses() {
+    let mut h = ready_with_o1(Variant::Linear, "");
+    let census = |h: &Harness| h.requests.iter().filter(|r| r.url.contains(CENSUS)).count();
+    let answer = |h: &mut Harness, price: &str| {
+        let row = resting_o1(price, "");
+        h.respond(
+            CENSUS,
+            200,
+            &format!(r#"{{"retCode":0,"result":{{"list":[{row}],"nextPageCursor":""}}}}"#),
+        );
+        while h.has_request("settleCoin=USDC") {
+            h.respond(
+                "settleCoin=USDC",
+                200,
+                r#"{"retCode":0,"result":{"list":[],"nextPageCursor":""}}"#,
+            );
+        }
+    };
+    // The 200 ms write pacing spaces the acks; each pushes both censuses past it.
+    let start = h.now;
+    for (command, price) in (10..15).zip([101.0, 102.0, 103.0, 104.0, 105.0]) {
+        amend_o1(&mut h, command, price);
+        assert_eq!(census(&h), 0, "{command}: {:?}", h.paths());
+    }
+    assert!(h.now - start >= 250.0, "the burst outlasts one delay");
+    let last = h.now;
+    h.advance(250.0);
+    assert_eq!(census(&h), 1, "{:?}", h.paths());
+    answer(&mut h, "105");
+    h.advance(last + 2_000.0 - h.now - 1.0);
+    assert_eq!(census(&h), 0, "{:?}", h.paths());
+    h.advance(1.0);
+    assert_eq!(census(&h), 1, "the confirming census: {:?}", h.paths());
+    answer(&mut h, "105");
+    h.advance(10_000.0);
+    assert_eq!(census(&h), 0, "no third read: {:?}", h.paths());
+    assert_eq!(h.engine.store().order("o1").unwrap().price, 105.0);
+}
+
+#[test]
+fn the_confirming_census_removes_a_cleared_stop_a_lagging_one_still_showed() {
+    let stop = r#","stopLoss":"90","slTriggerBy":"MarkPrice""#;
+    for variant in [Variant::Linear, Variant::Demo] {
+        let mut h = ready_with_o1(variant, stop);
+        h.command(Command::CancelOrders {
+            command: 7,
+            ids: vec!["o1__stop_loss".into()],
+        });
+        let request = h.take("/v5/order/amend");
+        h.reply(
+            request.id,
+            200,
+            r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"o1","orderLinkId":""}}"#,
+        );
+        // The first census reads a replica that has not applied the clear.
+        answer_order_census(&mut h, &resting_o1("100", stop));
+        assert!(
+            h.engine.store().order("o1__stop_loss").is_some(),
+            "{variant:?}"
+        );
+        h.advance(1_750.0);
+        assert!(h.has_request(CENSUS), "{variant:?}: {:?}", h.paths());
+        answer_order_census(&mut h, &resting_o1("100", r#","stopLoss":"""#));
+        assert!(
+            h.engine.store().order("o1__stop_loss").is_none(),
+            "{variant:?}"
+        );
+    }
+}
+
+#[test]
+fn a_clearing_frame_leaves_the_leg_for_the_census() {
+    let stop = r#","stopLoss":"90","slTriggerBy":"MarkPrice""#;
+    let mut h = ready_with_o1(Variant::Linear, stop);
+    h.command(Command::CancelOrders {
+        command: 7,
+        ids: vec!["o1__stop_loss".into()],
+    });
+    let request = h.take("/v5/order/amend");
+    h.reply(
+        request.id,
+        200,
+        r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"o1","orderLinkId":""}}"#,
+    );
+    // Frames only add or update rows (unchanged from master): a delayed one cannot
+    // remove a newer leg, so the census the ack asks for removes it.
+    h.message(
+        "/v5/private",
+        &format!(
+            r#"{{"topic":"order","data":[{}]}}"#,
+            resting_o1("100", r#","stopLoss":"""#)
+        ),
+    );
+    assert!(h.engine.store().order("o1__stop_loss").is_some());
+    answer_order_census(&mut h, &resting_o1("100", r#","stopLoss":"""#));
+    assert!(h.engine.store().order("o1__stop_loss").is_none());
 }

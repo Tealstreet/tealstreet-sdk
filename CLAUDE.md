@@ -31,6 +31,10 @@ are documented in [`sdk-rs/venues/bybit/README.md`](sdk-rs/venues/bybit/README.m
 The engine owns the clocks and fences; only a validated native `10006` rejection
 is known, never resendable. Contradictory and unproven responses remain Unknown.
 
+A Bybit amend ack answers the command but never moves a row or removes a leg: it asks
+for an order census (a snapshot on HyroTrader), and only that census and private frames
+move rows (TEAL-226). See [`sdk-rs/venues/bybit/README.md`](sdk-rs/venues/bybit/README.md#amend-acknowledgements-teal-226).
+
 Hyperliquid candle reads retain their original deadline while a requested public
 catalogue row is pending and its discovery is reading or retrying; stalled
 discovery refuses at once as unavailable. Known markets stay immediate; settled
@@ -42,6 +46,14 @@ compatibility alias. Mobile is DELEGATED-only; DELEGATED clients have no WASM
 engine or local signing, and every write is a typed v1 action over the existing
 hosted WebSocket. Current contract: `docs/plans/callers/delegated-action-frames.md`;
 older mode/transport discussions are explicitly superseded where they disagree.
+
+OKX amend and algo edit acks answer the command and move no row; each burst gets a census at
+250 ms and a confirming one at 2 s (TEAL-226). See
+[`sdk-rs/venues/okx/README.md`](sdk-rs/venues/okx/README.md#amend-acknowledgements-teal-226).
+
+Crypto.com amend acks also answer the command and move no row, with the same 250 ms
+and 2 s censuses (TEAL-226). See
+[`sdk-rs/venues/cryptocom/README.md`](sdk-rs/venues/cryptocom/README.md#amend-acknowledgements-teal-226).
 
 OKX EEA config-before-catalogue startup and bounded signature refusals are
 documented in [`sdk-rs/venues/okx/README.md`](sdk-rs/venues/okx/README.md#eea-private-startup).
@@ -95,9 +107,18 @@ MEXC has no regular-limit modify. A limit amend that would cancel first reads th
 cannot be read; computing it from cached quotes failed live (TEAL-29).
 See `sdk-rs/venues/mexc/README.md` "Limit amends".
 
+KuCoin Classic Futures has no order modify. A limit amend, including a bracketed entry,
+reads the contract's live `buyLimit`/`sellLimit` before its cancel and refuses `NotSent` past
+it or when it cannot be read. The edge moves with mark, so a refusal after the cancel still says
+the order was cancelled (TEAL-242). See `sdk-rs/venues/kucoin/README.md` "Futures limit amends".
+
 ApeX Omni has no order modify and enforces no limit-price band (live, TEAL-29), so amends keep
 cancel-then-replace with no band check. A code 3 replacement refusal is proven only by its exact
 margin or reduce-only key. See `sdk-rs/venues/apexomni/README.md` "Limit amends".
+
+Bitrue futures has no order modify and publishes no limit-price band, so amends keep
+cancel-then-place with no band check. A documented refusal of the replacement is a proven
+decline; any other answer stays Unknown, unresent (TEAL-240). See `sdk-rs/venues/bitrue/README.md` "Limit amends".
 
 Lighter placements complete only on venue proof (an `accountOrders` row or a
 failed `tx`), never on the `sendTx` ACK alone; plain limit amends are one native
@@ -173,6 +194,10 @@ Update `sdk-rs/harness/CLAUDE.md` with the next real fingerprint mover; its CPU 
 Hyperliquid pre-send `/info` admission diagnostics retain timeout/NotSent with the
 closed `info_admission` cause. The relay/post-handoff boundary is documented in
 `sdk-rs/README.md` under Browser request-failure diagnostics.
+
+Cancelling an unfilled Backpack limit bracket entry also cancels its linked TP/SL legs
+(TEAL-180), as on OKX; a partly filled entry keeps them. Link and failure rules:
+`sdk-rs/venues/backpack/README.md` "Entry-cancel TP/SL cascade".
 
 Bybit's closed later-page read diagnostics and owning-result completeness bridge
 are documented in `sdk-rs/venues/bybit/README.md` under Later-page history failure

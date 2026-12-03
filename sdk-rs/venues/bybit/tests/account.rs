@@ -4224,6 +4224,33 @@ fn cancelling_an_attached_stop_alone_clears_it_on_its_parent() {
         &format!(r#"{{"retCode":0,"retMsg":"OK","result":{{"orderId":"{id}","orderLinkId":""}},"retExtInfo":{{}},"time":1}}"#),
     );
     assert!(matches!(h.result(61), Some(Ok(_))), "{:?}", h.result(61));
+    // The ack is only "accepted" (TEAL-226): the leg stays until the order census,
+    // which the ack asks for, shows the parent with no stop-loss left on it.
+    assert!(h.engine.store().order(&leg.id).is_some());
+    let parent = h.engine.store().order(&id).unwrap().clone();
+    let side = if parent.side == OrderSide::Buy {
+        "Buy"
+    } else {
+        "Sell"
+    };
+    let row = format!(
+        r#"{{"category":"linear","symbol":"{}","orderId":"{id}","orderStatus":"New","orderType":"Limit","side":"{side}","price":"{}","qty":"{}","leavesQty":"{}","stopLoss":""}}"#,
+        parent.symbol, parent.price, parent.amount, parent.remaining
+    );
+    h.advance(250.0);
+    while h.has_request("/v5/order/realtime") {
+        let page = if h.has_request("settleCoin=USDT") {
+            format!(r#"{{"retCode":0,"result":{{"list":[{row}],"nextPageCursor":""}}}}"#)
+        } else {
+            r#"{"retCode":0,"result":{"list":[],"nextPageCursor":""}}"#.to_owned()
+        };
+        let path = if h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT") {
+            "/v5/order/realtime?category=linear&settleCoin=USDT"
+        } else {
+            "/v5/order/realtime"
+        };
+        h.respond(path, 200, &page);
+    }
     assert!(h.engine.store().order(&leg.id).is_none());
     assert!(h.engine.store().order(&id).is_some());
 }
