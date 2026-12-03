@@ -5061,7 +5061,8 @@ fn a_partial_close_realizes_pnl_without_moving_free_before_the_wallet() {
     let mut h = ready();
     h.now += 100.0;
     mark(&mut h, "snapshot", "96000");
-    // Half the long closes at 96000: 5 of its 10 PnL is realized into the total, not lost.
+    // Half the long closes at 96000: its realized 5 waits for the wallet push, never
+    // reading as a loss in free.
     h.now += 100.0;
     h.message(
         "/v5/private",
@@ -5069,9 +5070,9 @@ fn a_partial_close_realizes_pnl_without_moving_free_before_the_wallet() {
     );
     h.now += 100.0;
     mark(&mut h, "delta", "96000");
-    assert_balance(&h, (1005.5, 5.0, 100.0, 915.5));
+    assert_balance(&h, (1000.5, 5.0, 100.0, 915.5));
     mark(&mut h, "delta", "97000");
-    assert_balance(&h, (1005.5, 10.0, 100.0, 920.5));
+    assert_balance(&h, (1000.5, 10.0, 100.0, 920.5));
 }
 
 #[test]
@@ -5115,7 +5116,7 @@ fn a_close_after_its_wallet_push_does_not_cost_free_on_another_symbols_mark() {
     h.now += 100.0;
     h.message(
         "/v5/private",
-        r#"{"topic":"wallet","id":"w","creationTime":1,"data":[{"accountType":"UNIFIED","totalEquity":"1010.5","totalWalletBalance":"1010.5","totalMarginBalance":"1010.5","totalAvailableBalance":"1010.5","totalInitialMargin":"0","totalMaintenanceMargin":"0","coin":[{"coin":"USDT","equity":"1010.5","walletBalance":"1010.5","usdValue":"1010.5"}]}]}"#,
+        r#"{"topic":"wallet","id":"w","creationTime":1,"data":[{"accountType":"UNIFIED","totalEquity":"1010.5","totalWalletBalance":"1010.5","totalMarginBalance":"1010.5","totalAvailableBalance":"1010.5","totalInitialMargin":"0","totalMaintenanceMargin":"0","totalPerpUPL":"0","coin":[{"coin":"USDT","equity":"1010.5","walletBalance":"1010.5","usdValue":"1010.5"}]}]}"#,
     );
     h.now += 100.0;
     h.message(
@@ -5129,4 +5130,66 @@ fn a_close_after_its_wallet_push_does_not_cost_free_on_another_symbols_mark() {
         r#"{"topic":"tickers.ETHUSDT","type":"snapshot","data":{"symbol":"ETHUSDT","markPrice":"5001"}}"#,
     );
     assert_balance(&h, (1010.5, 1.0, 0.0, 1011.5));
+}
+
+#[test]
+fn a_wallet_read_landing_before_its_positions_read_keeps_their_shared_marks() {
+    let mut h = ready();
+    h.advance(POLL_MS);
+    // Both reads saw the long at 97000 (PnL 20); the wallet answers first.
+    h.respond(
+        "/v5/account/wallet-balance",
+        200,
+        &WALLET
+            .replace(r#""totalEquity":"1010.5""#, r#""totalEquity":"1020.5""#)
+            .replace(
+                r#""totalMarginBalance":"1010.5""#,
+                r#""totalMarginBalance":"1020.5""#,
+            )
+            .replace(
+                r#""totalAvailableBalance":"915.5""#,
+                r#""totalAvailableBalance":"925.5""#,
+            )
+            .replace(r#""totalPerpUPL":"10""#, r#""totalPerpUPL":"20""#),
+    );
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDT") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDT",
+            200,
+            &POSITIONS
+                .replace(r#""markPrice":"96000""#, r#""markPrice":"97000""#)
+                .replace(r#""unrealisedPnl":"10""#, r#""unrealisedPnl":"20""#),
+        );
+    }
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDC") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDC",
+            200,
+            EMPTY_LIST,
+        );
+    }
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+}
+
+#[test]
+fn a_close_before_its_wallet_push_leaves_realized_pnl_to_that_push() {
+    let mut h = ready();
+    h.now += 100.0;
+    // Half the long (entry 95000, last valued at 96000) closes at 97000 before any ticker.
+    h.message(
+        "/v5/private",
+        &position_frame("0.005")
+            .replace(r#""markPrice":"96000""#, r#""markPrice":"97000""#)
+            .replace(r#""unrealisedPnl":"15""#, r#""unrealisedPnl":"10""#),
+    );
+    // The open half's move counts; the closed half's realized PnL is not guessed.
+    assert_balance(&h, (1000.5, 10.0, 100.0, 920.5));
+    h.now += 100.0;
+    mark(&mut h, "snapshot", "97000");
+    assert_balance(&h, (1000.5, 10.0, 100.0, 920.5));
+    h.message(
+        "/v5/private",
+        r#"{"topic":"wallet","id":"w","creationTime":1,"data":[{"accountType":"UNIFIED","totalEquity":"1020.5","totalWalletBalance":"1010.5","totalMarginBalance":"1020.5","totalAvailableBalance":"925.5","totalInitialMargin":"95","totalMaintenanceMargin":"5","totalPerpUPL":"10","coin":[{"coin":"USDT","equity":"1020.5","walletBalance":"1010.5","usdValue":"1020.5"}]}]}"#,
+    );
+    assert_balance(&h, (1010.5, 10.0, 100.0, 925.5));
 }

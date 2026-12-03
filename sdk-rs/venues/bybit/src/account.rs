@@ -258,6 +258,8 @@ pub struct Wallet {
     maintenance_margin: Option<f64>,
     used_from_coins: Option<f64>,
     available_from_coins: Option<f64>,
+    /// The wallet's own perpetual PnL, so `total` never mixes it with a later read.
+    perp_upnl: Option<f64>,
 }
 
 struct HyroSnapshot {
@@ -1127,21 +1129,25 @@ impl Wallet {
             maintenance_margin: finite(float_of(&account.total_maintenance_margin)),
             used_from_coins: used,
             available_from_coins: available,
+            perp_upnl: finite(float_of(&account.total_perp_upl)),
         }
+    }
+
+    /// HyroTrader and Spot keep `total` against the engine's own PnL.
+    fn without_perp_upnl(mut self) -> Self {
+        self.perp_upnl = None;
+        self
     }
 
     /// The account balance against `upnl`, the open positions' unrealized
     /// PnL. Demo accounts can leave the aggregate margin fields blank; the
     /// coin rows stand in for them.
-    /// `reference` is the open positions' PnL this wallet was read with
-    /// (`BybitLinear::wallet_reference`): `total` subtracts it, never a later one,
-    /// and later marks move `free` only by what changed since.
-    fn balance(&self, upnl: f64, reference: Option<f64>) -> Balance {
+    /// `moved` is what marks have moved the open positions since this wallet arrived.
+    fn balance(&self, upnl: f64, moved: f64) -> Balance {
         let used_top = (self.initial_margin.is_some() || self.maintenance_margin.is_some())
             .then(|| self.maintenance_margin.unwrap_or(0.0) + self.initial_margin.unwrap_or(0.0));
         // The unified margin balance carries unrealized PnL one for one, so the
         // aggregate free figures follow the marks; coin and classic figures do not.
-        let moved = reference.map_or(0.0, |reference| upnl - reference);
         let available_top = self.margin_balance.map(|margin| match self.initial_margin {
             Some(initial) => (margin + moved - initial).max(0.0),
             None => (margin + moved).max(0.0),
@@ -1149,7 +1155,7 @@ impl Wallet {
         Balance {
             total: subtract(
                 self.equity.or(self.wallet_balance).unwrap_or(0.0),
-                reference.unwrap_or(upnl),
+                self.perp_upnl.unwrap_or(upnl),
             ),
             upnl,
             used: used_top.or(self.used_from_coins).unwrap_or(0.0),
@@ -1192,47 +1198,47 @@ fn position_upnl(store: &Store, p: &Position, valued_at: &HashMap<String, (f64, 
         } else {
             p.unrealized_pnl
         }
-    } else if p.contracts > 0.0
-        && Category::for_symbol(&p.symbol) != Category::Option
-        && let Some(&(anchor, at)) = valued_at.get(&p.id)
-        // Only a mark observed after the row was valued: hosts can share a millisecond.
-        && store
-            .reference_seen_at(&p.symbol, StopTriggerType::MarkPrice)
-            .is_some_and(|seen| seen > at)
-        && let Some(mark) = store
-            .ticker(&p.symbol)
-            .map(|ticker| ticker.mark)
-            .filter(|mark| mark.is_finite() && *mark > 0.0)
+    } else if let Some(&(anchor, _)) = valued_at.get(&p.id)
+        && let Some(mark) = latest_mark(store, p, valued_at)
     {
-        let direction = if p.side == PositionSide::Long {
-            1.0
-        } else {
-            -1.0
-        };
-        p.unrealized_pnl + direction * (mark - anchor) * p.contracts
+        p.unrealized_pnl + direction(p) * (mark - anchor) * p.contracts
     } else {
         p.unrealized_pnl
     }
 }
 
-/// Each position's size, entry and current PnL, to tell a fill from a mark move.
-type RowValues = HashMap<String, (f64, f64, f64)>;
+fn direction(p: &Position) -> f64 {
+    if p.side == PositionSide::Long {
+        1.0
+    } else {
+        -1.0
+    }
+}
 
-fn row_values(store: &Store, valued_at: &HashMap<String, (f64, f64)>) -> RowValues {
-    store
-        .positions()
-        .iter()
-        .map(|p| {
-            (
-                p.id.clone(),
-                (
-                    p.contracts,
-                    p.entry_price,
-                    position_upnl(store, p, valued_at),
-                ),
-            )
-        })
-        .collect()
+/// The newer of an open linear row's own valuation mark and a ticker mark observed
+/// strictly after it (hosts can share a millisecond); `None` for other rows.
+fn latest_mark(
+    store: &Store,
+    p: &Position,
+    valued_at: &HashMap<String, (f64, f64)>,
+) -> Option<f64> {
+    if p.contracts <= 0.0
+        || is_inverse_symbol(&p.symbol)
+        || Category::for_symbol(&p.symbol) == Category::Option
+    {
+        return None;
+    }
+    let row = valued_at.get(&p.id).copied();
+    let ticker = store
+        .ticker(&p.symbol)
+        .map(|ticker| ticker.mark)
+        .filter(|mark| mark.is_finite() && *mark > 0.0)
+        .zip(store.reference_seen_at(&p.symbol, StopTriggerType::MarkPrice));
+    match (row, ticker) {
+        (Some((_, at)), Some((mark, seen))) if seen > at => Some(mark),
+        (Some((mark, _)), _) => Some(mark),
+        (None, ticker) => ticker.map(|(mark, _)| mark),
+    }
 }
 
 impl BybitLinear {
@@ -2557,8 +2563,8 @@ impl BybitLinear {
                         self.account.wallet_in_flight = false;
                         self.account.wallet_epoch = self.account.wallet_epoch.wrapping_add(1);
                     }
-                    self.account.wallet = Some(Wallet::from_wire(account));
-                    self.anchor_wallet(cx);
+                    self.account.wallet = Some(self.own_wallet(Wallet::from_wire(account)));
+                    self.mark_wallet(cx);
                     // A push may list only changed coins; merge, keeping explicit zeros.
                     let mut coins = self.account.coins.take().unwrap_or_default();
                     for coin in coin_balances(account) {
@@ -2789,7 +2795,6 @@ impl BybitLinear {
             .iter()
             .filter(|r| self.trades_row(&r.category, &r.symbol))
             .collect();
-        let before = row_values(cx.store, &self.valued_at);
         for row in rows {
             // The legs a mode switch left behind: their mode and leverage are stale.
             if present(&row.position_status) == Some("Inactive") {
@@ -2841,20 +2846,25 @@ impl BybitLinear {
         }
         cx.store.set_hedged(self.any_hedged());
         self.account.position_version += 1;
-        self.rebase_wallet(cx.store, &before);
-        // A pinned wallet already moved with these rows; otherwise only the PnL follows.
+        // A wallet with its own PnL keeps its total; otherwise only the PnL follows.
         if let Some(wallet) = self.wallet
-            && self.wallet_reference.is_some()
+            && wallet.perp_upnl.is_some()
         {
-            let upnl = open_upnl(cx.store, &self.valued_at);
-            cx.store
-                .set_balance(wallet.balance(upnl, self.wallet_reference));
+            self.publish_balance(cx, wallet);
         } else if cx.store.loaded().balance {
             let balance = Balance {
                 upnl: open_upnl(cx.store, &self.valued_at),
                 ..cx.store.balance().clone()
             };
             cx.store.set_balance(balance);
+        }
+    }
+
+    fn own_wallet(&self, wallet: Wallet) -> Wallet {
+        if self.variant.is_hyro() || self.variant.is_spot() {
+            wallet.without_perp_upnl()
+        } else {
+            wallet
         }
     }
 
@@ -2870,29 +2880,44 @@ impl BybitLinear {
         }
     }
 
-    /// A wallet just arrived: pin the PnL it was read with, once positions are known.
-    fn anchor_wallet(&mut self, cx: &mut Cx<'_, Pending>) {
-        self.wallet_reference = (!self.variant.is_hyro() && cx.store.loaded().positions)
-            .then(|| open_upnl(cx.store, &self.valued_at));
-    }
-
-    /// A fill, close or new entry is not a mark move: keep `free` where the wallet
-    /// put it by moving the reference with the rows whose size or entry changed.
-    fn rebase_wallet(&mut self, store: &Store, before: &RowValues) {
-        let Some(reference) = &mut self.wallet_reference else {
+    /// A wallet just arrived: remember each open position's mark it was read at.
+    fn mark_wallet(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.wallet_arrived_at = cx.now;
+        self.wallet_marks.clear();
+        if self.variant.is_hyro() {
             return;
-        };
-        let after = row_values(store, &self.valued_at);
-        let value = |rows: &RowValues, id: &String| rows.get(id).map_or(0.0, |row| row.2);
-        for id in before
-            .keys()
-            .chain(after.keys().filter(|id| !before.contains_key(*id)))
-        {
-            let shape = |rows: &RowValues| rows.get(id).map(|row| (row.0, row.1));
-            if shape(before) != shape(&after) {
-                *reference += value(&after, id) - value(before, id);
+        }
+        for position in cx.store.positions() {
+            if let Some(mark) = latest_mark(cx.store, position, &self.valued_at) {
+                self.wallet_marks.insert(position.id.clone(), mark);
             }
         }
+    }
+
+    /// What marks have moved the open linear positions since the wallet arrived.
+    /// Fills are not marks: their own wallet push follows them within milliseconds.
+    fn wallet_moved(&self, store: &Store) -> f64 {
+        if self.variant.is_hyro() {
+            return 0.0;
+        }
+        store
+            .positions()
+            .iter()
+            .filter_map(|p| {
+                let now = latest_mark(store, p, &self.valued_at)?;
+                let then = self
+                    .wallet_marks
+                    .get(&p.id)
+                    .or_else(|| self.valued_at.get(&p.id).map(|(mark, _)| mark))?;
+                Some(direction(p) * (now - then) * p.contracts)
+            })
+            .sum()
+    }
+
+    fn publish_balance(&self, cx: &mut Cx<'_, Pending>, wallet: Wallet) {
+        let upnl = open_upnl(cx.store, &self.valued_at);
+        let moved = self.wallet_moved(cx.store);
+        cx.store.set_balance(wallet.balance(upnl, moved));
     }
 
     /// A mark move on an open position revalues the balance between wallet reads.
@@ -2905,9 +2930,7 @@ impl BybitLinear {
                 .iter()
                 .any(|position| position.contracts > 0.0 && position.symbol == symbol)
         {
-            let upnl = open_upnl(cx.store, &self.valued_at);
-            cx.store
-                .set_balance(wallet.balance(upnl, self.wallet_reference));
+            self.publish_balance(cx, wallet);
         }
     }
 
@@ -2919,16 +2942,7 @@ impl BybitLinear {
             }
         }
         if let Some(wallet) = self.wallet {
-            let upnl = open_upnl(cx.store, &self.valued_at);
-            // A wallet read before positions loaded is pinned once they have.
-            if self.wallet_reference.is_none()
-                && !self.variant.is_hyro()
-                && cx.store.loaded().positions
-            {
-                self.wallet_reference = Some(upnl);
-            }
-            cx.store
-                .set_balance(wallet.balance(upnl, self.wallet_reference));
+            self.publish_balance(cx, wallet);
         }
     }
 
@@ -3421,13 +3435,13 @@ impl BybitLinear {
                             .or(self.balance_info.take());
                         if self.variant.is_hyro() {
                             if let Some(snapshot) = &mut self.account.snapshot {
-                                snapshot.wallet = Some(wallet);
+                                snapshot.wallet = Some(wallet.without_perp_upnl());
                                 snapshot.coins = coins;
                             }
                             self.finish_hyro_snapshot(cx);
                         } else {
-                            self.account.wallet = Some(wallet);
-                            self.anchor_wallet(cx);
+                            self.account.wallet = Some(self.own_wallet(wallet));
+                            self.mark_wallet(cx);
                             self.account.coins = Some(coins);
                             self.commit_balance(cx);
                         }
@@ -3806,7 +3820,6 @@ impl BybitLinear {
         }
         let category = self.category;
         let spot = self.variant.is_spot();
-        let before = row_values(cx.store, &self.valued_at);
         cx.store.update_positions(|position| {
             if (spot || Category::for_symbol(&position.symbol) == category)
                 && !join.rejected.holds(&position.symbol)
@@ -3815,11 +3828,16 @@ impl BybitLinear {
                 position.contracts = 0.0;
             }
         });
+        // A wallet that landed while this read was out was read alongside it: its
+        // free figure saw these rows' marks, so they are its base.
+        let concurrent = self.wallet_arrived_at >= join.issued_at;
         for row in best {
             self.value_at(&row.position.id, row.mark, cx.now);
+            if concurrent && let Some(mark) = row.mark.filter(|_| !self.variant.is_hyro()) {
+                self.wallet_marks.insert(row.position.id.clone(), mark);
+            }
             cx.store.upsert_position(row.position);
         }
-        self.rebase_wallet(cx.store, &before);
         if self.category_enabled(Category::Option) {
             cx.store.set_position_greeks(greek_rows);
         }
@@ -4021,21 +4039,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_wallet_without_unified_aggregates_anchors_its_total_and_keeps_coin_free() {
+    fn a_wallet_without_unified_aggregates_keeps_coin_free_until_the_next_wallet() {
         // Classic (CONTRACT) wallets carry coin rows only; their free excludes PnL.
         let account: WalletAccount<'_> = serde_json::from_str(
             r#"{"accountType":"CONTRACT","coin":[{"coin":"USDT","equity":"1010","walletBalance":"1000","totalPositionIM":"95","totalOrderIM":"0","locked":"0","bonus":"0"}]}"#,
         )
         .unwrap();
         let wallet = Wallet::from_wire(&account);
-        let (read, moved) = (
-            wallet.balance(10.0, Some(10.0)),
-            wallet.balance(30.0, Some(10.0)),
-        );
-        assert_eq!(
-            (moved.total, moved.free, moved.used),
-            (read.total, read.free, read.used)
-        );
+        let (read, moved) = (wallet.balance(10.0, 0.0), wallet.balance(30.0, 20.0));
+        assert_eq!((moved.free, moved.used), (read.free, read.used));
         assert_eq!((read.free, moved.upnl), (905.0, 30.0));
     }
 

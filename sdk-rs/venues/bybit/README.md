@@ -97,15 +97,19 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
 Bybit's `wallet` and `position` topics push on fills, fees and transfers, never on
 mark moves. While a position is open (and for 30 s after), positions and the wallet
 are re-read over REST every 5 s tick; flat accounts keep the 60 s safety reconcile.
-Between reads, a linear position's unrealized PnL moves from the mark its row was
-valued at to a ticker mark observed strictly after that row; inverse, option and
-HyroTrader rows keep the venue's figure. Each wallet is pinned to the open PnL it
-was read with (once positions have loaded): `total` subtracts that, never a later
-figure, and unified `free` moves one for one with the PnL change since. A row whose
-size or entry changes (a fill or close) moves the pin with it, so realized PnL goes
-to `total` instead of reading as a market loss in `free`. Classic and coin-only
-`free` and `used` wait for the next wallet. A wallet push drops any wallet read
-still in flight, so an older read never overwrites it.
+
+- PnL: a linear position's unrealized PnL moves from the mark its row was valued
+  at to a ticker mark observed strictly after that row. Inverse, option and
+  HyroTrader rows keep the venue's figure.
+- `total` is the wallet's equity less its own `totalPerpUPL`, so no later read moves
+  it. Wallets without that field (classic), HyroTrader and Spot keep `equity − PnL`.
+- Unified `free` moves by what marks moved the open linear positions since the
+  wallet arrived (the latest mark less the one known then, times current size). A
+  positions read that was out when the wallet landed supplies those base marks.
+  Fills are not mark moves: their realized PnL arrives with their wallet push.
+  Classic and coin-only `free` and `used` wait for the next wallet.
+- A wallet push drops any wallet read still in flight, so an older read never
+  overwrites it.
 
 ## Amend acknowledgements (TEAL-226)
 

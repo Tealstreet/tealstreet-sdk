@@ -1952,3 +1952,33 @@ fn hyro_balance_keeps_the_venue_pnl_across_marks() {
     let balance = h.engine.store().balance();
     assert_eq!((balance.upnl, balance.total), (200.0, 900.0));
 }
+
+#[test]
+fn an_inverse_re_read_at_a_new_mark_leaves_the_wallet_total_alone() {
+    let mut h = startup(Variant::Inverse);
+    let wallet = WALLET.replace(r#""coin":[]"#, r#""totalPerpUPL":"100","coin":[]"#);
+    h.respond("/v5/order/realtime", 200, EMPTY);
+    h.respond("/v5/position/list", 200, INVERSE);
+    h.respond("/v5/account/wallet-balance", 200, &wallet);
+    assert_eq!(h.engine.store().balance().total, 1000.0);
+    // Same 1000 native contracts; only the mark (and so the display quantity) moved.
+    let public = h.socket("/v5/public/inverse").unwrap();
+    h.event(Event::WsOpened { socket: public });
+    h.message(
+        "/v5/public/inverse",
+        r#"{"topic":"tickers.BTCUSD","type":"snapshot","data":{"symbol":"BTCUSD","markPrice":"55000"}}"#,
+    );
+    assert_eq!(
+        h.engine.store().ticker("BTCUSD").map(|t| t.mark),
+        Some(55000.0)
+    );
+    h.advance(5_000.0);
+    while h.has_request("/v5/position/list") {
+        h.respond(
+            "/v5/position/list",
+            200,
+            &INVERSE.replace(r#""markPrice":"50000""#, r#""markPrice":"55000""#),
+        );
+    }
+    assert_eq!(h.engine.store().balance().total, 1000.0);
+}

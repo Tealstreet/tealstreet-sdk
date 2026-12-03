@@ -360,8 +360,10 @@ pub struct BybitLinear {
     /// Each position's mark and engine time when its unrealized PnL was read
     /// (`account::open_upnl`).
     valued_at: HashMap<String, (f64, f64)>,
-    /// The open positions' PnL the current wallet was read with (`account::Wallet::balance`).
-    wallet_reference: Option<f64>,
+    /// Each open position's mark when the current wallet arrived (`account::wallet_moved`).
+    wallet_marks: HashMap<String, f64>,
+    /// When the current wallet arrived, to tell a positions read sent alongside it.
+    wallet_arrived_at: f64,
     orders_loaded: HashSet<Category>,
     positions_loaded: HashSet<Category>,
     variant: Variant,
@@ -628,7 +630,8 @@ impl BybitLinear {
             order_caps: HashMap::new(),
             wallet: None,
             valued_at: HashMap::new(),
-            wallet_reference: None,
+            wallet_marks: HashMap::new(),
+            wallet_arrived_at: f64::NEG_INFINITY,
             orders_loaded: HashSet::new(),
             positions_loaded: HashSet::new(),
             variant: options.variant,
