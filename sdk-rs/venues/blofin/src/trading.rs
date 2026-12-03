@@ -1481,15 +1481,13 @@ impl Blofin {
             })
             .transpose()?;
         let contract = m.contract_size.unwrap_or(1.0);
+        let filled = order
+            .extra
+            .as_ref()
+            .and_then(|e| e.filled_in_placement_units)
+            .unwrap_or(order.filled / contract);
         let size = amount
-            .map(|total| {
-                let filled = order
-                    .extra
-                    .as_ref()
-                    .and_then(|e| e.filled_in_placement_units)
-                    .unwrap_or(order.filled / contract);
-                num::left_of_total(total, filled)
-            })
+            .map(|total| num::left_of_total(total, filled))
             .transpose()?;
         let leg = matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit);
         let sl = order.kind == OrderType::StopLoss;
@@ -1678,6 +1676,8 @@ impl Blofin {
                 });
             if let Some(total) = resize {
                 positive(total, "amend size")?;
+                // The rounded total, not the request, must still leave a remainder.
+                num::left_of_total(total, filled)?;
                 body.new_size = Some(num::format(total));
                 fields.push(("size", total));
             }

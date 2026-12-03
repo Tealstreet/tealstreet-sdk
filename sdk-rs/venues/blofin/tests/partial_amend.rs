@@ -1,7 +1,7 @@
 //! A partly filled order's resize and price move are both edited in place; a
 //! resize sends the new total, fills included.
 mod support;
-use safe_cex_engine::{Command, Event};
+use safe_cex_engine::{Command, Event, Outcome};
 use support::*;
 
 /// The native edit a resize sends: amend-order's `newSize` is the new total,
@@ -66,4 +66,26 @@ const LIVE: &str = r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","
 #[test]
 fn a_fill_seen_after_placement_still_sends_the_new_total() {
     assert_eq!(resize_body(&[LIVE, PARTIAL], Some(7.0))["newSize"], "7");
+}
+
+#[test]
+fn a_total_that_rounds_down_to_the_fill_is_refused_before_sending() {
+    // 2.04 clears the 2 filled, but the 0.1 lot step sends 2: no remainder.
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(PARTIAL);
+    h.requests.clear();
+    h.handle(
+        1.0,
+        Event::Command(Command::AmendOrder {
+            command: 7,
+            id: "12".into(),
+            price: Some(61000.0),
+            amount: Some(2.04),
+        }),
+    );
+    h.collect();
+    assert!(h.requests.is_empty(), "{:?}", h.requests);
+    assert_eq!(h.failures.last().unwrap().outcome, Some(Outcome::NotSent));
 }
