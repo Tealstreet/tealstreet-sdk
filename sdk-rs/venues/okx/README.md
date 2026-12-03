@@ -225,6 +225,14 @@ engine whose source arrived without orders cancels nothing until they arrive.
 `CancelOrdersWithSymbols` stays unplanned and refused (#3850). Pins:
 `tests/trading/lost_row_cancel.rs`.
 
+After capacity eviction of any lost or pending row, the engine remembers for one
+day that a missing copy may have been evicted (TEAL-307). During that window a
+lost TP/SL leg with no live sibling for safe leg deletion is refused NotSent,
+unless both sibling IDs are explicitly being cancelled and remain routable.
+This also conservatively refuses a standalone lost TP/SL after cache pressure:
+absence no longer proves that `cancel-algos` cannot take a hidden sibling.
+Ordinary cancels and leg deletion with a live sibling are unchanged.
+
 ## Entry-cancel TP/SL cascade (TEAL-19)
 
 OKX keeps attached TP/SL as standalone `order-algo` writes, so cancelling only
@@ -373,8 +381,19 @@ next one is owed after it. The census and the private order frames move the rows
 under the existing census ordering. A frame-fed engine reads nothing: its data
 source reports the edit in its frames.
 
-Trailing edits (cancel and re-place) and leg joins or deletions through
-`amend-algos` are cancel and placement jobs, not edits, and ask for no census.
+Trailing edits (cancel and re-place) are cancel and placement jobs, not edits,
+and ask for no census.
+
+A leg join (placement) or leg deletion (cancel) through `amend-algos` is a
+placement or cancel job, but its ack is the same accepted-only ack (TEAL-231).
+It answers the command and moves no row: the deleted leg stays and the joined leg
+is absent until a frame or census shows them. An accepted ack asks for the same
+250 ms census and 2 s confirming census, sharing a burst's timers with edits. A
+`51xxx` refusal asks for none, and an unclear answer is Unknown and never resent.
+A lagging census can still briefly put back a leg a newer frame removed, within
+the same 2 s residual as edits. The `okx-legs` private tape replays both paths
+with a silent private socket, Rust only, since the TS reference had neither
+(`private-tape-okx.mjs --legs-only`).
 
 ## Reserved order margin (TEAL-271)
 

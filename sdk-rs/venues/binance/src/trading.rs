@@ -123,6 +123,8 @@ enum Call {
     },
     /// Spot's PERCENT_PRICE reference, read unsigned before an amend's cancel.
     BandReference(BandCheck),
+    /// The live best bid and ask, read unsigned before a post-only modify.
+    BookQuote(QuoteCheck),
     /// USD-M/COIN-M `PUT order`: a refusal leaves the original order resting.
     Modify {
         target: CancelTarget,
@@ -287,7 +289,7 @@ impl PlacementReport {
 fn reporting_count(call: &Call) -> usize {
     match call {
         Call::PlaceBatch { expected } => *expected,
-        Call::VerifyPmAlgo { .. } | Call::BandReference(_) => 0,
+        Call::VerifyPmAlgo { .. } | Call::BandReference(_) | Call::BookQuote(_) => 0,
         _ => 1,
     }
 }
@@ -456,6 +458,14 @@ pub(crate) struct BandCheck {
     tick: f64,
     band: PriceBand,
     source: BandSource,
+}
+
+/// A post-only modify's new price, held against the live book before it is sent.
+#[derive(Clone)]
+pub(crate) struct QuoteCheck {
+    symbol: String,
+    side: OrderSide,
+    price: f64,
 }
 
 /// Which Spot price the band follows: its reference price, or, when that is absent,
@@ -1096,6 +1106,10 @@ impl BinanceFutures {
                 self.send_band_reference(cx, command, &root, check);
                 continue;
             }
+            if let Call::BookQuote(check) = planned.call {
+                self.send_book_quote(cx, command, &root, check);
+                continue;
+            }
             let verifying_pm_cancel = matches!(planned.call, Call::VerifyPmAlgo { .. });
             if verifying_pm_cancel && root.deadline() <= cx.now + 20_000.0 {
                 let _ = cx.inherit_http_uncertainty(&root);
@@ -1366,6 +1380,9 @@ impl BinanceFutures {
         }
         if let Call::BandReference(check) = &request.call {
             return self.band_readback(cx, request.command, check.clone(), response);
+        }
+        if let Call::BookQuote(check) = &request.call {
+            return self.quote_readback(cx, request.command, check.clone(), response);
         }
         let Request {
             command,
@@ -1670,8 +1687,8 @@ impl BinanceFutures {
                 cx.hold_setting(SettingKey::Hedged);
                 None
             }
-            (Call::Modify { target, .. }, Ok(body)) => {
-                match self.apply_modify_answer(cx, &target, body) {
+            (Call::Modify { target, post_only }, Ok(body)) => {
+                match self.apply_modify_answer(cx, &target, post_only, body) {
                     Some(Ok(())) => {
                         modified = Some(target.id);
                         None
@@ -1700,15 +1717,12 @@ impl BinanceFutures {
             ) if !unproven => {
                 ended = Some(VenueError {
                     presents: true,
-                    ..VenueError::new(format!(
-                        "Your {} post-only order was cancelled: its new price would have filled immediately",
-                        target.symbol
-                    ))
+                    ..VenueError::new(post_only_cancelled_text(&target.symbol))
                 });
                 self.schedule_orders_refresh(cx);
                 None
             }
-            (Call::VerifyPmAlgo { .. } | Call::BandReference(_), _) => {
+            (Call::VerifyPmAlgo { .. } | Call::BandReference(_) | Call::BookQuote(_), _) => {
                 unreachable!("read handled before write facts")
             }
             (_, Err(error)) => Some(error),
@@ -1959,6 +1973,38 @@ impl BinanceFutures {
             BandSource::Last => "/api/v3/ticker/price",
         };
         let url = format!("{}{path}?symbol={}", self.urls.rest, check.symbol);
+        if !self.send_public_read(cx, command, root, url, Call::BandReference(check.clone())) {
+            self.band_readback(cx, command, check, Err("not sent"));
+        }
+    }
+
+    /// A post-only modify's live quote: `!bookTicker` is sampled every 5s, too old to
+    /// say whether the new price would execute.
+    fn send_book_quote(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        root: &Context,
+        check: QuoteCheck,
+    ) {
+        let url = format!(
+            "{}{}?symbol={}",
+            self.urls.rest, self.paths.book_tickers, check.symbol
+        );
+        if !self.send_public_read(cx, command, root, url, Call::BookQuote(check.clone())) {
+            self.quote_readback(cx, command, check, Err("not sent"));
+        }
+    }
+
+    /// An unsigned public read under a command's root; false when it was not sent.
+    fn send_public_read(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        root: &Context,
+        url: String,
+        call: Call,
+    ) -> bool {
         let context = cx.http_leg_context(
             root,
             Policy {
@@ -1973,7 +2019,7 @@ impl BinanceFutures {
             Pending::Trade(Request {
                 command,
                 context,
-                call: Call::BandReference(check.clone()),
+                call: call.clone(),
                 resend: Resend {
                     method: Method::Get,
                     url: url.clone(),
@@ -1993,8 +2039,72 @@ impl BinanceFutures {
             )
             .map_err(|(_, error)| error)
         });
-        if sent.is_err() {
-            self.band_readback(cx, command, check, Err("not sent"));
+        sent.is_ok()
+    }
+
+    /// Refuse a post-only modify whose new price would execute, or whose quote is
+    /// unreadable: Binance cancels such an order instead of moving it.
+    fn quote_readback(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        check: QuoteCheck,
+        response: Result<Response<'_>, &str>,
+    ) {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Quote<'a> {
+            #[serde(borrow)]
+            symbol: Cow<'a, str>,
+            #[serde(borrow)]
+            bid_price: Cow<'a, str>,
+            #[serde(borrow)]
+            ask_price: Cow<'a, str>,
+        }
+        let positive = |text: &str| Some(num::parse(text)).filter(|v| v.is_finite() && *v > 0.0);
+        // USD-M answers one object for a symbol; COIN-M a one-row array.
+        let quote = match response {
+            Ok(r) if (200..300).contains(&r.status) && venue_error(&r).is_none() => {
+                let row = if self.is_inverse() {
+                    serde_json::from_str::<Vec<Quote>>(r.body)
+                        .ok()
+                        .filter(|rows| rows.len() == 1)
+                        .and_then(|rows| rows.into_iter().next())
+                } else {
+                    serde_json::from_str::<Quote>(r.body).ok()
+                };
+                row.filter(|q| q.symbol == check.symbol)
+                    .and_then(|q| Some((positive(&q.bid_price)?, positive(&q.ask_price)?)))
+            }
+            _ => None,
+        };
+        let Some(job) = self.trading.jobs.get_mut(&command) else {
+            return;
+        };
+        let unchanged = format!("Your {} order was not changed", check.symbol);
+        let refusal = match quote {
+            None => Some(format!(
+                "{unchanged}: Binance's best bid and ask could not be read, so its post-only price could not be checked before the change. Try again shortly"
+            )),
+            Some((_, ask)) if check.side == OrderSide::Buy && check.price >= ask => Some(format!(
+                "{unchanged}: as post-only, a buy at {} would fill against the best ask {} right now, and Binance would cancel it",
+                number(check.price),
+                number(ask)
+            )),
+            Some((bid, _)) if check.side == OrderSide::Sell && check.price <= bid => Some(format!(
+                "{unchanged}: as post-only, a sell at {} would fill against the best bid {} right now, and Binance would cancel it",
+                number(check.price),
+                number(bid)
+            )),
+            Some(_) => None,
+        };
+        if let Some(message) = refusal {
+            job.stop = true;
+            job.planning_error = Some(not_sent(message));
+        }
+        job.outstanding = job.outstanding.saturating_sub(1);
+        if job.outstanding == 0 {
+            self.advance(cx, command);
         }
     }
 
@@ -2240,6 +2350,7 @@ impl BinanceFutures {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         target: &CancelTarget,
+        post_only: bool,
         body: &str,
     ) -> Option<Result<(), VenueError>> {
         #[derive(Deserialize)]
@@ -2288,12 +2399,15 @@ impl BinanceFutures {
         if let Some(ended) = ended {
             self.apply_cancel_ack(cx, target, &ack);
             self.fence_order_snapshots(cx);
+            // The book moved after the quote read: Binance cancels a GTX order that would execute.
+            let message = if post_only && ack.status == "CANCELED" {
+                post_only_cancelled_text(&target.symbol)
+            } else {
+                format!("Your {} order {ended} instead of moving", target.symbol)
+            };
             return Some(Err(VenueError {
                 presents: true,
-                ..VenueError::new(format!(
-                    "Your {} order {ended} instead of moving",
-                    target.symbol
-                ))
+                ..VenueError::new(message)
             }));
         }
         let price = price?;
@@ -3337,11 +3451,29 @@ impl BinanceFutures {
         if order.reduce_only && !self.is_inverse() && !cx.store.hedged() {
             query = query.str("reduceOnly", "true");
         }
-        let call = Call::Modify {
-            target,
-            post_only: order.time_in_force == Some(TimeInForce::PostOnly),
-        };
-        let mut job = single(Method::Put, self.paths.order, query, call);
+        let post_only = order.time_in_force == Some(TimeInForce::PostOnly);
+        let mut job = single(
+            Method::Put,
+            self.paths.order,
+            query,
+            Call::Modify { target, post_only },
+        );
+        // Binance cancels a GTX order whose modified price would execute, so the
+        // modify waits for a live quote that shows it would rest.
+        if post_only {
+            job.steps.push_front(vec![Planned {
+                receipts: Vec::new(),
+                method: Method::Get,
+                path: "",
+                query: Query::new(),
+                call: Call::BookQuote(QuoteCheck {
+                    symbol: order.symbol.clone(),
+                    side: order.side,
+                    price,
+                }),
+                roles: Vec::new(),
+            }]);
+        }
         job.modifying = Some(order.id.clone());
         Ok(job)
     }
@@ -3909,6 +4041,13 @@ fn item_unknown(code: i64) -> bool {
 #[test]
 fn binance_code_table_satisfies_the_engine_invariants() {
     safe_cex_engine::classify::assert_table(&BINANCE);
+}
+
+/// Binance cancelled a post-only order whose modified price would have executed.
+fn post_only_cancelled_text(symbol: &str) -> String {
+    format!(
+        "Your {symbol} post-only order was cancelled: its new price would have filled immediately"
+    )
 }
 
 /// Refused before any request was sent.

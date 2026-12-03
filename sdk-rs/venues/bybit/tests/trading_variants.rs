@@ -4386,7 +4386,12 @@ fn a_rowless_id_another_caller_names_is_refused_unsent() {
         cancel_named(&mut h, 131, "stranger", "BTCUSDT", false);
         assert!(!h.has_request("/v5/order/cancel"), "{variant:?}");
         let refusal = h.result(131).unwrap().as_ref().unwrap_err();
-        assert!(refusal.contains("Order stranger not found"), "{refusal}");
+        let wording = if h.engine.store().loaded().orders {
+            "Order stranger isn’t among your open orders"
+        } else {
+            "Open orders are still loading, so order stranger wasn’t cancelled"
+        };
+        assert!(refusal.contains(wording), "{refusal}");
         assert_eq!(
             outcome(&h, 131),
             Some(safe_cex_engine::Outcome::NotSent),

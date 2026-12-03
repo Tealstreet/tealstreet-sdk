@@ -1017,6 +1017,7 @@ pub fn map_position(
     let mut marked_on_arrival = false;
     // USDC contracts report PnL settled differently; TS values them at mark.
     if !option
+        && valued_at.is_some()
         && !p.symbol.ends_with("USDT")
         && store.market(&p.symbol).is_some_and(|m| m.quote == "USDC")
         && let Some(ticker) = store.ticker(&p.symbol)
@@ -1227,16 +1228,15 @@ fn latest_mark(
     {
         return None;
     }
-    let row = valued_at.get(&p.id).copied();
+    let &(anchor, at) = valued_at.get(&p.id)?;
     let ticker = store
         .ticker(&p.symbol)
         .map(|ticker| ticker.mark)
         .filter(|mark| mark.is_finite() && *mark > 0.0)
         .zip(store.reference_seen_at(&p.symbol, StopTriggerType::MarkPrice));
-    match (row, ticker) {
-        (Some((_, at)), Some((mark, seen))) if seen > at => Some(mark),
-        (Some((mark, _)), _) => Some(mark),
-        (None, ticker) => ticker.map(|(mark, _)| mark),
+    match ticker {
+        Some((mark, seen)) if seen > at => Some(mark),
+        _ => Some(anchor),
     }
 }
 
@@ -2834,6 +2834,7 @@ impl BybitLinear {
             if position.contracts > 0.0 {
                 self.account.last_open_position_at = cx.now;
             }
+            self.resize_wallet_mark(cx.store, &position, mapped.mark);
             self.value_at(&position.id, mapped.mark, cx.now);
             cx.store.upsert_position(position);
             if self.category == Category::Option {
@@ -2858,6 +2859,33 @@ impl BybitLinear {
                 ..cx.store.balance().clone()
             };
             cx.store.set_balance(balance);
+        }
+    }
+
+    /// New contracts start at their row's mark; a reduction retains only the
+    /// remaining contracts' share. Neither carries realized PnL ahead of its wallet.
+    fn resize_wallet_mark(&mut self, store: &Store, position: &Position, mark: Option<f64>) {
+        let mark = mark.filter(|_| {
+            self.wallet_values.is_some()
+                && !self.variant.is_hyro()
+                && position.contracts > 0.0
+                && !is_inverse_symbol(&position.symbol)
+                && Category::for_symbol(&position.symbol) != Category::Option
+        });
+        let Some(mark) = mark else {
+            self.wallet_marks.remove(&position.id);
+            return;
+        };
+        let base = self.wallet_marks.entry(position.id.clone()).or_insert(mark);
+        match store
+            .position(&position.id)
+            .filter(|old| old.contracts > 0.0 && old.side == position.side)
+        {
+            Some(old) if position.contracts > old.contracts => {
+                *base = mark - (mark - *base) * old.contracts / position.contracts;
+            }
+            None => *base = mark,
+            _ => {}
         }
     }
 
@@ -2955,7 +2983,7 @@ impl BybitLinear {
     }
 
     /// What marks have moved the open linear positions since the wallet arrived.
-    /// Fills are not marks: their own wallet push follows them within milliseconds.
+    /// Size increases have already rebased their new contracts at the row's mark.
     fn wallet_moved(&self, store: &Store) -> f64 {
         if self.variant.is_hyro() {
             return 0.0;
@@ -3883,6 +3911,9 @@ impl BybitLinear {
         }
         let category = self.category;
         let spot = self.variant.is_spot();
+        for row in &best {
+            self.resize_wallet_mark(cx.store, &row.position, row.mark);
+        }
         cx.store.update_positions(|position| {
             if (spot || Category::for_symbol(&position.symbol) == category)
                 && !join.rejected.holds(&position.symbol)

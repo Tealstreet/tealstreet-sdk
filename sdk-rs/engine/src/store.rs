@@ -77,6 +77,12 @@ pub struct Store {
     /// Open rows a snapshot dropped and nothing has shown since, oldest first, with
     /// when: the order may still rest, so a cancel by its id can still name its symbol.
     lost_orders: VecDeque<(f64, Order)>,
+    /// Rows cleared by reset, pending an authoritative ORDERS section. Separate
+    /// from confirmed losses so an unreadable snapshot cannot evict their copies.
+    reset_orders: VecDeque<(f64, Order)>,
+    /// A missing copy may have been a native algo's sibling. Keep that uncertainty
+    /// through the copy retention window, without retaining unbounded evicted IDs.
+    lost_order_evicted_at: Option<f64>,
     visible_cancel_orders: HashMap<crate::CommandId, Order>,
     /// Selective read fence: only `invalidate_order_snapshots` advances it.
     order_snapshot_epoch: Epoch,
@@ -696,15 +702,17 @@ impl Store {
         self.orders.iter().find(|order| order.id == id)
     }
 
-    /// A dropped open row, for a day and among the latest 64, or an active UI cancel's
-    /// pinned row. A later native row or explicit removal supersedes either copy.
+    /// Last open row: the latest 64 confirmed losses or pending reset candidates for at
+    /// most a day, else an active UI cancel's pinned row. A later native row or explicit
+    /// removal supersedes any copy.
     pub fn lost_order(&self, id: &str) -> Option<&Order> {
         if self.order(id).is_some() {
             return None;
         }
-        self.lost_orders
+        self.reset_orders
             .iter()
             .rev()
+            .chain(self.lost_orders.iter().rev())
             .find(|(at, order)| order.id == id && self.clock - at < LOST_ORDER_KEPT_MS)
             .map(|(_, order)| order)
             .or_else(|| {
@@ -753,10 +761,31 @@ impl Store {
         self.visible_cancel_orders.remove(&command);
     }
 
+    /// Capacity eviction makes absence of a lost copy inconclusive for a day.
+    pub fn lost_order_copies_evicted(&self) -> bool {
+        self.lost_order_evicted_at
+            .is_some_and(|at| self.clock - at < LOST_ORDER_KEPT_MS)
+    }
+
+    /// Every native kept copy [`Store::lost_order`] still answers, e.g. to find the
+    /// dropped legs a native parent cancel also ends. UI cancel pins are not native
+    /// evidence, so no parent cancel claims them; their own command settles them.
+    pub fn lost_orders(&self) -> impl Iterator<Item = &Order> {
+        self.lost_orders
+            .iter()
+            .chain(self.reset_orders.iter())
+            .filter(|(at, order)| {
+                self.clock - at < LOST_ORDER_KEPT_MS && self.order(&order.id).is_none()
+            })
+            .map(|(_, order)| order)
+    }
+
     /// A venue reported these orders finished: their kept copies, if any, end.
     pub fn forget_lost_orders(&mut self, ids: &[&str]) {
         self.visible_cancel_orders
             .retain(|_, order| !ids.contains(&order.id.as_str()));
+        self.reset_orders
+            .retain(|(_, order)| !ids.contains(&order.id.as_str()));
         if !self.lost_orders.is_empty() {
             self.lost_orders
                 .retain(|(_, order)| !ids.contains(&order.id.as_str()));
@@ -764,21 +793,24 @@ impl Store {
     }
 
     /// Remembers the open rows of `before` the list no longer has.
-    fn note_lost(&mut self, before: Vec<Order>) {
+    fn note_lost(&mut self, before: impl Iterator<Item = (f64, Order)>) {
         let clock = self.clock;
         let orders = &self.orders;
         let listed = |id: &str| orders.iter().any(|order| order.id == id);
         self.lost_orders
             .retain(|(at, order)| clock - at < LOST_ORDER_KEPT_MS && !listed(&order.id));
-        for order in before {
+        self.reset_orders
+            .retain(|(at, order)| clock - at < LOST_ORDER_KEPT_MS && !listed(&order.id));
+        for (at, order) in before {
             // Any row of it is newer evidence than a copy kept earlier.
             self.lost_orders.retain(|(_, kept)| kept.id != order.id);
             let open = !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled);
-            if open && !listed(&order.id) {
+            if open && !listed(&order.id) && clock - at < LOST_ORDER_KEPT_MS {
                 if self.lost_orders.len() == LOST_ORDERS_KEPT {
                     self.lost_orders.pop_front();
+                    self.lost_order_evicted_at = Some(clock);
                 }
-                self.lost_orders.push_back((clock, order));
+                self.lost_orders.push_back((at, order));
             }
         }
     }
@@ -957,7 +989,8 @@ impl Store {
         if next != self.orders {
             self.orders_revision = self.orders_revision.saturating_add(1);
             let before = std::mem::replace(&mut self.orders, next);
-            self.note_lost(before);
+            let clock = self.clock;
+            self.note_lost(before.into_iter().map(|order| (clock, order)));
             self.changes.orders = true;
         } else if self.read_covers.any() {
             // The cover moved: send it, beside the unchanged rows.
@@ -979,7 +1012,26 @@ impl Store {
     /// so they start empty and unloaded (markets and tickers stay).
     pub fn reset_account(&mut self) {
         let before = std::mem::take(&mut self.orders);
-        self.note_lost(before);
+        // Failed snapshots may leave candidates from an earlier reset. Bound
+        // their combined list by the larger batch, never by the number of resets.
+        let limit = self.reset_orders.len().max(before.len());
+        let clock = self.clock;
+        let replaced: HashSet<_> = before.iter().map(|order| order.id.as_str()).collect();
+        self.reset_orders.retain(|(at, order)| {
+            clock - at < LOST_ORDER_KEPT_MS && !replaced.contains(order.id.as_str())
+        });
+        self.lost_orders.retain(|(at, order)| {
+            clock - at < LOST_ORDER_KEPT_MS && !replaced.contains(order.id.as_str())
+        });
+        for order in before {
+            if !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                if self.reset_orders.len() == limit {
+                    self.reset_orders.pop_front();
+                    self.lost_order_evicted_at = Some(clock);
+                }
+                self.reset_orders.push_back((clock, order));
+            }
+        }
         self.orders_revision = self.orders_revision.saturating_add(1);
         self.read_covers.reset();
         self.positions.clear();
@@ -1003,7 +1055,13 @@ impl Store {
         self.orders_revision = self.orders_revision.saturating_add(1);
         self.read_covers.mutated_all();
         let before = std::mem::replace(&mut self.orders, orders);
-        self.note_lost(before);
+        let pending = std::mem::take(&mut self.reset_orders);
+        let clock = self.clock;
+        self.note_lost(
+            pending
+                .into_iter()
+                .chain(before.into_iter().map(|order| (clock, order))),
+        );
         self.changes.orders = true;
         self.set_loaded(|loaded| loaded.orders = true);
     }
@@ -1037,12 +1095,13 @@ impl Store {
             // the engine's own Canceling mark, kept for a retry, and a partial fill, whose
             // remainder still rests and stays cancellable with its new size. A size-0
             // whole-position stop stays open unfilled (an Unknown or refused cancel's restore).
-            if let Some(kept) = self
-                .lost_orders
-                .iter()
-                .position(|(_, order)| order.id == id)
+            if let Some((_, kept)) = self
+                .reset_orders
+                .iter_mut()
+                .chain(self.lost_orders.iter_mut())
+                .find(|(_, order)| order.id == id)
             {
-                let mut marked = self.lost_orders[kept].1.clone();
+                let mut marked = kept.clone();
                 update(&mut marked);
                 let unfilled_position_stop = marked.amount == 0.0 && marked.filled == 0.0;
                 match marked.status {
@@ -1050,10 +1109,10 @@ impl Store {
                     OrderStatus::Open
                         if marked.filled < marked.amount || unfilled_position_stop =>
                     {
-                        self.lost_orders[kept].1 = marked;
+                        *kept = marked;
                     }
                     _ => {
-                        self.lost_orders.remove(kept);
+                        self.forget_lost_orders(&[id]);
                     }
                 }
             }
@@ -2223,6 +2282,163 @@ mod tests {
     }
 
     #[test]
+    fn lost_order_iteration_covers_pending_copies_and_respects_lifetime_and_cleanup() {
+        let mut store = Store::default();
+        store.set_orders(vec![snapshot_order("confirmed")]);
+        store.set_orders(vec![snapshot_order("pending"), snapshot_order("visible")]);
+        store.set_clock(10.);
+        store.reset_account();
+        let ids = |store: &Store| {
+            let mut ids: Vec<_> = store.lost_orders().map(|order| order.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(&store), ["confirmed", "pending", "visible"]);
+        store.upsert_order(snapshot_order("visible"));
+        assert_eq!(ids(&store), ["confirmed", "pending"]);
+        store.set_clock(LOST_ORDER_KEPT_MS);
+        assert_eq!(ids(&store), ["pending"]);
+        assert!(store.lost_order("confirmed").is_none());
+        assert!(store.lost_order("pending").is_some());
+        store.forget_lost_orders(&["pending"]);
+        assert!(ids(&store).is_empty());
+        assert!(store.lost_order("pending").is_none());
+        assert!(store.order("visible").is_some());
+    }
+
+    #[test]
+    fn visible_cancel_pins_adopt_reset_copies_without_counting_as_native_evidence() {
+        let mut store = Store::default();
+        store.set_orders(vec![snapshot_order("reset")]);
+        store.reset_account();
+        let mut ui = snapshot_order("reset");
+        ui.price = 99.;
+        assert!(store.keep_visible_cancel_order(1, &ui));
+        assert_eq!(store.lost_order("reset").unwrap().price, 10.);
+        assert!(store.keep_visible_cancel_order(2, &snapshot_order("ui-only")));
+        assert!(store.lost_order("ui-only").is_some());
+        let mut native: Vec<_> = store.lost_orders().map(|o| o.id.as_str()).collect();
+        native.sort();
+        assert_eq!(native, ["reset"]);
+
+        store.forget_lost_orders(&["reset", "ui-only"]);
+        assert!(store.lost_order("reset").is_none());
+        assert!(store.lost_order("ui-only").is_none());
+        assert!(store.visible_cancel_orders.is_empty());
+    }
+
+    #[test]
+    fn capacity_eviction_leaves_bounded_evidence_for_a_day() {
+        for pending in [false, true] {
+            let mut store = Store::default();
+            store.set_orders(vec![snapshot_order("first")]);
+            store.reset_account();
+            assert!(!store.lost_order_copies_evicted());
+            store.set_clock(100.);
+            if pending {
+                store.upsert_order(snapshot_order("second"));
+                store.reset_account();
+            } else {
+                store.set_orders(vec![]);
+                store.set_orders(
+                    (0..LOST_ORDERS_KEPT)
+                        .map(|i| snapshot_order(&i.to_string()))
+                        .collect(),
+                );
+                store.set_orders(vec![]);
+            }
+            assert!(store.lost_order("first").is_none());
+            assert!(store.lost_order_copies_evicted());
+            store.set_clock(100. + LOST_ORDER_KEPT_MS - 1.);
+            assert!(store.lost_order_copies_evicted());
+            store.set_clock(100. + LOST_ORDER_KEPT_MS);
+            assert!(!store.lost_order_copies_evicted());
+        }
+    }
+
+    #[test]
+    fn account_reset_keeps_candidates_separate_until_orders_are_read() {
+        let mut store = Store::default();
+        store.set_orders(
+            (0..LOST_ORDERS_KEPT)
+                .map(|i| snapshot_order(&format!("lost-{i}")))
+                .collect(),
+        );
+        let open: Vec<_> = (0..=LOST_ORDERS_KEPT)
+            .map(|i| snapshot_order(&format!("open-{i}")))
+            .collect();
+        store.set_orders(open.clone());
+        store.reset_account();
+        assert_eq!(store.lost_orders.len(), LOST_ORDERS_KEPT);
+        assert_eq!(store.reset_orders.len(), open.len());
+        for i in 0..LOST_ORDERS_KEPT {
+            assert!(store.lost_order(&format!("lost-{i}")).is_some());
+        }
+        store.set_orders(open);
+        assert_eq!(store.lost_orders.len(), LOST_ORDERS_KEPT);
+        assert!(store.reset_orders.is_empty());
+        for i in 0..LOST_ORDERS_KEPT {
+            assert!(store.lost_order(&format!("lost-{i}")).is_some());
+        }
+
+        // Truly omitted rows still obey the ordinary oldest-first bound.
+        store.reset_account();
+        store.set_orders(vec![]);
+        assert_eq!(store.lost_orders.len(), LOST_ORDERS_KEPT);
+        assert!(store.lost_order("lost-63").is_none());
+        assert!(store.lost_order("open-0").is_none());
+        assert!(store.lost_order("open-1").is_some());
+        assert!(store.lost_order("open-64").is_some());
+    }
+
+    #[test]
+    fn reset_candidates_follow_partial_fills_and_terminal_evidence() {
+        let mut store = Store::default();
+        store.set_orders(vec![
+            snapshot_order("partial"),
+            snapshot_order("relisted"),
+            snapshot_order("removed"),
+        ]);
+        store.reset_account();
+        assert!(!store.update_order("partial", |order| {
+            order.filled = 1.;
+            order.remaining = 1.;
+        }));
+        assert_eq!(store.lost_order("partial").unwrap().remaining, 1.);
+        store.set_order_status("partial", OrderStatus::Canceling);
+        assert!(store.lost_order("partial").is_some());
+        store.set_order_status("partial", OrderStatus::Closed);
+        assert!(store.lost_order("partial").is_none());
+        store.upsert_order(snapshot_order("relisted"));
+        assert!(store.lost_order("relisted").is_none());
+        store.remove_orders(&["removed"]);
+        assert!(store.reset_orders.is_empty());
+        store.set_orders(vec![]);
+        assert!(store.lost_order("partial").is_none());
+        assert!(store.lost_order("removed").is_none());
+    }
+
+    #[test]
+    fn repeated_resets_bound_candidates_without_refreshing_their_expiry() {
+        let mut store = Store::default();
+        store.set_orders(vec![snapshot_order("confirmed")]);
+        store.set_orders(vec![]);
+        for i in 0..100 {
+            store.upsert_order(snapshot_order(&format!("pending-{i}")));
+            store.reset_account();
+            assert_eq!(store.reset_orders.len(), 1);
+            assert!(store.lost_order("confirmed").is_some());
+        }
+        store.set_clock(LOST_ORDER_KEPT_MS - 1.);
+        store.reset_account();
+        store.set_orders(vec![]);
+        assert!(store.lost_order("pending-99").is_some());
+        store.set_clock(LOST_ORDER_KEPT_MS);
+        assert!(store.lost_order("pending-99").is_none());
+        assert!(store.lost_order("confirmed").is_none());
+    }
+
+    #[test]
     fn a_snapshot_dropping_an_open_row_keeps_it_as_lost_for_a_bounded_day() {
         let mut store = Store::default();
         let mut done = snapshot_order("done");
@@ -2422,6 +2638,39 @@ mod tests {
                 .map(|(kind, _)| kind)
                 .filter(|kind| *kind != section::STRINGS)
                 .collect()
+        }
+
+        #[test]
+        fn a_scoped_read_does_not_promote_unrelated_reset_candidates() {
+            let mut store = Store::default();
+            store.set_orders(vec![row("confirmed", "BTC")]);
+            store.set_orders(
+                (0..64)
+                    .map(|i| row(&format!("pending-{i}"), "BTC"))
+                    .collect(),
+            );
+            store.reset_account();
+            let read = release(&store, 1.);
+            assert_eq!(
+                store.commit_orders_read(
+                    read,
+                    OrderReadScope::Symbols(&["ETH"]),
+                    |_| false,
+                    vec![row("new", "ETH")],
+                    &[]
+                ),
+                Some(vec![])
+            );
+            assert!(store.lost_order("confirmed").is_some());
+            assert_eq!(store.lost_orders.len(), 1);
+            assert_eq!(store.reset_orders.len(), 64);
+            store.set_orders(
+                (0..64)
+                    .map(|i| row(&format!("pending-{i}"), "BTC"))
+                    .collect(),
+            );
+            assert!(store.lost_order("confirmed").is_some());
+            assert!(store.reset_orders.is_empty());
         }
 
         // H8: an old read (sent 0) misses the write; a fresh read (sent 5) finds

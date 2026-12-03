@@ -113,6 +113,11 @@ Apply errors request bounded native snapshots. Snapshots contain no executions,
 so valid original FILLS must be delivered once. FrameStore exposes book,
 candle and fill readers; BaseExchange owns worker subscription dispatch and
 bounded RPC recovery. Failing listeners are separate from protocol errors.
+Before a recovery RPC reply reaches either FrameStore or the page engine, its
+source write time must not precede the newest frame seen by either consumer,
+including partially rejected frames. An older reply leaves both untouched and
+re-requests through the existing bounded backoff: newer orders alone cannot
+prove that every failed section recovered. Equal-time snapshots remain eligible.
 
 ## Native quantities and identity
 
