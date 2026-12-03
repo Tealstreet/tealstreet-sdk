@@ -4061,7 +4061,7 @@ fn a_fill_during_an_acknowledged_amend_cancel_survives_an_empty_census() {
         ),
         "/order",
     );
-    let cancel = http(reply(&mut e, &get, 200, OPEN), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, OPEN);
     e.handle(
         NOW + 4.,
         Event::WsMessage {
