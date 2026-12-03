@@ -1499,7 +1499,9 @@ impl BitgetFutures {
             if parent.kind != OrderType::Limit
                 || parent.status != OrderStatus::Open
                 || parent.filled != 0.0
-                || rows.iter().any(|r| r.status != OrderStatus::Open)
+                || rows
+                    .iter()
+                    .any(|r| r.status != OrderStatus::Open || self.order_terminal(&r.id))
             {
                 return Err(format!(
                     "The {named} on order {parent_id} wasn’t cancelled: Bitget removes it on its own only while that entry is an open, unfilled limit order."
@@ -1512,29 +1514,29 @@ impl BitgetFutures {
                 .filter(|o| native_id(o) == parent.id)
                 .cloned()
                 .collect();
+            let unproven = || {
+                format!(
+                    "The {named} on order {parent_id} wasn’t cancelled: its other TP/SL isn’t confirmed. Refresh Open Orders and try again."
+                )
+            };
             let mut payload = self.classic(cx, &parent.symbol)?;
             payload.order_id = Some(parent.id.clone());
             payload.new_client_oid = Some(mint(cx)?);
-            payload.new_preset_stop_loss_price = parent.stop_loss.map(num::format);
-            payload.new_preset_stop_surplus_price = parent.take_profit.map(num::format);
-            // Classic drops a preset the request omits, so the sibling is restated.
-            for row in linked.iter().filter(|o| is_preset_child(o)) {
-                match row.kind {
-                    OrderType::StopLoss => {
-                        payload.new_preset_stop_loss_price = Some(num::format(row.price))
-                    }
-                    OrderType::TakeProfit => {
-                        payload.new_preset_stop_surplus_price = Some(num::format(row.price))
-                    }
-                    _ => {}
-                }
-            }
-            if clear_sl {
-                payload.new_preset_stop_loss_price = Some("0".into());
-            }
-            if clear_tp {
-                payload.new_preset_stop_surplus_price = Some("0".into());
-            }
+            // Classic drops a preset the request omits, so a live sibling is restated.
+            payload.new_preset_stop_loss_price = if clear_sl {
+                Some("0".into())
+            } else {
+                self.live_preset(parent, &linked, OrderType::StopLoss)
+                    .ok_or_else(unproven)?
+                    .map(num::format)
+            };
+            payload.new_preset_stop_surplus_price = if clear_tp {
+                Some("0".into())
+            } else {
+                self.live_preset(parent, &linked, OrderType::TakeProfit)
+                    .ok_or_else(unproven)?
+                    .map(num::format)
+            };
             let cleared: Vec<_> = rows.iter().map(|r| r.id.clone()).collect();
             let updated = linked
                 .iter()
@@ -1561,6 +1563,33 @@ impl BitgetFutures {
             });
         }
         Ok((calls, legs))
+    }
+
+    /// A preset leg is present only while the entry's latest state carries it and a live
+    /// child agrees: an entry without it wins over a retained child. `None` means unproven.
+    fn live_preset(
+        &self,
+        parent: &Order,
+        linked: &[Order],
+        kind: OrderType,
+    ) -> Option<Option<f64>> {
+        let preset = match kind {
+            OrderType::StopLoss => parent.stop_loss,
+            _ => parent.take_profit,
+        };
+        let Some(preset) = preset else {
+            return Some(None);
+        };
+        linked
+            .iter()
+            .find(|o| {
+                is_preset_child(o)
+                    && o.kind == kind
+                    && o.status == OrderStatus::Open
+                    && !self.order_terminal(&o.id)
+            })
+            .filter(|child| child.price == preset)
+            .map(|_| Some(preset))
     }
 
     fn plan_job(&self, cx: &Cx<'_, Pending>, job: &mut Job) -> Result<(), String> {
@@ -2792,29 +2821,33 @@ impl BitgetFutures {
             && amount.is_none()
             && attached.is_some_and(|parent| parent.filled == 0.0)
         {
+            let parent = attached.expect("an attached entry");
+            let mut presets = [OrderType::StopLoss, OrderType::TakeProfit].map(|kind| {
+                self.live_preset(parent, &linked, kind).ok_or(
+                    "Bitget TP/SL wasn’t changed: the entry’s TP/SL isn’t confirmed. Refresh Open Orders and try again.",
+                )
+            });
+            let edited = usize::from(order.kind == OrderType::TakeProfit);
+            match presets[edited] {
+                Ok(Some(_)) => {}
+                Ok(None) => return Err("Bitget TP/SL wasn’t changed: the entry no longer carries it. Refresh Open Orders and try again.".into()),
+                Err(unproven) => return Err(unproven.into()),
+            }
+            presets[edited] = Ok(Some(next_price));
+            let [stop_loss, take_profit] = presets;
+            let (stop_loss, take_profit) = (stop_loss?, take_profit?);
             let mut payload = self.classic(cx, &order.symbol)?;
             payload.order_id = Some(native_id(&order));
             payload.new_client_oid = Some(mint(cx)?);
-            payload.new_preset_stop_loss_price = attached
-                .and_then(|parent| parent.stop_loss)
-                .map(num::format);
-            payload.new_preset_stop_surplus_price = attached
-                .and_then(|parent| parent.take_profit)
-                .map(num::format);
+            payload.new_preset_stop_loss_price = stop_loss.map(num::format);
+            payload.new_preset_stop_surplus_price = take_profit.map(num::format);
             let mut updated = linked.clone();
             for row in &mut updated {
                 if row.id == id {
                     row.price = next_price;
                 }
-                match row.kind {
-                    OrderType::StopLoss => {
-                        payload.new_preset_stop_loss_price = Some(num::format(row.price))
-                    }
-                    OrderType::TakeProfit => {
-                        payload.new_preset_stop_surplus_price = Some(num::format(row.price))
-                    }
-                    _ => {}
-                }
+                row.stop_loss = stop_loss;
+                row.take_profit = take_profit;
             }
             job.calls.push_back(Planned {
                 path: paths::MODIFY_ORDER,

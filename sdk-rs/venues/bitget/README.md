@@ -143,6 +143,9 @@ preset at `"0"` and the sibling restated, since Classic drops an omitted preset
 ([Classic modify-order](https://www.bitget.com/api-doc/contract/trade/Modify-Order):
 "If there was a SL value and a 0 is filled in…, the existing SL will be deleted";
 "modify the preset TPSL will not cancel the old order"). The entry and sibling stay.
+A sibling, here and in a preset leg edit, is restated only while the entry's latest
+state carries it and a live child agrees on its price; a cleared or venue-removed
+leg is never restated, and any disagreement refuses NotSent.
 The reply must echo the entry's id: an Unknown answer keeps every row and is never
 resent, and a refusal changes nothing. A dropped leg's kept copy, an unlisted, partly
 filled or non-limit entry, and any UTA entry leg (v3 `modify-order` needs a qty or

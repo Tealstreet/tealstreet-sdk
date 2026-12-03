@@ -284,3 +284,106 @@ fn a_uta_entry_leg_alone_is_refused_unsent() {
     no_write_sent(&h);
     assert_eq!(status(&h, "entry"), OrderStatus::Open);
 }
+
+fn amend(h: &mut Harness, id: &str, price: f64) {
+    h.command(Command::AmendOrder {
+        command: 8,
+        id: id.into(),
+        price: Some(price),
+        amount: None,
+    });
+}
+
+fn clear_accepted(h: &mut Harness, id: &str) {
+    cancel(h, &[id]);
+    let (request, _) = parsed(h, "/modify-order");
+    h.reply(request, 200, ACCEPTED);
+    assert_eq!(status(h, id), OrderStatus::Canceled);
+}
+
+#[test]
+fn a_cleared_stop_loss_is_not_restated_by_the_next_take_profit_cancel() {
+    let mut h = entry();
+    clear_accepted(&mut h, "1__stop_loss");
+    cancel(&mut h, &["1__take_profit"]);
+    let (_, p) = parsed(&mut h, "/modify-order");
+    assert_eq!(p["newPresetStopSurplusPrice"], "0");
+    assert!(p.get("newPresetStopLossPrice").is_none(), "{p}");
+}
+
+#[test]
+fn a_cleared_take_profit_is_not_restated_by_the_next_stop_loss_cancel() {
+    let mut h = entry();
+    clear_accepted(&mut h, "1__take_profit");
+    cancel(&mut h, &["1__stop_loss"]);
+    let (_, p) = parsed(&mut h, "/modify-order");
+    assert_eq!(p["newPresetStopLossPrice"], "0");
+    assert!(p.get("newPresetStopSurplusPrice").is_none(), "{p}");
+}
+
+#[test]
+fn a_cleared_stop_loss_is_not_restated_by_the_next_take_profit_edit() {
+    let mut h = entry();
+    clear_accepted(&mut h, "1__stop_loss");
+    amend(&mut h, "1__take_profit", 130.0);
+    let (_, p) = parsed(&mut h, "/modify-order");
+    assert_eq!(p["newPresetStopSurplusPrice"], "130");
+    assert!(p.get("newPresetStopLossPrice").is_none(), "{p}");
+}
+
+#[test]
+fn a_venue_reported_zero_wins_over_a_retained_stop_loss_child() {
+    for edit in [false, true] {
+        let mut h = entry();
+        h.private_message(&ENTRY.replace(
+            r#""presetStopLossPrice":"80""#,
+            r#""presetStopLossPrice":"0""#,
+        ));
+        assert_eq!(h.engine.store().order("1").unwrap().stop_loss, None);
+        assert_eq!(status(&h, "1__stop_loss"), OrderStatus::Open);
+        h.requests.clear();
+        if edit {
+            amend(&mut h, "1__take_profit", 130.0);
+        } else {
+            cancel(&mut h, &["1__take_profit"]);
+        }
+        let (_, p) = parsed(&mut h, "/modify-order");
+        assert_eq!(
+            p["newPresetStopSurplusPrice"],
+            if edit { "130" } else { "0" }
+        );
+        assert!(
+            p.get("newPresetStopLossPrice").is_none(),
+            "edit={edit}: {p}"
+        );
+    }
+}
+
+#[test]
+fn an_edited_sibling_price_is_restated_by_a_later_leg_cancel() {
+    let mut h = entry();
+    amend(&mut h, "1__take_profit", 130.0);
+    let (request, _) = parsed(&mut h, "/modify-order");
+    h.reply(request, 200, ACCEPTED);
+    cancel(&mut h, &["1__stop_loss"]);
+    let (_, p) = parsed(&mut h, "/modify-order");
+    assert_eq!(p["newPresetStopLossPrice"], "0");
+    assert_eq!(p["newPresetStopSurplusPrice"], "130");
+}
+
+#[test]
+fn a_sibling_the_entry_carries_without_a_live_child_refuses_unsent() {
+    let mut h = entry();
+    clear_accepted(&mut h, "1__stop_loss");
+    // The entry restates its stop-loss while the cleared child is still held terminal.
+    h.private_message(ENTRY);
+    assert_eq!(h.engine.store().order("1").unwrap().stop_loss, Some(80.0));
+    assert_eq!(status(&h, "1__stop_loss"), OrderStatus::Canceled);
+    h.requests.clear();
+    cancel(&mut h, &["1__take_profit"]);
+    refused(&h, "isn’t confirmed");
+    no_write_sent(&h);
+    amend(&mut h, "1__take_profit", 130.0);
+    refused(&h, "isn’t confirmed");
+    no_write_sent(&h);
+}
