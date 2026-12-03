@@ -215,7 +215,10 @@ fn a_named_cancel_of_a_dropped_row_goes_by_its_kept_copy() {
 fn an_unknown_or_refused_cancel_keeps_a_dropped_whole_position_stop() {
     for (status, reply) in [
         (503, "unavailable"),
-        (400, r#"{"code":"40034","msg":"Parameter verification exception"}"#),
+        (
+            400,
+            r#"{"code":"40034","msg":"Parameter verification exception"}"#,
+        ),
     ] {
         let mut h = Harness::classic();
         h.private_message(PLAN);
@@ -225,7 +228,9 @@ fn an_unknown_or_refused_cancel_keeps_a_dropped_whole_position_stop() {
         let request = h.take("/cancel-plan-order");
         h.reply(request.id, status, reply);
         assert!(
-            !h.requests.iter().any(|r| r.url.contains("cancel-plan-order")),
+            !h.requests
+                .iter()
+                .any(|r| r.url.contains("cancel-plan-order")),
             "{status}: never resent"
         );
         assert!(
