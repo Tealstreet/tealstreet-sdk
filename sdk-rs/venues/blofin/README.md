@@ -173,11 +173,15 @@ omitted it, or a page engine's later source snapshot) is cancelled from that kep
 copy by its own symbol and the route the copy proves (AGT-394, TEAL-289): an
 order on `cancel-batch-orders`, a trigger (a Conditional, whose id is its algoId)
 on `cancel-algo`, a standalone TP/SL leg on `cancel-tpsl` by its tpslId. A leg
-attached inline to its entry, a placement still creating, and one leg of a tpsl
-whose other leg is still held, unless both are cancelled together, stay refused:
-`cancel-tpsl` would end the other leg unasked. An accepted cancel or an already-gone
-answer (`1000`, `102068`) ends the copy, answering as for a listed row; an Unknown
-answer keeps it and is never resent. A copy is never marked Canceling or reopened.
+attached inline to its entry, unless its entry is cancelled with it, a placement
+still creating, and one leg of a tpsl whose other leg is still held, unless both
+are cancelled together, stay refused: `cancel-tpsl` would end the other leg unasked.
+Each native target carries one cleanup set, whichever representation the request
+names first: its listed rows, the requested kept copies routed to it, and for an
+entry its own kept copy and the kept legs attached to it inline. An accepted cancel
+or an already-gone answer (`1000`, `102068`) ends that whole set, answering as for
+a listed row; an Unknown answer keeps all of it and is never resent. A copy is
+never marked Canceling or reopened.
 An id with no row, acknowledgement or routable copy is refused NotSent and never
 guessed onto a symbol: "Open orders are still loading" while the store's orders are
 unloaded, otherwise "isn’t among your open orders". BloFin does not answer

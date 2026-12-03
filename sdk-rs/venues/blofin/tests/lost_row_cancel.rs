@@ -184,6 +184,21 @@ fn one_leg_of_a_dropped_two_leg_tpsl_is_not_cancelled_alone() {
 /// is the entry's, which the copy cannot prove still carries it.
 #[test]
 fn a_dropped_inline_leg_is_refused_unsent() {
+    let mut h = attached_dropped();
+    cancel(&mut h, 7, &["13__take_profit"]);
+    assert_eq!(cancels(&h), 0, "{:?}", h.requests);
+    let error = failure(&h, 7);
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert!(
+        error.message.contains("isn’t among your open orders"),
+        "{}",
+        error.message
+    );
+    assert!(h.e.store().lost_order("13").is_some());
+}
+
+/// Entry 13 with its inline take-profit, listed by a census.
+fn attached_listed() -> Harness {
     // Only a census reads an entry's attached legs into rows of their own.
     let mut h = Harness::new();
     h.open_private();
@@ -198,17 +213,12 @@ fn a_dropped_inline_leg_is_refused_unsent() {
     ] {
         h.reply(path, EMPTY);
     }
-    let mut h = drop_listed(h, &["13", "13__take_profit"]);
-    cancel(&mut h, 7, &["13__take_profit"]);
-    assert_eq!(cancels(&h), 0, "{:?}", h.requests);
-    let error = failure(&h, 7);
-    assert_eq!(error.outcome, Some(Outcome::NotSent));
-    assert!(
-        error.message.contains("isn’t among your open orders"),
-        "{}",
-        error.message
-    );
-    assert!(h.e.store().lost_order("13").is_some());
+    h
+}
+
+/// Entry 13 and its inline take-profit, dropped by a census while they still rest.
+fn attached_dropped() -> Harness {
+    drop_listed(attached_listed(), &["13", "13__take_profit"])
 }
 
 /// BloFin's "does not exist" proves the order already ended: the copy goes and the
@@ -376,4 +386,172 @@ fn a_dropped_placement_still_creating_is_refused_unsent() {
         "{}",
         error.message
     );
+}
+
+const ONLY_TAKE_PROFIT_91: &str = r#"{"arg":{"channel":"orders-algo"},"data":[{"instId":"BTC-USDT","tpslId":"91","side":"sell","size":"-1","marginMode":"cross","positionSide":"net","tpTriggerPrice":"65000","tpOrderPrice":"-1","state":"live"}]}"#;
+const TPSL_91_CANCELLED: &str = r#"{"code":"0","data":[{"tpslId":"91","code":"0"}]}"#;
+const ENTRY_13_CANCELLED: &str = r#"{"code":"0","data":[{"orderId":"13","code":"0"}]}"#;
+const ENTRY_13_TERMINAL: &str = r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"13","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"59000","state":"canceled","tpTriggerPrice":"65000"}]}"#;
+
+/// Both legs of tpsl 91 dropped, then a frame lists its take-profit again: one leg
+/// listed, the other only a kept copy.
+fn mixed_legs() -> Harness {
+    let mut h = dropped(&[BOTH_LEGS], &["91__take_profit", "91__stop_loss"]);
+    h.ws(ONLY_TAKE_PROFIT_91);
+    h.collect();
+    assert!(h.e.store().order("91__take_profit").is_some());
+    assert!(h.e.store().lost_order("91__stop_loss").is_some());
+    h.requests.clear();
+    h.actions.clear();
+    h
+}
+
+fn assert_ended(h: &Harness, id: &str) {
+    assert!(h.e.store().lost_order(id).is_none(), "{id} copy kept");
+    assert!(
+        h.e.store()
+            .order(id)
+            .is_none_or(|o| o.status == safe_cex_engine::model::OrderStatus::Canceled),
+        "{id} still listed open: {:?}",
+        h.e.store().order(id)
+    );
+}
+
+/// One native cancel-tpsl ends both legs, so its answer ends the listed leg and the
+/// kept one alike, whichever the request names first.
+fn cancel_mixed_pair(ids: [&str; 2]) {
+    let mut h = mixed_legs();
+    cancel(&mut h, 7, &ids);
+    let request = h.take("cancel-tpsl");
+    let payload = body(&request);
+    assert_eq!(payload.as_array().map(Vec::len), Some(1), "{payload}");
+    assert_eq!(payload[0]["tpslId"], "91", "{payload}");
+    h.respond(request, TPSL_91_CANCELLED);
+    assert!(answer(&h, 7).is_ok(), "{ids:?}: {:?}", answer(&h, 7));
+    assert_ended(&h, "91__take_profit");
+    assert_ended(&h, "91__stop_loss");
+}
+
+#[test]
+fn a_mixed_tpsl_pair_named_listed_leg_first_ends_both_legs() {
+    cancel_mixed_pair(["91__take_profit", "91__stop_loss"]);
+}
+
+#[test]
+fn a_mixed_tpsl_pair_named_kept_leg_first_ends_both_legs() {
+    cancel_mixed_pair(["91__stop_loss", "91__take_profit"]);
+}
+
+/// An Unknown answer for the mixed pair keeps both: the listed leg is not marked
+/// cancelled and the kept leg's copy stays for the census.
+#[test]
+fn an_unknown_cancel_of_a_mixed_tpsl_pair_keeps_both_legs() {
+    for ids in [
+        ["91__take_profit", "91__stop_loss"],
+        ["91__stop_loss", "91__take_profit"],
+    ] {
+        let mut h = mixed_legs();
+        cancel(&mut h, 7, &ids);
+        let request = h.take("cancel-tpsl");
+        h.handle(
+            h.now,
+            Event::HttpFailed {
+                request: request.id,
+                error: "connection reset",
+            },
+        );
+        h.collect();
+        assert_eq!(failure(&h, 7).outcome, Some(Outcome::Unknown), "{ids:?}");
+        assert!(
+            h.e.store()
+                .order("91__take_profit")
+                .is_some_and(|o| o.status != safe_cex_engine::model::OrderStatus::Canceled),
+            "{ids:?}: {:?}",
+            h.e.store().order("91__take_profit")
+        );
+        assert!(h.e.store().lost_order("91__stop_loss").is_some(), "{ids:?}");
+    }
+}
+
+/// Both legs kept: one cancel-tpsl ends both copies (reviewer control).
+#[test]
+fn a_kept_tpsl_pair_ends_both_copies() {
+    let mut h = dropped(&[BOTH_LEGS], &["91__take_profit", "91__stop_loss"]);
+    cancel(&mut h, 7, &["91__take_profit", "91__stop_loss"]);
+    h.reply("cancel-tpsl", TPSL_91_CANCELLED);
+    assert!(answer(&h, 7).is_ok(), "{:?}", answer(&h, 7));
+    assert_ended(&h, "91__take_profit");
+    assert_ended(&h, "91__stop_loss");
+}
+
+/// Cancelling a dropped entry also cancels the leg attached to it inline: the entry's
+/// answer ends both kept copies, and its later terminal frame brings neither back.
+#[test]
+fn a_dropped_entry_cancel_ends_its_attached_kept_leg() {
+    let mut h = attached_dropped();
+    cancel(&mut h, 7, &["13"]);
+    let request = h.take("cancel-batch-orders");
+    let payload = body(&request);
+    assert_eq!(payload.as_array().map(Vec::len), Some(1), "{payload}");
+    assert_eq!(payload[0]["orderId"], "13", "{payload}");
+    h.respond(request, ENTRY_13_CANCELLED);
+    assert!(answer(&h, 7).is_ok(), "{:?}", answer(&h, 7));
+    assert_ended(&h, "13");
+    assert_ended(&h, "13__take_profit");
+
+    h.ws(ENTRY_13_TERMINAL);
+    h.collect();
+    assert_ended(&h, "13");
+    assert_ended(&h, "13__take_profit");
+}
+
+/// The entry and its attached leg, both kept and both requested: the leg rides the
+/// entry's one cancel instead of being refused.
+#[test]
+fn a_dropped_entry_and_its_requested_attached_leg_share_one_cancel() {
+    for ids in [["13__take_profit", "13"], ["13", "13__take_profit"]] {
+        let mut h = attached_dropped();
+        cancel(&mut h, 7, &ids);
+        let request = h.take("cancel-batch-orders");
+        let payload = body(&request);
+        assert_eq!(payload.as_array().map(Vec::len), Some(1), "{payload}");
+        assert_eq!(payload[0]["orderId"], "13", "{payload}");
+        h.respond(request, ENTRY_13_CANCELLED);
+        assert!(answer(&h, 7).is_ok(), "{ids:?}: {:?}", answer(&h, 7));
+        assert_ended(&h, "13");
+        assert_ended(&h, "13__take_profit");
+    }
+}
+
+/// An Unknown answer for a dropped entry keeps its copy and its attached leg's.
+#[test]
+fn an_unknown_cancel_of_a_dropped_entry_keeps_its_attached_leg() {
+    let mut h = attached_dropped();
+    cancel(&mut h, 7, &["13"]);
+    let request = h.take("cancel-batch-orders");
+    h.handle(
+        h.now,
+        Event::HttpFailed {
+            request: request.id,
+            error: "connection reset",
+        },
+    );
+    h.collect();
+    assert_eq!(failure(&h, 7).outcome, Some(Outcome::Unknown));
+    assert!(h.e.store().lost_order("13").is_some());
+    assert!(h.e.store().lost_order("13__take_profit").is_some());
+}
+
+/// A listed entry's cancel ends its listed attached leg (reviewer control).
+#[test]
+fn a_listed_entry_cancel_ends_its_attached_leg() {
+    let mut h = attached_listed();
+    assert!(h.e.store().order("13__take_profit").is_some());
+    h.requests.clear();
+    h.actions.clear();
+    cancel(&mut h, 7, &["13"]);
+    h.reply("cancel-batch-orders", ENTRY_13_CANCELLED);
+    assert!(answer(&h, 7).is_ok(), "{:?}", answer(&h, 7));
+    assert_ended(&h, "13");
+    assert_ended(&h, "13__take_profit");
 }
