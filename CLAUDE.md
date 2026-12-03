@@ -99,6 +99,11 @@ MEXC has no regular-limit modify. A limit amend that would cancel first reads th
 cannot be read; computing it from cached quotes failed live (TEAL-29).
 See `sdk-rs/venues/mexc/README.md` "Limit amends".
 
+WEEX has no regular-order modify either. A limit amend checks the tick-rounded price against the
+published `buyLimitPriceRatio`/`sellLimitPriceRatio` before its cancel. WEEX names no reference
+price, so the check uses any live mark, last or index price, as on Bitget. With no ratio or no
+live price, nothing is checked (TEAL-244). See `sdk-rs/venues/weex/README.md` "Limit amends".
+
 ApeX Omni has no order modify and enforces no limit-price band (live, TEAL-29), so amends keep
 cancel-then-replace with no band check. A code 3 replacement refusal is proven only by its exact
 margin or reduce-only key. See `sdk-rs/venues/apexomni/README.md` "Limit amends".

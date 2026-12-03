@@ -27,6 +27,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub(crate) struct State {
     jobs: HashMap<CommandId, Job>,
     brackets: HashMap<String, Brackets>,
+    /// Published `buyLimitPriceRatio`/`sellLimitPriceRatio` by symbol; zero is unpublished.
+    pub(crate) price_limits: HashMap<String, (f64, f64)>,
 }
 #[derive(Clone, Copy)]
 struct Brackets {
@@ -427,6 +429,44 @@ fn post(path: &'static str, body: String, call: Call) -> Step {
 }
 
 impl WeexFutures {
+    /// WEEX's published limit-price band, checked before an amend cancels (TEAL-244). WEEX
+    /// does not name the band's reference price, so a breach of any live mark, last or index
+    /// price refuses; without a published ratio or a live price nothing is guessed.
+    fn price_limit_refusal(&self, cx: &Cx<'_, Pending>, opts: &PlaceOrderOpts) -> Option<String> {
+        let tick = cx.store.market(&opts.symbol)?.precision.price;
+        let price = num::adjust(opts.price?, tick);
+        let (buy, sell) = self.trading.price_limits.get(&opts.symbol).copied()?;
+        let ticker = cx.store.ticker(&opts.symbol)?;
+        let references = [ticker.mark, ticker.last, ticker.index]
+            .into_iter()
+            .filter(|reference| reference.is_finite() && *reference > 0.0);
+        let (direction, ratio, limit) = match opts.side {
+            OrderSide::Buy if buy > 0.0 => (
+                "above",
+                buy,
+                references.map(|r| r * (1.0 + buy)).reduce(f64::min)?,
+            ),
+            OrderSide::Sell if sell > 0.0 && sell < 1.0 => (
+                "below",
+                sell,
+                references.map(|r| r * (1.0 - sell)).reduce(f64::max)?,
+            ),
+            _ => return None,
+        };
+        let breached = match opts.side {
+            OrderSide::Buy => price > limit,
+            OrderSide::Sell => price < limit,
+        };
+        breached.then(|| {
+            format!(
+                "Your {} order was not changed: WEEX refuses a {} limit {direction} {} ({}% from the current price)",
+                opts.symbol,
+                if opts.side == OrderSide::Buy { "buy" } else { "sell" },
+                num::format(num::adjust(limit, 1e-8)),
+                num::format(num::adjust(ratio * 100.0, 1e-6)),
+            )
+        })
+    }
     fn replacement_brackets(
         &self,
         cx: &Cx<'_, Pending>,
@@ -941,6 +981,13 @@ impl WeexFutures {
                             bybit_slippage_tolerance_ticks: None,
                             implied_volatility: None,
                         };
+                        // WEEX has no regular-order modify: a replacement it refuses after the
+                        // cancel has landed loses the order, so a band breach never cancels (TEAL-244).
+                        if opts.kind == OrderType::Limit
+                            && let Some(refusal) = self.price_limit_refusal(cx, &opts)
+                        {
+                            return Err(refusal);
+                        }
                         // Replacement preflight runs before the destructive cancel.
                         let mut replacement = self.plan_orders(cx, vec![opts])?;
                         if let Some(step) = replacement.front_mut() {
