@@ -149,7 +149,10 @@ same `CancelOrders`/`CancelOrdersWithSymbols` command:
    names by its `clientAlgoId` (`GET algoOrder`);
 4. cancels a leg only if it is `NEW`, carries the exact linked ID and symbol, is
    on the entry's opposite side, and is reduce-only or on the entry's hedge
-   position side. A leg this command already cancels is skipped. A cascaded PM
+   position side. A leg this command already cancels is skipped. A matching leg
+   that is `CANCELED`, `EXPIRED`, `REJECTED` or `FINISHED` has nothing left to
+   cancel; `TRIGGERING`, `TRIGGERED` or any other status may have a live child
+   order, so it is named, never counted as resolved. A cascaded PM
    leg's cancel is proven like any PM algo cancel (see PM algo cancel read-back).
 
 A rowless own order's stand-in (see Lost-row cancels) is read back too on
@@ -164,7 +167,12 @@ what may stay open:
   write is at most two 20 s attempts. Binance refuses a request stamped more than
   1 s ahead of its clock, which bounds the reader's clock error; the rest is
   margin. On an older entry the leg was never placed;
-- a leg row that fails the checks above.
+- a leg row that fails the checks above, or a matching leg in any status other
+  than `NEW` or the four ended ones;
+- an entry the read-back shows ended with a fill. Its legs stay for the filled
+  part, and the command says so. The fill reaches the stored row with the cancel
+  reply's own rules, so a `-2011` cancel that marked it cancelled unfilled is
+  corrected.
 
 Every terminal path also names unsent cascade calls, including one a failure
 stops just before sending, such as a PM leg still settling at the command bound. When the detail would

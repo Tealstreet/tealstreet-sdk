@@ -320,7 +320,7 @@ fn assert_kept_for_fill(h: &Harness) {
         "{text}"
     );
     assert!(
-        text.contains("stop-loss and take-profit stay open"),
+        text.contains("its stop-loss and take-profit stay open"),
         "{text}"
     );
 }

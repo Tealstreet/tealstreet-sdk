@@ -239,6 +239,17 @@ struct Job {
 }
 
 /// An entry cancelled with zero fill takes its standalone TP/SL legs with it.
+/// What a cancelled linked entry's own row says about its legs (TEAL-19).
+enum EntryReadBack {
+    /// Its client ID carries no link: nothing to cascade.
+    Unlinked,
+    /// Cancelled with zero fill: its stem, legs, side and position side, and
+    /// whether it is past the window in which a leg could still be in flight.
+    Unfilled(String, &'static [OrderType], (String, String), bool),
+    /// Ended partly filled: its fill for the store; its legs stay.
+    Filled(CancelAck, &'static [OrderType]),
+}
+
 struct Cascade {
     entry: String,
     symbol: String,
@@ -2467,6 +2478,9 @@ impl BinanceFutures {
             order_id: u64,
             symbol: String,
             status: String,
+            /// Read only to store a fill.
+            #[serde(default)]
+            orig_qty: Option<String>,
             executed_qty: String,
             client_order_id: String,
             side: String,
@@ -2493,6 +2507,7 @@ impl BinanceFutures {
             (self.paths.conditional_order, self.paths.conditional_order)
         };
         let mut bind = None;
+        let mut fill = None;
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
@@ -2520,7 +2535,7 @@ impl BinanceFutures {
                         return Err("foreign order row".into());
                     }
                     let Some(link) = link_layout.entry(Some(&row.client_order_id)) else {
-                        return Ok(None);
+                        return Ok(EntryReadBack::Unlinked);
                     };
                     let filled = row
                         .executed_qty
@@ -2528,27 +2543,43 @@ impl BinanceFutures {
                         .ok()
                         .filter(|n| n.is_finite())
                         .ok_or("unreadable fill size")?;
-                    match (row.status.as_str(), filled == 0.0) {
-                        ("CANCELED", true) => {
+                    if filled > 0.0 {
+                        // A partly filled entry keeps its legs for the filled part. Its
+                        // ended row's fill reaches the store, which may never have seen it.
+                        let ack = CancelAck {
+                            order_id: row.order_id,
+                            symbol: row.symbol,
+                            status: row.status,
+                            orig_qty: row.orig_qty.ok_or("unreadable order size")?,
+                            executed_qty: row.executed_qty,
+                            client_order_id: None,
+                            orig_client_order_id: None,
+                        };
+                        if !canceled_status(&ack.status) {
+                            return Err(format!("its status is {}", ack.status));
+                        }
+                        cancel_quantities(&ack).ok_or("unreadable fill size")?;
+                        return Ok(EntryReadBack::Filled(ack, link.legs));
+                    }
+                    match row.status.as_str() {
+                        "CANCELED" => {
                             let window = bracket_link::in_flight_ms(
                                 link.writes,
                                 WRITE_BOUND_MS,
                                 CLOCK_TOLERANCE_MS,
                             );
-                            Ok(Some((
+                            Ok(EntryReadBack::Unfilled(
                                 link.stem.to_owned(),
                                 link.legs,
                                 (row.side, row.position_side),
                                 protocol_now - row.time > window,
-                            )))
+                            ))
                         }
-                        // A partly filled entry keeps its legs for the filled part.
-                        (_, false) => Ok(None),
-                        (status, true) => Err(format!("its status is {status}")),
+                        status => Err(format!("its status is {status}")),
                     }
                 });
                 match decided {
-                    Ok(Some((stem, legs, (side, position_side), settled))) => {
+                    Ok(EntryReadBack::Unfilled(stem, legs, (side, position_side), settled)) => {
                         let cascade = &mut job.cascade[index];
                         cascade.stem = stem;
                         cascade.side = side;
@@ -2568,7 +2599,29 @@ impl BinanceFutures {
                             });
                         }
                     }
-                    Ok(None) => {}
+                    Ok(EntryReadBack::Unlinked) => {}
+                    Ok(EntryReadBack::Filled(ack, legs)) => {
+                        let legs: Vec<&str> = legs
+                            .iter()
+                            .map(|kind| bracket_link::leg_name(*kind))
+                            .collect();
+                        let whole = cancel_quantities(&ack)
+                            .is_some_and(|(amount, filled)| amount > 0.0 && filled >= amount);
+                        job.cascade_notes.push(format!(
+                            "Binance reports entry {} was {} ({}) before it was cancelled, so its {} {} open for the filled part",
+                            cascade.entry,
+                            if whole { "filled" } else { "partly filled" },
+                            ack.executed_qty,
+                            legs.join(" and "),
+                            if legs.len() > 1 { "stay" } else { "stays" },
+                        ));
+                        let target = CancelTarget {
+                            id: cascade.entry.clone(),
+                            symbol: cascade.symbol.clone(),
+                            native: Some(ack.order_id),
+                        };
+                        fill = Some((target, ack));
+                    }
                     Err(reason) => {
                         let note = cascade.unconfirmed(&reason);
                         job.cascade_notes.push(note);
@@ -2605,10 +2658,14 @@ impl BinanceFutures {
                             } else {
                                 row.algo_id.to_string()
                             };
-                            Ok(
-                                (row.algo_status == "NEW" && !cascade.cancelling.contains(&id))
-                                    .then_some((id, row.algo_id)),
-                            )
+                            match row.algo_status.as_str() {
+                                "NEW" => Ok((!cascade.cancelling.contains(&id))
+                                    .then_some((id, row.algo_id))),
+                                // Ended with no live child: a FINISHED leg's order has completed.
+                                "CANCELED" | "EXPIRED" | "REJECTED" | "FINISHED" => Ok(None),
+                                // A triggering or triggered leg may have a live child.
+                                status => Err(format!("its status is {status}")),
+                            }
                         }
                         Ok(_) => Err("its row doesn’t match the entry".to_owned()),
                         Err(_) => Err("unreadable algo row".to_owned()),
@@ -2674,6 +2731,9 @@ impl BinanceFutures {
         let done = job.outstanding == 0;
         if let Some((symbol, client, native)) = bind {
             self.bind_strategy_native(&symbol, &client, native);
+        }
+        if let Some((target, ack)) = fill {
+            self.apply_cancel_ack(cx, &target, &ack);
         }
         if done {
             self.advance(cx, request.command);
