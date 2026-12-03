@@ -141,6 +141,9 @@ enum Call {
     },
     Cancel {
         ids: Vec<String>,
+        /// Kept attached legs the native cancel of their entry also ends. They are never
+        /// sent or counted as answer rows; they end, or stay, with the entry (AGT-71).
+        covered: Vec<String>,
         require_ack: bool,
     },
     /// Reaches orders the store has not seen; their rows follow from the stream.
@@ -192,8 +195,8 @@ impl Step {
                     report(Some(("clientOrderId", id.as_str())));
                 }
             }
-            Call::Cancel { ids, .. } if !ids.is_empty() => {
-                for id in ids {
+            Call::Cancel { ids, covered, .. } if !ids.is_empty() => {
+                for id in ids.iter().chain(covered) {
                     report(Some(("targetOrderId", id.as_str())));
                 }
             }
@@ -1148,14 +1151,38 @@ impl BitunixFutures {
         let mut replacements = vec![];
         let mut kept_steps = vec![];
         for id in ids {
-            let o = cx.store.order(id).ok_or_else(|| {
-                format!("Bitunix order {id} not found; cancellation requires a reconciled order")
-            })?;
+            let Some(o) = cx.store.order(id) else {
+                let Some(copy) = routable_lost_order(cx.store, id) else {
+                    // A kept attached leg rides its entry's one cancel when the entry is asked too.
+                    if kept_leg_entry(cx.store, id).is_some_and(|entry| {
+                        selected.contains(entry) && self.regular_entry(cx.store, entry)
+                    }) {
+                        continue;
+                    }
+                    return Err(unreconciled_cancel(cx.store, id));
+                };
+                if seen.insert(copy.id.clone()) {
+                    if let Some((_, rows)) = regular.iter_mut().find(|(s, _)| s == &copy.symbol) {
+                        rows.push(copy.id.clone());
+                    } else {
+                        regular.push((copy.symbol.clone(), vec![copy.id.clone()]));
+                    }
+                }
+                continue;
+            };
             let n = self
                 .account
                 .native
                 .get(id)
                 .ok_or_else(|| format!("Bitunix order {id} is not reconciled"))?;
+            // A listed leg of a kept entry asked too rides that entry's cancel.
+            if n.attached
+                && cx.store.order(&n.raw_id).is_none()
+                && selected.contains(n.raw_id.as_str())
+                && routable_lost_order(cx.store, &n.raw_id).is_some()
+            {
+                continue;
+            }
             if !seen.insert(n.raw_id.clone()) {
                 continue;
             }
@@ -1210,6 +1237,7 @@ impl BitunixFutures {
                     body: text(&p),
                     call: Call::Cancel {
                         ids: affected.clone(),
+                        covered: Vec::new(),
                         require_ack: false,
                     },
                     delay: 0.0,
@@ -1249,7 +1277,7 @@ impl BitunixFutures {
             }
         }
         for (symbol, ids) in regular {
-            let affected: Vec<_> = ids
+            let mut affected: Vec<_> = ids
                 .iter()
                 .flat_map(|id| {
                     cx.store
@@ -1266,6 +1294,12 @@ impl BitunixFutures {
                         .map(|o| o.id.clone())
                 })
                 .collect();
+            affected.extend(
+                ids.iter()
+                    .filter_map(|id| routable_lost_order(cx.store, id))
+                    .map(|o| o.id.clone()),
+            );
+            let covered = ids.iter().flat_map(|id| kept_legs(cx.store, id)).collect();
             job.steps.push_back(Step {
                 path: CANCEL,
                 body: text(&Cancel {
@@ -1274,6 +1308,7 @@ impl BitunixFutures {
                 }),
                 call: Call::Cancel {
                     ids: affected,
+                    covered,
                     require_ack: true,
                 },
                 delay: 0.0,
@@ -1335,6 +1370,15 @@ impl BitunixFutures {
             (p.sl_order_type, p.sl_order_price) = (None, None);
         }
         Ok((path, p))
+    }
+    /// Whether `entry` is cancelled by `/trade/cancel_orders`: a placed plain row or its
+    /// routable kept copy.
+    fn regular_entry(&self, store: &safe_cex_engine::Store, entry: &str) -> bool {
+        routable_lost_order(store, entry).is_some()
+            || store.order(entry).is_some_and(|o| {
+                matches!(o.kind, OrderType::Limit | OrderType::Market)
+                    && self.account.native.get(entry).is_some_and(|n| !n.attached)
+            })
     }
     fn replacement(
         &self,
@@ -2008,7 +2052,7 @@ impl BitunixFutures {
             return;
         };
         let ids = match &request.step.call {
-            Call::Cancel { ids, .. } => ids.clone(),
+            Call::Cancel { ids, covered, .. } => ids.iter().chain(covered).cloned().collect(),
             Call::CancelSymbol { .. } => report.targets.clone(),
             _ => return,
         };
@@ -2086,6 +2130,7 @@ impl BitunixFutures {
                 }),
                 call: Call::Cancel {
                     ids,
+                    covered: Vec::new(),
                     require_ack: true,
                 },
                 delay: 0.0,
@@ -2209,7 +2254,9 @@ impl BitunixFutures {
                 clients,
                 batch: true,
             } => self.batch_answer(cx, &request, data, clients.len()),
-            Call::Cancel { ids, .. } => self.cancel_answer(cx, &request, &response, data, ids),
+            Call::Cancel { ids, covered, .. } => {
+                self.cancel_answer(cx, &request, &response, data, ids, covered)
+            }
             Call::CancelSymbol { symbol } => {
                 let ids: Vec<_> = cx
                     .store
@@ -2218,7 +2265,7 @@ impl BitunixFutures {
                     .filter(|o| o.symbol == *symbol)
                     .map(|o| o.id.clone())
                     .collect();
-                self.cancel_answer(cx, &request, &response, data, &ids)
+                self.cancel_answer(cx, &request, &response, data, &ids, &[])
             }
             Call::Amend {
                 id, parent, leg, ..
@@ -2675,6 +2722,7 @@ impl BitunixFutures {
         response: &Response<'_>,
         data: &str,
         ids: &[String],
+        covered: &[String],
     ) -> Result<(), Option<VenueError>> {
         let (require_ack, sweep) = match &request.step.call {
             Call::Cancel { require_ack, .. } => (*require_ack, false),
@@ -2724,6 +2772,11 @@ impl BitunixFutures {
                     .to_owned()
             })
             .collect();
+        // Kept attached legs answer under their entry's native order (AGT-71).
+        let covered_raw: Vec<_> = covered
+            .iter()
+            .map(|id| id.split_once("__").map_or(id.as_str(), |(entry, _)| entry))
+            .collect();
         let (successes, rows_valid) = match ack_rows(ack.success_list) {
             Ok(rows) => (rows, true),
             Err(_) => (Vec::new(), false),
@@ -2754,10 +2807,43 @@ impl BitunixFutures {
         // required; otherwise only the echoed IDs are proven. A sweep's targets are its rows.
         let clean = !require_ack && !malformed && rejected.is_empty();
         let all = clean && !sweep;
+        // A target's answer is evidence only from a well-formed reply that answers it exactly
+        // once; a contradictory or malformed reply proves nothing, so its kept copies stay.
+        // A failure row without an order identity could be any target's answer.
+        let attributed = failures.iter().all(|f| !f.order_id.is_empty());
+        let sole_answer = |raw: &str| {
+            let echoed = succeeded.iter().any(|id| id.as_str() == raw);
+            let mut failed = failures.iter().filter(|f| f.order_id == raw);
+            let answer = match (echoed, failed.next()) {
+                (true, None) => Ok(()),
+                (false, Some(f)) => Err(f.error_code),
+                _ => return None,
+            };
+            (!malformed && attributed && failed.next().is_none()).then_some(answer)
+        };
+        let accepted = |raw: &str| all || matches!(sole_answer(raw), Some(Ok(())));
+        // Absent at Bitunix: the target's sole answer is `20007`.
+        let not_found =
+            |raw: &str| matches!(sole_answer(raw), Some(Err(Some(code))) if code.0 == 20007);
         let mut canceled = Vec::new();
         for (id, raw) in ids.iter().zip(&raw_ids) {
             if all || succeeded.contains(raw) {
                 canceled.push(id.clone());
+                // Updating a rowless id ends its kept copy, so that needs trustworthy evidence.
+                if cx.store.order(id).is_some() || accepted(raw) {
+                    cx.store.update_order(id, |row| {
+                        if !matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                            row.status = OrderStatus::Canceled;
+                        }
+                    });
+                }
+            }
+        }
+        // A covered leg ends with its entry, also as a row a CREATE restored before the reply.
+        let mut canceled_covered = Vec::new();
+        for (id, raw) in covered.iter().zip(&covered_raw) {
+            if accepted(raw) {
+                canceled_covered.push(id.clone());
                 cx.store.update_order(id, |row| {
                     if !matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled) {
                         row.status = OrderStatus::Canceled;
@@ -2765,13 +2851,31 @@ impl BitunixFutures {
                 });
             }
         }
+        let reported: Vec<(&String, &str)> = ids
+            .iter()
+            .zip(raw_ids.iter().map(String::as_str))
+            .chain(covered.iter().zip(covered_raw.iter().copied()))
+            .collect();
+        // Cancelled or absent at Bitunix: a dropped row's kept copy ends; a census relists it if live.
+        let ended: Vec<&str> = reported
+            .iter()
+            .filter(|(_, raw)| accepted(raw) || not_found(raw))
+            .map(|(id, _)| id.as_str())
+            .collect();
+        cx.store.forget_lost_orders(&ended);
         if let Some(report) = self
             .trading
             .live
             .get_mut(&request.command)
             .and_then(|live| live.job.cancel_report.as_mut())
         {
-            for id in &canceled {
+            // Only trustworthy evidence reports Applied; an untrusted echo stays Unknown below.
+            let applied = ids
+                .iter()
+                .zip(&raw_ids)
+                .filter(|(id, raw)| canceled.contains(id) && accepted(raw))
+                .map(|(id, _)| id);
+            for id in applied.chain(&canceled_covered) {
                 report.record(
                     id,
                     ElementResult::Applied {
@@ -2791,7 +2895,7 @@ impl BitunixFutures {
                 message: f.error_msg.as_ref(),
             }
         }
-        let accepted: Vec<_> = if sweep {
+        let echoed_raw: Vec<_> = if sweep {
             echoed.iter().map(String::as_str).collect()
         } else {
             ids.iter()
@@ -2800,7 +2904,7 @@ impl BitunixFutures {
                 .map(|(_, raw)| raw.as_str())
                 .collect()
         };
-        let mut items: Vec<_> = accepted
+        let mut items: Vec<_> = echoed_raw
             .iter()
             .map(|id| BatchItem::Accepted(id))
             .chain(failures.iter().map(|f| BatchItem::Native(native(f))))
@@ -2848,23 +2952,25 @@ impl BitunixFutures {
             .get_mut(&request.command)
             .and_then(|live| live.job.cancel_report.as_mut())
         {
-            for (id, raw) in ids.iter().zip(&raw_ids) {
-                if canceled.contains(id) {
+            for (id, raw) in &reported {
+                if (canceled.contains(id) && accepted(raw)) || canceled_covered.contains(id) {
                     continue;
                 }
-                let error =
-                    if let Some(failure) = failures.iter().find(|f| f.order_id == raw.as_str()) {
-                        let native = native(failure);
-                        classify::error(
-                            codes::BITUNIX.verdict(&native, Intent::Cancel),
-                            Intent::Cancel,
-                            Released::Response(response),
-                            Some(&native),
-                            native.message,
-                        )
-                    } else {
-                        error::malformed("Unacknowledged Bitunix cancellation", true)
-                    };
+                // An echo this reply cannot vouch for leaves the cancel Unknown, never Rejected.
+                let error = if succeeded.iter().any(|echo| echo.as_str() == *raw) {
+                    error::malformed("Unconfirmed Bitunix cancellation echo", true)
+                } else if let Some(failure) = failures.iter().find(|f| f.order_id == *raw) {
+                    let native = native(failure);
+                    classify::error(
+                        codes::BITUNIX.verdict(&native, Intent::Cancel),
+                        Intent::Cancel,
+                        Released::Response(response),
+                        Some(&native),
+                        native.message,
+                    )
+                } else {
+                    error::malformed("Unacknowledged Bitunix cancellation", true)
+                };
                 let result = if error.outcome == Some(Outcome::Unknown) {
                     ElementResult::Unknown {
                         error: Box::new(error),
@@ -3089,6 +3195,57 @@ fn local_mutation_policy() -> Policy {
         timeout_ms: CALL_MS,
         pacing: None,
         retry: RetryPolicy::Never,
+    }
+}
+/// A row a snapshot dropped may still rest (AGT-394, TEAL-289). Only a placed plain limit
+/// or market copy proves its route: its row id is its native id. A placement still creating
+/// has a placeholder id; a TP/SL leg needs metadata the copy lacks (AGT-71).
+fn routable_lost_order<'s>(store: &'s safe_cex_engine::Store, id: &str) -> Option<&'s Order> {
+    store.lost_order(id).filter(|o| {
+        matches!(o.kind, OrderType::Limit | OrderType::Market)
+            && o.status != OrderStatus::Creating
+            && o.parent_id.is_none()
+            && !o.id.contains("__")
+    })
+}
+/// The entry whose kept attached leg `id` is. Bitunix derives an attached leg's row as
+/// `{entry}__tp`/`{entry}__sl` (a position TP/SL leg has three parts); the copy must be
+/// that leg's kind, reduce-only, on its entry's symbol (AGT-71).
+fn kept_leg_entry<'s>(store: &safe_cex_engine::Store, id: &'s str) -> Option<&'s str> {
+    let copy = store.lost_order(id)?;
+    let (entry, leg) = id.split_once("__")?;
+    let kind = match leg {
+        "tp" => OrderType::TakeProfit,
+        "sl" => OrderType::StopLoss,
+        _ => return None,
+    };
+    let parent = store.order(entry).or_else(|| store.lost_order(entry))?;
+    (!entry.is_empty()
+        && copy.kind == kind
+        && copy.reduce_only
+        && copy.parent_id.is_none()
+        && copy.symbol == parent.symbol
+        && matches!(parent.kind, OrderType::Limit | OrderType::Market))
+    .then_some(entry)
+}
+/// The kept attached legs that end with `entry`'s native cancel.
+fn kept_legs(store: &safe_cex_engine::Store, entry: &str) -> Vec<String> {
+    ["tp", "sl"]
+        .map(|leg| format!("{entry}__{leg}"))
+        .into_iter()
+        .filter(|id| kept_leg_entry(store, id) == Some(entry))
+        .collect()
+}
+/// Why a cancel of `id` with no row or routable kept copy is refused unsent.
+fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
+    if store.loaded().orders {
+        format!(
+            "Order {id} isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        )
+    } else {
+        format!(
+            "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
+        )
     }
 }
 fn affected_ids(cx: &Cx<'_, Pending>, n: &NativeOrder) -> Vec<String> {
