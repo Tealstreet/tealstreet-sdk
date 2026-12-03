@@ -39298,17 +39298,6 @@
             "checkpoint 14 account.balance.free",
             "checkpoint 14 account.balance.used"
           ]
-        },
-        {
-          "divergence": "TEAL-271: after a partial fill, Rust keeps reserving margin for the amended order's full unfilled size until its next census, account read or 2 s tick, while TS recomputes on the order frame. Master behavior; tracked in TEAL-271.",
-          "keys": [
-            "checkpoint 8 account.balance.currencies.BTC.free",
-            "checkpoint 8 account.balance.currencies.BTC.used",
-            "checkpoint 8 account.balance.free",
-            "checkpoint 9 account.balance.currencies.BTC.free",
-            "checkpoint 9 account.balance.currencies.BTC.used",
-            "checkpoint 9 account.balance.free"
-          ]
         }
       ]
     },
@@ -39574,17 +39563,6 @@
             "checkpoint 14 account.balance.currencies.USDT.used",
             "checkpoint 14 account.balance.free",
             "checkpoint 14 account.balance.used"
-          ]
-        },
-        {
-          "divergence": "TEAL-271: after a partial fill, Rust keeps reserving margin for the amended order's full unfilled size until its next census, account read or 2 s tick, while TS recomputes on the order frame. Master behavior; tracked in TEAL-271.",
-          "keys": [
-            "checkpoint 8 account.balance.currencies.BTC.free",
-            "checkpoint 8 account.balance.currencies.BTC.used",
-            "checkpoint 8 account.balance.free",
-            "checkpoint 9 account.balance.currencies.BTC.free",
-            "checkpoint 9 account.balance.currencies.BTC.used",
-            "checkpoint 9 account.balance.free"
           ]
         }
       ]
@@ -40009,17 +39987,6 @@
             "checkpoint 15 account.balance.free",
             "checkpoint 15 account.balance.used"
           ]
-        },
-        {
-          "divergence": "TEAL-271: after a partial fill, Rust keeps reserving margin for the amended order's full unfilled size until its next census, account read or 2 s tick, while TS recomputes on the order frame. Master behavior; tracked in TEAL-271.",
-          "keys": [
-            "checkpoint 10 account.balance.currencies.USD.free",
-            "checkpoint 10 account.balance.currencies.USD.used",
-            "checkpoint 10 account.balance.free",
-            "checkpoint 9 account.balance.currencies.USD.free",
-            "checkpoint 9 account.balance.currencies.USD.used",
-            "checkpoint 9 account.balance.free"
-          ]
         }
       ]
     },
@@ -40442,17 +40409,6 @@
             "checkpoint 15 account.balance.currencies.USDT.used",
             "checkpoint 15 account.balance.free",
             "checkpoint 15 account.balance.used"
-          ]
-        },
-        {
-          "divergence": "TEAL-271: after a partial fill, Rust keeps reserving margin for the amended order's full unfilled size until its next census, account read or 2 s tick, while TS recomputes on the order frame. Master behavior; tracked in TEAL-271.",
-          "keys": [
-            "checkpoint 10 account.balance.currencies.USD.free",
-            "checkpoint 10 account.balance.currencies.USD.used",
-            "checkpoint 10 account.balance.free",
-            "checkpoint 9 account.balance.currencies.USD.free",
-            "checkpoint 9 account.balance.currencies.USD.used",
-            "checkpoint 9 account.balance.free"
           ]
         }
       ]
