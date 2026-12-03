@@ -239,7 +239,7 @@ fn a_server_error_batch_keeps_copies_and_never_resends() {
                 assert_eq!(failure(&h, 13).outcome, Some(Outcome::Unknown));
                 assert!(h.result(13).unwrap().is_err());
             }
-            for id in [ORDER_ID, "second-order"] {
+            for id in [ORDER_ID, "second-order", STOP_LOSS, TAKE_PROFIT] {
                 assert_eq!(
                     h.engine.store().lost_order(id).is_some(),
                     unproven,
@@ -255,6 +255,213 @@ fn a_server_error_batch_keeps_copies_and_never_resends() {
                 assert!(body(&next).contains(ORDER_ID));
                 assert!(body(&next).contains("ETHUSDT"));
             }
+        }
+    }
+}
+
+const STOP_LOSS: &str = "fd4300ae-7847-404e-b947-b46980a4d140__stop_loss";
+const TAKE_PROFIT: &str = "fd4300ae-7847-404e-b947-b46980a4d140__take_profit";
+const TREE: [&str; 3] = [ORDER_ID, STOP_LOSS, TAKE_PROFIT];
+const BATCH_ACCEPTED: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"category":"linear","symbol":"ETHUSDT","orderId":"fd4300ae-7847-404e-b947-b46980a4d140","orderLinkId":""}]},"retExtInfo":{"list":[{"code":0,"msg":"OK"}]},"time":1}"#;
+const BATCH_GONE: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"category":"linear","symbol":"ETHUSDT","orderId":"","orderLinkId":""}]},"retExtInfo":{"list":[{"code":110001,"msg":"order not exists or too late to cancel"}]},"time":1}"#;
+const SINGLE_ACCEPTED: &str = r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"fd4300ae-7847-404e-b947-b46980a4d140","orderLinkId":""},"retExtInfo":{},"time":1}"#;
+const SINGLE_GONE: &str = r#"{"retCode":110001,"retMsg":"order not exists or too late to cancel","result":{},"retExtInfo":{},"time":1}"#;
+
+fn assert_kept(h: &Harness, ids: &[&str], kept: bool, context: &str) {
+    for id in ids {
+        assert_eq!(
+            h.engine.store().lost_order(id).is_some(),
+            kept,
+            "{context}: {id}"
+        );
+    }
+}
+
+/// The one cancel sent for the entry: its attached legs end with it, never by a
+/// second cancel or a leg-clearing amend.
+fn take_entry_cancel(h: &mut Harness, path: &str) -> safe_cex_engine::RequestId {
+    let request = h.take(path);
+    assert_eq!(
+        body(&request).matches(ORDER_ID).count(),
+        1,
+        "{}",
+        body(&request)
+    );
+    assert!(!body(&request).contains("__"), "{}", body(&request));
+    assert!(
+        !h.requests
+            .iter()
+            .any(|r| r.url.contains("/v5/order/cancel") || r.url.contains("/v5/order/amend")),
+        "{:?}",
+        h.paths()
+    );
+    request.id
+}
+
+/// HyroTrader cancels one order per request (`/v5/order/cancel`), unlike linear's batch.
+fn hyro_dropped() -> Harness {
+    let mut h = Harness::started(Options {
+        variant: safe_cex_venue_bybit::Variant::Hyrotrader,
+        key: Some("key".into()),
+        secret: Some("secret".into()),
+        endpoints: Some(safe_cex_venue_bybit::Endpoints {
+            rest: "https://hyro.example".into(),
+            public_ws: "wss://hyro.example/v5/public/linear".into(),
+            private_ws: "wss://hyro.example/v5/private".into(),
+        }),
+        ..Options::default()
+    });
+    for (path, reply) in [
+        ("/v5/account/info", support::ACCOUNT_INFO),
+        ("/v5/account/fee-rate", EMPTY_LIST),
+        ("status=PreLaunch", EMPTY_LIST),
+    ] {
+        if h.has_request(path) {
+            h.respond(path, 200, reply);
+        }
+    }
+    h.respond("/v5/market/instruments-info", 200, support::INSTRUMENTS);
+    h.respond("/v5/market/tickers", 200, support::TICKERS);
+    let public: Vec<_> = h
+        .sockets
+        .iter()
+        .filter(|(_, url)| url.contains("/v5/public"))
+        .map(|(socket, _)| *socket)
+        .collect();
+    for socket in public {
+        h.event(Event::WsOpened { socket });
+    }
+    let socket = h.socket("/v5/private").unwrap();
+    h.event(Event::WsOpened { socket });
+    for op in ["auth", "subscribe"] {
+        let frame = h
+            .sent_on("/v5/private")
+            .into_iter()
+            .rev()
+            .find(|m| m.contains(&format!("\"op\":\"{op}\"")))
+            .unwrap();
+        let req_id = serde_json::from_str::<serde_json::Value>(&frame).unwrap()["req_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        h.message(
+            "/v5/private",
+            &format!(r#"{{"op":"{op}","success":true,"req_id":"{req_id}"}}"#),
+        );
+    }
+    let listing = OPEN_ORDERS.replace(
+        "page_args%3Dfd4300ae-7847-404e-b947-b46980a4d140%26symbol%3D6%26",
+        "",
+    );
+    while h.has_request("/v5/order/realtime") {
+        h.respond("/v5/order/realtime", 200, &listing);
+    }
+    h.respond("/v5/position/list", 200, EMPTY_LIST);
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    assert_eq!(
+        h.engine.store().order(STOP_LOSS).map(|o| o.status),
+        Some(OrderStatus::Open)
+    );
+    h.engine.store_mut().set_orders(vec![]);
+    assert_kept(&h, &TREE, true, "dropped");
+    h.requests.clear();
+    h
+}
+
+/// TEAL-289 audit: Bybit cancels an entry's attached TP/SL with it. An accepted or
+/// already-gone (`110001`) cancel of a dropped entry ends its kept leg copies too.
+#[test]
+fn an_accepted_batch_cancel_of_a_dropped_entry_ends_its_kept_legs() {
+    let mut h = dropped();
+    assert_kept(&h, &TREE, true, "dropped");
+    cancel(&mut h, 7, ORDER_ID);
+    let request = take_entry_cancel(&mut h, "/v5/order/cancel-batch");
+    h.reply(request, 200, BATCH_ACCEPTED);
+    assert_eq!(h.result(7), Some(&Ok("[]".to_owned())));
+    assert_kept(&h, &TREE, false, "accepted");
+}
+
+#[test]
+fn an_already_gone_batch_cancel_of_a_dropped_entry_ends_its_kept_legs() {
+    let mut h = dropped();
+    cancel(&mut h, 7, ORDER_ID);
+    let request = take_entry_cancel(&mut h, "/v5/order/cancel-batch");
+    h.reply(request, 200, BATCH_GONE);
+    assert_eq!(h.result(7), Some(&Ok("[]".to_owned())));
+    assert_kept(&h, &TREE, false, "110001");
+}
+
+#[test]
+fn an_accepted_single_cancel_of_a_dropped_entry_ends_its_kept_legs() {
+    let mut h = hyro_dropped();
+    cancel(&mut h, 7, ORDER_ID);
+    let request = take_entry_cancel(&mut h, "/v5/order/cancel");
+    h.reply(request, 200, SINGLE_ACCEPTED);
+    assert!(h.result(7).is_some_and(Result::is_ok), "{:?}", h.result(7));
+    assert_kept(&h, &TREE, false, "accepted");
+}
+
+#[test]
+fn an_already_gone_single_cancel_of_a_dropped_entry_ends_its_kept_legs() {
+    let mut h = hyro_dropped();
+    cancel(&mut h, 7, ORDER_ID);
+    let request = take_entry_cancel(&mut h, "/v5/order/cancel");
+    h.reply(request, 200, SINGLE_GONE);
+    assert!(h.result(7).is_some_and(Result::is_ok), "{:?}", h.result(7));
+    assert_kept(&h, &TREE, false, "110001");
+}
+
+/// Naming the entry with its legs still sends one cancel: the legs end with it.
+#[test]
+fn a_dropped_entry_named_with_its_legs_is_cancelled_once() {
+    for reply in [BATCH_ACCEPTED, BATCH_GONE] {
+        let mut h = dropped();
+        h.command(Command::CancelOrders {
+            command: 7,
+            ids: TREE.iter().map(|id| (*id).into()).collect(),
+        });
+        let request = take_entry_cancel(&mut h, "/v5/order/cancel-batch");
+        h.reply(request, 200, reply);
+        assert_eq!(h.result(7), Some(&Ok("[]".to_owned())), "{reply}");
+        assert_kept(&h, &TREE, false, reply);
+    }
+}
+
+/// An Unknown cancel of a dropped entry proves nothing: its legs keep their copies.
+#[test]
+fn an_unknown_cancel_of_a_dropped_entry_keeps_its_legs() {
+    let mut h = dropped();
+    cancel(&mut h, 7, ORDER_ID);
+    let request = take_entry_cancel(&mut h, "/v5/order/cancel-batch");
+    h.event(Event::HttpFailed {
+        request,
+        error: "connection reset",
+    });
+    assert_eq!(failure(&h, 7).outcome, Some(Outcome::Unknown));
+    h.advance(10_000.0);
+    assert_eq!(cancels(&h), 0, "never resent: {:?}", h.paths());
+    assert_kept(&h, &TREE, true, "unknown");
+}
+
+/// Control: an accepted cancel of a listed entry ends its listed legs; `110001`
+/// claims no cancellation (it may be a fill), so every listed row awaits the read.
+#[test]
+fn a_listed_entrys_cancel_keeps_its_listed_behaviour() {
+    for (reply, status) in [
+        (BATCH_ACCEPTED, OrderStatus::Canceled),
+        (BATCH_GONE, OrderStatus::Open),
+    ] {
+        let mut h = ready();
+        cancel(&mut h, 7, ORDER_ID);
+        let request = take_entry_cancel(&mut h, "/v5/order/cancel-batch");
+        h.reply(request, 200, reply);
+        assert_eq!(h.result(7), Some(&Ok("[]".to_owned())), "{reply}");
+        for id in TREE {
+            assert_eq!(
+                h.engine.store().order(id).map(|o| o.status),
+                Some(status),
+                "{reply}: {id}"
+            );
         }
     }
 }

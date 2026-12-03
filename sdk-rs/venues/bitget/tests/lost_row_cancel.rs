@@ -292,3 +292,156 @@ fn an_unproven_empty_ack_keeps_a_dropped_whole_position_stop() {
         );
     }
 }
+
+const PRESET_ENTRY: &str = r#"{"arg":{"channel":"orders"},"action":"snapshot","data":[{"orderId":"1","symbol":"BTCUSDT","size":"2","baseVolume":"0","price":"90","side":"buy","orderType":"limit","status":"live","presetStopLossPrice":"80","presetStopSurplusPrice":"120"}]}"#;
+const PRESET_TREE: [&str; 3] = ["1", "1__stop_loss", "1__take_profit"];
+const ACCEPTED: &str =
+    r#"{"code":"00000","data":{"successList":[{"orderId":"1"}],"failureList":[]}}"#;
+const GONE: &str = r#"{"code":"25204","msg":"Order does not exist"}"#;
+
+/// Entry `1` with its preset stop-loss and take-profit, listed or dropped by a snapshot.
+fn preset_entry(dropped: bool) -> Harness {
+    let mut h = Harness::classic();
+    h.private_message(PRESET_ENTRY);
+    for id in PRESET_TREE {
+        assert_eq!(
+            h.engine.store().order(id).unwrap().status,
+            OrderStatus::Open
+        );
+    }
+    if dropped {
+        h.engine.store_mut().set_orders(vec![]);
+        for id in PRESET_TREE {
+            assert!(h.engine.store().lost_order(id).is_some(), "{id}");
+        }
+    }
+    h.requests.clear();
+    h
+}
+
+fn cancel_ids(h: &mut Harness, command: u32, ids: &[&str]) {
+    h.command(Command::CancelOrders {
+        command,
+        ids: ids.iter().map(|id| (*id).into()).collect(),
+    });
+}
+
+/// The one batch cancel sent for the entry's native id; no leg gets a second.
+fn take_entry_cancel(h: &mut Harness) -> safe_cex_engine::RequestId {
+    let request = h.take("/batch-cancel-orders");
+    let body = request.body.as_deref().unwrap();
+    assert!(
+        body.contains(r#""orderIdList":[{"orderId":"1"}]"#),
+        "{body}"
+    );
+    assert!(
+        !h.requests.iter().any(|r| r.url.contains("cancel")),
+        "{:?}",
+        h.requests
+    );
+    request.id
+}
+
+/// TEAL-289 audit: Bitget cancels an entry's presets with it, so an accepted or
+/// already-gone (25204) cancel of a dropped entry ends its kept leg copies too.
+fn assert_dropped_entry_cancel_ends_its_kept_legs(reply: &str) {
+    let mut h = preset_entry(true);
+    cancel(&mut h, 7, "1");
+    let request = take_entry_cancel(&mut h);
+    h.reply(request, 200, reply);
+    assert!(
+        h.done.iter().any(|(id, r)| *id == 7 && r.is_ok()),
+        "{reply}: {:?}",
+        h.done
+    );
+    for id in PRESET_TREE {
+        assert!(h.engine.store().lost_order(id).is_none(), "{reply}: {id}");
+        assert!(h.engine.store().order(id).is_none(), "{reply}: {id}");
+    }
+}
+
+#[test]
+fn an_accepted_cancel_of_a_dropped_entry_ends_its_kept_preset_legs() {
+    assert_dropped_entry_cancel_ends_its_kept_legs(ACCEPTED);
+}
+
+#[test]
+fn an_already_gone_dropped_entry_ends_its_kept_preset_legs() {
+    assert_dropped_entry_cancel_ends_its_kept_legs(GONE);
+}
+
+/// Naming the entry and its legs still sends one cancel for the shared native id.
+#[test]
+fn a_dropped_entry_named_with_its_legs_is_cancelled_once() {
+    for reply in [ACCEPTED, GONE] {
+        let mut h = preset_entry(true);
+        cancel_ids(&mut h, 7, &PRESET_TREE);
+        let request = take_entry_cancel(&mut h);
+        h.reply(request, 200, reply);
+        assert!(
+            h.done.iter().any(|(id, r)| *id == 7 && r.is_ok()),
+            "{reply}"
+        );
+        for id in PRESET_TREE {
+            assert!(h.engine.store().lost_order(id).is_none(), "{reply}: {id}");
+        }
+    }
+}
+
+/// An Unknown cancel of a dropped entry proves nothing: the entry and both legs
+/// keep their copies, and nothing is resent.
+#[test]
+fn an_unknown_cancel_of_a_dropped_entry_keeps_its_legs() {
+    let mut h = preset_entry(true);
+    cancel(&mut h, 7, "1");
+    let request = take_entry_cancel(&mut h);
+    h.reply(request, 503, "unavailable");
+    assert_eq!(failure(&h).outcome, Some(Outcome::Unknown));
+    assert!(
+        !h.requests
+            .iter()
+            .any(|r| r.url.contains("batch-cancel-orders")),
+        "never resent: {:?}",
+        h.requests
+    );
+    for id in PRESET_TREE {
+        assert!(h.engine.store().lost_order(id).is_some(), "{id}");
+    }
+}
+
+/// Control: a listed entry's accepted or already-gone cancel ends its listed legs.
+#[test]
+fn a_listed_entrys_cancel_ends_its_listed_preset_legs() {
+    for reply in [ACCEPTED, GONE] {
+        let mut h = preset_entry(false);
+        cancel(&mut h, 7, "1");
+        let request = take_entry_cancel(&mut h);
+        h.reply(request, 200, reply);
+        assert!(
+            h.done.iter().any(|(id, r)| *id == 7 && r.is_ok()),
+            "{reply}"
+        );
+        for id in PRESET_TREE {
+            assert_eq!(
+                h.engine.store().order(id).map(|o| o.status),
+                Some(OrderStatus::Canceled),
+                "{reply}: {id}"
+            );
+        }
+    }
+}
+
+/// Control: another entry's kept legs are not this cancel's to end.
+#[test]
+fn a_dropped_entrys_cancel_leaves_another_entrys_kept_legs() {
+    let mut h = Harness::classic();
+    h.private_message(&PRESET_ENTRY.replace(r#""orderId":"1""#, r#""orderId":"2""#));
+    h.engine.store_mut().set_orders(vec![]);
+    h.requests.clear();
+    cancel(&mut h, 7, "1");
+    let request = h.take("/batch-cancel-orders");
+    h.reply(request.id, 200, ACCEPTED);
+    for id in ["2", "2__stop_loss", "2__take_profit"] {
+        assert!(h.engine.store().lost_order(id).is_some(), "{id}");
+    }
+}
