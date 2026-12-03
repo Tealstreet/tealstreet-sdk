@@ -186,6 +186,10 @@ Cancelling an unfilled single-lot WOO bracket entry also cancels its linked posi
 TP/SL (TEAL-182), unless a position on that side is open; a partly filled entry keeps it.
 Link and failure rules: `sdk-rs/venues/woo/README.md` "Entry-cancel TP/SL cascade".
 
+Cancelling an unfilled single-lot Binance USD-M, COIN-M or PM bracket entry also cancels
+its linked algo TP/SL (TEAL-178); a partly filled entry keeps them. Link and failure
+rules: `sdk-rs/venues/binance/README.md` "Entry-cancel TP/SL cascade".
+
 BingX sent cancel/amend invalid-input diagnostics carry only closed request shape;
 its bounds and replacement-provenance semantics live in `sdk-rs/venues/bingx/README.md`.
 
