@@ -818,6 +818,8 @@ export class RustEngineExchange extends BaseExchange {
   private pageWriteSupported?: boolean;
   private frameFedEngine = false;
   private sourceBaseline = false;
+  /** The page write engine's own baseline: it takes frames the UI rejected for display (TEAL-290). */
+  private pageBaseline = false;
   /** Recent (source write time - arrival) samples, and the offset last handed to the engine. */
   private sourceClockSamples: number[] = [];
   private sourceClockOffset?: number;
@@ -1410,30 +1412,38 @@ export class RustEngineExchange extends BaseExchange {
    */
   ingestSourceFrame = (frame: ArrayBuffer, snapshot: boolean): boolean => {
     if (!this.isWorkerMirror || this.isDisposed) return false;
-    if (!snapshot && !this.sourceBaseline) return false;
+    const host = this.frameFed && !this.engineFailure ? this.host : undefined;
+    const display = snapshot || this.sourceBaseline;
+    const page = host !== undefined && (snapshot || this.pageBaseline);
+    if (!display && !page) return false;
+    let rejected = false;
     // The source owns every account section, including algos and derived rows.
-    // The optional page write engine consumes the same bytes for its fences only.
-    if (!this.applyWorkerFrame(frame, snapshot)) {
-      this.sourceBaseline = false;
-      this.emitter.emit('frameFed:needsSnapshot');
-      return false;
+    if (display) {
+      if (this.applyWorkerFrame(frame, snapshot)) {
+        this.sourceBaseline = true;
+        this.nativeLoaded = new Frame(frame).status()?.loaded ?? this.nativeLoaded;
+        for (const wake of this.startupWaiters) wake();
+      } else {
+        this.sourceBaseline = false;
+        rejected = true;
+      }
     }
-    this.sourceBaseline = true;
-    this.nativeLoaded = new Frame(frame).status()?.loaded ?? this.nativeLoaded;
-    for (const wake of this.startupWaiters) wake();
-    const host = this.host;
-    if (this.frameFed && host && !this.engineFailure) {
+    // The page write engine reads only account sections, so a display rejection
+    // (books, candles, fills) must not starve the orders its cancels need (TEAL-290).
+    if (page) {
       this.noteSourceClock(host, frame);
       try {
         host.applyFrame(frame, snapshot);
         host.flush();
+        this.pageBaseline = true;
       } catch (error) {
-        this.sourceBaseline = false;
+        this.pageBaseline = false;
+        rejected = true;
         diagnosticConsole.error(`${this.name} source frame refused`, error);
-        if (!this.engineFailure) this.emitter.emit('frameFed:needsSnapshot');
-        return false;
       }
     }
+    if (rejected) this.emitter.emit('frameFed:needsSnapshot');
+    if (rejected || !display) return false;
     if (this.sourceOrdersAwaited !== undefined && sourceFrameHasOrders(frame)) this.settleSourceOrders();
     return true;
   };
