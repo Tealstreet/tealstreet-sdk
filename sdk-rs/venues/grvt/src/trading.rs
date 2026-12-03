@@ -79,10 +79,17 @@ impl Request {
             .is_some_and(|edit| edit.restoring)
     }
     pub(crate) fn is_read(&self) -> bool {
+        if self.is_public() {
+            return true;
+        }
         matches!(
             self.step.effect,
             Effect::Inspect(_) | Effect::Verify(_) | Effect::ReadSymbol(_)
         )
+    }
+    /// The amend's live book read goes to GRVT's public market data, not the trade API.
+    pub(crate) fn is_public(&self) -> bool {
+        matches!(self.step.effect, Effect::Book(_))
     }
     pub(crate) fn is_symbol_read(&self) -> bool {
         matches!(self.step.effect, Effect::ReadSymbol(_))
@@ -141,13 +148,18 @@ struct Step {
 }
 enum Effect {
     Place(Box<Order>),
+    /// A post-only amend's live book read before its cancel (TEAL-241).
+    Book(Box<amend_checks::BookCheck>),
     Cancel(String),
     CancelSymbol(String),
     ReadSymbol(Box<CancelRead>),
     CancelExact(Target),
     Inspect(Box<Amend>),
     Verify(Target),
-    Leverage { symbol: String, leverage: f64 },
+    Leverage {
+        symbol: String,
+        leverage: f64,
+    },
 }
 struct CancelScope {
     instrument: String,
@@ -1661,6 +1673,12 @@ impl Grvt {
         error: &str,
         outcome: Outcome,
     ) {
+        if let Effect::Book(check) = &request.step.effect {
+            // Only a read has run, so the order is untouched whatever the failure.
+            let refusal = check.unreadable();
+            self.trade_failed_error(cx, request, refusal, Outcome::NotSent);
+            return;
+        }
         self.trade_failed_error(cx, request, VenueError::new(error), outcome);
     }
     fn trade_failed_error(
@@ -1984,6 +2002,31 @@ impl Grvt {
                         conditional.then_some((semantics.market, semantics.legs[0].price.0)),
                         &mut HashSet::new(),
                     )?;
+                    // GRVT's refusals that would land after the cancel are refused first.
+                    let book = if conditional {
+                        None
+                    } else {
+                        let Effect::Place(order) = &replacement.effect else {
+                            unreachable!()
+                        };
+                        let market = cx
+                            .store
+                            .market(&order.symbol)
+                            .ok_or("Unknown GRVT replacement market")?;
+                        let min_notional =
+                            self.metadata.get(&market.id).and_then(|i| i.min_notional);
+                        amend_checks::check_min_notional(
+                            order,
+                            min_notional,
+                            market.precision.price,
+                        )?;
+                        amend_checks::book_step(
+                            order,
+                            &market.id,
+                            market.precision.price,
+                            order.price != source.price,
+                        )
+                    };
                     let standalone = source.close == Some(true)
                         || decoded.native_id.as_ref().is_some_and(|native| {
                             self.trading.standalone.get(&amend.target.id) == Some(native)
@@ -2019,6 +2062,7 @@ impl Grvt {
                     }
                     request.plan.guard = Some(target.clone());
                     request.plan.affected.push(target.id.clone());
+                    request.plan.steps.extend(book);
                     request.plan.steps.push_back(Step {
                         signing: None,
                         path: CANCEL,
@@ -2033,6 +2077,7 @@ impl Grvt {
                     });
                     request.plan.steps.push_back(replacement);
                 }
+                Effect::Book(check) => check.check(response.body)?,
                 Effect::Verify(target) => {
                     self.guard_amend(cx, target)?;
                     let raw: Reply<'_> = serde_json::from_str(response.body)
@@ -2152,3 +2197,5 @@ fn ensure_identity(
 fn not_sent(error: impl Into<VenueError>) -> VenueError {
     error.into().outcome(Outcome::NotSent)
 }
+
+mod amend_checks;

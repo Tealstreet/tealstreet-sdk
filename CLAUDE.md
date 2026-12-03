@@ -103,6 +103,11 @@ ApeX Omni has no order modify and enforces no limit-price band (live, TEAL-29), 
 cancel-then-replace with no band check. A code 3 replacement refusal is proven only by its exact
 margin or reduce-only key. See `sdk-rs/venues/apexomni/README.md` "Limit amends".
 
+GRVT has no order modify and enforces no limit-price band (live, TEAL-241). Its bulk
+cancel-replace places the new order even when the target is already gone, so amends keep
+cancel → proof → place, refusing `notSent` first a replacement under `min_notional` and a
+post-only move onto the live best quote. See `sdk-rs/venues/grvt/README.md` "Limit amends".
+
 Lighter placements complete only on venue proof (an `accountOrders` row or a
 failed `tx`), never on the `sendTx` ACK alone; plain limit amends are one native
 modify, completed only by its executed `tx`. A failed or unproven transaction
