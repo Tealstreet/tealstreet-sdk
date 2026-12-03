@@ -1396,3 +1396,123 @@ fn an_omitted_amend_whose_order_a_frame_ends_is_settled() {
     assert!(reads.len() <= 3, "the ended amend owes no reads: {reads:?}");
     assert_eq!(amend_reports(&seen), 0, "{seen:?}");
 }
+
+fn private_snapshot(e: &mut Engine<PhemexPerpetuals>, socket: SocketId, now: f64, rows: Value) {
+    let text = json!({"type":"snapshot","orders_p":rows}).to_string();
+    at(
+        e,
+        now,
+        Event::WsMessage {
+            socket,
+            text: &text,
+        },
+    );
+}
+
+/// Accepts a replace to 67900, reconnects the private socket, then answers the census
+/// with `census` and delivers the fresh socket's snapshot of the pre-replace row.
+fn census_before_reconnect_snapshot(census: &str) -> Engine<PhemexPerpetuals> {
+    let (mut e, socket) = authenticated("Merged");
+    let pre_replace = json!({
+        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+        "ordType":"Limit","ordStatus":"New","execStatus":"New","orderQty":"0.1","cumQty":"0",
+        "leavesQty":"0.1","priceRp":"69000","timeInForce":"GoodTillCancel",
+        "transactTimeNs":1_900_000_000_u64
+    });
+    private_snapshot(&mut e, socket, 1000., json!([pre_replace]));
+    assert_open_at(&e, 69000.);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census_timer, _) = census_timers(&a, 1001.);
+    let closed = at(&mut e, 1010., Event::WsClosed { socket, code: 1006 });
+    let (retry, retry_at) = latest_timer(&closed).expect("reconnect timer");
+    let fresh = at(&mut e, retry_at, Event::TimerFired { timer: retry })
+        .into_iter()
+        .find_map(|a| match a {
+            Action::WsConnect {
+                socket,
+                channel: Some(safe_cex_engine::SocketChannel::Private),
+                ..
+            } => Some(socket),
+            _ => None,
+        })
+        .expect("private reconnect");
+    let now = retry_at.max(1251.);
+    e.handle(now, Event::WsOpened { socket: fresh });
+    e.handle(
+        now,
+        Event::WsMessage {
+            socket: fresh,
+            text: r#"{"id":999,"result":{"status":"success"}}"#,
+        },
+    );
+    e.drain_actions().for_each(drop);
+    let seen = at(
+        &mut e,
+        now + 1.,
+        Event::TimerFired {
+            timer: census_timer,
+        },
+    );
+    let (read, _) = next_read(&mut e, seen);
+    assert_eq!(read.len(), 1);
+    reply(&mut e, now + 2., &read[0], 200, census);
+    private_snapshot(&mut e, fresh, now + 3., json!([pre_replace]));
+    e
+}
+
+/// Review on #4042 at ad9f4993: a census that moves the row after the private socket
+/// reconnected leaves that socket's snapshot older than the row, so the snapshot
+/// never drops the order still resting on Phemex.
+#[test]
+fn a_snapshot_older_than_the_census_row_keeps_the_amended_order() {
+    let e = census_before_reconnect_snapshot(&listed("67900"));
+    assert_open_at(&e, 67900.);
+}
+
+/// Control: a census listing the snapshot's own row moves no version, and the
+/// snapshot keeps the order at its listed price.
+#[test]
+fn a_snapshot_matching_the_census_row_keeps_the_order() {
+    let lagging = rows(vec![json!({
+        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+        "orderType":"Limit","ordStatus":"New","orderQtyRq":"0.1","cumQtyRq":"0",
+        "leavesQtyRq":"0.1","priceRp":"69000","timeInForce":"GoodTillCancel",
+        "transactTimeNs":1_900_000_000_u64
+    })]);
+    let e = census_before_reconnect_snapshot(&lagging);
+    assert_open_at(&e, 69000.);
+}
+
+/// Review on #4042 at ad9f4993: the census that shows the accepted price settles the
+/// amend, so a later price from another source neither re-owes it to the confirming
+/// census nor holds a resize.
+#[test]
+fn a_census_showing_the_accepted_price_settles_the_amend() {
+    let (mut e, socket) = authenticated("OneWay");
+    resting(&mut e, socket);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, confirm) = census_timers(&a, 1001.);
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    reply(&mut e, 1300., &read[0], 200, &listed("67900"));
+    assert_open_at(&e, 67900.);
+    let mut moved = replace_rows("67900", "68500")[1].clone();
+    moved["transactTimeNs"] = json!(1_990_000_000_u64);
+    ws_orders(&mut e, socket, vec![moved]);
+    assert_open_at(&e, 68500.);
+    let seen = at(&mut e, 3001., Event::TimerFired { timer: confirm });
+    assert!(open_order_reads(&seen).is_empty(), "{seen:?}");
+    let held = resize(&mut e, 3100.);
+    let cancel = writes(&held);
+    assert_eq!(
+        cancel.len(),
+        1,
+        "the settled amend holds no resize: {held:?}"
+    );
+    assert!(
+        cancel[0].url.contains("/g-orders/cancel?"),
+        "{}",
+        cancel[0].url
+    );
+}

@@ -14,7 +14,9 @@ on a growing backoff, up to 4 such reads; after those, or on a symbol whose rows
 is reported unconfirmed. An order that has ended (gone, Closed or Canceled) owes no census; a pending
 cancel or update has not ended it, so a listed price it kept off the row is still owed. A census that moves a row holds that row's
 version and moves its fill quantities with its price, so an older frame can neither put its
-price back nor leave a fill unstored. A resize or bracket edit, which inherits the row's price,
+price back nor leave a fill unstored. Like any write, a row move makes a private snapshot already
+pending merge-only, since its rows may predate the move. A census that shows the accepted price
+settles the amend, so the confirming census no longer owes it, unless an ack followed that read. A resize or bracket edit, which inherits the row's price,
 waits while an accepted price is still owed. Frame-fed, no census runs: the price is owed until
 the source's frames show it or end the order. However reads fail or are outrun, an amend still
 unproven 30 s after its ack is reported unconfirmed and stops holding edits, and a reconcile

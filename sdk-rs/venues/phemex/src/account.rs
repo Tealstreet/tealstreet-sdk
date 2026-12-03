@@ -2676,9 +2676,13 @@ impl PhemexPerpetuals {
                     }
                 });
                 // The moved row now holds this version, so an older frame fails the frame
-                // path's version check instead of putting its price back.
-                if moved && *version > 0 {
-                    self.account.order_versions.insert(id.clone(), *version);
+                // path's version check instead of putting its price back. As for any
+                // write, a snapshot already pending only merges: its rows may predate this.
+                if moved {
+                    if *version > 0 {
+                        self.account.order_versions.insert(id.clone(), *version);
+                    }
+                    self.account.order_revision += 1;
                 }
             }
         }
@@ -2695,6 +2699,39 @@ impl PhemexPerpetuals {
                         || !shown.contains(id.as_str()))
             });
         }
+        // A shown price settles its amend, so the confirming census owes it no longer;
+        // a fresh census still pending means an ack since this read, whose price is owed.
+        if (self.account.amend_census.get(&read.symbol)).is_some_and(|burst| burst.census.is_some())
+        {
+            return;
+        }
+        let settled: Vec<String> = (shown.into_iter())
+            .filter(|id| {
+                self.account.amend_accepted.contains_key(*id)
+                    && !Self::amend_ended(cx, id)
+                    && !self.amend_owed_by_read(&read.symbol, id)
+            })
+            .map(str::to_owned)
+            .collect();
+        for id in settled {
+            if let Some(accepted) = self.account.amend_accepted.remove(&id) {
+                cx.clear_timer(accepted.deadline);
+            }
+            if let Some(burst) = self.account.amend_census.get_mut(&read.symbol) {
+                burst.ids.retain(|owed| *owed != id);
+                if burst.ids.is_empty()
+                    && let Some(burst) = self.account.amend_census.remove(&read.symbol)
+                {
+                    for timer in [burst.census, burst.confirm].into_iter().flatten() {
+                        cx.clear_timer(timer);
+                    }
+                }
+            }
+        }
+    }
+    fn amend_owed_by_read(&self, symbol: &str, id: &str) -> bool {
+        (self.account.reconcile.get(symbol))
+            .is_some_and(|entry| entry.amended.iter().any(|(owed, _)| owed == id))
     }
     /// Whether the stored row shows the amend's accepted price. A retired amend owes none.
     fn amend_shown(&self, cx: &Cx<'_, Pending>, id: &str) -> bool {
