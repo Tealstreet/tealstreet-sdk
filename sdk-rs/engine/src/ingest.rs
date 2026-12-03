@@ -989,6 +989,55 @@ pub(crate) mod tests {
         (store, applied)
     }
 
+    /// TEAL-290: a snapshot resets the account first, so a section that fails before
+    /// ORDERS must not leave the page engine with no orders while its UI shows them.
+    #[test]
+    fn a_snapshot_keeps_its_orders_when_an_earlier_section_fails() {
+        use crate::model::{Order, OrderSide, OrderStatus, OrderType};
+        let mut source = Store::default();
+        source.set_markets(vec![market("BTCUSDT")]);
+        source.set_orders(vec![Order {
+            id: "resting".into(),
+            parent_id: None,
+            status: OrderStatus::Open,
+            symbol: "BTCUSDT".into(),
+            kind: OrderType::Limit,
+            side: OrderSide::Buy,
+            price: 90.0,
+            amount: 1.0,
+            filled: 0.0,
+            remaining: 1.0,
+            reduce_only: false,
+            close: None,
+            client_order_id: None,
+            time_in_force: None,
+            last_update: 1.0,
+            trigger_type: None,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        }]);
+        let mut writer = FrameWriter::new(Vec::new(), 0.0);
+        writer.begin(section::TICKER_OBSERVATIONS);
+        writer.u32(1);
+        writer.end();
+        source.write(&source.account_snapshot(), &mut writer);
+        let frame = writer.finish();
+        let mut store = Store::default();
+        let refused = apply(
+            &mut store,
+            &mut IngestState::default(),
+            &parse(&frame).unwrap(),
+            true,
+        );
+        assert!(
+            refused.is_err(),
+            "the malformed section still refuses the frame"
+        );
+        assert_eq!(store.orders(), source.orders());
+        assert!(store.loaded().orders);
+    }
+
     #[test]
     fn a_frame_parses_into_sections_and_its_string_table() {
         let mut writer = FrameWriter::new(Vec::new(), 0.0);

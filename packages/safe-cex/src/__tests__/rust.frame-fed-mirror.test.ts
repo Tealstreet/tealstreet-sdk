@@ -12,6 +12,7 @@ import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import {
   PAGE_MARKETS_LOADING,
   PAGE_MARKETS_MISSING,
+  PAGE_ORDERS_WAIT_MS,
   RustEngineExchange,
   setWasmEngineLoader,
 } from '../exchanges/rust/rust.exchange';
@@ -35,19 +36,35 @@ type Fake = {
   offsets: Array<number | undefined>;
   /** Whether the page engine's own instrument catalogue has loaded, as its frames report. */
   marketsLoaded: boolean;
+  /** Whether the page engine holds its source's orders, as its frames report. */
+  ordersLoaded: boolean;
 };
 
 let lastModule: WasmEngineModule | undefined;
 
 const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as ExchangeName } = {}): Fake => {
-  const fake: Fake = { commands: [], applied: [], started: 0, constructed: 0, offsets: [], marketsLoaded: true };
+  const fake: Fake = {
+    commands: [],
+    applied: [],
+    started: 0,
+    constructed: 0,
+    offsets: [],
+    marketsLoaded: true,
+    ordersLoaded: true,
+  };
   const idle = () => '[]';
   const frame = () =>
     new Uint8Array(
       consumerFrame({
         markets: [],
         tickers: [],
-        loaded: { markets: fake.marketsLoaded, tickers: true, balance: true, orders: true, positions: true },
+        loaded: {
+          markets: fake.marketsLoaded,
+          tickers: true,
+          balance: true,
+          orders: fake.ordersLoaded,
+          positions: true,
+        },
       }),
     );
   const engine = {
@@ -112,7 +129,7 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
   return fake;
 };
 
-const mirrorWith = (fake: Fake, failure?: Record<string, unknown>) => {
+const mirrorWith = (fake: Fake, failure?: Record<string, unknown>, results: Record<string, unknown> = {}) => {
   void fake;
   const exchange = new RustEngineExchange(
     'bybit',
@@ -129,11 +146,13 @@ const mirrorWith = (fake: Fake, failure?: Record<string, unknown>) => {
       return;
     }
     const result =
-      event.method === 'stopAccountAlgos'
-        ? { stoppedChasers: ['c-1'], stoppedTwaps: [] }
-        : event.method.startsWith('fetch')
-          ? []
-          : null;
+      event.method in results
+        ? results[event.method]
+        : event.method === 'stopAccountAlgos'
+          ? { stoppedChasers: ['c-1'], stoppedTwaps: [] }
+          : event.method.startsWith('fetch')
+            ? []
+            : null;
     exchange.emitter.emit('callMethod:done', { requestId: event.requestId, success: true, result });
   });
   return { exchange, calls, orderAsks };
@@ -891,6 +910,122 @@ describe('frame-fed main-thread mirror', () => {
     expect(needsSnapshot).toHaveBeenCalledTimes(3);
     expect(exchange.ingestSourceFrame(consumerFrame({}), true)).toBe(true);
     expect(exchange.ingestSourceFrame(consumerFrame({}), false)).toBe(true);
+  });
+
+  const restingOrder = {
+    id: 'resting',
+    symbol: 'BTCUSDT',
+    status: OrderStatus.Open,
+    type: OrderType.Limit,
+    side: OrderSide.Buy,
+    price: 90,
+    amount: 1,
+    filled: 0,
+    remaining: 1,
+    reduceOnly: false,
+  } as Order;
+
+  // #4061 review: a refused UI snapshot leaves only the page engine on the stream.
+  it('keeps feeding the page engine when the UI refuses a snapshot the page engine took', async () => {
+    const fake = fakeEngine();
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    const needsSnapshot = vi.fn();
+    exchange.on('frameFed:needsSnapshot', needsSnapshot);
+    const store = exchange.store as FrameStore;
+    vi.spyOn(store, 'ingest').mockImplementationOnce(() => {
+      throw new FrameApplyError('frame refused');
+    });
+    const snapshot = consumerFrame({ orders: [restingOrder] });
+    expect(exchange.ingestSourceFrame(snapshot, true)).toBe(false);
+    expect(fake.applied).toEqual([{ snapshot: true, bytes: snapshot.byteLength }]);
+    expect(needsSnapshot).toHaveBeenCalledOnce();
+    const delta = consumerFrame({ orders: [] });
+    expect(exchange.ingestSourceFrame(delta, false)).toBe(false);
+    expect(fake.applied.at(-1)).toEqual({ snapshot: false, bytes: delta.byteLength });
+    expect(needsSnapshot).toHaveBeenCalledOnce();
+  });
+
+  // #4061 review: a page engine that becomes ready after the UI's baseline asks for its own.
+  it('asks for a snapshot when the page engine becomes ready after the UI baseline', async () => {
+    const fake = fakeEngine();
+    const module = lastModule!;
+    let release!: (module: WasmEngineModule) => void;
+    const loading = new Promise<WasmEngineModule>((resolve) => {
+      release = resolve;
+    });
+    setWasmEngineLoader(() => loading);
+    exchange = mirrorWith(fake).exchange;
+    const ready = exchange.frameFedReady;
+    expect(exchange.ingestSourceFrame(consumerFrame({}), true)).toBe(true);
+    release(module);
+    await ready;
+    const needsSnapshot = vi.fn();
+    exchange.on('frameFed:needsSnapshot', needsSnapshot);
+    expect(exchange.ingestSourceFrame(consumerFrame({}), false)).toBe(false);
+    expect(fake.applied).toEqual([]);
+    expect(needsSnapshot).toHaveBeenCalledOnce();
+    expect(exchange.ingestSourceFrame(consumerFrame({}), true)).toBe(true);
+    expect(fake.applied.map((frame) => frame.snapshot)).toEqual([true]);
+  });
+
+  // TEAL-290: the UI's own frame-recovery snapshot must reach the page engine too.
+  it('hands the UI frame-recovery snapshot to the page engine', async () => {
+    const fake = fakeEngine();
+    const recovery = consumerFrame({ orders: [restingOrder] });
+    exchange = mirrorWith(fake, undefined, { fetchEngineSnapshot: { frame: recovery } }).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    const store = exchange.store as FrameStore;
+    const ingest = store.ingest.bind(store);
+    vi.spyOn(store, 'ingest').mockImplementationOnce((frame, options) => {
+      ingest(frame, options);
+      throw new FrameApplyError('Order book snapshot required for BTCUSDT', true);
+    });
+    fake.refuseNext = true;
+    exchange.ingestSourceFrame(consumerFrame({}), false);
+    await vi.waitFor(() => expect(fake.applied.at(-1)).toEqual({ snapshot: true, bytes: recovery.byteLength }));
+    const delta = consumerFrame({ orders: [] });
+    exchange.ingestSourceFrame(delta, false);
+    expect(fake.applied.at(-1)).toEqual({ snapshot: false, bytes: delta.byteLength });
+  });
+
+  // TEAL-290: a cancel waits, bounded, for the page engine's orders rather than being
+  // refused for a row its UI already shows.
+  it('holds a cancel until the page engine has its orders', async () => {
+    const fake = fakeEngine();
+    fake.ordersLoaded = false;
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    const cancels = () => fake.commands.filter(({ op }) => op.startsWith('cancelOrders'));
+    const pending = exchange.cancelOrders([restingOrder]);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(cancels()).toEqual([]);
+    fake.ordersLoaded = true;
+    exchange.ingestSourceFrame(consumerFrame({}), false);
+    await pending;
+    expect(cancels()).toHaveLength(1);
+  });
+
+  it('sends a held cancel once the page orders wait runs out, for the engine to answer', async () => {
+    const fake = fakeEngine();
+    fake.ordersLoaded = false;
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    vi.useFakeTimers();
+    try {
+      const cancels = () => fake.commands.filter(({ op }) => op.startsWith('cancelOrders'));
+      const pending = exchange.cancelOrders([restingOrder]);
+      await vi.advanceTimersByTimeAsync(PAGE_ORDERS_WAIT_MS - 1);
+      expect(cancels()).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      await pending;
+      expect(cancels()).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("measures its data source's clock from the frames it ingests", async () => {
