@@ -3031,6 +3031,13 @@ alone measures 18561815 in its own run 47123560729 (jobs 144314861647 and
 retention in `engine/src/store.rs`; master contributes none. Every family job passes
 and keeps its cap. Rule 17 gives ceil((18581797 + 10 KiB) / 1 KiB) KiB = 18592768.
 
+Re-measured at head `0e52d75a` merged onto master `df48f8ce`: 18590862 B against
+master's own 18570866 (run 47132091147, job 144345416335), so #4070 grows combined
+by 19996 B. Master `242fd0f1` then raised combined to 18573312 for GRVT
+fill-after-cancel (`1e652ee4`) and measures 18577572 in run 47141914967 (job
+144380581108). Merging master into #4070 takes rule 17 on that base:
+ceil((18577572 + 19996 + 10 KiB) / 1 KiB) KiB = 18608128.
+
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined | 18581797 | 18562048 | 18592768 |
+| combined | 18597568 (18577572 + 19996) | 18573312 | 18608128 |
