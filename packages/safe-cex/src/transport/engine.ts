@@ -324,7 +324,7 @@ export const resolveEngineRoutingPlan = (
     throw new Error('Custom transports must supply their own native host routing plan');
   }
   const { routing, restRouting } = resolved(exchange, options, provider);
-  const publicCorsProxy = ['asterdex', 'txflow'].includes(exchange) ? provider.publicCorsProxy() : undefined;
+  const publicCorsProxy = ['asterdex', 'derive', 'txflow'].includes(exchange) ? provider.publicCorsProxy() : undefined;
   const http = (credentialIntent: CredentialIntent): EngineHttpRoute => {
     const route = restRoute(
       provider,

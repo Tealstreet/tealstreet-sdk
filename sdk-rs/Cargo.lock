@@ -4402,6 +4402,8 @@ dependencies = [
  "alloy-signer",
  "alloy-signer-local",
  "safe-cex-crypto",
+ "safe-cex-engine",
+ "serde",
  "serde_json",
 ]
 
@@ -4594,6 +4596,7 @@ dependencies = [
  "safe-cex-venue-bybit",
  "safe-cex-venue-coinbase",
  "safe-cex-venue-cryptocom",
+ "safe-cex-venue-derive",
  "safe-cex-venue-grvt",
  "safe-cex-venue-hyperliquid",
  "safe-cex-venue-kraken",

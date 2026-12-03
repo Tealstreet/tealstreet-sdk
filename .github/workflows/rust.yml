@@ -170,7 +170,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        family: [apexomni, asterdex, backpack, binance, bingx, bitget, bitrue, bitunix, blofin, bybit, coinbase, cryptocom, grvt, hyperliquid, kraken, kucoin, kucoinspot, lighter, mexc, okx, orderly, paradex, phemex, polymarket, txflow, weex, woo, combined]
+        family: [apexomni, asterdex, backpack, binance, bingx, bitget, bitrue, bitunix, blofin, bybit, coinbase, cryptocom, derive, grvt, hyperliquid, kraken, kucoin, kucoinspot, lighter, mexc, okx, orderly, paradex, phemex, polymarket, txflow, weex, woo, combined]
     env:
       WASM_BINDGEN_VERSION: 0.2.129
       SAFE_CEX_WASM_OPT: required

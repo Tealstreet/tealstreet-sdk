@@ -875,6 +875,15 @@ function validBitunixSignature(key, nonce, timestamp, sign, query, body) {
 }
 
 export const VENUES = {
+  derive: {
+    rust: 'derive',
+    ts: { module: `${root}/derive/derive.exchange.ts`, className: 'DeriveExchange', name: 'derive' },
+    requestKey: typedRequest,
+    requestBodies: true,
+    matchRequestBody: true,
+    compareSubscriptions: true,
+    recordPublicCorsDirect: true,
+  },
   txflow: {
     rust: 'txflow',
     // Agent actions use the fixed testnet domain; an explicit default is wire-equivalent.
