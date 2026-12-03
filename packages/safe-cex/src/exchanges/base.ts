@@ -481,8 +481,8 @@ export interface Exchange {
   externalPublicDataProvider?: ExternalPublicDataProvider | InProcessPublicDataProvider;
 
   get name(): ExchangeName;
-  /** Opaque identity for this instance's page telemetry, stable for its lifetime. */
-  get engineInstanceId(): string;
+  /** Stable page-telemetry identity when this implementation owns an SDK engine. */
+  readonly engineInstanceId?: string;
   get isOnline(): boolean;
   /** What this venue can answer. Rust venues know theirs once the engine exists. */
   get capabilities(): ExchangeCapabilities;

@@ -1949,6 +1949,9 @@ the kind rather than venue text.
 
 Page-path exceptions also carry `context.engine.instanceId`, a random opaque ID
 minted once per exchange instance and exposed as `exchange.engineInstanceId`.
+The getter is always present on `BaseExchange`; the `Exchange` interface makes
+it optional so external implementations such as NX's DELEGATED proxy remain
+compatible. Only install a page-engine cleanup mark when the ID is present.
 When the refusing error has a valid host `commandId`, `context.engine.commandId`
 identifies the native command, but the caller learns it after capture. To mark a
 cleanup before calling it, mint a fresh `createCancelTelemetry()` object, record

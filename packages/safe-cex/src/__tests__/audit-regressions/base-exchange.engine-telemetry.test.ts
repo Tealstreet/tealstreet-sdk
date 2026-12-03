@@ -1,6 +1,6 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, expectTypeOf, it, vi } from 'vitest';
 
-import { BaseExchange } from '../../exchanges/base';
+import { BaseExchange, type Exchange } from '../../exchanges/base';
 import { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
 import { cancelTelemetryId, createCancelTelemetry, setTelemetrySink } from '../../telemetry';
@@ -17,6 +17,11 @@ afterEach(() => {
   exchanges.splice(0).forEach((exchange) => exchange.dispose());
   setTelemetrySink({});
   vi.unstubAllGlobals();
+});
+
+it('accepts external exchange implementations without page-engine telemetry', () => {
+  expectTypeOf<Omit<Exchange, 'engineInstanceId'>>().toExtend<Exchange>();
+  expectTypeOf<BaseExchange['engineInstanceId']>().toEqualTypeOf<string>();
 });
 
 it.each(['base', 'rust'] as const)(
