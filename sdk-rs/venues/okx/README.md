@@ -206,6 +206,25 @@ With no refused rows the command completes. Rows that are
 unproven, identity-mismatched or timed out (`51412`, etc.) still stop as Unknown,
 and nothing is retried. Pins: `tests/cancel_partial.rs`.
 
+## Cancelling a dropped row (TEAL-289)
+
+A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or
+a page engine's later source snapshot) is cancelled from that kept copy by
+`CancelOrders`, on its own instrument and by its own kind's route: an ordinary
+order through `cancel-batch-orders`, an algo (including a size-0 entire-position
+TP/SL) through `cancel-algos` by its algoId (AGT-394). A kept leg whose sibling
+leg is held as a row takes the leg deletion above; one whose sibling is known only
+from its own kept copy is refused NotSent, since `cancel-algos` could take both
+legs. An accepted cancel or a `51400` answer ends the copy; an Unknown answer
+keeps it and is never resent. A copy is never marked `Canceling`, so nothing
+restores it. An id with no row, kept copy or placement ack is still refused
+NotSent and never guessed onto an instrument (TEAL-23): "Open orders are still
+loading" while the store's orders are unloaded, otherwise "isn’t among your open
+orders". OKX's account-readiness gate still refuses every write first, so a page
+engine whose source arrived without orders cancels nothing until they arrive.
+`CancelOrdersWithSymbols` stays unplanned and refused (#3850). Pins:
+`tests/trading/lost_row_cancel.rs`.
+
 ## Entry-cancel TP/SL cascade (TEAL-19)
 
 OKX keeps attached TP/SL as standalone `order-algo` writes, so cancelling only

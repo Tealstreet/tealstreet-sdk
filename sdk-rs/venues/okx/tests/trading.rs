@@ -1,10 +1,10 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #![allow(dead_code)]
+#[path = "trading/lost_row_cancel.rs"]
+mod lost_row_cancel;
 mod support;
 #[path = "support/unknown_exceptions.rs"]
 mod unknown_exceptions;
-#[path = "trading/lost_row_cancel.rs"]
-mod lost_row_cancel;
 use crate::support::*;
 use safe_cex_engine::model::PlaceOrderOpts;
 use safe_cex_engine::{Action, Command, Engine, Event, Notice};

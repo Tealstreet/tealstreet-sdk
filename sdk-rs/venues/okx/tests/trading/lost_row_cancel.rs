@@ -117,7 +117,10 @@ fn a_dropped_open_limit_is_cancelled_on_its_own_instrument() {
     );
     let out = ack(&mut e, request, false);
     assert_eq!(terminals(&out, 7), [Ok("[]".to_owned())]);
-    assert!(e.store().lost_order("1").is_none(), "an accepted cancel ends the copy");
+    assert!(
+        e.store().lost_order("1").is_none(),
+        "an accepted cancel ends the copy"
+    );
 }
 
 /// The algo route comes from the copy's own kind: a stop and an entire-position
@@ -152,13 +155,8 @@ fn a_dropped_leg_of_a_two_leg_algo_never_cancels_its_sibling() {
         stored("93_sl", OrderType::StopLoss),
         stored("93_tp", OrderType::TakeProfit),
     ]);
-    let out = cancel(&mut e, 7, &["93_sl"], 5.0);
-    assert!(
-        !writes(&out)
-            .iter()
-            .any(|a| url(a).ends_with("/cancel-algos")),
-        "{out:?}"
-    );
+    refusal(&cancel(&mut e, 7, &["93_sl"], 5.0), 7);
+    assert!(e.store().lost_order("93_sl").is_some());
 }
 
 /// OKX's 51400 for a kept copy answers as it does for a listed row, and the copy ends.
@@ -188,30 +186,44 @@ fn a_dropped_row_the_venue_no_longer_has_ends_its_copy() {
     assert!(e.store().order("1").is_none());
 }
 
-/// An unknown cancel of a kept copy is never resent: the copy stays for the census.
+/// An unknown cancel of a kept copy is never resent: the copy stays, unmarked, for the
+/// census. A copy is never marked Canceling, so no restore can end a size-0 stop's.
 #[test]
 fn an_unknown_cancel_of_a_dropped_row_is_not_resent() {
-    let mut e = dropped(vec![limit("1")]);
-    let out = cancel(&mut e, 7, &["1"], 5.0);
-    let Action::Http(request) = only_write(&out, "/api/v5/trade/cancel-batch-orders") else {
-        unreachable!()
-    };
-    e.handle(
-        6.0,
-        Event::HttpFailed {
-            request: request.id,
-            error: "connection reset",
-        },
-    );
-    let mut after = prepared(&mut e, 6.0);
-    let results = terminals(&after, 7);
-    let [Err(error)] = results.as_slice() else {
-        panic!("one failed terminal: {results:?}")
-    };
-    assert_eq!(error.outcome, Some(Outcome::Unknown));
-    after.extend(fire_armed(&mut e, &after.clone(), 30_000.0));
-    assert!(writes(&after).is_empty(), "never resent: {after:?}");
-    assert!(e.store().lost_order("1").is_some());
+    let mut whole_position = stored("92_sl", OrderType::StopLoss);
+    whole_position.amount = 0.0;
+    whole_position.remaining = 0.0;
+    for (row, path) in [
+        (limit("1"), "/api/v5/trade/cancel-batch-orders"),
+        (whole_position, "/api/v5/trade/cancel-algos"),
+    ] {
+        let id = row.id.clone();
+        let mut e = dropped(vec![row]);
+        let out = cancel(&mut e, 7, &[id.as_str()], 5.0);
+        let Action::Http(request) = only_write(&out, path) else {
+            unreachable!()
+        };
+        e.handle(
+            6.0,
+            Event::HttpFailed {
+                request: request.id,
+                error: "connection reset",
+            },
+        );
+        let mut after = prepared(&mut e, 6.0);
+        let results = terminals(&after, 7);
+        let [Err(error)] = results.as_slice() else {
+            panic!("{id}: one failed terminal: {results:?}")
+        };
+        assert_eq!(error.outcome, Some(Outcome::Unknown), "{id}");
+        after.extend(fire_armed(&mut e, &after.clone(), 30_000.0));
+        assert!(writes(&after).is_empty(), "{id} never resent: {after:?}");
+        assert_eq!(
+            e.store().lost_order(&id).map(|o| o.status),
+            Some(safe_cex_engine::model::OrderStatus::Open),
+            "{id}"
+        );
+    }
 }
 
 #[test]
@@ -224,53 +236,30 @@ fn a_rowless_id_with_no_copy_is_refused_unsent_and_says_so_plainly() {
     );
 }
 
-/// A named cancel of a dropped row goes by the kept copy's own instrument, never
-/// the name's (TEAL-23).
-#[test]
-fn a_named_cancel_of_a_dropped_row_goes_by_its_kept_copy() {
-    let mut e = dropped(vec![limit("1")]);
+fn named_cancel(e: &mut Engine<Okx>, command: u32, id: &str, symbol: &str) -> Vec<Action> {
     e.handle(
         5.0,
         Event::Command(Command::CancelOrdersWithSymbols {
-            command: 11,
+            command,
             orders: vec![CancelOrderRef {
-                id: "1".into(),
-                symbol: "ETHUSDT".into(),
+                id: id.into(),
+                symbol: symbol.into(),
             }],
             own_orders: false,
         }),
     );
-    let out = prepared(&mut e, 5.0);
-    let request = only_write(&out, "/api/v5/trade/cancel-batch-orders");
-    assert!(
-        body(request).contains("BTC-USDT-SWAP") && !body(request).contains("ETH"),
-        "{}",
-        body(request)
-    );
+    prepared(e, 5.0)
 }
 
-/// A named cancel of a rowless id with no copy is refused unsent, never sent on the
-/// name's symbol.
+/// OKX plans no named cancel (#3850): one for a dropped row, or for an id with no
+/// row or copy, is refused unsent and nothing goes out on any symbol (TEAL-23).
 #[test]
-fn a_named_cancel_of_an_unknown_id_is_refused_unsent() {
+fn a_named_cancel_of_a_dropped_or_unknown_id_is_refused_unsent() {
+    let mut e = dropped(vec![limit("1")]);
+    refusal(&named_cancel(&mut e, 11, "1", "ETHUSDT"), 11);
+    assert!(e.store().lost_order("1").is_some());
     let mut e = listed(vec![]);
-    e.handle(
-        5.0,
-        Event::Command(Command::CancelOrdersWithSymbols {
-            command: 11,
-            orders: vec![CancelOrderRef {
-                id: "77".into(),
-                symbol: "BTCUSDT".into(),
-            }],
-            own_orders: false,
-        }),
-    );
-    let error = refusal(&prepared(&mut e, 5.0), 11);
-    assert!(
-        error.message.contains("isn’t among your open orders"),
-        "{}",
-        error.message
-    );
+    refusal(&named_cancel(&mut e, 12, "77", "BTCUSDT"), 12);
 }
 
 /// The page engine drops a row when a later source snapshot omits it; the user's
@@ -292,22 +281,19 @@ fn a_page_engine_cancels_a_row_a_later_snapshot_dropped() {
     );
 }
 
-/// A source snapshot without its orders leaves the page engine with none loaded: a
-/// rowless id is "still loading", not "not found". A row it dropped on the way still
-/// reaches OKX from its kept copy.
+/// A source snapshot without its orders leaves the page engine with none loaded, and
+/// OKX's account readiness then refuses every write unsent: a rowless id and a
+/// dropped row's kept copy alike, until the source's orders arrive.
 #[test]
-fn a_page_engine_without_its_sources_orders_says_they_are_still_loading() {
+fn a_page_engine_without_its_sources_orders_refuses_every_cancel_unsent() {
     let mut source = listed(vec![limit("1")]);
     let with = source.snapshot_frame(2.0).to_vec();
     source.store_mut().reset_account();
     let unloaded = source.snapshot_frame(2.0).to_vec();
     let mut page = page(&[&with, &unloaded]);
     assert!(!page.store().loaded().orders);
-    let error = refusal(&cancel(&mut page, 9, &["77"], 5.0), 9);
-    assert_eq!(
-        error.message,
-        "Open orders are still loading, so order 77 wasn’t cancelled. Try again in a moment."
-    );
-    let out = cancel(&mut page, 10, &["1"], 6.0);
-    only_write(&out, "/api/v5/trade/cancel-batch-orders");
+    assert!(page.store().lost_order("1").is_some());
+    refusal(&cancel(&mut page, 9, &["77"], 5.0), 9);
+    refusal(&cancel(&mut page, 10, &["1"], 6.0), 10);
+    assert!(page.store().lost_order("1").is_some());
 }
