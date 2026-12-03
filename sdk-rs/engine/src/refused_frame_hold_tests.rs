@@ -139,6 +139,38 @@ fn a_large_successful_snapshot_keeps_an_earlier_lost_order() {
 }
 
 #[test]
+fn an_unreadable_orders_section_does_not_cost_a_lost_copy_on_recovery() {
+    let mut engine = crate::test_support::seeded_engine(Page);
+    engine.set_frame_fed().unwrap();
+    let mut source = Store::default();
+    source.set_markets(vec![crate::ingest::tests::market("BTCUSDT")]);
+    source.set_orders(vec![open_order("omitted".into())]);
+    engine
+        .apply_frame(0., &frame(&source, false), true)
+        .unwrap();
+    source.set_orders((0..64).map(|i| open_order(format!("open-{i}"))).collect());
+    engine
+        .apply_frame(1., &frame(&source, false), true)
+        .unwrap();
+    for now in [2., 3.] {
+        let mut writer = FrameWriter::new(Vec::new(), now);
+        writer.begin(section::ORDERS);
+        writer.u32(1);
+        writer.end();
+        assert!(engine.apply_frame(now, &writer.finish(), true).is_err());
+        assert!(!engine.store().loaded().orders);
+        assert!(engine.store().lost_order("omitted").is_some());
+        assert!(engine.store().lost_order("open-0").is_some());
+    }
+    engine
+        .apply_frame(4., &frame(&source, false), true)
+        .unwrap();
+    assert_eq!(engine.store().orders().len(), 64);
+    assert!(engine.store().lost_order("omitted").is_some());
+    assert!(engine.store().lost_order("open-0").is_none());
+}
+
+#[test]
 fn an_unreadable_snapshot_unloads_the_orders_and_keeps_everything_else() {
     let mut engine = crate::test_support::seeded_engine(Page);
     engine.set_frame_fed().unwrap();

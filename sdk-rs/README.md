@@ -17,9 +17,10 @@ still append an omitted ticker. Keeping the unused catalogue slots through frame
 projection raises the WASM memory high-water mark, which cannot shrink afterward.
 
 Lost-order cancel routing keeps the latest 64 dropped open rows for one day.
-An account reset temporarily allows another copy per previous order row, so rows
-about to be relisted cannot evict earlier lost orders. The incoming `ORDERS`
-section removes relisted copies before restoring the 64-row limit.
+An account reset keeps its previous open rows separately until a valid `ORDERS`
+section confirms which were dropped. These candidates cannot evict confirmed
+lost copies, even across unreadable snapshots. Candidate storage is bounded by
+the largest reset batch still pending, and all copies expire after one day.
 
 Venue-reported positive position leverage is authoritative. Market settings,
 including successful settings writes, only fill unknown position leverage;
