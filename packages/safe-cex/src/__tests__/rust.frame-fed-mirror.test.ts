@@ -1059,6 +1059,27 @@ describe('frame-fed main-thread mirror', () => {
     expect(cancels()).toHaveLength(1);
   });
 
+  // #4063 review: the snapshot that ends a stale hold must not release the cancel before its
+  // own outcome (here a refusal that unloaded the orders) reaches the page.
+  it('keeps holding a stale cancel through a refused snapshot that unloaded the orders', async () => {
+    const fake = fakeEngine();
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    fake.refuseNext = true;
+    exchange.ingestSourceFrame(consumerFrame({}), false);
+    exchange.ingestSourceFrame(consumerFrame({ orders: [] }), false);
+    const cancels = () => fake.commands.filter(({ op }) => op.startsWith('cancelOrders'));
+    void exchange.cancelOrders([restingOrder]).catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(cancels()).toEqual([]);
+    fake.ordersLoaded = false;
+    fake.refuseNext = true;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(cancels()).toEqual([]);
+  });
+
   it('sends a held cancel once the page orders wait runs out, for the engine to answer', async () => {
     const fake = fakeEngine();
     fake.ordersLoaded = false;

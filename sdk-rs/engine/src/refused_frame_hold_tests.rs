@@ -131,3 +131,35 @@ fn an_unreadable_snapshot_unloads_the_orders_and_keeps_everything_else() {
     );
     assert!(engine.store().hedged(), "the held hedge flag stands");
 }
+
+#[test]
+fn a_snapshot_with_unreadable_markets_unloads_the_orders_and_keeps_kept_copies() {
+    let mut engine = crate::test_support::seeded_engine(Page);
+    engine.set_frame_fed().unwrap();
+    let mut source = Store::default();
+    source.set_markets(vec![crate::ingest::tests::market("BTCUSDT")]);
+    source.set_orders(vec![open_order("omitted".into())]);
+    engine
+        .apply_frame(0., &frame(&source, false), true)
+        .unwrap();
+    source.set_orders((0..64).map(|i| open_order(format!("open-{i}"))).collect());
+    engine
+        .apply_frame(1., &frame(&source, false), true)
+        .unwrap();
+    assert!(engine.store().lost_order("omitted").is_some());
+    let mut writer = FrameWriter::new(Vec::new(), 0.0);
+    writer.begin(section::MARKETS);
+    writer.u32(1);
+    writer.end();
+    source.write(&source.account_snapshot(), &mut writer);
+    assert!(engine.apply_frame(2., &writer.finish(), true).is_err());
+    assert!(
+        !engine.store().loaded().orders,
+        "the old orders are not current"
+    );
+    assert_eq!(engine.store().orders().len(), 64);
+    assert!(
+        engine.store().lost_order("omitted").is_some(),
+        "the kept copy stands"
+    );
+}
