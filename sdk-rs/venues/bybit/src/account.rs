@@ -1826,7 +1826,6 @@ impl BybitLinear {
             );
         }
         let mut orders = Vec::new();
-        let mut reread = false;
         self.account.position_bound.clear();
         self.account.trailing_profit.clear();
         for mut mapped in snapshot.orders.expect("checked above") {
@@ -1862,9 +1861,9 @@ impl BybitLinear {
                     .insert(mapped.orders[0].id.clone());
             }
             // Older than a write the order already took (TEAL-226): its stored rows
-            // stand, with its fill; a conflicting tie is read again.
-            if let Some(stale) = self.stale_order_row(cx.store, &mapped) {
-                reread |= stale == Stale::Tie;
+            // stand, with its fill. Issued after a write at its own time, the read is
+            // the later state and settles the tie (Codex on #4026).
+            if self.stale_order_row(cx.store, &mapped) == Some(Stale::Older) {
                 orders.extend(Self::kept_rows(cx.store, &mapped));
                 continue;
             }
@@ -1899,9 +1898,6 @@ impl BybitLinear {
         self.account
             .order_writes
             .retain(|id, _| store.order(id).is_some());
-        if reread {
-            self.refresh_order_source(cx);
-        }
         cx.store.set_positions(
             positions
                 .into_iter()
@@ -3603,7 +3599,6 @@ impl BybitLinear {
         let mut trailing_new: Vec<(String, String)> = Vec::new();
         let mut priced: Vec<(String, String)> = Vec::new();
         let mut census_times = Vec::new();
-        let mut reread = false;
         let mut orders = Vec::new();
         for mut mapped in join.rows {
             if join
@@ -3630,9 +3625,9 @@ impl BybitLinear {
                 trailing_new.push(identity());
             }
             // Older than a write the order already took (TEAL-226): its stored rows
-            // stand, with its fill; a conflicting tie is read again.
-            if let Some(stale) = self.stale_order_row(cx.store, &mapped) {
-                reread |= stale == Stale::Tie;
+            // stand, with its fill. Issued after a write at its own time, the read is
+            // the later state and settles the tie (Codex on #4026).
+            if self.stale_order_row(cx.store, &mapped) == Some(Stale::Older) {
                 orders.extend(Self::kept_rows(cx.store, &mapped));
                 continue;
             }
@@ -3745,9 +3740,6 @@ impl BybitLinear {
             self.account
                 .order_writes
                 .retain(|id, _| store.order(id).is_some());
-            if reread {
-                self.refresh_order_source(cx);
-            }
             for (id, symbol) in priced {
                 if !refused.contains(&symbol) {
                     self.account.unpriced_tpsl.remove(&id);

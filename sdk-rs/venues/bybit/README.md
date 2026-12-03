@@ -134,9 +134,14 @@ A resting frame stamped before that newest time moves no price or size. It only
 advances the fill, which never runs backwards, recomputing what is left in both
 units on inverse, and leaves `last_update` alone. A resting census or snapshot
 row stamped before it keeps the stored rows but advances their fill the same way.
-Any of these stamped at that time but showing a different price or size is
-treated the same, and also re-reads the orders. Terminal and untimed frames
-always apply. A census or snapshot prunes the records of orders it removed.
+A frame stamped at that time but showing a different price, size or set of legs
+is treated the same, and also re-reads the orders. A census or snapshot row at
+that time applies instead: the read was issued after the write, so it is the
+later state at that millisecond and settles the tie without another read. A
+write landing after the read went out is kept by the fresh-row merge and the
+snapshot's revision. Terminal frames always apply. An untimed frame applies and
+clears the recorded time, since nothing orders it. A census or snapshot prunes
+the records of orders it removed.
 
 Demo, HyroTrader and Brazil used to publish the amend from the ack
 (`apply_local_write`). They now take the read-back as well: they have no reliable

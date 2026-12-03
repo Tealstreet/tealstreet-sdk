@@ -1130,3 +1130,22 @@ fn a_read_back_older_than_a_frame_that_cleared_the_leg_leaves_it_gone() {
     );
     assert!(h.engine.store().order("o1__stop_loss").is_none());
 }
+
+#[test]
+fn a_census_settles_an_update_in_the_same_venue_millisecond() {
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, ""));
+    h.message("/v5/private", &row("100", "1", "0", 2_000, ""));
+    h.requests.clear();
+    // A later venue update in the same millisecond cannot be ordered: it re-reads.
+    h.message("/v5/private", &row("101", "1", "0", 2_000, ""));
+    assert_eq!(shape(&h, "o1").0, 100.0);
+    assert!(h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT"));
+    answer_order_reads(&mut h, &listed("101", "1", "0", 2_000, ""));
+    assert_eq!(shape(&h, "o1").0, 101.0);
+    assert!(
+        !h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT"),
+        "{:?}",
+        h.paths()
+    );
+}
