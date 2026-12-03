@@ -76,7 +76,11 @@ mod row_execution {
                     write_credential: Some(credential(reference)),
                 })
                 .unwrap();
+            // Hyperliquid parks with `park_preflight_for`; serial-plans alone lacks it.
+            #[cfg(feature = "condition-waits")]
             cx.park_preflight_for(&preflight, None).unwrap();
+            #[cfg(not(feature = "condition-waits"))]
+            cx.park_preflight(&preflight).unwrap();
             self.parked.push(preflight);
         }
 
