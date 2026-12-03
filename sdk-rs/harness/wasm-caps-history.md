@@ -3060,3 +3060,25 @@ ceil((18577572 + 20309 + 10 KiB) / 1 KiB) KiB = 18608128.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18597881 (18577572 + 20309) | 18588672 | 18608128 |
+
+## 2026-12-03 — #4042 raises the Phemex and combined caps at ad9f4993
+
+The Phemex replace-ack census (TEAL-275) adds bounded re-reads and frame-fed amend
+tracking. At #4042 head `ad9f4993`, the Phemex family measures 2347801 and
+`combined consumers` measures 18592417 (job 144506039136). Rule 17 gives
+ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| phemex | 2347801 | 2343936 | 2358272 |
+| combined | 18592417 | 18588672 | 18603008 |
+
+## 2026-12-03 — #4042 raises the combined cap at 69544ac6
+
+After merging master `7c304680` (#4070 and #4078), #4042 head `69544ac6` measures
+`replay combined consumers` at 18613252 (job 144538209930); the Phemex family passes its
+2358272 cap. Rule 17 gives ceil((18613252 + 10 KiB) / 1 KiB) KiB = 18624512.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18613252 | 18608128 | 18624512 |
