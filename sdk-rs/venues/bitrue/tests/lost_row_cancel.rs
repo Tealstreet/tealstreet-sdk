@@ -32,7 +32,10 @@ fn failure(h: &Harness, command: u32) -> &VenueError {
 
 fn done(h: &Harness, command: u32) -> Option<&str> {
     h.notices.iter().find_map(|notice| match notice {
-        Notice::CommandDone { command: id, result } if *id == command => Some(result.as_str()),
+        Notice::CommandDone {
+            command: id,
+            result,
+        } if *id == command => Some(result.as_str()),
         _ => None,
     })
 }
@@ -149,9 +152,9 @@ fn a_rowless_id_with_no_copy_is_refused_unsent_and_says_so_plainly() {
     let error = failure(&h, 9);
     assert_eq!(error.outcome, Some(Outcome::NotSent));
     assert!(
-        error
-            .message
-            .contains("Order 77 isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."),
+        error.message.contains(
+            "Order 77 isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        ),
         "{}",
         error.message
     );

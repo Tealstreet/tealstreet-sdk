@@ -960,7 +960,9 @@ impl Bitrue {
                     if !seen.insert(id.clone()) {
                         continue;
                     }
-                    let Some(order) = cx.store.order(id) else {
+                    // A row a snapshot dropped may still rest: its kept copy names its
+                    // contract and route (AGT-394, TEAL-289).
+                    let Some(order) = cx.store.order(id).or_else(|| cx.store.lost_order(id)) else {
                         if let Some(target) = self.trading.acknowledged.get(id) {
                             if let Some(market) = cx.store.market_by_id(&target.contract) {
                                 work.symbol(&market.symbol);
@@ -970,8 +972,7 @@ impl Bitrue {
                         }
                         work.cancel_errors.push(CancelFailure {
                             id: id.clone(),
-                            error: "Order not found; cancellation requires a reconciled order"
-                                .into(),
+                            error: unreconciled_cancel(cx.store, id),
                         });
                         continue;
                     };
@@ -2325,6 +2326,8 @@ impl Bitrue {
                 let reply = serde_json::from_str::<Reply<Identity<'_>>>(response.body);
                 if reply.is_ok_and(|r| r.data.order_id.to_string() == target.id) {
                     self.trading.acknowledged.remove(&target.id);
+                    // A dropped row's kept copy has no row to end: the accepted cancel ends it.
+                    cx.store.forget_lost_orders(&[target.id.as_str()]);
                     self.account.orders_revision += 1;
                     for id in &target.store_ids {
                         self.remember_terminal(id);
@@ -2601,6 +2604,18 @@ fn what(kind: OrderType) -> &'static str {
         OrderType::StopLoss => "stop",
         OrderType::TakeProfit => "take profit",
         _ => "order",
+    }
+}
+/// Why a cancel of `id` with no row, kept copy or acknowledged placement is refused unsent.
+fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
+    if store.loaded().orders {
+        format!(
+            "Order {id} isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        )
+    } else {
+        format!(
+            "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
+        )
     }
 }
 /// Refused before any request was sent.
