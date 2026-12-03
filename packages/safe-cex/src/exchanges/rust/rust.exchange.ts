@@ -1468,6 +1468,9 @@ export class RustEngineExchange extends BaseExchange {
     } catch (error) {
       this.pageBaseline = accepted = false;
       diagnosticConsole.error(`${this.name} source frame refused`, error);
+      // A refused delta may have stopped before its ORDERS (a bad MARKETS, an unparseable
+      // frame); a refused snapshot already replaces or unloads them.
+      if (!snapshot && sourceFrameHasOrders(frame)) this.pageOrdersStale = true;
       // Publish the loaded bits the refused frame left before the next write is admitted.
       try {
         host.flush();
