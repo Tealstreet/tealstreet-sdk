@@ -2049,7 +2049,13 @@ known TS defects and live-connectivity limits are recorded in
 `docs/plans/BYBIT_VARIANTS_PORT.md` and
 `docs/plans/RUST_PRODUCT_SEMANTICS.md`.
 
-Rust Partial position TP/SL edits preserve the owner-selected TS cancel/recreate
+Rust linear-category Market Partial position TP/SL price-only edits that keep
+the same kind first use native `/v5/order/amend`, with tick rounding and no
+cancel/recreate unless a clean 2xx `110060` refuses it (TEAL-312). See the
+[write-plan contract](../../../../../sdk-rs/venues/bybit/write-plan.md) for
+eligibility, refusal handling and release checks.
+
+Other Partial edits and that fallback retain the owner-selected TS cancel/recreate
 semantics: the raw requested price against mark selects SL or TP while keeping
 Buy/Sell. A replacement uses trading-stop directly, native total quantity and
 the new leg's default trigger when flipping type. The cancellation must prove
