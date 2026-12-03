@@ -2964,3 +2964,18 @@ ceil((measured + 10 KiB) / 1 KiB) KiB for each.
 | woo | 3034264 | 3044352 | 3045376 |
 | okx | 2307717 | 2313216 | 2318336 |
 | combined | 18494919 | 18492416 | 18505728 |
+
+## 2026-12-03 — #3983 raises the AsterDEX family and combined caps
+
+At #3983 head `8df99792` (master `00a46feb` merged in), Rust SDK run 47022538340 fails
+`wasm family (asterdex)` (job 143968231269) with `venue wasm 2490655 exceeds 2480128
+bytes`, and `combined consumers` (job 143968231214) with `combined wasm 18509508
+exceeds 18492416 bytes`. Master `00a46feb` alone measures asterdex 2469766 B (sealed
+`wasm-family-asterdex`, run 46900713205) and combined 18494919 B, so this PR's own
+growth is 20889 B in the family and 14589 B combined: TEAL-181's AsterDEX entry-cancel
+TP/SL cascade. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| asterdex | 2490655 | 2480128 | 2501632 |
+| combined | 18509508 | 18505728 | 18520064 |
