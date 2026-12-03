@@ -226,96 +226,133 @@ impl ReadCovers {
     }
 }
 
-/// Apply one parsed frame. `snapshot` resets the account sections first.
+/// A snapshot that could not be applied says nothing about any row, but the rows it would
+/// have replaced are no longer current: unload them, keeping rows and kept lost-order copies
+/// (a reset would push those copies out of their bounded cache).
+pub fn unload_account(store: &mut Store) {
+    store.set_loaded(|bits| {
+        bits.orders = false;
+        bits.positions = false;
+        bits.balance = false;
+    });
+}
+
+/// Apply one parsed frame. `snapshot` resets the account sections, once MARKETS is read.
 pub fn apply(
     store: &mut Store,
     state: &mut IngestState,
     frame: &Frame<'_>,
     snapshot: bool,
 ) -> Result<Applied, IngestError> {
+    // MARKETS first: every other section indexes the source's table.
+    for section in frame.sections.iter().filter(|s| s.kind == section::MARKETS) {
+        if let Err(error) = markets(state, frame, section) {
+            if snapshot {
+                unload_account(store);
+            }
+            return Err(error);
+        }
+    }
     if snapshot {
         store.reset_account();
     }
     let mut applied = Applied::default();
-    // MARKETS first: every other section indexes the source's table.
-    for section in frame.sections.iter().filter(|s| s.kind == section::MARKETS) {
-        markets(state, frame, section)?;
-    }
     #[cfg(any(test, feature = "source-leverage"))]
     if state.leverage_pending {
         apply_leverage(store, state);
     }
+    // A snapshot has already reset the account, so one failing section must not cost
+    // the others, ORDERS above all: the first error still refuses the frame (TEAL-290).
+    let mut first_error = None;
+    let mut failed = Vec::new();
     for section in &frame.sections {
-        match section.kind {
-            section::MARKETS => {}
-            section::TICKERS => tickers(store, &mut *state, frame, section)?,
-            section::TICKER_DELTAS => ticker_deltas(store, state, frame, section)?,
-            section::TICKER_OBSERVATIONS => {
-                if section.revision != 0 || !section.payload.len().is_multiple_of(32) {
-                    return Err(IngestError("invalid ticker observation section"));
-                }
-                // Validate the whole observation batch before changing any reference.
-                for apply in [false, true] {
-                    let mut cursor = Cursor::new(section.payload);
-                    while cursor.at < section.payload.len() {
-                        let row = cursor.f64()?;
-                        let times = [cursor.f64()?, cursor.f64()?, cursor.f64()?];
-                        if row.fract() != 0.
-                            || !(0.0..state.source_tickers.len() as f64).contains(&row)
-                            || times
-                                .iter()
-                                .any(|v| !(v.is_finite() && *v >= 0. || *v == f64::NEG_INFINITY))
-                        {
-                            return Err(IngestError("invalid ticker observation"));
-                        }
-                        if store
-                            .tickers()
-                            .get(row as usize)
-                            .map(|ticker| &ticker.symbol)
-                            != state.source_tickers.get(row as usize)
-                        {
-                            return Err(IngestError("ticker observation identity mismatch"));
-                        }
-                        if apply {
-                            store.import_observation_times(row as u32, times);
+        let result = (|| -> Result<(), IngestError> {
+            match section.kind {
+                section::MARKETS => {}
+                section::TICKERS => tickers(store, &mut *state, frame, section)?,
+                section::TICKER_DELTAS => ticker_deltas(store, state, frame, section)?,
+                section::TICKER_OBSERVATIONS => {
+                    if section.revision != 0 || !section.payload.len().is_multiple_of(32) {
+                        return Err(IngestError("invalid ticker observation section"));
+                    }
+                    // Validate the whole observation batch before changing any reference.
+                    for apply in [false, true] {
+                        let mut cursor = Cursor::new(section.payload);
+                        while cursor.at < section.payload.len() {
+                            let row = cursor.f64()?;
+                            let times = [cursor.f64()?, cursor.f64()?, cursor.f64()?];
+                            if row.fract() != 0.
+                                || !(0.0..state.source_tickers.len() as f64).contains(&row)
+                                || times.iter().any(|v| {
+                                    !(v.is_finite() && *v >= 0. || *v == f64::NEG_INFINITY)
+                                })
+                            {
+                                return Err(IngestError("invalid ticker observation"));
+                            }
+                            if store
+                                .tickers()
+                                .get(row as usize)
+                                .map(|ticker| &ticker.symbol)
+                                != state.source_tickers.get(row as usize)
+                            {
+                                return Err(IngestError("ticker observation identity mismatch"));
+                            }
+                            if apply {
+                                store.import_observation_times(row as u32, times);
+                            }
                         }
                     }
                 }
-            }
-            section::ORDERS => {
-                orders(store, state, frame, section)?;
-                applied.orders = true;
-            }
-            section::POSITIONS => {
-                if let Err(error) = positions(store, state, frame, section) {
-                    store.invalidate_positions();
-                    return Err(error);
+                section::ORDERS => {
+                    orders(store, state, frame, section)?;
+                    applied.orders = true;
                 }
-                applied.positions = true;
+                section::POSITIONS => {
+                    if let Err(error) = positions(store, state, frame, section) {
+                        store.invalidate_positions();
+                        return Err(error);
+                    }
+                    applied.positions = true;
+                }
+                section::BALANCE => balance(store, state, frame, section)?,
+                section::SETTINGS => {
+                    settings(store, state, frame, section)?;
+                    applied.settings = true;
+                }
+                section::STATUS => {
+                    status(store, state, frame, section)?;
+                    applied.status = true;
+                }
+                section::VENUE_STATE => {
+                    applied.venue_state = Some(venue_state(section)?.to_vec());
+                }
+                section::CAPABILITIES => {
+                    applied.read_covers = Cursor::new(section.payload)
+                        .u32()
+                        .ok()
+                        .map(|flags| flags & 1 << crate::Capabilities::ORDER_READ_COVERS_BIT != 0);
+                }
+                section::ORDERS_READ => applied.orders_read = orders_read(frame, section),
+                // Books, candles, fills and the rest are the data source's display
+                // data: the UI takes them from the source, a writer never reads them.
+                _ => {}
             }
-            section::BALANCE => balance(store, state, frame, section)?,
-            section::SETTINGS => {
-                settings(store, state, frame, section)?;
-                applied.settings = true;
-            }
-            section::STATUS => {
-                status(store, state, frame, section)?;
-                applied.status = true;
-            }
-            section::VENUE_STATE => {
-                applied.venue_state = Some(venue_state(section)?.to_vec());
-            }
-            section::CAPABILITIES => {
-                applied.read_covers = Cursor::new(section.payload)
-                    .u32()
-                    .ok()
-                    .map(|flags| flags & 1 << crate::Capabilities::ORDER_READ_COVERS_BIT != 0);
-            }
-            section::ORDERS_READ => applied.orders_read = orders_read(frame, section),
-            // Books, candles, fills and the rest are the data source's display
-            // data: the UI takes them from the source, a writer never reads them.
-            _ => {}
+            Ok(())
+        })();
+        if let Err(error) = result {
+            first_error.get_or_insert(error);
+            failed.push(section.kind);
         }
+    }
+    if let Some(error) = first_error {
+        // A STATUS past the failure may have called the failed table loaded.
+        store.set_loaded(|bits| {
+            bits.orders &= !failed.contains(&section::ORDERS);
+            bits.positions &= !failed.contains(&section::POSITIONS);
+            bits.positions_complete &= bits.positions;
+            bits.balance &= !failed.contains(&section::BALANCE);
+        });
+        return Err(error);
     }
     Ok(applied)
 }
@@ -991,6 +1028,79 @@ pub(crate) mod tests {
         let mut state = IngestState::default();
         let applied = apply(&mut store, &mut state, &parse(&frame).unwrap(), true).unwrap();
         (store, applied)
+    }
+
+    /// TEAL-290: a snapshot resets the account first, so a section that fails before
+    /// ORDERS must not leave the page engine with no orders while its UI shows them.
+    #[test]
+    fn a_snapshot_keeps_its_orders_when_an_earlier_section_fails() {
+        use crate::model::{Order, OrderSide, OrderStatus, OrderType};
+        let mut source = Store::default();
+        source.set_markets(vec![market("BTCUSDT")]);
+        source.set_orders(vec![Order {
+            id: "resting".into(),
+            parent_id: None,
+            status: OrderStatus::Open,
+            symbol: "BTCUSDT".into(),
+            kind: OrderType::Limit,
+            side: OrderSide::Buy,
+            price: 90.0,
+            amount: 1.0,
+            filled: 0.0,
+            remaining: 1.0,
+            reduce_only: false,
+            close: None,
+            client_order_id: None,
+            time_in_force: None,
+            last_update: 1.0,
+            trigger_type: None,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        }]);
+        let mut writer = FrameWriter::new(Vec::new(), 0.0);
+        writer.begin(section::TICKER_OBSERVATIONS);
+        writer.u32(1);
+        writer.end();
+        source.write(&source.account_snapshot(), &mut writer);
+        let frame = writer.finish();
+        let mut store = Store::default();
+        let refused = apply(
+            &mut store,
+            &mut IngestState::default(),
+            &parse(&frame).unwrap(),
+            true,
+        );
+        assert!(
+            refused.is_err(),
+            "the malformed section still refuses the frame"
+        );
+        assert_eq!(store.orders(), source.orders());
+        assert!(store.loaded().orders);
+    }
+
+    #[test]
+    fn a_failed_account_section_is_not_reported_loaded() {
+        let mut source = Store::default();
+        source.set_markets(vec![market("BTCUSDT")]);
+        source.set_loaded(|bits| {
+            bits.orders = true;
+            bits.positions = true;
+            bits.balance = true;
+        });
+        let mut writer = FrameWriter::new(Vec::new(), 0.0);
+        source.write(&source.account_snapshot(), &mut writer);
+        for kind in [section::ORDERS, section::POSITIONS, section::BALANCE] {
+            writer.begin(kind);
+            writer.u32(1);
+            writer.end();
+        }
+        let frame = writer.finish();
+        let mut store = Store::default();
+        let parsed = parse(&frame).unwrap();
+        assert!(apply(&mut store, &mut IngestState::default(), &parsed, true).is_err());
+        let loaded = store.loaded();
+        assert!(!loaded.orders && !loaded.positions && !loaded.balance);
     }
 
     #[test]

@@ -989,7 +989,8 @@ impl Store {
         let Some(index) = self.orders.iter().position(|order| order.id == id) else {
             // News of a lost order (its fill, a trigger, its end) forgets its copy, but for
             // the engine's own Canceling mark, kept for a retry, and a partial fill, whose
-            // remainder still rests and stays cancellable with its new size.
+            // remainder still rests and stays cancellable with its new size. A size-0
+            // whole-position stop stays open unfilled (an Unknown or refused cancel's restore).
             if let Some(kept) = self
                 .lost_orders
                 .iter()
@@ -997,9 +998,12 @@ impl Store {
             {
                 let mut marked = self.lost_orders[kept].1.clone();
                 update(&mut marked);
+                let unfilled_position_stop = marked.amount == 0.0 && marked.filled == 0.0;
                 match marked.status {
                     OrderStatus::Canceling => {}
-                    OrderStatus::Open if marked.filled < marked.amount => {
+                    OrderStatus::Open
+                        if marked.filled < marked.amount || unfilled_position_stop =>
+                    {
                         self.lost_orders[kept].1 = marked;
                     }
                     _ => {
@@ -2358,6 +2362,26 @@ mod tests {
                 "{status:?} left the open copy cancellable"
             );
         }
+    }
+
+    /// TEAL-289: a cancel's Unknown or refused answer restores a dropped size-0
+    /// whole-position stop to Open; its copy stays cancellable until it triggers or ends.
+    #[test]
+    fn a_restored_whole_position_stop_keeps_its_kept_copy() {
+        let mut stop = snapshot_order("x");
+        stop.amount = 0.0;
+        stop.remaining = 0.0;
+        let mut store = Store::default();
+        store.set_orders(vec![stop]);
+        store.set_orders(vec![]);
+        assert!(!store.set_order_status("x", OrderStatus::Canceling));
+        assert!(!store.set_order_status("x", OrderStatus::Open));
+        assert_eq!(
+            store.lost_order("x").map(|order| order.status),
+            Some(OrderStatus::Open)
+        );
+        assert!(!store.update_order("x", |order| order.filled = 1.0));
+        assert!(store.lost_order("x").is_none(), "a fill still ends it");
     }
 
     /// Read covers (docs/plans/RUST_FRAME_FED_READ_COVER.md §2, H5 H8 H9 H10).
