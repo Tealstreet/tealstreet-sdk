@@ -1051,6 +1051,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_failed_account_section_is_not_reported_loaded() {
+        let mut source = Store::default();
+        source.set_markets(vec![market("BTCUSDT")]);
+        source.set_loaded(|bits| {
+            bits.orders = true;
+            bits.positions = true;
+            bits.balance = true;
+        });
+        let mut writer = FrameWriter::new(Vec::new(), 0.0);
+        source.write(&source.account_snapshot(), &mut writer);
+        for kind in [section::ORDERS, section::POSITIONS, section::BALANCE] {
+            writer.begin(kind);
+            writer.u32(1);
+            writer.end();
+        }
+        let frame = writer.finish();
+        let mut store = Store::default();
+        let parsed = parse(&frame).unwrap();
+        assert!(apply(&mut store, &mut IngestState::default(), &parsed, true).is_err());
+        let loaded = store.loaded();
+        assert!(!loaded.orders && !loaded.positions && !loaded.balance);
+    }
+
+    #[test]
     fn a_frame_parses_into_sections_and_its_string_table() {
         let mut writer = FrameWriter::new(Vec::new(), 0.0);
         writer.begin(section::VENUE_STATE);
