@@ -1553,11 +1553,20 @@ impl BybitLinear {
                 && limit.is_none()
                 && kind == order.kind
             {
+                let native_price = num::adjust(price, market.precision.price);
+                if !native_price.is_finite() || native_price <= 0.0 {
+                    return Err("Amended stop price must be positive after tick rounding".into());
+                }
+                let mut native_guard = guard.clone();
+                native_guard.price = native_price;
+                native_guard
+                    .validate(cx.store, cx.now)
+                    .map_err(|error| error.message)?;
                 let native = Body::new()
                     .str("category", self.category_for(&order.symbol).as_str())
                     .str("symbol", &order.symbol)
                     .str("orderId", &order.id)
-                    .str("triggerPrice", &number(price))
+                    .str("triggerPrice", &number(native_price))
                     .finish();
                 job.steps.push_front(Step {
                     delay_ms: 0.0,
@@ -1566,7 +1575,7 @@ impl BybitLinear {
                         path: "/v5/order/amend",
                         body: native,
                         call: Call::NativePartialStop {
-                            guard: Box::new(guard),
+                            guard: Box::new(native_guard),
                         },
                     }],
                 });

@@ -661,8 +661,9 @@ impl BybitLinear {
                 calls,
             })
             .collect();
-        let partial = legs.front().and_then(|leg| match &leg.planned.call {
-            Call::CancelPartialStop { guard, .. } | Call::NativePartialStop { guard } => {
+        // The fallback keeps its raw trigger; the native leg validates its rounded trigger.
+        let partial = legs.iter().find_map(|leg| match &leg.planned.call {
+            Call::CancelPartialStop { guard, .. } => {
                 Some(Box::new(partial::Flow::new((**guard).clone())))
             }
             _ => None,

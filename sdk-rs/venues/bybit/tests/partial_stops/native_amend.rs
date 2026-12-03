@@ -22,6 +22,120 @@ fn native_drag() -> (Harness, Profile) {
     (h, profile)
 }
 
+fn half_tick_stop() -> (Harness, Profile) {
+    let profile = PROFILES[0];
+    let mut h = ready(profile);
+    seed(
+        &mut h,
+        profile,
+        "Sell",
+        "StopLoss",
+        "LastPrice",
+        false,
+        true,
+    );
+    h.engine
+        .store_mut()
+        .update_markets(|market| market.precision.price = 0.5);
+    (h, profile)
+}
+
+#[test]
+fn native_partial_trigger_rounds_to_tick_and_preserves_raw_fallback() {
+    let (mut h, profile) = half_tick_stop();
+    h.command(Command::AmendOrder {
+        command: 91,
+        id: "partial".into(),
+        price: Some(95.3),
+        amount: None,
+    });
+    let request = h.take("/v5/order/amend");
+    assert!(body(&request).contains(r#""triggerPrice":"95.5""#));
+    h.reply(
+        request.id,
+        200,
+        r#"{"retCode":110060,"retMsg":"unsupported","result":{}}"#,
+    );
+    h.advance(250.);
+    // The legacy request and its protection checks still use the raw drag price.
+    set_reference_prices(&mut h, 100.0, 95.4);
+    accept_cancel(&mut h, profile);
+    let replacement = h.take("/v5/position/trading-stop");
+    assert!(body(&replacement).contains(r#""stopLoss":"95.3""#));
+    h.reply(replacement.id, 200, OK);
+    assert!(matches!(h.result(91), Some(Ok(_))));
+}
+
+#[test]
+fn native_partial_rounded_noop_keeps_protection_and_succeeds() {
+    let (mut h, profile) = half_tick_stop();
+    h.command(Command::AmendOrder {
+        command: 91,
+        id: "partial".into(),
+        price: Some(90.1),
+        amount: None,
+    });
+    let request = h.take("/v5/order/amend");
+    assert!(body(&request).contains(r#""triggerPrice":"90""#));
+    h.reply(
+        request.id,
+        200,
+        r#"{"retCode":10001,"retMsg":"order not modified","result":{},"retExtInfo":{}}"#,
+    );
+    assert!(matches!(h.result(91), Some(Ok(_))));
+    assert!(!h.has_request(profile.cancel_path()));
+    assert!(!h.has_request("/v5/position/trading-stop"));
+}
+
+#[test]
+fn native_partial_invalid_rounded_trigger_is_refused_before_any_write() {
+    for (price, last) in [(0.1, 100.0), (95.3, 95.4)] {
+        let (mut h, profile) = half_tick_stop();
+        set_reference_prices(&mut h, 100.0, last);
+        h.command(Command::AmendOrder {
+            command: 91,
+            id: "partial".into(),
+            price: Some(price),
+            amount: None,
+        });
+        assert!(matches!(h.result(91), Some(Err(_))));
+        assert!(!h.has_request("/v5/order/amend"));
+        assert!(!h.has_request(profile.cancel_path()));
+        assert!(!h.has_request("/v5/position/trading-stop"));
+    }
+}
+
+#[test]
+fn native_partial_rounded_trigger_is_rechecked_at_release() {
+    use safe_cex_engine::request_context::Prepared;
+    let (mut h, _) = half_tick_stop();
+    h.engine
+        .handle_command(
+            h.now,
+            Command::AmendOrder {
+                command: 91,
+                id: "partial".into(),
+                price: Some(95.3),
+                amount: None,
+            },
+            None,
+        )
+        .unwrap();
+    let preparation = take_partial_preparation(&mut h, "/v5/order/amend");
+    set_reference_prices(&mut h, 100.0, 95.4);
+    h.engine.http_prepared(
+        h.now,
+        preparation,
+        Prepared {
+            id: preparation.attempt().request.0,
+            expires_at: None,
+        },
+    );
+    h.collect();
+    assert_guard_refused(&h, "last price 95.4");
+    assert!(!h.has_request("/v5/order/amend"));
+}
+
 #[test]
 fn price_only_limit_partial_drag_keeps_the_existing_market_replacement_path() {
     for profile in PROFILES {

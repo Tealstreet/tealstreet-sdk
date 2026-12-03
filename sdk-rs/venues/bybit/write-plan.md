@@ -51,6 +51,8 @@ reports these decisions without making them.
 
 Linear Market Partial TP/SL trigger moves that retain the same kind and quantity
 first use `/v5/order/amend` with the existing `orderId` and `triggerPrice` (TEAL-312).
+The native trigger is rounded to the market tick and validated again at release;
+the fallback retains its existing raw-trigger payload and validation.
 The ack retains the existing row and requests the normal amend census; it never
 cancels or synthesizes a replacement. Price/input refusals, gone orders, auth
 errors and uncertain replies end the edit without cancellation. Only a definite,
