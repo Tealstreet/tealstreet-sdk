@@ -131,6 +131,44 @@ fn create_batch_position_reducing_fill_peer_resize_returns_only_the_new_order() 
     }
 }
 
+/// Only the refused sell shares the sell peer's symbol and side, so the accepted
+/// buy cannot have resized it: the acknowledgement contradicts itself.
+#[test]
+fn create_batch_peer_resize_beside_an_accepted_row_on_another_side_stays_unknown() {
+    for (sell_code, buy_code, settles) in [(110007, 0, false), (0, 110007, true)] {
+        let mut h = protected_position(false);
+        let mut sell = limit("BTCUSDT", OrderSide::Sell, 0.001, 63_940.1);
+        sell.client_order_id = Some("caller-sell".into());
+        let mut buy = limit("BTCUSDT", OrderSide::Buy, 0.001, 60_000.0);
+        buy.client_order_id = Some("caller-buy".into());
+        place(&mut h, 6107, vec![sell, buy]);
+        let request = h.take("/v5/order/create-batch");
+        let id = |code: i64, id: &str| {
+            if code == 0 {
+                id.to_owned()
+            } else {
+                String::new()
+            }
+        };
+        h.reply(
+            request.id,
+            200,
+            &serde_json::json!({"retCode":0,"retMsg":"OK",
+                "result":{"list":[
+                    {"orderId":id(sell_code, "new-sell"),"orderLinkId":"caller-sell"},
+                    {"orderId":id(buy_code, "new-buy"),"orderLinkId":"caller-buy"},
+                    {"orderId":PEER,"orderLinkId":""}]},
+                "retExtInfo":{"list":[{"code":sell_code,"msg":""},{"code":buy_code,"msg":""},{"code":0,"msg":"OK"}]}
+            })
+            .to_string(),
+        );
+        assert!(matches!(h.result(6107), Some(Err(_))));
+        assert_eq!(!h.unknown.contains(&6107), settles, "sell code {sell_code}");
+        assert!(!h.has_request("/v5/order/create-batch"));
+        assert!(!h.has_request("/v5/order/create"));
+    }
+}
+
 #[test]
 fn create_batch_peer_proof_keeps_misaligned_foreign_and_contradictory_rows_unknown() {
     for (ids, codes) in [

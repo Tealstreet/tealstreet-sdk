@@ -100,7 +100,7 @@ fn create_peer_cascade_matches_requested_echoes_without_guessing_among_new_rows(
             result,
             ext,
             &[Some("caller-a"), Some("caller-b")],
-            &["peer"]
+            &peer_on(&[0, 1])
         ),
         Ok(vec![
             Row::Accepted("new-a".into()),
@@ -108,7 +108,7 @@ fn create_peer_cascade_matches_requested_echoes_without_guessing_among_new_rows(
         ])
     );
     assert_eq!(
-        created_rows(result, ext, &[None, None], &["peer"]),
+        created_rows(result, ext, &[None, None], &peer_on(&[0, 1])),
         Err(Malformed)
     );
     for response in [
@@ -123,7 +123,7 @@ fn create_peer_cascade_matches_requested_echoes_without_guessing_among_new_rows(
                 result,
                 ext,
                 &[Some("caller-a"), Some("caller-b")],
-                &["peer"]
+                &peer_on(&[0, 1])
             ),
             Err(Malformed),
             "{response}"
@@ -193,6 +193,13 @@ fn a_single_identity_needs_its_bounded_id_and_consistent_echoes() {
     assert_eq!(created(long, None), Err(Malformed));
 }
 
+fn peer_on(rows: &[usize]) -> [CreatePeer; 1] {
+    [CreatePeer {
+        id: "peer".into(),
+        rows: rows.to_vec(),
+    }]
+}
+
 #[test]
 fn a_peer_resize_needs_an_accepted_caller_row() {
     let body = r#"{"retCode":0,"result":{"list":[
@@ -201,7 +208,7 @@ fn a_peer_resize_needs_an_accepted_caller_row() {
         "retExtInfo":{"list":[{"code":0},{"code":110007,"msg":"no balance"},{"code":0}]}}"#;
     let (result, ext) = success(body);
     assert_eq!(
-        created_rows(result, ext, &[Some("c1"), Some("c2")], &["peer"]),
+        created_rows(result, ext, &[Some("c1"), Some("c2")], &peer_on(&[0, 1])),
         Ok(vec![
             Row::Accepted("n1".into()),
             Row::Refused {
@@ -210,12 +217,17 @@ fn a_peer_resize_needs_an_accepted_caller_row() {
             }
         ])
     );
+    assert_eq!(
+        created_rows(result, ext, &[Some("c1"), Some("c2")], &peer_on(&[1])),
+        Err(Malformed),
+        "only the refused row shares the peer's symbol and side"
+    );
     let body = r#"{"retCode":0,"result":{"list":[
         {"orderId":"","orderLinkId":""},{"orderId":"peer","orderLinkId":""}]},
         "retExtInfo":{"list":[{"code":110007,"msg":"no balance"},{"code":0}]}}"#;
     let (result, ext) = success(body);
     assert_eq!(
-        created_rows(result, ext, &[None], &["peer"]),
+        created_rows(result, ext, &[None], &peer_on(&[0])),
         Err(Malformed),
         "a refused order cannot have resized a peer"
     );

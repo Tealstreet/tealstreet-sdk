@@ -150,8 +150,9 @@ same-symbol/same-side reduce-only peer IDs for every create-batch.
 Aligned response/status rows may subtract those known peers; requested echoes
 match their targets, and a single remaining unnamed identity is unambiguous.
 Multiple unnamed new identities, foreign/duplicate IDs, conflicting echoes,
-misaligned arrays, a rejected peer, or a peer beside only refused caller rows
-(nothing accepted could have resized it) remain Unknown without resending. The peer
+misaligned arrays, a rejected peer, or a peer without an accepted caller row on
+its own symbol and side (nothing else could have resized it) remain Unknown
+without resending. The peer
 is never a caller result or algo-owned order; its private stream owns its state.
 Scope decoding shares the acknowledgement field codec, and duplicate checks
 borrow identities before moving caller results. Membership checks copy no ID strings.

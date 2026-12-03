@@ -145,10 +145,10 @@ struct Active {
     leg: Leg,
     local: Option<LocalWrite>,
     results: Option<Vec<ElementResult>>,
-    create_peers: Vec<String>,
+    create_peers: Vec<ack::CreatePeer>,
 }
 
-fn create_peer_ids(planned: &Planned, store: &safe_cex_engine::Store) -> Vec<String> {
+fn create_peer_ids(planned: &Planned, store: &safe_cex_engine::Store) -> Vec<ack::CreatePeer> {
     if !matches!(planned.call, Call::PlaceBatch { .. }) {
         return Vec::new();
     }
@@ -163,12 +163,22 @@ fn create_peer_ids(planned: &Planned, store: &safe_cex_engine::Store) -> Vec<Str
                 && order.reduce_only
                 && !is_virtual(&order.id)
                 && order.remaining > 0.0
-                && targets.iter().any(|(symbol, side)| {
+        })
+        .filter_map(|order| {
+            let rows: Vec<usize> = targets
+                .iter()
+                .enumerate()
+                .filter(|(_, (symbol, side))| {
                     *symbol == order.symbol && *side == super::side_text(order.side)
                 })
+                .map(|(row, _)| row)
+                .collect();
+            (!rows.is_empty()).then(|| ack::CreatePeer {
+                id: order.id.clone(),
+                rows,
+            })
         })
         .take(500)
-        .map(|order| order.id.clone())
         .collect()
 }
 
@@ -2715,8 +2725,7 @@ impl BybitLinear {
                     .map(|item| item.order_link_id)
                     .collect();
                 let refs: Vec<Option<&str>> = links.iter().map(Option::as_deref).collect();
-                let peers: Vec<_> = active.create_peers.iter().map(String::as_str).collect();
-                let Ok(rows) = ack::created_rows(result, ext, &refs, &peers) else {
+                let Ok(rows) = ack::created_rows(result, ext, &refs, &active.create_peers) else {
                     let evidence = ack::evidence_ids(result);
                     return Self::unproven(
                         cx,

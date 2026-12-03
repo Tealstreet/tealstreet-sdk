@@ -315,6 +315,18 @@ pub(crate) fn targeted(result: Option<&RawValue>, order_id: &str) -> Result<(), 
     Ok(())
 }
 
+/// A reduce-only order resting before dispatch, and the request rows (same
+/// symbol and side) whose fill could have resized it.
+#[derive(Debug)]
+pub(crate) struct CreatePeer {
+    pub(crate) id: String,
+    pub(crate) rows: Vec<usize>,
+}
+
+fn peer<'a>(peers: &'a [CreatePeer], id: &str) -> Option<&'a CreatePeer> {
+    peers.iter().find(|peer| peer.id == id)
+}
+
 /// Create-batch rows and statuses stay aligned. A surplus may name only captured
 /// reduce-only peers; every requested row must still be uniquely attributable.
 /// Native IDs and nonempty client echoes cannot repeat.
@@ -322,14 +334,14 @@ pub(crate) fn created_rows(
     result: Option<&RawValue>,
     ext: Option<&RawValue>,
     order_link_ids: &[Option<&str>],
-    known_peers: &[&str],
+    known_peers: &[CreatePeer],
 ) -> Result<Vec<Row>, Malformed> {
     let identities = rows_of(list(result.ok_or(Malformed)?)?, Identity::read)?;
     if identities.len() != order_link_ids.len()
         || identities.iter().any(|row| {
             row.order_id
                 .as_deref()
-                .is_some_and(|id| known_peers.contains(&id))
+                .is_some_and(|id| peer(known_peers, id).is_some())
         })
     {
         let statuses = rows_of(list(ext.ok_or(Malformed)?)?, Status::read)?;
@@ -386,7 +398,7 @@ fn created_with_peers(
     identities: Vec<Identity>,
     statuses: Vec<Status>,
     links: &[Option<&str>],
-    peers: &[&str],
+    peers: &[CreatePeer],
 ) -> Result<Vec<Row>, Malformed> {
     if links.is_empty() || peers.is_empty() || identities.len() != statuses.len() {
         return Err(Malformed);
@@ -415,7 +427,7 @@ fn created_with_peers(
     }
     let mut matched: Vec<Option<Row>> = links.iter().map(|_| None).collect();
     let mut unnamed = Vec::new();
-    let mut resized = false;
+    let mut resized = Vec::new();
     for (identity, status) in identities.into_iter().zip(statuses) {
         let id = identity.order_id.as_deref().filter(|id| !id.is_empty());
         if let Some(id) = id
@@ -427,11 +439,11 @@ fn created_with_peers(
             .order_link_id
             .as_deref()
             .filter(|id| !id.is_empty());
-        if id.is_some_and(|id| peers.contains(&id)) {
+        if let Some(peer) = id.and_then(|id| peer(peers, id)) {
             if status.code != 0 || echo.is_some_and(|echo| links.contains(&Some(echo))) {
                 return Err(Malformed);
             }
-            resized = true;
+            resized.push(peer);
             continue;
         }
         let target = echo.and_then(|echo| links.iter().position(|link| *link == Some(echo)));
@@ -471,9 +483,13 @@ fn created_with_peers(
         .into_iter()
         .map(|row| row.ok_or(Malformed))
         .collect::<Result<_, _>>()?;
-    // Only an accepted caller row can have resized a peer; a resize beside
-    // nothing but refusals contradicts itself.
-    if resized && !rows.iter().any(|row| matches!(row, Row::Accepted(_))) {
+    // Only an accepted row on the peer's own symbol and side can have resized
+    // it; a resize beside refusals or other targets contradicts itself.
+    if !resized.iter().all(|peer| {
+        peer.rows
+            .iter()
+            .any(|&row| matches!(rows.get(row), Some(Row::Accepted(_))))
+    }) {
         return Err(Malformed);
     }
     Ok(rows)
