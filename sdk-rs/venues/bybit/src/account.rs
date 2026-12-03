@@ -475,7 +475,7 @@ pub(crate) enum ReadOrder {
 const MAX_VENUE_TIME_AHEAD_MS: f64 = 300_000.0;
 
 /// One order's writes: the sequence of the last, the sequence of the last
-/// untimed one, and the newest venue time any of them carried.
+/// untimed one, and the newest venue time any carried since that untimed one.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct OrderWrites {
     last: u64,
@@ -491,7 +491,12 @@ impl AccountState {
         writes.last = seq;
         match updated {
             Some(at) => writes.newest = writes.newest.max(Some(at)),
-            None => writes.untimed = seq,
+            // An untimed write stands unordered, so no earlier time fences what
+            // follows it: the next timed row can land (Codex on #4026).
+            None => {
+                writes.untimed = seq;
+                writes.newest = None;
+            }
         }
     }
 
@@ -3626,6 +3631,11 @@ impl BybitLinear {
             .filter(|o| self.owns_symbol(&o.symbol) && o.last_update > join.issued_at)
             .map(|o| (o.id.as_str(), o))
             .collect();
+        let census_fills: Vec<(String, f64)> = orders
+            .iter()
+            .filter(|o| o.parent_id.is_none())
+            .map(|o| (o.id.clone(), o.filled))
+            .collect();
         let mut merged: Vec<Order> = orders
             .into_iter()
             .map(|o| match fresh.get(o.id.as_str()) {
@@ -3724,6 +3734,18 @@ impl BybitLinear {
                 if !refused.contains(&symbol) {
                     self.account.unpriced_tpsl.remove(&id);
                 }
+            }
+        }
+        // Rows a fresher write or a refusal kept still take the census's fill, which
+        // never runs backwards (Codex on #4026).
+        for (parent, filled) in census_fills {
+            if let Some(stored) = cx
+                .store
+                .order(&parent)
+                .filter(|stored| stored.status == OrderStatus::Open && filled > stored.filled)
+                .cloned()
+            {
+                advance_fill(cx, &Order { filled, ..stored });
             }
         }
         self.orders_loaded.insert(self.category);

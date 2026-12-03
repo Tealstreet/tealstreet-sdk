@@ -1030,3 +1030,49 @@ fn an_equal_time_census_row_never_lowers_the_fill() {
     answer_order_reads(&mut h, &listed("100", "1", "0.2", 2_000, ""));
     assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.4, 0.6));
 }
+
+#[test]
+fn a_census_after_an_untimed_frame_restores_the_venue_state() {
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, ""));
+    h.requests.clear();
+    h.now += 1.0;
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    // A delayed untimed frame from before the edit lands, being unordered.
+    h.message(
+        "/v5/private",
+        &row("100", "1", "0", 0, "").replace(r#","updatedTime":"0""#, ""),
+    );
+    assert_eq!(shape(&h, "o1").0, 100.0);
+    h.now += 1.0;
+    reconnect(&mut h);
+    settle_startup_reads(&mut h, &listed("101", "1", "0", 2_000, ""));
+    assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.0, 1.0));
+}
+
+#[test]
+fn a_stale_census_rows_fill_survives_a_fresher_frame() {
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, ""));
+    h.requests.clear();
+    h.now += 1.0;
+    reconnect(&mut h);
+    // A frame lands after the census went out; the census answers from before it.
+    h.now += 1.0;
+    h.message("/v5/private", &row("100", "1", "0", 2_000, ""));
+    settle_startup_reads(&mut h, &listed("100", "1", "0.4", 1_500, ""));
+    assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.4, 0.6));
+}
+
+#[test]
+fn a_read_back_older_than_the_stored_row_still_takes_its_fill() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    h.message("/v5/private", &row("101", "1", "0", 3_000, ""));
+    read_back(&mut h, "o1", &listed("101", "1", "0.4", 2_000, ""));
+    assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.4, 0.6));
+}
