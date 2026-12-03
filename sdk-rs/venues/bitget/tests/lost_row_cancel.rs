@@ -259,3 +259,36 @@ fn a_dropped_plan_without_its_routing_metadata_is_refused_unsent() {
     assert!(page.requests.is_empty(), "{:?}", page.requests);
     assert_eq!(failure(&page).outcome, Some(Outcome::NotSent));
 }
+
+/// Claude re-review: an empty acknowledgement whose check read fails, or still lists
+/// the stop, leaves the cancel Unknown and must keep a dropped size-0 stop's copy.
+#[test]
+fn an_unproven_empty_ack_keeps_a_dropped_whole_position_stop() {
+    const LISTED: &str = r#"{"code":"00000","data":{"entrustedList":[{"orderId":"target","symbol":"BTCUSDT","size":"0","triggerPrice":"120","side":"buy","holdSide":"short","planType":"pos_loss","status":"live"}]}}"#;
+    for (status, read) in [(503, "unavailable"), (200, LISTED)] {
+        let mut h = Harness::classic();
+        h.private_message(PLAN);
+        h.engine.store_mut().set_orders(vec![]);
+        h.requests.clear();
+        cancel(&mut h, 8, "target");
+        let request = h.take("/cancel-plan-order");
+        h.reply(
+            request.id,
+            200,
+            r#"{"code":"00000","data":{"successList":[],"failureList":[]}}"#,
+        );
+        let check = h.take("orderId=target");
+        h.reply(check.id, status, read);
+        assert_eq!(failure(&h).outcome, Some(Outcome::Unknown), "{status}");
+        assert!(
+            !h.requests
+                .iter()
+                .any(|r| r.url.contains("cancel-plan-order")),
+            "{status}: never resent"
+        );
+        assert!(
+            h.engine.store().lost_order("target").is_some(),
+            "{status}: the copy stays"
+        );
+    }
+}
