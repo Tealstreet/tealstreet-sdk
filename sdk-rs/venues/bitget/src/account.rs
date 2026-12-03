@@ -1185,11 +1185,11 @@ impl BitgetFutures {
                         .filter(|p| p.contracts != 0.0 || p.notional != 0.0)
                         .collect(),
                 );
+                // A position message since this read's cut, even an empty one, supersedes it:
+                // like a held read, it neither proves absence nor answers; the next read can.
+                let superseded = cut.ordinal != self.account.position_ordinal;
                 cx.store.reconcile_positions(
-                    skipped.rejected() == 0
-                        && conflicts.is_empty()
-                        && !stream_held
-                        && cut.ordinal == self.account.position_ordinal,
+                    skipped.rejected() == 0 && conflicts.is_empty() && !stream_held && !superseded,
                 );
                 // Only this read's own admitted rows that every later filter kept carry a
                 // split, and only onto that same occurrence; a duplicated identity keeps none.
@@ -1210,7 +1210,12 @@ impl BitgetFutures {
                     self.commit_closable(&admitted, split);
                 }
                 self.prune_closable(cx);
-                self.settle_fresh_positions(cx, read, skipped.rejected() != 0, stream_held);
+                self.settle_fresh_positions(
+                    cx,
+                    read,
+                    skipped.rejected() != 0,
+                    stream_held || superseded,
+                );
             }
             Request::Balance {
                 row,
