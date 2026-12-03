@@ -2642,29 +2642,6 @@ impl BybitLinear {
                 }
             }
             "New" | "Untriggered" | "PartiallyFilled" => {
-                // A resting order row whose stopLoss/takeProfit field is present but
-                // empty or zero shows that leg cleared: no ack removes it any more
-                // (TEAL-226). An absent field proves nothing, and the leg stays.
-                let parent = mapped.orders[0].id.clone();
-                let cleared = |level: Option<&str>| {
-                    level.is_some_and(|v| v.is_empty() || v.parse::<f64>() == Ok(0.0))
-                };
-                let gone: Vec<String> = [
-                    ("__stop_loss", row.stop_loss.as_deref()),
-                    ("__take_profit", row.take_profit.as_deref()),
-                ]
-                .into_iter()
-                .filter(|(_, level)| cleared(*level))
-                .map(|(suffix, _)| format!("{parent}{suffix}"))
-                .filter(|id| {
-                    cx.store.order(id).is_some()
-                        && !mapped.orders.iter().any(|shown| shown.id == *id)
-                })
-                .collect();
-                if !gone.is_empty() {
-                    let ids: Vec<&str> = gone.iter().map(String::as_str).collect();
-                    cx.store.remove_orders(&ids);
-                }
                 for order in mapped.orders.drain(..) {
                     cx.store.upsert_order(order);
                 }

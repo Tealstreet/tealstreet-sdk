@@ -8580,10 +8580,9 @@ fn an_amend_burst_coalesces_into_one_census() {
 }
 
 #[test]
-fn a_resting_frame_without_a_cleared_leg_removes_it() {
+fn a_clearing_frame_leaves_the_leg_for_the_census() {
     let stop = r#","stopLoss":"90","slTriggerBy":"MarkPrice""#;
     let mut h = ready_with_o1(Variant::Linear, stop);
-    assert!(h.engine.store().order("o1__stop_loss").is_some());
     h.command(Command::CancelOrders {
         command: 7,
         ids: vec!["o1__stop_loss".into()],
@@ -8594,7 +8593,8 @@ fn a_resting_frame_without_a_cleared_leg_removes_it() {
         200,
         r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"o1","orderLinkId":""}}"#,
     );
-    assert!(h.engine.store().order("o1__stop_loss").is_some());
+    // Frames only add or update rows (unchanged from master): a delayed one cannot
+    // remove a newer leg, so the census the ack asks for removes it.
     h.message(
         "/v5/private",
         &format!(
@@ -8602,16 +8602,7 @@ fn a_resting_frame_without_a_cleared_leg_removes_it() {
             resting_o1("100", r#","stopLoss":"""#)
         ),
     );
-    assert!(h.engine.store().order("o1__stop_loss").is_none());
-}
-
-#[test]
-fn a_resting_frame_omitting_a_leg_field_keeps_the_leg() {
-    let stop = r#","stopLoss":"90","slTriggerBy":"MarkPrice""#;
-    let mut h = ready_with_o1(Variant::Linear, stop);
-    h.message(
-        "/v5/private",
-        &format!(r#"{{"topic":"order","data":[{}]}}"#, resting_o1("100", "")),
-    );
     assert!(h.engine.store().order("o1__stop_loss").is_some());
+    answer_order_census(&mut h, &resting_o1("100", r#","stopLoss":"""#));
+    assert!(h.engine.store().order("o1__stop_loss").is_none());
 }
