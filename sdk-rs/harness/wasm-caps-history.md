@@ -3026,3 +3026,15 @@ gives ceil((18553747 + 10 KiB) / 1 KiB) KiB = 18564096; every family keeps its c
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18553747 | 18541568 | 18564096 |
+
+## 2026-12-03 — #3962 raises the combined cap again after its BLOCK fix
+
+At #3962 head `c47bdfaa` (the TEAL-178 BLOCK fix `3b91df7d` plus master `dc565d7b`
+merged in, carrying #4028 and #4035), Rust SDK run 47045436668 fails `replay
+combined consumers` (job 144044714927) with `combined wasm 18573973 exceeds 18564096
+bytes`. `wasm family (binance)` stays within 2557952. Rule 17 gives
+ceil((18573973 + 10 KiB) / 1 KiB) KiB = 18584576; every family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18573973 | 18564096 | 18584576 |
