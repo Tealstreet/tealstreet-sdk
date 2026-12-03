@@ -1448,6 +1448,11 @@ fn a_rejected_order_reports_its_reason_once_from_the_stream() {
         "Lighter cancelled the sell ETH order: {}",
         safe_cex_engine::error::REDUCE_ONLY_REFUSED
     );
+    // The post-only cancel keeps its words and ends with the engine's post-only reason.
+    let post_only_cancel = format!(
+        "Post-only order would execute immediately as taker; not placed: {}",
+        safe_cex_engine::error::POST_ONLY_REFUSED
+    );
     let (mut e, s) = ready();
     let row = |id: &str, status: &str, extra: &str, time: f64| {
         format!(
@@ -1475,7 +1480,7 @@ fn a_rejected_order_reports_its_reason_once_from_the_stream() {
             "canceled-post-only",
             "",
             NOW + 10_000.0,
-            Some("Post-only order would execute immediately as taker; not placed."),
+            Some(post_only_cancel.as_str()),
         ),
         (
             "62",
@@ -1742,7 +1747,10 @@ fn post_only_crossing_has_a_plain_message_and_retains_rejection_classification()
         assert_eq!(error.level, safe_cex_engine::Level::Error);
         assert_eq!(
             error.message,
-            "Post-only order would execute immediately as taker; not placed."
+            format!(
+                "Post-only order would execute immediately as taker; not placed: {}",
+                safe_cex_engine::error::POST_ONLY_REFUSED
+            )
         );
         assert!(error.fields.contains(&("kind", "rejected".into())));
         assert!(

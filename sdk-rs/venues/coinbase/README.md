@@ -242,7 +242,8 @@ closed classifier rather than a second local table. HTTP bearer tokens are excha
 before expiry, and attached only by the engine's session callbacks.
 
 Market and limit entry support IOC/FOK; limits also support GTC and post-only
-with `reject_post_only`, so the gateway cannot silently move a post-only price.
+with `reject_post_only`, so the gateway cannot silently move a post-only price;
+a proven `11054` post_only_reject's message ends with `POST_ONLY_REFUSED` (TEAL-209).
 `amount` is in base-coin units for these linear USDC perpetuals. Native
 `reduce_only` also implements explicit closes. Amend uses `private/edit`,
 preserving the native ID and cumulative fills. Cancel supports one or more IDs,
@@ -271,11 +272,14 @@ snapshot readmission independently of displayed exit prices. A queued amendment
 rechecks linked identity and instrument uncertainty after authentication.
 
 Client IDs map to `label` (at most 64 bytes). **The gateway does not guarantee
-label uniqueness or server-side idempotency.** This engine reserves each label
-once, including after a rejection or loss, and never repeats a released write.
-Reservations are bounded to 4096 labels per engine lifetime; reaching the bound
-requires an engine restart and fresh IDs. This does not deduplicate submissions
-made by another client or a previous engine instance.
+label uniqueness or server-side idempotency.** This engine refuses a label
+that is among its 4096 most recent placement labels (kept through rejection or
+loss), still awaiting read-back, or on any live order in the account store, and
+never repeats a released write. A full window evicts its oldest label rather
+than refusing new placements, so a long-running engine never runs out of IDs.
+An evicted label whose order is terminal may be reused. This does not
+deduplicate submissions by another client or a previous engine instance beyond
+the live orders it can see.
 
 Timeouts, transport loss, mismatched acknowledgements and unlisted RPC errors
 finish as Unknown. Reconciliation reads the primary account by label/native ID,

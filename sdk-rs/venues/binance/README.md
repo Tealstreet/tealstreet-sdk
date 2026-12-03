@@ -47,7 +47,7 @@ write with the engine's shared `stop_entry_legs_refusal` copy (AGT-115).
 | Maximum-quantity splitting | `binancespot.exchange.ts:535`, `binance.exchange.ts:1830`, `binanceinverse.exchange.ts:915`, `binancepm.exchange.ts:902` | TS-partial |
 | Batch chunks | `binance.exchange.ts:1970`, `binanceinverse.exchange.ts:928`, `binancespot.exchange.ts:576`, `binancepm.exchange.ts:1005` | TS-partial |
 | Separate TP/SL children | `binance.exchange.ts:1851`, `binanceinverse.exchange.ts:887`, `binancespot.exchange.ts:550`, `binancepm.exchange.ts:916` | TS-partial |
-| Cancel-replace | `binance.exchange.ts:1597`, `binanceinverse.exchange.ts:794`, `binancespot.exchange.ts:445`, `binancepm.exchange.ts:817` | TS-partial; USD-M/COIN-M limits now modify (see Limit amends) |
+| Cancel-replace | `binance.exchange.ts:1597`, `binanceinverse.exchange.ts:794`, `binancespot.exchange.ts:445`, `binancepm.exchange.ts:817` | TS-partial; USD-M/COIN-M limits now modify, PM/Spot limits check PERCENT_PRICE first (see Limit amends) |
 
 Reference files live under `packages/safe-cex/src/__tests__/reference/binance/`.
 The PM Algo Service migration at `274a20d5e` changes its conditional route while
@@ -124,8 +124,8 @@ canonical unknown-after-refusal message remains unchanged.
 USD-M, COIN-M and PM place attached TP/SL as standalone algo orders, so
 cancelling only the entry used to leave its legs live. Since TEAL-19 (option c),
 cancelling an entry with zero fill also cancels its legs. A partly filled entry
-keeps them. The shared link and budget helpers live in
-`safe_cex_engine::bracket_link`, alongside OKX's identical cascade.
+keeps them. The link and budget helpers live in `safe_cex_engine::bracket_link`.
+OKX keeps its own link code, which also links split lots (TEAL-185).
 
 **The link.** A single-lot bracket shares one client ID stem: the broker prefix,
 random characters, then `LK` and a two-digit write count. The count sits at a
@@ -149,10 +149,8 @@ same `CancelOrders`/`CancelOrdersWithSymbols` command:
    names by its `clientAlgoId` (`GET algoOrder`);
 4. cancels a leg only if it is `NEW`, carries the exact linked ID and symbol, is
    on the entry's opposite side, and is reduce-only or on the entry's hedge
-   position side. A leg this command already cancels is skipped. PM's algo
-   cancel only acknowledges, and Binance applies it about a second later
-   (measured live). A cascaded PM leg is read again every 500 ms, up to eight
-   times, until Binance reports it `CANCELED`.
+   position side. A leg this command already cancels is skipped. A cascaded PM
+   leg's cancel is proven like any PM algo cancel (see PM algo cancel read-back).
 
 A rowless own order's stand-in (see Lost-row cancels) is read back too on
 USD-M and COIN-M, since only Binance's row shows its link; on PM its client ID
@@ -239,8 +237,52 @@ did in Sentry TEALSTREET-NEXT-ENF.
 
 PM keeps cancel-replace for limits, although Binance publishes `PUT /papi/v1/um/order`.
 Spot and Options have no modify. Every stop, take-profit and trailing stop is an algo
-order, which the modify endpoint does not accept. None of these yet checks
-PERCENT_PRICE before its cancel.
+order, which the modify endpoint does not accept.
+
+### Price band before a cancel-replace
+
+A PM or Spot LIMIT amend checks the replacement's price against the symbol's
+PERCENT_PRICE band before the cancel. A replacement that would break it is refused
+NotSent with `Your <symbol> order was not changed: Binance accepts a <side> limit at
+most|least <limit> right now (<source> <reference> × <multiplier>), so its replacement
+at <price> would be refused after the cancel`. `<source>` is the mark price, the
+reference price, the N-minute average price or the last price, and `<limit>` is the
+furthest tick inside the band, computed exactly in decimal. Nothing is cancelled (Spot
+sends only its unsigned reference read), and the order keeps resting. The legacy
+TypeScript reference has no such check; it cancels and lets the replacement fail.
+
+- **PM (USD-M filter):** `PERCENT_PRICE`. A buy may be at most mark × `multiplierUp`, a
+  sell at least mark × `multiplierDown`. The other side is open, as Binance documents.
+  The reference is the store's mark price, which is also Binance's reference.
+- **Spot:** `PERCENT_PRICE_BY_SIDE` (every symbol carries it): a buy must fall within
+  `bidMultiplierDown`..`bidMultiplierUp`, a sell within `askMultiplierDown`..`askMultiplierUp`.
+  A plain `PERCENT_PRICE` bounds both sides, and is used only when BY_SIDE is absent.
+  Binance measures against its own reference price, or, when that is null, the average
+  over the filter's `avgPriceMins` (the last price when it is 0). The store holds none of
+  these, so the amend first sends an unsigned `GET /api/v3/referencePrice`, and the
+  cancel waits for the answer. A null reference or a 400 `-2043` (no reference ever set)
+  then reads `/api/v3/avgPrice`, whose `mins` must equal `avgPriceMins`, or
+  `/api/v3/ticker/price` for a window of 0. Spot refuses signed parameters on these
+  endpoints (`-1101`). An unreadable answer, a foreign symbol, a non-positive price, a
+  mismatched window or an unknown `avgPriceMins` refuses the amend NotSent: a blind
+  cancel is what this check exists to prevent. The reference can still move between
+  the read and the replacement. The replacement carries the price the band approved
+  and the reference that approved it. If a tick-size refresh in between re-rounds it
+  past an edge, it takes the furthest tick inside the band instead (PM likewise). When
+  the new tick leaves no price inside the band, the readback refuses before the cancel;
+  after the cancel, the amend fails as cancelled-not-replaced rather than send one.
+- Bands are parsed with the exchangeInfo rows and applied only when that catalogue
+  publishes, so a failed refresh leaves the previous band with the previous market.
+- **No check:** an amend proceeds unchanged when the symbol has no band, or when a PM
+  mark price is unknown (Spot refuses instead, as above). The check also never applies
+  to Options (its exchangeInfo publishes no PERCENT_PRICE), to stops, take-profits or
+  trailing stops (a stop's trigger sits outside the band by design), or to USD-M/COIN-M
+  (the native modify keeps the order when it is refused).
+- PM uses the store's mark as it stands. After a market-socket outage a stale mark can
+  refuse an amend Binance would accept (the order keeps resting), or pass one it refuses
+  (as before this check).
+- The size-only amend is checked too: its replacement carries the resting price, which
+  a moved reference can have left outside the band.
 
 ## Bounded fill and order history
 
@@ -280,3 +322,16 @@ store row is invented. On USD-M and COIN-M the stand-in carries the numeric id, 
 -2011 records the same native evidence as for a listed row (`note_unknown_cancels`:
 the id counts as gone until later snapshots keep listing it); Spot and PM record
 none. The chaser then reads the venue's fills.
+
+## PM algo cancel read-back
+
+PM answers `DELETE /papi/v1/um/algo/order` with `{"complete":true}` and applies the
+cancel about 1.1 s later (seen live, TEAL-187), so the cancel is proven only by a
+targeted `um/algo/algoOrder` read showing `CANCELED` with no triggered child. A
+read that still shows our order `NEW`, or answers `-2013` (seen live in the same
+window, before `CANCELED`), is read again every 500 ms, up to eight more times
+(about 4 s), before the cancel ends Unknown ("could not be confirmed"). `-2013`
+alone is never success. Only the read repeats: the cancel is never resent. Any
+other read error, a foreign or triggered proof, or a target the store shows
+filled or rebound ends Unknown at once. Each read still needs 20 s left in the
+command's bound.

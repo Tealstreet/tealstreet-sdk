@@ -31,9 +31,27 @@ current total counts as no resize) is edited in place with one
 `order-detail`; it is never cancelled first (TEAL-29). Live 2026-12-01 on
 DOGE-USDT: in-band moves kept the orderId; a move past the band (`102123`) and a
 matching post-only move (`102060`, Rejected for amends only) left the order
-resting unchanged. BloFin does not say whether `newSize` counts fills, and a row
+resting unchanged; that refusal's message ends with the engine's
+`POST_ONLY_REFUSED` (TEAL-209). BloFin does not say whether `newSize` counts fills, and a row
 can omit `filledSize`, so every resize, and any entry with attached TP/SL, keeps
 the guarded cancel and re-place.
+
+An in-place edit whose read-back matches completes with the edited order's id, which
+it keeps; a DELEGATED receipt settles an ID-less ordinary amend as Unknown (TEAL-215,
+live 2026-12-02). An accepted edit that does not read back reports no id.
+
+A proven edit (ack plus matching read-back) moves the stored row at once: price
+or trigger, a size edit's amount, and the tp/sl trigger on every source naming
+the edited tpsl order or entry, which the next edit's read-back compares against
+(TEAL-216). With the private socket down no frame follows and no census runs, so
+nothing else would. Only a row or source still reading what it read when the edit
+was planned moves: a frame that changed it meanwhile, such as an edit made
+elsewhere landing before the read-back is handled, is newer than the proof. BloFin frames carry no edit sequence: until a frame shows the
+latest edit, a frame still reading a (price, amount) the row held before any
+unreconciled proven edit is stale. It changes no price, size or source and only
+advances fill progress. A frame showing the edit, or any other pair, clears the
+fence; a census keeps it only while the row still reads as proven. An entry's
+attached triggers are re-attached from the stored leg rows, which the fence covers.
 
 Trading validation and compensating writes follow the legacy TS adapter.
 Normal split lots and grouped rows do not gain a whole-plan native min/max gate;

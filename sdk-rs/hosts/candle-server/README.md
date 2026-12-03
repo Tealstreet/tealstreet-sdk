@@ -1,8 +1,9 @@
 # Native candle server
 
 `candle-server` serves the HTTP contract of NX
-`mobile-services/candle-server/src/server.ts` at `data.tealstreet.io/candles`,
-with no Worker in front: every route answers both under `/candles/` and bare.
+`mobile-services/candle-server/src/server.ts` with no Worker in front: every route
+answers both under `/candles/` and bare. It is live at `data-tyo.tealstreet.io`;
+`data.tealstreet.io/candles` was retired 2026-12-02.
 
 | Route                          | Notes                                                                          |
 | ------------------------------ | ------------------------------------------------------------------------------ |

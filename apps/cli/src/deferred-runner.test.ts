@@ -1,14 +1,20 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync } from 'node:fs';
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
-import { deferred, evaluate, sessionFixture, sourceFunction } from './deferred-test.fixture';
+import {
+  deferred,
+  evaluate,
+  removeTempConfigRoots,
+  sessionFixture,
+  sourceFunction,
+  tempConfigRoot,
+} from './deferred-test.fixture';
 beforeEach(() => {
   vi.resetModules();
-  const root = mkdtempSync(join(tmpdir(), 'cli-deferred-runner-'));
+  const root = tempConfigRoot('cli-deferred-runner-');
   vi.stubEnv('TEALSTREET_CONFIG_DIR', root);
   vi.stubEnv('TEALSTREET_CONFIG_FILE', join(root, 'config.json'));
 });
+afterAll(removeTempConfigRoots);
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.restoreAllMocks();

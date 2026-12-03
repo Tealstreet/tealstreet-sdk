@@ -424,7 +424,12 @@ fn order_and_execution_frames_drive_the_lifecycle_and_report_each_execution() {
         order.extra.as_ref().and_then(|e| e.reject_reason),
         Some(RejectReason::PostOnly)
     );
-    assert!(h.logs.iter().any(|m| m == "EC_PostOnlyWillTakeLiquidity"));
+    // The notice keeps Bybit's code as its prefix and ends with the typed post-only reason.
+    assert!(h.logs.iter().any(|m| *m
+        == format!(
+            "EC_PostOnlyWillTakeLiquidity: {}",
+            safe_cex_engine::error::POST_ONLY_REFUSED
+        )));
 
     // The shared private socket carries other categories; this connection ignores them.
     h.message(
@@ -774,6 +779,37 @@ fn amends_in_place_and_moves_attached_brackets_on_the_parent() {
         h.result(13),
         Some(&Ok("[]".to_owned())),
         "not modified is a no-op"
+    );
+}
+
+#[test]
+fn an_amend_of_an_order_already_gone_is_an_expected_refusal() {
+    let mut h = ready();
+    h.command(Command::AmendOrder {
+        command: 12,
+        id: ORDER_ID.into(),
+        price: Some(1650.0),
+        amount: None,
+    });
+    let amend = h.take("/v5/order/amend");
+    h.reply(
+        amend.id,
+        200,
+        r#"{"retCode":110001,"retMsg":"order not exists or too late to amend","result":{},"retExtInfo":{},"time":1}"#,
+    );
+    let error = h
+        .notices
+        .iter()
+        .find_map(|notice| match notice {
+            safe_cex_engine::Notice::CommandFailed { command: 12, error } => Some(error),
+            _ => None,
+        })
+        .expect("a failed amend");
+    // TEALSTREET-NEXT-ENQ: refused, nothing changed, reported with its closed cause.
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::error::ErrorCause::OrderGone)
     );
 }
 

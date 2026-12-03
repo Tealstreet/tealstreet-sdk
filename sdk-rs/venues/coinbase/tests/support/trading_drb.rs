@@ -27,10 +27,12 @@ fn engine_with_labels(labels: usize) -> Engine<Coinbase> {
     })
     .unwrap();
     venue.account.kind = Some(crate::ProductKind::Intx);
-    venue
-        .trading_drb
-        .used_labels
-        .extend((0..labels).map(|i| format!("reserved-{i}")));
+    for i in 0..labels {
+        venue
+            .trading_drb
+            .used_labels
+            .reserve(&format!("reserved-{i}"));
+    }
     let mut e = safe_cex_engine::test_support::seeded_engine(venue);
     e.store_mut().set_markets(vec![Market {
         id: "BTC_USDC-PERPETUAL".into(),
@@ -437,7 +439,16 @@ fn cancel_id_and_native_edit_preserve_partial_fills() {
     let mut changed = fixtures()["partial"].clone();
     changed["order"]["amount"] = json!(0.02);
     changed["order"]["price"] = json!(66000.);
-    assert!(done(&reply(&mut e, &r, changed)));
+    let edited = reply(&mut e, &r, changed);
+    // TEAL-215: a DELEGATED receipt settles applied only on the edited order's id.
+    let results: Vec<_> = edited
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::CommandDone { command: 2, result }) => Some(result.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, [r#"["USDC-94166"]"#], "{edited:?}");
     let a = command(
         &mut e,
         Command::CancelOrders {
@@ -534,6 +545,51 @@ fn native_reject_is_definitive_but_unlisted_codes_and_loss_are_unknown() {
             Some("private/buy" | "private/sell")
         )));
     }
+}
+#[test]
+fn a_post_only_reject_keeps_its_text_and_ends_with_the_engine_reason() {
+    use safe_cex_engine::error::POST_ONLY_REFUSED;
+    let mut e = engine();
+    let mut order = opts();
+    order.time_in_force = Some(TimeInForce::PostOnly);
+    let r = place(&mut e, order);
+    assert_eq!(packet(&r)["params"]["reject_post_only"], true);
+    // docs.deribit.com/articles/errors: 11054 post_only_reject.
+    let body = json!({"jsonrpc":"2.0","id":packet(&r)["id"],
+        "error":{"code":11054,"message":"post_only_reject"}})
+    .to_string();
+    e.handle(
+        1001.,
+        Event::HttpResponse {
+            request: r.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: &body,
+            },
+        },
+    );
+    let a = prepared_now(&mut e);
+    let error = a
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { error, .. }) => Some(error.clone()),
+            _ => None,
+        })
+        .expect("the post-only refusal");
+    assert!(
+        error.message.ends_with(POST_ONLY_REFUSED),
+        "{}",
+        error.message
+    );
+    assert!(error.message.starts_with("drb RPC refusal/error 11054"));
+    assert_eq!(
+        (error.kind, error.outcome),
+        (
+            Some(safe_cex_engine::ErrorKind::Rejected),
+            Some(Outcome::Rejected)
+        )
+    );
 }
 #[test]
 fn unknown_outcome_reads_back_by_label_without_replaying_write() {

@@ -39,10 +39,15 @@ const APEX: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::RateLimited),
             only: None,
         },
-        // Read from the envelope's `key` (`reduce_only_refusal`): code 3 is shared.
+        // Read from the envelope's `key` (`keyed_refusal`): code 3 is shared.
         Row {
             key: Key::Text(REDUCE_ONLY_KEY),
             verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: None,
+        },
+        Row {
+            key: Key::Text(MARGIN_KEY),
+            verdict: Verdict::Refused(ErrorKind::InsufficientBalance),
             only: None,
         },
     ],
@@ -52,12 +57,21 @@ const APEX: CodeTable = CodeTable {
 };
 use std::collections::{HashSet, VecDeque};
 
-/// A reduce-only order with nothing to reduce, captured from a flat account
-/// (tests/fixtures/reduce-only-refusal.json): code 3 under this key.
-const REDUCE_ONLY_CODE: i64 = 3;
+/// Code 3 is shared, so a refusal is proven only by one of these exact captured keys:
+/// a reduce-only order with nothing to reduce (tests/fixtures/reduce-only-refusal.json)
+/// and an order the account lacks the margin for (tests/fixtures/margin-refusal.json).
+const KEYED_REFUSAL_CODE: i64 = 3;
 const REDUCE_ONLY_KEY: &str = "ORDER_WITH_THIS_PRICE_CANNOT_REDUCE_POSITION_ONLY";
-fn reduce_only_refusal(code: Option<i64>, envelope: &crate::Envelope<'_>) -> bool {
-    code == Some(REDUCE_ONLY_CODE) && envelope.key() == Some(REDUCE_ONLY_KEY)
+const MARGIN_KEY: &str = "ORDER_THERE_IS_NOT_ENOUGH_MARGIN_TO_OPEN_POSITION";
+fn keyed_refusal(code: Option<i64>, envelope: &crate::Envelope<'_>) -> Option<&'static str> {
+    let key = envelope.key()?;
+    (code == Some(KEYED_REFUSAL_CODE))
+        .then(|| {
+            [REDUCE_ONLY_KEY, MARGIN_KEY]
+                .into_iter()
+                .find(|k| *k == key)
+        })
+        .flatten()
 }
 
 #[derive(Clone)]
@@ -1919,12 +1933,11 @@ impl ApexOmni {
                 .as_ref()
                 .is_some_and(|e| e.code.is_none() || code == Some(0));
         if !succeeded || !(200..300).contains(&response.status) {
-            let reduce_only = envelope
-                .as_ref()
-                .is_some_and(|e| reduce_only_refusal(code, e));
+            let keyed = envelope.as_ref().and_then(|e| keyed_refusal(code, e));
+            let reduce_only = keyed == Some(REDUCE_ONLY_KEY);
             let native = envelope.as_ref().map(|e| Native {
                 code: match code {
-                    _ if reduce_only => NativeCode::Text(REDUCE_ONLY_KEY),
+                    _ if keyed.is_some() => NativeCode::Text(keyed.unwrap_or_default()),
                     Some(code) => NativeCode::Int(code),
                     None => NativeCode::None,
                 },

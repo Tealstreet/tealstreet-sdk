@@ -8,7 +8,10 @@ import { Blob as NodeBlob } from 'node:buffer';
 import { createHash, createHmac } from 'node:crypto';
 import { deflateSync, gzipSync } from 'node:zlib';
 
-import { TradeTunnelTimeoutError } from '@tealstreet/http-over-websocket/src/axiosHttpOverWebsocketAdapter';
+import {
+  TradeTunnelReadinessError,
+  TradeTunnelTimeoutError,
+} from '@tealstreet/http-over-websocket/src/axiosHttpOverWebsocketAdapter';
 import { isRelayUrl } from '@tealstreet/http-over-websocket/src/tunnelEndpoints';
 import { createEngineObject } from '@tealstreet/safe-cex-wasm/workers';
 
@@ -48,11 +51,13 @@ const mocks = vi.hoisted(() => ({
   createAdapter: vi.fn(),
   relay: vi.fn(),
   nodeRuntime: vi.fn(() => true),
+  lastProxyKeyFailure: vi.fn((): string | undefined => undefined),
 }));
 
 vi.mock('../accessToken', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../accessToken')>()),
   getProxyToken: mocks.token,
+  lastProxyKeyFailure: mocks.lastProxyKeyFailure,
   captureProxyTokenProvider: () => null,
   withProxyTokenProvider: (_provider: unknown, fn: () => unknown) => fn(),
   // The real binder looks the token up through getProxyToken.
@@ -230,6 +235,108 @@ describe('engine HTTP routing at the raw transport boundary', () => {
       await expect(routed.request(request(url))).rejects.toBe(onTime);
       expect(reports).toHaveLength(1);
       expect(reports[0]).toContain('The connection to the Tealstreet relay failed');
+    } finally { warn.mockRestore(); routed.dispose!(); }
+  });
+
+  // TEALSTREET-NEXT-E3J: the relay's own token wait expires with the HOW adapter's lateness facts.
+  const proxyTokenExpiry = (facts: { elapsedMs: number; frozenMs?: number }) =>
+    Object.assign(
+      new Error(
+        `Tealstreet proxy authorization missing: no valid proxy token before the request deadline (class=discovery budget=90000ms elapsed=${facts.elapsedMs}ms; https://api.bybit.com/v5/market/instruments-info)`,
+      ),
+      { name: 'ProxyTokenUnavailableError', config: {}, requestClass: 'discovery', budgetMs: 90_000, ...facts },
+    );
+  it.each([
+    ['request', (routed: ReturnType<typeof createEngineTransport>, packet: Request & { request: number; intent: 'primary' }) =>
+      routed.request(packet)],
+    ['prepared request', (routed: ReturnType<typeof createEngineTransport>, packet: Request & { request: number; intent: 'primary' }) =>
+      routed.prepareHttp!(packet)],
+  ] as const)('raises no notice for a %s whose proxy-token wait expired while the page was frozen', async (_, send) => {
+    const url = 'https://api.bybit.com/v5/market/instruments-info';
+    let failure: Error = proxyTokenExpiry({ elapsedMs: 1_000_187, frozenMs: 970_187 });
+    mocks.adapter.mockImplementation(async () => { throw failure; });
+    Reflect.set(mocks.adapter, 'prepare', vi.fn(async () => { throw failure; }));
+    const reports: string[] = [];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const routed = createEngineTransport('bybit', options({ tealstreetTunnel: true }), makeRaw(), undefined, (message) => reports.push(message));
+    const packet = { ...request(url), request: 78, headers: {}, intent: 'primary' as const };
+    try {
+      await expect(send(routed, packet)).rejects.toBe(failure);
+      expect(reports).toEqual([]);
+      expect(String(warn.mock.lastCall?.[0])).toContain('frozen for 970 s');
+      // An on-time expiry is a token that really did not arrive.
+      failure = proxyTokenExpiry({ elapsedMs: 30_400 });
+      await expect(send(routed, packet)).rejects.toBe(failure);
+      expect(reports).toEqual([expect.stringContaining('Tealstreet proxy authorization missing')]);
+    } finally {
+      warn.mockRestore();
+      routed.dispose!();
+      mocks.adapter.mockReset();
+      Reflect.deleteProperty(mocks.adapter, 'prepare');
+    }
+  });
+
+  it('names the latest /api/proxykey failure when the relay token wait expires', async () => {
+    const url = 'https://api.bybit.com/v5/market/instruments-info';
+    const failure = proxyTokenExpiry({ elapsedMs: 30_400 });
+    Reflect.set(mocks.adapter, 'prepare', vi.fn(async () => { throw failure; }));
+    mocks.lastProxyKeyFailure.mockReturnValue('/api/proxykey failed: network error');
+    const reports: string[] = [];
+    const routed = createEngineTransport('bybit', options({ tealstreetTunnel: true }), makeRaw(), undefined, (message) => reports.push(message));
+    try {
+      await expect(routed.prepareHttp!({ ...request(url), request: 79, headers: {}, intent: 'primary' })).rejects.toBe(failure);
+      expect(reports).toEqual([
+        `${failure.message} (/api/proxykey failed: network error)`,
+      ]);
+    } finally {
+      routed.dispose!();
+      mocks.lastProxyKeyFailure.mockReset();
+      Reflect.deleteProperty(mocks.adapter, 'prepare');
+    }
+  });
+
+  // TEAL-64 / TEALSTREET-NEXT-E46: the connect audit retires any dial older than 6 s while JS runs and a
+  // throttled tab wakes about once a minute, so a dial connecting for 119 s means the tab was frozen.
+  const readinessExpiry = (late: number, readiness: ConstructorParameters<typeof TradeTunnelReadinessError>[2]) =>
+    new TradeTunnelReadinessError('HTTP tunnel was not ready within 30 s', {
+      config: {}, method: 'GET', url: 'https://api.bybit.com/v5/market/tickers', requestClass: 'read',
+      budgetMs: 200_000, elapsedMs: 30_000 + late, route: { selectedRegion: 'JA', tunnelHost: 'tokyo' },
+    }, readiness);
+  it.each([
+    ['frozen tab: one dial connecting for 119 s on lane 8443', readinessExpiry(88_567, {
+      stage: 'connect', socketPhase: 'connecting', socketPhaseSeconds: 119, lanePort: '8443', tunnelOutage: false,
+    }), 'warning'],
+    ['live tab: on-time expiry while the dial retries', readinessExpiry(500, {
+      stage: 'connect', socketPhase: 'retry-scheduled', socketPhaseSeconds: 2, lanePort: '8443', tunnelOutage: false,
+    }), 'notice'],
+    ['live tab: on-time expiry with a dial connecting for 5 s', readinessExpiry(500, {
+      stage: 'connect', socketPhase: 'connecting', socketPhaseSeconds: 5, lanePort: '8443', tunnelOutage: false,
+    }), 'notice'],
+    ['throttled live tab: one dial connecting for 66 s across a minute-long wake', readinessExpiry(36_000, {
+      stage: 'connect', socketPhase: 'connecting', socketPhaseSeconds: 66, lanePort: '8443', tunnelOutage: false,
+    }), 'notice'],
+    ['live tab: lane 443 with the tunnel unreachable', readinessExpiry(500, {
+      stage: 'connect', socketPhase: 'connecting', socketPhaseSeconds: 119, lanePort: '443', tunnelOutage: true,
+    }), 'notice'],
+    ['live tab: request deadline after the socket opened', new TradeTunnelTimeoutError('WSoverHTTP request timed out', {
+      config: {}, method: 'GET', url: 'https://api.bybit.com/v5/market/tickers', requestClass: 'read',
+      budgetMs: 20_000, elapsedMs: 20_400, route: { selectedRegion: 'JA', tunnelHost: 'tokyo' },
+    }), 'notice'],
+  ] as const)('reports a tunnel readiness expiry by socket phase age: %s', async (_, failure, expected) => {
+    const url = 'https://api.bybit.com/v5/market/tickers';
+    mocks.adapter.mockRejectedValueOnce(failure);
+    const reports: string[] = [];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const routed = createEngineTransport('bybit', options({ tealstreetTunnel: true }), makeRaw(), undefined, (message) => reports.push(message));
+    try {
+      await expect(routed.request(request(url))).rejects.toBe(failure);
+      if (expected === 'warning') {
+        expect(reports).toEqual([]);
+        expect(String(warn.mock.lastCall?.[0])).toContain('not a relay outage');
+      } else {
+        expect(reports).toHaveLength(1);
+        expect(reports[0]).toContain('The connection to the Tealstreet relay failed');
+      }
     } finally { warn.mockRestore(); routed.dispose!(); }
   });
 
@@ -841,6 +948,36 @@ describe('engine socket routing at the raw transport boundary', () => {
     socket.close();
     routed.connect(url, handlers('public'));
     expect(raw.connect.mock.lastCall?.[0]).toBe(url);
+  });
+
+  // TEALSTREET-NEXT-ECF: Demo dials mainnet's public stream, which some regions block.
+  it('a Bybit Demo public connect abandoned before it opens selects the Bybit passthrough', () => {
+    const raw = makeRaw();
+    const routed = createEngineTransport('bybitdemo', options(), raw);
+    const url = 'wss://stream.bybit.com/v5/public/linear';
+    routed.connect(url, handlers('public')).close();
+    routed.connect(url, handlers('public'));
+    expect(raw.connect.mock.calls.map(([target]) => target)).toEqual([
+      url,
+      'wss://bybit-proxy-ja.tealstreet.io/v5/public/linear',
+    ]);
+  });
+
+  it('Bybit Demo private sockets have no passthrough', () => {
+    const raw = makeRaw();
+    const routed = createEngineTransport('bybitdemo', options(), raw);
+    const url = 'wss://stream-demo.bybit.com/v5/private';
+    for (let attempt = 0; attempt < 4; attempt++) routed.connect(url, handlers('private')).close();
+    expect(new Set(raw.connect.mock.calls.map(([target]) => target))).toEqual(new Set([url]));
+  });
+
+  it.each(['bybit', 'bybitdemo'] as ExchangeName[])('a %s testnet public socket never walks to a mainnet passthrough', (exchange) => {
+    const raw = makeRaw();
+    const routed = createEngineTransport(exchange, options({ testnet: true }), raw);
+    const url = 'wss://stream-testnet.bybit.com/v5/public/linear';
+    for (let attempt = 0; attempt < 4; attempt++) routed.connect(url, handlers('public')).close();
+    expect(new Set(raw.connect.mock.calls.map(([target]) => target))).toEqual(new Set([url]));
+    expect(resolveEngineRoutingPlan(exchange, options({ testnet: true }), 'https://api-testnet.bybit.com').ws.public.fallback).toBeUndefined();
   });
 
   it('tracks channel fallback lifetimes separately even when upstream URLs match', () => {
@@ -1990,6 +2127,12 @@ describe('Bitunix explicit WebSocket routing', () => {
         expect(raw.connect.mock.lastCall![0]).toBe(proxy);
       }
     } finally { transport.dispose!(); }
+  });
+
+  it('keeps the explicit route on testnet', () => {
+    const plan = resolveEngineRoutingPlan('bitunix', options({ tealstreetWsRoute: true, testnet: true }), 'https://fapi.bitunix.com');
+    expect(plan.ws.public.host).toBe('wss://bitunix-fapi-proxy-ja.tealstreet.io/public/');
+    expect(plan.ws.private.host).toBe('wss://bitunix-fapi-proxy-ja.tealstreet.io/private/');
   });
 
   it('keeps direct-provider sockets direct and reports unsupported explicit routing', () => {

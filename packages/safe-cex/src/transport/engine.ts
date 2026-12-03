@@ -33,6 +33,7 @@ import { ENGINE_CANCEL_REASON, HttpPreparationError, socketMessages } from '@tea
 import {
   bindProxyTokenLookup,
   captureProxyTokenProvider,
+  lastProxyKeyFailure,
   refreshProxyToken,
   withProxyTokenProvider,
 } from '../accessToken';
@@ -557,18 +558,30 @@ const relayFailed = (exchange: ExchangeName, error: Error) =>
 
 /**
  * A relay request with no answer raises the outage notice, unless it expired only because the
- * page was frozen (a sleeping laptop, TEALSTREET-NEXT-E48): the relay never had a chance to
- * answer. The request still fails, and the next one reports a relay that is really down.
+ * page was frozen (a sleeping laptop, TEALSTREET-NEXT-E48; a hidden tab whose dial never opened,
+ * E46; a token wait that outlived a freeze, E3J): the relay never had a chance to answer. The request still fails, and the next one reports
+ * a relay that is really down.
  */
 const reportRelayFailure = (exchange: ExchangeName, error: unknown, notice: ProxyAuthorizationNotice | undefined) => {
   const failure = error instanceof Error ? error : new Error(String(error));
-  if (failure instanceof TradeTunnelTimeoutError && failure.frozenMs !== undefined) {
+  const frozenMs = frozenExpiryMs(failure);
+  if (frozenMs !== undefined) {
     diagnosticConsole.warn(
-      `[${exchange}] A relay request expired while the page was frozen for ${Math.round(failure.frozenMs / 1000)} s; not a relay outage`,
+      `[${exchange}] A relay request expired while the page was frozen for ${Math.round(frozenMs / 1000)} s; not a relay outage`,
     );
     return;
   }
   notice?.failed(relayFailed(exchange, failure));
+};
+
+const isProxyTokenUnavailable = (error: unknown): boolean =>
+  (error as { name?: unknown })?.name === 'ProxyTokenUnavailableError';
+
+/** The relay's own token wait carries the same lateness facts as its timeouts (TEALSTREET-NEXT-E3J). */
+const frozenExpiryMs = (error: unknown): number | undefined => {
+  if (!(error instanceof TradeTunnelTimeoutError) && !isProxyTokenUnavailable(error)) return undefined;
+  const frozenMs = (error as { frozenMs?: unknown }).frozenMs;
+  return typeof frozenMs === 'number' ? frozenMs : undefined;
 };
 
 const httpTransport = (
@@ -1380,12 +1393,17 @@ const httpTransport = (
       // a read called off before it was sent says nothing about the route.
       if (failoverRoute?.proxied && !disposed && !request.signal?.aborted && !reroute.abandon?.aborted)
         publicProxyFailed = false;
-      if ((error as { name?: unknown })?.name === 'ProxyTokenUnavailableError') {
+      // A frozen page's expiry is left to the relay report below, which logs it as a warning.
+      if (isProxyTokenUnavailable(error) && frozenExpiryMs(error) === undefined) {
         const reason = (error as Error).message;
+        // The provider's own wait already names it; the relay's token wait does not.
+        const proxyKeyFailure = reason.includes('/api/proxykey') ? undefined : lastProxyKeyFailure();
         proxyAuthorization?.failed(
-          reason.includes(PROXY_AUTHORIZATION_MISSING)
-            ? reason
-            : `[${exchange}] ${PROXY_AUTHORIZATION_MISSING}: ${reason}`,
+          `${
+            reason.includes(PROXY_AUTHORIZATION_MISSING)
+              ? reason
+              : `[${exchange}] ${PROXY_AUTHORIZATION_MISSING}: ${reason}`
+          }${proxyKeyFailure ? ` (${proxyKeyFailure})` : ''}`,
         );
       }
       // Catalogue coordination may refuse locally before the selected relay is asked to prepare.

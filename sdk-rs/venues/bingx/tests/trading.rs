@@ -260,6 +260,8 @@ impl Venue for TestVenue {
 mod after_failure;
 #[path = "trading/allocation.rs"]
 mod allocation;
+#[path = "trading/entry_cancel_cascade.rs"]
+mod entry_cancel_cascade;
 #[path = "trading/price_band.rs"]
 mod price_band;
 #[path = "trading/shape.rs"]
@@ -600,7 +602,9 @@ fn placements_are_sequential_and_an_ambiguous_write_is_never_retried() {
     assert!(h.done[0].is_err());
 }
 #[test]
-fn brackets_have_no_client_id_and_use_opposite_side() {
+// TEAL-179 changed this pin: legs used to carry no client ID; a single-lot bracket's
+// legs now carry its link stem (`entry_cancel_cascade.rs` pins the link itself).
+fn brackets_carry_their_link_and_use_opposite_side() {
     let mut h = Harness::new(None);
     h.engine.store_mut().set_hedged(true);
     h.place(vec![PlaceOrderOpts {
@@ -614,11 +618,49 @@ fn brackets_have_no_client_id_and_use_opposite_side() {
         assert!(h.body().contains("\"type\":\"TRIGGER_MARKET\""));
         assert!(h.body().contains("\"side\":\"SELL\""));
         assert!(h.body().contains("\"positionSide\":\"LONG\""));
-        assert!(!h.body().contains("clientOrderId"));
+        assert!(h.body().contains("\"clientOrderId\":\"tslk"));
         assert!(!h.body().contains("reduceOnly"));
         h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{id}}}}}"#));
     }
     assert_eq!(h.done[0].as_ref().unwrap(), "[\"1\",\"2\",\"3\"]");
+}
+#[test]
+fn close_market_order_reduces_the_held_position_in_either_mode() {
+    // `close` only reduces (engine `order_minimum::closing`); a hedged close sent
+    // as LONG opens a second position and BingX answers 101204 for its margin.
+    for (hedged, side, native) in [
+        (true, OrderSide::Sell, "LONG"),
+        (true, OrderSide::Buy, "SHORT"),
+        (false, OrderSide::Sell, "BOTH"),
+    ] {
+        let mut h = Harness::new(None);
+        h.engine.store_mut().set_hedged(hedged);
+        let mut held = position();
+        held.side = if side == OrderSide::Sell {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        h.engine.store_mut().set_positions(vec![held]);
+        h.place(vec![PlaceOrderOpts {
+            kind: OrderType::Market,
+            side,
+            amount: 2.0,
+            price: None,
+            close: Some(true),
+            ..opts()
+        }]);
+        let body: serde_json::Value = serde_json::from_str(h.body()).expect("payload");
+        assert_eq!(body["type"], "MARKET", "{hedged}");
+        assert_eq!(body["positionSide"], native, "{hedged} {side:?}");
+        assert_eq!(body["quantity"], 2.0);
+        assert!(body.get("closePosition").is_none());
+        if hedged {
+            assert!(body.get("reduceOnly").is_none(), "{body}");
+        } else {
+            assert_eq!(body["reduceOnly"], true, "{body}");
+        }
+    }
 }
 #[test]
 fn full_position_stop_has_reconciled_quantity_and_close_flag_without_reduce_only() {
@@ -665,7 +707,8 @@ fn quantity_amend_keeps_id_and_requires_matching_acknowledgement() {
     h.reply(
         r#"{"code":0,"data":{"orderId":"9223372036854775806","symbol":"BTC-USDT","quantity":"2"}}"#,
     );
-    assert!(h.done[0].is_ok());
+    // TEAL-215: a DELEGATED receipt settles applied only on the amended order's id.
+    assert_eq!(h.done[0].as_ref().unwrap(), r#"["9223372036854775806"]"#);
     assert_eq!(h.engine.store().orders()[0].amount, 1.0);
     let mut h = Harness::new(Some((order(), "LIMIT")));
     h.command(Command::AmendOrder {
@@ -4085,6 +4128,12 @@ fn missing_order_edits_never_place_without_cancel_proof() {
             );
             assert_ne!(error.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
             assert_eq!(error.protection, None);
+            // Only a proven refusal is an expected one (TEALSTREET-NEXT-ENQ).
+            assert_eq!(
+                error.cause_code == Some(safe_cex_engine::error::ErrorCause::OrderGone),
+                error.outcome == Some(safe_cex_engine::Outcome::Rejected),
+                "shape {shape}: {error:?}"
+            );
             assert_eq!(h.engine.store().order(&original.id), Some(&original));
         }
     }
@@ -4099,6 +4148,7 @@ fn missing_order_text_on_placement_keeps_the_generic_parameter_classification() 
         h.failures[0].kind,
         Some(safe_cex_engine::ErrorKind::InvalidInput)
     );
+    assert_eq!(h.failures[0].cause_code, None);
     assert_eq!(
         h.failures[0].outcome,
         Some(safe_cex_engine::Outcome::Rejected)
