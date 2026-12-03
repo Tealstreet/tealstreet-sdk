@@ -5637,10 +5637,24 @@ impl<V: Venue> Engine<V> {
         }
         self.expire_read_roots(now);
         self.store.set_clock(now);
-        let parsed = crate::ingest::parse(frame)?;
+        let parsed = match crate::ingest::parse(frame) {
+            Ok(parsed) => parsed,
+            Err(error) if snapshot => {
+                crate::ingest::unload_account(&mut self.store);
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let expired = self.io.core.setting_holds.expire(now);
         let kept = self.io.core.setting_holds.keep(&self.store);
-        let applied = crate::ingest::apply(&mut self.store, &mut self.ingest, &parsed, snapshot)?;
+        let applied =
+            match crate::ingest::apply(&mut self.store, &mut self.ingest, &parsed, snapshot) {
+                Ok(applied) => applied,
+                Err(error) => {
+                    crate::setting_holds::SettingHolds::reimpose(&mut self.store, kept);
+                    return Err(error);
+                }
+            };
         // Only a frame carrying CAPABILITIES (a snapshot) says; others keep it.
         if let Some(read_covers) = applied.read_covers {
             self.source_read_covers = read_covers;
@@ -12890,6 +12904,10 @@ mod cold_path_tests;
 #[cfg(all(test, feature = "order-locks"))]
 #[path = "read_cover_lift_tests.rs"]
 mod read_cover_lift_tests;
+
+#[cfg(test)]
+#[path = "refused_frame_hold_tests.rs"]
+mod refused_frame_hold_tests;
 
 #[cfg(all(test, feature = "order-locks"))]
 #[path = "orders_refresh_tests.rs"]

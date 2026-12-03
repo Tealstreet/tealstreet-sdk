@@ -223,6 +223,15 @@ sending (TEAL-25): on perps "Order was never placed, already canceled, or filled
 on a wrong asset is already-gone, so it would read as cancelled while the order
 rests on its real asset. A listed row's own asset routes its cancel.
 
+A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or a
+page engine's later source snapshot) is cancelled from that kept copy, by its own
+asset, in `CancelOrders` and `CancelOrdersWithSymbols` alike (AGT-394, TEAL-289).
+A cancel's success or already-gone answer ends the copy; an Unknown or refused
+answer keeps it, a size-0 whole-position stop included, and is never resent. An id
+with no row or kept copy is still refused NotSent and never guessed onto an asset:
+"Open orders are still loading" while the store's orders are unloaded, otherwise
+"isn’t among your open orders".
+
 ## Protective-edit mark freshness
 
 A protective cancel-then-place is vetoed at the cancel's release unless the mark

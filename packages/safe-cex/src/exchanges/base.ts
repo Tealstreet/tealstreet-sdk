@@ -1814,6 +1814,11 @@ export class BaseExchange implements Exchange {
     return this.applyWorkerFrameBuffer(buffer, true, snapshot);
   }
 
+  /** A frame-recovery snapshot from the worker; a frame-fed mirror also hands it to its page engine. */
+  protected applyWorkerRecoverySnapshot(buffer: ArrayBuffer): void {
+    this.applyWorkerFrameBuffer(buffer, false, true);
+  }
+
   private applyWorkerFrameBuffer(buffer: ArrayBuffer, recover: boolean, snapshot = false): boolean {
     const applier = this.store;
     let frame: Frame | undefined;
@@ -1941,7 +1946,7 @@ export class BaseExchange implements Exchange {
         const snapshot = await requestSnapshot('fetchEngineSnapshot');
         if (!this.isDisposed && revision === this.workerFrameRecoveryRevision) {
           // Rule 5 / #3640 review: recovery establishes a new snapshot sequence domain.
-          this.applyWorkerFrameBuffer(snapshot.frame, false, true);
+          this.applyWorkerRecoverySnapshot(snapshot.frame);
         }
       })
       .catch((error) => {

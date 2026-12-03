@@ -1420,6 +1420,26 @@ impl BitgetFutures {
         true
     }
 
+    /// A dropped row's kept copy, when its cancel route is still proven: a trigger
+    /// order routes by its plan entry (`cancel_calls`), which a later source frame
+    /// may no longer carry, and a guessed plan type or endpoint could read 25204 as done.
+    fn routable_lost_order<'s>(
+        &self,
+        store: &'s safe_cex_engine::Store,
+        id: &str,
+    ) -> Option<&'s Order> {
+        store.lost_order(id).filter(|order| {
+            if !(is_algo(order.kind) && (order.parent_id.is_none() || self.account.uta)) {
+                return true;
+            }
+            // UTA routes by the entry itself; Classic needs a plan type it can name.
+            self.account
+                .plans
+                .get(&order.id)
+                .is_some_and(|plan| self.account.uta || plan_type(plan).is_some())
+        })
+    }
+
     fn plan_job(&self, cx: &Cx<'_, Pending>, job: &mut Job) -> Result<(), String> {
         match &job.intent {
             Command::PlaceOrders { orders, .. } => {
@@ -1434,32 +1454,32 @@ impl BitgetFutures {
                 job.batch_error = below_lot;
             }
             Command::CancelOrders { ids, .. } => {
+                // A row a snapshot dropped may still rest: its kept copy names its
+                // symbol and plan type (AGT-394, TEALSTREET-NEXT-DZG).
+                let mut lost = Vec::new();
                 let native = ids
                     .iter()
                     .map(|id| {
-                        cx.store
-                            .order(id)
-                            .map(native_id)
-                            .or_else(|| {
-                                self.trading
-                                    .acknowledged
-                                    .contains_key(id)
-                                    .then(|| id.clone())
-                            })
-                            .ok_or_else(|| {
-                                format!(
-                                    "Order {id} not found; cancellation requires a reconciled order"
-                                )
-                            })
+                        if let Some(order) = cx.store.order(id) {
+                            Ok(native_id(order))
+                        } else if self.trading.acknowledged.contains_key(id) {
+                            Ok(id.clone())
+                        } else if let Some(order) = self.routable_lost_order(cx.store, id) {
+                            lost.push(order.clone());
+                            Ok(native_id(order))
+                        } else {
+                            Err(unreconciled_cancel(cx.store, id))
+                        }
                     })
                     .collect::<Result<HashSet<_>, String>>()?;
-                let orders: Vec<_> = cx
+                let mut orders: Vec<_> = cx
                     .store
                     .orders()
                     .iter()
                     .filter(|o| native.contains(&native_id(o)))
                     .cloned()
                     .collect();
+                orders.extend(lost);
                 job.calls = self.cancel_calls(cx, &orders, true)?.into();
                 for (_, call) in ids
                     .iter()
@@ -1482,13 +1502,19 @@ impl BitgetFutures {
             } => {
                 let orders = orders
                     .iter()
-                    .map(|named| match cx.store.order(&named.id) {
-                        Some(order) => Ok(order.clone()),
-                        None if *own_orders => Ok(named.limit_stand_in()),
-                        None => Err(format!(
-                            "Order {} not found; cancellation requires its row",
-                            named.id
-                        )),
+                    .map(|named| {
+                        match cx
+                            .store
+                            .order(&named.id)
+                            .or_else(|| self.routable_lost_order(cx.store, &named.id))
+                        {
+                            Some(order) => Ok(order.clone()),
+                            None if *own_orders => Ok(named.limit_stand_in()),
+                            None => Err(format!(
+                                "Order {} not found; cancellation requires its row",
+                                named.id
+                            )),
+                        }
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 job.calls = self.cancel_calls(cx, &orders, true)?.into();
@@ -4365,11 +4391,7 @@ impl BitgetFutures {
         order: &Order,
         unproven: String,
     ) {
-        cx.store.update_order(&order.id, |current| {
-            if current.status == OrderStatus::Canceling {
-                current.status = order.status;
-            }
-        });
+        restore_status(cx, order);
         self.check_unknown_cancels(cx, std::slice::from_ref(order));
         // The cancel's fact is Accepted (Bitget answered it); the plan's fate is not.
         if let Some(plan) = &job.plan {
@@ -4597,6 +4619,18 @@ fn floor_lot(v: f64, step: f64) -> f64 {
         clean(((v / step) + 1e-10).floor() * step)
     } else {
         v
+    }
+}
+/// Why a cancel of `id` with no row, acknowledgement or kept copy is refused unsent.
+fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
+    if store.loaded().orders {
+        format!(
+            "Order {id} isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        )
+    } else {
+        format!(
+            "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
+        )
     }
 }
 fn native_id(order: &Order) -> String {
@@ -4907,12 +4941,21 @@ fn restore_canceling(cx: &mut Cx<'_, Pending>, call: &Planned) {
         _ => &[],
     };
     for order in orders {
-        cx.store.update_order(&order.id, |current| {
-            if current.status == OrderStatus::Canceling {
-                current.status = order.status;
-            }
-        });
+        restore_status(cx, order);
     }
+}
+
+/// Puts a listed row back from Canceling. A dropped row's kept copy was never
+/// marked, and an update would end a size-0 stop's copy, so it is left alone.
+fn restore_status(cx: &mut Cx<'_, Pending>, order: &Order) {
+    if cx.store.order(&order.id).is_none() {
+        return;
+    }
+    cx.store.update_order(&order.id, |current| {
+        if current.status == OrderStatus::Canceling {
+            current.status = order.status;
+        }
+    });
 }
 
 /// A failed protection rollback keeps the original refusal and returns the
