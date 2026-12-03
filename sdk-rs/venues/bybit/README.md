@@ -104,7 +104,8 @@ are re-read over REST every 5 s tick; flat accounts keep the 60 s safety reconci
 - Base: when a wallet arrives (and once positions have loaded), each open row's
   PnL and mark are captured as that wallet saw them. A positions read sent with a
   REST wallet read and landing after it recaptures them; a push is newer than any
-  read in flight and keeps its own.
+  read in flight and keeps its own. A position opened after its wallet joins the
+  base at its first mark and PnL.
 - `total` is equity less the captured PnL of the same rows `upnl` covers, so
   `total + upnl` is the wallet's equity when it arrives and no later read moves
   `total`. Before positions load, and on HyroTrader, it stays `equity − PnL`.

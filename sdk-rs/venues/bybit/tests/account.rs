@@ -5258,3 +5258,45 @@ fn a_wallet_push_keeps_its_base_against_an_older_positions_read_landing_after_it
     mark(&mut h, "delta", "96300");
     assert_balance(&h, (1000.5, 13.0, 100.0, 918.5));
 }
+
+#[test]
+fn a_position_opened_after_its_wallet_keeps_its_first_mark_as_base() {
+    let mut h = ready();
+    h.now += 100.0;
+    // ETHUSDT opens at 5000 after the wallet the account holds.
+    h.message(
+        "/v5/private",
+        &position_frame("1")
+            .replace("BTCUSDT", "ETHUSDT")
+            .replace(r#""entryPrice":"95000""#, r#""entryPrice":"5000""#)
+            .replace(r#""markPrice":"96000""#, r#""markPrice":"5000""#)
+            .replace(r#""unrealisedPnl":"15""#, r#""unrealisedPnl":"0""#),
+    );
+    h.now += 100.0;
+    h.message(
+        PUBLIC_LINEAR,
+        r#"{"topic":"tickers.ETHUSDT","type":"snapshot","data":{"symbol":"ETHUSDT","markPrice":"5010"}}"#,
+    );
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+    // A positions refresh values it at the same 5010: nothing moved.
+    h.advance(POLL_MS);
+    let mut rows = snapshot_rows(POSITIONS);
+    rows.truncate(1);
+    rows.push(serde_json::json!({"positionIdx":0,"symbol":"ETHUSDT","side":"Buy","size":"1","avgPrice":"5000","positionValue":"5010","leverage":"10","markPrice":"5010","unrealisedPnl":"10","positionIM":"0","positionStatus":"Normal","seq":2,"updatedTime":"1697673600013"}));
+    let page = snapshot_page(&rows);
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDT") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDT",
+            200,
+            &page,
+        );
+    }
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDC") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDC",
+            200,
+            EMPTY_LIST,
+        );
+    }
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+}

@@ -2841,6 +2841,7 @@ impl BybitLinear {
         }
         cx.store.set_hedged(self.any_hedged());
         self.account.position_version += 1;
+        self.admit_new_rows(cx.store);
         // A wallet with its own PnL base keeps its total; otherwise only the PnL follows.
         if let Some(wallet) = self.wallet
             && self.wallet_values.is_some()
@@ -2895,6 +2896,26 @@ impl BybitLinear {
         self.wallet_values = Some(values);
     }
 
+    /// A position the current wallet never saw (opened after its push) joins the
+    /// base at its first mark and PnL, so later refreshes cannot move that base.
+    fn admit_new_rows(&mut self, store: &Store) {
+        let Some(values) = &mut self.wallet_values else {
+            return;
+        };
+        for position in store.positions() {
+            if position.contracts <= 0.0 || values.contains_key(&position.id) {
+                continue;
+            }
+            values.insert(
+                position.id.clone(),
+                position_upnl(store, position, &self.valued_at),
+            );
+            if let Some(mark) = latest_mark(store, position, &self.valued_at) {
+                self.wallet_marks.insert(position.id.clone(), mark);
+            }
+        }
+    }
+
     /// What marks have moved the open linear positions since the wallet arrived.
     /// Fills are not marks: their own wallet push follows them within milliseconds.
     fn wallet_moved(&self, store: &Store) -> f64 {
@@ -2906,10 +2927,7 @@ impl BybitLinear {
             .iter()
             .filter_map(|p| {
                 let now = latest_mark(store, p, &self.valued_at)?;
-                let then = self
-                    .wallet_marks
-                    .get(&p.id)
-                    .or_else(|| self.valued_at.get(&p.id).map(|(mark, _)| mark))?;
+                let then = self.wallet_marks.get(&p.id)?;
                 Some(direction(p) * (now - then) * p.contracts)
             })
             .sum()
@@ -3857,6 +3875,7 @@ impl BybitLinear {
         {
             self.capture_wallet_base(cx.store);
         }
+        self.admit_new_rows(cx.store);
         self.commit_balance(cx);
         let key = category_code(self.category);
         if join.rejected.any() {
