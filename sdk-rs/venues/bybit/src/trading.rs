@@ -152,24 +152,28 @@ impl PartialStopGuard {
             }
             None => canceled,
         };
-        let protected_side = if self.side == OrderSide::Sell {
-            PositionSide::Long
-        } else {
-            PositionSide::Short
-        };
-        let protected = store.positions().iter().any(|position| {
-            position.symbol == self.symbol
-                && position.side == protected_side
-                && position.contracts.is_finite()
-                && position.contracts > 0.0
-        });
-        if !unchanged || self.original.filled != 0.0 || !protected {
+        if !unchanged || self.original.filled != 0.0 || !self.position_open(store) {
             return Err(safe_cex_engine::protective_amend::refused(Some(format!(
                 "The original {} protection or position changed. Check your open orders before editing it.",
                 self.symbol
             ))));
         }
         Ok(())
+    }
+
+    /// Whether the store still holds the position this stop protects.
+    fn position_open(&self, store: &safe_cex_engine::Store) -> bool {
+        let protected_side = if self.side == OrderSide::Sell {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        store.positions().iter().any(|position| {
+            position.symbol == self.symbol
+                && position.side == protected_side
+                && position.contracts.is_finite()
+                && position.contracts > 0.0
+        })
     }
 
     fn validate(&self, store: &safe_cex_engine::Store, now: f64) -> Result<(), VenueError> {

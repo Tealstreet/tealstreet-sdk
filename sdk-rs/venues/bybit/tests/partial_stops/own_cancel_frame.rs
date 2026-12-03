@@ -3,7 +3,8 @@
 //! cancellation". After a landed cancel, the old stop's row vetoes the replacement and
 //! the put-back only on positive evidence of change: a fill, a different identity, or a
 //! positive amount, trigger or limit price that differs. A field our own cancel's frame
-//! carries differently, or leaves zero, is not that evidence.
+//! carries differently, or leaves zero, is not that evidence. Sentry breadcrumbs held no
+//! frames, so this replays the shapes that reproduce the incident's exact message.
 use super::*;
 
 const LINEAR: [Profile; 3] = [PROFILES[0], PROFILES[1], PROFILES[2]];
@@ -205,6 +206,16 @@ fn positive_evidence_of_change_still_blocks_both_writes() {
                 "Untriggered",
                 vec![("qty", "0.02".into()), ("leavesQty", "0.02".into())],
             ),
+            (
+                "other kind",
+                "Deactivated",
+                vec![("stopOrderType", "TakeProfit".into())],
+            ),
+            (
+                "limit price",
+                "Deactivated",
+                vec![("orderType", "Limit".into()), ("price", "112".into())],
+            ),
         ] {
             let shape = format!("{profile:?}/{change}");
             let mut h = ready(profile);
@@ -224,17 +235,20 @@ fn positive_evidence_of_change_still_blocks_both_writes() {
 }
 
 /// Real changes the incident's wording also covers, pinned so the fix cannot hide
-/// them: the mark crossing both triggers, and the short closing mid-flow.
+/// them: the mark crossing both triggers, and the short closing mid-flow. Neither
+/// resends; a closed position is not told it "has no stop".
 #[test]
 fn a_real_post_cancel_change_still_ends_without_a_resend() {
-    for (change, inject) in [
+    for (change, expected, inject) in [
         (
             "mark past both triggers",
+            "Your BTCUSDT short position has no stop: the previous stop was cancelled and its replacement was declined: the reference, order, or protected position changed after cancellation; re-place protection on Bybit",
             Box::new(|h: &mut Harness| set_reference_prices(h, 111.0, 111.0))
                 as Box<dyn Fn(&mut Harness)>,
         ),
         (
             "position closed",
+            "Your BTCUSDT short position appears closed: its stop was cancelled and no replacement was placed. Check your positions on Bybit.",
             Box::new(|h: &mut Harness| {
                 h.message("/v5/private", r#"{"topic":"position","data":[{"category":"linear","symbol":"BTCUSDT","side":"","size":"0","avgPrice":"0","markPrice":"101","leverage":"10","unrealisedPnl":"0","positionIdx":0}]}"#);
             }),
@@ -251,5 +265,7 @@ fn a_real_post_cancel_change_still_ends_without_a_resend() {
             "{change}"
         );
         assert!(!h.unknown.contains(&91), "{change}");
+        assert_eq!(error.message, expected, "{change}");
+        assert_eq!(h.result(91), Some(&Err(expected.to_owned())), "{change}");
     }
 }
