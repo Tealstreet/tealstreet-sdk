@@ -2947,3 +2947,20 @@ ceil((18481787 + 10 KiB) / 1 KiB) KiB = 18492416.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18481787 | 18475008 | 18492416 |
+
+## 2026-12-02 — rule-17 reserve restored for five families and combined (bot #4014, folded to master 00a46feb)
+
+Rust SDK run 46899043198 at `99a7c81e` measured blofin 2279908, kraken 2487556,
+hyperliquid 2529491, woo 3034264 and okx 2307717 B, each short of the 10 KiB reserve.
+Master `00a46feb` (#4008 merged) then measured combined 18494919 B in run 46900713205
+(replay combined consumers, over its 18492416 cap). Rule 17 gives
+ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| blofin | 2279908 | 2284544 | 2290688 |
+| kraken | 2487556 | 2497536 | 2498560 |
+| hyperliquid | 2529491 | 2539520 | 2540544 |
+| woo | 3034264 | 3044352 | 3045376 |
+| okx | 2307717 | 2313216 | 2318336 |
+| combined | 18494919 | 18492416 | 18505728 |
