@@ -1024,6 +1024,25 @@ describe('frame-fed main-thread mirror', () => {
     expect(cancels()).toEqual([]);
   });
 
+  // #4063 review: a refused delta that kept the orders still drops the page baseline, so
+  // later order deltas skip the page engine until a snapshot: its orders are not current.
+  it('holds a cancel from a refused delta until a snapshot restores the page baseline', async () => {
+    const fake = fakeEngine();
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    fake.refuseNext = true;
+    exchange.ingestSourceFrame(consumerFrame({}), false);
+    exchange.ingestSourceFrame(consumerFrame({}), false);
+    const cancels = () => fake.commands.filter(({ op }) => op.startsWith('cancelOrders'));
+    const pending = exchange.cancelOrders([restingOrder]);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(cancels()).toEqual([]);
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    await pending;
+    expect(cancels()).toHaveLength(1);
+  });
+
   it('sends a held cancel once the page orders wait runs out, for the engine to answer', async () => {
     const fake = fakeEngine();
     fake.ordersLoaded = false;
