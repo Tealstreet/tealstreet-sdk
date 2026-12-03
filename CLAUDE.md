@@ -103,6 +103,10 @@ ApeX Omni has no order modify and enforces no limit-price band (live, TEAL-29), 
 cancel-then-replace with no band check. A code 3 replacement refusal is proven only by its exact
 margin or reduce-only key. See `sdk-rs/venues/apexomni/README.md` "Limit amends".
 
+Bitrue futures has no order modify and publishes no limit-price band, so amends keep
+cancel-then-place with no band check. A documented refusal of the replacement is a proven
+decline; any other answer stays Unknown, unresent (TEAL-240). See `sdk-rs/venues/bitrue/README.md` "Limit amends".
+
 Lighter placements complete only on venue proof (an `accountOrders` row or a
 failed `tx`), never on the `sendTx` ACK alone; plain limit amends are one native
 modify, completed only by its executed `tx`. A failed or unproven transaction
