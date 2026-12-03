@@ -3101,3 +3101,13 @@ After merging master `7c304680` (#4070 and #4078), #4042 head `69544ac6` measure
 
 | bitget | 3031209 | 3024896 | 3042304 |
 | combined | 18608536 | 18608128 | 18619392 |
+
+## 2026-12-03 — #4082 raises the combined cap at 495362c8
+
+After merging master `9e458bbf` (#4042), #4082 head `495362c8` measures `replay combined consumers` at
+18627041 (job 144584396242); every venue family passes. Rule 17 gives
+ceil((18627041 + 10 KiB) / 1 KiB) KiB = 18637824.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18627041 | 18624512 | 18637824 |
