@@ -144,44 +144,36 @@ impl PartialStopGuard {
         canceled: bool,
     ) -> Result<(), VenueError> {
         let unchanged = match current {
+            Some(current) if canceled => !shows_change_after_cancel(current, &self.original),
             Some(current) => {
                 let mut current = current.clone();
                 current.last_update = self.original.last_update;
-                if canceled && current.status == OrderStatus::Canceled {
-                    current.status = self.original.status;
-                    // AGT-34 (M54): Bybit's terminal row for our own cancel carries
-                    // `leavesQty` "0". A fill still differs in `filled`, which compares.
-                    current.remaining = self.original.remaining;
-                    // Inverse rows mirror leavesQty into these two as well (map_order).
-                    if let (Some(extra), Some(original)) =
-                        (current.extra.as_mut(), self.original.extra.as_ref())
-                    {
-                        extra.remaining_native = original.remaining_native;
-                        extra.remaining_notional = original.remaining_notional;
-                    }
-                }
                 current == self.original
             }
             None => canceled,
         };
-        let protected_side = if self.side == OrderSide::Sell {
-            PositionSide::Long
-        } else {
-            PositionSide::Short
-        };
-        let protected = store.positions().iter().any(|position| {
-            position.symbol == self.symbol
-                && position.side == protected_side
-                && position.contracts.is_finite()
-                && position.contracts > 0.0
-        });
-        if !unchanged || self.original.filled != 0.0 || !protected {
+        if !unchanged || self.original.filled != 0.0 || !self.position_open(store) {
             return Err(safe_cex_engine::protective_amend::refused(Some(format!(
                 "The original {} protection or position changed. Check your open orders before editing it.",
                 self.symbol
             ))));
         }
         Ok(())
+    }
+
+    /// Whether the store still holds the position this stop protects.
+    fn position_open(&self, store: &safe_cex_engine::Store) -> bool {
+        let protected_side = if self.side == OrderSide::Sell {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        store.positions().iter().any(|position| {
+            position.symbol == self.symbol
+                && position.side == protected_side
+                && position.contracts.is_finite()
+                && position.contracts > 0.0
+        })
     }
 
     fn validate(&self, store: &safe_cex_engine::Store, now: f64) -> Result<(), VenueError> {
@@ -253,6 +245,30 @@ impl PartialStopGuard {
         }
         Ok(())
     }
+}
+
+/// Once our cancel has landed, only positive evidence that the old stop changed vetoes
+/// its replacement and put-back. Our own cancel's frame may carry bookkeeping fields
+/// differently or zeroed (M54, TEALSTREET-NEXT-ETD); a fill or another price or size may not.
+fn shows_change_after_cancel(current: &Order, original: &Order) -> bool {
+    let differs = |now: f64, then: f64| now.is_finite() && now > 0.0 && now != then;
+    let limit = |order: &Order| {
+        order
+            .extra
+            .as_ref()
+            .and_then(|extra| extra.conditional_order_price)
+    };
+    current.status == OrderStatus::Closed
+        || current.filled != original.filled
+        || current.symbol != original.symbol
+        || current.side != original.side
+        || current.kind != original.kind
+        || differs(current.amount, original.amount)
+        || differs(current.price, original.price)
+        || current
+            .trigger_type
+            .is_some_and(|reference| Some(reference) != original.trigger_type)
+        || limit(current).is_some_and(|price| Some(price) != limit(original))
 }
 
 struct Planned {
@@ -502,29 +518,39 @@ impl BybitLinear {
     fn plan_job(&self, cx: &Cx<'_, Pending>, command: &Command) -> Option<Result<Job, String>> {
         Some(match command {
             Command::PlaceOrders { orders, .. } => self.plan_place(cx, orders),
+            // A row a snapshot dropped may still rest: its kept copy names its symbol
+            // (AGT-394, TEAL-289).
             Command::CancelOrders { ids, .. } => ids
                 .iter()
                 .map(|id| {
-                    cx.store.order(id).cloned().ok_or_else(|| {
-                        format!("Order {id} not found; cancellation requires its symbol")
-                    })
+                    cx.store
+                        .order(id)
+                        .or_else(|| cx.store.lost_order(id))
+                        .cloned()
+                        .ok_or_else(|| unreconciled_cancel(cx.store, id))
                 })
                 .collect::<Result<Vec<Order>, String>>()
                 .map(|orders| self.plan_cancel(&orders)),
             // An algo's own lost order is still cancelled by its id and symbol. Any other
-            // caller's rowless id needs its row: 110001 on the wrong symbol would read as
-            // cancelled while the order rests on its real one (TEAL-25).
+            // caller's rowless id needs its row or kept copy: 110001 on the wrong symbol
+            // would read as cancelled while the order rests on its real one (TEAL-25).
             Command::CancelOrdersWithSymbols {
                 orders, own_orders, ..
             } => orders
                 .iter()
-                .map(|named| match cx.store.order(&named.id) {
-                    Some(order) => Ok(order.clone()),
-                    None if *own_orders => Ok(named.limit_stand_in()),
-                    None => Err(format!(
-                        "Order {} not found; cancellation requires its row",
-                        named.id
-                    )),
+                .map(|named| {
+                    match cx
+                        .store
+                        .order(&named.id)
+                        .or_else(|| cx.store.lost_order(&named.id))
+                    {
+                        Some(order) => Ok(order.clone()),
+                        None if *own_orders => Ok(named.limit_stand_in()),
+                        None => Err(format!(
+                            "Order {} not found; cancellation requires its row",
+                            named.id
+                        )),
+                    }
                 })
                 .collect::<Result<Vec<Order>, String>>()
                 .map(|orders| self.plan_cancel(&orders)),
@@ -1832,6 +1858,19 @@ fn plan_leverage(
     ))
 }
 
+/// Why a cancel of `id` with no row or kept copy is refused unsent.
+fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
+    if store.loaded().orders {
+        format!(
+            "Order {id} isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        )
+    } else {
+        format!(
+            "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
+        )
+    }
+}
+
 /// Mark accepted cancels; an order that already finished keeps its status.
 fn mark_canceled(cx: &mut Cx<'_, Pending>, ids: &[String], retire: bool) {
     if retire {
@@ -1851,6 +1890,8 @@ fn mark_canceled(cx: &mut Cx<'_, Pending>, ids: &[String], retire: bool) {
             format!("{id}{STOP_LOSS_SUFFIX}"),
             format!("{id}{TAKE_PROFIT_SUFFIX}"),
         ] {
+            // A dropped row's kept copy has no row to end: the venue's answer ends it.
+            cx.store.forget_lost_orders(&[id.as_str()]);
             if cx
                 .store
                 .order(&id)

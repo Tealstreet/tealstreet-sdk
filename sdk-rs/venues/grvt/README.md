@@ -23,6 +23,34 @@ accepts a reply without identity at `grvt.exchange.ts:1622-1643`; Rust's existin
 stop on that Unknown follows `docs/plans/SPLIT_PLAN_INVARIANT.md` exception 1.
 Amendment and protective put-back paths are unchanged (exception 2).
 
+# Limit amends
+
+GRVT has no order modify, so a limit amend keeps the guarded flow: read the
+order, cancel it, prove the cancel (`CANCELLED`, fill unchanged), then place the
+replacement. A replacement GRVT refuses after that cancel ends the order (TEAL-241).
+Live mainnet captures (team row 57, DOGE_USDT_Perp, 2026-12-03) are in
+`tests/fixtures/limit-amend-probes.json`:
+
+- **No limit-price band.** Post-only limits at 0.1x, 1.1x, 1.5x and 10x mark all
+  rested, and the instrument row publishes no band. No band check is added.
+- **`lite/v2/bulk_orders` cancel-replace is not used.** Its pre-trade refusals
+  (2064 tick, 2066 minimum notional, 2080 margin) leave the original open, but it
+  acknowledges the cancel and places the new order even when the target is already
+  cancelled or unknown. A fill just before the replace would leave a second order.
+- **Refused `notSent` before the cancel** (a deviation from the TS reference, which
+  cancels first): a replacement worth less than the instrument's `min_notional`
+  (`mn`), and a post-only replacement at a new price that would meet the opposite
+  best quote. GRVT rejects the latter after the cancel, asynchronously
+  (`REJECTED`/`FAIL_POST_ONLY`), and the amend used to report success. The quote
+  comes from a live public `POST /lite/v1/mini` (`bb`/`ba`) just before the cancel;
+  a failed or incomplete read also refuses `notSent` ("Try again"). Size-only and
+  GTC moves skip the read. The text starts "Your SYMBOL order was not changed:" and
+  carries no `POST_ONLY_REFUSED` suffix.
+- **Still lost after the cancel:** a margin refusal (GRVT adds a deviation penalty
+  that cannot be predicted), or a book that moves between the read and the
+  replacement. A synchronous refusal says the order "was cancelled and its
+  replacement was declined"; nothing is resent.
+
 # Unknown outcome telemetry
 
 GRVT registers the engine Unknown hook and emits the same `order.outcome_unknown`

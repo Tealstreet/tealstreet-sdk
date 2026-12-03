@@ -83,6 +83,14 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   so the symbol is proven. Any other caller's rowless id is refused NotSent before
   sending (TEAL-25), since `110001` on a wrong symbol would satisfy the cancel while
   the order rests on its real one. A listed row's own symbol routes its cancel.
+- A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or
+  a page engine's later source snapshot) is cancelled from that kept copy, by its
+  own symbol, in `CancelOrders` and `CancelOrdersWithSymbols` alike (AGT-394,
+  TEAL-289). An accepted cancel or a `110001`/`170213` answer ends the copy; an
+  Unknown answer keeps it and is never resent. An id with no row or kept copy is
+  still refused NotSent and never guessed onto a symbol: "Open orders are still
+  loading" while the store's orders are unloaded, otherwise "isn’t among your open
+  orders".
 - Protective-edit proof pages can contain ordinary orders without a trigger
   source. The edited/cancelled stop still requires its exact known `triggerBy`;
   missing/changed target evidence fails the proof. A live or executed old stop

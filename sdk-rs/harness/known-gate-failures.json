@@ -39298,17 +39298,6 @@
             "checkpoint 14 account.balance.free",
             "checkpoint 14 account.balance.used"
           ]
-        },
-        {
-          "divergence": "TEAL-271: after a partial fill, Rust keeps reserving margin for the amended order's full unfilled size until its next census, account read or 2 s tick, while TS recomputes on the order frame. Master behavior; tracked in TEAL-271.",
-          "keys": [
-            "checkpoint 8 account.balance.currencies.BTC.free",
-            "checkpoint 8 account.balance.currencies.BTC.used",
-            "checkpoint 8 account.balance.free",
-            "checkpoint 9 account.balance.currencies.BTC.free",
-            "checkpoint 9 account.balance.currencies.BTC.used",
-            "checkpoint 9 account.balance.free"
-          ]
         }
       ]
     },
@@ -39574,17 +39563,6 @@
             "checkpoint 14 account.balance.currencies.USDT.used",
             "checkpoint 14 account.balance.free",
             "checkpoint 14 account.balance.used"
-          ]
-        },
-        {
-          "divergence": "TEAL-271: after a partial fill, Rust keeps reserving margin for the amended order's full unfilled size until its next census, account read or 2 s tick, while TS recomputes on the order frame. Master behavior; tracked in TEAL-271.",
-          "keys": [
-            "checkpoint 8 account.balance.currencies.BTC.free",
-            "checkpoint 8 account.balance.currencies.BTC.used",
-            "checkpoint 8 account.balance.free",
-            "checkpoint 9 account.balance.currencies.BTC.free",
-            "checkpoint 9 account.balance.currencies.BTC.used",
-            "checkpoint 9 account.balance.free"
           ]
         }
       ]
@@ -40009,17 +39987,6 @@
             "checkpoint 15 account.balance.free",
             "checkpoint 15 account.balance.used"
           ]
-        },
-        {
-          "divergence": "TEAL-271: after a partial fill, Rust keeps reserving margin for the amended order's full unfilled size until its next census, account read or 2 s tick, while TS recomputes on the order frame. Master behavior; tracked in TEAL-271.",
-          "keys": [
-            "checkpoint 10 account.balance.currencies.USD.free",
-            "checkpoint 10 account.balance.currencies.USD.used",
-            "checkpoint 10 account.balance.free",
-            "checkpoint 9 account.balance.currencies.USD.free",
-            "checkpoint 9 account.balance.currencies.USD.used",
-            "checkpoint 9 account.balance.free"
-          ]
         }
       ]
     },
@@ -40442,17 +40409,6 @@
             "checkpoint 15 account.balance.currencies.USDT.used",
             "checkpoint 15 account.balance.free",
             "checkpoint 15 account.balance.used"
-          ]
-        },
-        {
-          "divergence": "TEAL-271: after a partial fill, Rust keeps reserving margin for the amended order's full unfilled size until its next census, account read or 2 s tick, while TS recomputes on the order frame. Master behavior; tracked in TEAL-271.",
-          "keys": [
-            "checkpoint 10 account.balance.currencies.USD.free",
-            "checkpoint 10 account.balance.currencies.USD.used",
-            "checkpoint 10 account.balance.free",
-            "checkpoint 9 account.balance.currencies.USD.free",
-            "checkpoint 9 account.balance.currencies.USD.used",
-            "checkpoint 9 account.balance.free"
           ]
         }
       ]
@@ -47867,7 +47823,7 @@
     },
     {
       "venue": "woo",
-      "tapeSha256": "9d71837d4fc35be11d2b84fccb60c036880aa5d930f7d675469ca7302cbfb687",
+      "tapeSha256": "8c7925df9c084d4f5f3859a774917491b8729f828ab8cb169a2efb927d06d6b2",
       "tape": "sdk-rs/harness/tapes/woo-private.jsonl",
       "diagnostics": [
         {
@@ -47931,10 +47887,6 @@
             "checkpoint 22 account.fills[1].timestamp",
             "checkpoint 22 account.fills[2].timestamp",
             "checkpoint 22 account.fills[3].timestamp",
-            "checkpoint 23 account.fills[0].timestamp",
-            "checkpoint 23 account.fills[1].timestamp",
-            "checkpoint 23 account.fills[2].timestamp",
-            "checkpoint 23 account.fills[3].timestamp",
             "checkpoint 3 account.fills[0].timestamp",
             "checkpoint 3 account.fills[1].timestamp",
             "checkpoint 3 account.fills[2].timestamp",
@@ -47971,7 +47923,7 @@
             "checkpoint 8 account.orders[2].timeInForce",
             "checkpoint 8 account.orders[6].timeInForce",
             "checkpoint 9 account.orders[2].timeInForce",
-            "checkpoint 9 account.orders[4].timeInForce"
+            "checkpoint 9 account.orders[5].timeInForce"
           ]
         },
         {
@@ -48016,7 +47968,6 @@
             "checkpoint 11 account.orders[1].id",
             "checkpoint 11 account.orders[1].price",
             "checkpoint 11 account.orders[1].remaining",
-            "checkpoint 11 account.orders[2]",
             "checkpoint 11 account.orders[3]",
             "checkpoint 11 account.orders[4]",
             "checkpoint 11 account.orders[5]",
@@ -48078,10 +48029,6 @@
             "checkpoint 21 account.orders[0]",
             "checkpoint 21 account.orders[1]",
             "checkpoint 21 account.orders[2]",
-            "checkpoint 22 account.orders.length",
-            "checkpoint 22 account.orders[0]",
-            "checkpoint 22 account.orders[1]",
-            "checkpoint 22 account.orders[2]",
             "checkpoint 3 account.orders.length",
             "checkpoint 3 account.orders[0].amount",
             "checkpoint 3 account.orders[0].filled",
@@ -48285,23 +48232,31 @@
             "checkpoint 9 account.orders[4].amount",
             "checkpoint 9 account.orders[4].id",
             "checkpoint 9 account.orders[4].price",
-            "checkpoint 9 account.orders[4].reduceOnly",
             "checkpoint 9 account.orders[4].remaining",
-            "checkpoint 9 account.orders[4].side",
             "checkpoint 9 account.orders[4].status",
             "checkpoint 9 account.orders[4].type",
-            "checkpoint 9 account.orders[5]",
             "checkpoint 9 account.orders[6]",
             "checkpoint 9 account.orders[7]",
             "checkpoint 9 account.orders[8]",
-            "checkpoint 9 account.orders[9]"
+            "checkpoint 9 account.orders[9]",
+            "checkpoint 11 account.orders[2].id",
+            "checkpoint 20 account.orders.length",
+            "checkpoint 20 account.orders[0]",
+            "checkpoint 20 account.orders[1]",
+            "checkpoint 20 account.orders[2]",
+            "checkpoint 9 account.orders[5].amount",
+            "checkpoint 9 account.orders[5].id",
+            "checkpoint 9 account.orders[5].price",
+            "checkpoint 9 account.orders[5].reduceOnly",
+            "checkpoint 9 account.orders[5].remaining",
+            "checkpoint 9 account.orders[5].side",
+            "checkpoint 9 account.orders[5].type"
           ]
         },
         {
           "divergence": "TS retains last-reported leverage 10 while Rust has confirmed 20. At checkpoint 14 exposure is empty: the retained PositionSettings still reports 10 until the later refresh. Only leverage differs; symbol, margin type and settings cardinality must agree.",
           "keys": [
-            "checkpoint 13 account.settings[0].leverage",
-            "checkpoint 14 account.settings[0].leverage"
+            "checkpoint 13 account.settings[0].leverage"
           ]
         },
         {
@@ -48339,7 +48294,8 @@
             "checkpoint 8 account.orders[6].parentId",
             "checkpoint 9 account.orders[2].parentId",
             "checkpoint 9 account.orders[3].parentId",
-            "checkpoint 9 account.orders[4].parentId"
+            "checkpoint 9 account.orders[4].parentId",
+            "checkpoint 9 account.orders[5].parentId"
           ]
         },
         {
@@ -48377,7 +48333,9 @@
             "checkpoint 9 account.orders[3].takeProfitTrigger",
             "checkpoint 9 account.orders[3].trigger",
             "checkpoint 9 account.orders[4].takeProfitTrigger",
-            "checkpoint 9 account.orders[4].trigger"
+            "checkpoint 9 account.orders[4].stopLossTrigger",
+            "checkpoint 9 account.orders[5].stopLossTrigger",
+            "checkpoint 9 account.orders[5].trigger"
           ]
         }
       ]
