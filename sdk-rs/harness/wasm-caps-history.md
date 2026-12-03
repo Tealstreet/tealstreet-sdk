@@ -3167,3 +3167,14 @@ ceil((2298152 + 10 KiB) / 1 KiB) KiB = 2309120.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | blofin | 2298152 | 2297856 | 2309120 |
+
+## 2026-12-03 — #4068 raises the Backpack and combined caps at b1661750
+
+After merging master `9d787e6e` (#4084 grew Backpack), #4068 head `b1661750` measures the Backpack family at
+2332103 (job 144657420886) and `replay combined consumers` at 18682407 (job 144657420065); the other 26 families
+pass. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| backpack | 2332103 | 2329600 | 2342912 |
+| combined | 18682407 | 18678784 | 18693120 |
