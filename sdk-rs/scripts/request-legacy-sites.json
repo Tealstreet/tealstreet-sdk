@@ -42,8 +42,7 @@
   "venues/coinbase/src/trading.rs": {
     "ca541fc3d8e6a395306b4e3a9502878ed34272567357cdc4ea87ff10063e54bb": 1,
     "e81908cb0fae07346d55748a9e80db822d8af6006cc38fbc4aaaef11041c0283": 1,
-    "c873db6fc77d04d3eab3b771caeb9d71cef58a88fd09870a32b33bf5246e69fa": 1,
-    "c6af5062b90ca20c0fe8e6184bfb2a01dae165494623878deef5314fbced6e8e": 2
+    "c873db6fc77d04d3eab3b771caeb9d71cef58a88fd09870a32b33bf5246e69fa": 1
   },
   "venues/grvt/src/account.rs": {
     "b2484206c084e77bdc1752247eb37ee88a35a6844eee77dc2d8d8076872cde71": 1,

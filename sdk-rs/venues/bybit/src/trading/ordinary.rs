@@ -145,14 +145,14 @@ struct Active {
     leg: Leg,
     local: Option<LocalWrite>,
     results: Option<Vec<ElementResult>>,
-    create_peers: Vec<String>,
+    create_peers: Vec<ack::CreatePeer>,
 }
 
-fn create_peer_ids(planned: &Planned, store: &safe_cex_engine::Store) -> Vec<String> {
+fn create_peer_ids(planned: &Planned, store: &safe_cex_engine::Store) -> Vec<ack::CreatePeer> {
     if !matches!(planned.call, Call::PlaceBatch { .. }) {
         return Vec::new();
     }
-    let Some(targets) = ack::reduce_only_batch_targets(&planned.body) else {
+    let Some(targets) = ack::batch_targets(&planned.body) else {
         return Vec::new();
     };
     store
@@ -163,12 +163,30 @@ fn create_peer_ids(planned: &Planned, store: &safe_cex_engine::Store) -> Vec<Str
                 && order.reduce_only
                 && !is_virtual(&order.id)
                 && order.remaining > 0.0
-                && targets.iter().any(|(symbol, side)| {
-                    *symbol == order.symbol && *side == super::side_text(order.side)
+        })
+        .filter_map(|order| {
+            let rows: Vec<usize> = targets
+                .iter()
+                .enumerate()
+                .filter(|(_, (symbol, side, position_idx))| {
+                    // A hedged row resizes a peer only by closing its leg:
+                    // Sell closes the long (1), Buy the short (2).
+                    let closes = match position_idx {
+                        None | Some(0) => true,
+                        Some(1) => side == "Sell",
+                        Some(2) => side == "Buy",
+                        Some(_) => false,
+                    };
+                    closes && *symbol == order.symbol && *side == super::side_text(order.side)
                 })
+                .map(|(row, _)| row)
+                .collect();
+            (!rows.is_empty()).then(|| ack::CreatePeer {
+                id: order.id.clone(),
+                rows,
+            })
         })
         .take(500)
-        .map(|order| order.id.clone())
         .collect()
 }
 
@@ -572,7 +590,7 @@ impl BybitLinear {
                 Call::TradingStop => LegIntent::Setting,
                 Call::Amend if amend_virtual => LegIntent::Setting,
                 Call::PartialStop { .. } | Call::RestorePartialStop { .. } => LegIntent::Setting,
-                Call::CancelPartialStop { .. } | Call::ClearAttachedLeg { .. } => {
+                Call::CancelPartialStop { .. } | Call::ClearAttachedLeg => {
                     LegIntent::ProtectionCancel
                 }
                 _ => LegIntent::Command,
@@ -884,10 +902,11 @@ impl BybitLinear {
             self.note_hyro_write();
             self.route_body(&leg.planned.body);
         }
-        let local = self.local_order_lifecycle().then(|| LocalWrite {
+        // An amend's ack publishes nothing locally; the census it asks for does (TEAL-226).
+        let publishes = !matches!(leg.planned.call, Call::Amend | Call::ClearAttachedLeg);
+        let local = (publishes && self.local_order_lifecycle()).then(|| LocalWrite {
             path: leg.planned.path,
             body: leg.planned.body.clone(),
-            before: cx.store.orders().to_vec(),
             socket: self.private.socket,
             snapshot: self.account.orders_snapshot_version,
         });
@@ -2462,7 +2481,7 @@ impl BybitLinear {
         // amend's target (an attached TP/SL's parent).
         let own_target = match &planned.call {
             Call::CancelPartialStop { id, .. } => Some(id.clone()),
-            Call::Amend | Call::ClearAttachedLeg { .. } => fields(&planned.body).order_id,
+            Call::Amend | Call::ClearAttachedLeg => fields(&planned.body).order_id,
             _ => None,
         };
         // A whole answer with item rows or native IDs contradicts itself; an
@@ -2714,8 +2733,7 @@ impl BybitLinear {
                     .map(|item| item.order_link_id)
                     .collect();
                 let refs: Vec<Option<&str>> = links.iter().map(Option::as_deref).collect();
-                let peers: Vec<_> = active.create_peers.iter().map(String::as_str).collect();
-                let Ok(rows) = ack::created_rows(result, ext, &refs, &peers) else {
+                let Ok(rows) = ack::created_rows(result, ext, &refs, &active.create_peers) else {
                     let evidence = ack::evidence_ids(result);
                     return Self::unproven(
                         cx,
@@ -2962,7 +2980,7 @@ impl BybitLinear {
                 }
                 decision
             }
-            Call::ClearAttachedLeg { leg } => {
+            Call::ClearAttachedLeg => {
                 let Some(target) = fields(&planned.body).order_id else {
                     return Self::unproven(cx, context, "Bybit amend has no target", &[]);
                 };
@@ -2977,7 +2995,8 @@ impl BybitLinear {
                 if !Self::accepted(cx, context, Vec::new()) {
                     return Decision::Lost;
                 }
-                cx.store.remove_orders(&[leg.as_str()]);
+                // The ack is only "accepted": the order census or a frame removes the leg (TEAL-226).
+                self.schedule_amend_census(cx);
                 Decision::Next(Vec::new())
             }
             Call::Amend => {
@@ -2995,9 +3014,8 @@ impl BybitLinear {
                 if !Self::accepted(cx, context, vec![target.clone()]) {
                     return Decision::Lost;
                 }
-                if let Some(local) = &active.local {
-                    self.apply_local_write(cx, local, response.body);
-                }
+                // The ack is only "accepted": the order census or a frame moves the row (TEAL-226).
+                self.schedule_amend_census(cx);
                 Decision::Next(vec![target])
             }
             Call::TradingStop | Call::PartialStop { .. } | Call::RestorePartialStop { .. } => {

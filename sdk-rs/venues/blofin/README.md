@@ -25,16 +25,30 @@ Price-band refusals 102122-102125 (min/max buy, min/max sell) are Rejected
 with BloFin's own limit text, such as "Order maximum sell price is 302,471 USDT".
 They come back with order ID `0` and were captured live, not taken from the docs table.
 
-A plain resting limit's price move (no attached TP/SL; an amount equal to the
-current total counts as no resize) is edited in place with one
-`POST /api/v1/trade/amend-order` carrying only `newPrice`, then read back through
-`order-detail`; it is never cancelled first (TEAL-29). Live 2026-12-01 on
-DOGE-USDT: in-band moves kept the orderId; a move past the band (`102123`) and a
-matching post-only move (`102060`, Rejected for amends only) left the order
-resting unchanged; that refusal's message ends with the engine's
-`POST_ONLY_REFUSED` (TEAL-209). BloFin does not say whether `newSize` counts fills, and a row
-can omit `filledSize`, so every resize, and any entry with attached TP/SL, keeps
-the guarded cancel and re-place.
+A resting limit's price move (an amount equal to the current total counts as no
+resize) is edited in place with one `POST /api/v1/trade/amend-order` carrying
+only `newPrice`, then read back through `order-detail`; it is never cancelled
+first (TEAL-29). Live 2026-12-01 on DOGE-USDT: in-band moves kept the orderId; a
+move past the band (`102123`) and a matching post-only move (`102060`, Rejected
+for amends only) left the order resting unchanged; that refusal's message ends
+with the engine's `POST_ONLY_REFUSED` (TEAL-209).
+
+An entry with attached TP/SL moves the same way (TEAL-247). BloFin's amend-order
+edits "a single limit order" and leaves TP/SL fields it is not sent unchanged.
+Live 2026-12-03 on DOGE-USDT (TP 0.07, SL 0.045): in-band moves kept the orderId
+and both legs; `102123`/`102122` (band) and `102051` (a move past the stop) left
+the entry, its price and both legs as they were. The read-back must show both
+legs' triggers as stored, and each present leg's execution price (`tpOrderPrice`/
+`slOrderPrice`) and trigger reference (`tpTriggerPriceType`/`slTriggerPriceType`)
+wherever the stored order knew them, read from the order or its first
+`attachAlgoOrders` entry as the census reads them; otherwise the accepted edit
+stays unconfirmed. Legacy TS
+cancelled and re-placed such an entry, which lost it to any of those refusals;
+this is a deliberate parity exception.
+
+BloFin does not say whether `newSize` counts fills, and a row can omit
+`filledSize`, so every resize keeps the guarded cancel and re-place, as do
+leg edits on a partly filled entry.
 
 An in-place edit whose read-back matches completes with the edited order's id, which
 it keeps; a DELEGATED receipt settles an ID-less ordinary amend as Unknown (TEAL-215,
@@ -114,6 +128,16 @@ when a native setting response proves neither success nor refusal, including a
 blank code in HTTP 200. They retain native diagnostics, leave local settings
 unchanged and never resend the POST. Documented setting refusals still name the
 setting and its actual code/message.
+
+BloFin answers `set-position-mode` with code `400` "Bad Request" for every body
+from a Tealstreet key, including `{}` and an invalid mode, while `set-margin-mode`
+and `set-leverage` on the same key validate parameters (`152001`). A live probe
+on a flat account with no orders showed this on 2026-12-03 (TEAL-230). The
+request is the documented shape. The refusal is BloFin's, not the request's or
+the account's open exposure. That exact top-level answer (HTTP 200, code `400`, "Bad Request")
+therefore tells the user to change position mode on BloFin and reload; any other
+code-400 reply, including a nested row, keeps its native text. The outcome stays a refusal and the native
+code/message stay in the journal.
 
 Every failed write uses the dispatched attempt's classifier verdict before
 choosing journal text or a fallback. Internal errors, blank codes and unlisted

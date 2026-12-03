@@ -77,6 +77,29 @@ Minimum-size and positive-quantity checks retain their existing behavior.
 Recording tests in `tests/trading/allocation.rs` pin the single payload, its
 size and sum, and the surfaced native refusal.
 
+## Futures limit amends (TEAL-242)
+
+KuCoin Classic Futures has no order modify (the UTA amend needs a Unified account), so a limit
+amend cancels the order and then places a replacement. That holds for plain limits, resizes, and
+bracketed limits, whose amend and leg edits re-place the entry. Stops and take-profits read no band.
+
+**Just before the cancel, the amend reads the live band** from public
+`GET /api/v1/contracts/{symbol}`: `buyLimit` for a buy, `sellLimit` for a sell. The band is
+one-sided: a buy is capped above and a sell is floored below. A tick-rounded replacement price past
+the edge is refused `NotSent` and the order stays untouched. A band that can't be read is also
+refused `NotSent`, with "Try again". That covers a failed request, a non-`200000` code, a missing or
+zero edge, or another contract's row. The price is compared to the edge within half a tick. A plain
+limit reads the band as a trading step. A bracketed limit reads it as a public preflight read, then
+validates again and admits its plan.
+
+Why the published row: on 2026-12-03 (team row 78, NEARUSDTM), a buy at 3.61 drew `300011
+"Order price cannot be higher than 3.6."` with `buyLimit` 3.6. A sell at 2.936 drew `300012 "...
+lower than 2.946."` with `sellLimit` 2.946. Both are captured in `tests/fixtures/price-band.json`.
+The edge tracks mark × (1 ± `orderPriceRange`) and moves with it. In the same capture, `buyLimit`
+read 3.611 and a buy at 3.612 was refused at 3.61 about 150 ms later. So a replacement within a tick
+or two of the edge can still be refused after the cancel. That refusal still reads "was cancelled
+and its replacement was declined", never Unknown, and nothing is resent.
+
 ## Hosted signing for Spot
 
 KuCoin Spot shares Futures' dispatch-time HMAC-SHA256 recipe: timestamp, method,
