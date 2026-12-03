@@ -3013,3 +3013,16 @@ KiB = 18531328.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | binance | 2547226 | 2532352 | 2557952 |
+
+## 2026-12-03 — #3962 raises the combined cap
+
+At #3962 merge head `8158a739` (master `779fdafb`, after #3981 and #4026), Rust SDK
+run 47036384713 fails `combined consumers` (job 144014438421) and `replay combined
+consumers` (job 144014438491) with `combined wasm 18553747 exceeds 18541568 bytes`.
+The growth over master is #3962's TEAL-178 Binance entry-cancel cascade. Rule 17
+gives ceil((18553747 + 10 KiB) / 1 KiB) KiB = 18564096; every family keeps its cap.
+#4028 landed after that run, and this commit's CI run re-measures with it.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18553747 | 18541568 | 18564096 |
