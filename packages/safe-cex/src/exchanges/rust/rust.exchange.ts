@@ -1440,8 +1440,11 @@ export class RustEngineExchange extends BaseExchange {
         diagnosticConsole.error(`${this.name} source frame refused`, error);
       }
     }
-    if (rejected) this.emitter.emit('frameFed:needsSnapshot');
-    if (rejected || !display) return false;
+    // A delta a live page engine skipped for want of a baseline is not accepted: NX would
+    // take it as proven and stop re-asking for the snapshot the page engine still needs.
+    const pageStarved = host !== undefined && !page;
+    if (rejected || pageStarved) this.emitter.emit('frameFed:needsSnapshot');
+    if (rejected || pageStarved || !display) return false;
     if (this.sourceOrdersAwaited !== undefined && sourceFrameHasOrders(frame)) this.settleSourceOrders();
     return true;
   };
