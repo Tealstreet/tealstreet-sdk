@@ -43,6 +43,10 @@ engine or local signing, and every write is a typed v1 action over the existing
 hosted WebSocket. Current contract: `docs/plans/callers/delegated-action-frames.md`;
 older mode/transport discussions are explicitly superseded where they disagree.
 
+OKX amend acks answer the command and move no row; each burst gets a census at
+250 ms and a confirming one at 2 s (TEAL-226). See
+[`sdk-rs/venues/okx/README.md`](sdk-rs/venues/okx/README.md#amend-acknowledgements-teal-226).
+
 OKX EEA config-before-catalogue startup and bounded signature refusals are
 documented in [`sdk-rs/venues/okx/README.md`](sdk-rs/venues/okx/README.md#eea-private-startup).
 OKX's native write-diagnostic section also documents empty-envelope cancellation
