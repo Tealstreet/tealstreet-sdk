@@ -16781,7 +16781,7 @@
     },
     {
       "venue": "cryptocom",
-      "tapeSha256": "4dbab7406cf0baab51f45ad1a7208a70e7a980b582f02bebc565d9058c00b796",
+      "tapeSha256": "910bb758aec2fe5fa147899c046a93eafbd6b875face6202bfdd8dcaf3898bae",
       "tape": "sdk-rs/harness/tapes/cryptocom-private.jsonl",
       "diagnostics": [
         {
