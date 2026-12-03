@@ -2565,3 +2565,75 @@ fn review_decoded_setting_unknown_is_request_correlated_once() {
         assert!(events[0].fields.contains(&("status", 200u16.into())));
     }
 }
+
+/// The account stream maps client index 42 to native order 99, then a snapshot
+/// replaces the rows. With `lost_42`, native order 42 (a different order) is kept as
+/// a lost copy; without it, 42 names only the placement.
+fn client_index_42_maps_to_native_99(lost_42: bool) -> Engine<Lighter> {
+    let (mut e, socket) = ready_unattributed();
+    assert!(e.store().order("42").is_some(), "native order 42 rests");
+    let row = json!({"order_index":"99","client_order_index":"42","market_id":1,"status":"open","type":"limit",
+        "time_in_force":1,"is_ask":false,"initial_base_amount":"2","filled_base_amount":"0",
+        "remaining_base_amount":"2","price":"90"});
+    message(
+        &mut e,
+        socket,
+        NOW,
+        &json!({"channel":"account_all_orders:718895","orders":{"1":[row]}}).to_string(),
+    );
+    let mapped = e.store().order("99").expect("stream row").clone();
+    e.store_mut().set_orders(vec![mapped]);
+    if !lost_42 {
+        e.store_mut().forget_lost_orders(&["42"]);
+    }
+    assert_eq!(e.store().lost_order("42").is_some(), lost_42);
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelOrders {
+            command: 8,
+            ids: vec!["42".into()],
+        }),
+    );
+    e
+}
+
+/// A lost copy of native order 42 must not replace client index 42's mapping to 99:
+/// both claim the id, so the cancel is refused unsent rather than guessed.
+#[test]
+fn a_lost_native_row_never_overrides_a_different_orders_client_index() {
+    let mut e = client_index_42_maps_to_native_99(true);
+    let mut actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+    let nonce = actions.iter().find_map(|a| match a {
+        Action::Http(r) if r.url.contains("nextNonce") => Some(r.clone()),
+        _ => None,
+    });
+    if let Some(nonce) = nonce {
+        reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+        actions = safe_cex_engine::test_support::prepared_actions(&mut e, NOW);
+    }
+    let signed: Vec<Value> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Http(r) if r.url.contains("sendTx") => Some(wire(r)["Index"].clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(signed.is_empty(), "signed cancel Index {signed:?}");
+    let failed = actions.iter().find_map(|a| match a {
+        Action::Notice(Notice::CommandFailed { command: 8, error }) => Some(error.clone()),
+        _ => None,
+    });
+    let failed = failed.unwrap_or_else(|| panic!("refused: {actions:?}"));
+    assert_eq!(failed.outcome, Some(Outcome::NotSent), "{failed:?}");
+}
+
+/// Control: with no other order claiming 42, the client index cancels native 99.
+#[test]
+fn a_client_index_cancel_without_a_colliding_row_signs_its_native_order() {
+    let mut e = client_index_42_maps_to_native_99(false);
+    let nonce = http(&mut e, "nextNonce");
+    reply(&mut e, &nonce, 200, r#"{"code":200,"nonce":10}"#);
+    let cancel = http(&mut e, "sendTx");
+    assert_eq!(param(&cancel, "tx_type"), "15");
+    assert_eq!(wire(&cancel)["Index"], 99);
+}

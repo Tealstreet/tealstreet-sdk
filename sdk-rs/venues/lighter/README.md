@@ -116,6 +116,14 @@ that expires invalidate the counter, so the next write reads `nextNonce` first.
 An order-status refusal (`canceled-margin-not-allowed`) executed its transaction
 and keeps the sequence.
 
+## Cancel ids (TEAL-303)
+
+A cancel id is a native order index or the client index a placement returned. It
+resolves to a current row first, then a client index's native mapping, then a lost
+copy kept after a snapshot dropped the row. A frame-fed UI cancel's pinned row names
+its native order. When a client mapping and a different lost order both claim the
+id, the cancel is refused NotSent instead of guessing which order to sign.
+
 ## Stop-entry brackets (AGT-115)
 
 Legs attach only to a limit/market entry that is not reduce-only: grouped OTO/OTOCO for a

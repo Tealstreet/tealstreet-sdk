@@ -313,6 +313,11 @@ fn a_stale_page_cancels_a_visible_row_missing_from_its_store() {
     let sent = http(&run(&mut e, &mut timers, NOW));
     assert_eq!(sent.len(), 1, "the UI-only row must reach the venue");
     assert!(sent[0].body.as_deref().unwrap().contains("tx_type=15"));
+    assert_eq!(
+        tx_info(&sent[0])["Index"],
+        43,
+        "the pin names the native order"
+    );
     let done = ack(&mut e, &mut timers, &sent[0]);
     assert!(matches!(
         terminal(&done, 21),

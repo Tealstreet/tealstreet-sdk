@@ -757,6 +757,11 @@ impl Store {
         true
     }
 
+    /// The UI row `command` pinned: its id names the native order, not a client index.
+    pub fn visible_cancel_order(&self, command: crate::CommandId) -> Option<&Order> {
+        self.visible_cancel_orders.get(&command)
+    }
+
     pub(crate) fn retain_visible_cancels(&mut self, commands: &[crate::CommandId]) {
         self.visible_cancel_orders
             .retain(|command, _| commands.contains(command));

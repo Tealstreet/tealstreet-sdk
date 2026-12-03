@@ -393,6 +393,31 @@ impl Lighter {
         }
     }
 
+    /// The order index a cancel id names: a current row, then a placement's client
+    /// mapping, then a kept copy. A UI cancel's pin is the native order itself; a client
+    /// mapping and a different kept order both claiming the id is refused, not guessed.
+    fn cancel_index(
+        &self,
+        store: &safe_cex_engine::Store,
+        command: CommandId,
+        id: String,
+    ) -> Result<String, String> {
+        if store.order(&id).is_some()
+            || store
+                .visible_cancel_order(command)
+                .is_some_and(|pinned| pinned.id == id)
+        {
+            return Ok(id);
+        }
+        match self.account.client_orders.get(&id) {
+            Some(native) if *native != id && store.lost_order(&id).is_some() => Err(format!(
+                "Lighter order {id} names both a placement and another order, so it wasn’t cancelled. Check Open Orders."
+            )),
+            Some(native) => Ok(native.clone()),
+            None => Ok(id),
+        }
+    }
+
     pub(crate) fn trade_command(&mut self, cx: &mut Cx<'_, Pending>, cmd: Command) {
         let mut amend = None;
         let mut protection = None;
@@ -420,15 +445,12 @@ impl Lighter {
                 for id in ids {
                     // The ID a placement returned is its client index.
                     let known_client = self.account.client_orders.contains_key(&id);
-                    let id = if cx
-                        .store
-                        .order(&id)
-                        .or_else(|| cx.store.lost_order(&id))
-                        .is_some()
-                    {
-                        id
-                    } else {
-                        self.account.client_orders.get(&id).cloned().unwrap_or(id)
+                    let id = match self.cancel_index(cx.store, command, id) {
+                        Ok(id) => id,
+                        Err(error) => {
+                            refuse(cx, not_sent(error));
+                            return;
+                        }
                     };
                     if self.group_pending(&id) {
                         refuse(
