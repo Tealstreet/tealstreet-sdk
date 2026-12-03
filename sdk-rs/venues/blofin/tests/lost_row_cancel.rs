@@ -81,7 +81,7 @@ fn listed(rows: &[&str]) -> Harness {
 
 /// A census whose every family answers empty drops the listed rows and their sources.
 fn census_without_them(h: &mut Harness) {
-    h.handle(10_000.0, Event::TimerFired { timer: h.tick });
+    h.handle(h.now + 10_000.0, Event::TimerFired { timer: h.tick });
     h.collect();
     for path in [
         "orders-pending",
@@ -554,4 +554,212 @@ fn a_listed_entry_cancel_ends_its_attached_leg() {
     assert!(answer(&h, 7).is_ok(), "{:?}", answer(&h, 7));
     assert_ended(&h, "13");
     assert_ended(&h, "13__take_profit");
+}
+
+const ENTRY_13_ACCEPTED: &str = r#"{"code":"0","data":[{"orderId":"13","code":"0"}]}"#;
+const ENTRY_13_GONE: &str = r#"{"code":"1","data":[{"orderId":"13","code":"1000","msg":"Cancel failed as the order has been filled, triggered, canceled or does not exist"}]}"#;
+
+/// Entry 13 placed and acknowledged, listed with its inline take-profit by one census
+/// and dropped by the next. No trading command runs between them, so the
+/// acknowledgement survives into the cancel.
+fn acknowledged_listed_dropped() -> Harness {
+    let mut h = listed(&[]);
+    let orders: Vec<safe_cex_engine::model::PlaceOrderOpts> = serde_json::from_str(
+        r#"[{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":59000,"takeProfit":65000}]"#,
+    )
+    .unwrap();
+    h.handle(
+        h.now.max(1.0) + 1.0,
+        Event::Command(Command::PlaceOrders { command: 3, orders }),
+    );
+    h.collect();
+    h.reply("batch-orders", ENTRY_13_ACCEPTED);
+    assert!(answer(&h, 3).is_ok(), "{:?}", answer(&h, 3));
+    assert!(
+        h.e.store().order("13").is_none(),
+        "placement still unlisted"
+    );
+    let census = h.now + 10_000.0;
+    h.handle(census, Event::TimerFired { timer: h.tick });
+    h.collect();
+    // The tick re-arms under a new timer, which the dropping census fires.
+    h.tick = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == census + 10_000.0 => Some(*timer),
+            _ => None,
+        })
+        .expect("re-armed tick");
+    h.reply("account/positions", EMPTY);
+    h.reply("orders-pending", ATTACHED);
+    for path in [
+        "orders-pending",
+        "orders-tpsl-pending",
+        "orders-algo-pending",
+    ] {
+        h.reply(path, EMPTY);
+    }
+    drop_listed(h, &["13", "13__take_profit"])
+}
+
+/// Fires every timer the engine arms, three rounds deep.
+fn run_timers(h: &mut Harness) {
+    for _ in 0..3 {
+        let timers: Vec<_> = h
+            .actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+                _ => None,
+            })
+            .collect();
+        h.actions.clear();
+        for (timer, at) in timers {
+            h.handle(at.max(h.now), Event::TimerFired { timer });
+            h.collect();
+        }
+    }
+}
+
+/// An answer that proves the acknowledged entry ended also ends its attached leg's
+/// copy, whichever the request names first; its later terminal frame brings neither back.
+fn acknowledged_pair_ends_both(reply: &str, ids: [&str; 2]) {
+    let mut h = acknowledged_listed_dropped();
+    cancel(&mut h, 7, &ids);
+    let request = h.take("cancel-batch-orders");
+    let payload = body(&request);
+    assert_eq!(payload.as_array().map(Vec::len), Some(1), "{payload}");
+    assert_eq!(payload[0]["orderId"], "13", "{payload}");
+    h.respond(request, reply);
+    assert!(answer(&h, 7).is_ok(), "{ids:?}: {:?}", answer(&h, 7));
+    assert_eq!(cancels(&h), 1, "{ids:?}: {:?}", h.requests);
+    assert_ended(&h, "13");
+    assert_ended(&h, "13__take_profit");
+
+    h.ws(ENTRY_13_TERMINAL);
+    h.collect();
+    assert_ended(&h, "13");
+    assert_ended(&h, "13__take_profit");
+}
+
+#[test]
+fn an_accepted_cancel_of_an_acknowledged_entry_named_first_ends_its_attached_leg() {
+    acknowledged_pair_ends_both(ENTRY_13_ACCEPTED, ["13", "13__take_profit"]);
+}
+
+#[test]
+fn an_accepted_cancel_of_an_acknowledged_entry_named_last_ends_its_attached_leg() {
+    acknowledged_pair_ends_both(ENTRY_13_ACCEPTED, ["13__take_profit", "13"]);
+}
+
+#[test]
+fn an_acknowledged_entry_already_gone_named_first_ends_its_attached_leg() {
+    acknowledged_pair_ends_both(ENTRY_13_GONE, ["13", "13__take_profit"]);
+}
+
+#[test]
+fn an_acknowledged_entry_already_gone_named_last_ends_its_attached_leg() {
+    acknowledged_pair_ends_both(ENTRY_13_GONE, ["13__take_profit", "13"]);
+}
+
+/// An Unknown answer keeps both copies and nothing else is sent.
+#[test]
+fn an_unknown_cancel_of_an_acknowledged_entry_keeps_its_attached_leg() {
+    for ids in [["13", "13__take_profit"], ["13__take_profit", "13"]] {
+        let mut h = acknowledged_listed_dropped();
+        cancel(&mut h, 7, &ids);
+        let request = h.take("cancel-batch-orders");
+        h.handle(
+            h.now,
+            Event::HttpFailed {
+                request: request.id,
+                error: "connection reset",
+            },
+        );
+        h.collect();
+        assert_eq!(failure(&h, 7).outcome, Some(Outcome::Unknown), "{ids:?}");
+        run_timers(&mut h);
+        assert_eq!(cancels(&h), 1, "never resent {ids:?}: {:?}", h.requests);
+        assert!(h.e.store().lost_order("13").is_some(), "{ids:?}");
+        assert!(
+            h.e.store().lost_order("13__take_profit").is_some(),
+            "{ids:?}"
+        );
+    }
+}
+
+/// A symbol cancel names only the acknowledgement: its accepted answer still ends the
+/// entry's copy and its attached leg's.
+#[test]
+fn a_symbol_cancel_of_an_acknowledged_entry_ends_its_kept_copies() {
+    let mut h = acknowledged_listed_dropped();
+    h.handle(
+        h.now + 1.0,
+        Event::Command(Command::CancelSymbolOrders {
+            command: 8,
+            symbol: "BTCUSDT".into(),
+        }),
+    );
+    h.collect();
+    let request = h.take("cancel-batch-orders");
+    assert_eq!(body(&request)[0]["orderId"], "13");
+    h.respond(request, ENTRY_13_ACCEPTED);
+    assert!(answer(&h, 8).is_ok(), "{:?}", answer(&h, 8));
+    assert_ended(&h, "13");
+    assert_ended(&h, "13__take_profit");
+}
+
+/// One cancel-tpsl ends both legs: cancelling the listed leg alone also ends the
+/// other leg's kept copy.
+#[test]
+fn a_listed_tpsl_leg_cancel_ends_its_kept_sibling() {
+    let mut h = mixed_legs();
+    cancel(&mut h, 7, &["91__take_profit"]);
+    let request = h.take("cancel-tpsl");
+    assert_eq!(body(&request)[0]["tpslId"], "91");
+    h.respond(request, TPSL_91_CANCELLED);
+    assert!(answer(&h, 7).is_ok(), "{:?}", answer(&h, 7));
+    assert_ended(&h, "91__take_profit");
+    assert_ended(&h, "91__stop_loss");
+}
+
+/// A standalone take-profit placed and acknowledged as tpsl 92, listed by one census
+/// and dropped by the next: a symbol cancel of its acknowledgement ends its kept leg.
+#[test]
+fn a_symbol_cancel_of_an_acknowledged_tpsl_ends_its_kept_leg() {
+    let mut h = listed(&[]);
+    let orders: Vec<safe_cex_engine::model::PlaceOrderOpts> = serde_json::from_str(
+        r#"[{"symbol":"BTCUSDT","type":"take_profit_market","side":"sell","amount":1,"price":65000}]"#,
+    )
+    .unwrap();
+    h.handle(
+        h.now.max(1.0) + 1.0,
+        Event::Command(Command::PlaceOrders { command: 3, orders }),
+    );
+    h.collect();
+    h.reply(
+        "order-tpsl",
+        r#"{"code":"0","msg":"success","data":{"tpslId":"92","code":"0"}}"#,
+    );
+    assert!(answer(&h, 3).is_ok(), "{:?}", answer(&h, 3));
+    h.ws(TAKE_PROFIT);
+    let mut h = drop_listed(h, &["92__take_profit"]);
+    h.handle(
+        h.now + 1.0,
+        Event::Command(Command::CancelSymbolOrders {
+            command: 8,
+            symbol: "BTCUSDT".into(),
+        }),
+    );
+    h.collect();
+    let request = h.take("cancel-tpsl");
+    assert_eq!(body(&request)[0]["tpslId"], "92");
+    h.respond(
+        request,
+        r#"{"code":"0","data":[{"tpslId":"92","code":"0"}]}"#,
+    );
+    assert!(answer(&h, 8).is_ok(), "{:?}", answer(&h, 8));
+    assert_ended(&h, "92__take_profit");
 }

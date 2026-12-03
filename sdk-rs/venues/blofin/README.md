@@ -176,9 +176,10 @@ on `cancel-algo`, a standalone TP/SL leg on `cancel-tpsl` by its tpslId. A leg
 attached inline to its entry, unless its entry is cancelled with it, a placement
 still creating, and one leg of a tpsl whose other leg is still held, unless both
 are cancelled together, stay refused: `cancel-tpsl` would end the other leg unasked.
-Each native target carries one cleanup set, whichever representation the request
-names first: its listed rows, the requested kept copies routed to it, and for an
-entry its own kept copy and the kept legs attached to it inline. An accepted cancel
+Each native target carries one cleanup set, whichever route the request names first
+(a listed row, a placement acknowledgement or a kept copy): its listed rows, the
+requested kept copies routed to it, for an entry its own kept copy and the kept legs
+attached to it inline, and for a tpsl the kept copies of its legs. An accepted cancel
 or an already-gone answer (`1000`, `102068`) ends that whole set, answering as for
 a listed row; an Unknown answer keeps all of it and is never resent. A copy is
 never marked Canceling or reopened.

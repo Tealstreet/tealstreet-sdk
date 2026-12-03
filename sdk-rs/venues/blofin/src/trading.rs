@@ -622,9 +622,9 @@ fn lost_cancel_route<'s>(
     };
     Some((order, family))
 }
-/// Every row the native cancel of `real` on `family` ends, whichever representation asked:
-/// its listed rows, the kept copies requested here that route to it, and a cancelled
-/// entry's own kept copy with the kept legs proven attached to it inline.
+/// Every row the native cancel of `real` on `family` ends, whichever route asked: its
+/// listed rows, the kept copies requested here that route to it, a cancelled entry's own
+/// kept copy with the kept legs proven attached to it inline, and a tpsl's kept legs.
 fn cancel_store_ids(
     store: &safe_cex_engine::Store,
     ids: &[String],
@@ -643,16 +643,22 @@ fn cancel_store_ids(
         .filter(|id| id.split("__").next() == Some(real) && routed(id))
         .cloned()
         .collect();
-    if family == 0 {
-        if routed(real) {
-            kept.push(real.to_string());
+    let legs = ["take_profit", "stop_loss"].map(|suffix| format!("{real}__{suffix}"));
+    match family {
+        0 => {
+            if routed(real) {
+                kept.push(real.to_string());
+            }
+            kept.extend(
+                legs.into_iter()
+                    .filter(|leg| inline_leg_of(store, leg) == Some(real)),
+            );
         }
-        kept.extend(
-            ["take_profit", "stop_loss"]
-                .map(|suffix| format!("{real}__{suffix}"))
-                .into_iter()
-                .filter(|leg| inline_leg_of(store, leg) == Some(real)),
-        );
+        1 => kept.extend(
+            legs.into_iter()
+                .filter(|leg| tpsl_leg_of(store, leg) == Some(real)),
+        ),
+        _ => {}
     }
     for id in kept {
         if !out.contains(&id) {
@@ -660,6 +666,18 @@ fn cancel_store_ids(
         }
     }
     out
+}
+/// The tpsl whose kept standalone leg `id` is: its one cancel-tpsl ends every leg.
+fn tpsl_leg_of<'i>(store: &safe_cex_engine::Store, id: &'i str) -> Option<&'i str> {
+    let order = store
+        .lost_order(id)
+        .filter(|o| o.parent_id.is_none() && o.status != OrderStatus::Creating)?;
+    let suffix = match order.kind {
+        OrderType::TakeProfit => "__take_profit",
+        OrderType::StopLoss => "__stop_loss",
+        _ => return None,
+    };
+    id.strip_suffix(suffix).filter(|real| !real.is_empty())
 }
 /// The entry whose kept inline leg `id` is: it has no native target of its own.
 fn inline_leg_of<'s>(store: &'s safe_cex_engine::Store, id: &str) -> Option<&'s str> {
@@ -1409,7 +1427,12 @@ impl Blofin {
             let Some(order) = cx.store.order(id) else {
                 if let Some(target) = self.trading.acknowledged.get(id) {
                     if seen.insert((target.family, target.id.clone())) {
-                        out.push(target.clone());
+                        // An acknowledged id ends the same rows and copies as a listed one.
+                        let store_ids = cancel_store_ids(cx.store, ids, target.family, &target.id);
+                        out.push(Target {
+                            store_ids,
+                            ..target.clone()
+                        });
                     }
                     continue;
                 }
