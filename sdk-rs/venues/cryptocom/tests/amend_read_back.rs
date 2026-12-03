@@ -354,3 +354,13 @@ fn a_venue_time_far_ahead_of_the_clock_never_freezes_the_row() {
     h.ws("user.order", &order("93", "1", "0", 2_000));
     assert_eq!(shape(&h, ID).0, 93.0);
 }
+
+#[test]
+fn a_read_back_older_than_the_stored_row_still_takes_its_fill() {
+    let mut h = ready();
+    amend(&mut h, 1, ID, 95.0, None, ID);
+    h.ws("user.order", &order("95", "1", "0", 3_000));
+    let read = read_request(&mut h).expect("a read-back");
+    h.respond(&read, &detail(&order("95", "1", "0.4", 2_000)));
+    assert_eq!(shape(&h, ID), (95.0, 1.0, 0.4, 0.6, OPEN));
+}

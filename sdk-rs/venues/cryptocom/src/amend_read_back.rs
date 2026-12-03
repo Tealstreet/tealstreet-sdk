@@ -146,14 +146,27 @@ impl Cryptocom {
         if row.update_time.or(row.time_updated) != Some(shown.last_update) {
             return self.owe_order_census(cx);
         }
-        // A newer write already stands; older frames cannot move it back.
+        // A newer write already stands; older frames cannot move it back, but the
+        // read's fill, which never runs backwards, is taken (Codex on #4026).
         if stored.last_update > shown.last_update {
-            return;
+            return Self::advance_fill(cx, &stored, &shown);
         }
         if stored.last_update == shown.last_update && differs(&stored, &shown) {
+            Self::advance_fill(cx, &stored, &shown);
             return self.owe_order_census(cx);
         }
         self.order_written(&read.id);
         cx.store.upsert_order(with_larger_fill(shown, &stored));
+    }
+
+    /// The stored row with `shown`'s fill when larger, and what is left of it.
+    fn advance_fill(cx: &mut Cx<'_, Pending>, stored: &Order, shown: &Order) {
+        if shown.filled > stored.filled {
+            let filled = shown.filled;
+            cx.store.update_order(&stored.id, |stored| {
+                stored.filled = filled;
+                stored.remaining = (stored.amount - filled).max(0.0);
+            });
+        }
     }
 }
