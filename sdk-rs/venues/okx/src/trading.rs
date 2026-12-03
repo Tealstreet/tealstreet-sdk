@@ -1681,17 +1681,18 @@ impl Okx {
                     .store
                     .market(&o.symbol)
                     .ok_or_else(|| "unknown market".to_owned())?;
+                let delete_leg = lone_leg(cx, &ids, o, &self.trading.algo_orders);
                 if cx.store.order(id).is_some() {
                     optimistic.push((id.clone(), o.status));
                 } else {
                     lost.push(id.clone());
-                    if kept_sibling(cx, &ids, o) {
+                    if unproven_sibling(cx, &ids, o, delete_leg.is_some()) {
                         return Err(format!(
-                            "Order {id} is one leg of an OKX stop-loss and take-profit pair that isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+                            "Order {id} may have a stop-loss or take-profit sibling that isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
                         ));
                     }
                 }
-                if let Some(stop) = lone_leg(cx, &ids, o, &self.trading.algo_orders) {
+                if let Some(stop) = delete_leg {
                     // Cancel-algos would take the sibling leg with it.
                     if seen.insert((m.id.as_str(), native_id(id))) {
                         legs.push(LegAmend::delete(&m.id, native_id(id), stop));
@@ -4453,9 +4454,14 @@ fn lone_leg(
     });
     (held && !cancelling.contains(&sibling)).then_some(stop)
 }
-/// A kept leg whose sibling is known only from its own kept copy: cancel-algos could
-/// take that sibling too, and a leg deletion needs a two-leg algo OKX may not hold.
-fn kept_sibling(cx: &Cx<'_, Pending>, cancelling: &[String], order: &Order) -> bool {
+/// Cancel-algos may take a kept or evicted sibling. Without a live sibling for a
+/// leg deletion, missing copies after capacity eviction cannot prove it safe.
+fn unproven_sibling(
+    cx: &Cx<'_, Pending>,
+    cancelling: &[String],
+    order: &Order,
+    can_delete_leg: bool,
+) -> bool {
     let sibling = match order.kind {
         OrderType::StopLoss => order.id.strip_suffix("_sl").map(|a| format!("{a}_tp")),
         OrderType::TakeProfit => order.id.strip_suffix("_tp").map(|a| format!("{a}_sl")),
@@ -4463,10 +4469,11 @@ fn kept_sibling(cx: &Cx<'_, Pending>, cancelling: &[String], order: &Order) -> b
     };
     sibling.is_some_and(|sibling| {
         !cancelling.contains(&sibling)
-            && cx
+            && (cx
                 .store
                 .lost_order(&sibling)
                 .is_some_and(|o| o.symbol == order.symbol)
+                || (cx.store.lost_order_copies_evicted() && !can_delete_leg))
     })
 }
 /// Why a cancel of `id` with no row, kept copy or acknowledgement is refused unsent.
