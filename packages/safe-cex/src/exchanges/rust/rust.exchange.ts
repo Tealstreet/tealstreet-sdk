@@ -2344,8 +2344,11 @@ export class RustEngineExchange extends BaseExchange {
       const callerReports =
         this.options.callerReportsPlacementFailures &&
         (method === 'placeOrder' || method === 'placeOrders' || method === 'placeOrderWithClientOrderId');
-      if (!callerReports)
-        this.reportCommandError(error, undefined, method === 'cancelOrders' ? cancelTelemetryId(args[1]) : undefined);
+      if (!callerReports) {
+        const requestId = method === 'cancelOrders' ? cancelTelemetryId(args[1]) : undefined;
+        if (requestId) this.reportCommandError(error, undefined, requestId);
+        else this.reportCommandError(error);
+      }
       throw error;
     }
   };
@@ -3284,8 +3287,10 @@ export class RustEngineExchange extends BaseExchange {
         markErrorReported(error);
         const label = candleKind === 'rateLimited' ? 'candle read rate limited' : 'candle read unavailable';
         diagnosticConsole.warn(label, error);
-      } else if (report && !callerReports && !unsupportedHistory)
-        this.reportCommandError(error, command.op, cancelRequestId);
+      } else if (report && !callerReports && !unsupportedHistory) {
+        if (cancelRequestId) this.reportCommandError(error, command.op, cancelRequestId);
+        else this.reportCommandError(error, command.op);
+      }
       throw error;
     }
   };
