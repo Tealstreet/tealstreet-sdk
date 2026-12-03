@@ -3008,3 +3008,15 @@ carrying their own combined raise merge master and re-measure against this value
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18545990 | 18541568 | 18556928 |
+
+## 2026-12-03 — #4039 raises the WOO family cap
+
+At #4039 head `2f5650a8`, Rust SDK run 47064902903 fails `wasm family (woo)` (job
+144110453585) and `replay measurement (woo)` (job 144110454239) with
+`venue wasm 3045393 exceeds 3045376 bytes`. The growth is TEAL-249's trailing-stop
+fresh read and edit (`GET` then `PUT /v3/algo/order/{id}`). Combined consumers pass, so
+combined keeps its cap. Rule 17 gives ceil((3045393 + 10 KiB) / 1 KiB) KiB = 3056640.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| woo | 3045393 | 3045376 | 3056640 |
