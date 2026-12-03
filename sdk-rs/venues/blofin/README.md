@@ -115,6 +115,14 @@ blank code in HTTP 200. They retain native diagnostics, leave local settings
 unchanged and never resend the POST. Documented setting refusals still name the
 setting and its actual code/message.
 
+BloFin answers `set-position-mode` with code `400` "Bad Request" for every body
+from a Tealstreet key, including `{}` and an invalid mode, while `set-margin-mode`
+and `set-leverage` on the same key validate parameters (`152001`). A live probe
+on a flat account with no orders showed this on 2026-12-03 (TEAL-230). The
+request is the documented shape. The refusal is BloFin's, not the request's or
+the account's open exposure. Its text therefore tells the user to change position mode on BloFin and
+reload; the outcome stays a refusal and the native code/message stay in the journal.
+
 Every failed write uses the dispatched attempt's classifier verdict before
 choosing journal text or a fallback. Internal errors, blank codes and unlisted
 codes retain Unknown guidance on HTTP 200 and HTTP 400, including native edits

@@ -136,6 +136,10 @@ fn non2xx_setting_failures_without_refusal_proof_keep_uncertainty_guidance() {
 fn native_setting_refusals_name_the_setting_and_retain_the_actual_code_and_message() {
     for nested in [false, true] {
         for (command, kind, path) in settings() {
+            if !nested && path == "set-position-mode" {
+                // Its own wording: position_mode_bad_request_tells_the_user_to_change_it_on_blofin.
+                continue;
+            }
             let mut h = Harness::new();
             h.seed();
             let request = issue(&mut h, command, path);
@@ -169,6 +173,41 @@ fn native_setting_refusals_name_the_setting_and_retain_the_actual_code_and_messa
             assert_eq!(h.e.store().setting("BTCUSDT").unwrap().leverage, 20.0);
             assert!(!h.e.store().hedged());
         }
+    }
+}
+
+/// BloFin answers code 400 to every set-position-mode body from a Tealstreet key,
+/// even `{}` and an invalid mode, while its other setters validate parameters
+/// (live probe 2026-12-03, TEAL-230). The refusal is BloFin's, not the request's.
+#[test]
+fn position_mode_bad_request_tells_the_user_to_change_it_on_blofin() {
+    for hedged in [false, true] {
+        let mut h = Harness::new();
+        h.seed();
+        let command = Command::SetPositionMode {
+            command: 7,
+            symbol: None,
+            hedged,
+        };
+        let request = issue(&mut h, command, "set-position-mode");
+        h.respond(request, r#"{"code":"400","msg":"Bad Request"}"#);
+        let [error] = h.failures.as_slice() else {
+            panic!("{:?}", h.failures)
+        };
+        assert_eq!(error.venue_code.as_deref(), Some("400"), "{error:?}");
+        assert_eq!(
+            error.venue_message.as_deref(),
+            Some("Bad Request"),
+            "{error:?}"
+        );
+        assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+        assert_eq!(
+            error.message,
+            "BloFin refused the position mode change from Tealstreet (venue code 400). \
+             Change position mode on BloFin, then reload this account.",
+        );
+        assert!(!h.pending.iter().any(|r| r.method == Method::Post));
+        assert!(!h.e.store().hedged());
     }
 }
 

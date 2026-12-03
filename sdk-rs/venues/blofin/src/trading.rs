@@ -3824,6 +3824,13 @@ fn setting_failure(path: &str, status: u16, detail: Option<(&str, &str)>) -> Ven
         _ => unreachable!("only setting writes use setting_failure"),
     };
     let message = match detail {
+        // BloFin answers 400 to every set-position-mode body from a Tealstreet key,
+        // `{}` included, before validating it; its other setters validate (TEAL-230).
+        Some(("400", _)) if setting == "position mode" => {
+            "BloFin refused the position mode change from Tealstreet (venue code 400). \
+             Change position mode on BloFin, then reload this account."
+                .to_owned()
+        }
         Some((code, message)) => format!(
             "BloFin {setting} setting rejected (HTTP {status}, venue code {code}): {message}"
         ),
