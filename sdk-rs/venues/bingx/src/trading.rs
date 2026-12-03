@@ -1457,6 +1457,7 @@ impl Trading {
                     for (offset, step) in follow.into_iter().enumerate() {
                         run.job.steps.insert(offset, step);
                     }
+                    run.job.steps.extend(cascade.deferred());
                 }
                 cascade::Link::Leg(index, kind) => {
                     cascade.after_leg_cancel(index, kind, &result);
@@ -1546,6 +1547,7 @@ impl Trading {
             for (offset, step) in follow.into_iter().enumerate() {
                 run.job.steps.insert(offset, step);
             }
+            run.job.steps.extend(cascade.deferred());
         }
         if Self::settle_call(cx, run, &request).is_err() {
             let cause = VenueError::new("BingX follow-up settlement refused");

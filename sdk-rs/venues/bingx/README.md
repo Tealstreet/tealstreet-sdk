@@ -123,6 +123,11 @@ the legs it was placed with (`b` both, `s` stop-loss, `t` take-profit); each leg
 adds `s` or `t`. Generated plain IDs are 24 characters, so none has this shape,
 and a caller client ID starting with `tslk` is refused before any write.
 
+BingX documents `clientOrderId` for LIMIT and MARKET orders only (Place Order),
+so a TRIGGER_MARKET leg never answers to its link. TEALSTREET-NEXT-ET2: reading
+legs by their link named both legs of every cascaded entry "BingX has no record
+of it". Legs are therefore found by order ID, never by their link.
+
 **The cascade.** Only `CancelOrders` cascades; cancel-all already cancels every
 order on the symbol, and price moves never do. When the command covers a linked
 entry with no fill in the store, it runs as one serial Plan instead of independent
@@ -133,16 +138,23 @@ calls, and its preflight carries a read role. After each linked entry's cancel:
    the legs stay.
 2. An already-gone entry (80016, 109421) or a reply without that row is read back
    (`GET /openApi/swap/v2/trade/order?orderId`) and decided the same way.
-3. Each leg the entry names is read by its linked `clientOrderId`. It is cancelled
-   only if BingX reports it NEW, PENDING, WORKING or PARTIALLY_FILLED, with the
-   exact linked ID, the entry's contract, TRIGGER_MARKET, the opposite side, and
-   either `reduceOnly` or the entry's hedge position side, and this command does
-   not already cancel it.
+3. Each leg the entry names that this client placed is read by the order ID
+   BingX gave it (`GET /openApi/swap/v2/trade/order?orderId`). It is cancelled
+   only if BingX reports it NEW, PENDING, WORKING or PARTIALLY_FILLED, with that
+   order ID, no client ID or the exact linked one, the entry's contract,
+   TRIGGER_MARKET, the opposite side, and either `reduceOnly` or the entry's
+   hedge position side, and this command does not already cancel it.
+4. A leg this client has no order ID for (placed before a reload, from another
+   client, or refused at placement) is decided by the symbol's open orders, as
+   for an entry with no client ID below: no conditional order open (other than
+   this command's cancels and the legs step 3 reads) settles it quietly; any
+   other conditional order open is named as a candidate.
 
 The link is read from the entry's store row. A BingX client ID never changes,
 so an order update or snapshot row that omits the optional field keeps the
-known one, and this client also remembers the links it placed (the last 256),
-so a row that arrived without its client ID still cascades. A row that has never
+known one, and this client also remembers the links it placed and the order
+IDs of their legs (the last 256 brackets), so a row that arrived without its
+client ID still cascades. A row that has never
 carried its ID can't be followed. When its cancel reply shows a linked entry
 cancelled unfilled, the command fails naming that entry's legs as "may still be
 open". The entry's own reply row with a plain client ID, or a proven fill, lets
@@ -171,11 +183,11 @@ Nothing is left open silently. Each of these ends the command naming the entry
 or leg that "may still be open":
 - a refused leg cancel, naming the leg's order ID and BingX's reply;
 - an entry not proven cancelled unfilled, or a failed read-back;
-- a named leg BingX has no record of (80016, 109421), at any entry age: the
-  entry names it, so it was placed or its placement may still be in flight, and
-  until a live check confirms that Query Order by `clientOrderId` finds an
-  untriggered TRIGGER_MARKET order, an absence never proves it gone. A leg whose
-  placement was refused is therefore also named, once more, on its entry's cancel;
+- a leg this client placed that BingX has no record of (80016, 109421) by its
+  order ID, at any entry age: BingX gave it that ID, so an absence never proves
+  it gone;
+- a leg decided by the symbol's open orders when any conditional order is open
+  there, or when that read fails, is lost or is unreadable;
 - a leg row that fails the checks above, or in an unknown state;
 - a lost read, or a lost or engine-sealed leg cancel, which keeps its Unknown
   outcome.
@@ -194,9 +206,9 @@ quantity) and entries whose price was moved with `cancelReplace` (the replacemen
 gets a new plain ID) have no link and keep today's behaviour.
 
 **Residual.** A plain order whose caller ID was crafted in the link shape before
-this change reads as linked. If software outside this SDK also placed a reduce-only
-TRIGGER_MARKET order on the opposite side with that exact linked leg ID, it would
-be cancelled. This SDK never gives legs caller IDs.
+this change reads as linked. Its legs are not ones this client placed, so the
+symbol's open orders decide them: any conditional order open there is named,
+never cancelled.
 
 A second residual (accepted, maintainer ruling 5): an unfilled entry whose rows have
 never carried its client ID, which another client already cancelled at BingX
@@ -207,13 +219,16 @@ without this change. Warning on every already-gone ID-less cancel, or reading
 each one back serially, was tried and dropped: both change ordinary cancels.
 
 A third residual (TEAL-196): the open-orders read can't see a leg whose placement
-is still in flight from another client, so an ID-less entry cancelled within that
-window can succeed while its leg is placed after the read.
+is still in flight from another client, so an ID-less entry, or a linked entry
+whose legs another client is placing, cancelled within that window can succeed
+while its leg is placed after the read.
 
 **Live check: not yet run.** No team BingX key is available (KYB pending), so this
 ships on fixture tests built from BingX's published Cancel Order and Query Order
 replies (`tests/trading/entry_cancel_cascade.rs`). A live rerun, with a control on
-the unchanged build first, is tracked on TEAL-179.
+the unchanged build first, is tracked on TEAL-179. Production found the
+client-ID gap first (ET2); a live rerun should also confirm that a leg row read
+by order ID carries no `clientOrderId`.
 
 Prepared native writes use the shared `WritePlan` journal. Failures expose an
 ordered `elements` array covering each placed, refused, unknown and unsent lot

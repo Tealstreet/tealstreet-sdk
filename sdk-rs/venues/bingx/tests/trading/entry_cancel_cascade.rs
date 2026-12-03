@@ -133,24 +133,28 @@ fn a_caller_id_in_the_link_namespace_is_refused_before_any_write() {
 
 #[test]
 fn cancelling_an_unfilled_linked_entry_cancels_both_legs_in_the_same_command() {
-    let mut h = harness(vec![linked('b')]);
-    cancel(&mut h, &[ENTRY]);
-    assert!(url(&h).contains(&format!("orderId={ENTRY}")));
-    h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+    let mut p = Placed::new('b');
+    p.cancel(&[ENTRY]);
+    assert!(url(&p.h).contains(&format!("orderId={ENTRY}")));
+    p.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
     for (mark, id) in [('s', 701), ('t', 702)] {
-        assert_eq!(h.requests[0].method, safe_cex_engine::Method::Get);
+        assert_eq!(p.h.requests[0].method, safe_cex_engine::Method::Get);
         assert!(
-            url(&h).contains(&format!("clientOrderId={STEM}{mark}")),
+            url(&p.h).contains(&format!("orderId={id}")),
             "{}",
-            url(&h)
+            url(&p.h)
         );
-        h.reply(&order_reply(&leg_row(mark, id, "SELL", "NEW")));
-        assert_eq!(h.requests[0].method, safe_cex_engine::Method::Delete);
-        assert!(url(&h).contains(&format!("orderId={id}")), "{}", url(&h));
-        h.reply(&leg_cancelled(id));
+        p.reply(&order_reply(&leg_row(mark, id, "SELL", "NEW")));
+        assert_eq!(p.h.requests[0].method, safe_cex_engine::Method::Delete);
+        assert!(
+            url(&p.h).contains(&format!("orderId={id}")),
+            "{}",
+            url(&p.h)
+        );
+        p.reply(&leg_cancelled(id));
     }
-    assert!(h.requests.is_empty());
-    assert!(h.done[0].is_ok(), "{:?}", h.done);
+    assert!(p.h.requests.is_empty());
+    assert!(p.h.done[1].is_ok(), "{:?}", p.h.done);
 }
 
 #[test]
@@ -177,23 +181,23 @@ fn a_fill_seen_only_in_the_cancel_reply_keeps_the_legs() {
 
 #[test]
 fn an_entry_already_gone_is_read_back_before_its_legs() {
-    let mut h = harness(vec![linked('s')]);
-    cancel(&mut h, &[ENTRY]);
-    h.reply(r#"{"code":80016,"msg":"order does not exist"}"#);
-    assert_eq!(h.requests[0].method, safe_cex_engine::Method::Get);
-    assert!(url(&h).contains(&format!("orderId={ENTRY}")), "{}", url(&h));
+    let mut p = Placed::new('s');
+    p.cancel(&[ENTRY]);
+    p.reply(r#"{"code":80016,"msg":"order does not exist"}"#);
+    assert_eq!(p.h.requests[0].method, safe_cex_engine::Method::Get);
+    assert!(
+        url(&p.h).contains(&format!("orderId={ENTRY}")),
+        "{}",
+        url(&p.h)
+    );
     let mut row = entry_row("CANCELLED", "0.0000", SETTLED);
     row = row.replace(&format!("{STEM}eb"), &format!("{STEM}es"));
-    h.reply(&order_reply(&row));
-    assert!(
-        url(&h).contains(&format!("clientOrderId={STEM}s")),
-        "{}",
-        url(&h)
-    );
-    h.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
-    h.reply(&leg_cancelled(701));
-    assert!(h.requests.is_empty());
-    assert!(h.done[0].is_ok(), "{:?}", h.done);
+    p.reply(&order_reply(&row));
+    assert!(url(&p.h).contains("orderId=701"), "{}", url(&p.h));
+    p.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
+    p.reply(&leg_cancelled(701));
+    assert!(p.h.requests.is_empty());
+    assert!(p.h.done[1].is_ok(), "{:?}", p.h.done);
 
     // Filled elsewhere: the legs protect the position and stay.
     let mut h = harness(vec![linked('s')]);
@@ -208,15 +212,15 @@ fn an_entry_already_gone_is_read_back_before_its_legs() {
 
 #[test]
 fn a_refused_leg_cancel_ends_visibly_and_names_that_leg() {
-    let mut h = harness(vec![linked('b')]);
-    cancel(&mut h, &[ENTRY]);
-    h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
-    h.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
-    h.reply(&leg_cancelled(701));
-    h.reply(&order_reply(&leg_row('t', 702, "SELL", "NEW")));
-    h.reply(r#"{"code":101290,"msg":"scripted refusal"}"#);
-    assert!(h.requests.is_empty());
-    let message = failure(&h);
+    let mut p = Placed::new('b');
+    p.cancel(&[ENTRY]);
+    p.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+    p.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
+    p.reply(&leg_cancelled(701));
+    p.reply(&order_reply(&leg_row('t', 702, "SELL", "NEW")));
+    p.reply(r#"{"code":101290,"msg":"scripted refusal"}"#);
+    assert!(p.h.requests.is_empty());
+    let message = failure(&p.h);
     assert!(
         message.contains(&format!("take-profit 702 of cancelled entry {ENTRY}")),
         "{message}"
@@ -228,18 +232,18 @@ fn a_refused_leg_cancel_ends_visibly_and_names_that_leg() {
 
 #[test]
 fn a_lost_leg_read_names_that_leg_and_the_unchecked_one() {
-    let mut h = harness(vec![linked('b')]);
-    cancel(&mut h, &[ENTRY]);
-    h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
-    h.failed();
-    assert!(h.requests.is_empty());
-    let message = failure(&h);
+    let mut p = Placed::new('b');
+    p.cancel(&[ENTRY]);
+    p.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+    p.h.failed();
+    assert!(p.h.requests.is_empty());
+    let message = failure(&p.h);
     assert!(
-        message.contains(&format!("stop-loss of cancelled entry {ENTRY}")),
+        message.contains(&format!("stop-loss 701 of cancelled entry {ENTRY}")),
         "{message}"
     );
     assert!(
-        message.contains(&format!("take-profit of cancelled entry {ENTRY}")),
+        message.contains(&format!("take-profit 702 of cancelled entry {ENTRY}")),
         "{message}"
     );
     assert!(message.contains("may still be open"), "{message}");
@@ -247,15 +251,15 @@ fn a_lost_leg_read_names_that_leg_and_the_unchecked_one() {
 
 #[test]
 fn a_lost_leg_cancel_stays_unknown_and_names_that_leg() {
-    let mut h = harness(vec![linked('s')]);
-    cancel(&mut h, &[ENTRY]);
-    h.reply(&order_reply(
+    let mut p = Placed::new('s');
+    p.cancel(&[ENTRY]);
+    p.reply(&order_reply(
         &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
     ));
-    h.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
-    h.failed();
-    assert!(h.requests.is_empty());
-    let error = h.failures.last().unwrap();
+    p.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
+    p.h.failed();
+    assert!(p.h.requests.is_empty());
+    let error = p.h.failures.last().unwrap();
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
     assert!(
         error
@@ -266,22 +270,22 @@ fn a_lost_leg_cancel_stays_unknown_and_names_that_leg() {
     );
 }
 
-/// Lead, after e2c76997: with no live check, BingX's not-found for a leg the
-/// entry names never proves it gone, at any entry age: the leg is named.
+/// Lead, after e2c76997: BingX's not-found for a leg it gave an order ID never
+/// proves it gone, at any entry age: the leg is named.
 #[test]
-fn a_named_leg_bingx_cannot_find_may_still_be_open_at_any_age() {
+fn a_placed_leg_bingx_cannot_find_may_still_be_open_at_any_age() {
     for (update, code) in [(20_000, 109421), (SETTLED, 109421), (SETTLED, 80016)] {
-        let mut h = harness(vec![linked('s')]);
-        cancel(&mut h, &[ENTRY]);
-        h.reply(&order_reply(
+        let mut p = Placed::new('s');
+        p.cancel(&[ENTRY]);
+        p.reply(&order_reply(
             &entry_row("CANCELLED", "0.0000", update).replace("eb\"", "es\""),
         ));
-        h.reply(&format!(r#"{{"code":{code},"msg":"order not exist"}}"#));
-        assert!(h.requests.is_empty());
-        let message = failure(&h);
+        p.reply(&format!(r#"{{"code":{code},"msg":"order not exist"}}"#));
+        assert!(p.h.requests.is_empty());
+        let message = failure(&p.h);
         assert!(
             message.contains(&format!(
-                "stop-loss of cancelled entry {ENTRY} may still be open"
+                "stop-loss 701 of cancelled entry {ENTRY} may still be open"
             )),
             "{update} {code}: {message}"
         );
@@ -290,18 +294,25 @@ fn a_named_leg_bingx_cannot_find_may_still_be_open_at_any_age() {
 
 #[test]
 fn a_leg_row_that_does_not_close_the_entry_is_left_and_named() {
-    let mut h = harness(vec![linked('s')]);
-    cancel(&mut h, &[ENTRY]);
-    h.reply(&order_reply(
-        &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
-    ));
-    h.reply(&order_reply(&leg_row('s', 701, "BUY", "NEW")));
-    assert!(h.requests.is_empty());
-    let message = failure(&h);
-    assert!(
-        message.contains(&format!("stop-loss of cancelled entry {ENTRY}")),
-        "{message}"
-    );
+    for row in [
+        leg_row('s', 701, "BUY", "NEW"),
+        // Another order's row, or a plain client ID, is not this leg.
+        leg_row('s', 703, "SELL", "NEW"),
+        leg_row('s', 701, "SELL", "NEW").replace(&format!("{STEM}s"), "plain"),
+    ] {
+        let mut p = Placed::new('s');
+        p.cancel(&[ENTRY]);
+        p.reply(&order_reply(
+            &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
+        ));
+        p.reply(&order_reply(&row));
+        assert!(p.h.requests.is_empty(), "{row}");
+        let message = failure(&p.h);
+        assert!(
+            message.contains(&format!("stop-loss 701 of cancelled entry {ENTRY}")),
+            "{row}: {message}"
+        );
+    }
 }
 
 #[test]
@@ -313,18 +324,20 @@ fn a_leg_this_command_already_cancels_is_not_cancelled_twice() {
         client_order_id: None,
         ..order()
     };
-    let mut h = harness(vec![linked('s'), leg]);
-    cancel(&mut h, &[ENTRY, "701"]);
-    h.reply(&order_reply(
+    let mut p = Placed::new('s');
+    let entry = p.h.engine.store_mut().order(ENTRY).unwrap().clone();
+    p.h.engine.store_mut().set_orders(vec![entry, leg]);
+    p.cancel(&[ENTRY, "701"]);
+    p.reply(&order_reply(
         &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
     ));
-    h.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
+    p.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
     // Only the command's own cancel of 701 follows.
-    assert_eq!(h.requests.len(), 1);
-    assert!(url(&h).contains("orderId=701"));
-    h.reply(&leg_cancelled(701));
-    assert!(h.requests.is_empty());
-    assert!(h.done[0].is_ok(), "{:?}", h.done);
+    assert_eq!(p.h.requests.len(), 1);
+    assert!(url(&p.h).contains("orderId=701"));
+    p.reply(&leg_cancelled(701));
+    assert!(p.h.requests.is_empty());
+    assert!(p.h.done[1].is_ok(), "{:?}", p.h.done);
 }
 
 #[test]
@@ -348,25 +361,30 @@ fn a_hedge_mode_leg_closes_through_the_entry_position_side() {
             )
             .replace("\"reduceOnly\":true", "\"reduceOnly\":false")
     };
-    let mut h = harness(vec![linked('s')]);
-    cancel(&mut h, &[ENTRY]);
-    h.reply(&order_reply(
+    let mut p = Placed::new('s');
+    p.cancel(&[ENTRY]);
+    p.reply(&order_reply(
         &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
     ));
-    h.reply(&order_reply(&hedged("LONG")));
-    assert!(url(&h).contains("orderId=701"), "{}", url(&h));
-    h.reply(&leg_cancelled(701));
-    assert!(h.done[0].is_ok(), "{:?}", h.done);
+    p.reply(&order_reply(&hedged("LONG")));
+    assert_eq!(p.h.requests[0].method, safe_cex_engine::Method::Delete);
+    assert!(url(&p.h).contains("orderId=701"), "{}", url(&p.h));
+    p.reply(&leg_cancelled(701));
+    assert!(p.h.done[1].is_ok(), "{:?}", p.h.done);
 
     // A SHORT sell opens a position: it is not this long entry's leg.
-    let mut h = harness(vec![linked('s')]);
-    cancel(&mut h, &[ENTRY]);
-    h.reply(&order_reply(
+    let mut p = Placed::new('s');
+    p.cancel(&[ENTRY]);
+    p.reply(&order_reply(
         &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
     ));
-    h.reply(&order_reply(&hedged("SHORT")));
-    assert!(h.requests.is_empty());
-    assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
+    p.reply(&order_reply(&hedged("SHORT")));
+    assert!(p.h.requests.is_empty());
+    assert!(
+        failure(&p.h).contains("may still be open"),
+        "{}",
+        failure(&p.h)
+    );
 }
 
 /// Codex FINDINGS on 9453540b: a store row whose update omitted the client ID
@@ -397,7 +415,7 @@ fn an_entry_this_client_placed_cascades_after_its_row_lost_the_client_id() {
         &entry_row("CANCELLED", "0.0000", SETTLED).replace(&format!("{STEM}eb"), &client),
     ));
     assert!(
-        url(&h).contains(&format!("clientOrderId={}s", &client[..36])),
+        url(&h).contains("orderId=701") && !url(&h).contains("clientOrderId"),
         "{}",
         url(&h)
     );
@@ -441,17 +459,19 @@ fn an_engine_sealed_leg_cancel_still_names_every_leg_and_skipped_cancel() {
         client_order_id: Some("original".into()),
         ..order()
     };
-    let mut h = harness(vec![linked('b'), plain]);
-    cancel(&mut h, &[ENTRY, "555"]);
-    h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
-    h.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
-    h.reply_status(503, "upstream unavailable");
-    assert!(h.requests.is_empty(), "{:?}", h.sent);
-    let error = h.failures.last().expect("a visible failure");
+    let mut p = Placed::new('b');
+    let entry = p.h.engine.store_mut().order(ENTRY).unwrap().clone();
+    p.h.engine.store_mut().set_orders(vec![entry, plain]);
+    p.cancel(&[ENTRY, "555"]);
+    p.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+    p.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
+    p.h.reply_status(503, "upstream unavailable");
+    assert!(p.h.requests.is_empty(), "{:?}", p.h.sent);
+    let error = p.h.failures.last().expect("a visible failure");
     assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
     for expected in [
         format!("stop-loss 701 of cancelled entry {ENTRY} may still be open"),
-        format!("take-profit of cancelled entry {ENTRY} may still be open"),
+        format!("take-profit 702 of cancelled entry {ENTRY} may still be open"),
         "Not cancelled, because an earlier cancel failed".to_owned(),
         ": 555".to_owned(),
     ] {
@@ -727,11 +747,8 @@ fn a_re_cased_stored_link_still_cascades() {
     }]);
     cancel(&mut h, &[ENTRY]);
     h.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
-    assert!(
-        url(&h).contains(&format!("clientOrderId={STEM}s")),
-        "{}",
-        url(&h)
-    );
+    // Its legs are this client's to check: the symbol's open orders decide them.
+    assert_open_orders_read(&h);
 }
 
 /// CodeRabbit on 5b53ef53: a symbol-wide cancel takes every order on the symbol,
@@ -757,15 +774,16 @@ fn a_symbol_wide_cancel_never_reports_missed_legs() {
 /// leg in that state is still live and is cancelled.
 #[test]
 fn a_rest_partiallyfilled_leg_is_cancelled() {
-    let mut h = harness(vec![linked('s')]);
-    cancel(&mut h, &[ENTRY]);
-    h.reply(&order_reply(
+    let mut p = Placed::new('s');
+    p.cancel(&[ENTRY]);
+    p.reply(&order_reply(
         &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
     ));
-    h.reply(&order_reply(&leg_row('s', 701, "SELL", "PARTIALLYFILLED")));
-    assert!(url(&h).contains("orderId=701"), "{}", url(&h));
-    h.reply(&leg_cancelled(701));
-    assert!(h.done[0].is_ok(), "{:?}", h.done);
+    p.reply(&order_reply(&leg_row('s', 701, "SELL", "PARTIALLYFILLED")));
+    assert_eq!(p.h.requests[0].method, safe_cex_engine::Method::Delete);
+    assert!(url(&p.h).contains("orderId=701"), "{}", url(&p.h));
+    p.reply(&leg_cancelled(701));
+    assert!(p.h.done[1].is_ok(), "{:?}", p.h.done);
 }
 
 /// Codex review of 8dfb8527: serde reads a derived struct from a JSON array
@@ -773,19 +791,24 @@ fn a_rest_partiallyfilled_leg_is_cancelled() {
 #[test]
 fn a_positional_array_is_never_read_as_an_order_row() {
     // A leg query answered with an array: the leg is named, never resolved.
-    let mut h = harness(vec![linked('s')]);
-    cancel(&mut h, &[ENTRY]);
-    h.reply(&order_reply(
+    let mut p = Placed::new('s');
+    p.cancel(&[ENTRY]);
+    p.reply(&order_reply(
         &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
     ));
+    assert!(url(&p.h).contains("orderId=701"), "{}", url(&p.h));
     // In RawRow's field order: orderId, orderID, symbol, side, positionSide, type,
     // status, executedQty, clientOrderId, reduceOnly. Read positionally, this
     // was a matching FILLED leg, resolved with no warning.
-    h.reply(&format!(
+    p.reply(&format!(
         r#"{{"code":0,"msg":"","data":{{"order":["701","","BTC-USDT","SELL","BOTH","TRIGGER_MARKET","FILLED","0","{STEM}s",true]}}}}"#
     ));
-    assert!(h.requests.is_empty());
-    assert!(failure(&h).contains("may still be open"), "{}", failure(&h));
+    assert!(p.h.requests.is_empty());
+    assert!(
+        failure(&p.h).contains("may still be open"),
+        "{}",
+        failure(&p.h)
+    );
 
     // The same as the whole data of an ID-less entry's cancel reply: the
     // acknowledgement decoder already refuses it, so it ends visibly Unknown.
@@ -804,22 +827,23 @@ fn a_positional_array_is_never_read_as_an_order_row() {
 /// no row; the outer object never stands in for it.
 #[test]
 fn a_null_nested_order_never_falls_back_to_the_outer_object() {
-    let mut h = harness(vec![linked('s')]);
-    cancel(&mut h, &[ENTRY]);
-    h.reply(&order_reply(
+    let mut p = Placed::new('s');
+    p.cancel(&[ENTRY]);
+    p.reply(&order_reply(
         &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "es\""),
     ));
+    assert!(url(&p.h).contains("orderId=701"), "{}", url(&p.h));
     let outer = leg_row('s', 701, "SELL", "FILLED");
     let reply = format!(
         r#"{{"code":0,"msg":"","data":{},"order":null}}}}"#,
         &outer[..outer.len() - 1]
     );
-    h.reply(&reply);
-    assert!(h.requests.is_empty());
+    p.reply(&reply);
+    assert!(p.h.requests.is_empty());
     assert!(
-        failure(&h).contains("may still be open"),
+        failure(&p.h).contains("may still be open"),
         "{reply}: {}",
-        failure(&h)
+        failure(&p.h)
     );
 }
 
@@ -1035,8 +1059,7 @@ fn a_leg_this_client_placed_is_read_by_its_order_id() {
     for (mark, id) in [('s', 701), ('t', 702)] {
         assert_eq!(p.h.requests[0].method, safe_cex_engine::Method::Get);
         assert!(
-            url(&p.h).contains(&format!("orderId={id}"))
-                && !url(&p.h).contains("clientOrderId"),
+            url(&p.h).contains(&format!("orderId={id}")) && !url(&p.h).contains("clientOrderId"),
             "{}",
             url(&p.h)
         );
@@ -1045,7 +1068,11 @@ fn a_leg_this_client_placed_is_read_by_its_order_id() {
             &leg_row(mark, id, "SELL", "NEW").replace(&format!("{STEM}{mark}"), ""),
         ));
         assert_eq!(p.h.requests[0].method, safe_cex_engine::Method::Delete);
-        assert!(url(&p.h).contains(&format!("orderId={id}")), "{}", url(&p.h));
+        assert!(
+            url(&p.h).contains(&format!("orderId={id}")),
+            "{}",
+            url(&p.h)
+        );
         p.reply(&leg_cancelled(id));
     }
     assert!(p.h.requests.is_empty());
@@ -1084,4 +1111,84 @@ fn legs_this_client_did_not_place_are_decided_by_the_symbol_open_orders() {
             && !message.contains("has no record"),
         "{message}"
     );
+}
+
+/// A leg whose placement BingX refused has no order ID: it joins the symbol's
+/// open-orders read, which follows every cancel in the command and never counts
+/// the placed leg the cascade reads and cancels itself.
+#[test]
+fn a_leg_bingx_refused_at_placement_is_decided_after_every_cancel() {
+    let mut h = Harness::new(None);
+    h.place(vec![PlaceOrderOpts {
+        stop_loss: Some(90.0),
+        take_profit: Some(110.0),
+        ..opts()
+    }]);
+    let client = serde_json::from_str::<serde_json::Value>(h.body()).unwrap()["clientOrderId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{ENTRY}}}}}"#));
+    h.reply(r#"{"code":0,"data":{"orderId":701}}"#);
+    h.reply(r#"{"code":101204,"msg":"scripted refusal"}"#);
+    assert!(h.requests.is_empty());
+    let plain = Order {
+        id: "556".into(),
+        ..order()
+    };
+    h.engine.store_mut().set_orders(vec![
+        Order {
+            client_order_id: Some(client.clone()),
+            ..order()
+        },
+        plain,
+    ]);
+    let mut p = Placed {
+        h,
+        stem: client[..36].to_owned(),
+    };
+    p.cancel(&[ENTRY, "556"]);
+    p.reply(&order_reply(&entry_row("CANCELLED", "0.0000", SETTLED)));
+    assert!(url(&p.h).contains("orderId=701"), "{}", url(&p.h));
+    p.reply(&order_reply(&leg_row('s', 701, "SELL", "NEW")));
+    assert_eq!(p.h.requests[0].method, safe_cex_engine::Method::Delete);
+    p.reply(&leg_cancelled(701));
+    assert!(url(&p.h).contains("orderId=556"), "{}", url(&p.h));
+    p.reply(&order_reply(
+        &entry_row("CANCELLED", "0.0000", SETTLED)
+            .replace(ENTRY, "556")
+            .replace(&format!("{STEM}eb"), "original"),
+    ));
+    assert_open_orders_read(&p.h);
+    // BingX's open orders still list the stop-loss read before its cancel landed.
+    p.reply(&open_orders(&[open_row(701, "TRIGGER_MARKET", "SELL")]));
+    assert!(p.h.requests.is_empty(), "{:?}", p.h.requests);
+    assert!(p.h.done[1].is_ok(), "{:?}", p.h.done);
+}
+
+/// An open-orders read for legs this client has no order ID for that fails or
+/// is lost proves nothing: the entry is named.
+#[test]
+fn legs_with_no_order_id_whose_open_orders_read_fails_are_named() {
+    for lost in [false, true] {
+        let mut h = harness(vec![linked('t')]);
+        cancel(&mut h, &[ENTRY]);
+        h.reply(&order_reply(
+            &entry_row("CANCELLED", "0.0000", SETTLED).replace("eb\"", "et\""),
+        ));
+        assert_open_orders_read(&h);
+        if lost {
+            h.failed();
+        } else {
+            h.reply(r#"{"code":100500,"msg":"internal error"}"#);
+        }
+        assert!(h.requests.is_empty());
+        let message = failure(&h);
+        assert!(
+            message.contains(&format!("Entry {ENTRY} was cancelled"))
+                && message.contains("may still be open")
+                && message.contains("can’t find them by their link"),
+            "{lost}: {message}"
+        );
+    }
 }
