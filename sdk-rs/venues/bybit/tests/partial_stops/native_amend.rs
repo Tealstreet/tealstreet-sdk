@@ -1,0 +1,168 @@
+//! TEAL-312: a stop drag must not cancel protection before trying native amend.
+use super::*;
+
+fn native_drag() -> (Harness, Profile) {
+    let profile = PROFILES[0];
+    let mut h = ready(profile);
+    seed(
+        &mut h,
+        profile,
+        "Sell",
+        "StopLoss",
+        "LastPrice",
+        false,
+        true,
+    );
+    h.command(Command::AmendOrder {
+        command: 91,
+        id: "partial".into(),
+        price: Some(95.),
+        amount: None,
+    });
+    (h, profile)
+}
+
+#[test]
+fn native_partial_stop_amend_acceptance_keeps_the_original_order_until_census() {
+    let (mut h, profile) = native_drag();
+    assert!(!h.has_request(profile.cancel_path()));
+    let request = h.take("/v5/order/amend");
+    assert_eq!(
+        body(&request),
+        r#"{"category":"linear","symbol":"BTCUSDT","orderId":"partial","triggerPrice":"95"}"#
+    );
+    h.reply(request.id, 200, r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"partial","orderLinkId":""},"retExtInfo":{}}"#);
+    assert!(!h.has_request(profile.cancel_path()));
+    assert!(!h.has_request("/v5/position/trading-stop"));
+    assert_eq!(h.engine.store().order("partial").unwrap().price, 90.);
+    assert!(
+        h.done
+            .iter()
+            .any(|(id, result)| *id == 91 && result.is_ok()),
+        "{:?}",
+        h.logs
+    );
+}
+
+#[test]
+fn native_partial_stop_price_refusal_and_gone_order_never_cancel_or_replace() {
+    for (status, reply) in [
+        (
+            200,
+            r#"{"retCode":10001,"retMsg":"PartialStopLoss set for Buy position should lower than base_price LastPrice","result":{}}"#,
+        ),
+        (
+            200,
+            r#"{"retCode":110001,"retMsg":"order not exists or too late to replace","result":{}}"#,
+        ),
+        (
+            500,
+            r#"{"retCode":110060,"retMsg":"Under full TP/SL mode, it is not allowed to modify TP/SL","result":{}}"#,
+        ),
+        (
+            200,
+            r#"{"retCode":110059,"retMsg":"Not allowed to modify the TP/SL of a partially filled open order","result":{}}"#,
+        ),
+        (
+            200,
+            r#"{"retCode":10006,"retMsg":"Too many visits","result":{}}"#,
+        ),
+        (
+            200,
+            r#"{"retCode":0,"retMsg":"OK","result":{"orderId":"other"}}"#,
+        ),
+        (
+            200,
+            r#"{"retCode":110060,"retMsg":"not supported","result":{"orderId":"other"}}"#,
+        ),
+    ] {
+        let (mut h, profile) = native_drag();
+        let request = h.take("/v5/order/amend");
+        h.reply(request.id, status, reply);
+        assert!(
+            matches!(h.result(91), Some(Err(_))),
+            "{reply}: {:?}",
+            h.done
+        );
+        assert!(!h.has_request(profile.cancel_path()), "{reply}");
+        assert!(!h.has_request("/v5/position/trading-stop"), "{reply}");
+        assert_eq!(h.engine.store().order("partial").unwrap().price, 90.);
+    }
+}
+
+#[test]
+fn native_partial_stop_unsupported_refusal_uses_the_existing_protected_fallback() {
+    let (mut h, profile) = native_drag();
+    let request = h.take("/v5/order/amend");
+    h.reply(request.id, 200, r#"{"retCode":110060,"retMsg":"Under full TP/SL mode, it is not allowed to modify TP/SL","result":{}}"#);
+    h.advance(250.);
+    assert!(
+        h.has_request(profile.cancel_path()),
+        "done={:?}, notices={:?}, requests={:?}",
+        h.done,
+        h.notices,
+        h.requests
+    );
+    assert!(!h.has_request("/v5/position/trading-stop"));
+    accept_cancel(&mut h, profile);
+    let replacement = h.take("/v5/position/trading-stop");
+    assert!(body(&replacement).contains(r#""stopLoss":"95""#));
+    h.reply(replacement.id, 200, OK);
+    assert!(matches!(h.result(91), Some(Ok(_))), "{:?}", h.done);
+}
+
+#[test]
+fn native_partial_stop_unknown_transport_never_replays_or_falls_back() {
+    let (mut h, profile) = native_drag();
+    let request = h.take("/v5/order/amend");
+    h.event(Event::HttpFailed {
+        request: request.id,
+        error: "connection lost after send",
+    });
+    h.advance(60_000.);
+    assert!(!h.has_request("/v5/order/amend"));
+    assert!(!h.has_request(profile.cancel_path()));
+    assert!(!h.has_request("/v5/position/trading-stop"));
+    assert!(h.unknown.contains(&91));
+}
+
+#[test]
+fn native_partial_stop_rechecks_reference_before_physical_release() {
+    use safe_cex_engine::request_context::Prepared;
+    let profile = PROFILES[0];
+    let mut h = ready(profile);
+    seed(
+        &mut h,
+        profile,
+        "Sell",
+        "StopLoss",
+        "LastPrice",
+        false,
+        true,
+    );
+    h.engine
+        .handle_command(
+            h.now,
+            Command::AmendOrder {
+                command: 91,
+                id: "partial".into(),
+                price: Some(95.),
+                amount: None,
+            },
+            None,
+        )
+        .unwrap();
+    let preparation = take_partial_preparation(&mut h, "/v5/order/amend");
+    set_reference_prices(&mut h, 100., 94.);
+    h.engine.http_prepared(
+        h.now,
+        preparation,
+        Prepared {
+            id: preparation.attempt().request.0,
+            expires_at: None,
+        },
+    );
+    h.collect();
+    assert_guard_refused(&h, "last price 94");
+    assert!(!h.has_request("/v5/order/amend"));
+}

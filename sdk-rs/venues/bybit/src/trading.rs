@@ -72,6 +72,9 @@ enum Call {
         refusal: String,
     },
     Amend,
+    NativePartialStop {
+        guard: Box<PartialStopGuard>,
+    },
     /// Clears an attached TP/SL, a field of its parent, by amending the field to 0.
     ClearAttachedLeg,
     Cancel {
@@ -1409,6 +1412,7 @@ impl BybitLinear {
         if order.status != OrderStatus::Open {
             return Err("Only an open Partial position stop can be amended".into());
         }
+        let native_price_only = price.is_some() && amount.is_none();
         if price.is_some_and(|value| !value.is_finite() || value <= 0.0)
             || amount.is_some_and(|value| !value.is_finite() || value < 0.0)
         {
@@ -1541,6 +1545,27 @@ impl BybitLinear {
                     },
                 }],
             });
+            // TEAL-312: mainnet proved trigger-only edits retain the native stop on refusal.
+            // Keep quantity edits and SL/TP conversion on their existing replacement path.
+            if native_price_only && !self.variant.is_hyro() && kind == order.kind {
+                let native = Body::new()
+                    .str("category", self.category_for(&order.symbol).as_str())
+                    .str("symbol", &order.symbol)
+                    .str("orderId", &order.id)
+                    .str("triggerPrice", &number(price))
+                    .finish();
+                job.steps.push_front(Step {
+                    delay_ms: 0.0,
+                    requests: vec![Planned {
+                        receipts: Vec::new(),
+                        path: "/v5/order/amend",
+                        body: native,
+                        call: Call::NativePartialStop {
+                            guard: Box::new(guard),
+                        },
+                    }],
+                });
+            }
             return Ok(job);
         }
         // Inverse trading-stop has no size field; an amount-only body would carry nothing (10001).
@@ -1554,7 +1579,7 @@ impl BybitLinear {
         ))
     }
 
-    /// Partial position stops cancel/recreate; ordinary orders amend in place.
+    /// Native trigger edits precede the guarded Partial stop replacement fallback.
     fn plan_amend(
         &self,
         cx: &Cx<'_, Pending>,
