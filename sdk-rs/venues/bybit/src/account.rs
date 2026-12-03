@@ -237,6 +237,19 @@ pub(crate) fn advance_fill(cx: &mut Cx<'_, Pending>, frame: &Order) {
     }
 }
 
+/// A resting row with the larger of its own and the stored fill: a cumulative fill
+/// never runs backwards, even from a row at the stored row's own time.
+fn keep_larger_fill(store: &Store, mapped: &mut Mapped) {
+    let parent = &mapped.orders[0];
+    if parent.status != OrderStatus::Open {
+        return;
+    }
+    let id = parent.id.clone();
+    if let Some(filled) = store.order(&id).map(|stored| stored.filled) {
+        merge_fill(&mut mapped.orders, &id, filled);
+    }
+}
+
 /// Whether a row's orders differ in price or size from the stored ones, or the
 /// stored order holds a leg the row lacks: membership is compared both ways.
 pub(crate) fn conflicts(store: &Store, orders: &[Order]) -> bool {
@@ -1811,7 +1824,7 @@ impl BybitLinear {
         let mut reread = false;
         self.account.position_bound.clear();
         self.account.trailing_profit.clear();
-        for mapped in snapshot.orders.expect("checked above") {
+        for mut mapped in snapshot.orders.expect("checked above") {
             if self.stale_terminal_snapshot(&mapped) {
                 continue;
             }
@@ -1851,6 +1864,7 @@ impl BybitLinear {
                 continue;
             }
             self.account.note_order_write(&id, mapped.updated);
+            keep_larger_fill(cx.store, &mut mapped);
             orders.extend(mapped.orders);
         }
         let active: HashSet<_> = orders
@@ -2792,6 +2806,7 @@ impl BybitLinear {
                 return;
             }
             self.account.note_order_write(&parent, mapped.updated);
+            keep_larger_fill(cx.store, &mut mapped);
         } else if mapped.terminal {
             self.account.note_order_write(&parent, mapped.updated);
         }
@@ -3599,6 +3614,7 @@ impl BybitLinear {
                 continue;
             }
             census_times.push((identity(), mapped.updated));
+            keep_larger_fill(cx.store, &mut mapped);
             orders.extend(mapped.orders);
         }
         // Rows the stream or a command touched after the reads went out are

@@ -1011,3 +1011,22 @@ fn a_confirming_leg_read_applies_an_independent_parent_change_it_fences() {
     assert_eq!(h.engine.store().order("o1__stop_loss").unwrap().price, 92.0);
     assert_eq!(shape(&h, "o1").0, 102.0);
 }
+
+#[test]
+fn an_equal_time_frame_never_lowers_the_fill() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0.4", 1_000, ""));
+    h.message("/v5/private", &row("100", "1", "0.2", 1_000, ""));
+    assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.4, 0.6));
+}
+
+#[test]
+fn an_equal_time_census_row_never_lowers_the_fill() {
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, ""));
+    h.message("/v5/private", &row("100", "1", "0.4", 2_000, ""));
+    h.requests.clear();
+    reconnect(&mut h);
+    answer_order_reads(&mut h, &listed("100", "1", "0.2", 2_000, ""));
+    assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.4, 0.6));
+}
