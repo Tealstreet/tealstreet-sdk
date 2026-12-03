@@ -125,6 +125,8 @@ struct Reconcile {
     /// Amended orders an amend census owes a listed price, tagged with the generation
     /// that owes them: a read only settles what was owed when it went out (TEAL-226).
     amended: Vec<(String, u64)>,
+    /// Clean reads since the burst's census that could not prove an amended price.
+    amend_unproven: u32,
 }
 /// The census a symbol's amend burst asks for 250 ms after its last ack, and the
 /// confirming one 2 s after it, for a replica that lagged past the first (TEAL-226).
@@ -136,6 +138,9 @@ struct AmendCensus {
 }
 const AMEND_CENSUS_MS: f64 = 250.;
 const AMEND_CONFIRM_MS: f64 = 2_000.;
+/// Clean reads that can't prove an amended price (the 20-row cut, foreign rows)
+/// before the amend is reported unconfirmed instead of read again.
+const AMEND_UNPROVEN_READS: u32 = 4;
 /// Reads with rows this engine cannot map before giving up on a symbol.
 const INCOMPLETE_READS: u32 = 3;
 const RESTING_ROWS_READ_MS: f64 = 60_000.;
@@ -2246,7 +2251,7 @@ impl PhemexPerpetuals {
             let whole = complete && !foreign && list_len < RESTING_LIST_MAX_ROWS;
             self.apply_amend_census(cx, &read, &amended_prices, whole);
         } else {
-            self.amend_census_outran(&read);
+            self.amend_census_outran(cx, &read);
         }
         let symbol = read.symbol.clone();
         if !complete {
@@ -2306,14 +2311,20 @@ impl PhemexPerpetuals {
             if let Some(entry) = self.account.reconcile.get_mut(&symbol)
                 && entry.generation == read.generation
             {
-                if entry.amended.is_empty() {
+                if !entry.amended.is_empty() {
+                    entry.amend_unproven += 1;
+                }
+                if entry.amended.is_empty() || entry.amend_unproven >= AMEND_UNPROVEN_READS {
+                    let owed = std::mem::take(&mut entry.amended);
                     self.account.reconcile.remove(&symbol);
+                    Self::amend_unconfirmed(cx, &symbol, owed.into_iter().map(|(id, _)| id));
                 } else {
-                    // A read that could not prove an amended order's price owes another.
+                    // A read that could not prove an amended order's price owes another,
+                    // on its own backoff: a clean read zeroes `failures`.
                     entry.generation += 1;
-                    entry.failures = entry.failures.saturating_add(1);
-                    let wait =
-                        cx.jittered(Backoff::new(1_000.0, 5, f64::INFINITY).delay(entry.failures));
+                    let wait = cx.jittered(
+                        Backoff::new(1_000.0, 5, f64::INFINITY).delay(entry.amend_unproven),
+                    );
                     entry.not_before = entry.not_before.max(cx.now + wait);
                     let generation = entry.generation;
                     for (_, owed) in &mut entry.amended {
@@ -2424,12 +2435,13 @@ impl PhemexPerpetuals {
             return false;
         };
         let symbol = symbol.clone();
-        if burst.census == Some(timer) {
+        let fresh = burst.census == Some(timer);
+        if fresh {
             burst.census = None;
         } else {
             burst.confirm = None;
         }
-        let ids = if burst.census.is_none() && burst.confirm.is_none() {
+        let mut ids = if burst.census.is_none() && burst.confirm.is_none() {
             self.account
                 .amend_census
                 .remove(&symbol)
@@ -2437,11 +2449,19 @@ impl PhemexPerpetuals {
         } else {
             burst.ids.clone()
         };
+        // A fill, cancel or close already ended it: no price is left to prove.
+        ids.retain(|id| Self::amend_open(cx, id));
+        if ids.is_empty() {
+            return true;
+        }
         let entry = self.account.reconcile.entry(symbol.clone()).or_default();
         if entry.abandoned {
             // Its open orders can't be read, so no census can settle these.
             Self::amend_unconfirmed(cx, &symbol, ids.into_iter());
             return true;
+        }
+        if fresh {
+            entry.amend_unproven = 0;
         }
         entry.generation += 1;
         let generation = entry.generation;
@@ -2456,10 +2476,11 @@ impl PhemexPerpetuals {
     }
     /// A census the stream outran settles nothing: its orders are asked again once,
     /// unless a newer read already owes them.
-    fn amend_census_outran(&mut self, read: &OrdersRead) {
+    fn amend_census_outran(&mut self, cx: &Cx<'_, Pending>, read: &OrdersRead) {
         let Some(entry) = self.account.reconcile.get_mut(&read.symbol) else {
             return;
         };
+        entry.amended.retain(|(id, _)| Self::amend_open(cx, id));
         let owed = entry
             .amended
             .iter()
@@ -2477,7 +2498,8 @@ impl PhemexPerpetuals {
     }
     /// A census that went out after the acks moves each amended open row to its
     /// listed price. An unlisted one stays: absence here proves nothing (TEAL-212).
-    /// A read that skipped rows still owes the ones it did not list.
+    /// A read that skipped rows still owes the ones it did not list, unless the order
+    /// has since ended.
     fn apply_amend_census(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -2497,11 +2519,18 @@ impl PhemexPerpetuals {
         if let Some(entry) = self.account.reconcile.get_mut(&read.symbol) {
             entry.amend_reasked = false;
             entry.amended.retain(|(id, owed)| {
-                *owed > read.generation
-                    || !read.amended.contains(id)
-                    || !whole && !listed.contains_key(id)
+                Self::amend_open(cx, id)
+                    && (*owed > read.generation
+                        || !read.amended.contains(id)
+                        || !whole && !listed.contains_key(id))
             });
         }
+    }
+    /// Whether an amended order is still open, so a census has a price to move.
+    fn amend_open(cx: &Cx<'_, Pending>, id: &str) -> bool {
+        cx.store
+            .order(id)
+            .is_some_and(|order| order.status == OrderStatus::Open)
     }
     /// Amended orders no census can read back: their shown price may be stale
     /// until a private frame reports them (TEAL-226).

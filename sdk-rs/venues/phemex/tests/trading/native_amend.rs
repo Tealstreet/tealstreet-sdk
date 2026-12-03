@@ -671,3 +671,152 @@ fn an_amend_on_an_unreadable_symbol_is_reported_unconfirmed() {
     );
     assert_eq!(e.store().order("old").unwrap().status, OrderStatus::Open);
 }
+
+/// Twenty other BTCUSDT rows: a list at the 20-row cut that never names `old`.
+fn cut_list() -> String {
+    rows(
+        (0..20)
+            .map(|n| {
+                json!({
+                    "orderID":format!("o{n}"),"clOrdID":format!("o{n}"),"symbol":"BTCUSDT",
+                    "side":"Buy","posSide":"Merged","orderType":"Limit","ordStatus":"New",
+                    "orderQtyRq":"0.1","cumQtyRq":"0","leavesQtyRq":"0.1","priceRp":"60000",
+                    "timeInForce":"GoodTillCancel","transactTimeNs":1_950_000_100_u64
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Fires timers in order until `until`, answering each open-order read with `body`.
+/// Returns when each read went out, and every action seen.
+fn drive(
+    e: &mut Engine<PhemexPerpetuals>,
+    seen: Vec<Action>,
+    mut now: f64,
+    body: &str,
+    until: f64,
+) -> (Vec<f64>, Vec<Action>) {
+    let mut timers: Vec<(safe_cex_engine::TimerId, f64)> = Vec::new();
+    let mut reads = Vec::new();
+    let mut all = Vec::new();
+    let mut queue = seen;
+    loop {
+        for action in &queue {
+            match action {
+                Action::SetTimer { timer, at_ms } => timers.push((*timer, *at_ms)),
+                Action::ClearTimer { timer } => timers.retain(|(t, _)| t != timer),
+                _ => {}
+            }
+        }
+        let sent = open_order_reads(&queue);
+        all.append(&mut queue);
+        if !sent.is_empty() {
+            for read in sent {
+                reads.push(now);
+                now += 1.;
+                queue.extend(reply(e, now, &read, 200, body));
+            }
+            continue;
+        }
+        let Some(next) = timers
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.1.total_cmp(&b.1.1))
+            .map(|(index, _)| index)
+        else {
+            break;
+        };
+        let (timer, at_ms) = timers.remove(next);
+        if at_ms > until {
+            break;
+        }
+        now = now.max(at_ms);
+        queue = at(e, now, Event::TimerFired { timer });
+    }
+    (reads, all)
+}
+
+fn amend_unconfirmed(actions: &[Action]) -> bool {
+    actions.iter().any(|a| {
+        matches!(a, Action::Notice(Notice::Event(event)) if event.message.contains("order old was amended"))
+    })
+}
+
+/// Review on #4042 at d2fea077: a symbol at the 20-row cut never lists the amended
+/// order, so no read can prove its price. It reads a bounded number of times on a
+/// growing backoff, then reports the amend unconfirmed instead of polling forever.
+#[test]
+fn an_amend_no_read_can_prove_is_read_a_bounded_number_of_times() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (reads, seen) = drive(&mut e, a, 1001., &cut_list(), 50_000.);
+    assert!(
+        (2..=5).contains(&reads.len()),
+        "the census and confirming census, then a bounded few: {reads:?}"
+    );
+    let gaps: Vec<f64> = reads.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert!(
+        gaps.last() > gaps.first(),
+        "the re-reads back off: {reads:?}"
+    );
+    assert!(amend_unconfirmed(&seen), "the unproven amend is reported");
+    let stored = e
+        .store()
+        .order("old")
+        .expect("an unlisted order stays in view");
+    assert_eq!(stored.status, OrderStatus::Open);
+    assert_eq!(stored.price, 69000.);
+}
+
+/// Review on #4042 at d2fea077: an amended order that filled on the replace has no
+/// price left to prove. The fill outran the census already out, so the symbol reads
+/// once more, as after any outrun read; the amend owes nothing, so that read is the last.
+#[test]
+fn an_amended_order_that_filled_during_its_census_is_read_no_more() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, confirm) = census_timers(&a, 1001.);
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    assert_eq!(read.len(), 1);
+    e.store_mut().remove_orders(&["old"]);
+    let mut seen = reply(&mut e, 1300., &read[0], 200, &cut_list());
+    seen.extend(at(&mut e, 3001., Event::TimerFired { timer: confirm }));
+    let (reads, seen) = drive(&mut e, seen, 3001., &cut_list(), 50_000.);
+    assert_eq!(
+        reads.len(),
+        1,
+        "only the outrun read's own re-read: {reads:?}"
+    );
+    assert!(!amend_unconfirmed(&seen));
+}
+
+/// An amended order a fill ended before its census runs no census at all, whether
+/// the fill removed it or left it closed.
+#[test]
+fn an_amended_order_that_ended_before_its_census_runs_none() {
+    let ends: [fn(&mut Engine<PhemexPerpetuals>); 2] = [
+        |e| e.store_mut().remove_orders(&["old"]),
+        |e| {
+            e.store_mut().update_order("old", |order| {
+                order.status = OrderStatus::Closed;
+                order.filled = order.amount;
+                order.remaining = 0.0;
+            });
+        },
+    ];
+    for end in ends {
+        let mut e = engine();
+        plain(&mut e);
+        let w = writes(&amend(&mut e, Some(67900.), None));
+        let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+        end(&mut e);
+        let (reads, seen) = drive(&mut e, a, 1001., &cut_list(), 50_000.);
+        assert!(reads.is_empty(), "no census is owed: {reads:?}");
+        assert!(!amend_unconfirmed(&seen));
+    }
+}
