@@ -3070,3 +3070,15 @@ venue family passes. Rule 17 gives ceil((18589192 + 10 KiB) / 1 KiB) KiB = 18599
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18589192 | 18588672 | 18599936 |
+
+## 2026-12-03 — #4082 raises the Bitget and combined caps at 05effdae
+
+After merging master `7c304680` (#4070 and #4078), #4082 head `05effdae` measures the Bitget
+family at 3031209 (`wasm family (bitget)` job 144535016870; bitgetusdc shares the module) and
+`replay combined consumers` at 18608536 (job 144535016787). Rule 17 gives
+ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitget | 3031209 | 3024896 | 3042304 |
+| combined | 18608536 | 18608128 | 18619392 |
