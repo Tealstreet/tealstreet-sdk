@@ -11195,7 +11195,7 @@
     {
       "venue": "cryptocom",
       "tape": "sdk-rs/harness/tapes/cryptocom-private.jsonl",
-      "tapeSha256": "4f8906f32518d5ef67894073bc93b78897dda4aa6a66cb5e9738b8e41e6894fd",
+      "tapeSha256": "62119668def8c4b62d86061205ad9ab8fdc37cfe184ccb18e22f8903139b170f",
       "diagnostics": [
         {
           "failures": [
@@ -11205,6 +11205,17 @@
           "category": "ts-unsupported",
           "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The cryptocom TypeScript reference emits the order id as the fill id and carries no execution identity.",
           "evidence": "sdk-rs/harness/tapes/cryptocom-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
+        },
+        {
+          "failures": [
+            "checkpoint 4 account.balance.upnl: ts=10 rust=12.5",
+            "checkpoint 5 account.balance.upnl: ts=10 rust=12.5",
+            "checkpoint 6 account.balance.upnl: ts=10 rust=12.5",
+            "checkpoint 7 account.balance.upnl: ts=10 rust=12.5"
+          ],
+          "category": "rust-better",
+          "rationale": "TEAL-226: the amend ack asks Rust for a census, which on Crypto.com is the full reconcile cycle (positions, balance, then order lists), as master's 10 s poll already runs. After it, Rust reports unrealized PnL from the positions it holds, 12.5 from the newer user.positions frame. The TypeScript reference keeps the startup balance figure, 10, until the user.balance frame, although its own position row already shows 12.5.",
+          "evidence": "sdk-rs/harness/tapes/cryptocom-private.jsonl streams the BTCUSD-PERP position at open_position_pnl 12.5 before the amend; both implementations show that position row at these checkpoints, and both converge on the user.balance frame (20) at the final checkpoint."
         }
       ]
     },
