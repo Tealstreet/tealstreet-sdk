@@ -11,5 +11,7 @@ than the order's last frame, which already proved its price. A census due while 
 still owes its orders, and a read that can't prove its price (foreign rows, the 20-row cut) reads again
 on a growing backoff, up to 4 such reads; after those, or on a symbol whose rows can't be read, the amend
 is reported unconfirmed. An order that has ended (gone, Closed or Canceled) owes no census; a pending
-cancel or update has not ended it, so a listed price it kept off the row is still owed. An amended order
+cancel or update has not ended it, so a listed price it kept off the row is still owed. A census that moves a row holds that row's
+version, so an older frame can't put its price back, and a resize or bracket edit, which
+inherits the row's price, waits while an accepted price is still owed its census. An amended order
 the census does not list stays in view (TEAL-226 model).

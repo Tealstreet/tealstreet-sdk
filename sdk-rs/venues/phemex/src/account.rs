@@ -239,6 +239,8 @@ pub struct State {
     reconcile_timer: Option<TimerId>,
     resting_timer: Option<TimerId>,
     amend_census: HashMap<String, AmendCensus>,
+    /// Each owed amend's accepted price, until a census or frame shows it on the row.
+    amend_accepted: HashMap<String, f64>,
     /// Re-reads while a replacement waits on its cancel: a read already in flight
     /// when the cancel landed shows the old order, and nothing else asks again.
     replace_refresh: Vec<TimerId>,
@@ -2402,6 +2404,7 @@ impl PhemexPerpetuals {
         cx: &mut Cx<'_, Pending>,
         symbol: &str,
         id: &str,
+        price: f64,
     ) {
         // Frame-fed: the source's frames move the row; nothing is read here.
         if self.credentials.is_none() || cx.frame_fed() {
@@ -2423,6 +2426,30 @@ impl PhemexPerpetuals {
         }
         burst.census = Some(cx.set_timer(AMEND_CENSUS_MS));
         burst.confirm = Some(cx.set_timer(AMEND_CONFIRM_MS));
+        let mut accepted = std::mem::take(&mut self.account.amend_accepted);
+        accepted.retain(|owed, _| self.amend_owed(owed));
+        accepted.insert(id.to_owned(), price);
+        self.account.amend_accepted = accepted;
+    }
+    /// Whether an amend's accepted price is still owed a census and not yet on the
+    /// row: an edit that inherits the row's price would send the old one back.
+    pub(crate) fn amend_price_unproven(&self, order: &Order) -> bool {
+        self.account
+            .amend_accepted
+            .get(&order.id)
+            .is_some_and(|accepted| *accepted != order.price)
+            && self.amend_owed(&order.id)
+    }
+    fn amend_owed(&self, id: &str) -> bool {
+        self.account
+            .amend_census
+            .values()
+            .any(|burst| burst.ids.iter().any(|owed| owed == id))
+            || self
+                .account
+                .reconcile
+                .values()
+                .any(|entry| entry.amended.iter().any(|(owed, _)| owed == id))
     }
     /// Owes the symbol a read for its amended orders; one already out reads again after it.
     fn amend_census_due(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
@@ -2454,12 +2481,23 @@ impl PhemexPerpetuals {
         if ids.is_empty() {
             return true;
         }
-        let entry = self.account.reconcile.entry(symbol.clone()).or_default();
-        if entry.abandoned {
-            // Its open orders can't be read, so no census can settle these.
+        if self
+            .account
+            .reconcile
+            .get(&symbol)
+            .is_some_and(|entry| entry.abandoned)
+        {
+            // Its open orders can't be read, so no census can settle these: the burst
+            // ends with this one report, and a later ack starts a new one.
+            if let Some(burst) = self.account.amend_census.remove(&symbol) {
+                for timer in [burst.census, burst.confirm].into_iter().flatten() {
+                    cx.clear_timer(timer);
+                }
+            }
             Self::amend_unconfirmed(cx, &symbol, ids.into_iter());
             return true;
         }
+        let entry = self.account.reconcile.entry(symbol.clone()).or_default();
         if fresh {
             entry.amend_unproven = 0;
         }
@@ -2522,12 +2560,21 @@ impl PhemexPerpetuals {
                     applied.insert(id.as_str());
                     continue;
                 }
+                let mut moved = false;
                 cx.store.update_order(id, |order| {
                     if order.status == OrderStatus::Open {
                         order.price = *price;
-                        applied.insert(id.as_str());
+                        moved = true;
                     }
                 });
+                // The moved row now holds this version, so an older frame fails the frame
+                // path's version check instead of putting its price back.
+                if moved {
+                    applied.insert(id.as_str());
+                    if *version > 0 {
+                        self.account.order_versions.insert(id.clone(), *version);
+                    }
+                }
             }
         }
         if let Some(entry) = self.account.reconcile.get_mut(&read.symbol) {

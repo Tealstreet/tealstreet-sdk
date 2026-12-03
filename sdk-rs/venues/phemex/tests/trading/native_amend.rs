@@ -982,3 +982,140 @@ fn a_census_listing_a_row_older_than_its_frame_keeps_the_frame_price() {
     }
     assert_open_at(&e, 67900.);
 }
+
+/// Review on #4042 at 7dea5d31: a census that moves the row holds the listed row's
+/// version, so a delayed frame from an earlier replace never puts its price back.
+#[test]
+fn a_frame_older_than_the_census_row_keeps_the_census_price() {
+    let (mut e, socket) = authenticated("Merged");
+    resting(&mut e, socket);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, _) = census_timers(&a, 1001.);
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    reply(&mut e, 1300., &read[0], 200, &listed("67900"));
+    assert_open_at(&e, 67900.);
+    let mut earlier = replace_rows("69000", "68500")[1].clone();
+    earlier["transactTimeNs"] = json!(1_920_000_000_u64);
+    let text = json!({
+        "type":"incremental","timestamp":1_920_000_000_u64,"orders_p":[earlier]
+    })
+    .to_string();
+    at(
+        &mut e,
+        1400.,
+        Event::WsMessage {
+            socket,
+            text: &text,
+        },
+    );
+    assert_open_at(&e, 67900.);
+}
+
+fn resize(e: &mut Engine<PhemexPerpetuals>, now: f64) -> Vec<Action> {
+    at(
+        e,
+        now,
+        Event::Command(Command::AmendOrder {
+            command: 2,
+            id: "old".into(),
+            price: None,
+            amount: Some(0.2),
+        }),
+    )
+}
+
+/// Review on #4042 at 7dea5d31: a resize re-places the order at its stored price, and
+/// until a census shows the accepted replace that is still the old one. It waits
+/// rather than silently reverse the price move; once the census lands it proceeds.
+#[test]
+fn a_resize_waits_for_the_census_of_an_accepted_price_move() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, _) = census_timers(&a, 1001.);
+    let early = resize(&mut e, 1100.);
+    assert!(writes(&early).is_empty(), "{early:?}");
+    assert!(
+        failure(&early).message.contains("still confirming"),
+        "{early:?}"
+    );
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    reply(&mut e, 1300., &read[0], 200, &listed("67900"));
+    let cancel = writes(&resize(&mut e, 1400.));
+    assert_eq!(cancel.len(), 1, "the proven price lifts the wait");
+    assert!(
+        cancel[0].url.contains("/g-orders/cancel?"),
+        "{}",
+        cancel[0].url
+    );
+    let a = reply(
+        &mut e,
+        1450.,
+        &cancel[0],
+        200,
+        r#"{"code":0,"data":{"orderID":"old","ordStatus":"Canceled"}}"#,
+    );
+    let place = writes(&a);
+    assert_eq!(place.len(), 1, "{a:?}");
+    assert_eq!(p(&place[0], "priceRp").as_deref(), Some("67900"));
+    assert_eq!(p(&place[0], "orderQtyRq").as_deref(), Some("0.2"));
+}
+
+/// Review on #4042 at 7dea5d31: on a symbol already abandoned, the census reports the
+/// amend once and ends its burst; the confirming census reports nothing more.
+#[test]
+fn an_amend_on_an_abandoned_symbol_is_reported_once() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, _) = census_timers(&a, 1001.);
+    let mut seen = at(&mut e, 1251., Event::TimerFired { timer: census });
+    let mut abandoned = false;
+    for round in 0..6 {
+        let (reads, _) = next_read(&mut e, seen);
+        let Some(read) = reads.first() else { break };
+        seen = reply(
+            &mut e,
+            1300. + f64::from(round) * 10_000.,
+            read,
+            200,
+            r#"{"code":0,"msg":"","data":{"rows":[{"orderID":7}]}}"#,
+        );
+        abandoned |= amend_unconfirmed(&seen);
+        if abandoned {
+            break;
+        }
+    }
+    assert!(abandoned, "the symbol is abandoned first");
+    let a = at(
+        &mut e,
+        100_000.,
+        Event::Command(Command::AmendOrder {
+            command: 2,
+            id: "old".into(),
+            price: Some(67800.),
+            amount: None,
+        }),
+    );
+    let a = reply(
+        &mut e,
+        100_050.,
+        &writes(&a)[0],
+        200,
+        &replaced("67800", "0.1").to_string(),
+    );
+    let (census, confirm) = census_timers(&a, 100_050.);
+    let first = at(&mut e, 100_300., Event::TimerFired { timer: census });
+    assert!(amend_unconfirmed(&first), "{first:?}");
+    assert!(
+        first
+            .iter()
+            .any(|a| matches!(a, Action::ClearTimer { timer } if *timer == confirm)),
+        "the reported burst ends: {first:?}"
+    );
+    let second = at(&mut e, 102_050., Event::TimerFired { timer: confirm });
+    assert!(!amend_unconfirmed(&second), "reported once: {second:?}");
+}
