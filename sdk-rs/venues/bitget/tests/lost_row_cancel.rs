@@ -208,3 +208,49 @@ fn a_named_cancel_of_a_dropped_row_goes_by_its_kept_copy() {
         "{body}"
     );
 }
+
+/// Codex review: an Unknown or refused cancel of a dropped whole-position stop
+/// (size 0) keeps its kept copy, so the user can still cancel it.
+#[test]
+fn an_unknown_or_refused_cancel_keeps_a_dropped_whole_position_stop() {
+    for (status, reply) in [
+        (503, "unavailable"),
+        (400, r#"{"code":"40034","msg":"Parameter verification exception"}"#),
+    ] {
+        let mut h = Harness::classic();
+        h.private_message(PLAN);
+        h.engine.store_mut().set_orders(vec![]);
+        h.requests.clear();
+        cancel(&mut h, 8, "target");
+        let request = h.take("/cancel-plan-order");
+        h.reply(request.id, status, reply);
+        assert!(
+            !h.requests.iter().any(|r| r.url.contains("cancel-plan-order")),
+            "{status}: never resent"
+        );
+        assert!(
+            h.engine.store().lost_order("target").is_some(),
+            "{status}: the copy stays"
+        );
+    }
+}
+
+/// Codex review: a page engine's later source snapshot that no longer carries a
+/// dropped plan's routing metadata cannot route its cancel, so it is refused
+/// unsent rather than guessed onto a plan type or endpoint.
+#[test]
+fn a_dropped_plan_without_its_routing_metadata_is_refused_unsent() {
+    let mut source = Harness::classic();
+    source.private_message(PLAN);
+    let listed = source.engine.snapshot_frame(source.now).to_vec();
+    let mut fresh = Harness::classic();
+    let without = fresh.engine.snapshot_frame(fresh.now).to_vec();
+    let mut page = page(Some(&listed));
+    assert!(page.engine.store().order("target").is_some());
+    page.engine.apply_frame(page.now, &without, true).unwrap();
+    page.collect();
+    assert!(page.engine.store().lost_order("target").is_some());
+    cancel(&mut page, 8, "target");
+    assert!(page.requests.is_empty(), "{:?}", page.requests);
+    assert_eq!(failure(&page).outcome, Some(Outcome::NotSent));
+}
