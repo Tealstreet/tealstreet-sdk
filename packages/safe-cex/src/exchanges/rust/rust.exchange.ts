@@ -1,4 +1,3 @@
-import { algoActionLabel } from '../../utils/algoActionLabel';
 import type {
   AccountAuthResult,
   AlgoStopAllResult,
@@ -64,6 +63,7 @@ import type { LighterAccountTier } from '../lighter/lighter.account-tier';
 import type { ChaseEnd } from './algoControlWatch';
 import type { AsterDEXPublicSetup } from './asterdexSignerSetup';
 import type { PageCandleLease } from './pageCandleSources';
+import type { RustPublicFeedPort } from './publicFeed';
 import type { FailedPrivateReadKind } from './startupDiagnostics';
 
 import { DEFAULT_COMMAND_TIMEOUT_MS, EngineHost, ExchangeError, nativeTransport } from '@tealstreet/safe-cex-wasm/host';
@@ -90,6 +90,7 @@ import { assertEngineAccountRouting, createEngineTransport, withSecondaryReadKey
 import { withRequestsLog } from '../../transport/requestsLog';
 import { tunnelProxyFallbackReport } from '../../transport/tunnelProxyFallbackTelemetry';
 import { LogSeverity, OrderSide, OrderType, PositionSide } from '../../types';
+import { algoActionLabel } from '../../utils/algoActionLabel';
 import { diagnosticConsole } from '../../utils/diagnosticRedaction';
 import { nativePositionSize } from '../../utils/nativePositionSize';
 import { multiply } from '../../utils/safe-math';
@@ -162,7 +163,6 @@ import {
   IN_PROCESS_PUBLIC_FEED_TIMEOUT_MS,
   inProcessPortPair,
   RustPublicFeedClient,
-  type RustPublicFeedPort,
   rustPublicFeedIdentity,
   serveInProcessPublicData,
 } from './publicFeed';
@@ -391,7 +391,8 @@ const isFreshPositionsRead = (body: unknown): body is FreshPositionsRead => {
     )
   );
 };
-const NUKE_ORDERS_MAY_REMAIN = 'Not all orders were confirmed cancelled, including triggers and TP/SL. Check your open orders.';
+const NUKE_ORDERS_MAY_REMAIN =
+  'Not all orders were confirmed cancelled, including triggers and TP/SL. Check your open orders.';
 const NUKE_UNSEEN_ORDERS =
   'Cancellation doesn’t cover every newly placed order on this exchange. Check your open orders.';
 /** The one rule for when a nuke warns that unseen orders may rest. */
@@ -1383,10 +1384,7 @@ export class RustEngineExchange extends BaseExchange {
       await this.ensureSigningHost();
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
-      this.log(
-        `${this.name} isn’t ready for order changes yet: ${reason}`,
-        LogSeverity.Warning,
-      );
+      this.log(`${this.name} isn’t ready for order changes yet: ${reason}`, LogSeverity.Warning);
       return false;
     }
     const host = this.host;
@@ -1669,7 +1667,9 @@ export class RustEngineExchange extends BaseExchange {
       return;
     }
     if (this.queuedAlgoOps.length >= MAX_QUEUED_ALGO_OPS) {
-      refuse(`${algoActionLabel(op)} wasn’t possible on ${this.name}: too many requests are waiting. Try again shortly.`);
+      refuse(
+        `${algoActionLabel(op)} wasn’t possible on ${this.name}: too many requests are waiting. Try again shortly.`,
+      );
       return;
     }
     this.queuedAlgoOps.push({ op, rust, refuse, owner: captureTwapOwner(this.twapOwnerProvider) });
@@ -1681,7 +1681,8 @@ export class RustEngineExchange extends BaseExchange {
     const queued = this.queuedAlgoOps.splice(0);
     for (const { op, rust, refuse, owner } of queued) {
       try {
-        if (!this.algoOwnerCurrent(owner)) refuse(`${algoActionLabel(op)} stopped because the account connection changed`);
+        if (!this.algoOwnerCurrent(owner))
+          refuse(`${algoActionLabel(op)} stopped because the account connection changed`);
         else if (this.algoRoute === 'rust' && this.host?.checkAlgosForExecution()) rust();
         else if (this.algoRoute === 'unsupported') refuse(this.noAlgosMessage(op));
         else refuse(`${algoActionLabel(op)} wasn’t possible because ${this.name} couldn’t load`);
@@ -1698,7 +1699,10 @@ export class RustEngineExchange extends BaseExchange {
       if (!this.host.checkAlgosForExecution()) throw new Error(`Automated orders on ${this.name} aren’t running`);
       this.host.algoOp(op, data);
     } catch (error) {
-      this.emitter.emit('error', `${algoActionLabel(op)} didn’t finish: ${error instanceof Error ? error.message : String(error)}`);
+      this.emitter.emit(
+        'error',
+        `${algoActionLabel(op)} didn’t finish: ${error instanceof Error ? error.message : String(error)}`,
+      );
     }
   };
 
@@ -1864,7 +1868,11 @@ export class RustEngineExchange extends BaseExchange {
           }),
       this.signerSetup,
       (message, source) => {
-        this.emitAndLogError(message, undefined, source ? { sentryTags: { http_preparation_source: source } } : undefined);
+        this.emitAndLogError(
+          message,
+          undefined,
+          source ? { sentryTags: { http_preparation_source: source } } : undefined,
+        );
       },
       (notice) => {
         // Sentry and the log only: the account keeps working, degraded, so no toast.
@@ -2217,13 +2225,11 @@ export class RustEngineExchange extends BaseExchange {
   private pageWriterUnavailable = (method: string): ExchangeError => {
     let reason: string;
     if (this.isDelegatedMirror) {
-      reason =
-        'this account makes changes through its server connection.';
+      reason = 'this account makes changes through its server connection.';
     } else if (this.pageWriteSupported === false) {
-      reason =
-        'this exchange doesn’t support making this change from the current connection.';
+      reason = 'this exchange doesn’t support making this change from the current connection.';
     } else if (this.pageWriteSupported === true) {
-      reason = "the account couldn’t get ready to make changes.";
+      reason = 'the account couldn’t get ready to make changes.';
     } else {
       reason = "this page could not load or verify the venue's frame-fed manual-write support.";
     }

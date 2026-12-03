@@ -517,9 +517,7 @@ describe('frame-fed main-thread mirror', () => {
       await vi.advanceTimersByTimeAsync(120_000);
       expect(bridged).toHaveLength(2);
       // The user was told couldn’t confirm that, so the late confirmation says what is known.
-      expect(errors).toEqual([
-        'The chase has stopped. Check your open orders and positions for fills.',
-      ]);
+      expect(errors).toEqual(['The chase has stopped. Check your open orders and positions for fills.']);
     } finally {
       vi.useRealTimers();
     }
@@ -1015,7 +1013,9 @@ describe('frame-fed main-thread mirror', () => {
     ])('refuses incomplete or malformed worker proof %j', async (proof, reason) => {
       const read = vi.fn().mockResolvedValue(proof);
       const { mirror } = await proofWorker(read);
-      await expect(mirror.nukePositions()).rejects.toThrow(`Nuke couldn’t confirm all positions were closed: ${reason}`);
+      await expect(mirror.nukePositions()).rejects.toThrow(
+        `Nuke couldn’t confirm all positions were closed: ${reason}`,
+      );
       expect(read).toHaveBeenCalledOnce();
     });
   });
