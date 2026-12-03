@@ -36,6 +36,8 @@ const POSITION_FRAME_GUARD_MS: f64 = 1_000.0;
 /// How long the per-tick position read outlives the last open position, so a
 /// lagging read that wrongly showed flat is repaired before the safety reconcile.
 const POSITION_READ_TAIL_MS: f64 = 30_000.0;
+/// A wallet read sent this soon after a positions read counts as read alongside it.
+const CONCURRENT_READ_MS: f64 = 1_000.0;
 /// How soon `readPositions` tries again after a read a stream frame overrode.
 const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
 /// Consecutive Hyro reads the private stream may overtake before one is admitted.
@@ -258,8 +260,6 @@ pub struct Wallet {
     maintenance_margin: Option<f64>,
     used_from_coins: Option<f64>,
     available_from_coins: Option<f64>,
-    /// The wallet's own perpetual PnL, so `total` never mixes it with a later read.
-    perp_upnl: Option<f64>,
 }
 
 struct HyroSnapshot {
@@ -1129,21 +1129,15 @@ impl Wallet {
             maintenance_margin: finite(float_of(&account.total_maintenance_margin)),
             used_from_coins: used,
             available_from_coins: available,
-            perp_upnl: finite(float_of(&account.total_perp_upl)),
         }
-    }
-
-    /// HyroTrader and Spot keep `total` against the engine's own PnL.
-    fn without_perp_upnl(mut self) -> Self {
-        self.perp_upnl = None;
-        self
     }
 
     /// The account balance against `upnl`, the open positions' unrealized
     /// PnL. Demo accounts can leave the aggregate margin fields blank; the
     /// coin rows stand in for them.
-    /// `moved` is what marks have moved the open positions since this wallet arrived.
-    fn balance(&self, upnl: f64, moved: f64) -> Balance {
+    /// `base` is the open positions' PnL as this wallet saw it, so `total` never
+    /// subtracts a later figure; `moved` is what marks have moved them since.
+    fn balance(&self, upnl: f64, base: Option<f64>, moved: f64) -> Balance {
         let used_top = (self.initial_margin.is_some() || self.maintenance_margin.is_some())
             .then(|| self.maintenance_margin.unwrap_or(0.0) + self.initial_margin.unwrap_or(0.0));
         // The unified margin balance carries unrealized PnL one for one, so the
@@ -1155,7 +1149,7 @@ impl Wallet {
         Balance {
             total: subtract(
                 self.equity.or(self.wallet_balance).unwrap_or(0.0),
-                self.perp_upnl.unwrap_or(upnl),
+                base.unwrap_or(upnl),
             ),
             upnl,
             used: used_top.or(self.used_from_coins).unwrap_or(0.0),
@@ -2096,6 +2090,7 @@ impl BybitLinear {
                 epoch: self.account.wallet_epoch,
             }),
         );
+        self.wallet_read_sent_at = cx.now;
     }
 
     /// TS repairs Demo's dropped order frames for reduce-only limits by asking for
@@ -2563,8 +2558,8 @@ impl BybitLinear {
                         self.account.wallet_in_flight = false;
                         self.account.wallet_epoch = self.account.wallet_epoch.wrapping_add(1);
                     }
-                    self.account.wallet = Some(self.own_wallet(Wallet::from_wire(account)));
-                    self.mark_wallet(cx);
+                    self.account.wallet = Some(Wallet::from_wire(account));
+                    self.mark_wallet(cx, None);
                     // A push may list only changed coins; merge, keeping explicit zeros.
                     let mut coins = self.account.coins.take().unwrap_or_default();
                     for coin in coin_balances(account) {
@@ -2846,9 +2841,9 @@ impl BybitLinear {
         }
         cx.store.set_hedged(self.any_hedged());
         self.account.position_version += 1;
-        // A wallet with its own PnL keeps its total; otherwise only the PnL follows.
+        // A wallet with its own PnL base keeps its total; otherwise only the PnL follows.
         if let Some(wallet) = self.wallet
-            && wallet.perp_upnl.is_some()
+            && self.wallet_values.is_some()
         {
             self.publish_balance(cx, wallet);
         } else if cx.store.loaded().balance {
@@ -2857,14 +2852,6 @@ impl BybitLinear {
                 ..cx.store.balance().clone()
             };
             cx.store.set_balance(balance);
-        }
-    }
-
-    fn own_wallet(&self, wallet: Wallet) -> Wallet {
-        if self.variant.is_hyro() || self.variant.is_spot() {
-            wallet.without_perp_upnl()
-        } else {
-            wallet
         }
     }
 
@@ -2880,18 +2867,32 @@ impl BybitLinear {
         }
     }
 
-    /// A wallet just arrived: remember each open position's mark it was read at.
-    fn mark_wallet(&mut self, cx: &mut Cx<'_, Pending>) {
+    /// A wallet just arrived, from a REST read sent at `sent_at` (a push: `None`).
+    fn mark_wallet(&mut self, cx: &mut Cx<'_, Pending>, sent_at: Option<f64>) {
         self.wallet_arrived_at = cx.now;
+        self.wallet_sent_at = sent_at.unwrap_or(f64::INFINITY);
+        self.capture_wallet_base(cx.store);
+    }
+
+    /// Each open position's mark and PnL as the current wallet saw them. Without
+    /// loaded positions there is no base yet: `total` keeps `equity − PnL`.
+    fn capture_wallet_base(&mut self, store: &Store) {
         self.wallet_marks.clear();
-        if self.variant.is_hyro() {
+        self.wallet_values = None;
+        if self.variant.is_hyro() || !store.loaded().positions {
             return;
         }
-        for position in cx.store.positions() {
-            if let Some(mark) = latest_mark(cx.store, position, &self.valued_at) {
+        let mut values = HashMap::new();
+        for position in store.positions() {
+            if let Some(mark) = latest_mark(store, position, &self.valued_at) {
                 self.wallet_marks.insert(position.id.clone(), mark);
             }
+            values.insert(
+                position.id.clone(),
+                position_upnl(store, position, &self.valued_at),
+            );
         }
+        self.wallet_values = Some(values);
     }
 
     /// What marks have moved the open linear positions since the wallet arrived.
@@ -2916,8 +2917,12 @@ impl BybitLinear {
 
     fn publish_balance(&self, cx: &mut Cx<'_, Pending>, wallet: Wallet) {
         let upnl = open_upnl(cx.store, &self.valued_at);
+        let base = self
+            .wallet_values
+            .as_ref()
+            .map(|values| values.values().sum());
         let moved = self.wallet_moved(cx.store);
-        cx.store.set_balance(wallet.balance(upnl, moved));
+        cx.store.set_balance(wallet.balance(upnl, base, moved));
     }
 
     /// A mark move on an open position revalues the balance between wallet reads.
@@ -3435,13 +3440,14 @@ impl BybitLinear {
                             .or(self.balance_info.take());
                         if self.variant.is_hyro() {
                             if let Some(snapshot) = &mut self.account.snapshot {
-                                snapshot.wallet = Some(wallet.without_perp_upnl());
+                                snapshot.wallet = Some(wallet);
                                 snapshot.coins = coins;
                             }
                             self.finish_hyro_snapshot(cx);
                         } else {
-                            self.account.wallet = Some(self.own_wallet(wallet));
-                            self.mark_wallet(cx);
+                            self.account.wallet = Some(wallet);
+                            let sent_at = self.wallet_read_sent_at;
+                            self.mark_wallet(cx, Some(sent_at));
                             self.account.coins = Some(coins);
                             self.commit_balance(cx);
                         }
@@ -3828,14 +3834,9 @@ impl BybitLinear {
                 position.contracts = 0.0;
             }
         });
-        // A wallet that landed while this read was out was read alongside it: its
-        // free figure saw these rows' marks, so they are its base.
-        let concurrent = self.wallet_arrived_at >= join.issued_at;
+        // A read's rows were valued when it was sent: a ticker seen since is newer.
         for row in best {
-            self.value_at(&row.position.id, row.mark, cx.now);
-            if concurrent && let Some(mark) = row.mark.filter(|_| !self.variant.is_hyro()) {
-                self.wallet_marks.insert(row.position.id.clone(), mark);
-            }
+            self.value_at(&row.position.id, row.mark, join.issued_at);
             cx.store.upsert_position(row.position);
         }
         if self.category_enabled(Category::Option) {
@@ -3848,6 +3849,13 @@ impl BybitLinear {
             .all(|c| self.positions_loaded.contains(c))
         {
             cx.store.set_positions(cx.store.positions().to_vec());
+        }
+        // A REST wallet read sent with this read and landing while it was out saw
+        // these rows: they are its base. A push is newer than both and keeps its own.
+        if self.wallet_arrived_at >= join.issued_at
+            && self.wallet_sent_at <= join.issued_at + CONCURRENT_READ_MS
+        {
+            self.capture_wallet_base(cx.store);
         }
         self.commit_balance(cx);
         let key = category_code(self.category);
@@ -4046,7 +4054,10 @@ mod tests {
         )
         .unwrap();
         let wallet = Wallet::from_wire(&account);
-        let (read, moved) = (wallet.balance(10.0, 0.0), wallet.balance(30.0, 20.0));
+        let (read, moved) = (
+            wallet.balance(10.0, Some(10.0), 0.0),
+            wallet.balance(30.0, Some(10.0), 20.0),
+        );
         assert_eq!((moved.free, moved.used), (read.free, read.used));
         assert_eq!((read.free, moved.upnl), (905.0, 30.0));
     }

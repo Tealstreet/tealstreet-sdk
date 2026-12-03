@@ -364,6 +364,12 @@ pub struct BybitLinear {
     wallet_marks: HashMap<String, f64>,
     /// When the current wallet arrived, to tell a positions read sent alongside it.
     wallet_arrived_at: f64,
+    /// When the current wallet's REST read was sent (infinite for a push).
+    wallet_sent_at: f64,
+    /// When the in-flight wallet read was sent.
+    wallet_read_sent_at: f64,
+    /// Each open position's PnL as the current wallet saw it; `None` before positions load.
+    wallet_values: Option<HashMap<String, f64>>,
     orders_loaded: HashSet<Category>,
     positions_loaded: HashSet<Category>,
     variant: Variant,
@@ -632,6 +638,9 @@ impl BybitLinear {
             valued_at: HashMap::new(),
             wallet_marks: HashMap::new(),
             wallet_arrived_at: f64::NEG_INFINITY,
+            wallet_sent_at: f64::INFINITY,
+            wallet_read_sent_at: f64::NEG_INFINITY,
+            wallet_values: None,
             orders_loaded: HashSet::new(),
             positions_loaded: HashSet::new(),
             variant: options.variant,

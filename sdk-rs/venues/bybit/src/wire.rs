@@ -1095,9 +1095,6 @@ pub struct WalletAccount<'a> {
     pub total_initial_margin: Opt<'a>,
     #[serde(borrow, default)]
     pub total_maintenance_margin: Opt<'a>,
-    /// Perpetual and futures unrealized PnL in USD, as of this same wallet.
-    #[serde(rename = "totalPerpUPL", borrow, default)]
-    pub total_perp_upl: Opt<'a>,
     #[serde(borrow, default, deserialize_with = "null_is_empty")]
     pub coin: Vec<WalletCoin<'a>>,
 }

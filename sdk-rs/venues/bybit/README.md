@@ -99,15 +99,21 @@ mark moves. While a position is open (and for 30 s after), positions and the wal
 are re-read over REST every 5 s tick; flat accounts keep the 60 s safety reconcile.
 
 - PnL: a linear position's unrealized PnL moves from the mark its row was valued
-  at to a ticker mark observed strictly after that row. Inverse, option and
-  HyroTrader rows keep the venue's figure.
-- `total` is the wallet's equity less its own `totalPerpUPL`, so no later read moves
-  it. Wallets without that field (classic), HyroTrader and Spot keep `equity − PnL`.
+  at to a ticker mark observed strictly after that row (a REST row dates from when
+  its read was sent). Inverse, option and HyroTrader rows keep the venue's figure.
+- Base: when a wallet arrives (and once positions have loaded), each open row's
+  PnL and mark are captured as that wallet saw them. A positions read sent with a
+  REST wallet read and landing after it recaptures them; a push is newer than any
+  read in flight and keeps its own.
+- `total` is equity less the captured PnL of the same rows `upnl` covers, so
+  `total + upnl` is the wallet's equity when it arrives and no later read moves
+  `total`. Before positions load, and on HyroTrader, it stays `equity − PnL`.
 - Unified `free` moves by what marks moved the open linear positions since the
-  wallet arrived (the latest mark less the one known then, times current size). A
-  positions read that was out when the wallet landed supplies those base marks.
-  Fills are not mark moves: their realized PnL arrives with their wallet push.
-  Classic and coin-only `free` and `used` wait for the next wallet.
+  capture (latest mark less captured mark, times current size). Fills are not
+  mark moves: their realized PnL arrives with their wallet push. If that push
+  beats the fill's position frame, `total` keeps the closed row's PnL until the
+  next wallet read (at most one 5 s tick). Classic and coin-only `free` and
+  `used` wait for the next wallet.
 - A wallet push drops any wallet read still in flight, so an older read never
   overwrites it.
 
