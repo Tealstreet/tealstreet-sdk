@@ -547,6 +547,45 @@ fn a_duplicated_success_echo_keeps_the_dropped_tree() {
     );
 }
 
+/// A failure row with no order identity could be the entry's own answer.
+#[test]
+fn an_unattributed_failure_row_keeps_the_dropped_tree() {
+    dropped_tree_kept_on(
+        r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[{"errorCode":10001,"errorMsg":"Network error"}]}}"#,
+    );
+}
+
+/// An entry both echoed and failed is never reported Applied: it and every leg riding its
+/// cancel end Unknown, not Rejected, while the kept tree stays.
+#[test]
+fn a_contradicted_success_echo_reports_the_tree_unknown() {
+    use safe_cex_engine::write_plan::ElementResult;
+    let mut h = dropped();
+    h.command(Command::CancelOrders {
+        command: 7,
+        ids: TREE.map(String::from).to_vec(),
+    });
+    let request = h.take_cancel();
+    h.reply(
+        request.id,
+        r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[{"orderId":"one","errorCode":20007,"errorMsg":"Order not found"}]}}"#,
+    );
+    let error = h.failure(7);
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    let elements = error.elements.as_ref().expect("per-order outcomes");
+    assert_eq!(elements.len(), TREE.len(), "{elements:?}");
+    for element in elements.iter() {
+        assert!(
+            matches!(&element.result, ElementResult::Unknown { error } if error.outcome == Some(Outcome::Unknown)),
+            "{element:?}"
+        );
+    }
+    for id in TREE {
+        assert!(h.engine.store().lost_order(id).is_some(), "{id} kept");
+    }
+    assert_eq!(h.cancels(), 0, "never resent");
+}
+
 /// A kept entry whose attached legs are still listed: asking for all three sends one
 /// cancel, in either order, and its acceptance ends every row and copy.
 #[test]

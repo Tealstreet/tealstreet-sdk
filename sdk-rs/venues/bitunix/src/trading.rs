@@ -2809,6 +2809,8 @@ impl BitunixFutures {
         let all = clean && !sweep;
         // A target's answer is evidence only from a well-formed reply that answers it exactly
         // once; a contradictory or malformed reply proves nothing, so its kept copies stay.
+        // A failure row without an order identity could be any target's answer.
+        let attributed = failures.iter().all(|f| !f.order_id.is_empty());
         let sole_answer = |raw: &str| {
             let echoed = succeeded.iter().any(|id| id.as_str() == raw);
             let mut failed = failures.iter().filter(|f| f.order_id == raw);
@@ -2817,7 +2819,7 @@ impl BitunixFutures {
                 (false, Some(f)) => Err(f.error_code),
                 _ => return None,
             };
-            (!malformed && failed.next().is_none()).then_some(answer)
+            (!malformed && attributed && failed.next().is_none()).then_some(answer)
         };
         let accepted = |raw: &str| all || matches!(sole_answer(raw), Some(Ok(())));
         // Absent at Bitunix: the target's sole answer is `20007`.
@@ -2867,7 +2869,13 @@ impl BitunixFutures {
             .get_mut(&request.command)
             .and_then(|live| live.job.cancel_report.as_mut())
         {
-            for id in canceled.iter().chain(&canceled_covered) {
+            // Only trustworthy evidence reports Applied; an untrusted echo stays Unknown below.
+            let applied = ids
+                .iter()
+                .zip(&raw_ids)
+                .filter(|(id, raw)| canceled.contains(id) && accepted(raw))
+                .map(|(id, _)| id);
+            for id in applied.chain(&canceled_covered) {
                 report.record(
                     id,
                     ElementResult::Applied {
@@ -2887,7 +2895,7 @@ impl BitunixFutures {
                 message: f.error_msg.as_ref(),
             }
         }
-        let accepted: Vec<_> = if sweep {
+        let echoed_raw: Vec<_> = if sweep {
             echoed.iter().map(String::as_str).collect()
         } else {
             ids.iter()
@@ -2896,7 +2904,7 @@ impl BitunixFutures {
                 .map(|(_, raw)| raw.as_str())
                 .collect()
         };
-        let mut items: Vec<_> = accepted
+        let mut items: Vec<_> = echoed_raw
             .iter()
             .map(|id| BatchItem::Accepted(id))
             .chain(failures.iter().map(|f| BatchItem::Native(native(f))))
@@ -2945,10 +2953,13 @@ impl BitunixFutures {
             .and_then(|live| live.job.cancel_report.as_mut())
         {
             for (id, raw) in &reported {
-                if canceled.contains(id) || canceled_covered.contains(id) {
+                if (canceled.contains(id) && accepted(raw)) || canceled_covered.contains(id) {
                     continue;
                 }
-                let error = if let Some(failure) = failures.iter().find(|f| f.order_id == *raw) {
+                // An echo this reply cannot vouch for leaves the cancel Unknown, never Rejected.
+                let error = if succeeded.iter().any(|echo| echo.as_str() == *raw) {
+                    error::malformed("Unconfirmed Bitunix cancellation echo", true)
+                } else if let Some(failure) = failures.iter().find(|f| f.order_id == *raw) {
                     let native = native(failure);
                     classify::error(
                         codes::BITUNIX.verdict(&native, Intent::Cancel),
