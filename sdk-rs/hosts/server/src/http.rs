@@ -465,24 +465,25 @@ async fn live_activity_position(
     ) {
         None => crate::live_position::LivePosition::Unavailable,
         Some(account) => {
-            let symbol = request.symbol;
-            let read = account
-                .handle
-                .read(move |store| crate::live_position::read(store, &symbol));
+            let registry = proof.registry.clone();
+            let handle = account.handle.clone();
+            let read = handle.read(move |store| {
+                let LivePositionRequest {
+                    user_id,
+                    exchange,
+                    account_name,
+                    symbol,
+                } = request;
+                crate::live_position::read_resolved(
+                    &registry,
+                    &account,
+                    (&user_id, &exchange, &account_name),
+                    store,
+                    &symbol,
+                )
+            });
             match tokio::time::timeout(LIVE_POSITION_READ, read).await {
-                // The label may have moved or the account left DELEGATED during the read.
-                Ok(Some(answer))
-                    if proof
-                        .registry
-                        .delegated_by_label(
-                            &request.user_id,
-                            &request.exchange,
-                            &request.account_name,
-                        )
-                        .is_some_and(|again| Arc::ptr_eq(&again, &account)) =>
-                {
-                    answer
-                }
+                Ok(Some(answer)) => answer,
                 _ => crate::live_position::LivePosition::Unavailable,
             }
         }

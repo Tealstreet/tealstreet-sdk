@@ -105,6 +105,17 @@ pub fn summarise(positions: &[Position], symbol: &str) -> LivePosition {
     }
 }
 
+/// The position `account` holds on `symbol`, when `label` still names it.
+pub(crate) fn read_resolved(
+    _registry: &crate::accounts::Registry,
+    _account: &std::sync::Arc<crate::accounts::Account>,
+    _label: (&str, &str, &str),
+    store: &Store,
+    symbol: &str,
+) -> LivePosition {
+    read(store, symbol)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,12 +160,13 @@ mod tests {
         );
     }
 
+    /// The lead's ruling on #4046 after Codex at f57440dc: a loaded store is no proof
+    /// that every venue row was kept, so no position is never answered as flat.
     #[test]
-    fn no_leg_or_zero_contracts_is_flat() {
-        assert_eq!(summarise(&[], "BTCUSDT"), LivePosition::Flat);
+    fn no_leg_or_zero_contracts_is_unavailable_never_flat() {
+        assert_eq!(summarise(&[], "BTCUSDT"), LivePosition::Unavailable);
         let rows = [leg("BTCUSDT", PositionSide::Long, 0.0, 100.0, 0.0)];
-        assert_eq!(summarise(&rows, "BTCUSDT"), LivePosition::Flat);
-        assert_eq!(LivePosition::Flat.to_json(), json!({"status": "flat"}));
+        assert_eq!(summarise(&rows, "BTCUSDT"), LivePosition::Unavailable);
     }
 
     #[test]
@@ -190,9 +202,12 @@ mod tests {
             summarise(&[unreadable], "BTCUSDT"),
             LivePosition::Unavailable
         );
-        let closed = leg("BTCUSDT", PositionSide::Long, 0.0, 100.0, 0.0);
+        let open = leg("BTCUSDT", PositionSide::Long, 1.0, 100.0, 0.0);
         let other = leg("ETHUSDT", PositionSide::Long, f64::NAN, 1.0, 0.0);
-        assert_eq!(summarise(&[closed, other], "BTCUSDT"), LivePosition::Flat);
+        assert!(matches!(
+            summarise(&[open, other], "BTCUSDT"),
+            LivePosition::Open { .. }
+        ));
     }
 
     #[test]

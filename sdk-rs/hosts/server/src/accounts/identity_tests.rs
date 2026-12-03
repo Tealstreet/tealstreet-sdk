@@ -999,6 +999,90 @@ async fn a_live_activity_label_shared_across_modes_names_no_account() {
         .await;
 }
 
+/// Codex on #4046 at f57440dc: the label is resolved in the same engine turn as the
+/// store read, so a label that moved to another account while the read queued, and
+/// back again before a later check, never answers with this account's position.
+#[tokio::test]
+async fn a_live_activity_read_answers_only_while_its_label_names_the_account() {
+    use safe_cex_engine::model::{Limits, Market, MinMax, Position, PositionSide, Precision};
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let registry = tests::registry();
+            let delegated = InitPayload {
+                account_name: "phone".into(),
+                signing_mode: Some("delegated".into()),
+                ..init()
+            };
+            let a = account(&registry, "u", &delegated);
+            let mut store = safe_cex_engine::Store::default();
+            store.set_markets(vec![Market {
+                id: "BTCUSDT".into(),
+                symbol: "BTCUSDT".into(),
+                pretty_symbol: None,
+                base: "BTC".into(),
+                quote: "USDT".into(),
+                active: true,
+                precision: Precision {
+                    amount: 0.001,
+                    price: 0.01,
+                },
+                limits: Limits {
+                    amount: MinMax {
+                        min: 0.001,
+                        max: 1000.,
+                    },
+                    leverage: MinMax { min: 1., max: 100. },
+                    price: None,
+                },
+                contract_size: Some(1.),
+                is_expiring: None,
+                is_inverse: None,
+                is_spot: None,
+                is_perpetual: None,
+                is_read_only: None,
+                taker_fee: None,
+                maker_fee: None,
+            }]);
+            store.set_positions(vec![Position {
+                id: "BTCUSDT-long".into(),
+                symbol: "BTCUSDT".into(),
+                side: PositionSide::Long,
+                entry_price: 100.0,
+                notional: 100.0,
+                leverage: 1.0,
+                margin_type: None,
+                position_mode: None,
+                unrealized_pnl: 0.0,
+                realized_pnl: None,
+                contracts: 1.0,
+                liquidation_price: 0.0,
+                margin_size: None,
+                last_update: None,
+            }]);
+            let label = ("u", "bybit", "phone");
+            let read = |registry: &Registry| {
+                crate::live_position::read_resolved(registry, &a, label, &store, "BTCUSDT")
+            };
+            assert!(matches!(
+                read(&registry),
+                crate::live_position::LivePosition::Open { .. }
+            ));
+            let cosigned = InitPayload {
+                key: "synthetic-key-B".into(),
+                signing_mode: None,
+                ..delegated.clone()
+            };
+            let b = account(&registry, "u", &cosigned);
+            assert_eq!(
+                read(&registry),
+                crate::live_position::LivePosition::Unavailable
+            );
+            registry.dispose(&b, Disposal::PageDisposed);
+            registry.dispose(&a, Disposal::PageDisposed);
+        })
+        .await;
+}
+
 #[tokio::test]
 async fn parked_holder_prevents_implicit_settings_changes_and_renamed_resume_keeps_identity() {
     tokio::task::LocalSet::new()
