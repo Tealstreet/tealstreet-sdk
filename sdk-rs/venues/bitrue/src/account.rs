@@ -2026,7 +2026,9 @@ impl Bitrue {
                         "Bitrue account did not report leverage metadata for this symbol",
                     );
                     // A rejected row cannot prove its position flat; keep the stored copy.
-                    let complete = data.positions.rejected() == 0 && data.uncatalogued.is_empty();
+                    // An admitted stale snapshot updates rows but never proves absence.
+                    let complete =
+                        current && data.positions.rejected() == 0 && data.uncatalogued.is_empty();
                     let positions = data
                         .positions
                         .commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
@@ -2282,6 +2284,8 @@ impl Bitrue {
                 self.restart_private(cx);
             }
             Request::Snapshot { .. } => {
+                // A failed census cannot keep proving absence.
+                cx.store.invalidate_positions();
                 let error = private_diagnostic("Bitrue account read failed", code);
                 self.report_leverage_error(cx, error.clone());
                 self.finish_leverage(cx, None, &error);

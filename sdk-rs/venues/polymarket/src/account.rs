@@ -57,6 +57,8 @@ pub struct PositionSnapshot {
     holdings: Vec<PredictionHolding>,
     ids: HashSet<String>,
     invalid: bool,
+    /// An owned holding on an unlisted market: the census cannot prove absence.
+    unlisted: bool,
 }
 #[derive(Default)]
 pub(crate) struct Account {
@@ -509,6 +511,7 @@ impl Polymarket {
                 holdings: vec![],
                 ids: HashSet::new(),
                 invalid: false,
+                unlisted: false,
             }),
         );
     }
@@ -672,15 +675,18 @@ impl Polymarket {
                         snapshot.invalid = true;
                         cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED,
                             "Polymarket owned holding has unavailable market metadata; preserving previous positions");
-                    } else if self.account.unlisted.insert(row.asset.into()) {
-                        cx.notice(
-                            Level::Warn,
-                            code::ROW_SKIPPED,
-                            format!(
-                                "Polymarket holding {} has no loaded market; not shown",
-                                row.asset
-                            ),
-                        );
+                    } else {
+                        snapshot.unlisted = true;
+                        if self.account.unlisted.insert(row.asset.into()) {
+                            cx.notice(
+                                Level::Warn,
+                                code::ROW_SKIPPED,
+                                format!(
+                                    "Polymarket holding {} has no loaded market; not shown",
+                                    row.asset
+                                ),
+                            );
+                        }
                     }
                     return;
                 };
@@ -997,7 +1003,7 @@ impl Polymarket {
                     if snapshot.rows.rejected() == 0 {
                         self.account.skip_logged.clear();
                     }
-                    let complete = current && snapshot.rows.rejected() == 0;
+                    let complete = current && snapshot.rows.rejected() == 0 && !snapshot.unlisted;
                     let rows = snapshot
                         .rows
                         .commit(cx.store.positions().iter().cloned(), |p| p.id.clone());

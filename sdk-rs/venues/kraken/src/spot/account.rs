@@ -354,6 +354,8 @@ impl KrakenSpot {
             })
             .collect();
         cx.store.set_positions(vec![]);
+        // Reached only for a private spot account, which holds no positions.
+        cx.store.reconcile_positions(true);
         cx.store.set_settings(settings);
         cx.store.set_hedged(false);
     }

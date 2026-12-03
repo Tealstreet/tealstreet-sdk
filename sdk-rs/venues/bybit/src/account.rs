@@ -1781,7 +1781,9 @@ impl BybitLinear {
                 .filter(|position| position.contracts != 0.0 || position.notional != 0.0)
                 .collect(),
         );
-        cx.store.reconcile_positions(snapshot.unlisted.is_empty());
+        // An overtaken snapshot may still publish rows, but never proves absence.
+        cx.store
+            .reconcile_positions(snapshot.unlisted.is_empty() && !moved);
         cx.store.set_hedged(false);
         self.account.wallet = snapshot.wallet;
         self.account.coins = Some(snapshot.coins);
@@ -2047,6 +2049,8 @@ impl BybitLinear {
         }
         if self.variant.is_spot() {
             cx.store.set_positions(Vec::new());
+            // A spot account holds no derivative positions: its empty table is complete.
+            cx.store.reconcile_positions(true);
             return;
         }
         if self.account.positions.is_some() {
@@ -3160,7 +3164,9 @@ impl BybitLinear {
                     return;
                 }
                 if !self.trades_row(&row.category, &row.symbol) {
-                    let flat = present(&row.size).is_some_and(|s| s.parse() == Ok(0.0));
+                    // A supplied nonzero or unreadable value beside zero size is not flat.
+                    let flat = present(&row.size).is_some_and(|s| s.parse() == Ok(0.0))
+                        && present(&row.position_value).is_none_or(|v| v.parse() == Ok(0.0));
                     if !flat && cx.store.market(&row.symbol).is_none() {
                         unlisted.push(row.symbol.to_string());
                     }

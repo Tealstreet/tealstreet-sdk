@@ -2120,7 +2120,12 @@ impl Grvt {
         }
         if self.account.authenticated
             && serde_json::from_str::<PositionTopic<'_>>(text).is_ok_and(|event| {
-                event.stream == "v1.position" && event.result.is_none() && event.first.is_none()
+                // Only an acknowledgement PrivateMessage would accept skips the fence.
+                let acknowledgement = event.first.is_some_and(|raw| {
+                    serde_json::from_str::<Vec<Text<'_>>>(raw.get())
+                        .is_ok_and(|seq| !seq.is_empty())
+                });
+                event.stream == "v1.position" && event.result.is_none() && !acknowledgement
             })
         {
             cx.store.invalidate_positions();

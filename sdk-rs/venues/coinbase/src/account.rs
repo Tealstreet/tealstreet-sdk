@@ -1136,7 +1136,9 @@ impl Coinbase {
         }
         if !self.account.inflight[2] {
             if kind == ProductKind::Spot {
-                cx.store.set_positions(vec![])
+                cx.store.set_positions(vec![]);
+                // A spot portfolio holds no derivative positions: its empty table is complete.
+                cx.store.reconcile_positions(true);
             } else {
                 self.account.inflight[2] = true;
                 self.account_read(
@@ -1930,7 +1932,9 @@ impl Coinbase {
                         builder.rejected() == 0,
                         builder.rows().iter().map(|p| p.symbol.as_str()),
                     );
-                    let complete = builder.rejected() == 0;
+                    // An account change while the read was out may postdate its rows.
+                    let complete =
+                        builder.rejected() == 0 && read_revision == self.account.revision;
                     let mut rows =
                         builder.commit(cx.store.positions().iter().cloned(), |p| p.symbol.clone());
                     rows.extend(flat);
@@ -2109,7 +2113,11 @@ impl Coinbase {
             }
             Request::Balance => self.account.inflight[0] = false,
             Request::SpotBalance => self.account.inflight[1] = false,
-            Request::Positions { .. } => self.account.inflight[2] = false,
+            Request::Positions { .. } => {
+                // A failed read cannot keep proving absence.
+                cx.store.invalidate_positions();
+                self.account.inflight[2] = false;
+            }
             Request::Orders(_) => self.account.inflight[3] = false,
             Request::OrderDetails { id, socket } => self.fail_details(cx, &id, socket),
             Request::KeyPermissions { .. } => {

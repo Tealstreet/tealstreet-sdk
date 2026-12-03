@@ -446,9 +446,18 @@ fn spot_and_a_public_engine_send_nothing() {
     assert!(!h.has_request(POSITIONS));
 }
 
+/// A closed row: zero size and zero native value (`sized` keeps its value).
+fn closed(symbol: &str) -> String {
+    sized(symbol, "0").replace(r#""positionValue":"51000""#, r#""positionValue":"0""#)
+}
+
 fn foreign_row(size: &str) -> String {
-    sized("BTC-27JUN25-100000-C", size)
-        .replace("\"positionIdx\"", "\"category\":\"option\",\"positionIdx\"")
+    let row = if size == "0" {
+        closed("BTC-27JUN25-100000-C")
+    } else {
+        sized("BTC-27JUN25-100000-C", size)
+    };
+    row.replace("\"positionIdx\"", "\"category\":\"option\",\"positionIdx\"")
 }
 
 #[test]
@@ -473,6 +482,21 @@ fn an_owned_row_this_product_cannot_hold_is_named_and_a_flat_one_is_not() {
             Some(&Ok(FLAT_ANSWER.to_owned())),
             "{variant:?}"
         );
+
+        // Zero size beside a nonzero native value is unproven exposure, not flat.
+        let valued = sized("BTC-27JUN25-100000-C", "0")
+            .replace("\"positionIdx\"", "\"category\":\"option\",\"positionIdx\"");
+        let (mut h, _) = ready(variant);
+        read(&mut h, 72);
+        answer_all(&mut h, POSITIONS, &valued);
+        assert_eq!(
+            h.result(72),
+            Some(&Ok(
+                r#"{"skipped":["BTC-27JUN25-100000-C"],"open":[]}"#.to_owned()
+            )),
+            "{variant:?}"
+        );
+        assert!(!h.engine.store().positions_complete());
     }
 }
 
@@ -485,7 +509,12 @@ fn hyro_names_an_owned_row_outside_its_usdt_catalogue_only_on_the_snapshot() {
         let (mut h, _) = ready(Variant::Hyrotrader);
         read(&mut h, 72);
         answer_all(&mut h, "/v5/order/realtime", EMPTY);
-        answer_all(&mut h, POSITIONS, &sized("BTCUSDC", size));
+        let row = if size == "0" {
+            closed("BTCUSDC")
+        } else {
+            sized("BTCUSDC", size)
+        };
+        answer_all(&mut h, POSITIONS, &row);
         assert_eq!(h.result(72), None, "the wallet leg is out");
         answer_all(&mut h, "/v5/account/wallet-balance", WALLET);
         assert_eq!(h.result(72), Some(&Ok(body.to_owned())), "size {size}");

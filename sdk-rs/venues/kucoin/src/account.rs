@@ -905,6 +905,10 @@ impl Kucoin {
             if let Read::Margin(symbol) | Read::Leverage(symbol) = &request.read {
                 self.account.metadata.remove(symbol);
             }
+            // A failed read cannot keep proving absence.
+            if matches!(request.read, Read::Positions) {
+                cx.store.invalidate_positions();
+            }
             self.account_finished(cx);
             return;
         }

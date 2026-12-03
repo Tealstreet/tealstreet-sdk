@@ -673,7 +673,8 @@ impl Cryptocom {
                 self.account.position_skips.forget(row.instrument_name);
                 if cx.store.market(row.instrument_name).is_some() {
                     rows.push(row.position(cx.now));
-                } else if num::parse(row.quantity) != 0.0 {
+                } else if num::parse(row.quantity) != 0.0 || num::parse(row.cost) != 0.0 {
+                    // Native cost beside a zero quantity is still unproven exposure.
                     if self.malformed_markets.contains(row.instrument_name) {
                         request.invalid = true;
                         cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED, "Crypto.com owned position market unavailable; preserving previous snapshot");

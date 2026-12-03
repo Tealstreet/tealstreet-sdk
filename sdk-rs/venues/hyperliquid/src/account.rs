@@ -796,6 +796,10 @@ impl Hyperliquid {
             && (self.spot || !self.core_discovery_incomplete || self.options.public_data_only)
         {
             cx.store.set_positions(Vec::new());
+            // A private spot account holds no perp positions: its empty table is complete.
+            cx.store.reconcile_positions(
+                self.spot && self.user().is_some() && !self.options.public_data_only,
+            );
         }
         if self.options.public_data_only {
             cx.store.set_balance(Balance::default());

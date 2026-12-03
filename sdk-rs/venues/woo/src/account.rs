@@ -1389,8 +1389,12 @@ impl Woo {
                     }
                 }
                 cx.store.set_positions(rows);
+                // A retained optimistic fill is not a venue-confirmed population.
                 cx.store.reconcile_positions(
-                    !skipped.anonymous() && skipped.ids().is_empty() && current,
+                    !skipped.anonymous()
+                        && skipped.ids().is_empty()
+                        && current
+                        && retry_symbols.is_empty(),
                 );
                 self.account_balance_pnl(cx);
                 self.account_metadata(cx);
@@ -1667,7 +1671,11 @@ impl Woo {
         let error = error.into();
         match req {
             Request::Info { .. } => self.account.info_pending = false,
-            Request::Positions { .. } => self.account.positions_pending = false,
+            Request::Positions { .. } => {
+                // A failed read cannot keep proving absence.
+                cx.store.invalidate_positions();
+                self.account.positions_pending = false;
+            }
             Request::Orders { generation, .. } => {
                 if self
                     .account

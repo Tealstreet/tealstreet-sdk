@@ -556,6 +556,8 @@ impl KucoinSpot {
         cx.store.set_settings(settings);
         cx.store.set_hedged(false);
         cx.store.set_positions(vec![]);
+        // A private spot account holds no positions: its empty table is complete.
+        cx.store.reconcile_positions(self.credentials.is_some());
     }
     fn balance(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.balance_loading || self.credentials.is_none() {

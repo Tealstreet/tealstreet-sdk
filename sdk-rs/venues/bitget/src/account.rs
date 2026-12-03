@@ -2415,15 +2415,26 @@ impl BitgetFutures {
     }
 
     pub(crate) fn private_message(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
+        // Only the channel identifies a position message: an unreadable unrelated
+        // argument field must not skip the population fence below.
+        #[derive(Deserialize)]
+        struct Channel<'a> {
+            #[serde(default, borrow)]
+            channel: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, borrow)]
+            topic: Option<std::borrow::Cow<'a, str>>,
+        }
         #[derive(Deserialize)]
         struct Topic<'a> {
             #[serde(borrow)]
-            arg: Argument<'a>,
+            arg: Channel<'a>,
         }
         let position_message = self.account.authenticated
             && serde_json::from_str::<Topic<'_>>(text).is_ok_and(|message| {
-                matches!(message.arg.topic.as_ref(), "position" | "positions")
-                    || matches!(message.arg.channel.as_ref(), "position" | "positions")
+                [message.arg.topic, message.arg.channel]
+                    .iter()
+                    .flatten()
+                    .any(|name| matches!(name.as_ref(), "position" | "positions"))
             });
         if position_message {
             cx.store.invalidate_positions();

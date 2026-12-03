@@ -536,6 +536,8 @@ impl BinanceFutures {
     fn fetch_positions(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.is_spot() {
             cx.store.set_positions(Vec::new());
+            // A spot account holds no derivative positions: its empty table is complete.
+            cx.store.reconcile_positions(true);
             return;
         }
         if self.account.positions.is_some() {

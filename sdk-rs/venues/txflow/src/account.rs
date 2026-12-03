@@ -1375,6 +1375,10 @@ impl TxFlow {
         if generation != self.account.generation {
             return;
         }
+        // A failed state read cannot keep proving absence.
+        if key == "state" {
+            cx.store.invalidate_positions();
+        }
         self.account.inflight.remove(key);
         cx.notice(Level::Warn, code::REQUEST_FAILED, error);
     }
