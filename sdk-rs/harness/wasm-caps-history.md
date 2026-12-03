@@ -3021,14 +3021,16 @@ combined keeps its cap. Rule 17 gives ceil((3045393 + 10 KiB) / 1 KiB) KiB = 305
 | --- | ---: | ---: | ---: |
 | woo | 3045393 | 3045376 | 3056640 |
 
-## 2026-12-03 — #4073 restores the master combined cap at `e3a99c86`
+## 2026-12-03 — #4073 restores the master combined cap at `242fd0f1`
 
 Merged PRs each fit the previous headroom but together exceed it. Master Rust SDK runs fail
-`combined consumers` from `82c320e8` (18565686) and `df48f8ce` (18570866) through
-`e3a99c86` (job 144358567971, 18571234). Without the combined package, the WASM caps and
-beta wasm release runs cannot download `replay-combined-package`. Every venue family passes
-at `e3a99c86`. Rule 17 gives ceil((18571234 + 10 KiB) / 1 KiB) KiB = 18581504.
+`combined consumers` from `82c320e8` (18565686) through `e3a99c86` (job 144358567971,
+18571234). Without the combined package, the WASM caps and beta wasm release runs cannot
+download `replay-combined-package`. #4054 then merged with its own cap (18573312). At #4073
+head `87b90574` (master `242fd0f1` plus this PR), `combined consumers` measures 18577572
+(job 144383728629), and every venue family passes. Rule 17 gives
+ceil((18577572 + 10 KiB) / 1 KiB) KiB = 18588672.
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined | 18571234 | 18562048 | 18581504 |
+| combined | 18577572 | 18573312 | 18588672 |
