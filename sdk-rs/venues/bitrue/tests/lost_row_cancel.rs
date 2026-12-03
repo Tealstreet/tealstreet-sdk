@@ -201,3 +201,259 @@ fn a_page_engine_without_its_sources_orders_says_they_are_still_loading() {
     cancel(&mut page, 10, ID);
     page.take(Method::Post, "/fapi/v2/cancel");
 }
+
+const LEG: &str = "456";
+
+/// Opens the private stream; its socket feeds order frames.
+fn stream(h: &mut Harness) -> safe_cex_engine::SocketId {
+    let listen = h.take(Method::Post, "/user_stream/api/v1/listenKey");
+    h.reply(listen, r#"{"code":"0","data":{"listenKey":"replay-key"}}"#);
+    h.sockets
+        .iter()
+        .find(|(_, url)| url.contains("fapiws.bitrue.com"))
+        .unwrap()
+        .0
+}
+
+/// The limit's private NEW frame at `price`.
+fn new_frame(h: &mut Harness, socket: safe_cex_engine::SocketId, price: u32) {
+    let text = format!(
+        r#"{{"e":"ORDER_TRADE_UPDATE","o":{{"s":"E_BTCUSDT","i":{ID},"S":"BUY","o":"LIMIT","x":"NEW","X":"NEW","q":"0.01","z":"0","p":"{price}"}}}}"#
+    );
+    h.handle(
+        h.now,
+        Event::WsMessage {
+            socket,
+            text: &text,
+        },
+    );
+    h.collect();
+}
+
+/// The listed limit and its attached stop loss leg, as native `childOrders` map them.
+fn tree() -> Harness {
+    let mut h = listed(false);
+    let mut leg = h.e.store().order(ID).unwrap().clone();
+    leg.id = LEG.into();
+    leg.parent_id = Some(ID.into());
+    leg.kind = OrderType::StopLoss;
+    leg.side = OrderSide::Sell;
+    leg.reduce_only = true;
+    leg.price = 1800.0;
+    leg.filled = 0.0;
+    leg.remaining = leg.amount;
+    leg.client_order_id = None;
+    let entry = h.e.store().order(ID).unwrap().clone();
+    h.e.store_mut().set_orders(vec![entry, leg]);
+    h.requests.retain(|r| r.url.contains("listenKey"));
+    h
+}
+
+fn status(h: &Harness, id: &str) -> Option<OrderStatus> {
+    h.e.store().order(id).map(|o| o.status)
+}
+
+/// The limit's NEW frame restores its dropped row while the cancel is in flight. A
+/// later frame still applies while the order rests; the accepted cancel ends the row.
+#[test]
+fn an_accepted_cancel_ends_a_row_a_frame_restored_before_the_reply() {
+    let mut h = listed(false);
+    let socket = stream(&mut h);
+    h.e.store_mut().set_orders(vec![]);
+    assert!(h.e.store().lost_order(ID).is_some());
+    cancel(&mut h, 7, ID);
+    let request = h.take(Method::Post, "/fapi/v2/cancel");
+    new_frame(&mut h, socket, 2000);
+    assert_eq!(status(&h, ID), Some(OrderStatus::Open));
+    new_frame(&mut h, socket, 1990);
+    assert_eq!(
+        h.e.store().order(ID).unwrap().price,
+        1990.0,
+        "a live order's frame applies"
+    );
+    h.reply(request, ACCEPTED);
+    assert_eq!(done(&h, 7), Some("[]"));
+    assert_eq!(status(&h, ID), Some(OrderStatus::Canceled));
+    assert!(h.e.store().lost_order(ID).is_none());
+}
+
+/// Control: a listed row the same frames refresh ends the same way.
+#[test]
+fn an_accepted_cancel_ends_a_listed_row_a_frame_refreshed_before_the_reply() {
+    let mut h = listed(false);
+    let socket = stream(&mut h);
+    cancel(&mut h, 7, ID);
+    let request = h.take(Method::Post, "/fapi/v2/cancel");
+    new_frame(&mut h, socket, 1990);
+    h.reply(request, ACCEPTED);
+    assert_eq!(done(&h, 7), Some("[]"));
+    assert_eq!(status(&h, ID), Some(OrderStatus::Canceled));
+}
+
+/// Control: an Unknown cancel keeps a restored row Open, and its later frames apply.
+#[test]
+fn an_unknown_cancel_keeps_a_restored_row_open_and_live() {
+    let mut h = listed(false);
+    let socket = stream(&mut h);
+    h.e.store_mut().set_orders(vec![]);
+    cancel(&mut h, 7, ID);
+    let request = h.take(Method::Post, "/fapi/v2/cancel");
+    new_frame(&mut h, socket, 2000);
+    h.handle(
+        h.now,
+        Event::HttpFailed {
+            request: request.id,
+            error: "connection reset",
+        },
+    );
+    h.collect();
+    assert_eq!(failure(&h, 7).outcome, Some(Outcome::Unknown));
+    assert_eq!(status(&h, ID), Some(OrderStatus::Open));
+    new_frame(&mut h, socket, 1990);
+    assert_eq!(h.e.store().order(ID).unwrap().price, 1990.0);
+    h.elapse();
+    assert_eq!(h.writes(), 0, "never resent: {:?}", h.requests);
+}
+
+/// A snapshot dropped the entry and its attached stop: Bitrue's parent cancel ends both,
+/// so the accepted cancel of the kept entry ends the kept leg too.
+#[test]
+fn an_accepted_cancel_of_a_kept_entry_ends_its_kept_attached_leg() {
+    let mut h = tree();
+    h.e.store_mut().set_orders(vec![]);
+    assert!(h.e.store().lost_order(LEG).is_some());
+    cancel(&mut h, 7, ID);
+    let request = h.take(Method::Post, "/fapi/v2/cancel");
+    assert_eq!(body(&request)["orderId"], ID);
+    assert_eq!(body(&request)["conditionOrder"], false);
+    assert_eq!(h.writes(), 0, "one native cancel: {:?}", h.requests);
+    h.reply(request, ACCEPTED);
+    assert_eq!(done(&h, 7), Some("[]"));
+    assert!(h.e.store().lost_order(ID).is_none());
+    assert!(h.e.store().lost_order(LEG).is_none());
+}
+
+/// Control: a listed entry's accepted cancel ends its listed leg.
+#[test]
+fn an_accepted_cancel_of_a_listed_entry_ends_its_listed_leg() {
+    let mut h = tree();
+    cancel(&mut h, 7, ID);
+    let request = h.take(Method::Post, "/fapi/v2/cancel");
+    h.reply(request, ACCEPTED);
+    assert_eq!(done(&h, 7), Some("[]"));
+    assert_eq!(status(&h, ID), Some(OrderStatus::Canceled));
+    assert_eq!(status(&h, LEG), Some(OrderStatus::Canceled));
+}
+
+/// Control: a kept entry's accepted cancel ends its listed leg.
+#[test]
+fn an_accepted_cancel_of_a_kept_entry_ends_its_listed_leg() {
+    let mut h = tree();
+    let leg = h.e.store().order(LEG).unwrap().clone();
+    h.e.store_mut().set_orders(vec![leg]);
+    assert!(h.e.store().lost_order(ID).is_some());
+    cancel(&mut h, 7, ID);
+    let request = h.take(Method::Post, "/fapi/v2/cancel");
+    h.reply(request, ACCEPTED);
+    assert_eq!(done(&h, 7), Some("[]"));
+    assert!(h.e.store().lost_order(ID).is_none());
+    assert_eq!(status(&h, LEG), Some(OrderStatus::Canceled));
+}
+
+/// Control: an Unknown cancel of a kept entry keeps it and its kept leg.
+#[test]
+fn an_unknown_cancel_of_a_kept_entry_keeps_its_kept_leg() {
+    let mut h = tree();
+    h.e.store_mut().set_orders(vec![]);
+    cancel(&mut h, 7, ID);
+    let request = h.take(Method::Post, "/fapi/v2/cancel");
+    h.handle(
+        h.now,
+        Event::HttpFailed {
+            request: request.id,
+            error: "connection reset",
+        },
+    );
+    h.collect();
+    assert_eq!(failure(&h, 7).outcome, Some(Outcome::Unknown));
+    assert!(h.e.store().lost_order(ID).is_some());
+    assert!(h.e.store().lost_order(LEG).is_some());
+}
+
+/// An unrelated kept order is not widened into the cancel: only proven legs end.
+#[test]
+fn an_accepted_cancel_keeps_an_unrelated_kept_order() {
+    let mut h = tree();
+    let mut other = h.e.store().order(LEG).unwrap().clone();
+    other.id = "789".into();
+    other.parent_id = Some("999".into());
+    let mut rows = h.e.store().orders().to_vec();
+    rows.push(other);
+    h.e.store_mut().set_orders(rows);
+    h.e.store_mut().set_orders(vec![]);
+    cancel(&mut h, 7, ID);
+    let request = h.take(Method::Post, "/fapi/v2/cancel");
+    h.reply(request, ACCEPTED);
+    assert!(h.e.store().lost_order(LEG).is_none());
+    assert!(h.e.store().lost_order("789").is_some());
+}
+
+fn cancel_both(h: &mut Harness, ids: [&str; 2]) {
+    h.command(Command::CancelOrders {
+        command: 7,
+        ids: ids.map(str::to_owned).to_vec(),
+    });
+}
+
+/// Both dropped, entry first: the entry's accepted cancel ends the leg too, so the leg
+/// is retired unsent rather than answered `-2013` and reported Unknown.
+#[test]
+fn a_kept_leg_its_kept_entrys_accepted_cancel_ended_is_not_sent() {
+    let mut h = tree();
+    h.e.store_mut().set_orders(vec![]);
+    cancel_both(&mut h, [ID, LEG]);
+    let request = h.take(Method::Post, "/fapi/v2/cancel");
+    assert_eq!(body(&request)["orderId"], ID);
+    h.reply(request, ACCEPTED);
+    h.elapse();
+    assert_eq!(
+        h.writes(),
+        0,
+        "the leg is not cancelled again: {:?}",
+        h.requests
+    );
+    assert!(done(&h, 7).is_some(), "{:?}", h.notices);
+    assert!(h.e.store().lost_order(ID).is_none());
+    assert!(h.e.store().lost_order(LEG).is_none());
+}
+
+/// Control: both listed, entry first, the leg is retired by its Canceled row.
+#[test]
+fn a_listed_leg_its_listed_entrys_accepted_cancel_ended_is_not_sent() {
+    let mut h = tree();
+    cancel_both(&mut h, [ID, LEG]);
+    let request = h.take(Method::Post, "/fapi/v2/cancel");
+    h.reply(request, ACCEPTED);
+    h.elapse();
+    assert_eq!(h.writes(), 0, "{:?}", h.requests);
+    assert!(done(&h, 7).is_some(), "{:?}", h.notices);
+    assert_eq!(status(&h, LEG), Some(OrderStatus::Canceled));
+}
+
+/// Both dropped, leg first: each is its own native cancel, both accepted.
+#[test]
+fn a_kept_leg_cancelled_before_its_kept_entry_is_sent_then_the_entry() {
+    let mut h = tree();
+    h.e.store_mut().set_orders(vec![]);
+    cancel_both(&mut h, [LEG, ID]);
+    let request = h.take(Method::Post, "/fapi/v2/cancel");
+    assert_eq!(body(&request)["orderId"], LEG);
+    assert_eq!(body(&request)["conditionOrder"], true);
+    h.reply(request, r#"{"code":"0","data":{"orderId":456}}"#);
+    let request = h.take(Method::Post, "/fapi/v2/cancel");
+    assert_eq!(body(&request)["orderId"], ID);
+    h.reply(request, ACCEPTED);
+    assert!(done(&h, 7).is_some(), "{:?}", h.notices);
+    assert!(h.e.store().lost_order(ID).is_none());
+    assert!(h.e.store().lost_order(LEG).is_none());
+}

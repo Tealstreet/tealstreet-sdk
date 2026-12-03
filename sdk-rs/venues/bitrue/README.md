@@ -120,9 +120,12 @@ and 44 empty), so the band was not measured live; the tests use synthetic replie
 A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or a
 page engine's later source snapshot) is cancelled from that kept copy, on its own
 contract and by its own route: `conditionOrder` follows the copy's type (AGT-394,
-TEAL-289). An accepted cancel ends the copy. Bitrue proves no "already gone" answer:
+TEAL-289). An accepted cancel ends every row and kept copy that native cancel covers:
+the order itself, even when a frame restored its row before the reply, and each
+listed or kept leg whose `parent_id` (native `childOrders`) names it. A Closed row
+stays Closed, and no other row is touched. Bitrue proves no "already gone" answer:
 `-2013` and every other unlisted code stay Unknown, exactly as for a listed row, so
-the copy is kept and never resent. In a mixed batch the known ids, copies included,
+the rows and copies are kept and never resent. In a mixed batch the known ids, copies included,
 are still cancelled; an id with no row, kept copy or acknowledged placement is
 refused NotSent and never guessed onto a contract: "Open orders are still loading"
 while the store's orders are unloaded, otherwise "isn’t among your open orders".
