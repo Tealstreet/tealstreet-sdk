@@ -64,6 +64,7 @@ pub enum Request {
         dex: String,
         revision: u64,
         settings_revision: u64,
+        position_rejection: u64,
         read: u32,
     },
     Orders {
@@ -280,6 +281,7 @@ pub struct Account {
     /// The read epoch of each dex's last clean order census, "" the main one.
     pub clean_dexes: HashMap<String, u64>,
     position_clean_dexes: HashSet<String>,
+    position_rejection: u64,
     seen_fills: HashSet<u64>,
     fill_queue: VecDeque<u64>,
     spot_filled: HashMap<String, (String, f64)>,
@@ -1117,6 +1119,7 @@ impl Hyperliquid {
                 dex: dex.into(),
                 revision,
                 settings_revision: self.account.settings_revision,
+                position_rejection: self.account.position_rejection,
                 read,
             },
             false,
@@ -1620,6 +1623,7 @@ impl Hyperliquid {
                 dex,
                 revision,
                 settings_revision,
+                position_rejection,
                 read,
             } => {
                 self.account.inflight.remove(&format!("state:{dex}"));
@@ -1627,9 +1631,10 @@ impl Hyperliquid {
                 if let Ok(state) = serde_json::from_str::<Clearinghouse>(raw) {
                     let changed =
                         self.account.state_revision.get(&dex).copied().unwrap_or(0) != revision;
-                    if !changed
-                        || (state.server_time.or(state.time).is_some()
-                            && self.account.state_time.contains_key(&dex))
+                    if position_rejection == self.account.position_rejection
+                        && (!changed
+                            || (state.server_time.or(state.time).is_some()
+                                && self.account.state_time.contains_key(&dex)))
                     {
                         applied = self.apply_state(
                             cx,
@@ -2969,11 +2974,26 @@ impl Hyperliquid {
             extra: None,
         })
     }
+    fn reject_position_frame(&mut self, cx: &mut Cx<'_, Pending>) {
+        cx.store.invalidate_positions();
+        self.account.position_clean_dexes.clear();
+        self.account.position_rejection += 1;
+    }
     pub(crate) fn account_frame(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
         if self.user().is_none() {
             return;
         }
         let Ok(frame) = serde_json::from_str::<Envelope>(text) else {
+            #[derive(serde::Deserialize)]
+            struct Kind<'a> {
+                channel: &'a str,
+            }
+            if !self.spot
+                && serde_json::from_str::<Kind<'_>>(text)
+                    .is_ok_and(|frame| frame.channel == "clearinghouseState")
+            {
+                self.reject_position_frame(cx);
+            }
             return;
         };
         let raw = frame.data.get();
@@ -2994,9 +3014,21 @@ impl Hyperliquid {
                     && let Some(mut state) = env.clearinghouse_state
                 {
                     state.time = env.server_time.or(env.time).or(state.time);
-                    self.apply_state(cx, &env.dex, &state, false, true, None);
+                    if matches!(
+                        self.apply_state(cx, &env.dex, &state, false, true, None),
+                        StateApplied::Unusable(_)
+                    ) {
+                        self.reject_position_frame(cx);
+                    }
                 } else if let Ok(state) = serde_json::from_str::<Clearinghouse>(raw) {
-                    self.apply_state(cx, "", &state, false, false, None);
+                    if matches!(
+                        self.apply_state(cx, "", &state, false, false, None),
+                        StateApplied::Unusable(_)
+                    ) {
+                        self.reject_position_frame(cx);
+                    }
+                } else {
+                    self.reject_position_frame(cx);
                 }
             }
             "spotState" | "spotClearinghouseState" => {

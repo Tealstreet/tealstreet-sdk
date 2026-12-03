@@ -1708,6 +1708,16 @@ impl Account {
             return;
         }
         let Ok(event) = serde_json::from_str::<UserEvent<'_>>(text) else {
+            #[derive(serde::Deserialize)]
+            struct Kind<'a> {
+                e: &'a str,
+            }
+            if serde_json::from_str::<Kind<'_>>(text).is_ok_and(|event| event.e == "ACCOUNT_UPDATE")
+            {
+                cx.store.invalidate_positions();
+                self.bump_positions();
+                self.fetch_positions(cx, credentials);
+            }
             // An order event we cannot read may be a fill: only a fresh read shows what changed.
             if text.contains("TRADE_UPDATE") {
                 cx.notice(

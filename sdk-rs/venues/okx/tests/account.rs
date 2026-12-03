@@ -1469,3 +1469,12 @@ fn an_order_frame_recomputes_the_margin_its_order_reserves() {
     assert_eq!(e.store().balance().free, 4800.0);
     assert!((reserved - usdt_used(&e) - 125.4).abs() < 1e-9);
 }
+
+#[test]
+fn malformed_position_notification_fences_an_older_census() {
+    let (mut e, private, _, pending) = startup();
+    e.handle(6.0, Event::WsMessage { socket: private, text: r#"{"arg":{"channel":"positions"},"data":[{"instId":"BTC-USDT-SWAP","pos":"bad"}]}"# });
+    assert!(!e.store().positions_complete());
+    complete_inflight(&mut e, pending, ORDER, 7.0);
+    assert!(!e.store().positions_complete());
+}

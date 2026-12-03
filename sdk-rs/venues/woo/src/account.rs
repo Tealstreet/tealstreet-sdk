@@ -972,7 +972,7 @@ impl Woo {
                                 return;
                             }
                             if cx.store.market(&symbol).is_none() {
-                                skipped.add(None);
+                                skipped.add(Some(&symbol));
                                 if self.catalogue_may_list(&ids.symbol) {
                                     *bad = true;
                                 }
@@ -994,7 +994,7 @@ impl Woo {
                     return;
                 }
                 if cx.store.market(&symbol).is_none() {
-                    skipped.add(None);
+                    skipped.add(Some(&symbol));
                     // Only exposure that may sit on a skipped catalogue row is ambiguous.
                     if self.catalogue_may_list(&r.symbol) {
                         *bad = true;

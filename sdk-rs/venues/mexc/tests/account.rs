@@ -2089,3 +2089,11 @@ fn plan_credential_refusal_after_initial_orders_does_not_fail_startup() {
             .any(|r| r.url.contains("planorder/list/orders"))
     );
 }
+
+#[test]
+fn missing_position_data_revokes_completeness() {
+    let (mut e, socket) = scoped_ready();
+    assert!(e.store().positions_complete());
+    ws(&mut e, socket, r#"{"channel":"push.personal.position"}"#);
+    assert!(!e.store().positions_complete());
+}

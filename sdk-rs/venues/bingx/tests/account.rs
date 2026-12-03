@@ -4627,3 +4627,11 @@ fn an_update_without_a_client_id_still_allows_an_amendment() {
         );
     }
 }
+
+#[test]
+fn malformed_position_envelope_revokes_completeness() {
+    let mut h = Harness::ready();
+    assert!(h.engine.store().positions_complete());
+    h.message(r#"{"e":"ACCOUNT_UPDATE","a":{"P":"bad"}}"#);
+    assert!(!h.engine.store().positions_complete());
+}

@@ -1185,8 +1185,12 @@ impl BitgetFutures {
                         .filter(|p| p.contracts != 0.0 || p.notional != 0.0)
                         .collect(),
                 );
-                cx.store
-                    .reconcile_positions(skipped.rejected() == 0 && conflicts.is_empty());
+                cx.store.reconcile_positions(
+                    skipped.rejected() == 0
+                        && conflicts.is_empty()
+                        && !stream_held
+                        && cut.ordinal == self.account.position_ordinal,
+                );
                 // Only this read's own admitted rows that every later filter kept carry a
                 // split, and only onto that same occurrence; a duplicated identity keeps none.
                 for (index, admitted) in admitted {
@@ -2406,7 +2410,24 @@ impl BitgetFutures {
     }
 
     pub(crate) fn private_message(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
+        #[derive(Deserialize)]
+        struct Topic<'a> {
+            #[serde(borrow)]
+            arg: Argument<'a>,
+        }
+        let position_message = self.account.authenticated
+            && serde_json::from_str::<Topic<'_>>(text).is_ok_and(|message| {
+                matches!(message.arg.topic.as_ref(), "position" | "positions")
+                    || matches!(message.arg.channel.as_ref(), "position" | "positions")
+            });
+        if position_message {
+            cx.store.invalidate_positions();
+            self.account.position_ordinal = self.account.position_ordinal.saturating_add(1);
+        }
         let Ok(header) = serde_json::from_str::<Message<'_, IgnoredAny>>(text) else {
+            if position_message {
+                self.owe_position_repair(cx);
+            }
             return;
         };
         if !header.event.is_empty() && crate::wire::planned_reconnect(&header.msg) {
@@ -2469,13 +2490,14 @@ impl BitgetFutures {
         };
         match channel {
             "positions" | "position" => {
-                cx.store.invalidate_positions();
                 let Ok(message) =
                     serde_json::from_str::<Message<'_, &serde_json::value::RawValue>>(text)
                 else {
+                    self.owe_position_repair(cx);
                     return;
                 };
                 let Some(rows) = message.data else {
+                    self.owe_position_repair(cx);
                     return;
                 };
                 let empty = rows.is_empty();
@@ -2550,7 +2572,6 @@ impl BitgetFutures {
                     })
                     .cloned()
                     .collect();
-                self.account.position_ordinal = self.account.position_ordinal.saturating_add(1);
                 let observation = PositionCut {
                     epoch: self.account.position_epoch,
                     ordinal: self.account.position_ordinal,

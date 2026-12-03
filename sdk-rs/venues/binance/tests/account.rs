@@ -2551,3 +2551,17 @@ fn a_refused_resend_signature_after_a_signature_rejection_reports_unknown_once()
         .count();
     assert_eq!(later, 1, "reported exactly once");
 }
+
+#[test]
+fn malformed_position_notification_fences_an_older_empty_census() {
+    let mut h = ready();
+    let update = r#"{"e":"ACCOUNT_UPDATE","a":{"P":[{"s":"BTCUSDT","pa":"0.015","ep":"95500","up":"20","mt":"cross","ps":"BOTH"}]}}"#;
+    h.message("/private/ws", update);
+    let risk = h.take("/fapi/v3/positionRisk");
+    let config = h.take("/fapi/v1/symbolConfig");
+    h.message("/private/ws", r#"{"e":"ACCOUNT_UPDATE","a":{"P":"bad"}}"#);
+    assert!(!h.engine.store().positions_complete());
+    h.reply(risk.id, 200, "", "[]");
+    h.reply(config.id, 200, "", SYMBOL_CONFIG);
+    assert!(!h.engine.store().positions_complete());
+}

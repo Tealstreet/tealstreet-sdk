@@ -552,7 +552,9 @@ impl Backpack {
                         *hold = true;
                     } else {
                         self.report_unlisted_market(cx, &r.symbol);
-                        rows.reject(None);
+                        for side in ["long", "short"] {
+                            rows.reject(Some(format!("{}-{side}", r.symbol)));
+                        }
                     }
                 } else if r.net_quantity != 0.0 || r.net_exposure_notional != 0.0 {
                     rows.push(position(
@@ -636,6 +638,9 @@ impl Backpack {
                 *hold = true;
             } else {
                 self.report_unlisted_market(cx, &symbol);
+                for side in ["long", "short"] {
+                    rows.reject(Some(format!("{symbol}-{side}")));
+                }
             }
             return;
         }

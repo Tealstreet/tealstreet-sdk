@@ -12,7 +12,7 @@ fn initial_store_is_complete_and_nullable_latency_is_required() {
     assert_eq!(value["updateIds"], json!({"orders":0.0,"positions":0.0}));
     assert_eq!(
         value["loaded"],
-        json!({"balance":false,"orders":false,"markets":false,"tickers":false,"positions":false})
+        json!({"balance":false,"orders":false,"markets":false,"tickers":false,"positions":false,"positionsComplete":false})
     );
     assert!(value.get("userData").is_none());
     assert_eq!(
@@ -114,4 +114,21 @@ fn position_settings_survive_without_exposure_and_older_snapshots_remain_readabl
             .position_settings
             .is_empty()
     );
+}
+
+#[test]
+fn positions_completeness_is_optional_but_cannot_be_null_or_invented() {
+    let old = json!({"balance":true,"orders":true,"markets":true,"tickers":true,"positions":true});
+    let loaded: StoreDataLoaded = serde_json::from_value(old.clone()).unwrap();
+    assert_eq!(loaded.positions_complete, None);
+    let mut value = old;
+    value["positionsComplete"] = json!(true);
+    assert_eq!(
+        serde_json::from_value::<StoreDataLoaded>(value.clone())
+            .unwrap()
+            .positions_complete,
+        Some(true)
+    );
+    value["positionsComplete"] = Value::Null;
+    assert!(serde_json::from_value::<StoreDataLoaded>(value).is_err());
 }

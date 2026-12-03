@@ -185,7 +185,11 @@ pub struct StoreDataLoaded {
     pub markets: bool,
     pub tickers: bool,
     pub positions: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub positions_complete: Option<bool>,
 }
 
@@ -476,7 +480,11 @@ mod strict_codecs {
         markets: bool,
         tickers: bool,
         positions: bool,
-        #[serde(default)]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
         positions_complete: Option<bool>,
     }
 

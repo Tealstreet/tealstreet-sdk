@@ -3704,9 +3704,11 @@ impl BybitLinear {
         {
             cx.store.set_positions(cx.store.positions().to_vec());
             cx.store.reconcile_positions(
-                self.required_categories()
-                    .iter()
-                    .all(|c| self.positions_clean.contains(c)),
+                !self.option_degraded
+                    && self
+                        .categories()
+                        .iter()
+                        .all(|c| self.positions_clean.contains(c)),
             );
         }
         self.commit_balance(cx);

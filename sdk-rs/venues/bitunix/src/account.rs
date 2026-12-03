@@ -1459,7 +1459,9 @@ impl BitunixFutures {
                 self.account.position_ids = identities;
                 held.extend(read.positions);
                 cx.store.set_positions(held);
-                cx.store.reconcile_positions(!rejected);
+                cx.store.reconcile_positions(
+                    !rejected && read.generation == self.account.generations[1],
+                );
                 if !rejected {
                     self.account.fresh_positions.committed(cx, 0, serial, &[]);
                 }
@@ -1850,6 +1852,12 @@ impl BitunixFutures {
         } else {
             m.op.as_ref()
         };
+        if operation == "position" {
+            cx.store.invalidate_positions();
+            self.account.balance_due = true;
+            self.account.generations[1] += 1;
+            self.debounce(cx, Axis::Positions);
+        }
         let Some(raw) = m.data else {
             if matches!(operation, "order" | "tpsl") {
                 self.observe_order(cx, m.ch == "tpsl", None, false);
@@ -1871,8 +1879,6 @@ impl BitunixFutures {
                 self.debounce(cx, Axis::Balance);
             }
             "position" => {
-                cx.store.invalidate_positions();
-                self.account.balance_due = true;
                 if let Ok(p) = serde_json::from_str::<PositionRow<'_>>(text) {
                     let side = if p.side.eq_ignore_ascii_case("BUY")
                         || p.side.eq_ignore_ascii_case("LONG")
@@ -1890,8 +1896,6 @@ impl BitunixFutures {
                             .insert(key, p.position_id.to_string());
                     }
                 }
-                self.account.generations[1] += 1;
-                self.debounce(cx, Axis::Positions);
             }
             "order" | "tpsl" => {
                 self.account.balance_due = true;

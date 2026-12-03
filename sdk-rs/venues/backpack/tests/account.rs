@@ -1441,3 +1441,14 @@ fn a_refused_key_ends_the_start_with_the_reason() {
     }
     assert_eq!(failed, 1);
 }
+
+#[test]
+fn malformed_unlisted_position_cannot_certify_empty_population() {
+    let positions = POSITIONS
+        .replace("SOL_USDC_PERP", "MISSING_USDC_PERP")
+        .replace("\"netQuantity\":\"5\"", "\"netQuantity\":\"bad\"");
+    let (e, _, _, _) = ready_catalogue(MARKETS, &positions, "[]");
+    assert!(e.store().loaded().positions);
+    assert!(e.store().positions().is_empty());
+    assert!(!e.store().positions_complete());
+}

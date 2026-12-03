@@ -1452,8 +1452,12 @@ impl Okx {
                 .cloned(),
         );
         cx.store.set_positions(positions);
-        cx.store
-            .reconcile_positions(!rejected && changed.is_empty() && join.unlisted.is_empty());
+        cx.store.reconcile_positions(
+            !rejected
+                && changed.is_empty()
+                && join.unlisted.is_empty()
+                && self.account.revision == join.position_version,
+        );
         if self.account.balance_version <= join.balance_version {
             let equity = join.equity.expect("equity ready");
             let mapped: Vec<String> = equity
@@ -2394,6 +2398,7 @@ impl Okx {
             }
             "positions" => {
                 cx.store.invalidate_positions();
+                self.account.revision += 1;
                 let mut valid = false;
                 let readable = serde_json::from_str::<Vec<PositionRow<'_>>>(data.get())
                     .is_err()

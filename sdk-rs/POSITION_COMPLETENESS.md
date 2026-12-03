@@ -11,6 +11,11 @@ only after its complete census has committed, with no rejected, unlisted or
 held population. Multi-product venues must prove every required scope.
 Public-only/no-credential placeholder tables do not certify a private account.
 Some incremental feeds conservatively clear the signal until the next census.
+Recognizable malformed/missing position envelopes also revoke proof. Their
+population barrier fences censuses issued before the rejected observation,
+including when no position identity has ever been admitted. Held censuses cannot
+restore proof. Known unlisted symbols reject only their own scope, so they do
+not retain unrelated positions that a clean census proves closed.
 
 Zero contracts **and** zero notional close a row. A zero-contract row carrying
 notional, including an unknown/non-finite notional, remains visible and prevents
@@ -38,34 +43,34 @@ REST/stream mappers. The paths below previously had no engine completeness
 invalidation, even where they retained a previously known row. Rejection of a
 first-ever row has no previous row to retain.
 
-| Family      | Rejection/drop paths covered                                                                                                                | Clean reconciliation boundary                                                                      |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| ApeX Omni   | Position JSON/identity, unknown market, invalid size/side; retained rows and newer-row holds                                                | Complete account snapshot or unheld positions read with no rejected rows                           |
-| AsterDEX    | PositionRisk JSON, unreadable quantity/economics, unidentified legs, zero quantity with nonzero/unreadable notional                         | Current full positions read, rejection-free                                                        |
-| Backpack    | REST position decode, missing/malformed catalogue, unlisted exposure; positionUpdate decode/unknown symbol                                  | Current full positions read, no rejected/held/unlisted rows                                        |
-| Binance     | PositionRisk JSON/quantity and discovery/unlisted market; ACCOUNT_UPDATE; Options full-list decode, duplicates/unknown symbols/side/numbers | Joined current PositionRisk/settings read without rejects/unlisted rows; atomic Options list       |
-| BingX       | REST row decode/identity, unavailable/unlisted markets; ACCOUNT_UPDATE partial/malformed positions                                          | Current full positions read without skipped/unlisted rows                                          |
-| Bitget      | Classic/UTA position map errors, unknown symbol/quantity, incoherent position modes, rejected stream records                                | Reconciled full positions read, no skips or mode conflicts                                         |
-| Bitrue      | Account coin/group decode, malformed/missing contract, invalid position fields and unlisted contracts                                       | Admitted account snapshot without rejected/unlisted positions                                      |
-| Bitunix     | Position row/identity rejection, partial initial snapshot/mode disagreement; position notification decode                                   | Complete admitted position axis with no rejected rows                                              |
-| BloFin      | Position decode/instrument/market filtering; streamed malformed or unmapped positions                                                       | Positions plus balance census, no rejected/unlisted rows; streams do not grant proof               |
-| Bybit       | Unreadable size/identity/numbers, malformed frames, Greeks/inactive row filtering, uncatalogued exposure; Hyro atomic snapshot rejection    | All required categories and settle-coin joins clean and unheld; Hyro clean atomic snapshot         |
-| Coinbase    | INTX/CFM position mapping/identity and partial snapshots; DRB array/row/duplicate/market/overlay validation and changes notifications       | Current complete positions response; DRB validated full population plus bounded post-issue overlay |
-| Crypto.com  | REST decode/quantity/identity/market; user.positions malformed/unlisted rows and closure filters                                            | Full positions read without rejected/unlisted or held rows                                         |
-| GRVT        | REST position decode/instrument/numeric mapping; v1.position decode and stale-read fallback                                                 | Current full positions census with no rejected records                                             |
-| Hyperliquid | AssetPosition decode/unknown coin/excluded exposure, size/value mismatch; dex and fill-derived partial populations                          | Core and every discovered dex have a clean authoritative/full population                           |
-| Kraken      | REST/WS position decode/identity/market/economics, partial open_positions arrays                                                            | Current clean REST census or complete clean WS position snapshot                                   |
-| KuCoin      | Futures position decode/identity, unavailable/unlisted contract, retained newer rows                                                        | Full futures positions read with no unidentified/skipped symbols                                   |
-| Lighter     | PositionWire decode/market lookup/invalid limits, unconfirmed size, rejected or held snapshot rows                                          | Account snapshot with clean coverage, explicit positions and no newer-frame hold                   |
-| MEXC        | REST PositionRow decode/identity and unlisted/failed market; push.personal.position decode/map and newer revision                           | Complete current positions read with no rejected rows                                              |
-| OKX         | PositionRow decode/scope/identity, missing mark or market, unlisted instruments; streamed partial positions                                 | Joined account population, no rejected/unlisted rows or newer-row holds                            |
-| Orderly     | Position decode/mode/market/quantity and unknown identity; malformed streamed position records                                              | Current complete account positions population with clean coverage                                  |
-| Paradex     | Market registration, PositionRow/map failure, unknown/unlisted market, stale/held rows; partial position messages                           | Current unheld full positions read with clean coverage and no unlisted rows                        |
-| Phemex      | Position decode, settlement mismatch, missing market/context/map; positions_p decode/map and partial slices                                 | Both USDT and USDC slices reconciled cleanly                                                       |
-| Polymarket  | Holding decode/asset identity/duplicate/catalogue mapping; partial/pagination bounds and stale snapshot                                     | Current complete holdings census with no rejected rows                                             |
-| TxFlow      | AssetPosition decode/asset/mode/leverage and unlisted/unknown ownership                                                                     | Complete state population with no rejected rows                                                    |
-| WEEX        | PositionRow/staging decode, identity and metadata lookup; positions notifications                                                           | Current staged full population with no skipped rows or failed account census                       |
-| WOO         | REST position decode/quantity/market/valuation, unknown sides and retained identities; fill-derived estimates                               | Current full positions read with no anonymous or named skips                                       |
+| Family      | Rejection/drop paths covered                                                                                                                | Clean reconciliation boundary                                                                                 |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| ApeX Omni   | Position JSON/identity, unknown market, invalid size/side; retained rows and newer-row holds                                                | Complete account snapshot or unheld positions read with no rejected rows                                      |
+| AsterDEX    | PositionRisk JSON, unreadable quantity/economics, unidentified legs, zero quantity with nonzero/unreadable notional                         | Current full positions read, rejection-free                                                                   |
+| Backpack    | REST position decode, missing/malformed catalogue, unlisted exposure; positionUpdate decode/unknown symbol                                  | Current full positions read, no rejected/held/unlisted rows                                                   |
+| Binance     | PositionRisk JSON/quantity and discovery/unlisted market; ACCOUNT_UPDATE; Options full-list decode, duplicates/unknown symbols/side/numbers | Joined current PositionRisk/settings read without rejects/unlisted rows; atomic Options list                  |
+| BingX       | REST row decode/identity, unavailable/unlisted markets; ACCOUNT_UPDATE partial/malformed positions                                          | Current full positions read without skipped/unlisted rows                                                     |
+| Bitget      | Classic/UTA position map errors, unknown symbol/quantity, incoherent position modes, rejected stream records                                | Unheld current full positions read, no skips/mode conflicts or newer population observation                   |
+| Bitrue      | Account coin/group decode, malformed/missing contract, invalid position fields and unlisted contracts                                       | Admitted account snapshot without rejected/unlisted positions                                                 |
+| Bitunix     | Position row/identity rejection, partial initial snapshot/mode disagreement; position notification decode                                   | Complete admitted position axis with no rejected rows                                                         |
+| BloFin      | Position decode/instrument/market filtering; streamed malformed or unmapped positions                                                       | Positions plus balance census, no rejected/unlisted rows; streams do not grant proof                          |
+| Bybit       | Unreadable size/identity/numbers, malformed frames, Greeks/inactive row filtering, uncatalogued exposure; Hyro atomic snapshot rejection    | Every enabled category and settle-coin join clean and unheld, including degraded Options; Hyro clean snapshot |
+| Coinbase    | INTX/CFM position mapping/identity and partial snapshots; DRB array/row/duplicate/market/overlay validation and changes notifications       | Current complete positions response; DRB validated full population plus bounded post-issue overlay            |
+| Crypto.com  | REST decode/quantity/identity/market; user.positions malformed/unlisted rows and closure filters                                            | Full positions read without rejected/unlisted or held rows                                                    |
+| GRVT        | REST position decode/instrument/numeric mapping; v1.position decode and stale-read fallback                                                 | Current full positions census with no rejected records                                                        |
+| Hyperliquid | AssetPosition decode/unknown coin/excluded exposure, size/value mismatch; dex and fill-derived partial populations                          | Core and every discovered dex have a clean authoritative/full population                                      |
+| Kraken      | REST/WS position decode/identity/market/economics, partial open_positions arrays                                                            | Current clean REST census or complete clean WS snapshot, with no unlisted exposure                            |
+| KuCoin      | Futures position decode/identity, unavailable/unlisted contract, retained newer rows                                                        | Full futures positions read with no unidentified/skipped symbols                                              |
+| Lighter     | PositionWire decode/market lookup/invalid limits, unconfirmed size, rejected or held snapshot rows                                          | Account snapshot with clean coverage, explicit positions and no newer-frame hold                              |
+| MEXC        | REST PositionRow decode/identity and unlisted/failed market; push.personal.position decode/map and newer revision                           | Complete current positions read with no rejected rows                                                         |
+| OKX         | PositionRow decode/scope/identity, missing mark or market, unlisted instruments; streamed partial positions                                 | Joined account population, no rejected/unlisted rows or newer-row holds                                       |
+| Orderly     | Position decode/mode/market/quantity and unknown identity; malformed streamed position records                                              | Current complete account positions population with clean coverage                                             |
+| Paradex     | Market registration, PositionRow/map failure, unknown/unlisted market, stale/held rows; partial position messages                           | Current unheld full positions read with clean coverage and no unlisted rows                                   |
+| Phemex      | Position decode, settlement mismatch, missing market/context/map; positions_p decode/map and partial slices                                 | Both USDT and USDC slices reconciled cleanly                                                                  |
+| Polymarket  | Holding decode/asset identity/duplicate/catalogue mapping; partial/pagination bounds and stale snapshot                                     | Current complete holdings census with no rejected rows                                                        |
+| TxFlow      | AssetPosition decode/asset/mode/leverage and unlisted/unknown ownership                                                                     | Complete state population with no rejected rows                                                               |
+| WEEX        | PositionRow/staging decode, identity and metadata lookup; positions notifications                                                           | Current staged full population with no skipped rows or failed account census                                  |
+| WOO         | REST position decode/quantity/market/valuation, unknown sides and retained identities; fill-derived estimates                               | Current full positions read with no anonymous or named skips                                                  |
 
 Backpack, Binance futures/Options, Bitrue, Bitunix, Bybit, Crypto.com, GRVT,
 Hyperliquid, Lighter, TxFlow and WEEX carry independent native notional evidence beside
@@ -77,4 +82,8 @@ zero quantity still produce an ordinary zero-exposure closure.
 The regression tests first fail on both Bybit cases and MEXC's rejected first
 position. Additional controls cover a clean census restoring proof, a rejected
 stream revoking it, STATUS propagation/readiness clamping, explicit closure and
-STATUS-only risk invalidation.
+STATUS-only risk invalidation. Held-census regressions cover rejected/missing
+notifications on Binance, Bitget, Bitunix, Hyperliquid, Kraken and OKX; MEXC and
+BingX also cover malformed-envelope revocation. Kraken tests both REST and WS
+unlisted exposure; Backpack also covers a malformed unlisted first row. Bybit keeps proof false while an enabled Options catalogue
+is degraded.

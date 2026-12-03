@@ -753,66 +753,69 @@ impl TxFlow {
         request: &mut Request,
         item: &str,
     ) {
-        if matches!(request, Request::State { .. }) {
-            cx.store.invalidate_positions();
-        }
         match request {
             Request::State {
                 positions, hold, ..
-            } => match serde_json::from_str::<AssetPosition>(item)
-                .map_err(|_| "Malformed TxFlow position")
-                .and_then(|p| self.position_row(p))
-            {
-                Ok(p) => {
-                    if let Some(p) = p {
-                        self.account.skip_logged.forget(&p.id);
-                        positions.push(p);
-                    }
-                }
-                // A skipped row with nothing stored to keep commits as flat: an error.
-                Err(_) => match self.skipped_position(item) {
-                    Skipped::Unlisted { owned: true, .. } if !self.discovery_settled() => {
-                        cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED,
-                            "TxFlow owned position asset unavailable; preserving previous account state",
-                        );
-                        *hold = true;
-                    }
-                    Skipped::Unlisted { asset, owned } => {
-                        log_skip(
-                            cx,
-                            &mut self.account.skip_logged,
-                            format!("asset {asset}"),
-                            skip_level(!owned),
-                            format!("TxFlow skipped position on unlisted asset {asset}"),
-                        );
-                        positions.reject(Some(format!("asset {asset}")));
-                    }
-                    Skipped::Legs { keys, owned } => {
-                        let stored = keys.iter().any(|key| cx.store.position(key).is_some());
-                        log_skip(
-                            cx,
-                            &mut self.account.skip_logged,
-                            keys.join_with(", "),
-                            skip_level(stored || !owned),
-                            format!("TxFlow skipped malformed position {}", keys.join_with(", ")),
-                        );
-                        for key in keys {
-                            positions.reject(Some(key));
+            } => {
+                cx.store.invalidate_positions();
+                match serde_json::from_str::<AssetPosition>(item)
+                    .map_err(|_| "Malformed TxFlow position")
+                    .and_then(|p| self.position_row(p))
+                {
+                    Ok(p) => {
+                        if let Some(p) = p {
+                            self.account.skip_logged.forget(&p.id);
+                            positions.push(p);
                         }
                     }
-                    Skipped::Unidentified => {
-                        let level = skip_level(!cx.store.positions().is_empty());
-                        log_skip(
-                            cx,
-                            &mut self.account.skip_logged,
-                            String::new(),
-                            level,
-                            "TxFlow skipped malformed position without an asset",
+                    // A skipped row with nothing stored to keep commits as flat: an error.
+                    Err(_) => match self.skipped_position(item) {
+                        Skipped::Unlisted { owned: true, .. } if !self.discovery_settled() => {
+                            cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED,
+                            "TxFlow owned position asset unavailable; preserving previous account state",
                         );
-                        positions.reject(None);
-                    }
-                },
-            },
+                            *hold = true;
+                        }
+                        Skipped::Unlisted { asset, owned } => {
+                            log_skip(
+                                cx,
+                                &mut self.account.skip_logged,
+                                format!("asset {asset}"),
+                                skip_level(!owned),
+                                format!("TxFlow skipped position on unlisted asset {asset}"),
+                            );
+                            positions.reject(Some(format!("asset {asset}")));
+                        }
+                        Skipped::Legs { keys, owned } => {
+                            let stored = keys.iter().any(|key| cx.store.position(key).is_some());
+                            log_skip(
+                                cx,
+                                &mut self.account.skip_logged,
+                                keys.join_with(", "),
+                                skip_level(stored || !owned),
+                                format!(
+                                    "TxFlow skipped malformed position {}",
+                                    keys.join_with(", ")
+                                ),
+                            );
+                            for key in keys {
+                                positions.reject(Some(key));
+                            }
+                        }
+                        Skipped::Unidentified => {
+                            let level = skip_level(!cx.store.positions().is_empty());
+                            log_skip(
+                                cx,
+                                &mut self.account.skip_logged,
+                                String::new(),
+                                level,
+                                "TxFlow skipped malformed position without an asset",
+                            );
+                            positions.reject(None);
+                        }
+                    },
+                }
+            }
             Request::Orders {
                 orders,
                 ids,

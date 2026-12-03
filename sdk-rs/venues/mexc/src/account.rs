@@ -350,6 +350,11 @@ impl MexcFutures {
             self.account.asset_refresh = Some(cx.set_timer(1000.0));
             return;
         }
+        if m.channel == "push.personal.position" {
+            cx.store.invalidate_positions();
+            self.account.revision += 1;
+            self.account.position_revision = self.account.revision;
+        }
         let Some(data) = m.data else {
             return;
         };
@@ -884,7 +889,13 @@ impl MexcFutures {
                     let symbol = compact(&r.symbol);
                     if r.hold_vol != 0.0 && cx.store.market(&symbol).is_none() {
                         cx.store.invalidate_positions();
-                        snapshot.positions.reject(None);
+                        for id in [
+                            symbol.clone(),
+                            format!("{symbol}:long"),
+                            format!("{symbol}:short"),
+                        ] {
+                            snapshot.positions.reject(Some(id));
+                        }
                         if self.malformed_markets.contains(&symbol) {
                             snapshot.bad = true;
                             cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED, "MEXC owned position market unavailable; preserving previous snapshot");

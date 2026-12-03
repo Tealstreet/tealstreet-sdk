@@ -2353,6 +2353,8 @@ impl BinanceFutures {
             }
             Some("ACCOUNT_UPDATE") => {
                 cx.store.invalidate_positions();
+                self.account.position_version += 1;
+                self.account.pending_position_events = true;
                 if let Ok(event) = serde_json::from_str::<AccountUpdateEvent>(text)
                     && !(self.options.portfolio_margin && event.fs.as_deref() == Some("CM"))
                 {
@@ -2817,8 +2819,6 @@ impl BinanceFutures {
             );
             return;
         }
-        self.account.position_version += 1;
-        self.account.pending_position_events = true;
         for p in &update.positions {
             if self.is_inverse() && cx.store.market(&p.s).is_none() {
                 continue;

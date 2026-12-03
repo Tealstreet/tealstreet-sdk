@@ -1747,6 +1747,8 @@ impl BybitLinear {
         );
         if self.category == Category::Option && !self.option_degraded {
             self.option_degraded = true;
+            self.positions_clean.remove(&Category::Option);
+            cx.store.invalidate_positions();
             // Publish the working products now; options join when they load.
             let category = self.category;
             for other in self.categories() {
