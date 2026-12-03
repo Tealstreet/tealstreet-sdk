@@ -482,7 +482,7 @@ fn an_entry_with_attached_legs_moves_its_price_in_place_and_reads_back_its_legs(
         "{}",
         read.url
     );
-    h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"61000.000000000000000000","size":"10.000000000000000000","tpTriggerPrice":"65000","slTriggerPrice":"55000","state":"live"}}"#);
+    h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"61000.000000000000000000","size":"10.000000000000000000","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1","state":"live"}}"#);
     assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
     assert!(!destructive(&h));
     assert_eq!(stored(&h, "12").price, 61000.0);
@@ -549,7 +549,7 @@ fn an_entry_with_one_attached_leg_reads_back_the_absent_leg_as_none() {
         "amend-order",
         r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
     );
-    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"61000.000000000000000000","size":"10.000000000000000000","tpTriggerPrice":"65000","slTriggerPrice":"","slOrderPrice":"","state":"live"}}"#);
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"61000.000000000000000000","size":"10.000000000000000000","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"","slOrderPrice":"","state":"live"}}"#);
     assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
     assert!(!destructive(&h));
 }
@@ -578,6 +578,70 @@ fn an_attached_entry_move_that_reads_back_without_a_leg_is_unknown() {
     assert_eq!(error.outcome, None);
     assert!(!h.pending.iter().any(|r| r.url.contains("amend-order")));
     assert!(!destructive(&h));
+}
+
+/// Sends the attached entry's move, acknowledges it and answers its read with `detail`.
+fn attached_move_reads(h: &mut Harness, detail: &str) {
+    amend(h, OrderType::Limit, Some(61000.0), None);
+    let r = h.take("amend-order");
+    h.respond(
+        r,
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply("order-detail", detail);
+}
+
+fn unconfirmed(h: &Harness, reason: &str) {
+    let error = failure(h).expect("an unconfirmed edit");
+    assert!(
+        error.message.contains("does not read as edited") && error.message.contains(reason),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Internal));
+    assert_eq!(error.outcome, None);
+    assert!(!h.pending.iter().any(|r| r.url.contains("amend-order")));
+    assert!(!destructive(h));
+}
+
+/// A leg that reads back with another execution price no longer protects as stored.
+#[test]
+fn an_attached_entry_move_whose_leg_reads_another_execution_price_is_unknown() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    attached_move_reads(
+        &mut h,
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","tpTriggerPrice":"65000","tpOrderPrice":"64900","slTriggerPrice":"55000","slOrderPrice":"-1","state":"live"}}"#,
+    );
+    unconfirmed(&h, "tpOrderPrice reads 64900");
+}
+
+/// A stored trigger reference must read back unchanged.
+#[test]
+fn an_attached_entry_move_whose_leg_reads_another_trigger_type_is_unknown() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last"}]}"#);
+    attached_move_reads(
+        &mut h,
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"}}"#,
+    );
+    unconfirmed(&h, "slTriggerPriceType reads \"mark\"");
+}
+
+/// A read that lists the legs under `attachAlgoOrders`, as a census row can, confirms too.
+#[test]
+fn an_attached_entry_move_reads_legs_listed_as_attachments() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    attached_move_reads(
+        &mut h,
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live","attachAlgoOrders":[{"tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"}]}}"#,
+    );
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert_eq!(stored(&h, "12").price, 61000.0);
+    assert!(legs_rest(&h));
 }
 
 /// A partly filled entry's price move is in place too: only `newPrice` is sent.

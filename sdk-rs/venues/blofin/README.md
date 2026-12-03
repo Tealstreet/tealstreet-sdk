@@ -38,7 +38,11 @@ edits "a single limit order" and leaves TP/SL fields it is not sent unchanged.
 Live 2026-12-03 on DOGE-USDT (TP 0.07, SL 0.045): in-band moves kept the orderId
 and both legs; `102123`/`102122` (band) and `102051` (a move past the stop) left
 the entry, its price and both legs as they were. The read-back must show both
-legs' triggers as stored, or the accepted edit stays unconfirmed. Legacy TS
+legs' triggers as stored, and each present leg's execution price (`tpOrderPrice`/
+`slOrderPrice`) and trigger reference (`tpTriggerPriceType`/`slTriggerPriceType`)
+wherever the stored order knew them, read from the order or its first
+`attachAlgoOrders` entry as the census reads them; otherwise the accepted edit
+stays unconfirmed. Legacy TS
 cancelled and re-placed such an entry, which lost it to any of those refusals;
 this is a deliberate parity exception.
 
