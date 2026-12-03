@@ -848,6 +848,7 @@ export class RustEngineExchange extends BaseExchange {
   /** The page engine skipped a source frame carrying orders: they are stale until a snapshot. */
   private pageOrdersStale = false;
   private pageBulkCancels = 0;
+  private visibleCancelRunning = false;
   private visibleCancels = new Map<string, { order: Order; assertCurrent: () => void }>();
   /** Recent (source write time - arrival) samples, and the offset last handed to the engine. */
   private sourceClockSamples: number[] = [];
@@ -2357,14 +2358,20 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   private flushVisibleCancels = () => {
-    if (this.pageBulkCancels || !this.visibleCancels.size) return;
+    if (this.pageBulkCancels || this.visibleCancelRunning || !this.visibleCancels.size) return;
     setTimeout(() => {
-      if (this.pageBulkCancels) return;
-      const pending = [...this.visibleCancels.values()];
-      this.visibleCancels.clear();
-      for (const { order, assertCurrent } of pending) {
-        void this.command({ op: 'cancelVisibleOrder', order }, { report: false, assertCurrent }).catch(() => {});
-      }
+      if (this.pageBulkCancels || this.visibleCancelRunning) return;
+      const next = this.visibleCancels.entries().next().value;
+      if (!next) return;
+      const [id, { order, assertCurrent }] = next;
+      this.visibleCancels.delete(id);
+      this.visibleCancelRunning = true;
+      void this.command({ op: 'cancelVisibleOrder', order }, { report: false, assertCurrent })
+        .catch(() => {})
+        .finally(() => {
+          this.visibleCancelRunning = false;
+          this.flushVisibleCancels();
+        });
     }, 0);
   };
 
@@ -3442,7 +3449,9 @@ export class RustEngineExchange extends BaseExchange {
   cancelSymbolOrders = async (symbol: string) => {
     const assertCurrent = this.capturePageWriteAdmission('cancelSymbolOrders', [symbol]);
     const visible =
-      this.frameFed && (this.pageOrdersStale || this.pageOrdersLoaded === false)
+      this.frameFed &&
+      this.capabilityRecord?.symbolCancelMissesUnseen &&
+      (this.pageOrdersStale || this.pageOrdersLoaded === false)
         ? this.store.orders.filter((order) => order.symbol === symbol)
         : [];
     try {

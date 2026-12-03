@@ -27,6 +27,7 @@ import { engineCapabilities } from './fixtures/engineCapabilities';
 const order = { symbol: 'BTCUSDT', type: OrderType.Limit, side: OrderSide.Buy, amount: 1, price: 2 };
 
 type Fake = {
+  venue: ExchangeName;
   commands: Array<{ op: string; [field: string]: unknown }>;
   applied: Array<{ snapshot: boolean; bytes: number }>;
   started: number;
@@ -50,6 +51,7 @@ let lastModule: WasmEngineModule | undefined;
 
 const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as ExchangeName } = {}): Fake => {
   const fake: Fake = {
+    venue,
     commands: [],
     applied: [],
     started: 0,
@@ -154,8 +156,14 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
 const mirrorWith = (fake: Fake, failure?: Record<string, unknown>, results: Record<string, unknown> = {}) => {
   void fake;
   const exchange = new RustEngineExchange(
-    'bybit',
-    { key: 'k', secret: 's', workerMirror: true, publicDataOnly: false },
+    fake.venue,
+    {
+      key: 'k',
+      secret: 's',
+      ...(fake.venue.startsWith('bitget') ? { passphrase: 'fixture' } : {}),
+      workerMirror: true,
+      publicDataOnly: false,
+    },
     new FrameStore(),
   );
   const calls: string[] = [];
@@ -170,11 +178,13 @@ const mirrorWith = (fake: Fake, failure?: Record<string, unknown>, results: Reco
     const result =
       event.method in results
         ? results[event.method]
-        : event.method === 'stopAccountAlgos'
-          ? { stoppedChasers: ['c-1'], stoppedTwaps: [] }
-          : event.method.startsWith('fetch')
-            ? []
-            : null;
+        : event.method === 'readPositions'
+          ? { skipped: [], open: [] }
+          : event.method === 'stopAccountAlgos'
+            ? { stoppedChasers: ['c-1'], stoppedTwaps: [] }
+            : event.method.startsWith('fetch')
+              ? []
+              : null;
     exchange.emitter.emit('callMethod:done', { requestId: event.requestId, success: true, result });
   });
   return { exchange, calls, orderAsks };
@@ -1144,7 +1154,7 @@ describe('frame-fed main-thread mirror', () => {
     ['nuke', true],
     ['nuke-orders', true],
   ] as const)('TEAL-303: %s cancels a UI-only row without waiting (unloaded=%s)', async (operation, unloaded) => {
-    const fake = fakeEngine();
+    const fake = fakeEngine({ venue: 'bitget' });
     fake.hangVisibleCancel = true;
     fake.ordersLoaded = !unloaded;
     const mirror = mirrorWith(fake);
@@ -1163,7 +1173,9 @@ describe('frame-fed main-thread mirror', () => {
         ? exchange.cancelSymbolOrders('BTCUSDT')
         : operation === 'cancel-all'
           ? exchange.cancelAllOrders()
-          : exchange.nukeOrders()
+          : operation === 'nuke'
+            ? exchange.nuke()
+            : exchange.nukeOrders()
     ).then(() => {
       settled = true;
     });
@@ -1179,7 +1191,7 @@ describe('frame-fed main-thread mirror', () => {
   });
 
   it('TEAL-303: extra cancels cannot enter the venue queue ahead of another nuke symbol', async () => {
-    const fake = fakeEngine();
+    const fake = fakeEngine({ venue: 'bitget' });
     fake.hangSymbol = 'ETHUSDT';
     exchange = mirrorWith(fake).exchange;
     await exchange.frameFedReady;
@@ -1198,7 +1210,7 @@ describe('frame-fed main-thread mirror', () => {
   });
 
   it('TEAL-303: extra row failure is isolated and other symbols are excluded', async () => {
-    const fake = fakeEngine();
+    const fake = fakeEngine({ venue: 'bitget' });
     fake.failVisibleCancel = true;
     exchange = mirrorWith(fake).exchange;
     await exchange.frameFedReady;
@@ -1221,7 +1233,7 @@ describe('frame-fed main-thread mirror', () => {
   });
 
   it('TEAL-303: a queued extra row cannot cross an owner change', async () => {
-    const fake = fakeEngine();
+    const fake = fakeEngine({ venue: 'bitget' });
     exchange = mirrorWith(fake).exchange;
     const owner = { ownerId: 'original', generation: 1 };
     exchange.setWorkerOwner(() => owner);
@@ -1235,6 +1247,51 @@ describe('frame-fed main-thread mirror', () => {
     owner.generation += 1;
     await vi.advanceTimersByTimeAsync(1);
     expect(fake.commands.filter(({ op }) => op === 'cancelVisibleOrder')).toEqual([]);
+  });
+
+  it('TEAL-303: a healthy page cancels its UI symbol without an extra row cancel', async () => {
+    const fake = fakeEngine({ venue: 'bitget' });
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({ orders: [restingOrder] }), true);
+    vi.useFakeTimers();
+    await exchange.cancelAllOrders();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fake.commands.filter(({ op }) => op === 'cancelSymbolOrders')).toHaveLength(1);
+    expect(fake.commands.filter(({ op }) => op === 'cancelVisibleOrder')).toEqual([]);
+  });
+
+  it('TEAL-303: a refused delegated bulk cancel never queues a late extra', async () => {
+    const fake = fakeEngine({ venue: 'bitget' });
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    fake.refuseNext = true;
+    exchange.ingestSourceFrame(consumerFrame({}), false);
+    exchange.ingestSourceFrame(consumerFrame({ orders: [restingOrder] }), false);
+    exchange.options = { ...exchange.options, signingMode: 'delegated' };
+    vi.useFakeTimers();
+    await expect(exchange.cancelAllOrders()).rejects.toMatchObject({ outcome: 'notSent' });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fake.commands.filter(({ op }) => op === 'cancelVisibleOrder')).toEqual([]);
+  });
+
+  it('TEAL-303: more than 64 failing extras each get an independent attempt', async () => {
+    const fake = fakeEngine({ venue: 'bitget' });
+    fake.failVisibleCancel = true;
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    fake.refuseNext = true;
+    exchange.ingestSourceFrame(consumerFrame({}), false);
+    exchange.ingestSourceFrame(
+      consumerFrame({ orders: Array.from({ length: 70 }, (_, i) => ({ ...restingOrder, id: `ui-${i}` })) }),
+      false,
+    );
+    vi.useFakeTimers();
+    await exchange.nukeOrders();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(fake.commands.filter(({ op }) => op === 'cancelVisibleOrder')).toHaveLength(70);
   });
 
   // #4063 review: an amend sized from stale or unloaded rows can over-fill (a cancel-replace

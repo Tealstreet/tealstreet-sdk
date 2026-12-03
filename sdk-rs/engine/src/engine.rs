@@ -2112,6 +2112,7 @@ struct IoCore {
     /// A frame-fed engine (`crate::frame_fed`): its account state arrives as
     /// frames from a data source; it opens no socket and makes no account read.
     frame_fed: bool,
+    visible_cancel_commands: Vec<CommandId>,
     /// Frame-fed: settings this engine confirmed, kept over the source's frames.
     setting_holds: crate::setting_holds::SettingHolds,
     /// Frame-fed: the source's VENUE_STATE in the frame being applied was
@@ -2390,6 +2391,7 @@ impl Default for IoCore {
             public_feed_watch: PublicFeedWatch::default(),
             private_feed_policy: Default::default(),
             frame_fed: false,
+            visible_cancel_commands: Vec::new(),
             setting_holds: Default::default(),
             venue_state_unreadable: false,
             venue_state_warned: false,
@@ -4131,6 +4133,10 @@ impl crate::engine::CoreCx<'_> {
         #[cfg(feature = "order-locks")]
         let cancel = self.io.core.request_contexts.owner_intent(command)
             == Some(crate::classify::Intent::Cancel);
+        self.io
+            .core
+            .visible_cancel_commands
+            .retain(|id| *id != command);
         self.io.finish_command_wait(command);
         self.io.retire_http_command(command);
         if !self.io.core.request_contexts.finish(command) {
@@ -6097,6 +6103,20 @@ impl<V: Venue> Engine<V> {
         // A poisoned engine traps before any expiry cleanup; then a due root
         // is sealed before this receipt can find it still live.
         self.assert_live();
+        if self.io.core.frame_fed
+            && matches!(
+                &event,
+                Event::Command(
+                    Command::CancelSymbolOrders { .. }
+                        | Command::Venue {
+                            action: VenueAction::CancelAccountOrders,
+                            ..
+                        }
+                )
+            )
+        {
+            self.preempt_visible_cancels(now);
+        }
         self.expire_read_roots(now);
         // An external command receipt gets the SDK default caller wait.
         if let Event::Command(command) = &event
@@ -6114,6 +6134,8 @@ impl<V: Venue> Engine<V> {
             _ => {}
         }
         self.handle_received(now, event);
+        self.store
+            .retain_visible_cancels(&self.io.core.visible_cancel_commands);
         if self.io.core.public_feed_watch.is_due(now) {
             let core = &mut self.io.core;
             core.actions
@@ -6145,15 +6167,63 @@ impl<V: Venue> Engine<V> {
         let deadline = command_entry::wait_deadline(now, wait_ms)
             .ok_or(crate::request_context::Error::Invalid)?;
         self.assert_live();
+        if self.io.core.frame_fed
+            && matches!(
+                &command,
+                Command::CancelSymbolOrders { .. }
+                    | Command::Venue {
+                        action: VenueAction::CancelAccountOrders,
+                        ..
+                    }
+            )
+        {
+            self.preempt_visible_cancels(now);
+        }
         self.expire_read_roots(now);
         if let Some(id) = command.completion_id() {
             self.io.receive_command_wait(id, Some(deadline), now);
         }
         self.handle_received(now, Event::Command(command));
+        self.store
+            .retain_visible_cancels(&self.io.core.visible_cancel_commands);
         self.io.core.command_waits.end_receipt();
         #[cfg(feature = "repair-mutations")]
         self.flush_repair_notices(now);
         Ok(())
+    }
+
+    fn preempt_visible_cancels(&mut self, now: f64) {
+        let pending = std::mem::take(&mut self.io.core.visible_cancel_commands);
+        for command in pending {
+            let authority = self.io.core.request_contexts.cancel_authority(command);
+            let mut cx = Cx {
+                now,
+                store: &mut self.store,
+                io: &mut self.io,
+            };
+            let error = VenueError::new("Extra cancellation interrupted by a bulk cancel");
+            let result = match authority {
+                Some(request_context_registry::CancelAuthority::Context(context)) => {
+                    cx.fail_context(&context, error)
+                }
+                #[cfg(feature = "http-plans")]
+                Some(request_context_registry::CancelAuthority::Preflight(preflight)) => {
+                    cx.fail_preflight(&preflight, error)
+                }
+                #[cfg(feature = "http-plans")]
+                Some(request_context_registry::CancelAuthority::Plan(plan)) => {
+                    cx.fail_plan_owned(&plan, error)
+                }
+                None => {
+                    cx.store.finish_visible_cancel(command);
+                    Ok(())
+                }
+            };
+            result.expect("extra cancellation retirement outside callback");
+        }
+        self.flush_http_owner_retirements();
+        self.store
+            .retain_visible_cancels(&self.io.core.visible_cancel_commands);
     }
 
     fn handle_received(&mut self, now: f64, event: Event<'_>) {
@@ -6840,7 +6910,8 @@ impl<V: Venue> Engine<V> {
             }
             Event::Command(command) => {
                 let command = if let Command::CancelVisibleOrder { command, order } = command {
-                    if !cx.io.core.frame_fed || !cx.store.keep_visible_cancel_order(&order) {
+                    if !cx.io.core.frame_fed || !cx.store.keep_visible_cancel_order(command, &order)
+                    {
                         cx.refuse_before_entry(
                             command,
                             VenueError::new(
@@ -6850,6 +6921,7 @@ impl<V: Venue> Engine<V> {
                         );
                         return;
                     }
+                    cx.io.core.visible_cancel_commands.push(command);
                     Command::CancelOrders {
                         command,
                         ids: vec![order.id],

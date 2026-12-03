@@ -77,6 +77,7 @@ pub struct Store {
     /// Open rows a snapshot dropped and nothing has shown since, oldest first, with
     /// when: the order may still rest, so a cancel by its id can still name its symbol.
     lost_orders: VecDeque<(f64, Order)>,
+    visible_cancel_orders: HashMap<crate::CommandId, Order>,
     /// Selective read fence: only `invalidate_order_snapshots` advances it.
     order_snapshot_epoch: Epoch,
     /// Which read the rows are as fresh as, and which reads may replace them.
@@ -695,8 +696,8 @@ impl Store {
         self.orders.iter().find(|order| order.id == id)
     }
 
-    /// The last row of an order a snapshot dropped while it was still open, for a
-    /// day and among the latest 64. Any later row of it, or its removal, forgets it.
+    /// A dropped open row, for a day and among the latest 64, or an active UI cancel's
+    /// pinned row. A later native row or explicit removal supersedes either copy.
     pub fn lost_order(&self, id: &str) -> Option<&Order> {
         if self.order(id).is_some() {
             return None;
@@ -706,29 +707,56 @@ impl Store {
             .rev()
             .find(|(at, order)| order.id == id && self.clock - at < LOST_ORDER_KEPT_MS)
             .map(|(_, order)| order)
+            .or_else(|| {
+                self.visible_cancel_orders
+                    .values()
+                    .find(|order| order.id == id)
+            })
     }
 
-    /// Keep a UI-visible open row for a cancel without publishing it as current state.
-    /// Native evidence wins over the UI copy, including terminal or conflicting rows.
-    pub(crate) fn keep_visible_cancel_order(&mut self, order: &Order) -> bool {
+    /// Pin a UI-only row until its cancel settles without evicting native lost copies.
+    /// Current rows need no extra cancel; native kept identity wins over UI identity.
+    pub(crate) fn keep_visible_cancel_order(
+        &mut self,
+        command: crate::CommandId,
+        order: &Order,
+    ) -> bool {
         let open = |row: &Order| !matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled);
-        if order.id.is_empty() || order.symbol.is_empty() || !open(order) {
+        if order.id.is_empty()
+            || order.symbol.is_empty()
+            || !open(order)
+            || self.order(&order.id).is_some()
+        {
             return false;
         }
-        if let Some(known) = self.order(&order.id).or_else(|| self.lost_order(&order.id)) {
-            return known.symbol == order.symbol && open(known);
+        if self
+            .visible_cancel_orders
+            .values()
+            .any(|known| known.id == order.id)
+        {
+            return false;
         }
-        self.lost_orders
-            .retain(|(at, _)| self.clock - at < LOST_ORDER_KEPT_MS);
-        if self.lost_orders.len() == LOST_ORDERS_KEPT {
-            self.lost_orders.pop_front();
+        let kept = self.lost_order(&order.id).unwrap_or(order);
+        if kept.symbol != order.symbol || !open(kept) {
+            return false;
         }
-        self.lost_orders.push_back((self.clock, order.clone()));
+        self.visible_cancel_orders.insert(command, kept.clone());
         true
+    }
+
+    pub(crate) fn retain_visible_cancels(&mut self, commands: &[crate::CommandId]) {
+        self.visible_cancel_orders
+            .retain(|command, _| commands.contains(command));
+    }
+
+    pub(crate) fn finish_visible_cancel(&mut self, command: crate::CommandId) {
+        self.visible_cancel_orders.remove(&command);
     }
 
     /// A venue reported these orders finished: their kept copies, if any, end.
     pub fn forget_lost_orders(&mut self, ids: &[&str]) {
+        self.visible_cancel_orders
+            .retain(|_, order| !ids.contains(&order.id.as_str()));
         if !self.lost_orders.is_empty() {
             self.lost_orders
                 .retain(|(_, order)| !ids.contains(&order.id.as_str()));
