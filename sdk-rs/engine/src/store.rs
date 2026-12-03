@@ -708,6 +708,17 @@ impl Store {
             .map(|(_, order)| order)
     }
 
+    /// Every kept copy [`Store::lost_order`] still answers, e.g. to find the dropped
+    /// legs a native parent cancel also ends.
+    pub fn lost_orders(&self) -> impl Iterator<Item = &Order> {
+        self.lost_orders
+            .iter()
+            .filter(|(at, order)| {
+                self.clock - at < LOST_ORDER_KEPT_MS && self.order(&order.id).is_none()
+            })
+            .map(|(_, order)| order)
+    }
+
     /// A venue reported these orders finished: their kept copies, if any, end.
     pub fn forget_lost_orders(&mut self, ids: &[&str]) {
         if !self.lost_orders.is_empty() {
