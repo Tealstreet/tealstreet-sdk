@@ -3021,6 +3021,20 @@ combined keeps its cap. Rule 17 gives ceil((3045393 + 10 KiB) / 1 KiB) KiB = 305
 | --- | ---: | ---: | ---: |
 | woo | 3045393 | 3045376 | 3056640 |
 
+## 2026-12-03 — #4073 restores the master combined cap at `242fd0f1`
+
+Merged PRs each fit the previous headroom but together exceed it. Master Rust SDK runs fail
+`combined consumers` from `82c320e8` (18565686) through `e3a99c86` (job 144358567971,
+18571234). Without the combined package, the WASM caps and beta wasm release runs cannot
+download `replay-combined-package`. #4054 then merged with its own cap (18573312). At #4073
+head `87b90574` (master `242fd0f1` plus this PR), `combined consumers` measures 18577572
+(job 144383728629), and every venue family passes. Rule 17 gives
+ceil((18577572 + 10 KiB) / 1 KiB) KiB = 18588672.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18577572 | 18573312 | 18588672 |
+
 ## 2026-12-03 — #4070 raises the combined cap
 
 At #4070 head `c8bd563a` (merged onto master `78f64546`), Rust SDK run 47124519704
@@ -3033,11 +3047,16 @@ and keeps its cap. Rule 17 gives ceil((18581797 + 10 KiB) / 1 KiB) KiB = 1859276
 
 Re-measured at head `0e52d75a` merged onto master `df48f8ce`: 18590862 B against
 master's own 18570866 (run 47132091147, job 144345416335), so #4070 grows combined
-by 19996 B. Master `242fd0f1` then raised combined to 18573312 for GRVT
-fill-after-cancel (`1e652ee4`) and measures 18577572 in run 47141914967 (job
-144380581108). Merging master into #4070 takes rule 17 on that base:
-ceil((18577572 + 19996 + 10 KiB) / 1 KiB) KiB = 18608128.
+by 19996 B.
+
+Re-measured at head `57e02a2b` (TEAL-307 added) merged onto master `242fd0f1`: Rust SDK
+run 47152602047, `combined consumers` job 144419031036 measures 18597881 B. Master
+`242fd0f1` alone measures 18577572 (run 47141914967, job 144380581108), and master
+`3890c746` (#4073, caps only) measures the same 18577572 (run 47159112079, `replay
+combined consumers` job 144442453875), so #4070 grows combined by 20309 B. #4073 set
+master's combined to 18588672; rule 17 on that base gives
+ceil((18577572 + 20309 + 10 KiB) / 1 KiB) KiB = 18608128.
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined | 18597568 (18577572 + 19996) | 18573312 | 18608128 |
+| combined | 18597881 (18577572 + 20309) | 18588672 | 18608128 |
