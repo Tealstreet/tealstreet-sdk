@@ -2069,6 +2069,7 @@ impl Hyperliquid {
         if !self.amend_read_pending(cx, id, amend) {
             return;
         }
+        let spot_account = self.spot;
         let job = self.trading.active.as_mut().unwrap();
         // A job popped inside another's callback cannot open a read until it returns.
         if read.is_err() && std::mem::take(&mut self.trading.amend_issuing) {
@@ -2109,7 +2110,15 @@ impl Hyperliquid {
             }
             let market = cx.store.market(&opts.symbol).ok_or("Market not found")?;
             let remaining = num::adjust(opts.amount, market.precision.amount);
-            let value = remaining * opts.price.unwrap_or(0.0);
+            // HL values a limit at the price it receives, after wire rounding (TEAL-246).
+            let price = match (opts.kind, opts.price) {
+                (OrderType::Limit, Some(price)) => {
+                    let spot = spot_account || market.is_spot == Some(true);
+                    price_wire(price, market.precision.amount, spot)?.parse().unwrap_or(0.0)
+                }
+                (_, price) => price.unwrap_or(0.0),
+            };
+            let value = remaining * price;
             if opts.amount > 0. && (remaining < market.limits.amount.min || remaining <= 0.) {
                 return Err("Hyperliquid replacement remainder is below the lot minimum; the order was not changed".into());
             }

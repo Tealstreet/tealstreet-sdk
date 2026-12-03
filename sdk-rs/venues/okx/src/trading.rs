@@ -2329,7 +2329,11 @@ impl Okx {
                 self.account_after_settings(cx);
                 Ok("[]".into())
             }
-            Finish::Amend(id) => serde_json::to_string(&[id]).map_err(|e| e.to_string()),
+            Finish::Amend(id) => {
+                // The ack answers the command and moves no row (TEAL-226).
+                self.schedule_amend_census(cx);
+                serde_json::to_string(&[id]).map_err(|e| e.to_string())
+            }
             Finish::Ids => serde_json::to_string(&job.ids).map_err(|e| e.to_string()),
             Finish::Empty => Ok("[]".into()),
         }

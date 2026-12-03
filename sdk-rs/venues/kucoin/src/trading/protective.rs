@@ -5,9 +5,9 @@ use safe_cex_engine::classify::{
 };
 use safe_cex_engine::credential_selection::{CredentialRole, Selection};
 use safe_cex_engine::request_context::{
-    Context, Error, HttpOwnerRetirement, HttpRelease, Operation, Plan, Preflight, PreflightPolicy,
-    PreflightPurpose, ReconciliationData,
-    plan::{CallAuth, SerialCall, SerialPolicy, Slot},
+    Context, Error, HttpOwnerRetirement, HttpRelease, Operation, Plan, Policy, Preflight,
+    PreflightPolicy, PreflightPurpose, ReconciliationData, RetryPolicy,
+    plan::{CallAuth, CallTerms, RetryWindow, SerialCall, SerialPolicy, Slot},
 };
 use safe_cex_engine::signing::Identity;
 
@@ -101,6 +101,16 @@ struct Run {
     stop: Option<Box<StopProtect>>,
     cancelled: bool,
     restore_taken: bool,
+    /// The in-flight band read, then whether the band admitted the replacement.
+    band: Option<Context>,
+    band_checked: bool,
+}
+/// KuCoin's live limit-price band, read before a guarded limit amend's plan (TEAL-242).
+pub struct BandRead {
+    command: CommandId,
+    preflight: Preflight,
+    context: Context,
+    band: Band,
 }
 pub struct Request {
     command: CommandId,
@@ -333,6 +343,8 @@ impl Kucoin {
                 stop: None,
                 cancelled: false,
                 restore_taken: false,
+                band: None,
+                band_checked: false,
             },
         );
         if !self.account_metadata_ready(cx, &symbol) {
@@ -380,6 +392,7 @@ impl Kucoin {
         };
         let mut run = self.trading.protective.runs.remove(&command).unwrap();
         let result = (|| {
+            run.guards.clear();
             if run
                 .related
                 .iter()
@@ -444,6 +457,7 @@ impl Kucoin {
                 .and_then(|e| e.filled_in_placement_units)
                 .unwrap_or(parent.filled / crate::account::contract_size(cx.store, &parent.symbol));
             let step = cancel(&parent.id, &api_symbol(cx.store, &parent.symbol));
+            let band = Band::of(cx, &opts);
             run.replacement = Some(Replacement {
                 amended: (run.original.side, run.original.kind),
                 id: parent.id,
@@ -454,15 +468,19 @@ impl Kucoin {
                 read_retries: 0,
             });
             run.stop = Some(stop);
-            Ok(step)
+            Ok((step, band))
         })();
-        let step = match result {
+        let (step, band) = match result {
             Ok(step) => step,
             Err(error) => {
                 let _ = cx.fail_preflight(preflight, not_sent(error));
                 return;
             }
         };
+        if let Some(band) = band.filter(|_| !run.band_checked) {
+            self.protective_band_start(cx, command, run, preflight, band);
+            return;
+        }
         let (plan, slot) = match cx.admit_serial_plan(
             preflight,
             WRITE,
@@ -482,6 +500,106 @@ impl Kucoin {
         run.plan = Some(plan.clone());
         self.trading.protective.runs.insert(command, run);
         self.protective_issue(cx, command, plan, slot, At::Cancel, step);
+    }
+    fn protective_band_start(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        mut run: Run,
+        preflight: &Preflight,
+        band: Band,
+    ) {
+        let context = match cx.preflight_public_read_context(
+            preflight,
+            Policy {
+                operation: Operation::Read,
+                credential: None,
+                timeout_ms: READ.timeout_ms,
+                pacing: None,
+                retry: RetryPolicy::Never,
+            },
+            CallTerms {
+                wait_ms: 0,
+                timeout_ms: READ.timeout_ms,
+                attempts: 1,
+                retry_window: RetryWindow::FreshAttempt,
+            },
+        ) {
+            Ok(context) => context,
+            Err(error) => {
+                let _ = cx.fail_preflight(preflight, error.venue_error().outcome(Outcome::NotSent));
+                return;
+            }
+        };
+        let path = band.path();
+        let unreadable = band.unreadable();
+        run.band = Some(context.clone());
+        self.trading.protective.runs.insert(command, run);
+        let read = BandRead {
+            command,
+            preflight: preflight.clone(),
+            context: context.clone(),
+            band,
+        };
+        if cx
+            .request_managed(
+                context,
+                None,
+                Method::Get,
+                format!("{}{}", crate::REST, crate::encoded_path(&path)),
+                None,
+                Pending::Band(read),
+            )
+            .is_err()
+        {
+            self.trading.protective.runs.remove(&command);
+            let _ = cx.fail_preflight(preflight, not_sent(unreadable));
+        }
+    }
+    /// The run still waiting on exactly this band read.
+    fn band_run(&mut self, read: &BandRead) -> Option<Run> {
+        let runs = &mut self.trading.protective.runs;
+        runs.get(&read.command)
+            .filter(|run| {
+                run.preflight.owner() == read.preflight.owner()
+                    && run.band.as_ref() == Some(&read.context)
+            })
+            .is_some()
+            .then(|| runs.remove(&read.command).unwrap())
+    }
+    pub(crate) fn protective_band_response(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: BandRead,
+        status: u16,
+        body: &str,
+    ) {
+        if cx
+            .validate_preflight_delivery(&read.preflight, &read.context)
+            .is_err()
+        {
+            return;
+        }
+        let Some(mut run) = self.band_run(&read) else {
+            return;
+        };
+        if let Err(message) = read.band.check(status, body) {
+            let _ = cx.fail_preflight(&read.preflight, not_sent(message));
+            return;
+        }
+        if let Err(error) = cx.finish_preflight_call(&read.preflight, &read.context) {
+            let _ = cx.fail_preflight(&read.preflight, error.venue_error());
+            return;
+        }
+        run.band = None;
+        run.band_checked = true;
+        self.trading.protective.runs.insert(read.command, run);
+        self.protective_ready(cx, &read.preflight);
+    }
+    pub(crate) fn protective_band_failed(&mut self, cx: &mut Cx<'_, Pending>, read: BandRead) {
+        if self.band_run(&read).is_some() {
+            let _ = cx.fail_preflight(&read.preflight, not_sent(read.band.unreadable()));
+        }
     }
     pub(crate) fn protective_plan_ready(&mut self, cx: &mut Cx<'_, Pending>, plan: &Plan) {
         let Some(command) = self.trading.protective.runs.iter().find_map(|(id, run)| {

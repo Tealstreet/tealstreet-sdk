@@ -12,6 +12,8 @@ use support::credentials::Options;
 
 #[path = "trading/allocation.rs"]
 mod allocation;
+#[path = "trading/limit_band.rs"]
+mod limit_band;
 
 struct Harness {
     engine: Engine<Kucoin>,
@@ -314,6 +316,29 @@ impl Harness {
             r#"{{"code":"200000","data":{{"id":"{id}","isActive":false,"cancelExist":true,"status":"done","size":{size},"filledSize":{filled}}}}}"#
         ));
         self.pace();
+    }
+    /// KuCoin's live band, read before a limit amend's cancel, admits its replacement.
+    fn in_band(&mut self) {
+        self.band(
+            200,
+            r#"{"code":"200000","data":{"symbol":"XBTUSDTM","buyLimit":1000000,"sellLimit":0.1}}"#,
+        );
+    }
+    fn band(&mut self, status: u16, body: &str) {
+        assert!(
+            !self.has("/api/v1/orders/"),
+            "nothing is cancelled before the band read"
+        );
+        let request = self.take("/api/v1/contracts/XBTUSDTM");
+        assert_eq!(request.method, Method::Get);
+        self.response(&request, status, body);
+        if self
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms == self.now + 20.0))
+        {
+            self.advance(20.0);
+        }
     }
 }
 fn order() -> PlaceOrderOpts {
@@ -626,6 +651,7 @@ fn first_write(h: &mut Harness, write: &str) -> HttpRequest {
                 amount: None,
             });
             h.metadata(false, "CROSS");
+            h.in_band();
             let cancel = h.take("/api/v1/orders/old");
             if write == "amend cancel" {
                 return cancel;
@@ -895,6 +921,7 @@ fn cancel_replace_uses_remaining_native_once_and_a_new_client_id() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     let cancel = h.take("/api/v1/orders/old");
     assert_eq!(cancel.method, Method::Delete);
     assert!(!h.has("/api/v1/orders"));
@@ -922,6 +949,7 @@ fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     let cancel = h.take("/api/v1/orders/old");
     h.response(
         &cancel,
@@ -969,6 +997,7 @@ fn ambiguous_cancel_prevents_replacement() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     let cancel = h.take("/api/v1/orders/old");
     h.event(Event::HttpFailed {
         request: cancel.id,
@@ -1001,6 +1030,7 @@ fn virtual_leg_amend_keeps_both_protections_and_uses_st_orders() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/api/v1/orders/parent",
         r#"{"code":"200000","data":{"cancelledOrderIds":["parent"]}}"#,
@@ -1313,6 +1343,7 @@ fn cancel_replace_waits_for_terminal_proof_and_subtracts_intervening_fills() {
             amount,
         });
         h.metadata(false, "CROSS");
+        h.in_band();
         h.reply(
             "/orders/old",
             r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1348,6 +1379,7 @@ fn fully_filled_order_during_cancel_is_not_replaced_by_price_only_amend() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1369,6 +1401,7 @@ fn failed_confirmation_reads_retry_without_sending_a_replacement() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1402,6 +1435,7 @@ fn active_cancellation_proof_has_a_bounded_poll_count() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1436,6 +1470,7 @@ fn explicit_active_flag_overrides_a_contradictory_canceled_status() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1713,6 +1748,7 @@ fn refused_amend_replacement(status: u16, body: &str) -> (String, safe_cex_engin
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     let cancel = h.take("/api/v1/orders/old");
     h.response(
         &cancel,
@@ -1967,6 +2003,10 @@ fn writes(h: &Harness) -> Vec<String> {
 /// replacement is the next write.
 fn to_replacement(h: &mut Harness, id: &str, filled: f64) -> HttpRequest {
     h.metadata(false, "CROSS");
+    // A limit replacement's band read admits it; stops read none.
+    if h.has("/api/v1/contracts/") {
+        h.in_band();
+    }
     let cancel = h.take(&format!("/api/v1/orders/{id}"));
     assert_eq!(cancel.method, Method::Delete);
     h.response(
@@ -2628,6 +2668,7 @@ fn an_ordinary_limit_amend_keeps_the_original_close_order_wire_shape() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/api/v1/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -3549,6 +3590,9 @@ fn dispatched_write_ambiguity_matrix() {
                         }
                     } else {
                         h.metadata(false, "CROSS");
+                        if operation == "amend_cancel" {
+                            h.in_band();
+                        }
                         h.take("/api/v1/orders/old")
                     }
                 }
@@ -3841,6 +3885,7 @@ fn postmerge_accepted_cancel_proof_warning_explains_uncertainty() {
     h.set_order("old", OrderType::Limit, 6.0);
     amend_stop(&mut h, "old", 120.0);
     h.metadata(false, "CROSS");
+    h.in_band();
     let cancel = h.take("/api/v1/orders/old");
     h.response(
         &cancel,

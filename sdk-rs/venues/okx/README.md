@@ -342,6 +342,21 @@ never gives algos caller IDs.
 - each result was confirmed in a fresh process;
 - a control run on the unchanged build left both `_sl` and `_tp` open.
 
+## Amend acknowledgements (TEAL-226)
+
+OKX documents an `amend-order` or `amend-algos` ack's `sCode` `0` as accepted;
+the final result arrives later in the order frame's `amendResult`. So the ack
+answers the command and moves no row. A price, size or trigger edit asks for an
+order census 250 ms after the last ack, and one confirming census 2 s after it,
+for a replica that lagged past the first. A burst of acks shares both, so it costs
+two reads. A census already running when one is due may predate the ack, so the
+next one is owed after it. The census and the private order frames move the rows,
+under the existing census ordering. A frame-fed engine reads nothing: its data
+source reports the edit in its frames.
+
+Trailing edits (cancel and re-place) and leg joins or deletions through
+`amend-algos` are cancel and placement jobs, not edits, and ask for no census.
+
 ## EEA private startup
 
 Private EEA startup authenticates the existing signed account-config read before
