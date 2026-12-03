@@ -211,10 +211,16 @@ fn position_mode_bad_request_tells_the_user_to_change_it_on_blofin() {
     }
 }
 
-/// Only the observed answer gets that wording; other code-400 replies keep their own text.
+/// Only the observed top-level answer gets that wording; other code-400 replies,
+/// nested rows included, keep their own text.
 #[test]
 fn other_position_mode_code_400_replies_keep_the_native_text() {
-    for (status, message) in [(400, "Bad Request"), (200, "Invalid parameter")] {
+    let nested = r#"{"code":"0","msg":"success","data":[{"code":"400","msg":"Bad Request"}]}"#;
+    for (status, message, body) in [
+        (400, "Bad Request", None),
+        (200, "Invalid parameter", None),
+        (200, "Bad Request", Some(nested)),
+    ] {
         let mut h = Harness::new();
         h.seed();
         let command = Command::SetPositionMode {
@@ -223,11 +229,8 @@ fn other_position_mode_code_400_replies_keep_the_native_text() {
             hedged: true,
         };
         let request = issue(&mut h, command, "set-position-mode");
-        h.respond_status(
-            request,
-            status,
-            &format!(r#"{{"code":"400","msg":"{message}"}}"#),
-        );
+        let envelope = format!(r#"{{"code":"400","msg":"{message}"}}"#);
+        h.respond_status(request, status, body.unwrap_or(&envelope));
         let [error] = h.failures.as_slice() else {
             panic!("{:?}", h.failures)
         };

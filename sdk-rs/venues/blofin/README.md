@@ -120,9 +120,9 @@ from a Tealstreet key, including `{}` and an invalid mode, while `set-margin-mod
 and `set-leverage` on the same key validate parameters (`152001`). A live probe
 on a flat account with no orders showed this on 2026-12-03 (TEAL-230). The
 request is the documented shape. The refusal is BloFin's, not the request's or
-the account's open exposure. That exact answer (HTTP 200, code `400`, "Bad Request")
+the account's open exposure. That exact top-level answer (HTTP 200, code `400`, "Bad Request")
 therefore tells the user to change position mode on BloFin and reload; any other
-code-400 reply keeps its native text. The outcome stays a refusal and the native
+code-400 reply, including a nested row, keeps its native text. The outcome stays a refusal and the native
 code/message stay in the journal.
 
 Every failed write uses the dispatched attempt's classifier verdict before
