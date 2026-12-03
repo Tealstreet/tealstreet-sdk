@@ -310,13 +310,116 @@ fn a_hedge_mode_leg_closes_through_the_entrys_position_side() {
     assert!(no_writes(&h), "{:?}", h.paths());
 }
 
+/// A partly filled entry keeps its legs, and the command says so.
+fn assert_kept_for_fill(h: &Harness) {
+    assert!(no_writes(h), "{:?}", h.paths());
+    let (_, error) = h.failures.last().expect("the kept legs are reported");
+    let text = error.legacy_text();
+    assert!(
+        text.contains("entry 77 was partly filled (0.004) before it was cancelled"),
+        "{text}"
+    );
+    assert!(
+        text.contains("stop-loss and take-profit stay open"),
+        "{text}"
+    );
+}
+
 #[test]
 fn a_fill_in_the_read_back_keeps_the_legs() {
     let mut h = ready(&format!("{LINK}B"));
     h.now += SETTLED_MS;
     cancel_and_read(&mut h, 9, "CANCELED", "0.004");
-    assert!(no_writes(&h), "{:?}", h.paths());
-    assert!(matches!(h.result(9), Some(Ok(_))), "{:?}", h.failures);
+    assert_kept_for_fill(&h);
+    let entry = h.engine.store().order("77").unwrap();
+    assert_eq!(entry.filled, 0.004);
+    assert_eq!(entry.status, OrderStatus::Canceled);
+}
+
+#[test]
+fn a_fill_only_the_read_back_shows_after_an_unknown_order_cancel_reaches_the_store() {
+    let mut h = ready(&format!("{LINK}B"));
+    h.now += SETTLED_MS;
+    cancel(&mut h, 9);
+    let entry = h.take("/fapi/v1/order");
+    assert_eq!(entry.method, Method::Delete);
+    h.reply(
+        entry.id,
+        400,
+        "",
+        r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+    );
+    let read = h.take("/fapi/v1/order");
+    assert_eq!(read.method, Method::Get, "{}", read.url);
+    h.reply(read.id, 200, "", &read_back("CANCELED", "0.004", "BOTH"));
+    assert_kept_for_fill(&h);
+    let entry = h.engine.store().order("77").unwrap();
+    assert_eq!(entry.filled, 0.004);
+    assert!(
+        (entry.remaining - 0.006).abs() < 1e-12,
+        "{}",
+        entry.remaining
+    );
+}
+
+#[test]
+fn only_a_finished_leg_status_counts_as_resolved() {
+    for status in ["CANCELED", "EXPIRED", "REJECTED", "FINISHED"] {
+        let mut h = ready(&format!("{LINK}B"));
+        h.now += SETTLED_MS;
+        cancel_and_read(&mut h, 9, "CANCELED", "0");
+        let sl = take_leg_read(&mut h, 's');
+        h.reply(
+            sl.id,
+            200,
+            "",
+            &algo_row(201, 's', "STOP_MARKET", true, "BOTH").replace("NEW", status),
+        );
+        let tp = take_leg_read(&mut h, 't');
+        h.reply(
+            tp.id,
+            200,
+            "",
+            &algo_row(202, 't', "TAKE_PROFIT_MARKET", true, "BOTH").replace("NEW", "CANCELED"),
+        );
+        assert!(no_writes(&h), "{status}: {:?}", h.paths());
+        assert!(
+            matches!(h.result(9), Some(Ok(_))),
+            "{status}: {:?}",
+            h.failures
+        );
+    }
+}
+
+#[test]
+fn a_triggering_or_triggered_leg_is_named_not_resolved() {
+    for status in ["TRIGGERING", "TRIGGERED", "PAUSED"] {
+        let mut h = ready(&format!("{LINK}B"));
+        h.now += SETTLED_MS;
+        cancel_and_read(&mut h, 9, "CANCELED", "0");
+        let sl = take_leg_read(&mut h, 's');
+        h.reply(
+            sl.id,
+            200,
+            "",
+            &algo_row(201, 's', "STOP_MARKET", true, "BOTH").replace("NEW", status),
+        );
+        let tp = take_leg_read(&mut h, 't');
+        h.reply(
+            tp.id,
+            200,
+            "",
+            &algo_row(202, 't', "TAKE_PROFIT_MARKET", true, "BOTH").replace("NEW", "CANCELED"),
+        );
+        assert!(no_writes(&h), "{status}: {:?}", h.paths());
+        let (_, error) = h.failures.last().expect("the leg is named");
+        let text = error.legacy_text();
+        assert!(
+            text.contains("stop-loss of cancelled entry 77")
+                && text.contains(&format!("its status is {status}")),
+            "{status}: {text}"
+        );
+    }
 }
 
 #[test]
