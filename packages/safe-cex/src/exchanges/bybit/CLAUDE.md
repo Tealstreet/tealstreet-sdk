@@ -2049,7 +2049,7 @@ known TS defects and live-connectivity limits are recorded in
 `docs/plans/BYBIT_VARIANTS_PORT.md` and
 `docs/plans/RUST_PRODUCT_SEMANTICS.md`.
 
-Rust linear-category Market Partial position TP/SL price-only edits that keep
+Rust non-Hyro linear-category Market Partial position TP/SL price-only edits that keep
 the same kind first use native `/v5/order/amend`, with tick rounding and no
 cancel/recreate unless a clean 2xx `110060` refuses it (TEAL-312). See the
 [write-plan contract](../../../../../sdk-rs/venues/bybit/write-plan.md) for
