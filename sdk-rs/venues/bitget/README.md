@@ -136,6 +136,19 @@ is still refused NotSent and never guessed onto a symbol: "Open orders are still
 loading" while the store's orders are unloaded, otherwise "isn’t among your open
 orders".
 
+An entry's preset TP/SL shares the entry's native id, so cancelling only the leg
+never sends that id to a cancel endpoint, which would end the entry. A Classic leg
+on a listed, open, unfilled limit entry is removed by `modify-order` with that
+preset at `"0"` and the sibling restated, since Classic drops an omitted preset
+([Classic modify-order](https://www.bitget.com/api-doc/contract/trade/Modify-Order):
+"If there was a SL value and a 0 is filled in…, the existing SL will be deleted";
+"modify the preset TPSL will not cancel the old order"). The entry and sibling stay.
+The reply must echo the entry's id: an Unknown answer keeps every row and is never
+resent, and a refusal changes nothing. A dropped leg's kept copy, an unlisted, partly
+filled or non-limit entry, and any UTA entry leg (v3 `modify-order` needs a qty or
+price beside the preset) are refused NotSent. A leg named with its entry still rides
+the entry's single cancel.
+
 Classic entry presets expose no documented trigger selector; their default is
 UNPROVEN without a DEMO capture. Explicit selections refuse before send, and
 preset children retain only their returned `fill_price` / `mark_price` reference.
