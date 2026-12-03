@@ -8,10 +8,11 @@ use safe_cex_engine::model::*;
 use safe_cex_engine::request_context::{Operation, Policy, RetryPolicy};
 use safe_cex_engine::text::JoinWith;
 use safe_cex_engine::{
-    Command, CommandId, Cx, ErrorKind, Method, Outcome, Response, TimerId, VenueError, num,
+    Command, CommandId, Cx, ErrorKind, Method, Outcome, RequestId, Response, TimerId, VenueError,
+    num,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 pub(crate) mod managed;
 pub(crate) mod protection;
@@ -20,6 +21,7 @@ const SUBMIT: &str = "/api/v1/private/order/submit";
 const BATCH: &str = "/api/v1/private/order/submit_batch";
 const PLAN: &str = "/api/v1/private/planorder/place/v2";
 const STOP: &str = "/api/v1/private/stoporder/place";
+const BAND: &str = "/api/v1/contract/ticker";
 
 fn local_mutation_policy() -> Policy {
     Policy {
@@ -75,6 +77,14 @@ pub enum Call {
         intent: AmendIntent,
         attempt: u8,
     },
+    /// MEXC's live limit-price band, read just before an amend's cancel (TEAL-29).
+    BandRead {
+        symbol: String,
+        market: String,
+        side: OrderSide,
+        price: f64,
+        tick: f64,
+    },
 }
 #[derive(Clone)]
 pub struct AmendIntent {
@@ -100,6 +110,8 @@ pub struct Job {
     replaces: Option<String>,
     protection: Option<Box<protection::Edit>>,
     managed: Option<managed::Run>,
+    telemetry_request: Option<RequestId>,
+    telemetry_status: Option<u16>,
 }
 #[derive(Default)]
 pub struct Trading {
@@ -111,6 +123,8 @@ pub struct Trading {
     batch_denied: bool,
     read_retry: Option<(TimerId, Request)>,
     retired_managed: bool,
+    /// Each symbol's published `(bidLimitPriceRate, askLimitPriceRate)` limit-price band.
+    pub(crate) price_limits: HashMap<String, (f64, f64)>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -240,6 +254,104 @@ fn json<T: Serialize>(value: &T) -> Result<String, String> {
 }
 
 impl MexcFutures {
+    /// The read of MEXC's live limit-price band that must precede the cancel of an amend whose
+    /// replacement is a limit at `price` (TEAL-29). Contracts publishing no band rate skip it.
+    pub(crate) fn band_step(
+        &self,
+        cx: &Cx<'_, Pending>,
+        order: &Order,
+        price: f64,
+    ) -> Option<Step> {
+        if order.kind != OrderType::Limit {
+            return None;
+        }
+        let (bid, ask) = self.trading.price_limits.get(&order.symbol).copied()?;
+        let banded = match order.side {
+            OrderSide::Buy => bid > 0.0,
+            OrderSide::Sell => ask > 0.0,
+        };
+        let market = cx.store.market(&order.symbol)?;
+        banded.then(|| Step {
+            receipts: Vec::new(),
+            path: BAND,
+            body: String::new(),
+            call: Call::BandRead {
+                symbol: order.symbol.clone(),
+                market: market.id.clone(),
+                side: order.side,
+                price: num::adjust(price, market.precision.price),
+                tick: market.precision.price,
+            },
+        })
+    }
+
+    /// MEXC's ticker carries the exact band it enforces: live, a buy past `maxBidPrice` drew
+    /// 2003 "Exceeded the maximum buying price". Past it, or unreadable, nothing is cancelled.
+    fn band_response(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        response: Response<'_>,
+    ) {
+        let Call::BandRead {
+            symbol,
+            side,
+            market: _,
+            price,
+            tick,
+        } = &request.call
+        else {
+            return;
+        };
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Band {
+            max_bid_price: Option<f64>,
+            min_ask_price: Option<f64>,
+        }
+        #[derive(Deserialize)]
+        struct Reply {
+            success: Option<bool>,
+            data: Option<Band>,
+        }
+        let band = serde_json::from_str::<Reply>(response.body)
+            .ok()
+            .filter(|reply| (200..300).contains(&response.status) && reply.success == Some(true))
+            .and_then(|reply| reply.data);
+        let limit = band.and_then(|band| match side {
+            OrderSide::Buy => band.max_bid_price,
+            OrderSide::Sell => band.min_ask_price,
+        });
+        let refusal = match limit.filter(|limit| limit.is_finite() && *limit > 0.0) {
+            None => Some(band_unreadable(symbol)),
+            Some(limit) => {
+                // Both are tick prices: half a tick absorbs f64 error and nothing else.
+                let breached = match side {
+                    OrderSide::Buy => *price - limit > tick / 2.0,
+                    OrderSide::Sell => limit - *price > tick / 2.0,
+                };
+                breached.then(|| {
+                    let (kind, edge) = match side {
+                        OrderSide::Buy => ("buy", "maximum buying price"),
+                        OrderSide::Sell => ("sell", "minimum selling price"),
+                    };
+                    format!(
+                        "Your {symbol} order was not changed: a {kind} limit at {} is past MEXC's {edge} of {}",
+                        num::format(*price),
+                        num::format(limit),
+                    )
+                })
+            }
+        };
+        match refusal {
+            Some(message) => self.trade_failed(cx, request.command, not_sent(message)),
+            None => {
+                self.trading.waiting = false;
+                self.advance_trade(cx);
+            }
+        }
+    }
+
     fn order_rails(&self, symbol: &str) -> Rails {
         self.account.rails.get(symbol).copied().unwrap_or(Rails {
             long: 20.0,
@@ -940,6 +1052,7 @@ impl MexcFutures {
                         replacement_fits(cx, &o.symbol, left)
                             .map_err(|error| format!("{error}; the order is unchanged"))?;
                     }
+                    let band = opts.price.and_then(|price| self.band_step(cx, o, price));
                     let mut replacement = self.placement(cx, opts)?;
                     if let Call::Place { amend, .. } = &mut replacement.call {
                         *amend = Some(AmendIntent {
@@ -949,6 +1062,9 @@ impl MexcFutures {
                     }
                     let mut steps = self.cancel_steps(cx, &[id])?;
                     steps.push_back(replacement);
+                    if let Some(band) = band {
+                        steps.push_front(band);
+                    }
                     Ok(steps)
                 })();
                 (command, result, 450.0)
@@ -1130,6 +1246,8 @@ impl MexcFutures {
                 replaces,
                 protection,
                 managed,
+                telemetry_request: None,
+                telemetry_status: None,
             });
             self.advance_trade(cx);
         }
@@ -1186,6 +1304,17 @@ impl MexcFutures {
         } = step.call
         {
             self.send_protective_read(cx, command, page, after_cancel, attempt);
+            return;
+        }
+        if matches!(step.call, Call::BandRead { .. }) {
+            self.read_amend(
+                cx,
+                Request {
+                    command,
+                    call: step.call,
+                    revision: self.account.revision,
+                },
+            );
             return;
         }
         if let Call::Place {
@@ -1289,6 +1418,27 @@ impl MexcFutures {
             self.advance_trade(cx);
         }
     }
+    pub(crate) fn note_trading_request(&mut self, command: CommandId, request: RequestId) {
+        if let Some(job) = self
+            .trading
+            .active
+            .as_mut()
+            .filter(|job| job.command == command)
+        {
+            job.telemetry_request = Some(request);
+            job.telemetry_status = None;
+        }
+    }
+    pub(crate) fn note_trading_response(&mut self, command: CommandId, status: u16) {
+        if let Some(job) = self
+            .trading
+            .active
+            .as_mut()
+            .filter(|job| job.command == command)
+        {
+            job.telemetry_status = Some(status);
+        }
+    }
     pub fn trade_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1339,6 +1489,18 @@ impl MexcFutures {
                 error.outcome = None;
             }
             let failed_index = job.failed_index.unwrap_or(job.ids.len());
+            // Engine-sealed managed failures never reach trade_failed; the hook reports them.
+            if error.outcome == Some(Outcome::Unknown)
+                && let Some(request) = job.telemetry_request
+            {
+                let event = crate::unknown_outcome::native(
+                    command,
+                    request,
+                    job.telemetry_status,
+                    &job.ids,
+                );
+                cx.event(event.level, event.code, event.message, event.fields);
+            }
             if let Some(run) = job.managed {
                 Self::finish_protective(
                     cx,
@@ -1354,11 +1516,14 @@ impl MexcFutures {
         }
         self.advance_trade(cx);
     }
+    /// The trading reads that precede a write: an amended order, or MEXC's band before a cancel.
     fn read_amend(&mut self, cx: &mut Cx<'_, Pending>, request: Request) {
-        let Call::AmendRead { intent, .. } = &request.call else {
-            return;
+        let path = match &request.call {
+            Call::AmendRead { intent, .. } => format!("/api/v1/private/order/get/{}", intent.id),
+            // A public read: its query rides in the path, so the signed payload stays empty.
+            Call::BandRead { market, .. } => format!("{BAND}?symbol={market}"),
+            _ => return,
         };
-        let path = format!("/api/v1/private/order/get/{}", intent.id);
         self.trading.waiting = true;
         self.signed(
             cx,
@@ -1618,6 +1783,7 @@ impl MexcFutures {
         {
             return;
         }
+        self.note_trading_response(request.command, response.status);
         if let Call::ProtectiveRead {
             page,
             after_cancel,
@@ -1651,6 +1817,10 @@ impl MexcFutures {
         };
         if matches!(&request.call, Call::AmendRead { .. }) {
             self.amend_response(cx, request, response);
+            return;
+        }
+        if let Call::BandRead { .. } = &request.call {
+            self.band_response(cx, request, response);
             return;
         }
         let envelope = serde_json::from_str::<Envelope<'_>>(response.body);
@@ -1947,7 +2117,9 @@ impl MexcFutures {
                         }
                     });
                 }
-                Call::AmendRead { .. } | Call::ProtectiveRead { .. } => unreachable!(),
+                Call::AmendRead { .. } | Call::ProtectiveRead { .. } | Call::BandRead { .. } => {
+                    unreachable!()
+                }
                 Call::Mode { hedged } => {
                     if self.account.mode_revision > request.revision {
                         return Ok(());
@@ -2033,6 +2205,10 @@ impl MexcFutures {
 }
 
 /// Refused before any request was sent.
+/// A band read that failed refuses the amend; the order was never touched.
+pub(crate) fn band_unreadable(symbol: &str) -> String {
+    format!("Your {symbol} order was not changed: MEXC's price limits couldn't be read. Try again.")
+}
 fn not_sent(message: impl Into<String>) -> VenueError {
     VenueError::new(message).outcome(Outcome::NotSent)
 }

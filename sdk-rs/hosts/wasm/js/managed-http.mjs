@@ -1,5 +1,5 @@
 import { failureErrorName, requestFailureFields, transportFailureMessage } from './request-failure.mjs';
-import { bindGroup } from './managed-http-group.mjs';
+import { bindGroup, observeResponse } from './managed-http-group.mjs';
 
 /** Closed transport preparation errors; arbitrary provider text never crosses the wire. */
 export class HttpPreparationError extends Error {
@@ -11,6 +11,9 @@ export class HttpPreparationError extends Error {
     this.code = `HTTP_PREPARATION_${reason.replace(/[A-Z]/g, (letter) => `_${letter}`).toUpperCase()}`;
   }
 }
+/** Why the engine called a request off; hosts filter reporting on this exact text. */
+export const ENGINE_CANCEL_REASON = () => new DOMException('HTTP request cancelled by the engine', 'AbortError');
+
 function preparationReason(error, fallback) {
   switch (error?.code) {
     case 'HTTP_PREPARATION_UNSUPPORTED': return 'unsupported';
@@ -25,6 +28,35 @@ function preparationReason(error, fallback) {
     case 'HTTP_PREPARATION_NETWORK': return 'network';
     default: return fallback;
   }
+}
+
+// Closed /info admission state a host attaches to its refusal; anything else is dropped.
+const admissionCounts = Object.freeze(['info_weight', 'info_queue_depth', 'info_queue_ahead', 'info_debt_ms', 'info_pause_ms']);
+const admissionLabels = Object.freeze({
+  info_read_class: new Set(['normal', 'critical', 'bulk', 'reconciliation']),
+  info_admission_stage: new Set(['prepare', 'dispatch']),
+  info_storage: new Set(['shared', 'fallback', 'memory']),
+});
+function admissionFields(error) {
+  let facts;
+  try {
+    facts = Object.getOwnPropertyDescriptor(error, 'admission')?.value;
+  } catch { return {}; }
+  if (!facts || typeof facts !== 'object') return {};
+  const fields = {};
+  try {
+    for (const name of admissionCounts) {
+      const value = Object.getOwnPropertyDescriptor(facts, name)?.value;
+      if (Number.isFinite(value)) fields[name] = duration(value);
+    }
+    for (const [name, allowed] of Object.entries(admissionLabels)) {
+      const value = Object.getOwnPropertyDescriptor(facts, name)?.value;
+      if (allowed.has(value)) fields[name] = value;
+    }
+    const changed = Object.getOwnPropertyDescriptor(facts, 'info_generation_changed')?.value;
+    if (typeof changed === 'boolean') fields.info_generation_changed = changed;
+  } catch { return {}; }
+  return fields;
 }
 
 // Numeric ABI follows the engine's repr(u8) RequestClass. Strings and formatting
@@ -67,7 +99,7 @@ export class ManagedHttp {
     if (!resource) return;
     this.resources.delete(token);
     this.host.stageCauses.delete(`prepare:${token}`);
-    resource.controller.abort();
+    resource.controller.abort(ENGINE_CANCEL_REASON());
     if (resource.wake !== undefined) this.host.transport.clearTimeout(resource.wake);
     try { resource.bound?.cancel?.(); } catch { /* Keep releasing the preparation. */ }
     try { resource.prepared?.cancel?.(); } catch { /* No resource cleanup can suppress engine settlement. */ }
@@ -111,14 +143,14 @@ export class ManagedHttp {
     return `class=${facts.requestClass} budget=${facts.budgetMs}ms elapsed=${facts.elapsedMs}ms`;
   }
 
-  failure(resource, kind, cause) {
+  failure(resource, kind, cause, admission = {}) {
     if (resource.failureReported || this.host.disposed) return;
     resource.failureReported = true;
     try {
       this.host.handlers.onEvent?.({ level: 'debug', code: 'http.request_failed',
         message: cause === 'info_admission' ? 'HTTP admission deadline expired'
           : kind === 'timeout' ? `HTTP request timed out (${this.timeoutMessage(resource)})` : 'HTTP request failed',
-        fields: { ...resource.diagnostic, ...this.preparationFacts(resource), kind, phase: resource.phase, ...(cause ? { cause } : {}), ...(kind === 'timeout' ? this.timeoutFacts(resource) : {}) } });
+        fields: { ...resource.diagnostic, ...this.preparationFacts(resource), kind, phase: resource.phase, ...(cause ? { cause, ...admission } : {}), ...(kind === 'timeout' ? this.timeoutFacts(resource) : {}) } });
     } catch { /* Diagnostic consumers cannot change request settlement or cleanup. */ }
   }
 
@@ -127,7 +159,8 @@ export class ManagedHttp {
     resource.errorName = failureErrorName(error);
     if (!this.live(token, resource)) return;
     const admission = code === 'infoAdmissionTimedOut';
-    this.failure(resource, admission || code === 'timedOut' ? 'timeout' : code, admission ? 'info_admission' : undefined);
+    this.failure(resource, admission || code === 'timedOut' ? 'timeout' : code, admission ? 'info_admission' : undefined,
+      admission ? admissionFields(error) : {});
     this.cancel(token);
     const { host } = this;
     host.run(host.invoke(host.engine.httpPreparationFailed, token, code, host.transport.now()));
@@ -144,7 +177,7 @@ export class ManagedHttp {
         if (pending) {
           this.host.primitiveSignings.delete(action.signing);
           this.host.transport.clearTimeout(pending.timer);
-          pending.controller.abort();
+          pending.controller.abort(ENGINE_CANCEL_REASON());
         }
       }
       this.cancel(token); return;
@@ -186,6 +219,7 @@ export class ManagedHttp {
         throw new HttpPreparationError('invalid');
       }
       resource.assertCurrent = host.commandAdmissions?.get(resource.command);
+      resource.owner = this.evidenceOwner(action.packet.request, resource.command);
       this.assertCurrent(resource);
       const nativeReadClass = typeof host.engine.httpReadClass === 'function'
         ? host.invoke(host.engine.httpReadClass, action.packet.request) : 0;
@@ -209,6 +243,23 @@ export class ManagedHttp {
       const id = String(++this.next);
       host.runFor(host.stageCauses.get(`prepare:${token}`), host.invoke(host.engine.httpPrepared, token, id, prepared.expiresAt, host.transport.now()));
     } catch (error) { this.fail(token, resource, preparationReason(error, 'network'), error); }
+  }
+
+  /**
+   * The command the engine says owns `request`, for timeout evidence only: queried
+   * only while a timed command is pending, and stable across re-preparation, unlike
+   * the running stage cause. Unknown (an older engine, a failed lookup) is no owner.
+   */
+  evidenceOwner(request, known) {
+    const { host } = this;
+    if (known !== undefined) return known;
+    try {
+      if (!host.timeoutEvidencePending() || typeof host.engine.httpCommandOwner !== 'function') return undefined;
+      const owner = host.invoke(host.engine.httpCommandOwner, request);
+      return Number.isSafeInteger(owner) && owner >= 0 ? owner : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   claim(token, resource, permit, request, admitted = false) {
@@ -246,7 +297,9 @@ export class ManagedHttp {
       this.notePreparation(token, resource, 'sent');
       resource.phase = 'released';
       this.assertCurrent(resource);
-      response = resource.bound.dispatch(); // Synchronous transport API handoff.
+      // Before dispatch: a dispatch that throws may already have handed the request off.
+      try { host.noteSend('http', resource.owner); } catch { /* Evidence cannot change the claim. */ }
+      response = observeResponse(resource.bound.dispatch()); // Synchronous transport API handoff.
       host.stage(host.stageCauses.get(`http:${request}`), 'sent');
     } catch (error) {
       if (resource.phase === 'released' && this.live(token, resource)) {
@@ -278,6 +331,7 @@ export class ManagedHttp {
     const { host } = this;
     try {
       const value = await response;
+      try { host.noteResponse(resource.owner); } catch { /* Evidence cannot change a response. */ }
       if (this.live(token, resource)) await host.receive(request, value, () => {
         this.assertCurrent(resource);
         return this.live(token, resource);

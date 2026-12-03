@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { engineEventClassified } from '../commandOutcome';
 import { ExchangeHealthMonitor } from './ExchangeHealthMonitor';
 
 describe('ExchangeHealthMonitor', () => {
@@ -61,6 +62,87 @@ describe('ExchangeHealthMonitor', () => {
       ).toBe('order_warning');
       expect(bitunixMonitor.hasAuthError()).toBe(false);
       bitunixMonitor.dispose();
+    });
+
+    it('classifies the reduce-only refusal and the BloFin reduce-only cancel notice as order warnings', () => {
+      const binanceMonitor = new ExchangeHealthMonitor('binance');
+      expect(
+        binanceMonitor.processMessage(
+          'Limit order BTCUSDT was rejected: the reduce-only order would not reduce a position',
+          true,
+          { kind: 'rejected', outcome: 'rejected' },
+        ),
+      ).toBe('order_warning');
+      binanceMonitor.dispose();
+      const blofinMonitor = new ExchangeHealthMonitor('blofin');
+      expect(
+        blofinMonitor.processMessage(
+          'BloFin cancelled the reduce-only sell BTCUSDT order (ID 601) seconds after accepting it. ' +
+            'Reduce-only orders are cancelled when there is no position to reduce.',
+          true,
+        ),
+      ).toBe('order_warning');
+      expect(blofinMonitor.hasAuthError()).toBe(false);
+      blofinMonitor.dispose();
+    });
+
+    it('classifies the post-only refusal and auto-cancel suffix as an order warning', () => {
+      const paradexMonitor = new ExchangeHealthMonitor('paradex');
+      expect(
+        paradexMonitor.processMessage(
+          'Paradex order rejected: POST_ONLY_WOULD_CROSS: the post-only order would have taken liquidity',
+          true,
+          { kind: 'rejected', outcome: 'rejected' },
+        ),
+      ).toBe('order_warning');
+      paradexMonitor.dispose();
+    });
+
+    it('keeps a post-only amend that cancelled the resting order out of the order warnings', () => {
+      // Binance's GTX native modify (-5022) and Kraken's editorder postWouldExecute both cancel the order.
+      const binanceMonitor = new ExchangeHealthMonitor('binance');
+      expect(
+        binanceMonitor.processMessage(
+          'Your BTCUSDT post-only order was cancelled: its new price would have filled immediately',
+          true,
+        ),
+      ).not.toBe('order_warning');
+      binanceMonitor.dispose();
+      const krakenMonitor = new ExchangeHealthMonitor('kraken');
+      expect(
+        krakenMonitor.processMessage(
+          'Kraken didn’t confirm this change: Kraken amendment rejected or identity mismatch: postWouldExecute. ' +
+            'Check your open orders before trying again.',
+          true,
+          { kind: 'rejected', outcome: 'unknown' },
+        ),
+      ).not.toBe('order_warning');
+      expect(
+        krakenMonitor.processMessage(
+          'Kraken didn’t confirm this change: Kraken placement rejected or incomplete: postWouldExecute: ' +
+            'the post-only order would have taken liquidity. Check your open orders before trying again.',
+          true,
+          { kind: 'rejected', outcome: 'unknown' },
+        ),
+      ).not.toBe('order_warning');
+      krakenMonitor.dispose();
+    });
+
+    it('keeps a lost stop whose replacement ended in the reduce-only refusal an error', () => {
+      const asterMonitor = new ExchangeHealthMonitor('asterdex');
+      // The engine's stop_gone_text with AsterDEX's normalised -2022 detail (native probe, m6t1w9).
+      const lostStop =
+        'Your BTCUSDT long position has no stop: the previous stop was cancelled and its replacement ' +
+        'was declined: the reduce-only order would not reduce a position';
+      expect(asterMonitor.processMessage(lostStop, true)).toBe('unknown');
+      expect(
+        asterMonitor.processMessage(
+          'Your BTCUSDT order was cancelled and its replacement was declined: the reduce-only order would not reduce a position',
+          true,
+          { kind: 'rejected', outcome: 'rejected' },
+        ),
+      ).toBe('order_rejected');
+      asterMonitor.dispose();
     });
 
     it('classifies Bybit agreement rejections as order warnings for HyroTrader', () => {
@@ -371,6 +453,15 @@ describe('typed classification', () => {
     // A catch-all kind never hides a text-detected auth failure.
     expect(monitor.processMessage('invalid api key', true, { kind: 'rejected' })).toBe('auth_invalid');
     expect(monitor.processMessage('something unmatched', true, { kind: 'rejected' })).toBe('order_rejected');
+  });
+
+  it('reads an engine read expiry as network only through its kind', () => {
+    const monitor = new ExchangeHealthMonitor('bybit');
+    const text = 'Request timed out (class=orderRead budget=20000ms elapsed=20003ms)';
+    // The text alone misses the `timeout` pattern; the engine's kind field carries it.
+    expect(monitor.processMessage(text, true)).toBe('unknown');
+    const event = { code: 'request.failed', fields: { kind: 'timeout', httpTimeoutRequest: '7' } };
+    expect(monitor.processMessage(text, true, engineEventClassified(event))).toBe('network');
   });
 
   it('reports an insufficient balance by its kind, even when the text matches another pattern', () => {

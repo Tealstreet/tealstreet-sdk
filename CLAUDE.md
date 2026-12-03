@@ -21,6 +21,8 @@ Ticker seen-times survive `Store::set_tickers` for unchanged prices; see
 Bitget login-only timestamp-expiry recovery samples a bounded public clock and
 re-signs on the current socket at dispatch. See `sdk-rs/venues/bitget/README.md`.
 
+Tests that build throwaway git repos must isolate the environment first (`sdk-rs/scripts/git_fixture_isolation.py`, `sdk-rs/harness/git-fixture-isolation.mjs`, `scripts/git-fixture-isolation.cjs`): an inherited `GIT_DIR` sent fixture commits into a real checkout and replaced PR #3858's branch.
+
 Synthetic-fixture scan provenance is documented beside exact historical records
 in [`.gitleaksignore`](.gitleaksignore); current fixture construction stays in its package tests.
 
@@ -28,6 +30,10 @@ Bybit REST mutation release budgets and their per-order batch floor
 are documented in [`sdk-rs/venues/bybit/README.md`](sdk-rs/venues/bybit/README.md#bybit-rest-write-pacing).
 The engine owns the clocks and fences; only a validated native `10006` rejection
 is known, never resendable. Contradictory and unproven responses remain Unknown.
+
+A Bybit amend ack answers the command but never moves a row or removes a leg: it asks
+for an order census (a snapshot on HyroTrader), and only that census and private frames
+move rows (TEAL-226). See [`sdk-rs/venues/bybit/README.md`](sdk-rs/venues/bybit/README.md#amend-acknowledgements-teal-226).
 
 Hyperliquid candle reads retain their original deadline while a requested public
 catalogue row is pending and its discovery is reading or retrying; stalled
@@ -41,6 +47,10 @@ engine or local signing, and every write is a typed v1 action over the existing
 hosted WebSocket. Current contract: `docs/plans/callers/delegated-action-frames.md`;
 older mode/transport discussions are explicitly superseded where they disagree.
 
+Crypto.com amend acks also answer the command and move no row, with the same 250 ms
+and 2 s censuses (TEAL-226). See
+[`sdk-rs/venues/cryptocom/README.md`](sdk-rs/venues/cryptocom/README.md#amend-acknowledgements-teal-226).
+
 OKX EEA config-before-catalogue startup and bounded signature refusals are
 documented in [`sdk-rs/venues/okx/README.md`](sdk-rs/venues/okx/README.md#eea-private-startup).
 OKX's native write-diagnostic section also documents empty-envelope cancellation
@@ -51,10 +61,51 @@ in `docs/plans/callers/public-key-admission.md`. The pure crypto helpers do not
 enable Session admission or venue readiness. The separate SDK/WASM device dispatch
 retains the original signing host and owner; it does not activate any server venue.
 
+A venue's post-only refusal or post-only auto-cancel keeps the words it always read and ends
+with `POST_ONLY_REFUSED` (`VenueError::post_only_refused`, TEAL-209), on the command error and the
+`order.rejected` notice alike; consumers test `ends_with`, like `REDUCE_ONLY_REFUSED`, and a message
+naming a replacement stays an error. An amend whose post-only refusal cancelled the resting order
+(Kraken edit `postWouldExecute`, Binance GTX native modify) is a loss and carries no suffix, nor do
+SDK-side NotSent post-only pre-checks.
+
 A reduce-only or `close` order carrying a non-zero stop-loss or take-profit is refused
 `NotSent` by the engine, for every venue, before any lock, fence or venue sees it
 (`PlaceOrderOpts::reduce_only_with_attached_legs`, AGT-120). The TS reference mirrors it in
 every `placeOrder`/`placeOrders` with `reduceOnlyWithAttachedLegs`.
+
+Binance USD-M/COIN-M limit amends are one native modify, so a refused move leaves the
+order resting; PM, Spot, Options and every stop keep cancel-replace. A PM or Spot limit
+whose replacement would break PERCENT_PRICE is refused before its cancel. Answer mapping,
+the band check and the modify-count limit: `sdk-rs/venues/binance/README.md` "Limit amends" (TEAL-30).
+
+Hyperliquid amends a passive plain limit with one `batchModify` (TEAL-33). HL cancels
+first, so "Error placing new order during modify" is the lost-order outcome; only its
+captured validation refusals leave the order unchanged. A GTC price that may execute keeps
+cancel-then-replace; a post-only one, or an ALO row of unknown intent after a reload, is
+refused `notSent`, never switched to GTC. See `sdk-rs/venues/hyperliquid/README.md` "Native limit amends".
+
+BingX swap LIMIT price moves use `cancelReplace`, which has no mode that keeps the original
+when the new order is refused. Quantity bounds and `tradeMinUSDT` are refused `notSent` first;
+a reply that cancelled without a replacement says so, and other backend refusals say the order
+may have been cancelled and end Unknown, so the orders are re-read (TEAL-32). See `sdk-rs/venues/bingx/README.md`.
+
+A refused Bitget Classic `modify-order` falls back to cancel-then-place only on 40922 (not a
+`live` limit) over a fill the store already holds; every other refusal leaves the order untouched. Every limit amend first checks
+the published `buy/sellLimitPriceRatio` band (TEAL-31). See `sdk-rs/venues/bitget/README.md`.
+
+Phemex moves a plain limit's price with one native `/g-orders/replace`, which keeps the order id;
+the command reports that id, so a DELEGATED receipt settles applied, not Unknown (TEAL-212). Its
+private frame reports the replaced version as `ReplaceToCanceled`/Canceled before the same id
+`ReAdded`: that row never ends the order (`OrderRow::replaced_out`). Taken as terminal, it hid live orders.
+
+MEXC has no regular-limit modify. A limit amend that would cancel first reads the live band
+(`maxBidPrice`/`minAskPrice` from the contract ticker) and refuses `NotSent` past it or when it
+cannot be read; computing it from cached quotes failed live (TEAL-29).
+See `sdk-rs/venues/mexc/README.md` "Limit amends".
+
+ApeX Omni has no order modify and enforces no limit-price band (live, TEAL-29), so amends keep
+cancel-then-replace with no band check. A code 3 replacement refusal is proven only by its exact
+margin or reduce-only key. See `sdk-rs/venues/apexomni/README.md` "Limit amends".
 
 Hyperliquid plain placement commands already queued behind a placement's write join
 that `na` action as row-attributed execution observers; each is sealed with only its
@@ -65,6 +116,14 @@ Lighter placements complete only on venue proof (an `accountOrders` row or a
 failed `tx`), never on the `sendTx` ACK alone; plain limit amends are one native
 modify, completed only by its executed `tx`. A failed or unproven transaction
 resyncs the nonce. See `sdk-rs/venues/lighter/README.md` (AGT-45, AGT-77).
+
+A split bracket's own entry and legs, never another order's rows, carry an optional
+`role` (`entry`/`takeProfit`/`stopLoss`/`other`) on OKX, Binance, BingX futures, AsterDEX,
+GRVT, Backpack limit entries, Hyperliquid and WOO, whose one positional algo holding both
+legs is `other`. Display data only, never outcome evidence (AGT-214; `delegated-order-frames.md`).
+DELEGATED receipts carry it too (`DELEGATED_LEG_ROLES` on since the router accepted it, AGT-252).
+Hosted `callMethod:done` errors already forward the engine error with roles, so readers of
+those frames must stay lenient: an unknown `role` drops only itself, never the leg or list.
 
 Bitunix keeps one position TP/SL order per position, both legs under one id, and
 a placement without a leg replaces it. The REST pending list has no `type`, so
@@ -128,9 +187,21 @@ Hyperliquid pre-send `/info` admission diagnostics retain timeout/NotSent with t
 closed `info_admission` cause. The relay/post-handoff boundary is documented in
 `sdk-rs/README.md` under Browser request-failure diagnostics.
 
+Cancelling an unfilled Backpack limit bracket entry also cancels its linked TP/SL legs
+(TEAL-180), as on OKX; a partly filled entry keeps them. Link and failure rules:
+`sdk-rs/venues/backpack/README.md` "Entry-cancel TP/SL cascade".
+
 Bybit's closed later-page read diagnostics and owning-result completeness bridge
 are documented in `sdk-rs/venues/bybit/README.md` under Later-page history failure
 diagnostics. They add no pagination, retry or write authority.
+
+Cancelling an unfilled single-lot BingX bracket entry also cancels its linked TP/SL legs
+(TEAL-179), as on OKX; a partly filled entry keeps them. Link and failure rules:
+`sdk-rs/venues/bingx/README.md` "Entry-cancel TP/SL cascade".
+
+Cancelling an unfilled single-lot WOO bracket entry also cancels its linked positional
+TP/SL (TEAL-182), unless a position on that side is open; a partly filled entry keeps it.
+Link and failure rules: `sdk-rs/venues/woo/README.md` "Entry-cancel TP/SL cascade".
 
 BingX sent cancel/amend invalid-input diagnostics carry only closed request shape;
 its bounds and replacement-provenance semantics live in `sdk-rs/venues/bingx/README.md`.

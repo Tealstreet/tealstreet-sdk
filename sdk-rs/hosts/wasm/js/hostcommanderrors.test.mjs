@@ -235,3 +235,118 @@ test('history kind, native code and closed cause survive the command promise', a
     return true;
   });
 });
+
+// TEALSTREET-NEXT-E95: OKX answers a timed-out candle read with [] after an attributed
+// "Request timed out"; the host re-reported it at error level and callers saw an answered read.
+test('a soft-shape read timeout settles [] tagged as a timeout and logs only its warning', async () => {
+  const r = rig(({ command }) => [diagnostic(command, 'Request timed out'), done(command, { result: '[]' })]);
+  const result = await r.host.command({ op: 'fetchCandles' });
+  assert.deepEqual(result, []);
+  assert.deepEqual(result.commandError, { message: 'Request timed out', kind: 'timeout' });
+  assert.deepEqual(r.logs, [{ level: 'warning', message: 'Request timed out' }]);
+});
+
+// TEALSTREET-NEXT-ECC/EK6: binance and bitget candle reads answer [] after a request that never
+// reached the venue (a tunnel drop, an offline device); that is the same transient as a timeout.
+test('a soft-shape read transport failure settles [] tagged as a network failure and logs only its warning', async () => {
+  for (const cause of ['disconnect', 'direct-fetch', 'timeout']) {
+    const message = `HTTP transport request failed (cause: ${cause})`;
+    const r = rig(({ command }) => [diagnostic(command, message), done(command, { result: '[]' })]);
+    const result = await r.host.command({ op: 'fetchCandles' });
+    assert.deepEqual(result, []);
+    assert.deepEqual(result.commandError, { message, kind: 'network' });
+    assert.deepEqual(r.logs, [{ level: 'warning', message }]);
+  }
+});
+
+// Review of #3922: only a request that never got an answer is transient. A response that failed
+// to decode, a tunnel-reported error, an unclassified throw or a cancelled request keeps its error.
+test('a soft-shape read transport failure that was answered or unclassified keeps its error report', async () => {
+  for (const cause of ['response-decode', 'tunnel', 'unknown', 'aborted', 'disposed']) {
+    const message = `HTTP transport request failed (cause: ${cause})`;
+    const r = rig(({ command }) => [diagnostic(command, message), done(command, { result: '[]' })]);
+    const result = await r.host.command({ op: 'fetchCandles' });
+    assert.deepEqual(result.commandError, { message }, cause);
+    assert.deepEqual(r.logs, [{ level: 'warning', message }, { level: 'error', message }], cause);
+  }
+});
+
+test('a soft-shape read that failed for another reason keeps its error report, untagged as a timeout', async () => {
+  const r = rig(({ command }) => [diagnostic(command, 'HTTP 502'), done(command, { result: '[]' })]);
+  const result = await r.host.command({ op: 'fetchCandles' });
+  assert.deepEqual(result.commandError, { message: 'HTTP 502' });
+  assert.deepEqual(r.logs, [{ level: 'warning', message: 'HTTP 502' }, { level: 'error', message: 'HTTP 502' }]);
+});
+
+// TEALSTREET-NEXT-EQV/EQZ: a page-engine read rejected with the host's closed transport text (a
+// tunnel drop, an engine request deadline) carries the same kind as the worker path, so the SDK
+// can tag it `transient_read_op` and the host sink applies its EGZ policy. The engine sends every
+// failure as `CommandFailed` (error plus `detail`, wasm lib.rs); the message-only shape is older.
+const failure = {
+  wire: (message, detail = {}) => ({ error: message, detail: { message, ...detail } }),
+  legacy: (message) => ({ error: message }),
+};
+
+test('a read rejected because its request was never answered carries its transient kind', async () => {
+  const unanswered = [
+    ['Request timed out', 'timeout'],
+    ['Request timed out (class=read budget=20000ms elapsed=20000ms)', 'timeout'],
+    ...['disconnect', 'direct-fetch', 'timeout'].map((cause) => [`HTTP transport request failed (cause: ${cause})`, 'network']),
+  ];
+  for (const [shape, make] of Object.entries(failure)) {
+    for (const op of ['fetchCandles', 'fetchFills', 'refreshMarkets']) {
+      for (const [message, kind] of unanswered) {
+        const r = rig(({ command }) => [done(command, make(message))]);
+        await assert.rejects(r.host.command({ op }), (error) => {
+          assert.equal(error.message, message);
+          assert.equal(error.kind, kind, `${shape} ${op}: ${message}`);
+          assert.equal(error.outcome, undefined);
+          assert.equal(error.command, undefined);
+          return true;
+        });
+      }
+    }
+  }
+});
+
+test('a read rejected after an answer, or for another reason, stays unclassified', async () => {
+  const answered = [...['response-decode', 'tunnel', 'unknown', 'aborted', 'disposed']
+    .map((cause) => `HTTP transport request failed (cause: ${cause})`), 'HTTP 502', 'Request timed out later'];
+  for (const [shape, make] of Object.entries(failure)) {
+    for (const message of answered) {
+      const r = rig(({ command }) => [done(command, make(message))]);
+      await assert.rejects(r.host.command({ op: 'fetchCandles' }), (error) => {
+        assert.equal(error.kind, undefined, `${shape}: ${message}`);
+        return true;
+      });
+    }
+  }
+});
+
+test('a read the engine already typed keeps its kind and outcome', async () => {
+  const message = 'HTTP transport request failed (cause: disconnect)';
+  const r = rig(({ command }) => [done(command, failure.wire(message, { kind: 'internal', outcome: 'unknown' }))]);
+  await assert.rejects(r.host.command({ op: 'fetchCandles' }), (error) => {
+    assert.equal(error.kind, 'internal');
+    assert.equal(error.outcome, 'unknown');
+    return true;
+  });
+});
+
+// Orders and cancels keep their reporting: a lost write response is not a transient read.
+test('a write rejected with the same transport text keeps no transient kind', async () => {
+  const messages = ['Request timed out', 'HTTP transport request failed (cause: disconnect)'];
+  for (const [shape, make] of Object.entries(failure)) {
+    for (const op of ['placeOrders', 'cancelOrders', 'amendOrder', 'setLeverage', 'cancelAccountOrders',
+      'registerCancelChecks', 'nuke', 'chaserStart']) {
+      for (const message of messages) {
+        const r = rig(({ command }) => [done(command, make(message))]);
+        await assert.rejects(r.host.command({ op }), (error) => {
+          assert.equal(error.message, message);
+          assert.equal(error.kind, undefined, `${shape} ${op}: ${message}`);
+          return true;
+        });
+      }
+    }
+  }
+});

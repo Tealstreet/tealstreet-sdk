@@ -36,6 +36,7 @@ pub mod nonce;
 pub mod num;
 #[cfg(feature = "order-locks")]
 mod order_locks;
+pub mod order_minimum;
 mod order_output;
 pub mod order_read_cover;
 pub mod paging;

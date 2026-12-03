@@ -154,12 +154,18 @@ yarn test           # Vitest
   Successful token/poll settlement rechecks wall time and cancellation before
   accepting the result: after suspension, its microtask can beat an overdue timer.
   Frozen JavaScript cannot reject on time; elapsed diagnostics retain that delay.
+  An expiry that ran at least `FROZEN_EXPIRY_MS` (120 s, twice the minute intensive hidden-tab throttling can delay a timer) after
+  its own deadline also carries `frozenMs`, so callers can tell a frozen page from a relay
+  that did not answer. The deadline itself stays wall-clock: a write is never released late.
 - Socket opening, time sync and authorization share a readiness cap of 30 s,
   bounded by the original request deadline. Exceeding that cap raises
   `TradeTunnelReadinessError`, a timeout subclass; readiness never resets the deadline.
   It carries `readiness` (`stage`: connect / timeSync / authReply, the reconnect
   loop's phase and seconds in it, lane port, tunnel outage), also spelled out in
-  its message. A deadline spent waiting on the proxy token, mid-fetch or between
+  its message. A readiness error whose one dial is still `connecting` after
+  `FROZEN_DIAL_PHASE_SECONDS` (90 s, past the 6 s connect audit plus a minute-long
+  throttle wake) with no tunnel outage also carries `frozenMs`, the dial's age, however
+  late its expiry ran (TEAL-64, TEALSTREET-NEXT-E46). A deadline spent waiting on the proxy token, mid-fetch or between
   polls, is `ProxyTokenUnavailableError` instead. A request waiting on a socket
   whose loop is `retry-scheduled` redials it at once, once per wait and at most
   every 5 s per socket (`redialIfBackingOff`), instead of sitting out a backoff
@@ -261,7 +267,13 @@ origin/path; signed queries and outgoing frame bodies/headers are never copied
 into display messages or previews. Original Axios config and signed wire bytes
 remain intact for interceptors and dispatch.
 Diagnostic strings normalize percent/JSON escapes through at most four layers;
-newly exposed secrets or deeper encoding discard the whole string. Nested auth
+newly exposed secrets or deeper encoding discard the whole string.
+An unquoted or structured value after a credential label, or a credential header
+tuple, is ambiguous too, so it is redacted from there to the end. The text before
+it stays only when `isSafeDiagnosticPrefix` passes and a label only when letters-only
+and at most 15 characters; otherwise the whole string goes (TEALSTREET-NEXT-E48).
+Both helpers are exported here for the safe-cex and service-telemetry redactors.
+Decoded text is never emitted beside a redaction. Nested auth
 fields, header tuples and secret-bearing object keys are scrubbed before logging.
 HTML normalization covers decimal/hex entities and quot/apos/lt/gt/amp. Base64
 and base64url tokens are checked for auth names, with four nesting levels,

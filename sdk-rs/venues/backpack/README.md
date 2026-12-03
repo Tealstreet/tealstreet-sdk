@@ -12,8 +12,9 @@ PayloadSigner remains unsupported. This activation is held for Sam's approval:
 see `docs/plans/callers/backpack-hosted-signing.md` at the repository root.
 Direct raw-options construction retains its existing compatibility path.
 
-Caller client IDs are canonical decimal strings from `1` through `4294967295`.
-They are sent as JSON uint32 numbers. Preflight rejects unsupported shapes and
+Caller client IDs are canonical decimal strings from `1` through `4294967295`,
+except the bracket-link range `4110417920`–`4127195135` (below). They are sent as
+JSON uint32 numbers. Preflight rejects unsupported shapes and
 invalid IDs before any write. Amend cancels and replaces, preserving trigger
 source and execution limit, and never reuses the original caller ID. A lost
 write response is not retried. Post-only and time-in-force flags survive
@@ -28,6 +29,91 @@ after a proven refusal; Unknown stops the remaining writes. A failed entry skips
 its own protective children.
 These inherited partial-placement cases remain known issues for Sam.
 
+## Entry-cancel TP/SL cascade (TEAL-180)
+
+A limit entry's SL and TP are standalone reduce-only trigger orders, so cancelling
+only the entry used to leave them live. Under TEAL-19 option c, cancelling an
+entry that has not filled at all also cancels its legs; a partly filled entry
+keeps them unchanged. The design follows OKX's and BingX's
+(`../okx/README.md`, `../bingx/README.md`, "Entry-cancel TP/SL cascade").
+
+**The link.** Backpack client IDs are uint32, so the link lives in the bits. A
+bracket's IDs share the top byte `0xF5` (the link namespace) and a random 21-bit
+stem; the low three bits name the order's part. The entry's mark names the legs
+it was placed with (`1` both, `2` stop-loss, `3` take-profit); each leg's is `4`
+(stop-loss) or `5` (take-profit). A caller client ID in that namespace is refused
+before any write, generated plain IDs skip it, and a new stem never shares a
+linked ID with an order the store knows or a stem this client minted lately (the
+last 4,096), so brackets in one batch or still in flight never share a leg ID. Backpack never splits an entry (an
+amount above the market maximum is refused), so every limit bracket is single-lot.
+Market orders keep Backpack's native attached TP/SL and are not linked.
+
+**The cascade.** Only `CancelOrders` cascades; cancel-all already cancels every
+order on the symbol. When the command covers a linked entry with no fill in the
+store, it runs as one serial Plan instead of independent calls, and its preflight
+carries a read role. After each linked entry's cancel:
+
+1. The cancel reply proves it when its row has the entry's ID, `Cancelled` (or
+   `Expired`) and `executedQuantity` 0. A row with a fill above 0 ends the
+   cascade: the legs stay.
+2. A reply without that row is read back from order history
+   (`GET /wapi/v1/history/orders?orderId`) and decided the same way.
+3. Each leg the entry names is read by its linked client ID
+   (`GET /api/v1/order?clientId`). It is cancelled only if Backpack reports it
+   `New`, `TriggerPending` or `PartiallyFilled`, with the exact linked ID, the
+   entry's market, a trigger price, `reduceOnly` and the opposite side, and this
+   command does not already cancel it. Its cancel counts only when the reply is
+   that leg's own terminal row.
+
+Legs come from Backpack, not the store, so a cancel from any client (web,
+mobile/hosted, CLI) finds them. The entry's link is read from its store row, or
+from the links this client placed (the last 256). If neither knew it, the cancel
+reply decides: a linked `clientId` fails the command naming that entry's legs as
+"may still be open", and so does a reply that doesn't report `clientId` at all
+for an unfilled limit whose client ID the store never knew. A reply carrying
+`clientId` (`null` or a valid uint32 outside the link namespace), a fill, or a plain client ID in the store
+rules a link out.
+
+Nothing is left open silently. Each of these ends the command naming the entry
+or leg that "may still be open":
+- a refused or unproven leg cancel, naming the leg's order ID;
+- an entry not proven cancelled unfilled, or a failed read-back;
+- a named leg Backpack has no open order for (404): the entry names it, so it was
+  placed or its placement may still be in flight, and an absence never proves it
+  gone. A leg whose placement was refused is therefore named again on its entry's
+  cancel, as is a leg whose trigger was moved (the replacement gets no link);
+- a leg row that fails the checks above, or in an unknown state;
+- a lost read, or a lost or engine-sealed leg cancel, which keeps its Unknown
+  outcome.
+
+Running serially, a failed call stops the command. Backpack documents no refusal
+codes, so every refused write is already Unknown and stopped a cancel batch
+before this change; what is new is that a call that fails before it is sent
+(for example, signing) also stops it, where it used to let later cancels
+continue. Every cancel the command never attempted then reports not cancelled,
+with the cause, in its `elements` row and in the terminal text, including when
+the engine seals a 408/5xx itself. Every terminal also names earlier unresolved legs and every
+cascade call left unsent. Past about 3.5 KB of detail it lists the linked entries
+instead, ending in "and N more"; the list of cancels never attempted keeps its
+own share of that budget. The cascade's reads and leg cancels add no
+`elements` rows.
+
+Entries placed before this change, and entries whose price was moved (the
+replacement gets no link), keep today's behaviour: their legs stay open.
+
+**Residual.** A plain order placed before this change whose caller or generated
+ID happened to fall in the link namespace with an entry mark reads as linked.
+Cancelling it unfilled reads its phantom legs, finds none and warns that they
+"may still be open". If software outside this SDK also placed a reduce-only
+trigger order on the opposite side with that exact linked leg ID, it would be
+cancelled. This SDK never gives legs caller IDs. Two clients on one account
+could also mint the same 21-bit stem for open brackets on the same market and
+side (about one in two million per pair). Backpack refuses a client ID already
+in use, so the second bracket's leg would be refused at placement, and
+cancelling the second entry would then cancel the first bracket's leg.
+
+**Live check: not yet run.**
+
 Prepared protective put-backs retain the same rounded quantities without an
 extra rounded-wire bounds check.
 
@@ -36,6 +122,21 @@ adding a validation gate or choosing continuation. Proven placements retain
 native IDs, ambiguous writes remain unknown, and skipped children are not sent.
 The command's terminal error retains the journal and accepted IDs after the
 legacy loop finishes. A failed write is never resent.
+
+Engine-sealed Unknowns use the optional engine telemetry hook, including
+frame-fed and transport-loss completion. Venue-decoded Unknowns use the same
+`order.outcome_unknown` projection once; it replaces `backpack.write.unknown`.
+Transport completion leaves reporting to the hook to avoid duplicates.
+The NX #9262 fields are a bounded `command.<ID>` label, literal `unknown` outcome,
+and comma-separated placedOrderIds and unknownIndices capped at 16 entries each.
+Placed IDs also retain only a prefix of whole entries within the engine’s
+512-byte string-field limit. Order IDs allow 1–32 decimal digits; indices allow
+0–65535. Invalid projected
+lists are omitted, while the complete journal retains every row and identity.
+The hook adds request (`^[0-9]{1,20}$`, only the internal request ID) and optional
+integer HTTP status in 100–599. Absent or invalid status is omitted. No URL,
+endpoint, query, body, signed payload or additional field is projected.
+Hosts supply the venue and account context.
 
 Accepted cancel and leverage effects use `Applied`, with existing cancel targets
 kept separate from newly created IDs. Legacy cancel-replace uses the requested

@@ -217,6 +217,10 @@ fn private_startup_signs_reads_and_loads_the_account() {
         (10.0, 86000.5, Some(95.0))
     );
     assert_eq!(position.margin_type, Some(MarginType::Cross));
+    // AGT-391 control: linear PnL is already quote-valued, so it is published unchanged with no native coin PnL.
+    assert_eq!(position.unrealized_pnl, 10.0);
+    assert_eq!(store.public_unrealized_pnl(0), Some(10.0));
+    assert_eq!(store.position_output_extras(0).unwrap()[1], None);
     assert_eq!(store.setting("ETHUSDT").unwrap().leverage, 20.0);
     assert_eq!(store.setting("BTCUSDT").unwrap().leverage, 10.0);
 
@@ -420,7 +424,12 @@ fn order_and_execution_frames_drive_the_lifecycle_and_report_each_execution() {
         order.extra.as_ref().and_then(|e| e.reject_reason),
         Some(RejectReason::PostOnly)
     );
-    assert!(h.logs.iter().any(|m| m == "EC_PostOnlyWillTakeLiquidity"));
+    // The notice keeps Bybit's code as its prefix and ends with the typed post-only reason.
+    assert!(h.logs.iter().any(|m| *m
+        == format!(
+            "EC_PostOnlyWillTakeLiquidity: {}",
+            safe_cex_engine::error::POST_ONLY_REFUSED
+        )));
 
     // The shared private socket carries other categories; this connection ignores them.
     h.message(
@@ -770,6 +779,37 @@ fn amends_in_place_and_moves_attached_brackets_on_the_parent() {
         h.result(13),
         Some(&Ok("[]".to_owned())),
         "not modified is a no-op"
+    );
+}
+
+#[test]
+fn an_amend_of_an_order_already_gone_is_an_expected_refusal() {
+    let mut h = ready();
+    h.command(Command::AmendOrder {
+        command: 12,
+        id: ORDER_ID.into(),
+        price: Some(1650.0),
+        amount: None,
+    });
+    let amend = h.take("/v5/order/amend");
+    h.reply(
+        amend.id,
+        200,
+        r#"{"retCode":110001,"retMsg":"order not exists or too late to amend","result":{},"retExtInfo":{},"time":1}"#,
+    );
+    let error = h
+        .notices
+        .iter()
+        .find_map(|notice| match notice {
+            safe_cex_engine::Notice::CommandFailed { command: 12, error } => Some(error),
+            _ => None,
+        })
+        .expect("a failed amend");
+    // TEALSTREET-NEXT-ENQ: refused, nothing changed, reported with its closed cause.
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::error::ErrorCause::OrderGone)
     );
 }
 
@@ -3762,11 +3802,58 @@ fn a_refused_batch_row_carries_the_venue_reason_in_its_error() {
     );
     assert_eq!(
         h.result(93),
-        Some(&Err(
-            "Failed to place batch orders: current position is zero, cannot fix reduce-only order qty"
-                .to_owned()
-        ))
+        Some(&Err(format!(
+            "Failed to place batch orders: {}",
+            safe_cex_engine::error::REDUCE_ONLY_REFUSED
+        )))
     );
+}
+
+// 110017 reads as the engine's one reduce-only refusal; the row's own error is what the
+// app prints for that order, and Bybit's code and words stay on it.
+#[test]
+fn a_refused_reduce_only_row_says_there_is_no_position_to_reduce() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    use safe_cex_engine::write_plan::ElementResult;
+    use safe_cex_engine::{ErrorKind, Notice, Outcome};
+    const BYBIT_TEXT: &str = "current position is zero, cannot fix reduce-only order qty";
+    let mut h = ready();
+    place(
+        &mut h,
+        93,
+        vec![limit("BTCUSDT", OrderSide::Sell, 0.01, 90000.0)],
+    );
+    let batch = h.take("/v5/order/create-batch");
+    h.reply(
+        batch.id,
+        200,
+        &format!(
+            r#"{{"retCode":0,"retMsg":"OK","result":{{"list":[{{"orderId":""}}]}},"retExtInfo":{{"list":[{{"code":110017,"msg":"{BYBIT_TEXT}"}}]}}}}"#
+        ),
+    );
+    let error = h
+        .notices
+        .iter()
+        .find_map(|notice| match notice {
+            Notice::CommandFailed { command: 93, error } => Some(error),
+            _ => None,
+        })
+        .expect("a refused placement");
+    assert_eq!(
+        error.message,
+        format!("Failed to place batch orders: {REDUCE_ONLY_REFUSED}")
+    );
+    let elements = error.elements.as_ref().expect("the order's row");
+    let ElementResult::NotSent { error: Some(row) } = &elements[0].result else {
+        panic!("{:?}", elements[0].result)
+    };
+    for error in [error, &**row] {
+        assert_eq!(error.kind, Some(ErrorKind::Rejected));
+        assert_eq!(error.outcome, Some(Outcome::Rejected));
+        assert_eq!(error.venue_code.as_deref(), Some("110017"));
+        assert_eq!(error.venue_message.as_deref(), Some(BYBIT_TEXT));
+    }
+    assert_eq!(row.message, REDUCE_ONLY_REFUSED);
 }
 
 fn fetch_leverage(h: &mut Harness, command: u32, symbol: &str) -> safe_cex_engine::HttpRequest {
@@ -4137,6 +4224,33 @@ fn cancelling_an_attached_stop_alone_clears_it_on_its_parent() {
         &format!(r#"{{"retCode":0,"retMsg":"OK","result":{{"orderId":"{id}","orderLinkId":""}},"retExtInfo":{{}},"time":1}}"#),
     );
     assert!(matches!(h.result(61), Some(Ok(_))), "{:?}", h.result(61));
+    // The ack is only "accepted" (TEAL-226): the leg stays until the order census,
+    // which the ack asks for, shows the parent with no stop-loss left on it.
+    assert!(h.engine.store().order(&leg.id).is_some());
+    let parent = h.engine.store().order(&id).unwrap().clone();
+    let side = if parent.side == OrderSide::Buy {
+        "Buy"
+    } else {
+        "Sell"
+    };
+    let row = format!(
+        r#"{{"category":"linear","symbol":"{}","orderId":"{id}","orderStatus":"New","orderType":"Limit","side":"{side}","price":"{}","qty":"{}","leavesQty":"{}","stopLoss":""}}"#,
+        parent.symbol, parent.price, parent.amount, parent.remaining
+    );
+    h.advance(250.0);
+    while h.has_request("/v5/order/realtime") {
+        let page = if h.has_request("settleCoin=USDT") {
+            format!(r#"{{"retCode":0,"result":{{"list":[{row}],"nextPageCursor":""}}}}"#)
+        } else {
+            r#"{"retCode":0,"result":{"list":[],"nextPageCursor":""}}"#.to_owned()
+        };
+        let path = if h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT") {
+            "/v5/order/realtime?category=linear&settleCoin=USDT"
+        } else {
+            "/v5/order/realtime"
+        };
+        h.respond(path, 200, &page);
+    }
     assert!(h.engine.store().order(&leg.id).is_none());
     assert!(h.engine.store().order(&id).is_some());
 }

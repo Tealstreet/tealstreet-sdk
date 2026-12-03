@@ -19,7 +19,7 @@ Concrete pairings:
 | `cmd:exec` / `cmd:output` / `cmd:done` wire frames, `hello`/`welcome`, close codes, listener auth, `POST /hook/<id>` shape, kill-switch keys | [`cli/operations/listener.md`](../documentation/cli/operations/listener.md)                                                                                                                                                                    |
 | New / renamed / removed REPL command, new flag, new alias                                                                                    | [`cli/reference/commands.md`](../documentation/cli/reference/commands.md)                                                                                                                                                                      |
 | Logging behaviour — `console.*` routing, operational-noise suppression, severity taxonomy (`log-classify.ts`), `print`-above-prompt          | [`cli/reference/output.md`](../documentation/cli/reference/output.md) + the [Logging](#logging) section below                                                                                                                                  |
-| Output surfaces — top alert bar (`status-line.ts`), bottom footer (`footer.ts` / `footer-segments.ts`), scroll region (`scroll-region.ts`)   | [`cli/reference/output.md`](../documentation/cli/reference/output.md), [`commands.md#footer`](../documentation/cli/reference/commands.md#footer), [`config-files.md`](../documentation/cli/operations/config-files.md)                         |
+| Output surfaces — alert bar (`status-line.ts`), bottom footer (`footer.ts` / `footer-segments.ts`), scroll region (`scroll-region.ts`)       | [`cli/reference/output.md`](../documentation/cli/reference/output.md), [`commands.md#footer`](../documentation/cli/reference/commands.md#footer), [`config-files.md`](../documentation/cli/operations/config-files.md)                         |
 | Write-op audit log / command tracing — `audit` command, `runId` grouping, `[fill]` attribution, rotation                                     | [`commands.md#audit`](../documentation/cli/reference/commands.md#audit) + [`config-files.md`](../documentation/cli/operations/config-files.md)                                                                                                 |
 | Sizing / price grammar changes                                                                                                               | [`cli/reference/sizing-and-prices.md`](../documentation/cli/reference/sizing-and-prices.md)                                                                                                                                                    |
 | Chain operators / loops / repeat / if / wait / retry behavior                                                                                | [`cli/reference/workflow.md`](../documentation/cli/reference/workflow.md)                                                                                                                                                                      |
@@ -237,6 +237,13 @@ Load-bearing details:
   is a `bun build --compile` binary; `@sentry/node`'s OpenTelemetry
   auto-instrumentation is not reliable there.
 - Same 2-per-5-minutes throttle as the web/mobile clients.
+- **No diagnostics-channel integrations, and no `tracesSampleRate`.** `@sentry/bun`
+  11.21 warns on stderr at every command when a channel-based integration is
+  installed without a Bun preload or bundler plugin. The CLI drops the
+  web-framework error integrations (Express, Fastify, Hapi, Hono, Koa, Nitro), and
+  leaves `tracesSampleRate` unset because even `0` installs the channel-based
+  database tracing integrations. `src/sentry.test.ts` runs these options under Bun
+  and fails if stderr carries a `[Sentry]` line.
 
 User-facing doc: [`cli/operations/config-files.md`](../documentation/cli/operations/config-files.md) → "Crash reporting".
 
@@ -252,8 +259,9 @@ All relative to the active user directory under `~/.tealstreet/profiles/<profile
 - `aliases-sync.json` — alias changes queued for the server plus its revision cursor (`src/alias-sync.ts`, shared logic in cli-core `aliasSync`). The SERVER orders changes (`supabase/cli_aliases.sql`); never add device timestamps. Only user changes through `FilePreprocessStore`'s overrides are queued — `applyRemoteAliases` and construction-time loading must not be, or every pull echoes back as a push.
 - `cli-export.json` — Default target for the `export` / `import` REPL
   commands (vars + aliases + reserved `binds`).
-- `listener.json` — Persistent `listenerId` UUID (web clients pin this on first approval)
-- `trusted-clients.json` — Approved web `clientId` → `{label, origin, approvedAt}`
+- `listener.json` — Persistent `listenerId` UUID (web clients pin it; webhook claims route by it)
+- `pairing.json` — Owner-only `pairingSecret` the startup checkin registers; `welcome` answers a browser's challenge with an HMAC under it, never the secret itself. One readable by others that cannot be chmodded is replaced, never registered; state files are written through a fresh exclusive temp file
+- `trusted-clients.json` — Approved web `clientId` → `{label, origin, approvedAt, paired}`. An entry without `paired` predates pairing and is approved once more before it is trusted (`isTrusted`)
 - `hooks.json` — Webhook registry (id + secret + command). **Contains shared secrets.**
 - `scripts/` — User-authored custom scripts (one `.ts` file per script) plus three seeded files: `tsconfig.json` (only-if-missing), `types.d.ts` (regenerated on every CLI launch so ambient types stay in sync with the running binary's script-API surface — content comes from `@tealstreet/script-authoring`'s `script-types-bundle.ts`, see Phase 6 gotcha below), `hello.ts` (only-if-missing example). Loaded via dynamic `import()` by `src/scripts-store.ts`; the directory IS the registry (no JSON manifest). Invoked via the `script:<name>` REPL prefix — see SPEC §6.1 + `apps/documentation/cli/reference/commands.md#scripts`. REPL `script reload` re-scans. Phase 5's dispatcher arm in `repl.ts:runStep` awaits `awaitScriptsLoaded()` so a cold-REPL `script:foo` doesn't race the fire-and-forget initial load.
 - `cli.log` — User-scoped log file (appended on startup)
@@ -293,6 +301,13 @@ that. Any future account-creation surface must expose the same fields.
 
 Note the proxy/tunnel path then requires `login` — an account can be added
 non-interactively but not _used_ through the proxy until the OAuth flow has run.
+
+### `account list` never prints signing material
+
+On `requiresNoSecret` venues (Paradex, Polymarket) `apiKey` holds a private key, so
+the old first-4/last-4 line leaked 8 characters of it (AGT-321). Print account keys only
+through `src/account-key-display.ts`: those venues, and unknown ones, show the public
+`paradexAddress` when present, otherwise a fixed mask. `--json` prints no key at all.
 
 ## Auth Flow
 
@@ -337,8 +352,9 @@ line (`connectFailureCode`). Codes live in `oneShotResult.ts`; the docs table in
 ## Startup checkin (web mount gate)
 
 Every CLI process fires a single best-effort `POST /api/cli/checkin`
-right after `interceptConsole()` in `src/index.ts`. The web side reads
-`settings.cli.checkins[<webPlatform>]` to decide whether to mount its
+right after `interceptConsole()` in `src/index.ts`. The server keeps it
+in its own `cli_checkins` table, and the web reads it back with
+`GET /api/cli/checkin` to decide whether to mount its
 `CliListenerWorker` — without that gate, every user's web app was
 hitting `ws://127.0.0.1:53219/ws` on every page load and logging 3+
 connection errors regardless of whether they actually run the CLI.
@@ -346,23 +362,43 @@ connection errors regardless of whether they actually run the CLI.
 Contract:
 
 - `src/checkin.ts:fireCheckin()` — module-level latch (at most one
-  POST per CLI process), no-op when not logged in, no-op on
-  unsupported platforms (BSD etc.), swallows network failures.
+  POST per CLI process). It never throws and never prints: it runs for
+  every subcommand. `checkinOutcome()` resolves to `ok`,
+  `not-logged-in`, `rejected-login` (HTTP 401, an expired token, or 403, a
+  token the CLI's own `login` did not mint; a restart would only resend it,
+  so the warning says to run `login`), `too-many-installs` (HTTP 409: the
+  account already pairs the most installs allowed on this platform in 30
+  days), `unsupported-platform` or `failed` (any other non-2xx status or
+  network error, with the reason).
+- **A bad outcome is printed by the REPL listener** (`listener/index.ts`,
+  via `describeCheckinProblem`) as a warning naming the cause and the way
+  out. It used to be swallowed, and the server answered 500 to every
+  check-in for months, so no unpaired browser could ever start account
+  sync and nothing said why (TEAL-54). Do not make it silent again.
 - Sends the stored proxy token as `Authorization: Bearer <token>`;
   the web route verifies it with the `privateProxyKey` public
   counterpart via `apps/web/src/app/api/utils/verifyProxyToken.ts`
   (NOT Auth0 `/userinfo` — the CLI's token is RS256-signed by us,
   not an Auth0 access token).
-- Backend write is a narrow `fn_upsert_cli_checkin` JSONB merge
-  (`supabase/users_app_settings_cli_checkin.sql`) — NOT the
-  destructive full-blob upsert that `POST /api/settings` uses, which
-  would wipe the rest of the user's settings.
+- **The body carries `pairingSecret` (`listener/state.ts:getPairingSecret()`)
+  as well as `platform`.** Every browser `hello` carries a random
+  `challenge`, and `welcome` answers with `pairingProof`
+  (`listener/pairing.ts:computePairingProof`, HMAC-SHA256 under the secret).
+  NX's `/api/cli/pairing/verify` checks it, and the web trusts the listener
+  (even an already-pinned listener id) only if it passes. The secret never goes over the socket. Older CLIs wrote
+  `listener.json` and `trusted-clients.json` world-readable (and profile
+  migration keeps legacy copies), so anything sent to a "trusted" client
+  could be fetched by replaying a copied client id. An HMAC answer to one
+  challenge is useless for the next. The proof formula is pinned by a shared
+  test vector on both sides; change both or neither.
 
 If you rename either side: update both `apps/cli/src/checkin.ts` and
-`apps/web/src/app/api/cli/checkin/route.ts` in the same commit and
+`apps/web/src/app/api/cli/checkin/route.ts` and
 update the `/api/cli/checkin` reference in this paragraph. The
 co-located web doc is `apps/web/src/components/cliListener/CLAUDE.md`
-→ "Mount gate — don't remove it".
+→ "Mount gate — don't remove it". The user-facing half is
+`operations/listener.md#web-auto-connect-gate` and the troubleshooting
+entry it links.
 
 ## Remote Signing
 
@@ -445,7 +481,7 @@ The storage inventory below is relative to the user directory described in
 
 ¹ Lines matching **operational** patterns (`[trackLastReceived]`, `[BaseReconnectingWebSocket]`, `[ReconnectingWebSocket]`, `RWS>`, `[HOWWebSocket]`, `[HOW] Latency`, ping/keepalive noise, balance dumps) are suppressed from the terminal (file only) — they were corrupting the readline prompt. The pattern list + the shared severity taxonomy (`operational`/`info`/`warn`/`error`/`critical`) live in `src/log-classify.ts` (`OPERATIONAL_PATTERNS`, `classifyLog`); `logger.ts:shouldSuppressLog` delegates to `isOperational()`. Add new noisy prefixes there, not in `logger.ts`. **Rust engine notices reach the CLI as `console.log(message, severity)`** (`BaseExchange.log`), so a venue `Level::Warn` notice is an INFO line here and its engine code is not visible; routine `ws.disconnected` reconnects and the optional `Bybit fee rates:` read are matched by text for that reason. Keep auth-failure and exhausted-route variants off the list.
 
-² Non-`print` terminal output goes through `writeAbovePrompt` (readline-aware redraw) so async lines don't shred the input buffer; `console.warn`/`console.error` (and lines the taxonomy classifies `critical`) additionally call `setStatus` to mirror the latest notable event on the pinned **top alert bar** (`src/status-line.ts`). The always-on **bottom footer** (`src/footer.ts`) is the other pinned surface — both over one shared scroll region (`src/scroll-region.ts`). See the "Output surfaces" row of the doc-sync table.
+² Non-`print` terminal output goes through `writeAbovePrompt` (readline-aware redraw) so async lines don't shred the input buffer; `console.warn`/`console.error` (and lines the taxonomy classifies `critical`) additionally call `setStatus` to mirror the latest notable event on the pinned **alert bar** (`src/status-line.ts`). The always-on **bottom footer** (`src/footer.ts`) is the other pinned surface — both over one shared scroll region (`src/scroll-region.ts`). See the "Output surfaces" row of the doc-sync table.
 
 **Glyphs: never print a raw `✗ ⚠ ✓ ℹ`, emoji or `Σ`.** `src/console-glyphs.ts` decides ASCII for a human terminal only: stdout must be a TTY, and then the legacy Windows console (no `WT_SESSION`, or a non-UTF-8 code page) or `TEALSTREET_ASCII=1` selects it. Terminal renderers (logger terminal lines, status bar, footer, spinner, watch screens, direct `console.log` UI) use `G`. Content that can reach capture or listener sinks (anything through the platform adapter, e.g. `record list`) uses the canonical `U`, and the terminal sinks (`platform-adapter.ts` terminal branch, the logger's terminal writes, `watch-mode.ts`) apply `terminalText`, a length-preserving transliteration that leaves user data alone. JSON (`emitJson`), redirected output and capture/listener payloads are never rewritten. `console-glyphs.test.ts` fails on any printed glyph outside `G`/`U` or the transliteration table; `console-glyphs.sinks.test.ts` pins JSON, redirect and capture-sink bytes. User doc: [Windows console glyphs](../documentation/cli/reference/output.md#windows-console-glyphs).
 
@@ -512,13 +548,32 @@ yarn logs          # Tail ~/.tealstreet/cli.log
 
 - Uses **Bun** runtime, not Node.js — `bun-types` in tsconfig
 - Watch mode terminal takeover: must recreate readline after raw mode (corrupts state)
-- **One scroll region, two surfaces.** A terminal has a single DECSTBM
-  scroll region. The top alert bar (`status-line.ts`) and the bottom
+- **TWAP duration crosses one seam, `twapTaskParamsToOptions`**: task ms → `TwapOptions` minutes. Merge #6595 (2026-08-10) silently dropped it and every CLI TWAP stalled after slice 1 until TEAL-193; `twap-seam.test.ts` now fails if `repl.ts` stops using it.
+- **`margin` is the balance command; margin MODE is `marginmode`** (TEAL-191). It calls
+  the same `changeMarginType(isolated, symbol)` as the web selector. Only metadata
+  `marginTypes` is checked locally. Whether an open position or order blocks the switch
+  is the venue's rule, surfaced from the engine error, so don't restate per-venue lists in
+  cli-core. BloFin is the exception that accepts and then leaves open-position symbols on
+  their old mode, so it alone gets a warning. The account-wide label is a local set
+  (Bybit, BloFin), because metadata `marginTypeIsGlobal` is also true for per-market Lighter.
+  There is no Rust `exec` handler, so the web CLI cannot run it yet (`web-cli.md`).
+- **One scroll region, two surfaces, both at the BOTTOM.** A terminal has a
+  single DECSTBM scroll region. The alert bar (`status-line.ts`) and the
   footer (`footer.ts`) MUST NOT each call `ESC[...r` directly — they'd
   clobber each other. Both go through `scroll-region.ts`
-  (`reserveTop`/`reserveBottom`), which computes the one combined region
-  `[topReserved+1, rows-bottomReserved]` and owns the single resize +
+  (`reserveAlert`/`reserveBottom`), which computes the one combined region
+  `[1, rows - footer - alert]` and owns the single resize +
   `process 'exit'` reset (a leaked region breaks the user's shell).
+  **The region's top must stay row 1** (TEAL-53): xterm, VTE, Konsole and
+  xterm.js save a scrolled-off line to scrollback only then, and the alert
+  bar's old rows 1-2 made every Linux REPL lose its scrollback and the top of
+  long output. tmux/screen save history only for a FULL-screen region, so
+  `pinnedSurfacesEnabled` applies no region there (override:
+  `TEALSTREET_PINNED_SURFACES`), and surfaces draw only while `regionActive()`.
+  readline's `_refreshLine` wipes both bottom surfaces; `hookFooterRepaint`
+  repaints both. `scrollback-guard.test.ts` fails if any other module emits a
+  scroll region or an alt-screen switch. Watch views scroll a frame taller than
+  the terminal (`viewportFrame`) and never use the alt screen on a non-TTY.
   Surfaces keep drawing their own CONTENT and register an
   `addResizeListener` callback (fired after the region is re-applied).
   Watch-mode alt-screen calls `suspend*`/`resume*` on BOTH surfaces; the
@@ -547,7 +602,12 @@ name}` footer segment auto-runs the named script ~1×/sec
   Engine: `@tealstreet/feature-flags-core/src/rules.ts`.
 - Logger rate-limits to 5 msg/sec with 10s dedup window. Subcommand output in `src/index.ts` uses `printOutput()`, never `console.log`: the limit silently dropped every venue past the second from `account exchanges` and the second task from `tasks list` (AGT-172)
 - Exchange integration delegates to `@tealstreet/safe-cex`
-- Build inlines env vars via `--define` (TEALSTREET_CLI_VERSION, URLs)
+- Build inlines env vars via `--define` (`TEALSTREET_CLI_VERSION`, `TEALSTREET_BRAND`, `TEALSTREET_API`)
+- **The CLI has no exchange-server client.** It never opens `connect.tealstreet.io` or
+  `connect-tyo`; trades go direct or through the proxy/tunnel. The
+  `TEALSTREET_EXCHANGE_RELAY_*` defines, and the `serve` supervisor examples
+  that used them, outlived `serve` and were removed 2026-11-30 (AGT-409). Do
+  not add a connect URL back to `build.sh` without a reader in `src/`.
 - **Preprocess pipeline.** `processCommand` in `repl.ts` runs every input
   through `preprocessCommand` from `cli-core` first: expands repeat blocks,
   splits the result on `;` and `&`, expands leading aliases, substitutes
@@ -596,7 +656,9 @@ name}` footer segment auto-runs the named script ~1×/sec
   logged too. `recordWriteOp` (in `audit-log.ts`, where it's unit-
   tested) owns the gating: no-op unless audit on + `result.handled` +
   head in `AUDIT_WRITE_HEADS` (which includes aliases like `mv`/`lev`
-  so the same op can't slip the audit). The log is strictly
+  so the same op can't slip the audit). `marginmode`/`mmode` is the one
+  head whose read form is filtered out there: only `marginmode cross|isolated`
+  is a write. The log is strictly
   **append-only** — never rotate/rewrite it from the CLI; `readAuditTail`
   reads the whole file (fine for now; bounded read + rotation deferred).
   **Script-driven writes are also captured** (slice 2): `script:<name>`

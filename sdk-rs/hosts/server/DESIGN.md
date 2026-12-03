@@ -136,16 +136,28 @@ What it captures:
   transport failures, through `safe_cex_native::report`. Each account's
   transport is built `with_venue`, so its failures carry `venue` beside `kind`
   and `target` (host and route, never a URL). The shared HTTP-tunnel socket
-  pool serves many venues and reports none.
+  pool serves many venues and reports none. A transport failure also carries
+  closed `cause` (from the transport's own wording, e.g. `tunnel_closed`,
+  `timeout`, `http_5xx`) and, for a request, `route` (`direct`, `proxy`,
+  `tunnel`) and `endpoint_class` (the engine request class). It groups by
+  kind + route + cause for a request and kind + host + cause for a socket open:
+  venue and request class are tags, so one tunnel condition is one issue whose
+  venue split shows in its tags. The throttle key still includes `target`, so
+  each venue host and route sends its own sample. Transport failures are sent
+  at warning level (the engine retries them) except `proxy_auth`, our own proxy
+  refusing our authorization, which stays an error. Until this grouping, the
+  fingerprint was kind + target, so one tunnel condition became one issue per
+  venue host (EXCHANGE-SERVER-A7, AA, AD, AC, B2, AX and AP).
 
-Warnings are not sent.
+Other warnings are not sent.
 
 Every event is rebuilt from an allowlist:
-- a fixed summary per condition, never error text or a venue payload;
+- a fixed summary per condition, never error text or a venue payload; a
+  transport failure's summary appends its closed cause and route or host;
 - a scrubbed fingerprint and exception type;
 - stack frames' function, module, file, line and column only;
-- tags `service`, `box`, `kind`, `error_kind`, `venue_code`, `venue` and
-  `target`;
+- tags `service`, `box`, `kind`, `error_kind`, `venue_code`, `venue`,
+  `target`, `route`, `endpoint_class` and `cause`;
 - `user.id` and tag `user_id` from the account's captured, verified proxy-token
   `userId`, identical to the web Sentry authentication subject. This explicit
   identity is never an account label, key digest, credential or token. Only the
@@ -198,8 +210,48 @@ chase or TWAP is cut short. `scripts/roll.sh` runs the whole roll on the box.
 - **While waiting:** a socket whose accounts run no chase or TWAP gets the moved close when the drain starts, and again as each algo ends. A socket with a running algo stays until those algos end. The drain never stops an algo.
   - An `init` from a user with no account on this box gets the moved close. A user already here (a second tab, a resume) is still accepted.
   - A moved socket releases its accounts instead of parking them: its page is reconnecting elsewhere.
+- **Unheard algo outcomes:** chase/TWAP ends and algo notices a device missed are replayed only from this box's memory (30 min, `hosts/server/CLAUDE.md` "Algo outcome notices"). A restart, drain or router-lease move to another box loses them; a device away then reads its chase as lost.
 - **Break-glass:** sticky force intent is published before any cleanup await and excludes planned-move classification until explicit undrain. It stops every account through the SIGTERM path. Each live page gets the algo host's own stop notice ("Chase on X stopped: the server is restarting."), and the cancels settle while browsers can still sign. Only then does every socket get the moved close, with the stop notice flushed first.
 - **`roll.sh [--now] [--ceiling SECONDS] [--unit NAME] [ADMIN_URL]`:** drains, then polls `/health` until no chase or TWAP runs. The ceiling defaults to 1800s; past it the script fails and leaves the box drained. It then runs `systemctl restart exchange-server`, waits up to 120s for `/health` ok, and undrains. `--now` uses break-glass instead of waiting.
+
+### Rolling a TWAP owner change (AGT-192)
+
+The canonical-identity release changes the native TWAP owner on every hosted
+venue except Bybit: from the bare user ID to the actor digest
+(`docs/plans/callers/hosted-account-identity.md`, "Rolling this change"). A TWAP
+row saved by one build is not restored by the other, so that release rolls, and
+rolls back, only with zero TWAPs on the box being restarted. There is no
+dual-owner path.
+
+**Pre-roll check.** On the jump box (`ssh jumpbox`; the fleet trusts only its key,
+and `ssh -J` or host aliases do not reach the boxes), for the box about to roll
+(forward or back), immediately before rolling it:
+
+```bash
+twap_preroll() { ssh -n -o BatchMode=yes -o ConnectTimeout=8 "root@$1" 'curl -sS --max-time 10 http://localhost:23456/health' | jq -e '.algos.twaps == 0'; }
+twap_preroll <private address of the box>   # exchange-01, then exchange-02 before its own roll
+```
+
+The boxes' private `10.20.0.x` addresses are `exchange-roll`'s `BOX_IP` map in
+the monorepo's `infra/tofu/jumpbox/exchange-roll.sh` (see `infra/tofu/CLAUDE.md`,
+"SSH: the fleet trusts only the jump box"); they are not repeated in this mirror.
+
+Roll a box only when its check prints `true` (exit 0). `false`, or an unreadable
+body, means do not roll it. The deployed build cannot tell owners apart, and on the
+old build every non-Bybit TWAP is owned by a bare uid, so this count (Bybit and
+paused TWAPs included) is an upper bound. If users keep starting TWAPs, drain the
+box first (new starts are refused, nothing running stops) and re-check. Never end
+TWAPs to reach 0 during this release: no `roll.sh --now`, no `force` or `cancel` at
+the roller's cap, and no `/admin/user-drain/force`. Those stop TWAPs that a page
+would later restore on a box running the other build.
+
+What it cannot see: a TWAP interrupted earlier (break-glass, crash, user-drain
+force) whose row survives only in a browser. After the roll the owner fence skips
+that row, places nothing, and the page gets the forced error toast "TWAP <symbol>
+not restored: persisted TWAP owner or generation does not match"
+(`session/tests/delegated_restart.rs`, `tests/algo_ops.rs`). So 0 means no live
+TWAP on the box is orphaned, not that every saved row restores. Web restore must
+also carry the box's owner unchanged (NX #10363, AGT-215) before this release.
 
 ### Per-user drain (psmp2r-1)
 
@@ -478,6 +530,17 @@ private account init it sends one #8699 forced notice for that user, saying the
 previous server's algos stopped and must be checked. Missing, malformed or
 unauthenticated markers do nothing. Repeated upgrades with the same marker do
 not duplicate the notice; failed enqueue preserves it for the next account init.
+That is once per user for an init without `serverNoticesPerDevice` (older web,
+mobile). An init that sets it (TEAL-206) hears the notice on every private join
+for as long as the marker lives, whether or not another join already did, and
+the frame carries `noticeId` (the marker's `at`) so each device shows it once.
+Otherwise a fresh browser with no algos took the notice, and the device that ran
+them never heard. Any delivery still ends the once-per-user notice for inits
+that do not opt in, so an older client never sees more than before. A resumed
+socket's snapshot-only re-init delivers too, so a notice lost with the old socket
+still reaches the device. The field is connection-local: never a setting or
+fingerprint field, and each delivery reads it from the init it answers (a proof
+completion from its own verified init), never from per-socket state.
 `fromBox` is a bounded opaque router ID, with no validation against the display
 name. When it matches this box's router ID, the notice uses the configured
 `TEALSTREET_BOX` display name; otherwise it displays the router ID as-is.
@@ -724,6 +787,14 @@ An attached session receives `msg/op=account-signing-mode` with data
 `{version:1, requestedMode, actualMode, attached:true, reason}`. Modes are
 `cosigned`/`delegated`; reason is `requested` when they match, otherwise
 `delegated-enabled-elsewhere` (another session, not proof of another device).
+When actualMode is `delegated` the data also carries boolean `returnsInPlace`: true
+when the account kept its browser signer link (built COSIGNED, upgraded), so a
+`releaseDelegated` join returns it in place and its algos keep running; false when
+it was built DELEGATED and a release stops and rebuilds it. It is read-only metadata
+for the client's confirm; it grants nothing and changes no dispatch.
+A client that relied on it sends `releaseInPlaceOnly: true` with the release; the
+join then refuses a resident with no link (transient `mode_transition_changed`,
+residentMode `delegated`) instead of stopping its algos, and nothing changes.
 An upgrade broadcasts to all confirmed live registrations with their own labels
 and instance IDs. Pending proofs and retired registrations get no confirmation.
 A refused handover uses the existing error envelope with initRefused=true,
@@ -1140,8 +1211,8 @@ Sizing, for 110 to 1,200 accounts per region (from the CI replay data):
 
 Account identity:
 
-- **Hosted Bybit private accounts:** `(verified uid, identity digest)`, for both hosted signing modes. Each connection maps its account labels to that identity and receives its own label and current `instanceId` on account frames. Different labels for the same identity share one actor. This existing identity namespace is independent of venue-generic admission; other hosted venues keep their current account-label identity.
-- **Other accounts:** `(userId, accountName)` retains its existing behavior.
+- **Private accounts on hosted venues:** `(verified uid, identity digest)`, for both hosted signing modes. Each connection maps its account labels to that identity and receives its own label and current `instanceId` on account frames. Different labels for the same identity share one actor. This identity namespace is independent of venue-generic admission and possession proof.
+- **Public and unhosted accounts:** `(userId, accountName)` retains its existing behavior.
 - **Different users:** never share an account, even with equal names.
 - **Unauthenticated public:** `__pub_bybit` is a single shared, public-only bybit account.
 
@@ -1153,12 +1224,17 @@ The identity digest is lowercase SHA-256 hex. Its input starts with the UTF-8
 bytes `tealstreet/identity/v1`, followed by three UTF-8 components: verified uid,
 scope, and canonical public key id. Each component is prefixed by its byte length
 as an unsigned 64-bit big-endian integer. Scope is the compact JSON array
-`[venue, network, site]`, where network is `mainnet` or `testnet` and an absent
-site is the empty string. Credential trimming follows the venue's signer setup
+`[family, network, site]`; testnet and demo networks and regional namespaces
+remain separate. An absent site is the empty string. Credential trimming follows the venue's signer setup
 policy. The digest uses no process salt. Account labels and signing secrets are
-excluded. Enabled Bybit settings fingerprints exclude primary credentials.
+excluded. Private hosted settings fingerprints exclude public identity keys;
+GRVT's login key and provider-captured API passphrases participate through
+process-salted digests. Wallet IDs
+use canonical public signing values. Lighter keeps its `(userId, accountName)`
+label identity. See
+`docs/plans/callers/hosted-account-identity.md` for host field requirements.
 
-Settings changes on a held Bybit identity use the admitted connection's
+Settings changes on a held private identity use the admitted connection's
 `msg` operation `applySettings`, with `data: {requestId, settings: InitPayload}`.
 The settings must name the same label and identity. Replacement construction and
 its captured authority checks succeed before retiring the resident account through
@@ -1169,9 +1245,9 @@ The reply is `applySettings:done` with
 `{requestId, success, result}` and the current registration's `instanceId`.
 Parked holders and the DELEGATED resident copy participate in settings refusal.
 
-Bybit remote sign requests include `keyId` alongside the connection-local label.
-Hosted Bybit TWAP persistence carries the identity digest in `ownerId`.
-Restoration requires that identity and can follow a renamed label. Other TWAP
+Hosted remote sign requests include canonical `keyId` alongside the connection-local label.
+Hosted private TWAP persistence carries the identity digest in `ownerId`.
+Restoration requires that identity and can follow a renamed label. Public TWAP
 books retain their existing persistence shape. Connection-local labels and
 registration IDs remain the account binding at the hosted write-frame boundary.
 
@@ -1181,7 +1257,14 @@ Account construction, from `init`:
 2. Build options JSON for `safe_cex_venues::build_with_signer`:
    - credential refs only;
    - the remote signer's `options_json` (`remoteSigning: true`, `payloadSigner: false`);
-   - `hyperliquidBuilder` validated as in `server.ts`.
+   - `hyperliquidBuilder` validated as in `server.ts`;
+   - on OKX venues (`okx`, `okxeu`, `okxdemo`, `okxeudemo`) of a private account, the init's
+     optional `okxBrokerId` becomes `extra.okxBrokerId` only when it is 1-16 ASCII
+     alphanumerics (a valid OKX `tag`). Anything else, including a non-string, is dropped
+     without refusing the init, and the engine sends the main code. COSIGNED and DELEGATED
+     share this path; the box never looks the code up itself. The code is part of the
+     account fingerprint (`extra`), so a device joining with a different code needs
+     apply-settings, as for `hyperliquidBuilder`.
 3. Get the routing plan from m26ps4's `resolve_routing_plan`. Build `NetworkTransport::with_routing(plan, token_provider)`. `token_provider` returns the socket's current `proxyToken`; after a resume it returns the new socket's token.
 4. Register the account on an account thread, join this socket, and send a snapshot frame.
 
@@ -1200,7 +1283,7 @@ Sessions and resume (same semantics as today):
   - private accounts are parked under `resumeId` for 60s, bound to `userId`;
   - other accounts are disposed;
   - chases and TWAPs live with the account and keep running through the park (Sam, the COSIGNED blip window); a socket close no longer ends chases. A joining socket gets the algo store rows again.
-- **Resume:** a new socket presenting `resume=<id>` with the same `userId` adopts parked COSIGNED accounts. It receives `session {resumed:true}` when at least one account resumes. DELEGATED accounts are not adopted at open. The socket whose resume consumed the id (and only it) may claim each parked DELEGATED label, within the same grace, with `init {signingMode:"delegated", resume:true, resumeProof}` and no `sealed`. `resumeProof` is the parking socket's in-band session-frame value, never sent in a URL; owner, label, venue, identity digest and handover settings must match the parked account. The claim keeps the resident actor and signer, with no key offer, handover or venue probe (AGT-54). Any mismatch, an expired grace, a foreign or second socket, a router fence or the DELEGATED kill switch answers the transient `resume_unavailable` init refusal, and the client falls back to the ordinary handover. Unclaimed parked holders retain their original expiry; a sealed init always takes shared admission.
+- **Resume:** a new socket presenting `resume=<id>` with the same `userId` adopts parked COSIGNED accounts. It receives `session {resumed:true}` when at least one account resumes. DELEGATED accounts are not adopted at open. The socket whose resume consumed the id (and only it) may claim each parked DELEGATED label, within the same grace, with `init {signingMode:"delegated", resume:true, resumeProof}` and no `sealed`. `resumeProof` is the parking socket's in-band session-frame value, never sent in a URL; owner, label, venue, identity digest and handover settings must match the parked account. The claim keeps the resident actor and signer, with no key offer, handover or venue probe (AGT-54). Any mismatch, an expired grace, a foreign or second socket, a router fence or the DELEGATED kill switch answers the transient `resume_unavailable` init refusal, and the client falls back to the ordinary handover. On an account a Cosigned choice barred (a release or an AGT-383 in-place return), the refusal is the permanent `mode_released` instead. Unclaimed parked holders retain their original expiry; a sealed init always takes shared admission.
   - Its first `init` with an identical fingerprint keeps the account and sends a snapshot.
   - A different private fingerprint is refused until an admitted client uses an
     explicit settings action; parked clients and resident copies keep their settings.
@@ -1473,3 +1556,20 @@ restored job or create persistence. Client-held TWAPs retain the existing paused
 restore/explicit-resume gate; lost chases and absent schedules cannot be rebuilt.
 See [restart recovery](../../../docs/plans/callers/delegated-restart-recovery.md)
 for the wire contract, scope and measured recovery limits.
+
+### Financial references in a selected ticker table
+
+The server independently unions the requested selection with non-flat positions
+and nonterminal orders. Initial snapshot chunks retain private-first ordering
+for historical-fill handling; the union arrives before readiness. Zero contracts
+alone do not prove flatness: notional must
+also be zero. A changed live reference set publishes a complete public catalogue and
+ticker baseline before the private rows, retains the old/new union until those
+rows pass, then emits the reduced baseline. This also covers private-only updates
+while the public timer is waiting. Catalogue publication avoids references to a
+public catalogue still queued by pacing. Such structural changes are infrequent;
+ordinary quantity changes retain existing pacing. Legacy full-table bytes pass
+unchanged. All private section payloads/string references and their relative order
+remain original; source ticker observations are remapped, never replaced with a
+receipt timestamp. Unreadable financial state uses the existing resnapshot path
+instead of guessing which ticker rows can be removed. No wire or input limit changes.

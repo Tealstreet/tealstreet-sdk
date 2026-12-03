@@ -40,6 +40,39 @@ const POSITION_READ_TAIL_MS: f64 = 30_000.0;
 const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
 /// Consecutive Hyro reads the private stream may overtake before one is admitted.
 const HYRO_OVERTAKEN_READS: u8 = 2;
+/// A HyroTrader private-auth key denial: the key is wrong, or its challenge was disabled.
+const HYRO_KEY_REJECTED: &str = "HyroTrader rejected your API key. Its challenge may be inactive: check its status on HyroTrader or contact HyroTrader support";
+
+/// Which code fields a Hyro reply has, even as `null`: `OpFrame` reads a null as absent.
+#[derive(serde::Deserialize)]
+struct HyroCodeFields {
+    #[serde(default, deserialize_with = "field_present")]
+    ret_code: bool,
+    #[serde(default, rename = "retCode", deserialize_with = "field_present")]
+    camel_ret_code: bool,
+}
+
+fn field_present<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    <serde::de::IgnoredAny as serde::Deserialize>::deserialize(value).map(|_| true)
+}
+
+/// Hyro's private-auth key denial: native 10003, or live (2026-12-01) no code field
+/// and exactly "invalid api key". A null, malformed or conflicting code, or any other
+/// denial, stays an uncertain stream failure.
+fn hyro_key_refused(frame: &OpFrame<'_>, text: &str) -> bool {
+    let Ok(fields) = serde_json::from_str::<HyroCodeFields>(text) else {
+        return false;
+    };
+    if fields.ret_code || fields.camel_ret_code {
+        let null = (fields.ret_code && frame.ret_code.is_none())
+            || (fields.camel_ret_code && frame.camel_ret_code.is_none());
+        return !null && frame.venue_code().as_deref() == Some("10003");
+    }
+    frame
+        .ret_msg
+        .as_deref()
+        .is_some_and(|text| text.eq_ignore_ascii_case("invalid api key"))
+}
 const FILL_REPAIR_GRACE_MS: f64 = 8_000.0;
 /// A failed order snapshot is retried this often until one succeeds.
 const ORDERS_RETRY_MS: f64 = 15_000.0;
@@ -53,6 +86,8 @@ const EXECUTION_CACHE_LIMIT: usize = 4096;
 const TERMINAL_ORDER_CACHE_LIMIT: usize = 4096;
 /// Reject reasons that are the user's own cancel, not an error.
 const QUIET_REJECT_REASONS: [&str; 2] = ["EC_PerCancelRequest", "EC_NoError"];
+/// The reject reason of a post-only order Bybit cancelled because it would have taken liquidity.
+const POST_ONLY_REJECT_REASON: &str = "EC_PostOnlyWillTakeLiquidity";
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -276,6 +311,11 @@ pub struct AccountState {
     info_retry_timer: Option<TimerId>,
     tick_timer: Option<TimerId>,
     partial_stop_refresh: Option<TimerId>,
+    /// The order census an amend ack owes, once a replica has caught up (TEAL-226).
+    amend_census: Option<TimerId>,
+    /// The one confirming census after an amend burst, for a replica that lagged
+    /// past the first (TEAL-226).
+    amend_confirm: Option<TimerId>,
     position_version: u32,
     /// When each symbol's latest position frame landed.
     position_frames_at: HashMap<String, f64>,
@@ -374,6 +414,20 @@ fn valid_order(order: &Order) -> bool {
         .all(|v| v.is_finite() && v >= 0.0)
 }
 
+/// A live Hyro trigger order priced at zero would be restored as
+/// `stopLoss:"0"` by a refused protective edit, clearing the position's
+/// protection (TEAL-21). Terminal rows are never edited, so they keep the
+/// plain numeric check: refusing one would freeze the account instead.
+pub(crate) fn valid_hyro_mapped(order: &Order) -> bool {
+    valid_order(order)
+        && !(!matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+            && matches!(
+                order.kind,
+                OrderType::StopLoss | OrderType::TakeProfit | OrderType::Conditional
+            )
+            && order.price <= 0.0)
+}
+
 fn optional_numeric(value: &Option<Str<'_>>) -> bool {
     present(value).is_none_or(|value| float(value).is_finite())
 }
@@ -389,9 +443,15 @@ pub(crate) fn valid_hyro_order(row: &OrderRow<'_>) -> bool {
         && present(&row.category).is_none_or(|category| category == "linear")
         && !row.order_id.is_empty()
         && order_status(&row.order_status).is_some()
-        && [&row.qty, &row.price]
-            .into_iter()
-            .all(|value| float_of(value).is_finite())
+        && float_of(&row.qty).is_finite()
+        // Hyro reports `"price":""` on untriggered stops and position stops,
+        // where Bybit sends "0"; a live one is then priced by a positive
+        // trigger (TEAL-21), unless it is a stop-limit, which needs its own
+        // price. Terminal rows are never edited, so need neither.
+        && optional_numeric(&row.price)
+        && (present(&row.price).is_some()
+            || (float_of(&row.trigger_price) > 0.0 && present(&row.order_type) != Some("Limit"))
+            || order_status(&row.order_status) != Some(OrderStatus::Open))
         && [
             &row.cum_exec_qty,
             &row.cum_exec_value,
@@ -677,7 +737,7 @@ fn unsupported_detail(o: &OrderRow<'_>) -> String {
     )
 }
 
-pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64) -> Option<Mapped> {
+pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64, hyro: bool) -> Option<Mapped> {
     let stop_order_type = present(&o.stop_order_type);
     let tpsl_mode = present(&o.tpsl_mode);
     let position_bound = matches!(tpsl_mode, Some("Full" | "Partial"));
@@ -712,10 +772,14 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64) -> Option<Mapped> {
         }
     });
     let price_text = if is_stop {
-        trigger_price.or(o.price.as_deref())
+        trigger_price.or(present(&o.price))
     } else {
-        o.price.as_deref()
+        present(&o.price)
     };
+    let terminal = matches!(
+        o.order_status.as_ref(),
+        "Cancelled" | "Filled" | "Deactivated" | "Rejected" | "PartiallyFilledCanceled"
+    );
     let wire_type = from_create_type.or(spot_tpsl_kind).or(if is_stop {
         stop_order_type
     } else {
@@ -768,14 +832,16 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64) -> Option<Mapped> {
         .then(|| o.price.as_deref().map(float))
         .flatten()
         .filter(|price| price.is_finite() && *price > 0.0);
-    let extra = (inverse || reject == Some("EC_PostOnlyWillTakeLiquidity") || stop_limit.is_some())
-        .then(|| OrderExtra {
-            remaining_native: inverse.then_some(remaining),
-            remaining_notional: inverse.then_some(remaining),
-            reject_reason: (reject == Some("EC_PostOnlyWillTakeLiquidity"))
-                .then_some(RejectReason::PostOnly),
-            conditional_order_price: stop_limit,
-            ..OrderExtra::default()
+    let extra =
+        (inverse || reject == Some(POST_ONLY_REJECT_REASON) || stop_limit.is_some()).then(|| {
+            OrderExtra {
+                remaining_native: inverse.then_some(remaining),
+                remaining_notional: inverse.then_some(remaining),
+                reject_reason: (reject == Some(POST_ONLY_REJECT_REASON))
+                    .then_some(RejectReason::PostOnly),
+                conditional_order_price: stop_limit,
+                ..OrderExtra::default()
+            }
         });
     let id = o.order_id.to_string();
     let parent = Order {
@@ -785,7 +851,19 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64) -> Option<Mapped> {
         symbol: o.symbol.to_string(),
         kind,
         side,
-        price: price_text.map_or(f64::NAN, float),
+        // Hyro can send a stop that is no longer resting (finished, Triggered or
+        // PendingCancel) with price and trigger both empty (#3838 review); it
+        // keeps its known price rather than freezing. A live one stays NaN, and
+        // Bybit, which sends "0", keeps refusing an empty price.
+        price: match price_text {
+            Some(text) => float(text),
+            None if hyro
+                && order_status(&o.order_status).is_some_and(|s| s != OrderStatus::Open) =>
+            {
+                store.order(&o.order_id).map_or(0.0, |known| known.price)
+            }
+            None => f64::NAN,
+        },
         amount,
         filled,
         remaining: if inverse {
@@ -849,10 +927,7 @@ pub fn map_order(o: &OrderRow<'_>, store: &Store, now: f64) -> Option<Mapped> {
         position_bound,
         trailing_profit: wire_type == "TrailingProfit",
         unpriced_tpsl,
-        terminal: matches!(
-            o.order_status.as_ref(),
-            "Cancelled" | "Filled" | "Deactivated" | "Rejected" | "PartiallyFilledCanceled"
-        ),
+        terminal,
         fill_cursor: Cursor::seed_with_average(
             filled,
             finite(float_of(&o.cum_exec_value)),
@@ -1213,6 +1288,24 @@ impl BybitLinear {
         self.account.partial_stop_refresh = Some(cx.set_timer(250.0));
     }
 
+    /// The order censuses an amend ack asks for. Its row moves only through a census
+    /// or a frame, so the first waits out the replica lag a write can leave, and a
+    /// confirming one at 2 s catches a replica that lagged past it (frames never remove
+    /// a cleared leg). A burst of acks shares both: two reads (TEAL-226).
+    pub(crate) fn schedule_amend_census(&mut self, cx: &mut Cx<'_, Pending>) {
+        for timer in [
+            self.account.amend_census.take(),
+            self.account.amend_confirm.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            cx.clear_timer(timer);
+        }
+        self.account.amend_census = Some(cx.set_timer(250.0));
+        self.account.amend_confirm = Some(cx.set_timer(2_000.0));
+    }
+
     /// A fresh order read after the venue changed orders no row of ours names.
     pub(crate) fn refresh_order_source(&mut self, cx: &mut Cx<'_, Pending>) {
         if self.variant.is_hyro() {
@@ -1416,16 +1509,20 @@ impl BybitLinear {
     }
 
     fn fail_hyro(&mut self, cx: &mut Cx<'_, Pending>, message: &str) {
-        self.fail_hyro_error(cx, VenueError::new(format!("HyroTrader {message}")));
+        self.fail_hyro_error(
+            cx,
+            code::STREAM_UNAVAILABLE,
+            VenueError::new(format!("HyroTrader {message}")),
+        );
     }
 
-    fn fail_hyro_error(&mut self, cx: &mut Cx<'_, Pending>, error: VenueError) {
+    fn fail_hyro_error(&mut self, cx: &mut Cx<'_, Pending>, code: &'static str, error: VenueError) {
         self.account.hyro_transient = false;
         self.account.hyro_transient_streak = 0;
         if error.kind.is_some() {
-            cx.notice_error(Level::Error, code::STREAM_UNAVAILABLE, &error);
+            cx.notice_error(Level::Error, code, &error);
         } else {
-            cx.notice(Level::Error, code::STREAM_UNAVAILABLE, error.message);
+            cx.notice(Level::Error, code, error.message);
         }
         if let Some(feed) = self.private.feed {
             cx.retire_socket(
@@ -1450,17 +1547,19 @@ impl BybitLinear {
             cx.clear_timer(timer);
         }
         if frame.success != Some(true) {
-            // An explicit auth denial refuses this admission without diagnosing
-            // why 10003 occurred or declaring the key invalid for another route.
-            if expected == "auth"
-                && frame.success == Some(false)
-                && frame.venue_code().as_deref() == Some("10003")
+            // An explicit key denial is HyroTrader refusing the user's key (or its
+            // disabled challenge, TEALSTREET-NEXT-EC3): the account's auth failure, as
+            // REST 10003 already is. Credentials are kept; Hyro may re-enable them.
+            if expected == "auth" && frame.success == Some(false) && hyro_key_refused(&frame, text)
             {
                 self.fail_hyro_error(
                     cx,
-                    VenueError::new("HyroTrader private handshake rejected")
-                        .kind(ErrorKind::Rejected)
-                        .venue_code("10003"),
+                    code::AUTH_REJECTED,
+                    match frame.venue_code() {
+                        Some(code) => VenueError::new(HYRO_KEY_REJECTED).venue_code(code),
+                        None => VenueError::new(HYRO_KEY_REJECTED),
+                    }
+                    .kind(ErrorKind::AuthInvalid),
                 );
             } else {
                 self.fail_hyro(cx, "private handshake rejected");
@@ -2088,6 +2187,16 @@ impl BybitLinear {
             self.refresh_order_source(cx);
             return;
         }
+        if self.account.amend_census == Some(timer) {
+            self.account.amend_census = None;
+            self.refresh_order_source(cx);
+            return;
+        }
+        if self.account.amend_confirm == Some(timer) {
+            self.account.amend_confirm = None;
+            self.refresh_order_source(cx);
+            return;
+        }
         if self.account.handshake_timer == Some(timer) {
             self.account.handshake_timer = None;
             self.fail_hyro(cx, "private handshake acknowledgement timed out");
@@ -2222,7 +2331,7 @@ impl BybitLinear {
                     {
                         continue;
                     }
-                    let mapped = map_order(&row, cx.store, cx.now);
+                    let mapped = map_order(&row, cx.store, cx.now, self.variant.is_hyro());
                     if !admitted_order_numbers(&row, false)
                         || mapped
                             .as_ref()
@@ -2251,9 +2360,10 @@ impl BybitLinear {
                     if self.variant.is_hyro()
                         && frame.data.iter().any(|row| {
                             !valid_hyro_order(row)
-                                || map_order(row, cx.store, cx.now).is_none_or(|mapped| {
-                                    mapped.orders.iter().any(|order| !valid_order(order))
-                                })
+                                || map_order(row, cx.store, cx.now, self.variant.is_hyro())
+                                    .is_none_or(|mapped| {
+                                        mapped.orders.iter().any(|order| !valid_hyro_mapped(order))
+                                    })
                         })
                     {
                         self.fail_hyro(cx, "malformed private order event");
@@ -2481,7 +2591,7 @@ impl BybitLinear {
         if status == "PartiallyFilled" && or_zero(&row.price) <= 0.0 && or_zero(&row.qty) <= 0.0 {
             return;
         }
-        let Some(mapped) = map_order(row, cx.store, cx.now) else {
+        let Some(mapped) = map_order(row, cx.store, cx.now, self.variant.is_hyro()) else {
             return;
         };
         self.apply_order_row(cx, row, mapped);
@@ -2514,7 +2624,12 @@ impl BybitLinear {
                     && status != "Filled"
                     && !QUIET_REJECT_REASONS.contains(&reason)
                 {
-                    cx.notice(Level::Error, code::ORDER_REJECTED, reason.to_owned());
+                    if reason == POST_ONLY_REJECT_REASON {
+                        let error = VenueError::post_only_refused(reason, reason);
+                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                    } else {
+                        cx.notice(Level::Error, code::ORDER_REJECTED, reason.to_owned());
+                    }
                 }
                 let final_status = if status == "Filled" {
                     OrderStatus::Closed
@@ -2752,7 +2867,7 @@ impl BybitLinear {
                 if !self.read_row_trades(&row.category, &row.symbol) {
                     return;
                 }
-                let mapped = map_order(&row, cx.store, cx.now);
+                let mapped = map_order(&row, cx.store, cx.now, self.variant.is_hyro());
                 let well_formed = admitted_order_numbers(&row, self.variant.is_hyro());
                 // A sound row of a type the store cannot hold must not block every
                 // other order; finish_orders keeps its last known state and says so.
@@ -2761,8 +2876,13 @@ impl BybitLinear {
                     unsupported.push((row.order_id.to_string(), unsupported_detail(&row)));
                 } else if !well_formed
                     || mapped.as_ref().is_none_or(|mapped| {
-                        mapped.orders.iter().any(|order| !valid_order(order))
-                            || (self.variant.is_hyro() && mapped.fill_cursor.is_none())
+                        mapped.orders.iter().any(|order| {
+                            if self.variant.is_hyro() {
+                                !valid_hyro_mapped(order)
+                            } else {
+                                !valid_order(order)
+                            }
+                        }) || (self.variant.is_hyro() && mapped.fill_cursor.is_none())
                     })
                 {
                     if self.variant.is_hyro() {

@@ -1,15 +1,16 @@
 import type { ExchangeName, Market } from '../../types';
 
+import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
-import { historyCompletenessOf } from '../../historyCompleteness';
+import { historyCompletenessOf, withHistoryCompleteness } from '../../historyCompleteness';
 import { mapBitunixPositionHistory } from '../../journal/bitunix.position-adapter';
 import { mapBlofinPositionHistory } from '../../journal/blofin.position-adapter';
 import { aggregateBybitClosedPnl } from '../../journal/bybit.position-adapter';
 import { mapOkxPositionHistory } from '../../journal/okx.position-adapter';
 import { FrameStore } from '../../store/frameStore';
-import { PositionSide } from '../../types';
+import { LogSeverity, PositionSide } from '../../types';
 import { nativeFixture } from '../cutover/nativeFixture';
 import { adoptEngineCapabilities } from '../fixtures/engineCapabilities';
 import { BitunixExchange } from '../reference/bitunix/bitunix.exchange';
@@ -178,6 +179,306 @@ describe('Rust journal paths follow the TS venue declarations', () => {
       expect(repaired).not.toHaveProperty('incomplete');
     },
   );
+
+  describe('a closing order the window read missed (TEALSTREET-NEXT-EK8)', () => {
+    const HOUR = 60 * 60_000;
+    const DAY = 24 * HOUR;
+    // A 5-minute ingestion window, as `HistoricalIngestionWorker` quantizes it.
+    const from = 1_795_997_100_000;
+    const to = from + 5 * 60_000;
+    // `/v5/position/closed-pnl` for a stop that fired inside the window: no leg on the row.
+    const stopClose = {
+      symbol: 'DOGEUSDT',
+      orderId: 'f3b1c2d4-tp',
+      side: 'Sell',
+      qty: '1000',
+      orderType: 'Market',
+      execType: 'Trade',
+      closedSize: '1000',
+      avgEntryPrice: '0.16012',
+      avgExitPrice: '0.16420',
+      cumExitValue: '164.2',
+      closedPnl: '3.9',
+      openFee: '0.0880',
+      closeFee: '0.0903',
+      leverage: '10',
+      createdTime: String(from + 61_000),
+      updatedTime: String(from + 61_000),
+    };
+    // An unrelated order the window read did return, so the read itself succeeded.
+    const unrelated = { id: 'other', symbol: 'BTCUSDT', positionSide: PositionSide.Long, createdTime: from + 1_000 };
+
+    type Read = { symbol?: string; from: number; to: number };
+    /**
+     * Answers each order-history read from the orders created inside its range, as V5 does.
+     * `answer` may replace a symbol-scoped search read's reply, or throw in its place.
+     */
+    const venue = (
+      orders: Array<{ id: string; symbol: string; positionSide: string; createdTime: number }>,
+      answer?: (read: Read, rows: unknown[]) => unknown,
+    ) => {
+      const exchange = new RustEngineExchange('bybit', { key: 'k', secret: 's' }, new FrameStore());
+      exchanges.push(exchange);
+      adoptEngineCapabilities(exchange);
+      (exchange as unknown as { utcNow: () => number }).utcNow = () => to + 30 * DAY;
+      const reads: Read[] = [];
+      const reported: Array<boolean | undefined> = [];
+      vi.spyOn(exchange as unknown as { command: Command }, 'command').mockImplementation(async (c, options) => {
+        if (c.op === 'fetchClosedPositions') return [stopClose];
+        const read = { symbol: c.symbol as string | undefined, from: Number(c.from), to: Number(c.to) };
+        reads.push(read);
+        reported.push(options?.report);
+        const rows = orders.filter(
+          (o) => (!read.symbol || o.symbol === read.symbol) && o.createdTime >= read.from && o.createdTime <= read.to,
+        );
+        return read.symbol && answer ? answer(read, rows) : rows;
+      });
+      return { exchange, reads, reported };
+    };
+    const ancient = {
+      id: 'f3b1c2d4-tp',
+      symbol: 'DOGEUSDT',
+      positionSide: PositionSide.Long,
+      createdTime: from - 8 * DAY,
+    };
+    const window = (start: number) => ({ account: 'acct', from: start, to: start + 5 * 60_000 });
+
+    it('joins a stop placed hours before the window to its hedge leg', async () => {
+      const stop = {
+        id: 'f3b1c2d4-tp',
+        symbol: 'DOGEUSDT',
+        positionSide: PositionSide.Long,
+        createdTime: from - 3 * HOUR,
+      };
+      const { exchange, reads } = venue([unrelated, stop]);
+      const records = await exchange.fetchHistoricalPositions({ account: 'acct', from, to });
+      expect(records).not.toHaveProperty('incomplete');
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({ symbol: 'DOGEUSDT', positionSide: PositionSide.Long, closedSize: 1000 });
+      // The window read, then one symbol-scoped span per side per step until it joined.
+      expect(reads).toEqual([
+        { symbol: undefined, from, to },
+        { symbol: 'DOGEUSDT', from: from - HOUR, to: from },
+        { symbol: 'DOGEUSDT', from: to, to: to + HOUR },
+        { symbol: 'DOGEUSDT', from: from - DAY, to: from - HOUR },
+        { symbol: 'DOGEUSDT', from: to + HOUR, to: to + DAY },
+      ]);
+    });
+
+    it('joins a one-way close whose order the venue dates after the window', async () => {
+      const late = { id: 'f3b1c2d4-tp', symbol: 'DOGEUSDT', positionSide: 'both', createdTime: to + 20 * 60_000 };
+      const { exchange } = venue([unrelated, late]);
+      const records = await exchange.fetchHistoricalPositions({ account: 'acct', from, to });
+      expect(records).not.toHaveProperty('incomplete');
+      expect(records[0]).toMatchObject({ positionSide: 'both' });
+    });
+
+    it('searches nothing when the window read joined every close', async () => {
+      const inside = {
+        id: 'f3b1c2d4-tp',
+        symbol: 'DOGEUSDT',
+        positionSide: PositionSide.Short,
+        createdTime: from + 60_000,
+      };
+      const { exchange, reads } = venue([inside]);
+      await exchange.fetchHistoricalPositions({ account: 'acct', from, to });
+      expect(reads).toEqual([{ symbol: undefined, from, to }]);
+    });
+
+    it('joins the close to its own order, never to a same-symbol decoy found earlier', async () => {
+      // Found first, in the 1h span: a different order on the same symbol, on the other leg.
+      const decoy = {
+        id: 'a9e0-decoy',
+        symbol: 'DOGEUSDT',
+        positionSide: PositionSide.Short,
+        createdTime: from - 30 * 60_000,
+      };
+      const stop = {
+        id: 'f3b1c2d4-tp',
+        symbol: 'DOGEUSDT',
+        positionSide: PositionSide.Long,
+        createdTime: from - 3 * HOUR,
+      };
+      const { exchange, reads } = venue([unrelated, decoy, stop]);
+      const records = await exchange.fetchHistoricalPositions({ account: 'acct', from, to });
+      expect(records).not.toHaveProperty('incomplete');
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({ symbol: 'DOGEUSDT', positionSide: PositionSide.Long });
+      // The decoy joined nothing, so the search went on to the 1d span that holds the stop.
+      expect(reads).toHaveLength(5);
+    });
+
+    it('stays unresolvedHedgeLeg past seven days, and never searches the future', async () => {
+      const { exchange, reads } = venue([unrelated, ancient]);
+      (exchange as unknown as { utcNow: () => number }).utcNow = () => to + 2 * HOUR;
+      const records = await exchange.fetchHistoricalPositions({ account: 'acct', from, to });
+      expect(records).toEqual([]);
+      expect(records).toHaveProperty('incompleteReason', 'unresolvedHedgeLeg');
+      expect(reads.slice(1)).toEqual([
+        { symbol: 'DOGEUSDT', from: from - HOUR, to: from },
+        { symbol: 'DOGEUSDT', from: to, to: to + HOUR },
+        { symbol: 'DOGEUSDT', from: from - DAY, to: from - HOUR },
+        { symbol: 'DOGEUSDT', from: to + HOUR, to: to + 2 * HOUR },
+        { symbol: 'DOGEUSDT', from: from - 7 * DAY, to: from - DAY },
+      ]);
+    });
+
+    it('a failed search leaves the close unresolved for the window retry', async () => {
+      const exchange = new RustEngineExchange('bybit', { key: 'k', secret: 's' }, new FrameStore());
+      exchanges.push(exchange);
+      adoptEngineCapabilities(exchange);
+      let reads = 0;
+      vi.spyOn(exchange as unknown as { command: Command }, 'command').mockImplementation(async (c) => {
+        if (c.op === 'fetchClosedPositions') return [stopClose];
+        if (reads++ === 0) return [unrelated];
+        throw new Error('bybit order history 10006');
+      });
+      const records = await exchange.fetchHistoricalPositions({ account: 'acct', from, to });
+      expect(records).toHaveProperty('incompleteReason', 'unresolvedHedgeLeg');
+    });
+
+    it('does not repeat a search that came up empty when the same window is retried', async () => {
+      const { exchange, reads } = venue([unrelated, ancient]);
+      await exchange.fetchHistoricalPositions(window(from));
+      expect(reads).toHaveLength(7);
+      reads.length = 0;
+      const retried = await exchange.fetchHistoricalPositions(window(from));
+      expect(retried).toHaveProperty('incompleteReason', 'unresolvedHedgeLeg');
+      expect(reads).toEqual([{ symbol: undefined, from, to }]);
+    });
+
+    it('searches the window again once its empty search is a day old', async () => {
+      const { exchange, reads } = venue([unrelated, ancient]);
+      const clock = exchange as unknown as { utcNow: () => number };
+      const searchedAt = clock.utcNow();
+      await exchange.fetchHistoricalPositions(window(from));
+      reads.length = 0;
+      // An order still resting when searched is absent from history until it ends.
+      clock.utcNow = () => searchedAt + DAY - 1;
+      await exchange.fetchHistoricalPositions(window(from));
+      expect(reads).toHaveLength(1);
+      clock.utcNow = () => searchedAt + DAY;
+      await exchange.fetchHistoricalPositions(window(from));
+      expect(reads).toHaveLength(8);
+    });
+
+    it('still searches for the same order in a new window', async () => {
+      const { exchange, reads } = venue([unrelated, ancient]);
+      await exchange.fetchHistoricalPositions(window(from));
+      reads.length = 0;
+      await exchange.fetchHistoricalPositions(window(from - 5 * 60_000));
+      expect(reads).toHaveLength(7);
+      expect(reads.slice(1).every((read) => read.symbol === 'DOGEUSDT')).toBe(true);
+    });
+
+    it('searches again on retry when a search read failed', async () => {
+      let fail = true;
+      const { exchange, reads } = venue([unrelated, ancient], (read, rows) => {
+        if (fail && read.from === from - DAY) throw new Error('bybit order history 10006');
+        return rows;
+      });
+      await exchange.fetchHistoricalPositions(window(from));
+      fail = false;
+      reads.length = 0;
+      await exchange.fetchHistoricalPositions(window(from));
+      expect(reads).toHaveLength(7);
+    });
+
+    it('searches again on retry when a search read came back incomplete', async () => {
+      let partial = true;
+      const { exchange, reads } = venue([unrelated, ancient], (read, rows) =>
+        partial && read.from === from - 7 * DAY
+          ? withHistoryCompleteness(rows, { incomplete: true, reason: 'pageBudget' })
+          : rows,
+      );
+      await exchange.fetchHistoricalPositions(window(from));
+      partial = false;
+      reads.length = 0;
+      await exchange.fetchHistoricalPositions(window(from));
+      expect(reads).toHaveLength(7);
+    });
+
+    it('remembers a bounded number of empty searches, oldest forgotten first', async () => {
+      const { exchange, reads } = venue([unrelated, ancient]);
+      const remembered = 256;
+      for (let i = 0; i <= remembered; i++) await exchange.fetchHistoricalPositions(window(from - i * 5 * 60_000));
+      reads.length = 0;
+      // The newest window is still remembered; the first one has been evicted.
+      await exchange.fetchHistoricalPositions(window(from - remembered * 5 * 60_000));
+      expect(reads).toHaveLength(1);
+      await exchange.fetchHistoricalPositions(window(from));
+      expect(reads).toHaveLength(8);
+    });
+
+    describe('through the real command() report gate (no engine, so every real read fails)', () => {
+      const engineless = (route: (c: Record<string, unknown>) => 'real' | unknown[]) => {
+        const exchange = new RustEngineExchange('bybit', { key: 'k', secret: 's' }, new FrameStore());
+        exchanges.push(exchange);
+        adoptEngineCapabilities(exchange);
+        type Internals = { command: Command; reportCommandError: (error: unknown, op?: string) => void };
+        const internals = exchange as unknown as Internals;
+        const real = internals.command;
+        const reportCommandError = vi.spyOn(internals, 'reportCommandError').mockImplementation(() => undefined);
+        vi.spyOn(internals, 'command').mockImplementation(async (c, options) => {
+          const answer = c.op === 'fetchClosedPositions' ? [stopClose] : route(c);
+          return answer === 'real' ? real(c, options) : answer;
+        });
+        return { exchange, reportCommandError };
+      };
+
+      it('still reports a failed window order read', async () => {
+        const { exchange, reportCommandError } = engineless(() => 'real');
+        await expect(exchange.fetchHistoricalPositions(window(from))).rejects.toThrow('could not read the order axis');
+        expect(reportCommandError).toHaveBeenCalledTimes(1);
+        expect(reportCommandError).toHaveBeenCalledWith(expect.any(Error), 'fetchOrderHistory');
+      });
+
+      it('reports none of the failed search reads', async () => {
+        const { exchange, reportCommandError } = engineless((c) => (c.symbol ? 'real' : [unrelated]));
+        const records = await exchange.fetchHistoricalPositions(window(from));
+        expect(records).toHaveProperty('incompleteReason', 'unresolvedHedgeLeg');
+        expect(reportCommandError).not.toHaveBeenCalled();
+      });
+
+      it('still reports a direct order-history read', async () => {
+        const { exchange, reportCommandError } = engineless(() => 'real');
+        await expect(exchange.fetchHistoricalOrders({ symbol: 'DOGEUSDT', from, to })).rejects.toThrow();
+        expect(reportCommandError).toHaveBeenCalledWith(expect.any(Error), 'fetchOrderHistory');
+      });
+    });
+
+    it('does not report a failed search read; it logs it at info level', async () => {
+      const { exchange, reported } = venue([unrelated, ancient], () => {
+        throw new ExchangeError('bybit order history 10006', {
+          message: 'rate limited',
+          kind: 'rateLimited',
+          outcome: 'notSent',
+        });
+      });
+      const logs: Array<[string, LogSeverity, unknown]> = [];
+      exchange.on('log', (message: string, severity: LogSeverity, event: unknown) =>
+        logs.push([message, severity, event]),
+      );
+      const records = await exchange.fetchHistoricalPositions(window(from));
+      expect(records).toHaveProperty('incompleteReason', 'unresolvedHedgeLeg');
+      // The window read keeps command()'s default reporting; every search read opts out.
+      expect(reported[0]).toBeUndefined();
+      expect(reported.slice(1)).toEqual([false, false, false, false, false, false]);
+      const searchLogs = logs.filter(
+        ([, , event]) => (event as { code?: string })?.code === 'bybit.hedge_leg.search_failed',
+      );
+      expect(searchLogs).toHaveLength(1);
+      const [message, severity, event] = searchLogs[0];
+      expect(severity).toBe(LogSeverity.Info);
+      expect(message).toContain('rateLimited');
+      expect(event).toEqual({
+        level: 'info',
+        code: 'bybit.hedge_leg.search_failed',
+        message: expect.stringContaining('unresolvedHedgeLeg'),
+        fields: { kind: 'rateLimited', failureCount: 6 },
+      });
+    });
+  });
 
   it('retains a positively joined one-way leg', async () => {
     const row = { symbol: 'BTCUSDT', orderId: 'one-way', side: 'Sell', closedSize: '1', avgEntryPrice: '100', avgExitPrice: '110', closedPnl: '10', updatedTime: '1001' };

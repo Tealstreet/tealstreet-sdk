@@ -1,16 +1,16 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync } from 'node:fs';
+import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
-import { sessionFixture } from './deferred-test.fixture';
+import { removeTempConfigRoots, sessionFixture, tempConfigRoot } from './deferred-test.fixture';
 const resize = vi.hoisted((): Array<() => void> => []);
 vi.mock('./scroll-region', () => ({
   addResizeListener: (fn: () => void) => {
     resize.push(fn);
     return () => {};
   },
-  reserveTop() {},
+  reserveAlert() {},
   reserveBottom() {},
+  alertRow: () => 22,
+  regionActive: () => true,
   resumeRegion() {},
   suspendRegion() {},
 }));
@@ -19,11 +19,12 @@ beforeEach(() => {
   vi.resetModules();
   vi.useFakeTimers();
   resize.length = 0;
-  const root = mkdtempSync(join(tmpdir(), 'cli-owner-ui-'));
+  const root = tempConfigRoot('cli-owner-ui-');
   vi.stubEnv('TEALSTREET_CONFIG_DIR', root);
   vi.stubEnv('TEALSTREET_CONFIG_FILE', join(root, 'config.json'));
   Object.defineProperty(process.stdout, 'isTTY', { configurable: true, value: true });
 });
+afterAll(removeTempConfigRoots);
 afterEach(async () => {
   (await import('./footer')).disableFooter();
   (await import('./status-line')).disableStatusLine();

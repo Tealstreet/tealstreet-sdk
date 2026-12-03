@@ -41,15 +41,37 @@ export interface BingxWriteShapeDetail {
     | 'priceProtect' | 'quantity' | 'reduceOnly' | 'side' | 'signature' | 'stopGuaranteed'
     | 'stopPrice' | 'symbol' | 'timeInForce' | 'timestamp' | 'type' | 'workingType'>;
   hasOtherParameters: boolean;
-  idClass: 'numeric' | 'other' | 'missing';
+  /** `numericOverInt64`: all digits but above BingX's signed int64 `orderId`. */
+  idClass: 'numeric' | 'other' | 'missing' | 'numericOverInt64';
   /** 64 means 64 or more digits; other/missing identities use zero. */
   idDigits: number;
   targetKind: 'limit' | 'takeProfit' | 'stopLoss' | 'trigger' | 'attached' | 'trailing' | 'other' | 'unavailable' | 'multiple';
   symbolFormat: 'hyphenated' | 'compact' | 'other' | 'missing';
   replacement: 'observed' | 'unobserved' | 'notApplicable';
+  /** Why a code-0 reply did not prove the change (venue code 0, outcome unknown). */
+  unconfirmed: 'notApplicable' | 'cancelUnproven' | 'cancelAck' | 'amendAck' | 'replaceAck' | 'placeAck' | 'placementUnproven';
 }
 export function bingxWriteShapeOf(value: unknown): BingxWriteShapeDetail | undefined;
 export function bingxWriteShapeFromError(value: unknown): BingxWriteShapeDetail | undefined;
+
+/**
+ * What a timed command had reached when the host's caller deadline fired. Closed
+ * fields only; diagnostic evidence that never changes the outcome. A managed request's
+ * owner is the command the engine names (`httpCommandOwner`). `ownedSent: false` is not
+ * proof that nothing was sent: socket, legacy and ownerless sends carry no owner.
+ */
+export interface CommandTimeoutEvidence {
+  /** The furthest stage the command's own managed requests reached. */
+  stage: 'accepted' | 'sent' | 'response';
+  /** A managed request the command owns was handed to the transport, even one whose dispatch threw. */
+  ownedSent: boolean;
+  /** A legacy or ownerless HTTP request was handed to the transport while it was pending. */
+  unattributedSend: boolean;
+  /** Any socket frame was handed to a socket while it was pending, even one whose send threw. */
+  socketSend: boolean;
+}
+export function commandTimeoutEvidenceOf(value: unknown): CommandTimeoutEvidence | undefined;
+export function commandTimeoutEvidenceFromError(value: unknown): CommandTimeoutEvidence | undefined;
 
 export const DEFAULT_COMMAND_TIMEOUT_MS: 120000;
 /** Closed caller write names only; never a payload, URL or native endpoint inference. */
@@ -66,6 +88,9 @@ export interface HttpResponse {
   headers?: string;
   body: Uint8Array | AsyncIterable<Uint8Array>;
 }
+
+/** Why the engine called a request off; hosts filter reporting on its exact message. */
+export const ENGINE_CANCEL_REASON: () => DOMException;
 
 export class HttpPreparationError extends Error {
   readonly code: string;
@@ -157,8 +182,8 @@ export interface VenueErrorDetail {
   /** A stop or take-profit edit refused after its cancel: the old order was put back, or nothing protects the position. */
   protection?: 'restored' | 'unprotected';
   partial?: { orderIds: string[]; total?: number; failedIndex?: number };
-  /** Complete logical outcomes of a validated multi-write plan, in dispatch order. */
-  elements?: ({ index: number; clientOrderId?: string } & (
+  /** Complete logical outcomes of a validated multi-write plan, in dispatch order; `role` names a split placement's leg when the venue knows it. */
+  elements?: ({ index: number; clientOrderId?: string; role?: 'entry' | 'takeProfit' | 'stopLoss' | 'other' } & (
     | { status: 'placed'; orderIds: string[] }
     | { status: 'applied'; effect: 'cancel' | 'amend' | 'tradingStop' | 'settings' | 'deferredChild' | 'positionTrigger'; targetOrderId?: string; positionKey?: string }
     | { status: 'notSent'; error?: VenueErrorDetail }
@@ -287,9 +312,11 @@ export class ExchangeError extends Error {
 }
 
 export class CommandTimeoutError extends Error {
-  constructor(timeoutMs: number, command?: CommandIdentity);
+  constructor(timeoutMs: number, command?: CommandIdentity, evidence?: CommandTimeoutEvidence);
   readonly code: 'COMMAND_TIMEOUT';
   readonly timeoutMs: number;
+  /** Present for timed commands (those with an `onStage` observer). */
+  readonly timeoutEvidence?: CommandTimeoutEvidence;
   readonly command?: string;
   /** The write can still complete at the venue. Reconcile before retrying. */
   readonly outcome?: 'unknown';

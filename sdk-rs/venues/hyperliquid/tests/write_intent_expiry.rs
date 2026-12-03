@@ -276,7 +276,8 @@ fn a_replacement_after_a_cancel_ack_is_not_expired_with_the_original_unsent_inte
         Command::AmendOrder {
             command: 1,
             id: "9".into(),
-            price: Some(85.),
+            // Above the 100 mid it may execute, so it cancels then replaces.
+            price: Some(105.),
             amount: None,
         },
         Some(10),
@@ -329,7 +330,7 @@ fn a_replacement_after_a_cancel_ack_is_not_expired_with_the_original_unsent_inte
     let body: serde_json::Value =
         serde_json::from_str(replacement[0].body.as_deref().unwrap()).unwrap();
     assert_eq!(body["action"]["type"], "order");
-    assert_eq!(body["action"]["orders"][0]["p"], "85");
+    assert_eq!(body["action"]["orders"][0]["p"], "105");
 }
 
 #[test]

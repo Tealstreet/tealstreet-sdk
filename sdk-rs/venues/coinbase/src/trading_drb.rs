@@ -9,10 +9,44 @@ use safe_cex_engine::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 const MAX_JOBS: usize = 64;
+/// Size of the recent-label window. It once was a lifetime cap that refused
+/// every placement after 4096 orders, until the engine was rebuilt.
 const MAX_LABELS: usize = 4096;
+
+/// The most recent `MAX_LABELS` placement labels, generated or caller-chosen,
+/// oldest first. A full window evicts its oldest label instead of refusing.
+/// Eviction is safe because two other guards outlive it: an in-flight or
+/// uncertain label keeps its `recovery` key, which `drb_next` refuses, and
+/// `drb_place` refuses any label still on a live order in the store. An
+/// evicted label whose order is terminal may be reused; if that reuse then
+/// ends Unknown, label read-back sees two rows and keeps the fence (no resend).
+#[derive(Default)]
+struct Labels {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+impl Labels {
+    fn contains(&self, label: &str) -> bool {
+        self.set.contains(label)
+    }
+    fn reserve(&mut self, label: &str) {
+        if self.set.insert(label.to_owned()) {
+            self.order.push_back(label.to_owned());
+        }
+        while self.order.len() > MAX_LABELS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            }
+        }
+    }
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.order.len()
+    }
+}
 
 /// Closed command vocabulary; each wire name is classified by S0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +112,8 @@ struct Job {
     auth_error: Option<VenueError>,
     calls: VecDeque<Call>,
     ids: Vec<String>,
+    /// Orders this job placed; a cancel ACK's order is in `ids` but was not placed.
+    placed: Vec<String>,
     collect: bool,
     data: Option<String>,
 }
@@ -103,8 +139,12 @@ pub(crate) struct Trading {
     waiting_timer: Option<TimerId>,
     wake_timer: Option<TimerId>,
     waiting: VecDeque<Job>,
-    rpc: BTreeMap<u64, (drb::RpcId, f64)>,
-    used_labels: HashSet<String>,
+    /// In-flight RPC, its start and the HTTP attempt a venue Unknown reports.
+    rpc: BTreeMap<u64, (drb::RpcId, f64, safe_cex_engine::RequestId)>,
+    used_labels: Labels,
+    /// Labels of queued calls not yet sent, with their count. The window may evict
+    /// them and `recovery` only starts at send, so `drb_place` refuses these too.
+    unsent: HashMap<String, usize>,
     /// Retained until native read-back proves the result; never a resend queue.
     recovery: BTreeMap<String, Recovery>,
     recovering: HashSet<String>,
@@ -137,6 +177,25 @@ fn command_root(cx: &mut Cx<'_, Pending>, operation: Operation) -> Option<Contex
         ..policy(operation)
     })
     .ok()
+}
+/// Engine-sealed statuses never reach the decoder, so a venue-decided
+/// mutation Unknown reports here once, after its command fails.
+fn drb_native_unknown(
+    cx: &mut Cx<'_, Pending>,
+    job: &Job,
+    attempt: Option<safe_cex_engine::RequestId>,
+    status: u16,
+) {
+    if let (Owner::Command { id, .. }, Some(attempt)) = (job.root.owner(), attempt) {
+        let event = crate::unknown_outcome::event(
+            id,
+            attempt,
+            Some(status),
+            &job.placed,
+            std::iter::empty(),
+        );
+        cx.event(event.level, event.code, event.message, event.fields);
+    }
 }
 fn invalid(message: impl Into<String>) -> VenueError {
     VenueError::new(message)
@@ -239,7 +298,15 @@ impl Coinbase {
                     .map_err(invalid)?
             ),
         };
-        if self.trading_drb.used_labels.contains(&label) {
+        // A live order keeps its label even after it leaves the recent window:
+        // two live orders with one label would make label read-back ambiguous.
+        if self.trading_drb.used_labels.contains(&label)
+            || self.trading_drb.unsent.contains_key(&label)
+            || cx.store.orders().iter().any(|order| {
+                order.client_order_id.as_deref() == Some(label.as_str())
+                    && !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled)
+            })
+        {
             return Err(invalid(
                 "drb client order ID was already used; reconcile the original order instead",
             ));
@@ -414,6 +481,7 @@ impl Coinbase {
                     auth_error: None,
                     calls,
                     ids: vec![],
+                    placed: vec![],
                     collect,
                     data: None,
                 },
@@ -524,6 +592,7 @@ impl Coinbase {
                 auth_error: None,
                 calls: VecDeque::from([call]),
                 ids: vec![],
+                placed: vec![],
                 collect: false,
                 data: None,
             },
@@ -578,26 +647,19 @@ impl Coinbase {
             || self.options.testnet
             || self.trading_drb.recovery.len() >= 256
             || self.trading_drb.waiting.len() + self.trading_drb.rpc.len() >= MAX_JOBS
-            || self.trading_drb.used_labels.len()
-                + job
-                    .calls
-                    .iter()
-                    .filter_map(|call| call.label.as_ref())
-                    .filter(|label| !self.trading_drb.used_labels.contains(*label))
-                    .collect::<HashSet<_>>()
-                    .len()
-                > MAX_LABELS
         {
             let _ = cx.fail_context(
                 &job.root,
-                invalid("drb trading credentials, capacity or client-ID reservation unavailable"),
+                invalid("drb trading credentials or capacity unavailable"),
             );
             return;
         }
-        // Reserve the whole batch before any I/O. Labels never become reusable on rejection or loss.
+        // Reserve the whole batch before any I/O. Rejection or loss does not
+        // release a label; only the window's eviction of its oldest does.
         for call in &job.calls {
             if let Some(label) = &call.label {
-                self.trading_drb.used_labels.insert(label.clone());
+                self.trading_drb.used_labels.reserve(label);
+                *self.trading_drb.unsent.entry(label.clone()).or_default() += 1;
             }
         }
         self.drb_ensure_http(cx);
@@ -606,6 +668,20 @@ impl Coinbase {
             self.drb_wait_deadline(cx);
         } else {
             self.drb_next(cx, job);
+        }
+    }
+    fn drb_release_unsent(&mut self, label: &str) {
+        if let Some(count) = self.trading_drb.unsent.get_mut(label) {
+            *count -= 1;
+            if *count == 0 {
+                self.trading_drb.unsent.remove(label);
+            }
+        }
+    }
+    /// A job that ends early never sends its remaining calls; their labels free.
+    fn drb_release_job(&mut self, job: &Job) {
+        for label in job.calls.iter().filter_map(|call| call.label.as_deref()) {
+            self.drb_release_unsent(label);
         }
     }
     pub(crate) fn drb_trading_auth_failed(&mut self, cx: &mut Cx<'_, Pending>, error: VenueError) {
@@ -630,6 +706,7 @@ impl Coinbase {
     }
     fn drb_next(&mut self, cx: &mut Cx<'_, Pending>, mut job: Job) {
         if cx.validate_http_context(&job.root).is_err() {
+            self.drb_release_job(&job);
             let _ = cx.fail_context(
                 &job.root,
                 VenueError::new("drb command deadline elapsed").kind(ErrorKind::Timeout),
@@ -642,7 +719,11 @@ impl Coinbase {
             self.drb_wait_deadline(cx);
             return;
         }
-        let Some(mut call) = job.calls.pop_front() else {
+        let popped = job.calls.pop_front();
+        if let Some(label) = popped.as_ref().and_then(|call| call.label.as_deref()) {
+            self.drb_release_unsent(label);
+        }
+        let Some(mut call) = popped else {
             let data = job.data.unwrap_or_else(|| {
                 if job.collect {
                     json!(job.ids).to_string()
@@ -658,6 +739,7 @@ impl Coinbase {
         if matches!(call.method, Method::Buy | Method::Sell | Method::Edit)
             && let Err(error) = self.drb_require_reconciled(&call.symbol)
         {
+            self.drb_release_job(&job);
             let _ = cx.fail_context(&job.root, error);
             return;
         }
@@ -673,6 +755,7 @@ impl Coinbase {
                     })
             })
         {
+            self.drb_release_job(&job);
             let _ = cx.fail_context(
                 &job.root,
                 invalid("drb queued edit is no longer an ordinary reconciled limit"),
@@ -682,6 +765,7 @@ impl Coinbase {
         if call.method == Method::Edit
             && let Err(error) = self.drb_refresh_edit(cx, &mut call)
         {
+            self.drb_release_job(&job);
             let _ = cx.fail_context(&job.root, error);
             return;
         }
@@ -690,6 +774,7 @@ impl Coinbase {
         if call.method.operation() == Operation::Mutation
             && self.trading_drb.recovery.contains_key(&call.key())
         {
+            self.drb_release_job(&job);
             let _ = cx.fail_context(
                 &job.root,
                 invalid("drb write already pending or awaiting native read-back"),
@@ -699,6 +784,7 @@ impl Coinbase {
         let context = match cx.http_leg_context(&job.root, policy(call.method.operation())) {
             Ok(c) => c,
             Err(e) => {
+                self.drb_release_job(&job);
                 let _ = cx.fail_context(&job.root, invalid(e.to_string()));
                 return;
             }
@@ -741,8 +827,10 @@ impl Coinbase {
             session.as_ref(),
             pending,
         ) {
-            Ok((rpc, _)) => {
-                self.trading_drb.rpc.insert(context.leg(), (rpc, cx.now));
+            Ok((rpc, attempt)) => {
+                self.trading_drb
+                    .rpc
+                    .insert(context.leg(), (rpc, cx.now, attempt));
                 self.drb_expiry(cx);
             }
             Err(e) => {
@@ -763,6 +851,7 @@ impl Coinbase {
             let waiting = std::mem::take(&mut self.trading_drb.waiting);
             for mut job in waiting {
                 if let Some(error) = job.auth_error.take() {
+                    self.drb_release_job(&job);
                     let _ = cx.fail_context(&job.root, error);
                 } else {
                     self.drb_next(cx, job);
@@ -776,6 +865,7 @@ impl Coinbase {
             let waiting = std::mem::take(&mut self.trading_drb.waiting);
             for job in waiting {
                 if cx.now >= job.root.deadline() {
+                    self.drb_release_job(&job);
                     let _ = cx.fail_context(
                         &job.root,
                         VenueError::new("drb authentication wait exceeded the command deadline")
@@ -802,8 +892,8 @@ impl Coinbase {
             .trading_drb
             .rpc
             .iter()
-            .filter(|(_, (_, started))| cx.now - started >= f64::from(drb::REQUEST_TIMEOUT_MS))
-            .map(|(leg, (rpc, _))| (*leg, *rpc))
+            .filter(|(_, (_, started, _))| cx.now - started >= f64::from(drb::REQUEST_TIMEOUT_MS))
+            .map(|(leg, (rpc, _, _))| (*leg, *rpc))
             .collect();
         for (leg, rpc) in expired {
             self.trading_drb.rpc.remove(&leg);
@@ -832,7 +922,7 @@ impl Coinbase {
         request: Request,
         error: VenueError,
     ) {
-        if let Some((id, _)) = self.trading_drb.rpc.remove(&request.context.leg()) {
+        if let Some((id, _, _)) = self.trading_drb.rpc.remove(&request.context.leg()) {
             let _ = self
                 .drb
                 .failed(id, error.kind.unwrap_or(ErrorKind::Network));
@@ -844,6 +934,7 @@ impl Coinbase {
                 } else if let Some(recovery) = self.trading_drb.recovery.get_mut(&call.key()) {
                     recovery.uncertain = true;
                 }
+                self.drb_release_job(&job);
                 let _ = cx.fail_context(&job.root, error);
             }
             RequestKind::Recovery { key, .. } => {
@@ -860,7 +951,8 @@ impl Coinbase {
         response: Response<'_>,
     ) {
         let rpc = self.trading_drb.rpc.remove(&request.context.leg());
-        let result = rpc.map(|(rpc, _)| {
+        let attempt = rpc.map(|(_, _, attempt)| attempt);
+        let result = rpc.map(|(rpc, _, _)| {
             self.drb
                 .response_at(rpc, response.status, response.body, cx.now)
         });
@@ -902,6 +994,9 @@ impl Coinbase {
                                 self.drb_poll(cx);
                             }
                             self.trading_drb.recovery.remove(&call.key());
+                            if matches!(call.method, Method::Buy | Method::Sell) {
+                                job.placed.extend(ids.iter().cloned());
+                            }
                             job.ids.extend(ids);
                             job.data = data;
                             let _ = cx.finish_http_context(&request.context);
@@ -911,13 +1006,20 @@ impl Coinbase {
                             if let Some(recovery) = self.trading_drb.recovery.get_mut(&call.key()) {
                                 recovery.uncertain = true;
                             }
-                            if call.method.operation() == Operation::Mutation {
+                            let mutation = call.method.operation() == Operation::Mutation;
+                            if mutation {
                                 let _ = cx.http_write_unproven(&request.context, &e.message);
                             }
+                            self.drb_release_job(&job);
                             let _ = cx.fail_context(&job.root, e);
+                            if mutation {
+                                drb_native_unknown(cx, &job, attempt, response.status);
+                            }
                         }
                     },
                     failure => {
+                        let mutation = call.method.operation() == Operation::Mutation;
+                        let mut unknown = mutation;
                         let error = match failure {
                             Some(Err(f)) => {
                                 let message = f.code.map_or_else(
@@ -925,7 +1027,15 @@ impl Coinbase {
                                         "drb write outcome is unproven; read back before retrying"
                                             .into()
                                     },
-                                    |c| format!("drb RPC refusal/error {c}"),
+                                    |c| {
+                                        let message = format!("drb RPC refusal/error {c}");
+                                        // A proven 11054 post_only_reject ends with the engine reason.
+                                        if c == 11054 && matches!(f.verdict, Verdict::Refused(_)) {
+                                            safe_cex_engine::error::post_only_refused_text(&message)
+                                        } else {
+                                            message
+                                        }
+                                    },
                                 );
                                 if call.method.operation() == Operation::Mutation {
                                     let native = f.rpc_error.as_ref().map(|e| Native {
@@ -940,6 +1050,7 @@ impl Coinbase {
                                         None,
                                     );
                                 }
+                                unknown &= matches!(f.verdict, Verdict::Unknown(_));
                                 if matches!(f.verdict, Verdict::Refused(_)) {
                                     self.trading_drb.recovery.remove(&call.key());
                                 } else if let Some(recovery) =
@@ -970,7 +1081,11 @@ impl Coinbase {
                                 uncertain("drb correlation is unavailable")
                             }
                         };
+                        self.drb_release_job(&job);
                         let _ = cx.fail_context(&job.root, error);
+                        if unknown {
+                            drb_native_unknown(cx, &job, attempt, response.status);
+                        }
                     }
                 }
             }
@@ -1211,8 +1326,10 @@ impl Coinbase {
                 .drb
                 .http(cx, &context, method, params, Some(&session), pending)
             {
-                Ok((rpc, _)) => {
-                    self.trading_drb.rpc.insert(context.leg(), (rpc, cx.now));
+                Ok((rpc, attempt)) => {
+                    self.trading_drb
+                        .rpc
+                        .insert(context.leg(), (rpc, cx.now, attempt));
                     self.trading_drb.recovering.insert(key);
                     self.drb_expiry(cx);
                 }

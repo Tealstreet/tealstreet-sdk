@@ -275,9 +275,10 @@ async fn delegated_refusal_case(case: &str) {
         fields["secret"] = "synthetic-other-material".into();
         bytes = serde_json::to_vec(&fields).unwrap();
     }
-    // Hyro is now hosted; compiled Bitrue retains the missing-origin refusal control.
+    // Hyro and Bitrue are now hosted, leaving no compiled remote-signing venue
+    // without an origin; compiled, admitted Kraken Spot keeps the hosted-gate refusal.
     let name = if case == "other-venue" {
-        "bitrue"
+        "krakenspot"
     } else {
         "bybit"
     };
@@ -365,7 +366,7 @@ async fn delegated_e2e_wrong_pair_replay_and_disabled_venue_leave_no_account() {
 }
 
 #[tokio::test]
-async fn delegated_e2e_unhosted_bitrue_refuses_without_native_setup() {
+async fn delegated_e2e_unhosted_krakenspot_refuses_without_native_setup() {
     delegated_refusal_case("other-venue").await;
 }
 
@@ -643,6 +644,12 @@ async fn delegated_hyperliquid_place_action_derives_the_caller_cloid() {
 
 #[cfg(all(target_os = "linux", feature = "delegated-order-frames"))]
 async fn protected_text_venue_placement(name: &'static str) {
+    protected_text_venue_placement_with(name, json!({})).await;
+}
+
+/// One DELEGATED placement with `init_fields` added to the init; returns the venue write.
+#[cfg(all(target_os = "linux", feature = "delegated-order-frames"))]
+async fn protected_text_venue_placement_with(name: &'static str, init_fields: Value) -> Value {
     let (venue, seen) = MockVenue::for_placement(name);
     let registry = crate::accounts::testing::e2e_registry(USER, venue.clone());
     let (mut session, mut sent) = connection(registry.clone());
@@ -650,7 +657,11 @@ async fn protected_text_venue_placement(name: &'static str) {
     let mut results = session.take_verified();
     let vector = json!({"input":{"key":"synthetic-key"}});
     let bytes = serde_json::to_vec(&json!({"key":"synthetic-key","secret":"synthetic-material","passphrase":"synthetic-passphrase"})).unwrap();
-    let init = sealed_init_for_offer(&mut session, &mut sent, &vector, &bytes, name, name).await;
+    let mut init =
+        sealed_init_for_offer(&mut session, &mut sent, &vector, &bytes, name, name).await;
+    for (field, value) in init_fields.as_object().unwrap() {
+        init["d"][field] = value.clone();
+    }
     wire(&mut session, init).await;
     let result = completed(&mut results).await;
     assert!(result.candidate.is_ok());
@@ -700,8 +711,13 @@ async fn protected_text_venue_placement(name: &'static str) {
     assert_eq!(outcome["d"]["intentId"], intent);
     assert_eq!(outcome["d"]["clientOrderId"], intent.replace('-', ""));
     assert_eq!(outcome["d"]["instanceId"], INSTANCE);
-    assert_eq!(venue.observed.lock().unwrap().writes.len(), 1);
+    let write = {
+        let observed = venue.observed.lock().unwrap();
+        assert_eq!(observed.writes.len(), 1);
+        observed.writes[0].clone()
+    };
     session.close();
+    write
 }
 
 #[cfg(all(target_os = "linux", feature = "delegated-order-frames"))]
@@ -714,6 +730,41 @@ async fn delegated_text_bitget_protected_placement() {
 async fn delegated_text_okx_protected_placement() {
     protected_text_venue_placement("okx").await;
 }
+/// The tag of the one OKX create a DELEGATED placement sends.
+#[cfg(all(target_os = "linux", feature = "delegated-order-frames"))]
+async fn delegated_okx_tag(init_fields: Value) -> Value {
+    let write = protected_text_venue_placement_with("okx", init_fields).await;
+    let rows = write.as_array().cloned().unwrap_or_else(|| vec![write]);
+    rows[0]["tag"].clone()
+}
+
+#[cfg(all(target_os = "linux", feature = "delegated-order-frames"))]
+#[tokio::test]
+async fn delegated_okx_placement_carries_a_valid_sub_broker_code() {
+    assert_eq!(
+        delegated_okx_tag(json!({"okxBrokerId":"9ab882ede824SUDE"})).await,
+        "9ab882ede824SUDE"
+    );
+}
+
+#[cfg(all(target_os = "linux", feature = "delegated-order-frames"))]
+#[tokio::test]
+async fn delegated_okx_placement_keeps_the_main_code_without_a_valid_sub_broker_code() {
+    for fields in [
+        json!({}),
+        json!({"okxBrokerId":null}),
+        json!({"okxBrokerId":"9ab882ede824SUDE0"}),
+        json!({"okxBrokerId":"9ab8-2ede824SUDE"}),
+        json!({"okxBrokerId":7}),
+    ] {
+        assert_eq!(
+            delegated_okx_tag(fields.clone()).await,
+            "4415b2ef965e42BC",
+            "{fields}"
+        );
+    }
+}
+
 #[cfg(all(target_os = "linux", feature = "delegated-order-frames"))]
 #[tokio::test]
 async fn delegated_text_blofin_protected_placement() {

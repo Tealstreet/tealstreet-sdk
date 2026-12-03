@@ -670,6 +670,10 @@ impl Account {
             headers.push(("PARADEX-PARTNER", "TEALSTREET".into()));
         }
         let url = format!("{}{}", self.rest(), request.path);
+        let correlation = match &request.pending {
+            Pending::Trade(trade) => trade.correlation().cloned(),
+            _ => None,
+        };
         let id = if let Some(at) = request.at {
             cx.request_streamed_body(
                 request.method,
@@ -682,6 +686,10 @@ impl Account {
         } else {
             cx.request(request.method, url, headers, request.body, request.pending)
         };
+        if let Some(correlation) = correlation {
+            // Bind only the opaque physical ID after any JWT wait.
+            correlation.get_or_init(|| id);
+        }
         if let Some(step) = signing {
             sign(cx, id, step);
         }
@@ -2193,7 +2201,13 @@ impl Account {
             self.native.remove(&row.id);
         }
         // The user's own cancel is not a rejection.
-        if !row.cancel_reason.is_empty() && row.cancel_reason != "USER_CANCELED" {
+        if row.cancel_reason == "POST_ONLY_WOULD_CROSS" {
+            let error = VenueError::post_only_refused(
+                format!("Paradex order rejected: {}", row.cancel_reason),
+                row.cancel_reason.as_str(),
+            );
+            cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+        } else if !row.cancel_reason.is_empty() && row.cancel_reason != "USER_CANCELED" {
             cx.notice(
                 Level::Error,
                 code::ORDER_REJECTED,

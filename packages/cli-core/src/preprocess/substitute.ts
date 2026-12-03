@@ -580,9 +580,9 @@ function resolveRoePrice(tok: string, ctx: PreprocessContext): number {
   // false: every inverse mapper derives `contracts` from the MARK, not the
   // entry (`bybitinverse.exchange.ts`, `bitgetinverse`, `okx` all
   // compute `notionalUSD / (mark || last)`), so the divisor drifts with the
-  // market and the identity only holds at `mark == entry`. On top of that,
-  // bybitinverse and bitgetinverse leave `unrealizedPnl` BASE-denominated,
-  // so the numerator is in the wrong currency as well.
+  // market and the identity only holds at `mark == entry`. `unrealizedPnl` is
+  // quote-valued on every market since AGT-391, but that conversion uses the
+  // same mark-derived sizing, so it does not make the divisor an entry notional.
   //
   // A wrong price on a trading command is worse than a refusal.
   const market = ctx.exchange.store?.markets?.find((m) => m.symbol === ctx.symbol);

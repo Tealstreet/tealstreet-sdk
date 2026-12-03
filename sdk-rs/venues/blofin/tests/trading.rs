@@ -25,6 +25,10 @@ fn only_reconcile_pending(h: &Harness) {
         ["https://openapi.blofin.com/api/v1/trade/orders-pending?limit=100"]
     );
 }
+/// An entry carrying an attached take profit: its edits still cancel and re-place,
+/// where a plain limit is amended in place.
+const ATTACHED_TP: &str = r#","tpTriggerPrice":"65000","tpOrderPrice":"-1""#;
+
 fn seed_order(h: &mut Harness, id: &str, extra: &str) {
     h.ws(&format!(r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"{id}","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"60000","state":"live"{extra}}}]}}"#));
 }
@@ -491,7 +495,8 @@ fn assert_dispatched_ambiguity_for<'a>(
                 seed_attached_entry(&mut h, if operation != "attached-amend" { 4 } else { 0 });
             } else {
                 h.seed();
-                seed_order(&mut h, "12", "");
+                let amend = matches!(operation, "amend" | "amend-replacement");
+                seed_order(&mut h, "12", if amend { ATTACHED_TP } else { "" });
             }
             let sibling = if operation.starts_with("combined-") {
                 r#","slTriggerPrice":"55000","slOrderPrice":"-1""#
@@ -930,7 +935,7 @@ fn rejected_cancel_prevents_amend_replacement() {
     let mut h = Harness::new();
     h.open_private();
     h.seed();
-    seed_order(&mut h, "12", "");
+    seed_order(&mut h, "12", ATTACHED_TP);
     h.handle(
         1.0,
         Event::Command(Command::AmendOrder {
@@ -1061,7 +1066,7 @@ fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
     let mut h = Harness::new();
     h.open_private();
     h.seed();
-    seed_order(&mut h, "12", "");
+    seed_order(&mut h, "12", ATTACHED_TP);
     h.handle(
         1.0,
         Event::Command(Command::AmendOrder {
@@ -1618,7 +1623,7 @@ fn already_gone_amend_aborts_without_a_replacement() {
     let mut h = Harness::new();
     h.open_private();
     h.seed();
-    seed_order(&mut h, "12", "");
+    seed_order(&mut h, "12", ATTACHED_TP);
     amend_normal(&mut h);
     h.reply("cancel-batch-orders", r#"{"code":"0","data":[{"orderId":"12","code":"1000","msg":"filled, triggered, canceled or does not exist"}]}"#);
     assert!(done(&h));
@@ -1640,7 +1645,7 @@ fn replacement_requires_exact_canceled_detail_with_unchanged_fill_quantity() {
         let mut h = Harness::new();
         h.open_private();
         h.seed();
-        seed_order(&mut h, "12", "");
+        seed_order(&mut h, "12", ATTACHED_TP);
         amend_normal(&mut h);
         h.reply(
             "cancel-batch-orders",
@@ -1671,7 +1676,11 @@ fn stable_final_cancel_detail_allows_only_the_remaining_replacement() {
     let mut h = Harness::new();
     h.open_private();
     h.seed();
-    seed_order(&mut h, "12", r#", "filledSize":"4""#);
+    seed_order(
+        &mut h,
+        "12",
+        r#", "filledSize":"4","tpTriggerPrice":"65000","tpOrderPrice":"-1""#,
+    );
     amend_normal(&mut h);
     h.reply(
         "cancel-batch-orders",
@@ -1690,7 +1699,7 @@ fn filled_stream_during_cancel_pause_aborts_before_the_detail_or_replacement() {
     let mut h = Harness::new();
     h.open_private();
     h.seed();
-    seed_order(&mut h, "12", "");
+    seed_order(&mut h, "12", ATTACHED_TP);
     amend_normal(&mut h);
     h.reply(
         "cancel-batch-orders",
@@ -1706,7 +1715,7 @@ fn failed_final_detail_read_is_not_retried_and_never_places() {
     let mut h = Harness::new();
     h.open_private();
     h.seed();
-    seed_order(&mut h, "12", "");
+    seed_order(&mut h, "12", ATTACHED_TP);
     amend_normal(&mut h);
     h.reply(
         "cancel-batch-orders",
@@ -1828,7 +1837,7 @@ fn fill_arriving_during_final_detail_read_blocks_a_stale_detail_replacement() {
     let mut h = Harness::new();
     h.open_private();
     h.seed();
-    seed_order(&mut h, "12", "");
+    seed_order(&mut h, "12", ATTACHED_TP);
     amend_normal(&mut h);
     h.reply(
         "cancel-batch-orders",

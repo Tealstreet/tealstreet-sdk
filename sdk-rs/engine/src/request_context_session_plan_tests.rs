@@ -356,6 +356,9 @@ mod session_plan_calls {
     };
     impl crate::Venue for Probe {
         type Pending = Pending;
+        fn answers_cancel_with_symbols(&self) -> bool {
+            true
+        }
         fn guard_order_mutations(&self) -> bool {
             true
         }
@@ -707,6 +710,7 @@ mod session_plan_calls {
             Command::CancelOrdersWithSymbols {
                 command,
                 orders: vec![],
+                own_orders: false,
             },
             None,
         )

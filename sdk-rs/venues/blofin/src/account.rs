@@ -48,6 +48,8 @@ const ORDERS_SCOPE: &str = "orders";
 /// The least wait before the census owed after one the stream outran, so a
 /// busy symbol cannot drive back-to-back census reads.
 const CENSUS_FOLLOW_UP_MS: f64 = 2_000.0;
+/// BloFin cancels a reduce-only order with nothing to reduce seconds after accepting it.
+const REDUCE_ONLY_NOTICE_WINDOW_MS: f64 = 5_000.0;
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -92,6 +94,54 @@ struct Execution {
     value: f64,
     contract: f64,
     updated: f64,
+    /// The algo or TP/SL ids a plain order names: what triggered it (AGT-196).
+    /// UNVERIFIED: no live BloFin triggered-order sample confirms these ids.
+    /// Native only: a page needs no claim.
+    #[cfg(not(target_arch = "wasm32"))]
+    triggered_by: [String; 2],
+}
+
+/// The (price, amount) a stored row shows before and after proven native edits,
+/// held until a frame shows the latest (TEAL-216). BloFin frames carry no edit
+/// sequence, so a frame still showing a superseded pair predates an edit and must
+/// not move the row back; any other pair is a newer edit made elsewhere.
+pub(crate) struct AmendFence {
+    superseded: Vec<(f64, f64)>,
+    after: (f64, f64),
+}
+impl AmendFence {
+    fn reads(order: &Order, (price, amount): (f64, f64)) -> bool {
+        near(order.price, price) && near(order.amount, amount)
+    }
+    fn predates(&self, order: &Order) -> bool {
+        !self.holds(order) && self.superseded.iter().any(|&pair| Self::reads(order, pair))
+    }
+    fn holds(&self, order: &Order) -> bool {
+        Self::reads(order, self.after)
+    }
+}
+impl Account {
+    /// A proven edit moved `id` from `before` to `after`; an earlier unreconciled
+    /// edit's pairs stay superseded too, so its frames remain stale.
+    pub(crate) fn fence_amend(&mut self, id: &str, before: (f64, f64), after: (f64, f64)) {
+        let fence = self
+            .amend_fences
+            .entry(id.to_owned())
+            .or_insert_with(|| AmendFence {
+                superseded: Vec::new(),
+                after,
+            });
+        for pair in [fence.after, before] {
+            let reads = |(p, a): (f64, f64)| near(p, pair.0) && near(a, pair.1);
+            if !reads(after) && !fence.superseded.iter().any(|&known| reads(known)) {
+                fence.superseded.push(pair);
+            }
+        }
+        fence.after = after;
+    }
+}
+pub(crate) fn near(got: f64, want: f64) -> bool {
+    (got - want).abs() <= want.abs() * 1e-9 + 1e-12
 }
 
 #[derive(Clone, Copy)]
@@ -140,6 +190,8 @@ pub(crate) struct Account {
     /// The typed cause of the read failure being delivered, for its waiters.
     pub(crate) read_error: Option<VenueError>,
     pub sources: HashMap<String, Source>,
+    /// Proven native edits no frame has shown yet, by store id.
+    pub(crate) amend_fences: HashMap<String, AmendFence>,
     fills: HashMap<String, ExecutionPrefix>,
     fill_order: VecDeque<String>,
     terminal: HashSet<String>,
@@ -996,12 +1048,8 @@ impl Blofin {
             extra: Some(OrderExtra {
                 remaining_native: Some(clean(o.size.0 - o.filled_size.0)),
                 filled_in_placement_units: Some(o.filled_size.0),
-                // The venue accepts a reduce-only with no position, then cancels it silently.
-                reject_reason: (o.state == "canceled"
-                    && o.reduce_only.0
-                    && o.filled_size.0 == 0.0
-                    && !cx.store.positions().iter().any(|p| p.symbol == m.symbol))
-                .then_some(safe_cex_engine::model::RejectReason::ReduceOnly),
+                // BloFin's cancel names no cause, and positions cannot prove one (its
+                // streams are unordered), so no reject reason is inferred.
                 ..OrderExtra::default()
             }),
         };
@@ -1974,6 +2022,13 @@ impl Blofin {
                                 self.account.sources = next;
                                 cx.store.set_orders_loaded();
                                 refused_symbols = refused;
+                                // A fence stands only while its row still reads as proven.
+                                let orders = cx.store.orders();
+                                self.account.amend_fences.retain(|id, fence| {
+                                    orders
+                                        .iter()
+                                        .any(|order| order.id == *id && fence.holds(order))
+                                });
                             }
                             committed
                         }
@@ -2133,16 +2188,96 @@ impl Blofin {
                             self.execution(cx, &row, &orders[0], updated.0, created.0);
                         }
                         let source = Self::source(&row);
+                        // A row sent before a proven edit keeps no price, size or source;
+                        // only its fill progress, which never runs backwards, is taken.
+                        if orders.iter().any(|order| {
+                            order.status == OrderStatus::Open
+                                && self
+                                    .account
+                                    .amend_fences
+                                    .get(&order.id)
+                                    .is_some_and(|fence| fence.predates(order))
+                        }) {
+                            let filled_native = |o: &Order| {
+                                o.extra.as_ref().and_then(|e| e.filled_in_placement_units)
+                            };
+                            for order in &orders {
+                                let Some(existing) = cx.store.order(&order.id).cloned() else {
+                                    continue;
+                                };
+                                if order.filled <= existing.filled {
+                                    continue;
+                                }
+                                let now = cx.now;
+                                cx.store.update_order(&order.id, |stored| {
+                                    stored.filled = order.filled;
+                                    stored.remaining = clean(stored.amount - order.filled);
+                                    stored.last_update = now;
+                                    let extra =
+                                        stored.extra.get_or_insert_with(OrderExtra::default);
+                                    if let (Some(left), Some(new), Some(old)) = (
+                                        extra.remaining_native,
+                                        filled_native(order),
+                                        filled_native(&existing),
+                                    ) {
+                                        extra.remaining_native = Some(clean(left - (new - old)));
+                                    }
+                                    extra.filled_in_placement_units = filled_native(order);
+                                });
+                            }
+                            continue;
+                        }
                         for order in orders {
                             if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                                self.account.amend_fences.remove(&order.id);
+                                let first_terminal = !self.account.terminal.contains(&order.id);
                                 self.account.remember_terminal(&order.id);
                                 self.account.sources.remove(&order.id);
+                                // BloFin accepts a reduce-only order with nothing to reduce and then
+                                // cancels it without a word. Say what happened, once, and claim no
+                                // cause: not the user's cancel, provably unfilled, within seconds.
+                                // Only a stored live order qualifies, so a frame replayed after the
+                                // terminal set forgot its id finds it already cancelled and stays quiet.
+                                let notice = first_terminal
+                                    && order.reduce_only
+                                    && row.state == "canceled"
+                                    && row.cancel_source != "user_canceled"
+                                    && filled.is_some_and(|qty| qty.0 == 0.0)
+                                    && self.filled_native(&order.id) == 0.0
+                                    && cx.store.order(&order.id).is_some_and(|existing| {
+                                        existing.filled == 0.0
+                                            && !matches!(
+                                                existing.status,
+                                                OrderStatus::Closed | OrderStatus::Canceled
+                                            )
+                                    })
+                                    && created.0 > 0.0
+                                    && updated.0 >= created.0
+                                    && updated.0 - created.0 <= REDUCE_ONLY_NOTICE_WINDOW_MS;
                                 if !cx
                                     .store
                                     .order(&order.id)
                                     .is_some_and(|existing| existing.status == OrderStatus::Closed)
                                 {
                                     cx.store.set_order_status(&order.id, order.status);
+                                }
+                                if notice {
+                                    let side = match order.side {
+                                        OrderSide::Buy => "buy",
+                                        OrderSide::Sell => "sell",
+                                    };
+                                    // The id keeps two such cancels from reading as one repeated message.
+                                    let message = format!(
+                                        "BloFin cancelled the reduce-only {side} {} order (ID {}) seconds \
+                                         after accepting it. Reduce-only orders are cancelled when there is \
+                                         no position to reduce.",
+                                        order.symbol, order.id
+                                    );
+                                    cx.notice_error(
+                                        Level::Error,
+                                        code::ORDER_REJECTED,
+                                        &VenueError::new(message).venue_message(row.state.as_ref()),
+                                    );
                                 }
                                 continue;
                             }
@@ -2172,6 +2307,7 @@ impl Blofin {
                                 }
                                 self.account.observe_live_order(&order.id);
                             }
+                            self.account.amend_fences.remove(&order.id);
                             self.account
                                 .sources
                                 .insert(order.id.clone(), source.clone());
@@ -2301,6 +2437,12 @@ impl Blofin {
             value,
             contract,
             updated,
+            #[cfg(not(target_arch = "wasm32"))]
+            triggered_by: if row.order_category.as_ref() == "normal" {
+                [row.algo_id.to_string(), row.tpsl_id.to_string()]
+            } else {
+                Default::default()
+            },
         };
         let session_order = self.account.execution_order_is_new(cx, created, updated);
         let known_prefix = self.account.execution_baseline(id.as_ref()).is_some();
@@ -2439,6 +2581,8 @@ impl Blofin {
             value,
             contract,
             updated,
+            #[cfg(not(target_arch = "wasm32"))]
+            triggered_by,
         } = execution;
         let previous = self
             .account
@@ -2512,7 +2656,11 @@ impl Blofin {
         self.account.observe_live_order(&fill.order_id);
         fill.price = prepared.price();
         fill.amount = prepared.amount();
+        #[cfg(not(target_arch = "wasm32"))]
+        let (symbol, order_id) = (fill.symbol.clone(), fill.order_id.clone());
         cx.fill(fill);
+        #[cfg(not(target_arch = "wasm32"))]
+        cx.order_triggered(&symbol, &order_id, triggered_by.iter().map(String::as_str));
     }
     pub(crate) fn account_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
         if self.account.fresh_positions_timer == Some(timer) {
@@ -2588,10 +2736,12 @@ fn execution_prefix(
         })
 }
 
-/// BloFin key refusals no retry can fix (docs "Error Codes", 1524xx); 152405,
-/// 152407, 152410 (timestamp/nonce) and every other code stay transient.
-/// A typed cause for a failing positions read: a refused key, or a rate limit.
+/// A typed cause for a failing positions read: a refused key, a stale
+/// signature, or a rate limit.
 pub(crate) fn read_refusal(response: &Response<'_>, message: &str) -> Option<VenueError> {
+    if let Some(error) = crate::wire::stale_timestamp(response.body) {
+        return Some(error);
+    }
     #[derive(Deserialize)]
     struct Code<'a> {
         #[serde(borrow)]
@@ -2605,6 +2755,8 @@ pub(crate) fn read_refusal(response: &Response<'_>, message: &str) -> Option<Ven
     Some(VenueError::new(message).kind(kind))
 }
 
+/// BloFin key refusals no retry can fix (docs "Error Codes", 1524xx); 152405,
+/// 152407, 152410 (timestamp/nonce) and every other code stay transient.
 fn key_rejection(code: &str) -> Option<ErrorKind> {
     match code {
         "152401" | "152408" | "152409" => Some(ErrorKind::AuthInvalid),

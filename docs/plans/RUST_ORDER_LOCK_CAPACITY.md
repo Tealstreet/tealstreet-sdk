@@ -79,3 +79,9 @@ with a venue that holds every order command in flight:
 - Clippy `-D warnings` and fmt.
 - Independent review of this plan and the REDs, then the source.
 - CALLERS notes the refusal for every venue that guards placements.
+
+## Superseded: conflict outcome (TEALSTREET-NEXT-EKT)
+
+The genuine conflict refusal now carries `outcome: NotSent` with no kind, the
+same outcome as the uncertain-fence refusals. Its text is unchanged. Controls
+3, 4 and 6 assert `NotSent`; the capacity refusal is unchanged.

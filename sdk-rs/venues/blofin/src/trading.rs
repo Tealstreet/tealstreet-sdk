@@ -28,6 +28,19 @@ const CALL_MS: u32 = 20_000;
 /// codes in a 200 body; only 403 (firewall) and 429 are documented HTTP statuses.
 const UNKNOWN_WRITE: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
+/// 152405 refuses only the copy that arrived late; a host resend after sleep
+/// can follow an earlier delivery that executed, so the write stays Unknown.
+const STALE_WRITE_DETAIL: &str =
+    "the request reached BloFin more than 60 seconds after it was signed (152405)";
+
+fn unknown_write_text(native: Option<&Native<'_>>) -> String {
+    match native {
+        Some(native) if native.code == NativeCode::Int(152_405) => {
+            safe_cex_engine::error::with_detail(UNKNOWN_WRITE, STALE_WRITE_DETAIL)
+        }
+        _ => UNKNOWN_WRITE.to_owned(),
+    }
+}
 
 pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
     if error.outcome == Some(Outcome::Unknown)
@@ -78,12 +91,22 @@ const CODES: CodeTable = CodeTable {
         // Authentication.
         refused(Key::Int(152401), ErrorKind::AuthInvalid),
         refused(Key::Int(152402), ErrorKind::AuthExpired),
+        // 152405 (stale timestamp) stays unlisted: see `STALE_WRITE_DETAIL`.
         refused(Key::Int(152406), ErrorKind::AuthPermission),
         refused(Key::Int(152408), ErrorKind::AuthInvalid),
         refused(Key::Int(152409), ErrorKind::AuthInvalid),
         // Seen live inside a 200 on refused placements (deaws2 capture).
         refused(Key::Int(102016), ErrorKind::Rejected),
-        refused(Key::Int(102123), ErrorKind::Rejected),
+        // Price band: min/max buy, min/max sell ("Order maximum sell price is
+        // 302,471 USDT"), each with order ID 0 (live capture 2026-12-01).
+        refused(Key::Range(102122, 102125), ErrorKind::Rejected),
+        // "Post-only amend rejected, order would immediately match": the order
+        // stayed resting, unchanged (live capture 2026-12-01).
+        Row {
+            key: Key::Int(102060),
+            verdict: Verdict::Refused(ErrorKind::Rejected),
+            only: Some(Intent::Amend),
+        },
         // Internal error: proves nothing.
         Row {
             key: Key::Int(103013),
@@ -295,11 +318,27 @@ enum Effect {
 /// What an accepted native stop edit must leave on its native order.
 struct AmendCheck {
     symbol: String,
+    /// The edited order's store id, which an in-place edit keeps.
+    order_id: String,
     /// The native id field and value naming the order in the read.
     key: (&'static str, String),
     inst_id: String,
     /// Native fields and the values they must now read.
     fields: Vec<(&'static str, f64)>,
+    /// The stored rows the proven edit moves (TEAL-216).
+    rows: Vec<ProvenRow>,
+    /// A stop (true) or take-profit trigger now set on every source naming `key`,
+    /// with the trigger the sources showed when the edit was planned.
+    leg: Option<(bool, f64, f64)>,
+}
+/// A stored row as a proven native edit leaves it.
+struct ProvenRow {
+    id: String,
+    /// The (price, amount) it showed when the edit was planned.
+    observed: (f64, f64),
+    price: f64,
+    /// A size edit: the amount in base units and the native size left.
+    size: Option<(f64, f64)>,
 }
 #[derive(Default)]
 enum Commit {
@@ -620,6 +659,7 @@ impl Job {
                         .placement
                         .as_ref()
                         .map(|write| write.payloads[offset].client_order_id.clone()),
+                    role: None,
                 });
             }
         }
@@ -1460,6 +1500,8 @@ impl Blofin {
             #[serde(skip_serializing_if = "Option::is_none")]
             algo_id: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
+            new_price: Option<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             new_size: Option<String>,
             #[serde(skip_serializing_if = "Option::is_none")]
             new_trigger_price: Option<String>,
@@ -1473,12 +1515,19 @@ impl Blofin {
             order_id: None,
             tpsl_id: None,
             algo_id: None,
+            new_price: None,
             new_size: None,
             new_trigger_price: None,
             new_tp_trigger_price: None,
             new_sl_trigger_price: None,
         };
         let mut fields = Vec::new();
+        let mut rows = Vec::new();
+        let mut leg_edit = None;
+        // A size edit leaves the total asked for; `size` is what is left of it.
+        let proven_size = amount
+            .zip(size)
+            .map(|(total, size)| (crate::account::clean(total * contract), size));
         let (path, read, key) = if leg && !source.tpsl_id.is_empty() {
             // A standalone TP/SL order: its legs and size.
             if let Some(trigger) = trigger {
@@ -1505,6 +1554,18 @@ impl Blofin {
                 body.new_size = Some(num::format(size));
                 fields.push(("size", size));
             }
+            // Both legs share the order's size; only the edited one takes the trigger.
+            for suffix in ["take_profit", "stop_loss"] {
+                if let Some(row) = cx.store.order(&format!("{}__{suffix}", source.tpsl_id)) {
+                    rows.push(ProvenRow {
+                        id: row.id.clone(),
+                        observed: (row.price, row.amount),
+                        price: trigger.filter(|_| row.id == order.id).unwrap_or(row.price),
+                        size: proven_size,
+                    });
+                }
+            }
+            leg_edit = trigger.map(|trigger| (sl, if sl { source.sl } else { source.tp }, trigger));
             body.tpsl_id = Some(&source.tpsl_id);
             (
                 "/api/v1/trade/amend-tpsl",
@@ -1543,6 +1604,13 @@ impl Blofin {
                     sibling(sl),
                 ));
             }
+            rows.push(ProvenRow {
+                id: order.id.clone(),
+                observed: (order.price, order.amount),
+                price: trigger,
+                size: None,
+            });
+            leg_edit = Some((sl, if sl { source.sl } else { source.tp }, trigger));
             fields.push(("price", parent.price));
             fields.push((
                 "size",
@@ -1575,16 +1643,56 @@ impl Blofin {
             if source.order_price > 0.0 {
                 fields.push(("orderPrice", source.order_price));
             }
+            rows.push(ProvenRow {
+                id: order.id.clone(),
+                observed: (order.price, order.amount),
+                price: trigger.unwrap_or(order.price),
+                size: proven_size,
+            });
             body.algo_id = Some(&source.algo_id);
             (
                 "/api/v1/trade/amend-algo",
                 "/api/v1/trade/orders-algo-pending",
                 ("algoId", source.algo_id.clone()),
             )
+        } else if order.kind == OrderType::Limit
+            && source.order_id == order.id
+            && source.tpsl_id.is_empty()
+            && source.algo_id.is_empty()
+            && source.tp <= 0.0
+            && source.sl <= 0.0
+            && trigger.is_some()
+            && amount.is_none_or(|total| {
+                (num::adjust(total, m.precision.amount)
+                    - num::adjust(order.amount / contract, m.precision.amount))
+                .abs()
+                    < m.precision.amount / 2.0
+            })
+        {
+            // A plain resting limit's price move: BloFin refuses an out-of-band or
+            // matching post-only edit and keeps the order (live, 2026-12-01). Whether
+            // `newSize` counts fills is undocumented, so a resize keeps the replacement.
+            if let Some(price) = trigger {
+                body.new_price = Some(num::format(price));
+                fields.push(("price", price));
+                rows.push(ProvenRow {
+                    id: order.id.clone(),
+                    observed: (order.price, order.amount),
+                    price,
+                    size: None,
+                });
+            }
+            body.order_id = Some(&source.order_id);
+            (
+                "/api/v1/trade/amend-order",
+                "/api/v1/trade/order-detail",
+                ("orderId", source.order_id.clone()),
+            )
         } else {
             return Ok(None);
         };
         if body.new_size.is_none()
+            && body.new_price.is_none()
             && body.new_trigger_price.is_none()
             && body.new_tp_trigger_price.is_none()
             && body.new_sl_trigger_price.is_none()
@@ -1605,6 +1713,7 @@ impl Blofin {
                     match order.kind {
                         OrderType::TakeProfit => "take profit",
                         OrderType::StopLoss => "stop",
+                        OrderType::Limit => "limit order",
                         _ => "trigger order",
                     }
                 ),
@@ -1625,16 +1734,83 @@ impl Blofin {
                     match order.kind {
                         OrderType::TakeProfit => "take profit",
                         OrderType::StopLoss => "stop",
+                        OrderType::Limit => "limit order",
                         _ => "trigger order",
                     }
                 ),
+                order_id: order.id.clone(),
                 key,
                 inst_id: source.inst_id.clone(),
                 fields,
+                rows,
+                leg: leg_edit,
             })),
             delay: 0.0,
         };
         Ok(Some(vec![amend, verify]))
+    }
+    /// A proven native edit moves its stored rows and sources at once: with the
+    /// private socket down no frame follows, and a REST census may not run (TEAL-216).
+    /// A fence keeps a frame sent before the edit from moving it back.
+    fn apply_proven_amend(&mut self, cx: &mut Cx<'_, Pending>, check: &AmendCheck) {
+        let changed = |before: f64, after: f64| {
+            (!crate::account::near(before, after)).then_some((before, after))
+        };
+        let now = cx.now;
+        for row in &check.rows {
+            let Some(before) = cx.store.order(&row.id).cloned() else {
+                continue;
+            };
+            // A frame that ended the order, or showed an edit made elsewhere, after this
+            // edit was planned is newer than the proof and keeps the row it left.
+            if matches!(before.status, OrderStatus::Closed | OrderStatus::Canceled)
+                || changed(before.price, row.observed.0).is_some()
+                || changed(before.amount, row.observed.1).is_some()
+            {
+                continue;
+            }
+            cx.store.update_order(&row.id, |order| {
+                order.price = row.price;
+                if let Some((amount, native)) = row.size {
+                    order.amount = amount;
+                    order.remaining = crate::account::clean(amount - order.filled);
+                    order.close = None;
+                    order
+                        .extra
+                        .get_or_insert_with(OrderExtra::default)
+                        .remaining_native = Some(native);
+                }
+                order.last_update = now;
+            });
+            let after = (
+                row.price,
+                row.size.map_or(before.amount, |(amount, _)| amount),
+            );
+            if changed(before.price, after.0).is_some() || changed(before.amount, after.1).is_some()
+            {
+                self.account
+                    .fence_amend(&row.id, (before.price, before.amount), after);
+            }
+        }
+        // The next edit reads its sibling trigger back from these sources.
+        if let Some((sl, observed, trigger)) = check.leg {
+            let (key, id) = (check.key.0, check.key.1.as_str());
+            for source in self
+                .account
+                .sources
+                .values_mut()
+                .filter(|source| match key {
+                    "tpslId" => source.tpsl_id == id,
+                    _ => source.order_id == id,
+                })
+            {
+                let slot = if sl { &mut source.sl } else { &mut source.tp };
+                if changed(*slot, observed).is_none() {
+                    *slot = trigger;
+                }
+            }
+        }
+        cx.store.invalidate_order_snapshots();
     }
     /// An amend-tpsl that removes one leg of a two-leg tpsl order, when that is the whole cancel.
     fn single_leg_amend(
@@ -2876,7 +3052,12 @@ impl Blofin {
         }
         if let Effect::VerifyAmend(check) = &request.step.effect {
             return match amend_mismatch(&response, check) {
-                None => self.drive(cx, active, At::Data(&request.slot, &request.context)),
+                None => {
+                    self.apply_proven_amend(cx, check);
+                    // A DELEGATED receipt settles an ID-less ordinary amend as Unknown (TEAL-215).
+                    active.job.ids.push(check.order_id.clone());
+                    self.drive(cx, active, At::Data(&request.slot, &request.context))
+                }
                 Some(fault) => {
                     self.reconcile_orders(cx);
                     // The edit took effect (the journal holds its accepted write, so
@@ -2990,7 +3171,7 @@ impl Blofin {
             });
             let native = detail.map(|(code, message)| native(code, message));
             let mut error = if let Effect::Setting = &request.step.effect {
-                setting_failure(request.step.path, response.status, detail)
+                setting_failure(request.step.path, response.status, detail, false)
             } else {
                 http_failure(response.status, response.body)
             };
@@ -3420,8 +3601,12 @@ impl Blofin {
                     let (code, message) =
                         failed_detail(&reply.code, &reply.msg, &rows, request.step.intent())
                             .expect("failed setting answer");
-                    let mut error =
-                        setting_failure(request.step.path, response.status, Some((code, message)));
+                    let mut error = setting_failure(
+                        request.step.path,
+                        response.status,
+                        Some((code, message)),
+                        refused.is_none(),
+                    );
                     self.record_failed(cx, context, Some(native(code, message)), &mut error);
                     return Err(error);
                 }
@@ -3497,6 +3682,11 @@ impl Blofin {
                     format!(
                         "Your {symbol} was already filled, triggered or canceled; nothing was edited"
                     )
+                } else if code == "102060" {
+                    // Post-only move that would match: the engine reason ends it (TEAL-209).
+                    safe_cex_engine::error::post_only_refused_text(&format!(
+                        "Your {symbol} is unchanged: BloFin refused the edit ({code}: {msg})"
+                    ))
                 } else {
                     format!("Your {symbol} is unchanged: BloFin refused the edit ({code}: {msg})")
                 };
@@ -3630,7 +3820,13 @@ const MULTI_POSITION_CODE: &str = "102143";
 const MULTI_POSITION_MESSAGE: &str = "BloFin Multi-Position mode is not supported in Tealstreet yet. Turn off Multi-Position mode on BloFin, then retry from Tealstreet.";
 
 /// The journal retains native code/message; the text identifies the setting and HTTP status.
-fn setting_failure(path: &str, status: u16, detail: Option<(&str, &str)>) -> VenueError {
+/// `envelope` says the detail is the top-level reply, with no failed row under it.
+fn setting_failure(
+    path: &str,
+    status: u16,
+    detail: Option<(&str, &str)>,
+    envelope: bool,
+) -> VenueError {
     let setting = match path {
         "/api/v1/account/set-leverage" => "leverage",
         "/api/v1/account/set-margin-mode" => "margin mode",
@@ -3638,6 +3834,13 @@ fn setting_failure(path: &str, status: u16, detail: Option<(&str, &str)>) -> Ven
         _ => unreachable!("only setting writes use setting_failure"),
     };
     let message = match detail {
+        // BloFin answers 400 to every set-position-mode body from a Tealstreet key,
+        // `{}` included, before validating it; its other setters validate (TEAL-230).
+        Some(("400", "Bad Request")) if setting == "position mode" && status == 200 && envelope => {
+            "BloFin refused the position mode change from Tealstreet (venue code 400). \
+             Change position mode on BloFin, then reload this account."
+                .to_owned()
+        }
         Some((code, message)) => format!(
             "BloFin {setting} setting rejected (HTTP {status}, venue code {code}): {message}"
         ),
@@ -3753,8 +3956,9 @@ impl Blofin {
         // expressions, so the managed request's provenance remains inspectable.
         // Classify the delivered attempt before choosing its presentation or fallback.
         // Unknown guidance must be in the journal, not only in the later terminal.
+        let unknown_text = unknown_write_text(native.as_ref());
         let classified =
-            match cx.classify_write(context, &CODES, native.as_ref(), UNKNOWN_WRITE.to_owned()) {
+            match cx.classify_write(context, &CODES, native.as_ref(), unknown_text.clone()) {
                 Ok(fact) if !matches!(fact.verdict(), Verdict::Unknown(_)) => {
                     cx.classify_write(context, &CODES, native.as_ref(), error.message.clone())
                 }
@@ -3772,8 +3976,8 @@ impl Blofin {
             }
             // A released write never ends factless.
             Err(_) => {
-                let _ = cx.http_write_unproven(context, UNKNOWN_WRITE.to_owned());
-                unknown(UNKNOWN_WRITE)
+                let _ = cx.http_write_unproven(context, unknown_text.clone());
+                unknown(unknown_text)
             }
         };
     }

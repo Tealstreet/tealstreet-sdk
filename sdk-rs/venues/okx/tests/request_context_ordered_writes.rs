@@ -2,6 +2,8 @@
 #![allow(dead_code)]
 mod support;
 
+// TEAL-19: OKX cancel rows carry `clOrdId` (empty for an order placed without one);
+// an ID-less entry whose cancel row omitted it is now read back by ordId.
 use safe_cex_engine::model::{Interval, Order, OrderSide, OrderStatus, OrderType, PlaceOrderOpts};
 use safe_cex_engine::request_context::{HttpAction, Preparation};
 use safe_cex_engine::{Action, Command, Engine, ErrorKind, Event, Notice, Response};
@@ -344,7 +346,7 @@ fn native_maximum_plain_split_returns_all_ten_thousand_accepted_ids() {
             serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
         assert_eq!(payload.len(), 20);
         let rows: Vec<_> = (batch * 20..batch * 20 + 20)
-            .map(|id| format!(r#"{{"ordId":"{id}","sCode":"0","sMsg":""}}"#))
+            .map(|id| format!(r#"{{"ordId":"{id}","clOrdId":"","sCode":"0","sMsg":""}}"#))
             .collect();
         let now = 6. + f64::from(batch);
         reply(
@@ -460,6 +462,7 @@ fn legacy_cancel_envelope_selects_continue_or_stop() {
                         .into_iter()
                         .map(|mut row| {
                             row["sCode"] = serde_json::json!("0");
+                            row["clOrdId"] = serde_json::json!("");
                             row
                         })
                         .collect();
@@ -632,7 +635,7 @@ fn native_code_one_all_refused_cancel_continues_and_restores_optimistic_status()
     reply(
         &mut engine,
         post(&second),
-        r#"{"code":"0","data":[{"ordId":"21","sCode":"0","sMsg":""}]}"#,
+        r#"{"code":"0","data":[{"ordId":"21","clOrdId":"","sCode":"0","sMsg":""}]}"#,
         7.,
     );
     let output = prepared(&mut engine, 7.);
@@ -910,7 +913,7 @@ fn a_managed_code_one_cancel_settles_rows_then_continues() {
     reply(
         &mut engine,
         post(&second),
-        r#"{"code":"0","data":[{"ordId":"21","sCode":"0","sMsg":""}]}"#,
+        r#"{"code":"0","data":[{"ordId":"21","clOrdId":"","sCode":"0","sMsg":""}]}"#,
         7.,
     );
     let (output, continued) = release(&mut engine, 7.);
@@ -1423,6 +1426,95 @@ fn unknown_after_a_signature_refusal_keeps_the_engine_http_sealing_text() {
     ));
 }
 
+/// A released 50113 grants one resend; when its signature is then refused, the
+/// engine journal alone seals the placement Unknown and reports it exactly once.
+#[test]
+fn a_refused_resend_signature_after_a_signature_rejection_reports_unknown_once() {
+    use safe_cex_engine::Outcome;
+    use safe_cex_engine::test_support::{RefusingSigner, outcome_unknown_events};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    for status in [200u16, 401] {
+        for refusing in [false, true] {
+            let refuse = Arc::new(AtomicBool::new(false));
+            let mut engine = support::trading_engine_configure(|engine| {
+                let inner = engine.signer().unwrap();
+                engine
+                    .set_signer(Some(Arc::new(RefusingSigner {
+                        inner,
+                        refuse: refuse.clone(),
+                    })))
+                    .unwrap();
+            });
+            place(&mut engine, vec![order(1)]);
+            let first = prepared(&mut engine, 5.);
+            let Action::Http(write) = post(&first) else {
+                unreachable!()
+            };
+            let write = write.id;
+            refuse.store(refusing, Ordering::SeqCst);
+            refuse_write(&mut engine, write, status, 6.);
+            let output = prepared(&mut engine, 6.);
+            let resent = output.iter().any(|action| {
+                matches!(action,
+                    Action::Http(request) if request.method != safe_cex_engine::Method::Get
+                )
+            });
+            if !refusing {
+                assert!(resent, "HTTP {status}: the control's resend is released");
+                assert!(failures(&output).is_empty(), "HTTP {status}");
+                continue;
+            }
+            assert!(!resent, "HTTP {status}: the resend was refused unsigned");
+            let errors = failures(&output);
+            assert_eq!(errors.len(), 1, "HTTP {status}: one terminal");
+            assert_eq!(errors[0].outcome, Some(Outcome::Unknown), "{:?}", errors[0]);
+            let events = outcome_unknown_events(&output);
+            assert_eq!(events.len(), 1, "HTTP {status}: {events:?}");
+            let fields = &events[0].fields;
+            assert!(
+                fields.contains(&("request", write.0.to_string().into())),
+                "{fields:?}"
+            );
+            assert!(fields.contains(&("status", status.into())), "{fields:?}");
+            let (mut now, mut later) = (6., Vec::new());
+            for action in &output {
+                if let Action::SetTimer { timer, at_ms } = action {
+                    now = at_ms.max(now);
+                    engine.handle(now, Event::TimerFired { timer: *timer });
+                    later.extend(prepared(&mut engine, now));
+                }
+            }
+            later.extend(prepared(&mut engine, now + 1_000.));
+            assert!(
+                outcome_unknown_events(&later).is_empty(),
+                "HTTP {status}: reported exactly once"
+            );
+        }
+    }
+}
+
+fn refuse_write(
+    engine: &mut Engine<Okx>,
+    request: safe_cex_engine::RequestId,
+    status: u16,
+    now: f64,
+) {
+    engine.handle(
+        now,
+        Event::HttpResponse {
+            request,
+            response: Response {
+                status,
+                headers: "",
+                body: SIGNATURE_REJECTED,
+            },
+        },
+    );
+}
+
 #[test]
 fn unknown_after_a_cancel_refusal_keeps_the_engine_refusal_sealing_text() {
     // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at okx.exchange.ts:2355-2363.
@@ -1865,7 +1957,7 @@ fn empty_partial_cancel_retains_applied_and_refused_order_diagnostics() {
         &mut engine,
         post(&sent),
         r#"{"code":"2","msg":"","data":[
-        {"ordId":"101","sCode":"0","sMsg":""},
+        {"ordId":"101","clOrdId":"","sCode":"0","sMsg":""},
         {"ordId":"102","sCode":"51000","sMsg":"Parameter error"},
         {"ordId":"103","sCode":"51400","sMsg":"Order does not exist"}
     ]}"#,

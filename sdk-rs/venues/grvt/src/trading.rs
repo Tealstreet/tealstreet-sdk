@@ -9,10 +9,10 @@ use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::model::*;
 use safe_cex_engine::request_context::{Operation, Policy, RetryPolicy};
 use safe_cex_engine::text::JoinWith;
-use safe_cex_engine::write_plan::{Element, ElementResult, WritePlan};
+use safe_cex_engine::write_plan::{Element, ElementResult, LegRole, WritePlan};
 use safe_cex_engine::{
-    BuilderAuthorization, BuilderAuthorizationReason, Command, CommandId, Cx, ErrorKind, Level,
-    Outcome, Response, VenueError,
+    BuilderAuthorization, BuilderAuthorizationReason, Command, CommandId, Cx, ErrorKind, Outcome,
+    Response, VenueError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -24,8 +24,27 @@ const CANCEL_ALL: &str = "/lite/v1/cancel_all_orders";
 const GET: &str = "/lite/v1/order";
 const OPEN: &str = "/lite/v1/open_orders";
 const LEVERAGE: &str = "/lite/v1/set_initial_leverage";
+/// "Reduce only order with no position": GRVT's code for a reduce-only order on a
+/// flat symbol, captured from a team test account (tests/fixtures/reduce-only-refusal.json).
+const REDUCE_ONLY_CODE: i64 = 2400;
+const REDUCE_ONLY_MESSAGE: &str = "Reduce only order with no position";
 const UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
+
+/// Only the exact captured pair: a 400 with integer `c` 2400 and exactly this `m`.
+/// Anything else, including another message under 2400, keeps the ordinary classification.
+fn reduce_only_refusal(response: &Response<'_>) -> Option<VenueError> {
+    #[derive(Deserialize)]
+    struct Refusal {
+        c: i64,
+        m: String,
+    }
+    let refusal = serde_json::from_str::<Refusal>(response.body).ok()?;
+    (response.status == 400 && refusal.c == REDUCE_ONLY_CODE && refusal.m == REDUCE_ONLY_MESSAGE)
+        .then(|| {
+            VenueError::reduce_only_refused(refusal.m).venue_code(REDUCE_ONLY_CODE.to_string())
+        })
+}
 
 #[derive(Default)]
 pub(crate) struct Trading {
@@ -1165,6 +1184,15 @@ impl Grvt {
                 }
                 // Describe prepared native creates, including bracket children;
                 // reporting never controls the existing sequential dispatch.
+                // Only a bracketed entry and its own children are named.
+                let parents: HashSet<String> = plan
+                    .steps
+                    .iter()
+                    .filter_map(|step| match &step.effect {
+                        Effect::Place(order) => order.parent_id.clone(),
+                        _ => None,
+                    })
+                    .collect();
                 plan.create_report = Some(CreateReport {
                     journal: WritePlan::new(
                         plan.steps
@@ -1177,6 +1205,11 @@ impl Grvt {
                                 Element {
                                     index,
                                     client_order_id: Some(order.id.clone()),
+                                    role: if order.parent_id.is_some() {
+                                        Some(LegRole::of_kind(order.kind))
+                                    } else {
+                                        parents.contains(&order.id).then_some(LegRole::Entry)
+                                    },
                                 }
                             })
                             .collect(),
@@ -1190,7 +1223,23 @@ impl Grvt {
                     if !seen.insert(id.clone()) {
                         continue;
                     }
-                    let order = cx.store.order(&id).ok_or("Unknown GRVT order to cancel")?;
+                    let stand_in;
+                    let order = match cx.store.order(&id).or_else(|| cx.store.lost_order(&id)) {
+                        Some(order) => order,
+                        // A row the store lost may still rest. GRVT cancels by its own
+                        // order id or our client id alone, with no symbol to get wrong.
+                        None if matches!(native_identity(&id), Ok(Some(_)))
+                            || valid_client(&id) =>
+                        {
+                            stand_in = CancelOrderRef {
+                                id: id.clone(),
+                                symbol: String::new(),
+                            }
+                            .limit_stand_in();
+                            &stand_in
+                        }
+                        None => return Err("Unknown GRVT order to cancel".into()),
+                    };
                     if terminal(order.status) {
                         continue;
                     }
@@ -1549,24 +1598,7 @@ impl Grvt {
                             error.venue_message = Some(error.message.clone().into());
                             error.message = UNKNOWN_TEXT.into();
                             error.outcome = Some(Outcome::Unknown);
-                            cx.event(
-                                Level::Warn,
-                                "order.outcome_unknown",
-                                UNKNOWN_TEXT,
-                                vec![
-                                    ("command", plan.command.into()),
-                                    ("elementIndex", report.next_index.to_string().into()),
-                                    (
-                                        "clientOrderId",
-                                        rows[report.next_index]
-                                            .element
-                                            .client_order_id
-                                            .clone()
-                                            .unwrap_or_default()
-                                            .into(),
-                                    ),
-                                ],
-                            );
+                            // The terminal Unknown reports once through the closed projection.
                             ElementResult::Unknown {
                                 error: Box::new(error.clone()),
                             }
@@ -1587,6 +1619,11 @@ impl Grvt {
                 if affected && matches!(error.outcome, Some(Outcome::Rejected | Outcome::NotSent)) {
                     error.outcome = None;
                 }
+                if error.outcome == Some(Outcome::Unknown) {
+                    // Legacy trade requests have no managed delivery, so the engine hook is inert.
+                    let event = crate::unknown_telemetry::native(plan.command, &plan.created);
+                    cx.event(event.level, event.code, event.message, event.fields);
+                }
                 cx.fail(plan.command, error);
             }
             None => cx.done(
@@ -1597,6 +1634,24 @@ impl Grvt {
         self.refresh_orders(cx);
         self.refresh_positions(cx);
         self.trade_next(cx);
+    }
+    /// A failed trade answer. A placement GRVT refused as reduce-only with nothing
+    /// to reduce reads as the engine's one reason; anything else keeps its verdict.
+    pub(crate) fn trade_refused(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        response: &Response<'_>,
+        error: &str,
+    ) {
+        if matches!(request.step.effect, Effect::Place(_))
+            && let Some(refusal) = reduce_only_refusal(response)
+        {
+            self.trade_failed_error(cx, request, refusal, Outcome::Rejected);
+            return;
+        }
+        let outcome = request.failed_outcome(response);
+        self.trade_failed(cx, request, error, outcome);
     }
     /// `outcome` is `Unknown` unless the write definitively did not reach the book.
     pub(crate) fn trade_failed(
@@ -1689,8 +1744,7 @@ impl Grvt {
         response: Response<'_>,
     ) {
         if let Err(error) = crate::wire::check(&response) {
-            let outcome = request.failed_outcome(&response);
-            self.trade_failed(cx, request, &error, outcome);
+            self.trade_refused(cx, request, &response, &error);
             return;
         }
         let result = (|| -> Result<(), VenueError> {
@@ -1770,6 +1824,15 @@ impl Grvt {
                             &order.id,
                             Some(&created.id),
                             order.last_update,
+                        );
+                        // GRVT keys the order by its client id; the placer
+                        // claims this native id (AGT-196). Native only.
+                        #[cfg(not(target_arch = "wasm32"))]
+                        cx.placement_native_id(
+                            request.plan.command,
+                            &order.symbol,
+                            &order.id,
+                            &created.id,
                         );
                     }
                     if cx

@@ -22,6 +22,7 @@ mod order_actions;
 mod order_frames;
 mod settings;
 use history_completeness::HistoryCompleteness;
+pub(crate) use order_frames::strip_roles;
 
 #[cfg(test)]
 mod history_completeness_tests;
@@ -553,12 +554,14 @@ impl Session {
                         self.out.retire_account(&completed.account_name);
                     }
                     out = out.account(&completed.account_name);
-                    account.hold_registration(
-                        self.socket,
-                        out.outbox(),
-                        self.identity.token.clone(),
+                    if !self.commit_join_hold(
+                        &account,
+                        &out,
                         &completed.account_name,
-                    );
+                        requested_mode,
+                    ) {
+                        return Ok(());
+                    }
                     if let Some(joined) = self.joined.get_mut(&completed.account_name)
                         && Arc::ptr_eq(&joined.account, &account)
                     {
@@ -584,7 +587,7 @@ impl Session {
                             .await;
                     }
                     if self.joined.contains_key(&completed.account_name) {
-                        self.joined[&completed.account_name]
+                        let confirmed = self.joined[&completed.account_name]
                             .account
                             .confirm_signing_mode(
                                 self.socket,
@@ -593,6 +596,11 @@ impl Session {
                                 out.outbox(),
                                 out.instance_id(),
                             );
+                        if !confirmed && requested_mode == envelope::AccountSigningMode::Delegated {
+                            let account = self.joined[&completed.account_name].account.clone();
+                            self.drop_unconfirmed_join(&completed.account_name, &account);
+                            return Ok(());
+                        }
                         if self.joined[&completed.account_name]
                             .account
                             .delegated()
@@ -609,6 +617,8 @@ impl Session {
                             self.user(),
                             &completed.account_name,
                             &out,
+                            // The verified init's own choice, not a later init's.
+                            probe.init.server_notices_per_device == Some(true),
                         );
                         if let Some(kept) = self.registry.take_notice(
                             self.user(),
@@ -635,13 +645,20 @@ impl Session {
                         )
                     } else if refusal.unavailable {
                         envelope::init_proof_unavailable(&completed.account_name)
+                    } else if refusal.released {
+                        envelope::delegated_released(&completed.account_name)
                     } else {
                         match refusal.transition {
                             Some(reason) => envelope::init_mode_transition_refused(
                                 &completed.account_name,
                                 reason,
                                 requested_mode,
-                                envelope::AccountSigningMode::Cosigned,
+                                // An in-place-only release left the DELEGATED resident as it was.
+                                if reason == envelope::ModeTransitionRefusal::Changed {
+                                    envelope::AccountSigningMode::Delegated
+                                } else {
+                                    envelope::AccountSigningMode::Cosigned
+                                },
                             ),
                             None => envelope::init_unverified(
                                 &completed.account_name,
@@ -694,7 +711,18 @@ impl Session {
             self.handovers
                 .refusal_context(&init.account_name, &init.exchange_name)
         });
+        if delegated && self.registry.delegated_barred(self.user(), &init) {
+            self.handovers.forget(&init.account_name);
+            self.drop_early(&init.account_name, "delegated registration was released");
+            self.handover_out(&init.account_name)
+                .send(envelope::delegated_released(&init.account_name));
+            return;
+        }
         let mut signing_mode_reason = None;
+        // An unready COSIGNED venue keeps its typed proof-unavailable refusal below,
+        // even when its init also lacks canonical identity facts.
+        let proof_unavailable =
+            !delegated && !self.registry.cosigned_proof_ready(self.user(), &init);
         let refusal_kind = if !self.admission_token_valid() {
             Some(RefusalStage::Authentication)
         } else if delegated && !crate::delegated::enabled(&init.exchange_name) {
@@ -708,7 +736,11 @@ impl Session {
                 !matches!(
                     reason,
                     crate::accounts::SigningModeRefusalReason::ResidentModeConflict
-                )
+                ) && !(proof_unavailable
+                    && matches!(
+                        reason,
+                        crate::accounts::SigningModeRefusalReason::InvalidIdentity
+                    ))
             })
         {
             signing_mode_reason = Some(reason);
@@ -750,9 +782,7 @@ impl Session {
             return;
         }
         // DELEGATED CDP handover remains separate from COSIGNED JWT proof readiness.
-        if (!delegated && !self.registry.cosigned_proof_ready(self.user(), &init))
-            || cdp_unavailable
-        {
+        if proof_unavailable || cdp_unavailable {
             self.handovers.forget(&init.account_name);
             self.drop_early(&init.account_name, "proof unavailable");
             self.handover_out(&init.account_name)
@@ -764,6 +794,7 @@ impl Session {
                 self.user(),
                 &init.account_name,
                 &self.handover_out(&init.account_name),
+                init.server_notices_per_device == Some(true),
             );
             self.open_probed_handover(init);
         } else if init.sealed.is_some() {
@@ -979,6 +1010,11 @@ impl Session {
         let _ = out.send(text);
     }
 
+    #[cfg(test)]
+    pub(crate) fn out_for_test(&self, name: &str) -> Out {
+        self.out.account(name)
+    }
+
     fn account_out(&self, name: &str) -> Out {
         self.joined
             .get(name)
@@ -1172,8 +1208,13 @@ impl Session {
                 self.socket
             ));
             self.drop_early(&name, "delegated resume unavailable");
+            // A Cosigned choice (release or in-place return) barred it: say so, not "retry".
             out.account(&name)
-                .send(envelope::init_resume_unavailable(&name));
+                .send(if self.registry.delegated_bar_set(self.user(), &init) {
+                    envelope::delegated_released(&name)
+                } else {
+                    envelope::init_resume_unavailable(&name)
+                });
             return;
         };
         Log::info(&format!(
@@ -1187,16 +1228,23 @@ impl Session {
             return;
         };
         let account = joined.account.clone();
-        account.confirm_signing_mode(self.socket, &name, mode, out.outbox(), out.instance_id());
+        if !account.confirm_signing_mode(self.socket, &name, mode, out.outbox(), out.instance_id())
+        {
+            self.drop_unconfirmed_join(&name, &account);
+            return;
+        }
         self.registry.interruptions.delegated_status(
             self.user(),
             &name,
             &out,
             crate::interruption::DelegatedKeyStatus::KeyAvailable,
         );
-        self.registry
-            .interruptions
-            .deliver(self.user(), &name, &out);
+        self.registry.interruptions.deliver(
+            self.user(),
+            &name,
+            &out,
+            init.server_notices_per_device == Some(true),
+        );
         if let Some(kept) = self.registry.take_notice(
             self.user(),
             account.registry_name(),
@@ -1633,7 +1681,9 @@ impl Session {
         // #3535: passphrase normalization is safe only because this snapshot path
         // reuses the proved account/provider and never installs or forwards init credentials.
         let snapshot_only = self.joined.get(&init.account_name).is_some_and(|joined| {
-            joined.admitted_mode == requested_mode
+            // An explicit release must prove possession and reach `release_delegated`.
+            !(init.release_delegated == Some(true) && joined.account.delegated().is_some())
+                && joined.admitted_mode == requested_mode
                 && joined.account.matches_init(self.user(), &init)
                 && (joined.account.fingerprint == fingerprint
                     || joined.account.delegated().is_some()
@@ -1680,6 +1730,7 @@ impl Session {
                     out.outbox(),
                     self.identity.token.clone(),
                     &init.account_name,
+                    requested_mode,
                 );
             } else {
                 account.update_reply_outbox(self.socket, out.outbox(), &init.account_name);
@@ -1687,6 +1738,21 @@ impl Session {
             previous.finish_registration(&out);
             self.resnapshot(&init.account_name, Some(interval.clone()))
                 .await;
+            // An NX reload re-inits on this socket under a new `instanceId` (#3864):
+            // the algo host must attribute this socket's sends and Pongs to it.
+            if previous.instance_id() != out.instance_id()
+                && let Some(algos) = &account.algos
+            {
+                let _ = algos.send(crate::algos::AlgoInput::Joined {
+                    socket: self.socket,
+                    device: out.instance_id().map(Arc::from),
+                    replaces: Some(crate::algos::Reinit {
+                        previous: previous.instance_id().map(Arc::from),
+                    }),
+                    outbox: out.outbox(),
+                    delivery: out.delivery(),
+                });
+            }
             if !account.is_public() {
                 account.confirm_signing_mode(
                     self.socket,
@@ -1694,6 +1760,13 @@ impl Session {
                     envelope::AccountSigningMode::requested(&init),
                     out.outbox(),
                     out.instance_id(),
+                );
+                // A resumed socket's re-init: a notice lost with the old socket still reaches it.
+                self.registry.interruptions.deliver(
+                    self.user(),
+                    &init.account_name,
+                    &out,
+                    init.server_notices_per_device == Some(true),
                 );
             }
             return Ok(());
@@ -1752,9 +1825,12 @@ impl Session {
                 self.join(account, out.clone(), requested_mode, interval)
                     .await;
                 if private && self.joined.contains_key(&init.account_name) {
-                    self.registry
-                        .interruptions
-                        .deliver(self.user(), &init.account_name, &out);
+                    self.registry.interruptions.deliver(
+                        self.user(),
+                        &init.account_name,
+                        &out,
+                        init.server_notices_per_device == Some(true),
+                    );
                 }
                 // Algos stopped while no browser was attached: say why.
                 // Chases that ended while it was gone are told as their replayed ends.
@@ -1798,7 +1874,13 @@ impl Session {
         match self.client(&account, out.clone(), interval).await {
             Ok(client) => {
                 if let Some(algos) = &account.algos {
-                    let _ = algos.send(crate::algos::AlgoInput::Joined);
+                    let _ = algos.send(crate::algos::AlgoInput::Joined {
+                        socket: self.socket,
+                        device: out.instance_id().map(Arc::from),
+                        replaces: None,
+                        outbox: out.outbox(),
+                        delivery: out.delivery(),
+                    });
                 }
                 self.joined.insert(
                     name.clone(),
@@ -1933,6 +2015,56 @@ impl Session {
         Self::leave_engine(joined);
         self.registry
             .release_label(&account, self.socket, &label, disposal);
+    }
+
+    /// A DELEGATED join whose confirmation did not commit (an in-place return released it,
+    /// or its token expired during the join) leaves no key status, replay, join or hold.
+    /// Released like a closed socket: a last DELEGATED holder arms retention (AGT-383).
+    fn drop_unconfirmed_join(&mut self, name: &str, account: &Arc<Account>) {
+        if self
+            .joined
+            .get(name)
+            .is_some_and(|joined| Arc::ptr_eq(&joined.account, account))
+            && let Some(joined) = self.joined.remove(name)
+        {
+            Self::leave_engine(joined);
+        }
+        self.registry
+            .release_label(account, self.socket, name, Disposal::SocketClosed);
+    }
+
+    /// The session's own hold after a verified join (obtain already held for the probe's
+    /// output). False when refused: the refusal is sent, and obtain's hold is released with
+    /// the join, so a refused or released DELEGATED join never pins the account (AGT-383).
+    pub(crate) fn commit_join_hold(
+        &mut self,
+        account: &Arc<Account>,
+        out: &Out,
+        name: &str,
+        requested_mode: envelope::AccountSigningMode,
+    ) -> bool {
+        let refusal = match account.hold_registration(
+            self.socket,
+            out.outbox(),
+            self.identity.token.clone(),
+            name,
+            requested_mode,
+        ) {
+            crate::accounts::HoldOutcome::Held => return true,
+            // An in-place return to COSIGNED (AGT-383) landed after the join.
+            crate::accounts::HoldOutcome::Released => {
+                self.drop_early(name, "delegated registration was released");
+                envelope::delegated_released(name)
+            }
+            // The DELEGATED account stopped or lost its key after the join.
+            crate::accounts::HoldOutcome::Refused => {
+                self.drop_early(name, "account stopped");
+                envelope::error(Some(name), "account stopped")
+            }
+        };
+        self.drop_unconfirmed_join(name, account);
+        out.send(refusal);
+        false
     }
 
     fn leave_engine(joined: Joined) {
@@ -3840,6 +3972,7 @@ pub fn unauthenticated_init_refusal(init: &InitPayload) -> Option<&'static str> 
         init.enable_spot_markets.is_some(),
         init.enable_inverse_markets.is_some(),
         init.enable_option_markets.is_some(),
+        init.okx_broker_id.is_some(),
     ];
     present
         .contains(&true)
@@ -4139,6 +4272,7 @@ mod tests {
                     &registry,
                     link,
                     acct_init().fingerprint(),
+                    Some(&acct_init()),
                 );
                 let (mut session, mut sent) = user_session(registry.clone(), "u");
                 let before = account.fingerprint.clone();
@@ -4203,7 +4337,7 @@ mod tests {
     const WEB_CHASE: &str = r#"{"symbol":"BTCUSDT","size":0.01,"side":"buy","maxAttempts":1000,"reduceOnly":false,"delay":500,"origin":"web"}"#;
     const WEB_TWAP: &str = r#"{"accountName":"acct","activeMarket":{"id":"BTCUSDT","symbol":"BTCUSDT","base":"BTC","quote":"USDT","active":true,"precision":{"amount":0.001,"price":0.1},"limits":{"amount":{"min":0.001,"max":1000},"leverage":{"min":1,"max":100}},"isPerpetual":true},"size":0.1,"duration":600,"ordersCount":10,"side":"buy","chaserDelay":500,"reduceOnly":false,"randomnessPercentage":0,"useLimitOrders":false,"useChaserOrders":false,"origin":"web"}"#;
 
-    // Legacy session fixtures use an unflagged venue; enabled Bybit has its own suite.
+    // Session lifecycle fixtures use Bybit inverse; proof-ready Bybit has its own suite.
     fn acct_init() -> InitPayload {
         InitPayload {
             account_name: "acct".into(),
@@ -4343,7 +4477,7 @@ mod tests {
         tokio::task::LocalSet::new().run_until(async {
             let registry = crate::accounts::tests::registry();
             let first = acct_init();
-            let (account_a, inbox) = crate::accounts::testing::account_on(
+            let (mut account_a, inbox) = crate::accounts::testing::account_on(
                 crate::accounts::testing::HeldLoad {
                     placed: Arc::default(), load_after_ms: None, ticker: false,
                 },
@@ -4352,6 +4486,7 @@ mod tests {
                 first.fingerprint(), Arc::default(),
             );
             drop(inbox);
+            crate::accounts::testing::bind_identity(&mut account_a, &first);
             crate::accounts::testing::register(&registry, &account_a);
             let (mut session, mut sent) = user_session(registry.clone(), "u");
             session.init(first.clone()).await.unwrap();
@@ -4637,7 +4772,7 @@ mod tests {
             ..acct_init()
         };
         let account_a = if held_load {
-            let (account, inbox) = crate::accounts::testing::account_on(
+            let (mut account, inbox) = crate::accounts::testing::account_on(
                 crate::accounts::testing::HeldLoad {
                     placed: Arc::default(),
                     load_after_ms: None,
@@ -4652,6 +4787,7 @@ mod tests {
                 Arc::default(),
             );
             drop(inbox);
+            crate::accounts::testing::bind_identity(&mut account, &first);
             crate::accounts::tests::register(&registry, &account);
             account
         } else {
@@ -4667,6 +4803,7 @@ mod tests {
             session.take_dropped()
         };
         session.init(first.clone()).await.unwrap();
+        assert!(Arc::ptr_eq(&session.joined["acct"].account, &account_a));
         let client_a = session.joined["acct"].client.id;
         if held_load {
             let mut hold = Some(Hold {
@@ -4792,8 +4929,12 @@ mod tests {
     ) -> (Arc<Account>, Session, crate::out::Receiver) {
         let init = acct_init();
         let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
-        let account =
-            crate::accounts::tests::held_account_counted(registry, link, init.fingerprint());
+        let account = crate::accounts::tests::held_account_counted(
+            registry,
+            link,
+            init.fingerprint(),
+            Some(&init),
+        );
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let (mut session, sent) = user_session(registry.clone(), "u");
         assert!(session.init(init).await.is_ok());
@@ -5128,6 +5269,7 @@ mod tests {
                     let account = crate::accounts::tests::held_account_running_algos(
                         link,
                         init.fingerprint(),
+                        Some(&init),
                     );
                     crate::accounts::tests::register(&registry, &account);
                     settle().await;
@@ -5172,8 +5314,11 @@ mod tests {
                     ..InitPayload::default()
                 };
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
-                let account =
-                    crate::accounts::tests::held_account_running_algos(link, init.fingerprint());
+                let account = crate::accounts::tests::held_account_running_algos(
+                    link,
+                    init.fingerprint(),
+                    Some(&init),
+                );
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 let (mut session, _sent) = sign_silent_session(registry);
@@ -5214,8 +5359,11 @@ mod tests {
                     ..InitPayload::default()
                 };
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
-                let account =
-                    crate::accounts::tests::held_account_running_algos(link, init.fingerprint());
+                let account = crate::accounts::tests::held_account_running_algos(
+                    link,
+                    init.fingerprint(),
+                    Some(&init),
+                );
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 let (mut session, _sent) = sign_silent_session(registry.clone());
@@ -5232,7 +5380,7 @@ mod tests {
                 let recorded = |key: &str| {
                     !registry.allow_repair(
                         &account.user,
-                        &account.name,
+                        account.registry_name(),
                         key,
                         std::time::Instant::now(),
                     )
@@ -5245,7 +5393,7 @@ mod tests {
                 session.msg(candle("subscribeOHLCV", true)).await;
                 assert!(recorded(&key), "the reset of a held topic was repaired");
                 let later = std::time::Instant::now() + crate::accounts::REPAIR_EVERY;
-                assert!(registry.allow_repair(&account.user, &account.name, &key, later));
+                assert!(registry.allow_repair(&account.user, account.registry_name(), &key, later));
                 assert!(
                     registry.allow_repair(&account.user, "other", &key, std::time::Instant::now()),
                     "another account's same topic has its own window"
@@ -5298,13 +5446,31 @@ mod tests {
                 let account = crate::accounts::tests::held_account_running_algos(
                     link.clone(),
                     init.fingerprint(),
+                    Some(&init),
                 );
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
-                // Delivered and answered by a later frame: nothing to replay.
+                // Socket 7 as `http.rs` serves it: a numbered queue, proved by its Pongs.
+                let (tab, mut tab_sent, _) = Out::channel(64);
+                crate::accounts::tests::hold_live(&account, 7, tab.outbox());
+                account
+                    .algos
+                    .as_ref()
+                    .unwrap()
+                    .send(crate::algos::AlgoInput::Joined {
+                        socket: 7,
+                        device: None,
+                        replaces: None,
+                        outbox: tab.outbox(),
+                        delivery: tab.delivery(),
+                    })
+                    .unwrap();
+                let pong = |delivery: &crate::out::Delivery| delivery.ponged(&delivery.ping());
+                // Delivered and answered by a Pong to a later Ping: nothing to replay.
                 refuse(&account);
                 settle().await;
-                link.heard(7);
+                while tab_sent.try_recv().is_ok() {}
+                pong(&tab.delivery());
                 // Into a dead socket that still looks live, then parked: both unheard.
                 refuse(&account);
                 settle().await;
@@ -5348,14 +5514,45 @@ mod tests {
                     "shown even with the reconnect still settling: {errors:?}"
                 );
 
-                // Once a frame shows this socket got them, a re-join has nothing to say.
-                session.heard();
+                // Once a Pong shows this socket got them, a same-socket re-join has nothing
+                // to say. Socket 7 left with no instanceId, so another bare socket still
+                // gets a duplicate: bare clients cannot be told apart.
+                pong(&session.out.delivery());
+                let other = Arc::new(Mutex::new(Vec::<String>::new()));
+                let record = other.clone();
+                account
+                    .algos
+                    .as_ref()
+                    .unwrap()
+                    .send(crate::algos::AlgoInput::Joined {
+                        socket: 99,
+                        device: None,
+                        replaces: None,
+                        outbox: Arc::new(move |frame| {
+                            record.lock().unwrap().push(frame);
+                            true
+                        }),
+                        delivery: Default::default(),
+                    })
+                    .unwrap();
+                settle().await;
+                assert_eq!(
+                    other.lock().unwrap().len(),
+                    2,
+                    "the two kept errors, again: {other:?}"
+                );
                 let joined = || {
                     account
                         .algos
                         .as_ref()
                         .unwrap()
-                        .send(crate::algos::AlgoInput::Joined)
+                        .send(crate::algos::AlgoInput::Joined {
+                            socket: session.socket,
+                            device: None,
+                            replaces: None,
+                            outbox: session.out.outbox(),
+                            delivery: session.out.delivery(),
+                        })
                         .unwrap();
                 };
                 joined();
@@ -5366,8 +5563,8 @@ mod tests {
                 // An error answered on this socket stays answered on a same-socket re-join.
                 refuse(&account);
                 settle().await;
-                session.heard();
                 while sent.try_recv().is_ok() {}
+                pong(&session.out.delivery());
                 joined();
                 settle().await;
                 while let Ok(frame) = sent.try_recv() {
@@ -5394,7 +5591,7 @@ mod tests {
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
                 let account = crate::accounts::tests::held_account_running_algos(
                     link,
-                    init.fingerprint(),
+                    init.fingerprint(), Some(&init),
                 );
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
@@ -5492,8 +5689,11 @@ mod tests {
                     ..InitPayload::default()
                 };
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
-                let account =
-                    crate::accounts::tests::held_account_running_algos(link, init.fingerprint());
+                let account = crate::accounts::tests::held_account_running_algos(
+                    link,
+                    init.fingerprint(),
+                    Some(&init),
+                );
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
                 let (mut session, _sent) = sign_silent_session(registry);
@@ -5622,6 +5822,7 @@ mod tests {
                 let account = crate::accounts::tests::held_account_running_algos(
                     link.clone(),
                     init.fingerprint(),
+                    Some(&init),
                 );
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
@@ -5660,7 +5861,15 @@ mod tests {
                         .count()
                 };
                 assert_eq!(errors(), 1, "the new error went straight to the new socket");
-                algos.send(crate::algos::AlgoInput::Joined).unwrap();
+                algos
+                    .send(crate::algos::AlgoInput::Joined {
+                        socket: 8,
+                        device: None,
+                        replaces: None,
+                        outbox: outbox.clone(),
+                        delivery: Default::default(),
+                    })
+                    .unwrap();
                 settle().await;
                 assert_eq!(
                     errors(),
@@ -5689,6 +5898,7 @@ mod tests {
                 let account = crate::accounts::tests::held_account_running_algos(
                     link.clone(),
                     init.fingerprint(),
+                    Some(&init),
                 );
                 crate::accounts::tests::register(&registry, &account);
                 let second = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -5782,6 +5992,7 @@ mod tests {
                 let account = crate::accounts::tests::held_account_running_algos(
                     link.clone(),
                     init.fingerprint(),
+                    Some(&init),
                 );
                 crate::accounts::tests::register(&registry, &account);
                 settle().await;
@@ -5850,7 +6061,7 @@ mod tests {
                 };
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
                 let (account, _algos) =
-                    crate::accounts::tests::held_account_with(Some(link), init.fingerprint());
+                    crate::accounts::tests::held_account_for_init(Some(link), &init);
                 crate::accounts::tests::register(&registry, &account);
                 (registry.keep_notice(&account, "r1"))("Chase on BTCUSDT stopped".into());
                 let wire = format!(
@@ -5908,23 +6119,31 @@ mod tests {
                 };
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
                 let (account, _algos) =
-                    crate::accounts::tests::held_account_with(Some(link), init.fingerprint());
+                    crate::accounts::tests::held_account_for_init(Some(link), &init);
                 crate::accounts::tests::register(&registry, &account);
-                let end = r#"{"t":"msg","d":{"op":"chaser:complete","data":{"id":"c1","filled":0.001,"replayed":true}}}"#;
+                let end = envelope::msg(
+                    "acct",
+                    "chaser:complete",
+                    json!({"id":"c1","filled":0.001,"replayed":true}),
+                );
                 (registry.keep_notice(&account, "r1"))(crate::algos::Kept {
                     notices: Vec::new(),
-                    ends: vec![end.to_owned()],
+                    ends: vec![end.clone()],
                 });
                 let (out, mut sent, _) = Out::channel(64);
                 let identity = Identity {
                     user: Some("u".into()),
-            chat_handle: None,
+                    chat_handle: None,
                     token: Some(("t".into(), u64::MAX)),
                     resume_from: Some("r1".into()),
                     resumable: true,
                 };
-                let mut session =
-                    Session::new(registry.clone(), Arc::new(Metrics::default()), identity, out);
+                let mut session = Session::new(
+                    registry.clone(),
+                    Arc::new(Metrics::default()),
+                    identity,
+                    out,
+                );
                 session.open().await;
                 let wire = format!(
                     r#"{{"t":"init","d":{}}}"#,
@@ -5935,7 +6154,11 @@ mod tests {
                 while let Ok(frame) = sent.try_recv() {
                     frames.push(frame);
                 }
-                assert_eq!(frames.iter().filter(|frame| *frame == end).count(), 1, "{frames:?}");
+                assert_eq!(
+                    frames.iter().filter(|frame| *frame == &end).count(),
+                    1,
+                    "{frames:?}"
+                );
                 assert!(
                     !frames.iter().any(|frame| frame.contains(r#""op":"error""#)),
                     "{frames:?}"
@@ -5983,7 +6206,7 @@ mod tests {
                 let init = acct_init();
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
                 let (rebuilt, _algos) =
-                    crate::accounts::tests::held_account_with(Some(link), init.fingerprint());
+                    crate::accounts::tests::held_account_for_init(Some(link), &init);
                 crate::accounts::tests::register(&registry, &rebuilt);
                 let (out, mut sent, _) = Out::channel(256);
                 let identity = Identity {
@@ -6057,7 +6280,7 @@ mod tests {
                 };
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
                 let (account, _algos) =
-                    crate::accounts::tests::held_account_with(Some(link), init.fingerprint());
+                    crate::accounts::tests::held_account_for_init(Some(link), &init);
                 crate::accounts::tests::register(&registry, &account);
                 let (out, mut sent, _) = Out::channel(64);
                 let identity = Identity {
@@ -6737,6 +6960,10 @@ mod tests {
             },
             InitPayload {
                 enable_option_markets: Some(true),
+                ..public_init()
+            },
+            InitPayload {
+                okx_broker_id: Some("9ab882ede824SUDE".into()),
                 ..public_init()
             },
         ] {

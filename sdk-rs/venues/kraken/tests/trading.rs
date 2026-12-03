@@ -465,7 +465,12 @@ fn ordinary_edit_requires_semantic_status_and_matching_id() {
             200,
             &json!({"result":"success","editStatus":{"orderId":id,"status":status}}).to_string(),
         );
-        assert_eq!(done(&mut e).is_ok(), good);
+        let result = done(&mut e);
+        assert_eq!(result.is_ok(), good, "{result:?}");
+        // TEAL-215: a DELEGATED receipt settles applied only on the amended order's id.
+        if good {
+            assert_eq!(result.unwrap(), r#"["old"]"#);
+        }
     }
 }
 #[test]
@@ -919,6 +924,127 @@ fn zero_bracket_prices_mean_no_leg_on_market_and_limit_entries() {
                 .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { .. }))),
             "{kind}"
         );
+    }
+}
+
+#[test]
+fn a_reduce_only_send_status_reads_as_the_engine_reason() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    use safe_cex_engine::{ErrorKind, Outcome};
+    let (mut e, _) = ready();
+    place(&mut e, vec![limit()]);
+    let r = http(&mut e, "sendorder");
+    let body =
+        json!({"result":"success","sendStatus":{"order_id":"","status":"wouldNotReducePosition"}});
+    reply(&mut e, &r, 200, &body.to_string());
+    let [error] = failures(&mut e).try_into().unwrap();
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(
+        (error.kind, error.outcome),
+        (Some(ErrorKind::Rejected), Some(Outcome::Rejected))
+    );
+    assert_eq!(error.venue_code.as_deref(), Some("wouldNotReducePosition"));
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("wouldNotReducePosition")
+    );
+}
+
+#[test]
+fn a_post_only_send_status_keeps_its_text_and_ends_with_the_engine_reason() {
+    use safe_cex_engine::error::POST_ONLY_REFUSED;
+    use safe_cex_engine::{ErrorKind, Outcome};
+    let (mut e, _) = ready();
+    let mut order = limit();
+    order.time_in_force = Some(TimeInForce::PostOnly);
+    place(&mut e, vec![order]);
+    let r = http(&mut e, "sendorder");
+    ack(&mut e, &r, "", "postWouldExecute");
+    let [error] = failures(&mut e).try_into().unwrap();
+    assert!(
+        error.message.ends_with(POST_ONLY_REFUSED),
+        "{}",
+        error.message
+    );
+    assert!(
+        error
+            .message
+            .starts_with("Kraken placement rejected or incomplete: postWouldExecute")
+    );
+    assert_eq!(
+        (error.kind, error.outcome),
+        (Some(ErrorKind::Rejected), Some(Outcome::Rejected))
+    );
+    assert_eq!(error.venue_code.as_deref(), Some("postWouldExecute"));
+}
+
+#[test]
+fn a_post_only_refusal_after_an_accepted_sibling_is_unknown_without_the_post_only_reason() {
+    use safe_cex_engine::Outcome;
+    use safe_cex_engine::error::POST_ONLY_REFUSED;
+    // The batch changed something, so its open-orders guidance ends the message, as for reduce-only.
+    let (mut e, _) = ready();
+    let mut order = limit();
+    order.time_in_force = Some(TimeInForce::PostOnly);
+    place(&mut e, vec![order.clone(), order]);
+    let r = http(&mut e, "sendorder");
+    ack(&mut e, &r, "first", "placed");
+    let r = http(&mut e, "sendorder");
+    ack(&mut e, &r, "", "postWouldExecute");
+    let [error] = failures(&mut e).try_into().unwrap();
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    assert!(
+        !error.message.ends_with(POST_ONLY_REFUSED),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("postWouldExecute"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn a_post_only_edit_cancel_stays_unknown_without_the_post_only_reason() {
+    use safe_cex_engine::Outcome;
+    use safe_cex_engine::error::POST_ONLY_REFUSED;
+    // Kraken cancels the resting order when the edit would take liquidity: a loss, so it
+    // must not read as the harmless post-only refusal.
+    for provider in [false, true] {
+        let (mut e, _) = if provider { ready_provider() } else { ready() };
+        inject(&mut e, "old", OrderType::Limit, None);
+        command(
+            &mut e,
+            Command::AmendOrder {
+                command: 8,
+                id: "old".into(),
+                price: Some(101.0),
+                amount: Some(0.2),
+            },
+        );
+        let r = http(&mut e, "editorder");
+        reply(
+            &mut e,
+            &r,
+            200,
+            &json!({"result":"success","editStatus":{"orderId":"old","status":"postWouldExecute"}})
+                .to_string(),
+        );
+        let [error] = failures(&mut e).try_into().unwrap();
+        assert!(
+            !error.message.contains(POST_ONLY_REFUSED),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            error.message,
+            "Kraken didn’t confirm this change: Kraken amendment rejected or identity mismatch: postWouldExecute. Check your open orders before trying again."
+        );
+        // The edit stays Unknown. Kind is lane-dependent and untouched here: `trading_provider.rs`
+        // includes this file with `ready()` on the provider lane, which types the status.
+        assert_eq!(error.outcome, Some(Outcome::Unknown));
+        assert_eq!(error.venue_code.as_deref(), Some("postWouldExecute"));
     }
 }
 

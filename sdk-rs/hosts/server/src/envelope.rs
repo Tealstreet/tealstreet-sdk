@@ -24,6 +24,22 @@ pub struct InitPayload {
     /// Connection-local, like `sealed`; never a setting or fingerprint field.
     #[serde(default, skip_serializing)]
     pub resume: Option<bool>,
+    /// An explicit COSIGNED choice: once this join proves possession, a DELEGATED resident is
+    /// stopped and its key erased instead of being joined. Connection-local, like `resume`.
+    #[serde(default, skip_serializing)]
+    pub release_delegated: Option<bool>,
+    /// With `release_delegated`: the user was told this account's algos keep running, so a
+    /// resident that would be released and stopped instead refuses (`mode_transition_changed`).
+    #[serde(default, skip_serializing)]
+    pub release_in_place_only: Option<bool>,
+    /// An explicit DELEGATED choice: the only init that may lift the bar a release left on
+    /// this account. Connection-local, like `release_delegated`.
+    #[serde(default, skip_serializing)]
+    pub claim_delegated: Option<bool>,
+    /// TEAL-206: this client dedupes roll notices by `noticeId`, so it hears a pending one on
+    /// every join rather than once per user. Connection-local, like `resume`.
+    #[serde(default, skip_serializing)]
+    pub server_notices_per_device: Option<bool>,
     /// The previous socket's in-band `resumeProof`; the URL's resume id alone is not enough.
     #[serde(default, skip_serializing)]
     pub resume_proof: Option<String>,
@@ -79,6 +95,14 @@ pub struct InitPayload {
     pub enable_spot_markets: Option<bool>,
     pub enable_inverse_markets: Option<bool>,
     pub enable_option_markets: Option<bool>,
+    /// The client's OKX sub-broker code, untrusted: `engine_options` sends only a valid
+    /// OKX `tag`, on OKX venues, and a malformed one never fails the init.
+    #[serde(
+        default,
+        deserialize_with = "lenient_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub okx_broker_id: Option<String>,
     /// Diagnostics only; excluded from the init fingerprint.
     #[serde(skip_serializing)]
     pub verbose: Option<bool>,
@@ -104,6 +128,16 @@ fn text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Stri
                 &"a string",
             ));
         }
+    })
+}
+
+/// A string, or nothing for any other JSON value.
+fn lenient_text<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(deserializer)? {
+        Value::String(text) => Some(text),
+        _ => None,
     })
 }
 
@@ -318,6 +352,30 @@ pub fn algo_error(account_name: &str, message: Value) -> String {
     )
 }
 
+/// A server-wide algo notice the page decides whether to show: it is sent to every
+/// user after a roll, a reassignment or a fence, whether or not they ran anything,
+/// so the page shows it only to an account with TWAPs or chases. Closed set: a new
+/// code needs the page's allowlist (`serverAlgoNotice.ts` in tealstreet-next) too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeCode {
+    /// A roll left the account needing its key on this box.
+    ServerInterruptedKeyNeeded,
+    /// The previous box's owner was released, or its lease expired.
+    ServerOwnerReleased,
+    /// The router fenced this box: chases stopped, TWAPs paused.
+    ServerFenceAlgosStopped,
+}
+
+impl NoticeCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ServerInterruptedKeyNeeded => "server_interrupted_key_needed",
+            Self::ServerOwnerReleased => "server_owner_released",
+            Self::ServerFenceAlgosStopped => "server_fence_algos_stopped",
+        }
+    }
+}
+
 /// An algo error, and for an algo's stop notice the algo it names
 /// (`{"kind": "chase"|"twap", "id"}`), so the page can dedupe it exactly.
 pub fn algo_notice(
@@ -325,10 +383,40 @@ pub fn algo_notice(
     message: &str,
     algo: Option<&crate::algos::AlgoRef>,
 ) -> String {
+    coded_algo_notice(account_name, message, algo, None)
+}
+
+/// An algo notice that also names its closed `noticeCode`, so the page routes it
+/// by code rather than by its English text (see `NoticeCode`).
+pub fn coded_algo_notice(
+    account_name: &str,
+    message: &str,
+    algo: Option<&crate::algos::AlgoRef>,
+    code: Option<NoticeCode>,
+) -> String {
     let mut options = json!({"forceToast": true});
     if let Some(algo) = algo {
         options["algo"] = json!({"kind": algo.kind, "id": algo.id});
     }
+    if let Some(code) = code {
+        options["noticeCode"] = json!(code.as_str());
+    }
+    notice_frame(account_name, message, options)
+}
+
+/// A roll notice an opted-in client may hear on every join: `noticeId` names the
+/// interruption, so each device shows it once (TEAL-206). Older clients ignore it.
+pub fn server_notice(
+    account_name: &str,
+    message: &str,
+    code: NoticeCode,
+    notice_id: &str,
+) -> String {
+    let options = json!({"forceToast": true, "noticeCode": code.as_str(), "noticeId": notice_id});
+    notice_frame(account_name, message, options)
+}
+
+fn notice_frame(account_name: &str, message: &str, options: Value) -> String {
     envelope(
         "msg",
         json!({
@@ -448,28 +536,33 @@ impl AccountSigningMode {
 }
 
 /// An attachment acknowledgement, never a requested-mode or pending-proof hint.
+/// A Delegated one also says whether a Cosigned choice would return the account in
+/// place with its algos running (`returnsInPlace`, AGT-383) or release and rebuild it.
 pub fn account_signing_mode(
     account_name: &str,
     requested: AccountSigningMode,
     actual: AccountSigningMode,
+    returns_in_place: bool,
 ) -> String {
-    msg(
-        account_name,
-        "account-signing-mode",
-        json!({
-            "version": 1,
-            "requestedMode": requested,
-            "actualMode": actual,
-            "attached": true,
-            "reason": if requested == actual { "requested" } else { "delegated-enabled-elsewhere" },
-        }),
-    )
+    let mut data = json!({
+        "version": 1,
+        "requestedMode": requested,
+        "actualMode": actual,
+        "attached": true,
+        "reason": if requested == actual { "requested" } else { "delegated-enabled-elsewhere" },
+    });
+    if actual == AccountSigningMode::Delegated {
+        data["returnsInPlace"] = returns_in_place.into();
+    }
+    msg(account_name, "account-signing-mode", data)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModeTransitionRefusal {
     Busy,
     Unavailable,
+    /// An in-place-only release met a resident that would be stopped instead (TEAL-26).
+    Changed,
 }
 
 impl ModeTransitionRefusal {
@@ -477,12 +570,35 @@ impl ModeTransitionRefusal {
         match self {
             Self::Busy => "mode_transition_busy",
             Self::Unavailable => "mode_transition_unavailable",
+            Self::Changed => "mode_transition_changed",
         }
     }
 
     pub fn transient(self) -> bool {
-        self == Self::Busy
+        self != Self::Unavailable
     }
+}
+
+/// A registration whose DELEGATED account a verified explicit Cosigned choice released.
+/// Permanent: an automatic re-init from it must not quietly upgrade the account again.
+pub fn delegated_released(account_name: &str) -> String {
+    msg(
+        account_name,
+        "error",
+        json!([
+            "Cosigned was chosen for this account in another tab or on another device, so Delegated stopped here. Choose Delegated again to switch back.",
+            {
+                "forceToast": true,
+                "initRefused": true,
+                "kind": "admission",
+                "reason": "mode_released",
+                "transient": false,
+                "requestedMode": AccountSigningMode::Delegated,
+                "residentMode": AccountSigningMode::Cosigned,
+                "attached": false,
+            }
+        ]),
+    )
 }
 
 /// Resident mode describes the account, not authority granted to this candidate.
@@ -498,6 +614,9 @@ pub fn init_mode_transition_refused(
         }
         ModeTransitionRefusal::Unavailable => {
             "Delegated handover cannot safely change this account's signer; account not attached. Existing orders and algos are unchanged."
+        }
+        ModeTransitionRefusal::Changed => {
+            "This account's Delegated session changed after Cosigned was chosen, so its algos would stop; account not attached. Existing orders and algos are unchanged."
         }
     };
     msg(
@@ -538,9 +657,12 @@ impl InitRefusalReasonClass {
         use safe_cex_engine::ErrorKind;
         match error_kind {
             Some(ErrorKind::AuthPermission) => Self::KeyRejectedIpOrPermissions,
-            // HyroTrader can return 10003 for a disabled challenge with unchanged
-            // valid credentials; its Bybit CLAUDE contract forbids that inference.
-            Some(ErrorKind::AuthInvalid) if venue == "hyrotrader" && venue_code == Some(10003) => {
+            // HyroTrader can return 10003 (or, on its private socket, no code) for a
+            // disabled challenge with unchanged valid credentials; its Bybit CLAUDE
+            // contract forbids that inference.
+            Some(ErrorKind::AuthInvalid)
+                if venue == "hyrotrader" && matches!(venue_code, Some(10003) | None) =>
+            {
                 Self::Unknown
             }
             Some(ErrorKind::AuthInvalid | ErrorKind::AuthExpired) => {
@@ -888,6 +1010,15 @@ mod tests {
             ),
             InitRefusalReasonClass::Unknown,
         );
+        // Live Hyro's private-auth denial carries no code (TEALSTREET-NEXT-EC3).
+        assert_eq!(
+            InitRefusalReasonClass::from_error(
+                "hyrotrader",
+                Some(safe_cex_engine::ErrorKind::AuthInvalid),
+                None
+            ),
+            InitRefusalReasonClass::Unknown,
+        );
     }
 
     #[test]
@@ -1050,7 +1181,7 @@ mod mode_state_tests {
     fn a_mode_confirmation_is_bound_to_the_attached_registration() {
         for requested in [AccountSigningMode::Cosigned, AccountSigningMode::Delegated] {
             let frame: Value = serde_json::from_str(&with_instance_id(
-                account_signing_mode("alias", requested, AccountSigningMode::Delegated),
+                account_signing_mode("alias", requested, AccountSigningMode::Delegated, false),
                 "current-registration",
             ))
             .unwrap();
@@ -1060,7 +1191,7 @@ mod mode_state_tests {
             assert_eq!(frame["d"]["instanceId"], "current-registration");
             assert_eq!(
                 frame["d"]["data"],
-                json!({"version":1,"requestedMode":requested,"actualMode":"delegated","attached":true,"reason":if requested == AccountSigningMode::Delegated {"requested"} else {"delegated-enabled-elsewhere"}})
+                json!({"version":1,"requestedMode":requested,"actualMode":"delegated","attached":true,"reason":if requested == AccountSigningMode::Delegated {"requested"} else {"delegated-enabled-elsewhere"},"returnsInPlace":false})
             );
         }
     }
@@ -1070,6 +1201,7 @@ mod mode_state_tests {
         for refusal in [
             ModeTransitionRefusal::Busy,
             ModeTransitionRefusal::Unavailable,
+            ModeTransitionRefusal::Changed,
         ] {
             let frame: Value = serde_json::from_str(&init_mode_transition_refused(
                 "candidate",
@@ -1081,7 +1213,10 @@ mod mode_state_tests {
             let fields = &frame["d"]["data"][1];
             assert_eq!(fields["kind"], "admission");
             assert_eq!(fields["reason"], refusal.reason());
-            assert_eq!(fields["transient"], refusal == ModeTransitionRefusal::Busy);
+            assert_eq!(
+                fields["transient"],
+                refusal != ModeTransitionRefusal::Unavailable
+            );
             assert_eq!(fields["attached"], false);
             assert_eq!(fields["initRefused"], true);
             assert_eq!(fields["requestedMode"], "delegated");

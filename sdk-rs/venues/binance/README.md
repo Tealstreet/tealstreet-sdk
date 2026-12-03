@@ -1,23 +1,35 @@
 # Binance portfolio-margin best quotes
 
-PM uses USD-M public market data. Its store ticker's bid and ask come from
-`<symbol>@bookTicker` on the public socket, for every discovered market. These
-subscriptions work without private credentials or an order-book subscription,
-replay after reconnects, and expand when discovery adds markets.
+PM uses USD-M public market data. Its store ticker's bid and ask come from the
+all-market `!bookTicker` stream on the public socket, as on USD-M. Every symbol
+with an open order book also streams `<symbol>@bookTicker`. These subscriptions
+work without private credentials, replay after reconnects, and follow the book's
+subscribe and unsubscribe.
 
 Binance documents the all-market `!bookTicker` stream at a five-second cadence
-and individual symbol book tickers as real time. Using the all-market stream
-can leave ticker quotes behind the independently streamed depth book during a
-price move. See [Binance's public stream documentation](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public).
+and individual symbol book tickers as real time. An open book's ticker therefore
+stays level with its independently streamed depth book during a price move. Both
+streams deliver that symbol, so a quote older than the last applied update id
+(`u`) is ignored. That id is kept per symbol across book unsubscribe and
+resubscribe and resets when the public socket reopens, in case the new
+connection restarts the sequence. A REST seed carries the same id as `lastUpdateId`: a seed older than
+the applied stream quote keeps that quote, and a newer one moves the id with it. See [Binance's public stream documentation](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/public).
+
+PM streamed every market's own book ticker until AGT-175. That came to about 950
+subscriptions and over 10,000 frames a second for each account. Each quiet market
+was then a separate topic, and its silence passed the client's staleness
+thresholds. A measured three-minute window had 90 such topics, so a perfectly
+connected account showed delayed or disconnected. Message statistics now record
+`!bookTicker`, plus one topic for each open book.
 
 REST `ticker/bookTicker` still seeds startup prices. Daily ticker and mark-price
 frames update their own fields without overwriting PM bid/ask. The fixtures in
 `tests/pm_ticker_bidask.rs` model a 0.1% move between all-market samples and
-assert that the ticker and depth book agree on the venue's best prices.
+assert that an open book's ticker and depth book agree on the venue's best prices.
 
-The PM replay adapter in `sdk-rs/harness/binance-protocol.mjs` derives the same
-real-time subscriptions from the TypeScript reference's own market catalogue.
-Every per-symbol topic remains visible to strict replay comparison.
+The PM replay adapter in `sdk-rs/harness/binance-protocol.mjs` pairs each depth
+subscription the TypeScript reference sends with that symbol's `@bookTicker`.
+The replay gate already excludes `!bookTicker` from strict comparison.
 
 # Legacy TypeScript placement policy
 
@@ -35,7 +47,7 @@ write with the engine's shared `stop_entry_legs_refusal` copy (AGT-115).
 | Maximum-quantity splitting | `binancespot.exchange.ts:535`, `binance.exchange.ts:1830`, `binanceinverse.exchange.ts:915`, `binancepm.exchange.ts:902` | TS-partial |
 | Batch chunks | `binance.exchange.ts:1970`, `binanceinverse.exchange.ts:928`, `binancespot.exchange.ts:576`, `binancepm.exchange.ts:1005` | TS-partial |
 | Separate TP/SL children | `binance.exchange.ts:1851`, `binanceinverse.exchange.ts:887`, `binancespot.exchange.ts:550`, `binancepm.exchange.ts:916` | TS-partial |
-| Cancel-replace | `binance.exchange.ts:1597`, `binanceinverse.exchange.ts:794`, `binancespot.exchange.ts:445`, `binancepm.exchange.ts:817` | TS-partial |
+| Cancel-replace | `binance.exchange.ts:1597`, `binanceinverse.exchange.ts:794`, `binancespot.exchange.ts:445`, `binancepm.exchange.ts:817` | TS-partial; USD-M/COIN-M limits now modify, PM/Spot limits check PERCENT_PRICE first (see Limit amends) |
 
 Reference files live under `packages/safe-cex/src/__tests__/reference/binance/`.
 The PM Algo Service migration at `274a20d5e` changes its conditional route while
@@ -107,6 +119,97 @@ also pins an accepted batch followed by a mixed refused/accepted batch, then HTT
 including five Unknown dispatched rows and the final unissued row. The engine's
 canonical unknown-after-refusal message remains unchanged.
 
+## Limit amends
+
+A USD-M or COIN-M LIMIT amend is one native modify, `PUT /fapi/v1/order` or
+`PUT /dapi/v1/order` (symbol, orderId, side, the order's whole quantity and
+price). This deliberately departs from the TypeScript reference's cancel-replace
+(TEAL-30). Binance documents that a modify failing PRICE_FILTER, PERCENT_FILTER or
+LOT_SIZE "will be rejected and the order will stay as it is". A cancel-replace
+there loses the order whenever the venue refuses the replacement, as AsterDEX
+did in Sentry TEALSTREET-NEXT-ENF.
+
+- A refusal reports `Your <symbol> order was not changed: <venue text>`
+  (Rejected), and nothing else is sent. The modify-count limit (-5026 USD-M,
+  -4198 COIN-M; "less than 10000" per order) says so plainly, and so does an
+  order Binance no longer has (-2011/-2013). Neither falls back to cancel-replace.
+  -2011, -2013 and -4000 (INVALID_ORDER_STATUS) also refresh open orders, since
+  the row may have filled or been cancelled. USD-M -5043 (a modification already
+  pending) says another change is still pending and asks the user to check first.
+  A reduce-only refusal (-2022) carries the engine's one reduce-only reason.
+  Every other modify code in Binance's futures error tables is a refusal that
+  keeps the order: -5024/-4199 (symbol not trading), -5025/-4196 (LIMIT only),
+  -5028/-4188 (outside the matching engine's recvWindow), -5029 (modified
+  notional), -5047 (reduceOnly inconsistent with the order), and the filter codes.
+  -1000, -1006 and -1007 stay Unknown. Codes come from the documentation; no live
+  capture was taken.
+- SAME_ORDER (-5027 USD-M, -4197 COIN-M) completes the amend: the order already
+  has that price and size.
+- A 200 whose row names this order is applied to it. NEW, PARTIALLY_FILLED and
+  FILLED moved it; CANCELED, EXPIRED, EXPIRED_IN_MATCH and REJECTED report that
+  it ended instead of moving and mark the row. Anything else, a row for another
+  order or symbol, a 408/5xx, a 429 or no answer stays Unknown and is never resent.
+- Binance cancels the order instead of modifying it in two cases. A size at or
+  below the filled amount is refused locally before any request. A post-only
+  (GTX) order whose new price would execute immediately cannot be checked
+  locally; its -5022 answer reports the order cancelled and refreshes open orders.
+- A reduce-only USD-M limit sends `reduceOnly=true`, so Binance skips the notional
+  minimum as it does at placement. COIN-M documents no such parameter, and hedge
+  mode refuses it (Binance marks hedge-mode closes reduce-only), so neither sends
+  it. No local notional or lot check is added: Binance validates the modify and
+  keeps the order.
+- An `AMENDMENT` push moves the row's price and size, including on a partly filled
+  order, so a lost modify answer still leaves the row right.
+
+PM keeps cancel-replace for limits, although Binance publishes `PUT /papi/v1/um/order`.
+Spot and Options have no modify. Every stop, take-profit and trailing stop is an algo
+order, which the modify endpoint does not accept.
+
+### Price band before a cancel-replace
+
+A PM or Spot LIMIT amend checks the replacement's price against the symbol's
+PERCENT_PRICE band before the cancel. A replacement that would break it is refused
+NotSent with `Your <symbol> order was not changed: Binance accepts a <side> limit at
+most|least <limit> right now (<source> <reference> × <multiplier>), so its replacement
+at <price> would be refused after the cancel`. `<source>` is the mark price, the
+reference price, the N-minute average price or the last price, and `<limit>` is the
+furthest tick inside the band, computed exactly in decimal. Nothing is cancelled (Spot
+sends only its unsigned reference read), and the order keeps resting. The legacy
+TypeScript reference has no such check; it cancels and lets the replacement fail.
+
+- **PM (USD-M filter):** `PERCENT_PRICE`. A buy may be at most mark × `multiplierUp`, a
+  sell at least mark × `multiplierDown`. The other side is open, as Binance documents.
+  The reference is the store's mark price, which is also Binance's reference.
+- **Spot:** `PERCENT_PRICE_BY_SIDE` (every symbol carries it): a buy must fall within
+  `bidMultiplierDown`..`bidMultiplierUp`, a sell within `askMultiplierDown`..`askMultiplierUp`.
+  A plain `PERCENT_PRICE` bounds both sides, and is used only when BY_SIDE is absent.
+  Binance measures against its own reference price, or, when that is null, the average
+  over the filter's `avgPriceMins` (the last price when it is 0). The store holds none of
+  these, so the amend first sends an unsigned `GET /api/v3/referencePrice`, and the
+  cancel waits for the answer. A null reference or a 400 `-2043` (no reference ever set)
+  then reads `/api/v3/avgPrice`, whose `mins` must equal `avgPriceMins`, or
+  `/api/v3/ticker/price` for a window of 0. Spot refuses signed parameters on these
+  endpoints (`-1101`). An unreadable answer, a foreign symbol, a non-positive price, a
+  mismatched window or an unknown `avgPriceMins` refuses the amend NotSent: a blind
+  cancel is what this check exists to prevent. The reference can still move between
+  the read and the replacement. The replacement carries the price the band approved
+  and the reference that approved it. If a tick-size refresh in between re-rounds it
+  past an edge, it takes the furthest tick inside the band instead (PM likewise). When
+  the new tick leaves no price inside the band, the readback refuses before the cancel;
+  after the cancel, the amend fails as cancelled-not-replaced rather than send one.
+- Bands are parsed with the exchangeInfo rows and applied only when that catalogue
+  publishes, so a failed refresh leaves the previous band with the previous market.
+- **No check:** an amend proceeds unchanged when the symbol has no band, or when a PM
+  mark price is unknown (Spot refuses instead, as above). The check also never applies
+  to Options (its exchangeInfo publishes no PERCENT_PRICE), to stops, take-profits or
+  trailing stops (a stop's trigger sits outside the band by design), or to USD-M/COIN-M
+  (the native modify keeps the order when it is refused).
+- PM uses the store's mark as it stands. After a market-socket outage a stale mark can
+  refuse an amend Binance would accept (the order keeps resting), or pass one it refuses
+  (as before this check).
+- The size-only amend is checked too: its replacement carries the resting price, which
+  a moved reference can have left outside the band.
+
 ## Bounded fill and order history
 
 Bounded userTrades and allOrders reads treat limit as a physical page size.
@@ -123,3 +226,38 @@ are preserved, and additional reads occur only when a physical page saturates.
 All pages retain that request's original read root and deadline. The fold
 reconstructs intervals after native draining and refuses an incomplete source.
 Other venues retain their existing fill-read windows.
+
+## Lost-row cancels
+
+`CancelOrdersWithSymbols` plans from the store's row or kept lost copy
+(`Store::lost_order`). For an id with neither (AGT-394), it plans a limit stand-in
+on the named symbol, but only for a command carrying `own_orders`: the chaser or a
+TWAP naming an order it placed, so the symbol is proven. Any other caller's rowless
+id is refused NotSent (TEAL-23): -2011 on a wrong symbol would read as cancelled
+while the order rests on its real one. The wire never sets `own_orders`.
+
+The stand-in cancels on the order endpoint by our client id on Spot and PM, or by
+Binance's numeric order id (a positive integer) on USD-M, COIN-M and Options. An
+unknown market, or an id in the wrong form, is refused NotSent. `placement_acks`
+holds only `CancelOrders` and `AmendOrder`, so a stand-in for an acknowledged
+placement whose row has not arrived goes at once, planned as the row would plan it.
+
+A validated cancel ack proves the stand-in cancelled. A -2011 answer means no such
+order is open, filled or cancelled. It is answered as it is for a listed row, and no
+store row is invented. On USD-M and COIN-M the stand-in carries the numeric id, so
+-2011 records the same native evidence as for a listed row (`note_unknown_cancels`:
+the id counts as gone until later snapshots keep listing it); Spot and PM record
+none. The chaser then reads the venue's fills.
+
+## PM algo cancel read-back
+
+PM answers `DELETE /papi/v1/um/algo/order` with `{"complete":true}` and applies the
+cancel about 1.1 s later (seen live, TEAL-187), so the cancel is proven only by a
+targeted `um/algo/algoOrder` read showing `CANCELED` with no triggered child. A
+read that still shows our order `NEW`, or answers `-2013` (seen live in the same
+window, before `CANCELED`), is read again every 500 ms, up to eight more times
+(about 4 s), before the cancel ends Unknown ("could not be confirmed"). `-2013`
+alone is never success. Only the read repeats: the cancel is never resent. Any
+other read error, a foreign or triggered proof, or a target the store shows
+filled or rebound ends Unknown at once. Each read still needs 20 s left in the
+command's bound.

@@ -8,6 +8,7 @@ mod public_trades;
 mod reads;
 pub mod sign;
 mod trading;
+mod unknown_outcome;
 mod wire;
 
 use safe_cex_engine::Level;
@@ -522,6 +523,13 @@ impl Cryptocom {
 }
 
 impl Venue for Cryptocom {
+    fn display_name(&self) -> Option<&str> {
+        Some("Crypto.com")
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_outcome::project)
+    }
+
     fn http_pacing(&self) -> &[safe_cex_engine::request_context::Pacing] {
         &[public_trades::PACING]
     }
@@ -1197,6 +1205,15 @@ impl Venue for Cryptocom {
         if self.account.timer == Some(timer) {
             self.account.timer = None;
             self.reconcile(cx);
+            return;
+        }
+        if self.account.amend_census == Some(timer) || self.account.amend_confirm == Some(timer) {
+            if self.account.amend_census == Some(timer) {
+                self.account.amend_census = None;
+            } else {
+                self.account.amend_confirm = None;
+            }
+            self.amend_census_due(cx);
             return;
         }
         for channel in 0..2 {

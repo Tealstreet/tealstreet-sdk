@@ -5,6 +5,7 @@ use safe_cex_engine::{
     Action, Command, Engine, Event, HttpRequest, Notice, Query, Response, TimerId,
 };
 mod support;
+use safe_cex_engine::log::code;
 use safe_cex_venue_asterdex::{AsterDex, sign::Version};
 use serde_json::{Value, json};
 use support::Options;
@@ -15,6 +16,9 @@ struct Harness {
     requests: Vec<HttpRequest>,
     timers: Vec<(TimerId, f64)>,
     done: Vec<(u32, Result<String, String>)>,
+    events: Vec<(&'static str, String)>,
+    /// Command-scoped HISTORY_INCOMPLETE events as (command, reason).
+    incomplete: Vec<(f64, String)>,
 }
 
 impl Harness {
@@ -42,6 +46,8 @@ impl Harness {
             requests: Vec::new(),
             timers: Vec::new(),
             done: Vec::new(),
+            events: Vec::new(),
+            incomplete: Vec::new(),
         }
     }
     fn collect(&mut self) {
@@ -55,6 +61,18 @@ impl Harness {
                 }
                 Action::Notice(Notice::CommandFailed { command, error }) => {
                     self.done.push((command, Err(error.legacy_text())))
+                }
+                Action::Notice(Notice::Event(event)) => {
+                    if event.code == code::HISTORY_INCOMPLETE
+                        && let [
+                            ("command", safe_cex_engine::Value::Num(command)),
+                            ("reason", safe_cex_engine::Value::Str(reason)),
+                            ..,
+                        ] = event.fields.as_slice()
+                    {
+                        self.incomplete.push((*command, reason.to_string()));
+                    }
+                    self.events.push((event.code, event.message))
                 }
                 _ => {}
             }
@@ -847,4 +865,376 @@ fn open_ended_fills_with_no_limit_walk_up_to_now_instead_of_one_page() {
     );
     let first = h.take("/userTrades");
     assert!(field(&first, "endTime").is_some(), "{}", first.url);
+}
+
+fn order_row(id: u64, time: u64) -> Value {
+    json!({"orderId":id,"symbol":"PORTALUSDT","status":"CANCELED","clientOrderId":"web_x","price":"0.03428","avgPrice":"0","origQty":"253","executedQty":"0","cumQuote":"0","timeInForce":"GTC","type":"LIMIT","reduceOnly":false,"closePosition":false,"side":"BUY","positionSide":"BOTH","stopPrice":"0","workingType":"CONTRACT_PRICE","priceProtect":false,"origType":"LIMIT","time":time,"updateTime":time + 50})
+}
+
+#[test]
+fn a_full_account_wide_order_window_is_incomplete_never_malformed() {
+    let mut h = Harness::v3();
+    let from = 1_699_000_000_000.0;
+    h.query(
+        1,
+        Query::OrderHistory {
+            symbol: None,
+            from_ms: Some(from),
+            to_ms: Some(from + 7.0 * 86_400_000.0),
+            limit: None,
+        },
+    );
+    let request = h.take("/allOrders");
+    assert_eq!(field(&request, "limit"), Some("1000"));
+    let rows: Vec<Value> = (0..1000)
+        .map(|i| order_row(465_900_000 + i, 1_699_000_000_000 + i * 600))
+        .collect();
+    let body = Value::from(rows).to_string();
+    h.event(Event::HttpStart {
+        request: request.id,
+        status: 200,
+        headers: "",
+    });
+    for chunk in body.as_bytes().chunks(16 * 1024) {
+        h.event(Event::HttpChunk {
+            request: request.id,
+            data: chunk,
+        });
+    }
+    h.event(Event::HttpEnd {
+        request: request.id,
+    });
+    let rows = h.result(1).expect("a full page is a partial success");
+    assert_eq!(rows.as_array().unwrap().len(), 1000);
+    assert_eq!(h.incomplete, [(1.0, "pageFull".to_owned())]);
+}
+
+fn order_history() -> Query {
+    Query::OrderHistory {
+        symbol: Some("PORTALUSDT".into()),
+        from_ms: None,
+        to_ms: None,
+        limit: None,
+    }
+}
+
+fn refusal(query: Query, endpoint: &str, rows: Vec<Value>) -> String {
+    let mut h = Harness::new();
+    h.query(1, query);
+    let request = h.take(endpoint);
+    h.reply(request, 200, &Value::from(rows).to_string());
+    h.result(1).expect_err("a refused row fails the read")
+}
+
+// TEALSTREET-NEXT-EMD: one LIQUIDATION row refused the whole allOrders page,
+// so that account's order history stopped being collected.
+#[test]
+fn a_liquidation_row_reads_as_a_filled_limit_and_keeps_its_page() {
+    let good = order_row(1, 1_699_000_000_000);
+    let liquidation = edited(order_row(2, 1_699_000_001_000), |r| {
+        r.insert("type".into(), json!("LIQUIDATION"));
+        r.insert("origType".into(), json!("LIQUIDATION"));
+        r.insert("status".into(), json!("FILLED"));
+        r.insert(
+            "clientOrderId".into(),
+            json!("autoclose-1596107620040000020"),
+        );
+        r.insert("side".into(), json!("SELL"));
+        r.insert("timeInForce".into(), json!("IOC"));
+        r.insert("avgPrice".into(), json!("0.03400"));
+        r.insert("executedQty".into(), json!("253"));
+    });
+    let typed_only = edited(order_row(3, 1_699_000_002_000), |r| {
+        r.insert("type".into(), json!("LIQUIDATION"));
+        r.remove("origType");
+    });
+    let mut h = Harness::new();
+    h.query(1, order_history());
+    let request = h.take("/allOrders");
+    h.reply(
+        request,
+        200,
+        &json!([good, liquidation, typed_only]).to_string(),
+    );
+    let rows = h.result(1).expect("a liquidation row is a known order");
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1]["id"], "2");
+    assert_eq!(rows[1]["type"], "limit");
+    assert_eq!(rows[1]["status"], "closed");
+    assert_eq!(rows[1]["side"], "sell");
+    assert_eq!(rows[1]["filled"], 253.0);
+    assert_eq!(rows[0]["type"], "limit");
+    assert!(!h.events.iter().any(|(code, _)| *code == code::ROW_SKIPPED));
+}
+
+fn unknown_type_row(id: u64) -> Value {
+    edited(order_row(id, 1_699_000_000_000 + id * 1000), |r| {
+        r.insert("type".into(), json!("AUTO_CLOSE"));
+        r.insert("origType".into(), json!("AUTO_CLOSE"));
+    })
+}
+
+fn codes(h: &Harness, wanted: &str) -> Vec<String> {
+    h.events
+        .iter()
+        .filter(|(code, _)| *code == wanted)
+        .map(|(_, message)| message.clone())
+        .collect()
+}
+
+#[test]
+fn an_order_type_newer_than_the_parser_is_skipped_and_the_read_is_incomplete() {
+    let good = order_row(1, 1_699_000_000_000);
+    let unknown = unknown_type_row;
+    let mut h = Harness::new();
+    h.query(1, order_history());
+    let request = h.take("/allOrders");
+    h.reply(
+        request,
+        200,
+        &json!([good, unknown(2), unknown(3)]).to_string(),
+    );
+    let rows = h
+        .result(1)
+        .expect("an unknown type does not refuse the page");
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert_eq!(rows[0]["id"], "1");
+    assert_eq!(
+        codes(&h, code::ROW_SKIPPED),
+        ["Aster skipped 2 order history rows of unknown type AUTO_CLOSE"]
+    );
+    assert_eq!(h.incomplete, [(1.0, "coverageGap".to_owned())]);
+    let incomplete = codes(&h, code::HISTORY_INCOMPLETE);
+    assert!(
+        incomplete[0].contains("skipped 2 order history rows of unknown type AUTO_CLOSE"),
+        "{incomplete:?}"
+    );
+}
+
+#[test]
+fn a_page_of_only_skipped_rows_is_an_incomplete_empty_read() {
+    let mut h = Harness::new();
+    h.query(1, order_history());
+    let request = h.take("/allOrders");
+    h.reply(request, 200, &json!([unknown_type_row(2)]).to_string());
+    assert_eq!(h.result(1).unwrap(), json!([]));
+    assert_eq!(h.incomplete, [(1.0, "coverageGap".to_owned())]);
+}
+
+#[test]
+fn a_read_that_fails_after_a_skipped_row_reports_no_skip() {
+    let mut h = Harness::new();
+    h.query(1, order_history());
+    let request = h.take("/allOrders");
+    let malformed = edited(order_row(3, 1_699_000_003_000), |r| {
+        r.insert("executedQty".into(), json!("1e"));
+    });
+    h.reply(
+        request,
+        200,
+        &json!([unknown_type_row(2), malformed]).to_string(),
+    );
+    assert_eq!(
+        h.result(1).unwrap_err(),
+        "Malformed Aster order history response: executedQty is not a decimal"
+    );
+    assert!(codes(&h, code::ROW_SKIPPED).is_empty());
+    assert!(h.incomplete.is_empty());
+
+    let mut h = Harness::new();
+    h.query(1, order_history());
+    let request = h.take("/allOrders");
+    h.event(Event::HttpStart {
+        request: request.id,
+        status: 200,
+        headers: "",
+    });
+    let partial = format!("[{},", unknown_type_row(2));
+    h.event(Event::HttpChunk {
+        request: request.id,
+        data: partial.as_bytes(),
+    });
+    h.event(Event::HttpFailed {
+        request: request.id,
+        error: "connection reset",
+    });
+    // The retry resets the page, so the skip streamed before the failure is gone.
+    let index = h
+        .timers
+        .iter()
+        .position(|(_, at)| *at - h.now >= 750.0 && *at - h.now <= 1000.0)
+        .expect("a transport failure schedules a retry");
+    let (timer, at) = h.timers.remove(index);
+    h.now = at;
+    h.event(Event::TimerFired { timer });
+    let request = h.take("/allOrders");
+    h.reply(
+        request,
+        200,
+        &json!([order_row(1, 1_699_000_000_000)]).to_string(),
+    );
+    assert_eq!(h.result(1).unwrap().as_array().unwrap().len(), 1);
+    assert!(codes(&h, code::ROW_SKIPPED).is_empty());
+    assert!(h.incomplete.is_empty());
+}
+
+#[test]
+fn a_full_window_with_a_skipped_row_reports_the_coverage_gap() {
+    let mut h = Harness::v3();
+    let from = 1_699_000_000_000.0;
+    h.query(
+        1,
+        Query::OrderHistory {
+            symbol: None,
+            from_ms: Some(from),
+            to_ms: Some(from + 7.0 * 86_400_000.0),
+            limit: None,
+        },
+    );
+    let request = h.take("/allOrders");
+    let mut rows: Vec<Value> = (0..999)
+        .map(|i| order_row(465_900_000 + i, 1_699_000_000_000 + i * 600))
+        .collect();
+    rows.push(edited(order_row(1, 1_699_000_000_000), |r| {
+        r.insert("type".into(), json!("AUTO_CLOSE"));
+        r.insert("origType".into(), json!("AUTO_CLOSE"));
+    }));
+    h.reply(request, 200, &Value::from(rows).to_string());
+    let rows = h.result(1).expect("a full page is a partial success");
+    assert_eq!(rows.as_array().unwrap().len(), 999);
+    // One reason per read: the definite gap outranks "more rows may exist".
+    assert_eq!(h.incomplete, [(1.0, "coverageGap".to_owned())]);
+}
+
+fn edited(mut row: Value, edit: impl FnOnce(&mut serde_json::Map<String, Value>)) -> Value {
+    edit(row.as_object_mut().unwrap());
+    row
+}
+
+// TEALSTREET-NEXT-EDM: one bare "Malformed" for every axis and cause left the
+// refused row unidentifiable. The refusal names its axis and a closed cause.
+#[test]
+fn a_refused_history_row_names_its_axis_and_closed_cause_without_row_values() {
+    let good = order_row(1, 1_699_000_000_000);
+    let cases = [
+        (
+            edited(good.clone(), |r| {
+                r.insert("status".into(), json!("NEW_ADL"));
+            }),
+            "Malformed Aster order history response: unknown status NEW_ADL",
+        ),
+        (
+            edited(good.clone(), |r| {
+                r.insert("reduceOnly".into(), Value::Null);
+            }),
+            "Malformed Aster order history response: reduceOnly is null",
+        ),
+        (
+            edited(good.clone(), |r| {
+                r.remove("origQty");
+            }),
+            "Malformed Aster order history response: origQty is missing",
+        ),
+        (
+            edited(good.clone(), |r| {
+                r.insert("executedQty".into(), json!("1e"));
+            }),
+            "Malformed Aster order history response: executedQty is not a decimal",
+        ),
+        (
+            edited(good.clone(), |r| {
+                r.insert("status".into(), json!("user secret 0xabc"));
+            }),
+            "Malformed Aster order history response: unknown status (not a venue code)",
+        ),
+        (
+            json!("row"),
+            "Malformed Aster order history response: a row is not an object",
+        ),
+    ];
+    for (row, expected) in cases {
+        let error = refusal(order_history(), "/allOrders", vec![good.clone(), row]);
+        assert_eq!(error, expected);
+    }
+    let error = refusal(
+        fills(),
+        "/userTrades",
+        vec![edited(fill(1, 1000, "0", "1", "BTCUSDT", "BOTH"), |r| {
+            r.insert("qty".into(), json!(1));
+        })],
+    );
+    assert_eq!(
+        error,
+        "Malformed Aster fills history response: qty is a number"
+    );
+    let error = refusal(
+        income(None, None, None),
+        "/income",
+        vec![edited(ledger("1", 1000), |r| {
+            r.insert("symbol".into(), Value::Null);
+        })],
+    );
+    assert_eq!(
+        error,
+        "Malformed Aster income history response: symbol is null"
+    );
+}
+
+#[test]
+fn a_bounded_fills_row_outside_its_window_names_that_cause() {
+    let mut h = Harness::new();
+    h.query(1, bounded_fills(1000.0, 2000.0, 500));
+    let request = h.take("/userTrades");
+    let body = Value::from(vec![fill(1, 2001, "0", "1", "BTCUSDT", "BOTH")]).to_string();
+    h.reply(request, 200, &body);
+    assert_eq!(
+        h.result(1).unwrap_err(),
+        "Malformed Aster fills history response: a row is outside the requested window"
+    );
+}
+
+// Live V3 answers (2026-11-29, read-only team key): a window over seven days is
+// refused with -4165 and an empty window is `[]`. Neither is a malformed row.
+#[test]
+fn ingestion_windows_map_venue_refusals_and_empty_answers_without_malformed() {
+    let from = 1_699_000_000_000.0;
+    let windows = || {
+        [
+            (
+                Query::OrderHistory {
+                    symbol: None,
+                    from_ms: Some(from),
+                    to_ms: Some(from + 86_400_000.0),
+                    limit: None,
+                },
+                "/allOrders",
+            ),
+            (bounded_fills(from, from + 86_400_000.0, 500), "/userTrades"),
+            (
+                income(Some(from), Some(from + 86_400_000.0), None),
+                "/income",
+            ),
+        ]
+    };
+    for (query, endpoint) in windows() {
+        let mut h = Harness::v3();
+        h.query(1, query);
+        let request = h.take(endpoint);
+        let refusal = r#"{"code":-4165,"msg":"Maximum time interval is 7 days."}"#;
+        h.reply(request, 400, refusal);
+        let error = h.result(1).unwrap_err();
+        assert!(
+            error.contains("Maximum time interval"),
+            "{endpoint}: {error}"
+        );
+        assert!(!error.contains("Malformed"), "{endpoint}: {error}");
+    }
+    for (query, endpoint) in windows() {
+        let mut h = Harness::v3();
+        h.query(1, query);
+        let request = h.take(endpoint);
+        h.reply(request, 200, "[]");
+        assert_eq!(h.result(1).unwrap(), json!([]), "{endpoint}");
+    }
 }

@@ -4,9 +4,11 @@ import { bingxWriteShapeFromError } from './bingx-write-shape.mjs';
 export { bingxWriteShapeOf, bingxWriteShapeFromError } from './bingx-write-shape.mjs';
 import { historyDecodeOf } from './history-decode.mjs';
 export { historyDecodeOf } from './history-decode.mjs';
-import { ManagedHttp, prepareFetch } from './managed-http.mjs';
+import { commandTimeoutEvidenceOf } from './command-timeout-evidence.mjs';
+export { commandTimeoutEvidenceOf, commandTimeoutEvidenceFromError } from './command-timeout-evidence.mjs';
+import { ENGINE_CANCEL_REASON, ManagedHttp, prepareFetch } from './managed-http.mjs';
 import { transportFailureMessage } from './request-failure.mjs';
-export { HttpPreparationError } from './managed-http.mjs';
+export { ENGINE_CANCEL_REASON, HttpPreparationError } from './managed-http.mjs';
 
 function signingNonce(value) {
   if (typeof value !== 'string' || value.length < 1 || value.length > 20
@@ -286,6 +288,8 @@ function writePlanErrorOf(value, active, depth) {
 }
 
 const APPLIED_EFFECTS = new Set(['cancel', 'amend', 'tradingStop', 'settings', 'deferredChild', 'positionTrigger']);
+// `write_plan::LegRole` (AGT-214): display data, so an unrecognised role drops only itself.
+const LEG_ROLES = new Set(['entry', 'takeProfit', 'stopLoss', 'other']);
 
 function parseWritePlanElements(value, active, depth) {
   if (!Array.isArray(value) || active.has(value) || depth > 32) return undefined;
@@ -297,6 +301,7 @@ function parseWritePlanElements(value, active, depth) {
         || (row.clientOrderId !== undefined && typeof row.clientOrderId !== 'string')) return undefined;
       const element = { index: row.index };
       if (row.clientOrderId !== undefined) element.clientOrderId = row.clientOrderId;
+      if (LEG_ROLES.has(row.role)) element.role = row.role;
       if (row.status === 'placed') {
         if (!Array.isArray(row.orderIds) || !row.orderIds.length
           || !Array.from(row.orderIds).every((id) => typeof id === 'string' && id.length > 0)) return undefined;
@@ -358,13 +363,34 @@ export class ExchangeError extends Error {
   }
 }
 
+/** The engine's request-deadline text: bare on wasm, with its diagnostic suffix natively. */
+const isRequestTimeout = (message) => typeof message === 'string' && /^Request timed out(?: \(|$)/.test(message);
+/** `transportFailureMessage`'s closed text: the request never got a venue answer. */
+// Only causes where the request never got an answer. A response that failed to decode, a
+// tunnel-reported error, an unclassified throw, or a cancelled/disposed request stays an error.
+const isUnansweredTransportFailure = (message) =>
+  typeof message === 'string' && /^HTTP transport request failed \(cause: (?:disconnect|direct-fetch|timeout)\)$/.test(message);
+/** A soft-shape read's transient failure kind, if it was one: the request was never answered. */
+const transientReadKind = (message) =>
+  isRequestTimeout(message) ? 'timeout' : isUnansweredTransportFailure(message) ? 'network' : undefined;
+/** Fetch/refresh ops only read; any other op (orders, cancels, settings, algos) keeps its failure unclassified. */
+const isReadCommand = (op) => typeof op === 'string' && /^(?:fetch|refresh)[A-Z]/.test(op) && !writeCommandOf(op);
+/** An unclassified read failure that was never answered gets the worker path's kind (EQV/EQZ); a typed kind stands. */
+const classifyUnansweredRead = (error, op) => {
+  const kind = error.kind === undefined && isReadCommand(op) ? transientReadKind(error.message) : undefined;
+  if (kind) error.kind = kind;
+};
+
 export class CommandTimeoutError extends Error {
-  constructor(timeoutMs, command) {
+  constructor(timeoutMs, command, evidence) {
     super(`This action timed out after ${timeoutMs} ms`);
     this.name = 'CommandTimeoutError';
     this.code = 'COMMAND_TIMEOUT';
     this.timeoutMs = timeoutMs;
     interruptedCommand(this, command, true);
+    // Diagnostic only: the outcome above stays as interruptedCommand set it.
+    const timeoutEvidence = commandTimeoutEvidenceOf(evidence);
+    if (timeoutEvidence) this.timeoutEvidence = timeoutEvidence;
   }
 }
 
@@ -415,6 +441,15 @@ export class EngineDeadError extends Error {
     }
   }
 }
+
+// Rust-returned errors are thrown by the glue after the borrow is released. Any
+// other throw unwound through wasm frames with the `&mut self` borrow still held,
+// so every later entry would fail wasm-bindgen's guard; retire the engine instead.
+const BORROW_GUARD = /^(recursive use of an object detected|attempted to take ownership of Rust value while it was borrowed|null pointer passed to rust)/;
+const engineUnusable = (error) => !(error instanceof Error)
+  || (typeof WebAssembly !== 'undefined' && error instanceof WebAssembly.RuntimeError)
+  || error instanceof RangeError || error.name === 'InternalError'
+  || BORROW_GUARD.test(error.message);
 
 export class EngineHost {
   constructor(engine, transport, handlers = {}, options = {}) {
@@ -584,9 +619,7 @@ export class EngineHost {
       return result;
     } catch (error) {
       // Do not inspect Rust state after a trap: its mutable borrow may be held.
-      const fatal = (typeof WebAssembly !== 'undefined' && error instanceof WebAssembly.RuntimeError)
-        || error instanceof RangeError;
-      if (!fatal) throw error;
+      if (!engineUnusable(error)) throw error;
       this.failEngine(error);
     }
   }
@@ -636,7 +669,9 @@ export class EngineHost {
     if (reply !== undefined && assertCurrent) this.commandAdmissions.set(reply, assertCurrent);
     const promise = reply === undefined
       ? Promise.resolve()
-      : new Promise((resolve, reject) => this.commands.set(reply, { resolve, reject, identity, onEvent, onStage }));
+      : new Promise((resolve, reject) => this.commands.set(reply, { resolve, reject, identity, onEvent, onStage,
+        // Timed commands only: they already carry stage attribution (TEALSTREET-NEXT-ES4).
+        ...(onStage ? { evidence: { stage: 'accepted', ownedSent: false, unattributedSend: false, socketSend: false } } : {}) }));
     try {
       const startedAt = this.transport.now();
       // Reply commands carry the caller's effective wait; the engine bounds
@@ -656,7 +691,7 @@ export class EngineHost {
           const notify = () => {
             if (this.deferHttpNotification(notify)) return;
             const current = this.commands.get(reply);
-            if (current) this.settleCommand(reply, new CommandTimeoutError(timeoutMs, current.identity), true);
+            if (current) this.settleCommand(reply, new CommandTimeoutError(timeoutMs, current.identity, current.evidence), true);
           };
           const timer = clock.setTimeout(notify, Math.max(0, timeoutMs - (this.transport.now() - startedAt)));
           pending.clearDeadline = () => clock.clearTimeout(timer);
@@ -690,6 +725,35 @@ export class EngineHost {
     const onStage = command === undefined ? undefined : this.commands.get(command)?.onStage;
     if (!onStage) return;
     try { onStage(name); } catch { /* Timing is diagnostic only. */ }
+  }
+
+  /** Whether any pending command keeps timeout evidence (it is timed). */
+  timeoutEvidencePending() {
+    for (const pending of this.commands.values()) if (pending.evidence) return true;
+    return false;
+  }
+
+  /**
+   * Records a physical send on every pending timed command's timeout evidence:
+   * `owner` (the command that owns the request, if any) owns an HTTP send; one
+   * no command owns is unattributed. Socket sends carry no owner at all.
+   */
+  noteSend(kind, owner) {
+    for (const [id, pending] of this.commands) {
+      const evidence = pending.evidence;
+      if (!evidence) continue;
+      if (kind === 'socket') evidence.socketSend = true;
+      else if (id === owner) {
+        evidence.ownedSent = true;
+        if (evidence.stage === 'accepted') evidence.stage = 'sent';
+      } else if (owner === undefined) evidence.unattributedSend = true;
+    }
+  }
+
+  /** A response arrived for a request `owner` owns. */
+  noteResponse(owner) {
+    const evidence = owner === undefined ? undefined : this.commands.get(owner)?.evidence;
+    if (evidence) evidence.stage = 'response';
   }
 
   /** Records that the running timed command owns `key` (a sign, request or preparation). */
@@ -1142,7 +1206,7 @@ export class EngineHost {
       settled = true;
       clearTimer();
       if (code) {
-        try { controller.abort(); } catch { /* Provider listeners cannot strand completion. */ }
+        try { controller.abort(ENGINE_CANCEL_REASON()); } catch { /* Provider listeners cannot strand completion. */ }
       }
       complete(result, code);
       if (!executing) workJoined();
@@ -1566,8 +1630,14 @@ export class EngineHost {
         break;
       }
       case 'wsSend':
-        try { this.sockets.get(action.socket)?.send(action.text); }
-        catch { this.socketFailed(action.socket, 'WebSocket transport send failed'); }
+        try {
+          const socket = this.sockets.get(action.socket);
+          if (socket) {
+            // Before the send: a send that throws may still have written (conservative).
+            this.noteSend('socket');
+            socket.send(action.text);
+          }
+        } catch { this.socketFailed(action.socket, 'WebSocket transport send failed'); }
         break;
       case 'wsClose':
         this.clearSocketFailure(action.socket);
@@ -1580,6 +1650,8 @@ export class EngineHost {
         break;
       case 'http': {
         this.stage(this.ownStage(`http:${action.request}`), 'sent');
+        // The engine names no owner for a legacy request, and the running command is not one.
+        this.noteSend('http');
         void this.request(action);
         break;
       }
@@ -1690,6 +1762,7 @@ export class EngineHost {
         }
         if (action.error !== undefined && action.detail && typeof action.detail.message === 'string') {
           const error = new ExchangeError(action.detail.message, action.detail);
+          classifyUnansweredRead(error, pending.identity.op);
           commandReceiptSnapshot(error, pending.identity);
           this.settleCommand(action.command, error, true);
         }
@@ -1706,6 +1779,7 @@ export class EngineHost {
               error.failedOrderIndex = details.failedOrderIndex;
             }
           } catch { /* Plain venue errors carry only their message. */ }
+          classifyUnansweredRead(error, pending.identity.op);
           commandReceiptSnapshot(error, pending.identity);
           this.settleCommand(action.command, error, true);
         }
@@ -1719,6 +1793,12 @@ export class EngineHost {
             if (typeof pending.incomplete === 'string') Object.defineProperty(result, 'incompleteReason', { value: pending.incomplete, writable: true, configurable: true });
             if (pending.historyFailure) Object.defineProperty(result, 'historyFailure', { value: pending.historyFailure, writable: true, configurable: true });
           }
+          // A soft-shape read (OKX candles) answers [] after its request failed; say so, and whether it was transient.
+          if (pending.firstCommandError !== undefined && Array.isArray(result)) {
+            const kind = transientReadKind(pending.firstCommandError);
+            const commandError = { message: pending.firstCommandError, ...(kind ? { kind } : {}) };
+            Object.defineProperty(result, 'commandError', { value: commandError, writable: true, configurable: true });
+          }
           this.settleCommand(action.command, result);
         }
         // Settlement wins before any consumer runs: a broken toast/log handler
@@ -1726,7 +1806,8 @@ export class EngineHost {
         let callbackFailure;
         try { this.commandProgress(action.command, [], true, false); }
         catch (error) { callbackFailure = error; }
-        if (action.error === undefined && pending.firstCommandError !== undefined) {
+        // A timeout or transport failure was already logged as a warning; it is transient, not an error to report (E95, ECC).
+        if (action.error === undefined && pending.firstCommandError !== undefined && !transientReadKind(pending.firstCommandError)) {
           try { this.commandDiagnostic('error', pending.firstCommandError); }
           catch (error) { callbackFailure ??= error; }
         }

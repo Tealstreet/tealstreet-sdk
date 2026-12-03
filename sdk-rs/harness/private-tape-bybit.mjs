@@ -19,10 +19,11 @@ const PUBLIC = 'wss://stream.bybit.com/v5/public/linear';
 const ok = (result, extra = {}) => ({ retCode: 0, retMsg: 'OK', result, retExtInfo: {}, time: 1760880000000, ...extra });
 
 const records = [];
-const http = (method, path, query, body, requestBody) =>
+const http = (method, path, query, body, requestBody, metadata = {}) =>
   records.push({
     t: 0,
     type: 'http',
+    ...metadata,
     method,
     url: `${REST}${path}${query ? `?${query}` : ''}`,
     ...(requestBody ? { requestBody: JSON.stringify(requestBody) } : {}),
@@ -123,6 +124,32 @@ const stream = (topic, data) => ({ id: `${topic}-1`, topic, creationTime: 176088
 // "Position": the long as the stream reports it.
 ws(PRIVATE, stream('position', [{ ...btc, entryPrice: '95000', avgPrice: undefined, seq: 8327597863 }]));
 
+// User commands. Responses are keyed by the canonical request, body included,
+// so a request whose parameters differ between implementations goes unserved.
+const placed = '1666800494330512128';
+command({ op: 'placeOrders', orders: [{ symbol: 'BTCUSDT', type: 'limit', side: 'buy', amount: 0.0021, price: 90500.04 }] });
+http('POST', '/v5/order/create-batch', '', ok({ list: [{ category: 'linear', symbol: 'BTCUSDT', orderId: placed, orderLinkId: '', createAt: '1760880003000' }] }, { retExtInfo: { list: [{ code: 0, msg: 'OK' }] } }), {
+  category: 'linear',
+  request: [{ symbol: 'BTCUSDT', side: 'Buy', orderType: 'Limit', qty: '0.002', price: '90500', reduceOnly: false, timeInForce: 'GTC', closeOnTrigger: false, positionIdx: 0 }],
+});
+const placedRow = order({ orderId: placed, symbol: 'BTCUSDT', price: '90500.00', qty: '0.002', side: 'Buy', leavesQty: '0.002' });
+ws(PRIVATE, stream('order', [{ ...placedRow, orderStatus: 'New' }]));
+command({ op: 'amendOrder', id: placed, price: 90600 });
+http('POST', '/v5/order/amend', '', ok({ orderId: placed, orderLinkId: '' }), { category: 'linear', symbol: 'BTCUSDT', orderId: placed, price: '90600' });
+ws(PRIVATE, stream('order', [{ ...placedRow, price: '90600.00', orderStatus: 'New' }]));
+// The ack moves no row: Rust reads the order list 250 ms and 2 s after it (TEAL-226).
+// A census replaces the list, so it answers with the open set at this stage, and both
+// reads land before the cancel and before any terminal row the stream adds. TS never
+// reads it again.
+http('GET', '/v5/order/realtime', 'category=linear&settleCoin=USDT&limit=50&cursor=',
+  page([resting, stop, { ...placedRow, price: '90600.00', orderStatus: 'New' }]), undefined, { afterCommand: 2 });
+clock += 2400;
+command({ op: 'cancelOrders', ids: [placed] });
+http('POST', '/v5/order/cancel-batch', '', ok({ list: [{ category: 'linear', symbol: 'BTCUSDT', orderId: placed, orderLinkId: '' }] }, { retExtInfo: { list: [{ code: 0, msg: 'OK' }] } }), {
+  category: 'linear', request: [{ symbol: 'BTCUSDT', orderId: placed }],
+});
+ws(PRIVATE, stream('order', [{ ...placedRow, price: '90600.00', orderStatus: 'Cancelled', leavesQty: '0', rejectReason: 'EC_PerCancelRequest' }]));
+
 // "Order" and "Execution": a buy filled in two executions.
 const fill = order({ orderId: '5cf98598-39a7-459e-97bf-76ca765ee020', orderLinkId: 'web', symbol: 'ETHUSDT', price: '3000.00', qty: '1.00', side: 'Buy', avgPrice: '0' });
 const execution = (qty, price, leaves) => stream('execution', [{
@@ -142,24 +169,6 @@ const maker = order({ orderId: 'maker-0001', orderLinkId: 'maker', symbol: 'ETHU
 ws(PRIVATE, stream('order', [{ ...maker, orderStatus: 'New', leavesQty: '0.50' }]));
 ws(PRIVATE, stream('order', [{ ...maker, orderStatus: 'Cancelled', leavesQty: '0', rejectReason: 'EC_PostOnlyWillTakeLiquidity' }]));
 
-// User commands. Responses are keyed by the canonical request, body included,
-// so a request whose parameters differ between implementations goes unserved.
-const placed = '1666800494330512128';
-command({ op: 'placeOrders', orders: [{ symbol: 'BTCUSDT', type: 'limit', side: 'buy', amount: 0.0021, price: 90500.04 }] });
-http('POST', '/v5/order/create-batch', '', ok({ list: [{ category: 'linear', symbol: 'BTCUSDT', orderId: placed, orderLinkId: '', createAt: '1760880003000' }] }, { retExtInfo: { list: [{ code: 0, msg: 'OK' }] } }), {
-  category: 'linear',
-  request: [{ symbol: 'BTCUSDT', side: 'Buy', orderType: 'Limit', qty: '0.002', price: '90500', reduceOnly: false, timeInForce: 'GTC', closeOnTrigger: false, positionIdx: 0 }],
-});
-const placedRow = order({ orderId: placed, symbol: 'BTCUSDT', price: '90500.00', qty: '0.002', side: 'Buy', leavesQty: '0.002' });
-ws(PRIVATE, stream('order', [{ ...placedRow, orderStatus: 'New' }]));
-command({ op: 'amendOrder', id: placed, price: 90600 });
-http('POST', '/v5/order/amend', '', ok({ orderId: placed, orderLinkId: '' }), { category: 'linear', symbol: 'BTCUSDT', orderId: placed, price: '90600' });
-ws(PRIVATE, stream('order', [{ ...placedRow, price: '90600.00', orderStatus: 'New' }]));
-command({ op: 'cancelOrders', ids: [placed] });
-http('POST', '/v5/order/cancel-batch', '', ok({ list: [{ category: 'linear', symbol: 'BTCUSDT', orderId: placed, orderLinkId: '' }] }, { retExtInfo: { list: [{ code: 0, msg: 'OK' }] } }), {
-  category: 'linear', request: [{ symbol: 'BTCUSDT', orderId: placed }],
-});
-ws(PRIVATE, stream('order', [{ ...placedRow, price: '90600.00', orderStatus: 'Cancelled', leavesQty: '0', rejectReason: 'EC_PerCancelRequest' }]));
 command({ op: 'cancelSymbolOrders', symbol: 'ETHUSDT' });
 http('POST', '/v5/order/cancel-all', '', ok({ list: [{ orderId: resting.orderId, orderLinkId: resting.orderLinkId }, { orderId: stop.orderId, orderLinkId: '' }], success: '1' }), {
   category: 'linear', symbol: 'ETHUSDT',
@@ -204,7 +213,7 @@ mkdirSync(dirname(values.out), { recursive: true });
 // The focused gate keeps the real private startup and history command while
 // the ordinary lifecycle corpus remains byte-for-byte unchanged.
 const output = values['history-only'] ? records.filter((record) => {
-  if (record.type === 'http') return record.method === 'GET';
+  if (record.type === 'http') return record.method === 'GET' && record.afterCommand === undefined;
   if (record.type === 'command') return record.op === 'fetchOrderHistory';
   return record.url === PUBLIC || JSON.parse(record.text).op === 'auth';
 }) : records;

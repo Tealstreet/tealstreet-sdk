@@ -122,6 +122,9 @@ export const DEFAULT_ERROR_PATTERNS: ErrorPattern[] = [
       'ip not allowed',
       'ip restriction',
       'unmatched ip',
+      // Binance -4109 INACTIVE_ACCOUNT and Bybit: the venue account itself is not
+      // activated. Terminal until the user acts; retrying only repeats the refusal.
+      'this account is inactive',
       /permission.*denied/i,
       /insufficient.*permission/i,
     ],
@@ -190,6 +193,21 @@ export const DEFAULT_ERROR_PATTERNS: ErrorPattern[] = [
       /timestamp.*(?:ahead|behind|recv[ _-]?window|server time|outside)/i,
       /(?:ahead|behind|recv[ _-]?window|server time|outside).*timestamp/i,
       /clock.*(?:sync|skew|drift|ahead|behind)/i,
+    ],
+  },
+  // The engine's reduce-only and post-only refusals (`REDUCE_ONLY_REFUSED`, `POST_ONLY_REFUSED`) and
+  // BloFin's notice for a reduce-only order it cancelled moments after accepting it: the trader's
+  // own setting, so a yellow nudge.
+  // A cancelled order whose replacement was refused (`stop_gone_text`, `order_gone_text`) can end in
+  // the same refusal, but there a stop is gone, so any message naming a replacement stays an error.
+  // The post-only reason counts only as the suffix: mid-message, unconfirmed-change guidance follows it.
+  {
+    category: 'order_warning',
+    severity: 'warning',
+    patterns: [
+      /^(?![\s\S]*\breplacement\b)[\s\S]*the reduce-only order would not reduce a position/i,
+      'reduce-only orders are cancelled when there is no position to reduce',
+      /^(?![\s\S]*\breplacement\b)[\s\S]*the post-only order would have taken liquidity$/i,
     ],
   },
 ];

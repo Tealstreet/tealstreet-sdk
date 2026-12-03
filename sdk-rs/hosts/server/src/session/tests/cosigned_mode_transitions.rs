@@ -75,7 +75,7 @@ async fn cosigned_join_proves_its_own_key_and_attaches_to_delegated_resident() {
     let frames: Vec<Value> = std::iter::from_fn(|| sent.try_recv().ok()).map(|text| serde_json::from_str(&text).unwrap()).collect();
     let mode = frames.iter().find(|frame| frame["d"]["op"] == "account-signing-mode").expect("confirmed actual mode");
     assert_eq!(mode["d"]["instanceId"], "attach");
-    assert_eq!(mode["d"]["data"], json!({"version":1,"requestedMode":"cosigned","actualMode":"delegated","attached":true,"reason":"delegated-enabled-elsewhere"}));
+    assert_eq!(mode["d"]["data"], json!({"version":1,"requestedMode":"cosigned","actualMode":"delegated","attached":true,"reason":"delegated-enabled-elsewhere","returnsInPlace":false}));
     assert!(f.private_reads.load(Ordering::SeqCst) > 0);
     assert_eq!(f.private_writes.load(Ordering::SeqCst), 0);
     session.close();
@@ -302,3 +302,70 @@ async fn assert_post_upgrade_typed_write(
 
 #[path = "cosigned_repeated_init.rs"]
 mod repeated_init;
+
+// Review on #3844 (round 2): the in-place upgrade's bar check and lift had no test that
+// reached a successful upgrade; removing either one now fails here.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_released_cosigned_resident_upgrades_in_place_only_for_its_claim() {
+    let f = fixture_with_auth(true).await;
+    let mut device = Device::default();
+    let mut original = Resident::start(&f, &mut device).await;
+    async fn prove(
+        joining: &mut Session,
+        request: InitPayload,
+        original: &mut Resident,
+        device: &mut Device,
+    ) -> JoinCompletion {
+        let mut done = joining.take_verified();
+        joining.init(request).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    completion = done.recv() => break completion.unwrap(),
+                    Some(text) = original._sent.recv() => {
+                        let frame: Value = serde_json::from_str(&text).unwrap();
+                        if frame["t"] == "sign-req" { device.answer(original.session.as_mut().unwrap(), frame, Answer::Correct).await; }
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    // A release lands while a quiet DELEGATED join is proving: the upgrade refuses it.
+    let (mut quiet, mut quiet_sent) = candidate(&f, "alice");
+    let request = payload(&mut quiet, Some("quiet"));
+    let completion = prove(&mut quiet, request.clone(), &mut original, &mut device).await;
+    f.registry.bar_for_test("alice", &request);
+    while quiet_sent.try_recv().is_ok() {}
+    quiet.verification_completed(completion).await.unwrap();
+    let replies: Vec<Value> = std::iter::from_fn(|| quiet_sent.try_recv().ok())
+        .map(|text| serde_json::from_str(&text).unwrap())
+        .collect();
+    assert!(
+        replies
+            .iter()
+            .any(|frame| frame["d"]["data"][1]["reason"] == "mode_released"),
+        "{replies:?}"
+    );
+    assert!(original.account.delegated().is_none());
+    assert!(f.registry.delegated_barred("alice", &request));
+    quiet.close();
+
+    // The explicit Delegated choice upgrades the same account and lifts the bar.
+    let (mut claim, _claim_sent) = candidate(&f, "alice");
+    let mut request = payload(&mut claim, Some("claim"));
+    request.claim_delegated = Some(true);
+    let completion = prove(&mut claim, request.clone(), &mut original, &mut device).await;
+    claim.verification_completed(completion).await.unwrap();
+    assert!(Arc::ptr_eq(
+        &claim.joined["acct"].account,
+        &original.account
+    ));
+    assert!(original.account.delegated().is_some());
+    request.claim_delegated = None;
+    assert!(!f.registry.delegated_barred("alice", &request));
+    claim.close();
+}

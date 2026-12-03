@@ -3,7 +3,11 @@
 // that wait out their whole deadline instead of recovering after a reconnect.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { createAxiosHttpOverWebsocketAdapter, TradeTunnelTimeoutError } from './axiosHttpOverWebsocketAdapter';
+import {
+  createAxiosHttpOverWebsocketAdapter,
+  FROZEN_EXPIRY_MS,
+  TradeTunnelTimeoutError,
+} from './axiosHttpOverWebsocketAdapter';
 import { configureHOW } from './config';
 import { HOWWebSocket } from './HOWWebSocket';
 import { EngineHost } from '@tealstreet/safe-cex-wasm/host';
@@ -529,6 +533,57 @@ describe('HOWWebSocket reconnect recovery (real socket stack, fake tunnel)', () 
     expect(FakeTunnelSocket.instances.flatMap((socket) => socket.sent).filter((f) => f.type === 'rpc.http')).toEqual(
       [],
     );
+  });
+
+  // TEALSTREET-NEXT-E48: a tab frozen for 7.9 h expired its 30 s readiness wait on waking.
+  // The elapsed time is real, but the relay never had a chance to answer, so it says so.
+  it('a readiness wait that expired while the page was frozen carries how late it ran', async () => {
+    FakeTunnelSocket.defaultMode = { neverOpen: true };
+    const onTime = track(adapter(instrumentsInfo(90_000)));
+    await advance(30_500);
+    expect(onTime.error()).toMatchObject({ name: 'TradeTunnelReadinessError' });
+    expect(onTime.error().frozenMs).toBeUndefined();
+
+    const frozen = track(adapter(instrumentsInfo(90_000)));
+    await advance(100);
+    vi.setSystemTime(Date.now() + 8 * 3_600_000);
+    await advance(30_000);
+    expect(frozen.error()).toMatchObject({ name: 'TradeTunnelReadinessError' });
+    expect(frozen.error().frozenMs).toBeGreaterThanOrEqual(8 * 3_600_000 - 30_000);
+    expect(String(frozen.error().message)).toContain('was not ready within 30 s');
+  });
+
+  // Review of #3922: intensive hidden-tab throttling fires timers about a minute late, and a real
+  // relay expiry in a long-hidden tab must still raise its notice rather than read as frozen.
+  it('a readiness wait that expired about a minute late in a throttled tab is not frozen', async () => {
+    FakeTunnelSocket.defaultMode = { neverOpen: true };
+    const throttled = track(adapter(instrumentsInfo(200_000)));
+    await advance(100);
+    vi.setSystemTime(Date.now() + 60_000);
+    await advance(30_000);
+    expect(throttled.error()).toMatchObject({
+      name: 'TradeTunnelReadinessError',
+      readiness: { stage: 'connect', socketPhase: 'connecting', tunnelOutage: false },
+    });
+    expect(throttled.error().readiness.socketPhaseSeconds).toBeGreaterThanOrEqual(60);
+    expect(throttled.error().frozenMs).toBeUndefined();
+  });
+
+  // TEAL-64 / TEALSTREET-NEXT-E46: a hidden tab frozen mid-dial expired its readiness wait about
+  // 89 s late, under the lateness threshold, but its one dial had been connecting for 119 s.
+  it('a readiness wait whose dial stayed connecting through a freeze is frozen', async () => {
+    FakeTunnelSocket.defaultMode = { neverOpen: true };
+    const frozen = track(adapter(instrumentsInfo(200_000)));
+    await advance(100);
+    vi.setSystemTime(Date.now() + 119_000);
+    await advance(30_000);
+    expect(frozen.error()).toMatchObject({
+      name: 'TradeTunnelReadinessError',
+      readiness: { stage: 'connect', socketPhase: 'connecting', tunnelOutage: false },
+    });
+    expect(frozen.error().elapsedMs - 30_000).toBeLessThan(FROZEN_EXPIRY_MS);
+    expect(frozen.error().frozenMs).toBe(frozen.error().readiness.socketPhaseSeconds * 1000);
+    expect(frozen.error().frozenMs).toBeGreaterThanOrEqual(119_000);
   });
 
   it('a readiness failure names what it was waiting for and the socket loop state', async () => {

@@ -8,6 +8,7 @@ mod identity;
 mod private_read;
 mod sign;
 mod trading;
+mod unknown_outcome;
 mod wire;
 use safe_cex_engine::Level;
 use safe_cex_engine::backoff::Backoff;
@@ -754,9 +755,16 @@ impl MexcFutures {
                 self.protective_failed(cx, *request, VenueError::new(error))
             }
             Pending::Trade(request) => {
-                let error = VenueError::new(error).kind(ErrorKind::Network);
+                let band = if let trading::Call::BandRead { symbol, .. } = &request.call {
+                    Some(trading::band_unreadable(symbol))
+                } else {
+                    None
+                };
+                let error =
+                    VenueError::new(band.as_deref().unwrap_or(error)).kind(ErrorKind::Network);
                 // The amend read precedes the replacement, which was never sent.
-                let before_write = matches!(request.call, trading::Call::AmendRead { .. })
+                let before_write = band.is_some()
+                    || matches!(request.call, trading::Call::AmendRead { .. })
                     || if let trading::Call::ProtectiveRead { after_cancel, .. } = &request.call {
                         !*after_cancel
                     } else {
@@ -780,6 +788,20 @@ impl MexcFutures {
 }
 
 impl Venue for MexcFutures {
+    fn display_name(&self) -> Option<&str> {
+        Some("MEXC")
+    }
+    // MEXC orders count contracts (`vol`); the market's step and minimum are scaled to base.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum::scaled_to_contracts(market)
+    }
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_outcome::telemetry)
+    }
     fn repair_subscription(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -994,10 +1016,12 @@ impl Venue for MexcFutures {
             } => match serde_json::from_str::<Contract<'_>>(item) {
                 Ok(raw) => {
                     let unit = raw.vol_unit;
+                    let band = (raw.bid_limit_price_rate, raw.ask_limit_price_rate);
                     let symbol = compact(&raw.symbol);
                     match Self::market(raw) {
                         Ok(Some(m)) => {
                             self.volume_units.insert(m.symbol.clone(), unit);
+                            self.trading.price_limits.insert(m.symbol.clone(), band);
                             rows.push(m);
                         }
                         Ok(None) => {}

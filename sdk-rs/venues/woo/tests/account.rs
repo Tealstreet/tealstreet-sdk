@@ -1882,6 +1882,24 @@ fn fractional_socket_open_uses_integer_auth_stamp_and_matching_signature() {
     );
 }
 
+/// TEAL-192: WOO answers `"timestamp":1700000000000.0` with `errorMsg: "timestamp
+/// invalid"` (live, 2026-12-02); the wire must carry a JSON integer. Comparing parsed
+/// `Value`s, as the test above does, can't tell the two apart.
+#[test]
+fn private_auth_sends_the_timestamp_as_a_json_integer() {
+    let (mut e, socket, _, _, _) = start_with_retry_at(MARKETS, 1_699_999_999_970.0);
+    e.drain_actions().for_each(drop);
+    e.handle(1700000000000.875, Event::WsOpened { socket });
+    let auth = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::WsSend { text, .. } if text.contains("timestamp") => Some(text),
+            _ => None,
+        })
+        .expect("auth frame");
+    assert!(auth.contains(r#""timestamp":1700000000000}"#), "{auth}");
+}
+
 #[test]
 fn skipped_summary_repeats_on_text_change_and_rearms_on_clean_positions() {
     let (mut e, _, mut reads, mut timer) = start();
@@ -2265,4 +2283,55 @@ fn a_read_in_flight_when_the_private_stream_goes_live_is_read_again_after_it_set
     take(&mut again, "/v3/positions");
     take(&mut again, "/v1/orders?");
     take(&mut again, "/v3/algo/orders?");
+}
+
+/// TEAL-182 review: a row that carried `client_order_id` (null for a plain order)
+/// is known plain, so its cancel needs no read-back; one that omitted it does.
+#[test]
+fn a_cancel_reads_back_only_an_entry_never_seen_with_its_client_id() {
+    for (row, probed) in [
+        (
+            ORDER.replace(r#""client_order_id":123"#, r#""client_order_id":null"#),
+            false,
+        ),
+        (ORDER.replace(r#","client_order_id":123"#, ""), true),
+    ] {
+        let (mut e, socket, mut reads, _) = established_stream();
+        load(&mut e, &mut reads);
+        let row = row
+            .replace("9007199254740993", "9007199254740995")
+            .replace(r#""executed":0.005"#, r#""executed":0"#);
+        ws(
+            &mut e,
+            socket,
+            70.0,
+            &format!(r#"{{"topic":"executionreport","data":{row}}}"#),
+        );
+        e.drain_actions().for_each(drop);
+        e.handle(
+            80.0,
+            Event::Command(Command::CancelOrders {
+                command: 7,
+                ids: vec!["9007199254740995".into()],
+            }),
+        );
+        let cancel = released_requests(&mut e, 80.0)
+            .into_iter()
+            .find(|r| r.url.contains("/v1/order") && !r.url.contains("/v1/order/"))
+            .expect("entry cancel");
+        response(
+            &mut e,
+            &cancel,
+            90.0,
+            r#"{"success":true,"status":"CANCEL_SENT"}"#,
+        );
+        let after = released_requests(&mut e, 90.0);
+        assert_eq!(
+            after
+                .iter()
+                .any(|r| r.url.contains("/v1/order/9007199254740995")),
+            probed,
+            "{row}"
+        );
+    }
 }

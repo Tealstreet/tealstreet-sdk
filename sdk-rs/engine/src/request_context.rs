@@ -1501,6 +1501,8 @@ struct WriteAttempt {
     record_sequence: u64,
     reports: RejectionReports,
     id_overflow: bool,
+    /// The complete HTTP reply status the engine delivered for this attempt.
+    status: Option<u16>,
 }
 
 struct WriteLeg {
@@ -1666,6 +1668,7 @@ impl CommandWrites {
             id_overflow: false,
             resend_granted: false,
             pending_identity: false,
+            status: None,
         });
         Ok(())
     }
@@ -1691,6 +1694,7 @@ impl CommandWrites {
             id_overflow: false,
             resend_granted: false,
             pending_identity: false,
+            status: None,
         });
         Ok(())
     }
@@ -2041,6 +2045,30 @@ impl CommandWrites {
         self.result_with_reports(id, result, reports)
     }
 
+    /// Retain an attempt's complete reply status for telemetry only; a reply
+    /// exists only for a released attempt.
+    pub(crate) fn note_status(&mut self, id: RequestId, status: u16) {
+        if let Some(attempt) = self.attempts.iter_mut().find(|attempt| attempt.id == id) {
+            attempt.status = Some(status);
+        }
+    }
+
+    /// The answered released write whose same-leg resend was never released:
+    /// the venue saw a terminal before that resend, and only this journal
+    /// makes the outcome Unknown. Telemetry only; grants nothing.
+    pub(crate) fn unreleased_resend_source(&self) -> Option<(RequestId, u16)> {
+        self.attempts
+            .iter()
+            .enumerate()
+            .find_map(|(index, attempt)| {
+                let status = attempt.status?;
+                self.attempts[index + 1..]
+                    .iter()
+                    .any(|later| later.leg == attempt.leg && !later.released)
+                    .then_some((attempt.id, status))
+            })
+    }
+
     /// Record an unproven released response using the same retained-evidence
     /// quota. No native callback runs until the attempt has passed admission.
     pub(crate) fn unproven_result(
@@ -2340,6 +2368,7 @@ impl CommandWrites {
             return Err(Error::State);
         }
         let elements = fallback.elements.take();
+        let fallback_cause = fallback.cause_code;
         // Identity-only fallbacks declare no logical counts. They must neither
         // invent an empty partial result nor erase selected native counts.
         let plan_counts = elements
@@ -2489,6 +2518,16 @@ impl CommandWrites {
             // existing partial contract; do not invent execution uncertainty.
             None
         };
+        // An already-gone target is an expected refusal only when nothing else happened.
+        if error.cause_code.is_none() && fallback_cause == Some(crate::error::ErrorCause::OrderGone)
+        {
+            error.cause_code = fallback_cause;
+        }
+        if error.cause_code == Some(crate::error::ErrorCause::OrderGone)
+            && error.outcome != Some(Outcome::Rejected)
+        {
+            error.cause_code = None;
+        }
         // Earlier refusal text/evidence must not erase a later cooldown. Any
         // unresolved rate limit still constrains reconciliation; keep the
         // longest terminal pause, including the default for a missing header.

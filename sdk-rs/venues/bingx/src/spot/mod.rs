@@ -649,8 +649,8 @@ impl BingxSpot {
         let params = Params::new()
             .opt_str("symbol", native_symbol.as_deref())
             .opt_str("orderId", order_id.as_deref())
-            .opt_num("startTime", from_ms)
-            .opt_num("endTime", to_ms)
+            .opt_time("startTime", from_ms)
+            .opt_time("endTime", to_ms)
             .num("limit", cap as f64);
         let Ok(leg) = root.leg(
             cx,
@@ -708,6 +708,21 @@ impl BingxSpot {
     }
 }
 impl Venue for BingxSpot {
+    fn display_name(&self) -> Option<&str> {
+        Some("BingX")
+    }
+    // Spot `minQty` is `minNotional / price` at catalogue time, not a lot minimum:
+    // only the step is checked, and the notional minimum stays with BingX.
+    fn order_minimum(
+        &self,
+        market: &safe_cex_engine::model::Market,
+        _kind: safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        safe_cex_engine::order_minimum::OrderMinimum {
+            amount: 0.0,
+            ..safe_cex_engine::order_minimum::OrderMinimum::of_market(market)
+        }
+    }
     type Pending = Pending;
     fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
         Some(|facts| {
@@ -1130,8 +1145,8 @@ impl Venue for BingxSpot {
                     .str("interval", i)
                     .num("timeZone", 0.)
                     .num("limit", limit.unwrap_or(500).clamp(1, 1440) as f64)
-                    .opt_num("startTime", from_ms)
-                    .opt_num("endTime", to_ms);
+                    .opt_time("startTime", from_ms)
+                    .opt_time("endTime", to_ms);
                 self.public_read(cx, CANDLES, p, ReadKind::Candles, Scope::Command(command));
             }
             Command::FetchOrderBook {

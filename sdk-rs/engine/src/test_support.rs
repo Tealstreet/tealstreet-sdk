@@ -693,12 +693,26 @@ pub mod error_corpus {
             assert_eq!(fixture.expect.path, Pinned::Write);
         }
 
-        fn corpus(name: &str) -> std::path::PathBuf {
+        /// Removes its directory on drop, so a `should_panic` case cleans up too.
+        struct Corpus(std::path::PathBuf);
+        impl std::ops::Deref for Corpus {
+            type Target = Path;
+            fn deref(&self) -> &Path {
+                &self.0
+            }
+        }
+        impl Drop for Corpus {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn corpus(name: &str) -> Corpus {
             let dir =
                 std::env::temp_dir().join(format!("error-corpus-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
-            dir
+            Corpus(dir)
         }
 
         #[test]
@@ -710,7 +724,7 @@ pub mod error_corpus {
             std::fs::write(dir.join("README.md"), "notes").unwrap();
             let names: Vec<_> = load(&dir).into_iter().map(|(name, _)| name).collect();
             assert_eq!(names, ["a-first", "b-second"]);
-            std::fs::remove_dir_all(&dir).unwrap();
+            std::fs::remove_dir_all(&*dir).unwrap();
         }
 
         #[test]
@@ -855,4 +869,63 @@ pub mod error_corpus {
             assert!(parse(&query).unwrap_err().contains("signature"));
         }
     }
+}
+
+/// Signs through `inner` until `refuse` is set, then refuses every signature:
+/// a first write releases, and a later resend is refused before release.
+pub struct RefusingSigner {
+    pub inner: std::sync::Arc<dyn crate::signing::Signer>,
+    pub refuse: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl RefusingSigner {
+    fn refusing(&self) -> bool {
+        self.refuse.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl crate::signing::Signer for RefusingSigner {
+    // A refusal is always ready; otherwise the inner signer's dispatch mode holds.
+    fn immediate(&self) -> bool {
+        self.inner.immediate()
+    }
+    fn sign(&self, request: crate::signing::SignRequest) -> crate::signing::SignFuture {
+        if self.refusing() {
+            Box::pin(std::future::ready(Err(crate::signing::SignError::Refused)))
+        } else {
+            self.inner.sign(request)
+        }
+    }
+    fn sign_ready(
+        &self,
+        request: &crate::signing::SignRequest,
+    ) -> Option<Result<crate::signing::SignResult, crate::signing::SignError>> {
+        if self.refusing() {
+            Some(Err(crate::signing::SignError::Refused))
+        } else {
+            self.inner.sign_ready(request)
+        }
+    }
+    fn can_sign(
+        &self,
+        key: &crate::signing::KeyRef,
+        algorithm: crate::signing::Algorithm,
+    ) -> crate::signing::Capability {
+        self.inner.can_sign(key, algorithm)
+    }
+}
+
+/// Every `order.outcome_unknown` event among `actions`, whoever authored it.
+pub fn outcome_unknown_events(actions: &[Action]) -> Vec<&crate::LogEvent> {
+    actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Notice(crate::Notice::Event(event))
+                if event.code == "order.outcome_unknown" =>
+            {
+                Some(event)
+            }
+            _ => None,
+        })
+        .collect()
 }

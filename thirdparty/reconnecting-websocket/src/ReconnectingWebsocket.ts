@@ -70,7 +70,8 @@ const DEFAULT = {
   reconnectionDelayGrowFactor: 1.3,
   connectionTimeout: 4000,
   maxRetries: Infinity,
-  maxEnqueuedMessages: Infinity,
+  // Bounded: a socket that cannot open for hours must not grow without limit.
+  maxEnqueuedMessages: 1000,
   startClosed: false,
   debug: false,
 };
@@ -317,19 +318,23 @@ export class ReconnectingWebSocket {
   }
 
   /**
-   * Enqueue specified data to be transmitted to the server over the WebSocket connection
+   * Enqueue specified data to be transmitted to the server over the WebSocket connection.
+   * Returns false when the data was dropped because `maxEnqueuedMessages` is reached.
    */
-  public send(data: Message) {
+  public send(data: Message): boolean {
     if (this._ws && this._ws.readyState === this.OPEN) {
       this._debug('send');
       this._ws.send(data);
-    } else {
-      const { maxEnqueuedMessages = DEFAULT.maxEnqueuedMessages } = this._options;
-      if (this._messageQueue.length < maxEnqueuedMessages) {
-        this._debug('enqueue');
-        this._messageQueue.push(data);
-      }
+      return true;
     }
+    const { maxEnqueuedMessages = DEFAULT.maxEnqueuedMessages } = this._options;
+    if (this._messageQueue.length < maxEnqueuedMessages) {
+      this._debug('enqueue');
+      this._messageQueue.push(data);
+      return true;
+    }
+    this._debug('drop: enqueue limit reached');
+    return false;
   }
 
   /**

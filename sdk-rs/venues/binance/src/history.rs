@@ -332,7 +332,6 @@ fn found(order: Order, info: Option<&RawValue>) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 const UNKNOWN: &str = r#"{"found":false,"definitive":false}"#;
-const ABSENT: &str = r#"{"found":false,"definitive":true}"#;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -715,10 +714,12 @@ impl BinanceFutures {
         response: Response<'_>,
     ) -> Result<String, String> {
         if let Ok(error) = serde_json::from_str::<crate::wire::ErrorBody<'_>>(response.body) {
+            // "Order does not exist" is never absence: Binance documents no bound on when an
+            // accepted order (503 "execution status UNKNOWN") becomes visible to this read.
             if error.code == -2013
                 && ((200..300).contains(&response.status) || response.status == 400)
             {
-                return Ok(ABSENT.into());
+                return Ok(UNKNOWN.into());
             }
             if error.code != 0 {
                 return Err(format!("Binance {}: {}", error.code, error.msg));
@@ -747,11 +748,12 @@ impl BinanceFutures {
         };
         let amount = parse(&row.orig_qty)?;
         let filled = parse(&row.executed_qty)?;
-        // Refused, or expired with nothing done (a post-only reject): the order was not placed.
+        // A refused or unfilled expired row is no evidence of placement, nor proof against it:
+        // client IDs are unique only among open orders, so it may be another send's (TEAL-43).
         if row.status == "REJECTED"
             || (matches!(row.status.as_ref(), "EXPIRED" | "EXPIRED_IN_MATCH") && filled == 0.0)
         {
-            return Ok(ABSENT.into());
+            return Ok(UNKNOWN.into());
         }
         if row.order_id == 0
             || !matches!(row.side.as_ref(), "BUY" | "SELL")

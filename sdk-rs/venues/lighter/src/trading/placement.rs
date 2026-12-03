@@ -166,13 +166,17 @@ struct TxReply {
     message: String,
 }
 
+/// Refused through the engine's one reduce-only reason, not the words below.
+const REDUCE_ONLY_STATUS: &str = "canceled-reduce-only";
+/// Keeps its words below, which then end with the engine's post-only reason.
+const POST_ONLY_STATUS: &str = "canceled-post-only";
 /// Native order statuses that refuse an order before it ever rests or fills.
 /// Plain `canceled`, expiry and OCO/child/liquidation cancels follow acceptance.
 fn refusal_text(status: &str) -> Option<&'static str> {
     Some(match status {
         "canceled-margin-not-allowed" => "not enough margin",
-        "canceled-post-only" => "the post-only order would have crossed the book",
-        "canceled-reduce-only" => "the reduce-only order would not reduce the position",
+        POST_ONLY_STATUS => "the post-only order would have crossed the book",
+        REDUCE_ONLY_STATUS => safe_cex_engine::error::REDUCE_ONLY_REFUSED,
         "canceled-position-not-allowed" => "the position is not allowed",
         "canceled-too-much-slippage" => "too much slippage",
         "canceled-not-enough-liquidity" => "not enough liquidity",
@@ -568,11 +572,21 @@ impl Lighter {
             }
         } else if refused.len() == ids.len() {
             let (_, native) = &refused[0];
-            let reason = reason_text(native).unwrap_or(native);
-            let error = VenueError::new(format!("Lighter did not place the order: {reason}"))
-                .kind(ErrorKind::Rejected)
-                .outcome(Outcome::Rejected)
-                .venue_message(native.clone());
+            let error = if native == REDUCE_ONLY_STATUS {
+                VenueError::reduce_only_refused(native.clone())
+            } else if native == POST_ONLY_STATUS {
+                let reason = reason_text(native).unwrap_or(native);
+                VenueError::post_only_refused(
+                    format!("Lighter did not place the order: {reason}"),
+                    native.clone(),
+                )
+            } else {
+                let reason = reason_text(native).unwrap_or(native);
+                VenueError::new(format!("Lighter did not place the order: {reason}"))
+                    .kind(ErrorKind::Rejected)
+                    .outcome(Outcome::Rejected)
+                    .venue_message(native.clone())
+            };
             match receipt.map(|r| cx.reject_pending_placement(r, error.clone())) {
                 Some(Ok(())) => Err(error),
                 _ => Err(uncertain("Invalid Lighter placement evidence")),

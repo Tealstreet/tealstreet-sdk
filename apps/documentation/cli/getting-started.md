@@ -35,7 +35,8 @@ More options, including direct downloads: [Install](./install.md).
 tealstreet login
 ```
 
-Your browser opens; sign in with your Tealstreet account and the CLI prints
+Your browser opens; sign in with your Tealstreet account, then click
+**Sign in the CLI** on that page. The CLI prints
 `Successfully logged in as <email>`. Sign-in covers identity, update checks and
 proxy routing. Your API secret stays on this machine and requests are signed
 here; an account set to use Tealstreet's proxy (below) sends the signed request,

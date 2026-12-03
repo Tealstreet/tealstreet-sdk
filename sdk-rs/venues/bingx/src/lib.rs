@@ -46,6 +46,7 @@ pub enum Pending {
     Account(account::Request),
     Trade(trading::Request),
     ProtectiveReference(Box<trading::ReferenceRead>),
+    PriceBand(Box<trading::BandRead>),
     History(history::Request),
     Markets {
         rows: Vec<Market>,
@@ -542,6 +543,12 @@ impl Bingx {
                     row.fair_price,
                     cx.now,
                 );
+                self.trading.observe_reference(
+                    symbol,
+                    StopTriggerType::IndexPrice,
+                    row.index_price,
+                    cx.now,
+                );
                 if row.trade_price > 0.0 {
                     self.trading.observe_reference(
                         symbol,
@@ -685,6 +692,10 @@ impl Bingx {
                 return;
             }
             Pending::ProtectiveReference(read) => {
+                read.reject(cx, error);
+                return;
+            }
+            Pending::PriceBand(read) => {
                 read.reject(cx, error);
                 return;
             }
@@ -902,6 +913,9 @@ pub(crate) fn success(response: Response<'_>) -> Result<(), String> {
 }
 
 impl Venue for Bingx {
+    fn display_name(&self) -> Option<&str> {
+        Some("BingX")
+    }
     /// Its native trigger kind decides, and it refuses a trigger that fires before canceling.
     fn judges_protective_amend(
         &self,
@@ -1086,6 +1100,7 @@ impl Venue for Bingx {
             Pending::Account(request) => self.account.on_item(cx, request, item),
             Pending::Trade(_) => {}
             Pending::ProtectiveReference(read) => read.item(cx, item),
+            Pending::PriceBand(_) => {}
             Pending::History(request) => self.history.on_item(cx, request, item),
             Pending::Markets { rows, skipped } => {
                 if rows.len() == rows.capacity() {
@@ -1235,6 +1250,12 @@ impl Venue for Bingx {
         }
         if sign::timestamp::refused(response.body) {
             self.resync_clock(cx);
+        }
+        // tradingRules carries a timestamp, so its refusal recalibrates the clock too.
+        if let Pending::PriceBand(read) = pending {
+            self.trading
+                .band_response(cx, self.credentials.as_ref(), *read, response);
+            return;
         }
         if let Pending::Metadata(leg) = pending {
             match &self.credentials {
@@ -1800,8 +1821,8 @@ impl Venue for Bingx {
                 let params = Params::new()
                     .str("symbol", &market.id)
                     .str("interval", interval.as_str())
-                    .num("startTime", start)
-                    .num("endTime", end);
+                    .time("startTime", start)
+                    .time("endTime", end);
                 let pending = Pending::Candles {
                     command,
                     rows: Vec::new(),

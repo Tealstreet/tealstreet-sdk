@@ -1,5 +1,7 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 mod support;
+#[path = "trading/unknown_hook.rs"]
+mod unknown_hook;
 use safe_cex_crypto::signer::{
     LocalExtra, LocalExtras, LocalIdentity, LocalSetup, LocalSigner, Secret,
 };
@@ -1304,6 +1306,168 @@ fn p0_write_unlisted_native_code_is_explicitly_unknown() {
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].venue_code.as_deref(), Some("987654"));
     assert_eq!(failures[0].outcome, Some(safe_cex_engine::Outcome::Unknown));
+}
+
+/// ApeX's answer to a reduce-only order on a flat account, captured live (TEAL-42).
+fn captured_reduce_only_refusal() -> (serde_json::Value, String) {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/reduce-only-refusal.json")).unwrap();
+    let body = fixture["response"]["body"].as_str().unwrap().to_owned();
+    (fixture, body)
+}
+
+fn place_failure(body: &str) -> (safe_cex_engine::VenueError, Vec<HttpRequest>) {
+    let mut e = ready();
+    let first = http(place(
+        &mut e,
+        vec![order(serde_json::json!({"reduceOnly": true}))],
+    ))
+    .remove(0);
+    assert_eq!(form(&first)["reduceOnly"], "true");
+    response(&mut e, &first, NOW + 11.0, body);
+    let actions = actions(&mut e);
+    let failures: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Notice(Notice::CommandFailed { command: 42, error }) => Some(error.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(failures.len(), 1, "{actions:?}");
+    (failures[0].clone(), http(actions))
+}
+
+#[test]
+fn a_reduce_only_order_with_nothing_to_reduce_is_the_engine_refusal() {
+    let (fixture, body) = captured_reduce_only_refusal();
+    assert_eq!(fixture["response"]["status"], 200);
+    assert!(
+        fixture["request"]["form"]
+            .as_str()
+            .unwrap()
+            .contains("reduceOnly=true")
+    );
+    let (error, requests) = place_failure(&body);
+    assert_eq!(error.message, safe_cex_engine::error::REDUCE_ONLY_REFUSED);
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(
+        error.venue_code.as_deref(),
+        Some("ORDER_WITH_THIS_PRICE_CANNOT_REDUCE_POSITION_ONLY")
+    );
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("Order with this price 0.8347 cannot be Reduce-Only.")
+    );
+    // A proven refusal owes no reconciliation read and is never resent.
+    assert!(requests.is_empty(), "{requests:?}");
+}
+
+#[test]
+fn only_the_exact_reduce_only_key_under_code_3_is_the_refusal() {
+    const KEY: &str = "\"ORDER_WITH_THIS_PRICE_CANNOT_REDUCE_POSITION_ONLY\"";
+    let (_, body) = captured_reduce_only_refusal();
+    let message = "Order with this price 0.8347 cannot be Reduce-Only.";
+    for (other, code) in [
+        (body.replace(KEY, "\"ORDER_PRICE_OUT_OF_RANGE\""), "3"),
+        // Keys sharing a prefix with it, either way.
+        (
+            body.replace(
+                KEY,
+                "\"ORDER_WITH_THIS_PRICE_CANNOT_REDUCE_POSITION_ONLY_X\"",
+            ),
+            "3",
+        ),
+        (
+            body.replace(KEY, "\"ORDER_WITH_THIS_PRICE_CANNOT_REDUCE\""),
+            "3",
+        ),
+        // A key of another JSON type keeps the code and message.
+        (body.replace(KEY, "42"), "3"),
+        (body.replace(KEY, "null"), "3"),
+        // The key under another code.
+        (body.replace("\"code\":3,", "\"code\":4,"), "4"),
+    ] {
+        let (error, _) = place_failure(&other);
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{other}"
+        );
+        assert_eq!(error.venue_code.as_deref(), Some(code), "{other}");
+        assert_eq!(error.venue_message.as_deref(), Some(message), "{other}");
+        assert_ne!(
+            error.message,
+            safe_cex_engine::error::REDUCE_ONLY_REFUSED,
+            "{other}"
+        );
+    }
+}
+
+/// ApeX's answer to an order the account lacks the margin for, captured live (TEAL-29).
+fn captured_margin_refusal() -> String {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/margin-refusal.json")).unwrap();
+    assert_eq!(fixture["response"]["status"], 200);
+    fixture["response"]["body"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn an_order_without_the_margin_is_the_engine_refusal() {
+    let mut e = ready();
+    let first = http(place(&mut e, vec![order(serde_json::json!({}))])).remove(0);
+    response(&mut e, &first, NOW + 11.0, &captured_margin_refusal());
+    let actions = actions(&mut e);
+    let error = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Notice(Notice::CommandFailed { command: 42, error }) => Some(error.clone()),
+            _ => None,
+        })
+        .expect("a failure");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert_eq!(
+        error.kind,
+        Some(safe_cex_engine::ErrorKind::InsufficientBalance)
+    );
+    assert_eq!(
+        error.venue_code.as_deref(),
+        Some("ORDER_THERE_IS_NOT_ENOUGH_MARGIN_TO_OPEN_POSITION")
+    );
+    // A proven refusal owes no reconciliation read and is never resent.
+    assert!(http(actions).is_empty());
+}
+
+#[test]
+fn a_limit_whose_replacement_lacks_the_margin_says_it_was_declined() {
+    let (mut e, socket) = ready_with_socket();
+    parent_update(&mut e, socket, NOW + 5.0, 6.0, "OPEN", true);
+    e.drain_actions().for_each(drop);
+    let cancel = amend(&mut e, "parent", None).remove(0);
+    response(&mut e, &cancel, NOW + 15.0, REAL_CANCEL);
+    prove_cancel(&mut e);
+    let replacement = requests(&mut e).remove(0);
+    response(&mut e, &replacement, NOW + 16.0, &captured_margin_refusal());
+    let error = e
+        .drain_actions()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 99, error }) => Some(error),
+            _ => None,
+        })
+        .expect("a failure");
+    // The cancel landed, so the amend as a whole is not Rejected; the replacement's refusal is proven.
+    assert!(
+        !error.message.contains("wasn’t confirmed"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error
+            .message
+            .contains("Your BTCUSDT order was cancelled and its replacement was declined"),
+        "{}",
+        error.message
+    );
 }
 
 fn hmac_write_failure_is_unknown(command: Command, status: u16, body: &str, code: &str) {
@@ -3028,4 +3192,61 @@ fn engine_ambiguity_429_signature_code_cannot_resend() {
         "ambiguous status resends: {:?}",
         out
     );
+}
+
+/// A released 20016 grants one resend; when its signature is then refused, the
+/// engine journal alone seals the placement Unknown and reports it exactly once.
+#[test]
+fn a_refused_resend_signature_after_a_signature_rejection_reports_unknown_once() {
+    use safe_cex_engine::Outcome;
+    use safe_cex_engine::test_support::{RefusingSigner, outcome_unknown_events};
+    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (mut e, _) = ready_with_signer(false, |inner| {
+        Arc::new(RefusingSigner {
+            inner,
+            refuse: refuse.clone(),
+        })
+    });
+    let first = http(place(&mut e, vec![order(serde_json::json!({}))])).remove(0);
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    e.handle(
+        NOW + 11.0,
+        Event::HttpResponse {
+            request: first.id,
+            response: Response {
+                status: 200,
+                headers: "",
+                body: r#"{"code":20016,"msg":"signature invalid"}"#,
+            },
+        },
+    );
+    let failed = actions(&mut e);
+    assert!(
+        without_reconcile_read(http(failed.clone())).is_empty(),
+        "the resend was refused unsigned"
+    );
+    let error = failed
+        .iter()
+        .find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 42, error }) => Some(error),
+            _ => None,
+        })
+        .expect("one terminal");
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{error:?}");
+    let events = outcome_unknown_events(&failed);
+    assert_eq!(events.len(), 1, "{events:?}");
+    let fields = &events[0].fields;
+    assert!(
+        fields.contains(&("request", first.id.0.to_string().into())),
+        "{fields:?}"
+    );
+    assert!(fields.contains(&("status", 200u16.into())), "{fields:?}");
+    e.now += 1_000.0;
+    assert!(outcome_unknown_events(&actions(&mut e)).is_empty());
+}
+
+#[test]
+fn trade_dispatch_has_no_panic_arm() {
+    // venues/apexomni/tests
+    assert!(!include_str!("../src/trading.rs").contains("Err(_) => unreachable!(),"));
 }

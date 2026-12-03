@@ -25,13 +25,15 @@ jobs:
       DISABLE_SENTRY_SOURCEMAP_UPLOAD: 'true'
     steps:
       - name: Require a maintainer branch and read-only NX credential
+        id: admission
         env:
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
           NX_KEY: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}
         run: |
           test "$SAME_REPO" = true || { printf '%s\n' 'NX integration requires a maintainer branch'; exit 1; }
           test -n "$NX_KEY" || { printf '%s\n' 'NX_INTEGRATION_DEPLOY_KEY is not configured'; exit 1; }
-      - uses: actions/checkout@v7
+      - id: sdk
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
@@ -39,49 +41,68 @@ jobs:
           persist-credentials: false
       # Gate scripts come from the merge ref this workflow file came from: a PR
       # branch cut before they existed has none at its head.
-      - uses: actions/checkout@v7
+      - id: gate
+        uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           path: gate
           sparse-checkout: .github/scripts
           persist-credentials: false
-      # NX master is resolved once, by this checkout; every later step uses this tree.
-      - uses: actions/checkout@v7
+      - id: node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # NX master and copybara/sdk-import-ready are resolved once, by this checkout.
+      # Full commit history without blobs lets the base step test ancestry and merge.
+      - id: nx
+        uses: actions/checkout@v7
         with:
           repository: Tealstreet/tealstreet-next
           ref: master
           path: nx
+          fetch-depth: 0
+          filter: blob:none
           ssh-key: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}
           persist-credentials: false
-      - name: Record the resolved NX baseline
+      # A staged, unadmitted SDK import makes NX master lag SDK master; PR deltas touching
+      # files it changed would conflict. The key lives only for this step's blob fetches.
+      - name: Select the NX baseline and the SDK revision it carries
         id: baseline
-        run: |
-          sha=$(git -C nx rev-parse HEAD)
-          [[ "$sha" =~ ^[a-f0-9]{40}$ ]] || exit 1
-          printf 'NX baseline: %s\n' "$sha" >> "$GITHUB_STEP_SUMMARY"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Apply the exact SDK PR delta with conflict refusal
         env:
-          SDK_BASE: ${{ github.event.pull_request.base.sha }}
+          NX_KEY: ${{ secrets.NX_INTEGRATION_DEPLOY_KEY }}
+          SDK_PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          ssh_dir=$(mktemp -d "$RUNNER_TEMP/nx-ssh.XXXXXX")
+          trap 'rm -rf "$ssh_dir"' EXIT
+          (umask 077 && printf '%s\n' "$NX_KEY" > "$ssh_dir/key")
+          unset NX_KEY
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$ssh_dir/known_hosts"
+          GIT_SSH_COMMAND="ssh -i $ssh_dir/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$ssh_dir/known_hosts" \
+            node gate/.github/scripts/nx-base.mjs "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/nx" "$SDK_PR_BASE"
+      - name: Apply the exact SDK PR delta with conflict refusal
+        id: overlay
+        env:
+          SDK_BASE: ${{ steps.baseline.outputs.sdk-base }}
           SDK_HEAD: ${{ github.event.pull_request.head.sha }}
         run: node gate/.github/scripts/nx-overlay.mjs "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/nx" "$SDK_BASE" "$SDK_HEAD"
       - name: Check NX reader and release-runbook contracts
+        id: readers
         run: node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" readers node --test --test-concurrency=1 infra/tofu/exchange-services/scripts/unrolled-server-changes.test.mjs scripts/rust-release-runbook.test.mjs scripts/fetch-rust-beta-wasm.test.mjs
       - name: Install frozen NX dependencies
+        id: install
         run: |
           corepack enable
           node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" install corepack yarn install --frozen-lockfile --non-interactive --network-timeout 600000 --cache-folder "$RUNNER_TEMP/nx-yarn"
           corepack yarn global add bun@1.4.3
           corepack yarn global bin >> "$GITHUB_PATH"
       - name: Check NX SDK diagnostic consumers
+        id: consumers
         run: node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" consumers node --test scripts/sdk-diagnostic-observability.test.cjs
       - name: Select strict published assets or fresh candidate builds
         id: wasm
         run: node gate/.github/scripts/nx-integration.mjs plan "$GITHUB_WORKSPACE/nx"
       - name: Install pinned candidate WASM tools
+        id: wasm-tools
         if: ${{ steps.wasm.outputs.mode == 'candidate' }}
         env:
           WASM_BINDGEN_VERSION: ${{ steps.wasm.outputs.bindgen }}
@@ -100,9 +121,11 @@ jobs:
           node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" internal corepack yarn turbo run build --filter='@tealstreet/ui-tokens' --filter='@tealstreet/theme' --filter='@tealstreet/ui'
           node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" typegen corepack yarn workspace tealstreet-next typegen
       - name: Typecheck
+        id: typecheck
         if: ${{ !cancelled() && steps.types.outcome == 'success' }}
         run: node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" typecheck corepack yarn typecheck:ci
       - name: Lint
+        id: lint
         if: ${{ !cancelled() && steps.types.outcome == 'success' }}
         run: node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" lint corepack yarn lint:ci
       # NX's own PR selector over the overlay commit: workspace-only deltas test
@@ -119,6 +142,7 @@ jobs:
             node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" scope node scripts/ci-affected.mjs
           grep -q '^suffix=' "$GITHUB_OUTPUT"
       - name: Test
+        id: test
         if: ${{ !cancelled() && steps.scope.outcome == 'success' }}
         env:
           TURBO_SCM_BASE: ${{ steps.baseline.outputs.sha }}
@@ -131,5 +155,22 @@ jobs:
           fi
           node gate/.github/scripts/nx-command.mjs "$GITHUB_WORKSPACE/nx" test corepack yarn "test:ci${NX_TEST_SUFFIX}"
       - name: Build
+        id: build
         if: ${{ !cancelled() && steps.types.outcome == 'success' }}
         run: node gate/.github/scripts/nx-integration.mjs build "$GITHUB_WORKSPACE/nx" "$RUNNER_TEMP/nx-prepared.json"
+      # Checkout and setup failures print nothing of the gate's own; name each failed step and its kind.
+      - name: Summarize the NX caller failure
+        if: ${{ failure() }}
+        env:
+          STEPS: ${{ toJSON(steps) }}
+        run: |
+          jq -r 'to_entries[] | select(.value.outcome == "failure") | .key' <<<"$STEPS" | while read -r id; do
+            case "$id" in
+              admission) kind='configuration: not a maintainer branch, or NX_INTEGRATION_DEPLOY_KEY is missing' ;;
+              sdk|gate|node|nx|baseline|wasm-tools) kind='infra: runner setup, checkout or NX baseline selection failed' ;;
+              overlay) kind='overlay refused: see the overlay diagnosis above' ;;
+              *) kind='NX step failed: see its diagnosis above' ;;
+            esac
+            printf 'NX failed step %s: %s\n' "$id" "$kind"
+            printf -- '- failed step `%s`: %s\n' "$id" "$kind" >> "$GITHUB_STEP_SUMMARY"
+          done

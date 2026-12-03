@@ -608,6 +608,14 @@ pub struct ExchangeOptionsExtra {
     )]
     #[ts(inline)]
     pub kucoin_broker: Option<ExchangeOptionsExtraKucoinBroker>,
+    /// @ts-mutable
+    #[serde(rename = "okxBrokerId")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub okx_broker_id: Option<String>,
 }
 
 /// @ts-union
@@ -1738,6 +1746,13 @@ mod strict_codecs {
             skip_serializing_if = "Option::is_none"
         )]
         kucoin_broker: Option<ExchangeOptionsExtraKucoinBroker>,
+        #[serde(rename = "okxBrokerId")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        okx_broker_id: Option<String>,
     }
 
     impl<'de> serde::Deserialize<'de> for super::ExchangeOptionsExtra {

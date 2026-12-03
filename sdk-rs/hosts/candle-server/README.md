@@ -1,16 +1,17 @@
 # Native candle server
 
 `candle-server` serves the HTTP contract of NX
-`mobile-services/candle-server/src/server.ts` at `data.tealstreet.io/candles`,
-with no Worker in front: every route answers both under `/candles/` and bare.
+`mobile-services/candle-server/src/server.ts` with no Worker in front: every route
+answers both under `/candles/` and bare. It is live at `data-tyo.tealstreet.io`;
+`data.tealstreet.io/candles` was retired 2026-12-02.
 
-| Route | Notes |
-| --- | --- |
-| `GET /health`, `/healthz` | memory, uptime, residents, limits and the Redis probe (`redisReachable` pages) |
-| `GET /api/market-data/symbols` | `exchange`, `query`; first 50 `{symbol, base, active}` |
-| `GET /api/market-data/markets` | `exchange`, `query`, `limit` (100 default, at most 10000) |
-| `GET /api/market-data/market` | `exchange`, `symbol` |
-| `GET /api/market-data/candles` | `exchange`, `symbol`, `interval`, `from`, `to`, `limit` (at most 5000) |
+| Route                          | Notes                                                                          |
+| ------------------------------ | ------------------------------------------------------------------------------ |
+| `GET /health`, `/healthz`      | memory, uptime, residents, limits and the Redis probe (`redisReachable` pages) |
+| `GET /api/market-data/symbols` | `exchange`, `query`; first 50 `{symbol, base, active}`                         |
+| `GET /api/market-data/markets` | `exchange`, `query`, `limit` (100 default, at most 10000)                      |
+| `GET /api/market-data/market`  | `exchange`, `symbol`                                                           |
+| `GET /api/market-data/candles` | `exchange`, `symbol`, `interval`, `from`, `to`, `limit` (at most 5000)         |
 
 `GET /candles` redirects (308) to `/candles/`. Anything else is
 `404 {"error":"not found"}`. Errors are `{error, code}` with 400 `bad-request`,
@@ -41,12 +42,32 @@ read per request. Alerts are stderr lines. At most three engines start at once;
 a further cold start answers 503, so a caller cycling exchanges cannot
 amplify venue market loads. Per-IP rate limiting belongs to the edge.
 
+Venue candle reads are shared by the owner's bar-aligned range
+(`src/upstream.rs`), not by the caller's millisecond `from`/`to`, so at a candle
+boundary every chart asks the venue once.
+
+- A read whose limit covers its range shares with any read of the same range in
+  flight. A different covering limit only changes how many real bars before
+  `from` a venue adds (Bybit reads the newest `limit` up to `to`).
+- A reader past the close of the range's last bar never joins a read that
+  started before that close: its cache persists what it gets as the closed bar.
+- A read that ends in the forming bar and returned it also answers later reads
+  ending in that bar, trimmed to their range, for `FORMING_HOLD_MS` (3 s) or
+  until the bar closes, whichever is sooner. A closed bar is never served from
+  that hold.
+- Truncated, failed and forming-bar-less reads are never held. Calendar
+  intervals share in flight only.
+
+The caller still bypasses this server for account-scoped candles (testnet, demo,
+Brazil).
+
 The first request for a venue waits for its catalogue, at most 30 s, and stops
 waiting at the first failed or empty read while the engine retries behind it.
 Until the catalogue loads, `symbols` and `markets` answer 503 and candles skip
 the symbol precheck, answering 503 rather than an empty 200.
 
 Known differences from the TS server:
+
 - `/api/market-data/markets` sorts ties with an approximation of ICU
   `localeCompare`.
 - `heapMB` reports RSS.

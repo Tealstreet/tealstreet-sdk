@@ -41,21 +41,48 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
 - Cross margin and one-way positions only. Isolated/hedged mode changes return
   typed `unsupported` / `notSent` errors before any network write; selecting the
   already-supported modes is a local success.
+- Hyro requests carry no `X-Referer`. That header is Bybit's broker
+  attribution, and Hyro's CORS allowlist (Content-Type plus the four `X-BAPI-*`
+  headers, checked 2026-11-28) omits it, so a browser refused every Hyro REST
+  call that carried it (TEAL-22). Bybit aliases keep it on public and signed
+  requests alike.
 - Signed writes use exact JSON bytes and `Content-Type: application/json`.
   Conditional `triggerDirection` is a JSON number. Bybit variants retain their
   existing wire representation.
 - Public subscribe/unsubscribe frames contain at most 10 topics per request.
-  This is a request batching limit, not certification of unlimited topics on one
-  physical simulator connection; confirm the deployed simulator's connection cap
-  with Hyro before a large beta workload.
+- One public connection holds at most 32 topics: the simulator refuses the
+  subscribe that crosses it, and every one after it (live 2026-11-28,
+  TEAL-20): `at most 32 topics per connection`. The desired set is capped at 32:
+  books, klines and trades newest-opened first, each book or kline with its own
+  symbol's ticker beside it, so opening one more evicts the oldest stream and
+  never the one just opened. A book resubscribing after a sequence gap keeps
+  its ticker and its held slot, so the gap sends only that book's unsubscribe
+  and subscribe. Tickers for other symbols in use (position or order), then
+  idle markets, fill the rest. What is left out is reported once as an Info
+  notice rather than a warning.
 - Flat position clears can omit side/leverage. Live positions still require a
   valid side and positive leverage, and accept `entryPrice` when `avgPrice` is
   absent/empty. Flat rows with missing, empty or nonpositive leverage retain the
   known position/setting leverage, defaulting to 1 when unknown, so unchanged
   leverage requests remain local. Supplied non-finite numbers still refuse.
+- Untriggered stops and position stops report `"price":""` (Bybit sends
+  `"0"`), without `triggerDirection`, `closeOnTrigger` or `cumExecValue`. On a
+  live row an empty or absent price is admitted only beside a positive trigger,
+  which prices the order, and never on a stop-limit, which executes at its own
+  price; a present non-numeric price still refuses the snapshot. A live Hyro stop, take-profit or conditional mapped at price zero is
+  refused too: a refused protective edit puts the stop back at that price, and
+  `stopLoss:"0"` would clear the position's protection. Rows that are not
+  resting (terminal, Triggered, PendingCancel) are never edited and need
+  neither; one with no price keeps the stored order's price, or zero. Before this, one such row made the whole orders snapshot malformed and
+  froze every write (TEAL-21).
 - A native `110001` cancel answer satisfies the cancellation intent without a
   resend. Existing fresh-read, fill-retention and unknown-outcome protections
   remain authoritative; it does not invent a cancellation or fill event.
+- `CancelOrdersWithSymbols` cancels an id the store holds no row for only when
+  the command carries `own_orders`: the chaser or a TWAP naming an order it placed,
+  so the symbol is proven. Any other caller's rowless id is refused NotSent before
+  sending (TEAL-25), since `110001` on a wrong symbol would satisfy the cancel while
+  the order rests on its real one. A listed row's own symbol routes its cancel.
 - Protective-edit proof pages can contain ordinary orders without a trigger
   source. The edited/cancelled stop still requires its exact known `triggerBy`;
   missing/changed target evidence fails the proof. A live or executed old stop
@@ -64,6 +91,26 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
 - Private reconnects require the existing correlated auth/subscription handshake
   and REST snapshots. A timeout/transport failure is not proof of a rejected
   order; retain the existing identity-based reconciliation before retrying.
+
+## Amend acknowledgements (TEAL-226)
+
+A `/v5/order/amend` ack (`retCode` 0) only means Bybit accepted the edit, so on
+every variant it answers the command and moves no row. Amending an order's
+price, size or trigger, and clearing an attached `stopLoss`/`takeProfit` (an
+amend to `0`), both ask for an order census (a reconciliation snapshot on
+HyroTrader). The census goes out 250 ms after the last ack, past the replica lag
+a write can leave, and one confirming census follows 2 s after it, for a replica
+that lagged past the first: frames never remove a cleared leg. A burst of acks
+shares both, so it costs two reads. That census and the private
+order frames are the only things that move order rows or their legs, under the
+existing census ordering: the fresh-row merge and the engine's per-symbol refusal
+keep anything written after the census went out. Frames keep master's rule: they add or
+update rows and never remove a leg, since a delayed frame could otherwise remove a
+newer one. A cleared leg goes when the census lands.
+
+On Linear the amended price usually shows from its private frame. Demo,
+HyroTrader and Brazil have no reliable private order stream, so they show it one
+REST round trip after the ack, when the census lands, instead of at the ack.
 
 ## Bybit REST write pacing
 
@@ -165,7 +212,6 @@ Frequent reads while an authenticated engine exists can collect those terminal
 rows before expiry. This does not recover expired rows or provide durable capture
 while no engine is running; deeper backfill cannot close that retention gap.
 
-
 ## Later-page history failure diagnostics
 
 Closed-PnL and query history capture their closed native operation when binding
@@ -184,15 +230,28 @@ from an auxiliary order-history failure without treating a retained prefix as
 complete coverage. An earlier missing-coverage reason remains authoritative;
 first-page failures and serialization failures still reject. These diagnostics
 do not change requests, deadlines, retry policy, pacing or writes.
+
 ## HyroTrader auth refusal during admission
 
-A current, correlated `auth` acknowledgement with explicit `success:false` and
-native `10003` reports a generic typed `rejected` event. Hosted admission can
-refuse that attempt promptly without guessing a key/IP cause, disabling the
-credential, changing resident ownership, or authorizing any write. The numeric
-code is retained without interpreting its cause; raw reply text is not copied.
-Missing/null success, other codes, subscription responses, stale request IDs and
-transport/handshake timeouts retain their existing uncertainty and retry behavior.
+A current, correlated `auth` acknowledgement with explicit `success:false` that
+refuses the key is the account's key rejection: `auth.rejected`, kind
+`authInvalid`, "HyroTrader rejected your API key…", as a REST 10003 already is.
+Live Hyro (2026-12-01) sends no code for it:
+`{"conn_id":"…","op":"auth","req_id":"<the sent req_id>","ret_msg":"invalid api key","success":false}`,
+so the key denial is native `10003`, or no code field and exactly that text. A
+null, malformed or conflicting code keeps the denial uncertain, and the reply must
+still echo the current request ID. `venueCode` is reported only when the frame
+carried one. Until TEALSTREET-NEXT-EC3 only a coded 10003 was typed, so every
+live refusal was an untyped `stream.unavailable`: a network badge on the web and
+a Sentry error. `auth.rejected` gives the web's HyroTrader challenge-key message
+and a warning. Hyro also refuses an unchanged valid key whose challenge was
+disabled, so the text points at the challenge, credentials are not deactivated,
+and the hosted `reason_class` for Hyro 10003 stays `unknown` (`envelope.rs`).
+Hosted admission refuses that attempt promptly without changing resident
+ownership or authorizing any write. Raw reply text is not copied.
+Other denial texts, missing/null success, other codes, subscription responses,
+stale request IDs and transport/handshake timeouts retain their existing
+uncertainty and retry behavior.
 
 ## Execution-history fees
 

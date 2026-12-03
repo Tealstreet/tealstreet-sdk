@@ -42,10 +42,13 @@ function eventKey(event: Sentry.ErrorEvent): string {
   return [exception?.type, exception?.value, event.message].filter(Boolean).join('|') || 'unknown';
 }
 
-export function initCliSentry(): void {
-  if (!isTelemetryEnabled()) return;
+// Web-framework error integrations listen on diagnostics channels that only a Bun
+// preload or bundler plugin injects. The CLI loads none of these frameworks, and
+// @sentry/bun 11.21 prints a stderr warning on every command while they are installed.
+const UNUSED_CHANNEL_INTEGRATIONS = new Set(['Express', 'Fastify', 'Hapi', 'Hono', 'Koa', 'Nitro']);
 
-  Sentry.init({
+export function cliSentryOptions(): Sentry.BunOptions {
+  return {
     dsn: DSN,
     debug: false,
     release: `${BRAND.binName}-cli@${process.env.TEALSTREET_CLI_VERSION ?? 'dev'}`,
@@ -56,9 +59,14 @@ export function initCliSentry(): void {
     // `sendDefaultPii` and collects richer request context by default.
     dataCollection: RESTRICTIVE_SENTRY_DATA_COLLECTION,
     serverName: undefined,
-    tracesSampleRate: 0,
+    // No `tracesSampleRate`: even 0 counts as tracing enabled, which installs the
+    // channel-based database integrations and the same warning.
     integrations: (defaults) =>
-      defaults.filter((integration) => !OUTGOING_REQUEST_BREADCRUMB_INTEGRATIONS.has(integration.name)),
+      defaults.filter(
+        (integration) =>
+          !OUTGOING_REQUEST_BREADCRUMB_INTEGRATIONS.has(integration.name) &&
+          !UNUSED_CHANNEL_INTEGRATIONS.has(integration.name),
+      ),
 
     beforeSend(event) {
       if (!shouldSend(eventKey(event))) return null;
@@ -81,7 +89,12 @@ export function initCliSentry(): void {
       if (breadcrumb.data) breadcrumb.data = scrub(breadcrumb.data) as Record<string, unknown>;
       return breadcrumb;
     },
-  });
+  };
+}
+
+export function initCliSentry(): void {
+  if (!isTelemetryEnabled()) return;
+  Sentry.init(cliSentryOptions());
 }
 
 /**

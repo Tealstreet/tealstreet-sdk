@@ -297,11 +297,7 @@ fn subscription_receipt_observes_aggregate_and_portfolio_book_tickers() {
         } else {
             ready()
         };
-        let key = if portfolio {
-            "btcusdt@bookTicker"
-        } else {
-            "!bookTicker"
-        };
+        let key = "!bookTicker";
         let socket = h.socket("/public/ws").unwrap();
         assert!(
             h.sent
@@ -321,4 +317,65 @@ fn subscription_receipt_observes_aggregate_and_portfolio_book_tickers() {
         assert!(ticker.2.is_nan());
         assert_eq!(receipt, (3, 1.), "portfolio={portfolio}");
     }
+}
+
+/// AGT-175: only a PM symbol with an open book has its own real-time quote topic.
+#[test]
+fn portfolio_book_symbol_receipt_lands_on_its_own_quote_topic() {
+    let mut h = Harness::started(Options {
+        variant: Variant::PortfolioMargin,
+        public_data_only: true,
+        ..Options::default()
+    });
+    h.load_public();
+    h.event(Event::Command(Command::SubscribeOrderBook {
+        symbol: "BTCUSDT".into(),
+    }));
+    let socket = h.socket("/public/ws").unwrap();
+    h.event(Event::WsMessage {
+        socket,
+        text: r#"{"e":"bookTicker","u":5,"s":"BTCUSDT","b":"98","a":"102"}"#,
+    });
+    let rows = subscription_receipts(h.engine.snapshot_frame(h.now + 1.));
+    let symbol = rows
+        .iter()
+        .find(|r| r.0.ends_with("btcusdt@bookTicker"))
+        .unwrap();
+    assert_eq!((symbol.1, symbol.2), (3, 1.));
+    let aggregate = rows.iter().find(|r| r.0.ends_with("!bookTicker")).unwrap();
+    assert!(
+        aggregate.2.is_nan(),
+        "a book symbol's quote is its own topic"
+    );
+}
+
+/// TEAL-192: Binance's WS API refuses `"timestamp":1700000000000.0` with -1100
+/// "Illegal characters found in parameter 'timestamp'" (live, 2026-12-02).
+#[test]
+fn the_spot_user_data_subscription_sends_an_integer_timestamp() {
+    let mut h = Harness::started(Options {
+        variant: Variant::Spot,
+        key: Some("api-key".into()),
+        secret: Some("secret".into()),
+        ..Options::default()
+    });
+    h.respond(
+        "/api/v3/exchangeInfo",
+        200,
+        r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","baseAssetPrecision":8,"quoteAssetPrecision":8,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"LOT_SIZE","stepSize":"0.00001","minQty":"0.00001","maxQty":"9000"}]}]}"#,
+    );
+    h.respond("/api/v3/ticker/24hr", 200, r#"[{"symbol":"BTCUSDT","lastPrice":"100","bidPrice":"99","askPrice":"101","priceChangePercent":"2","volume":"10","quoteVolume":"1000"}]"#);
+    let private = h.socket("ws-api/v3").unwrap();
+    h.event(Event::WsOpened { socket: private });
+    let sent = sent_on(&h, private);
+    let frame = sent
+        .iter()
+        .find(|text| text.contains("userDataStream.subscribe.signature"))
+        .expect("subscription frame");
+    let stamp = frame
+        .split(r#""timestamp":"#)
+        .nth(1)
+        .and_then(|rest| rest.split([',', '}']).next())
+        .expect("timestamp");
+    assert!(stamp.bytes().all(|b| b.is_ascii_digit()), "{frame}");
 }

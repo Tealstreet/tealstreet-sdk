@@ -69,6 +69,9 @@ struct Job {
     steps: VecDeque<Step>,
     ids: Vec<String>,
     builder_stage: u8,
+    /// The builder (or exemption) decided once when the job first reaches the
+    /// fee gate, so the gate, approval and signing never disagree mid-job.
+    builder: Option<Option<sign::Builder>>,
     retried_nonce: bool,
     amend: Option<Order>,
     protection: Option<protection::Edit>,
@@ -87,12 +90,12 @@ struct Job {
     proof: Option<placement::Proof>,
     /// The settled placement call a released proof continues from.
     handoff: Option<Context>,
+    /// The latest submission, which a venue-owned Unknown reports.
+    submission_request: Option<safe_cex_engine::RequestId>,
+    /// A decoded reply already reported this job's Unknown.
+    unknown_reported: bool,
 }
-// Field order preserves the sorted-key JSON used by the original journal.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 struct UnknownJournal {
-    not_sent: Vec<String>,
     placed: Vec<String>,
     unknown: Vec<String>,
 }
@@ -113,17 +116,14 @@ impl Job {
             .collect();
         unknown.extend(self.proof.iter().flat_map(placement::Proof::unresolved));
         // While a proof owns the acknowledged step, the queue head was never sent.
-        let skip = if self.settled || self.proof.is_some() || self.steps.is_empty() {
-            0
-        } else {
+        if !self.settled && self.proof.is_none() {
             unknown.extend(
                 self.steps
                     .front()
                     .map(Step::placement_ids)
                     .unwrap_or_default(),
             );
-            1
-        };
+        }
         let placed: Vec<_> = self
             .ids
             .iter()
@@ -131,17 +131,7 @@ impl Job {
             .chain(self.proof.iter().flat_map(placement::Proof::live))
             .filter(|id| !unknown.contains(id))
             .collect();
-        let not_sent: Vec<_> = self
-            .steps
-            .iter()
-            .skip(skip)
-            .flat_map(Step::placement_ids)
-            .collect();
-        UnknownJournal {
-            not_sent,
-            placed,
-            unknown,
-        }
+        UnknownJournal { placed, unknown }
     }
 }
 enum Step {
@@ -845,6 +835,7 @@ impl Lighter {
             steps,
             ids: vec![],
             builder_stage: 0,
+            builder: None,
             retried_nonce: false,
             amend,
             protection,
@@ -857,6 +848,8 @@ impl Lighter {
             settled: false,
             proof: None,
             handoff: None,
+            submission_request: None,
+            unknown_reported: false,
         });
         if !queued {
             self.trade_kick(cx);
@@ -872,7 +865,10 @@ impl Lighter {
             .any(|job| job.group_legs.iter().any(|leg| leg == id))
     }
 
-    fn builder(&self) -> Option<sign::Builder> {
+    fn builder(&self, now_ms: f64) -> Option<sign::Builder> {
+        if self.builder_exempt(now_ms) {
+            return None;
+        }
         self.options
             .integrator_account_index
             .or(if self.options.robinhood {
@@ -887,6 +883,33 @@ impl Lighter {
                 maker_fee: 0,
                 taker_fee: 250,
             })
+    }
+
+    /// The active job's latched builder; set by the fee gate before any signing.
+    fn job_builder(&self) -> Option<sign::Builder> {
+        self.trading
+            .active
+            .as_ref()
+            .and_then(|job| job.builder)
+            .expect("builder decided at the fee gate")
+    }
+
+    /// True only for a valid Tealstreet-signed exemption naming this account on
+    /// this network, before its expiry. Never on testnet: no exemption domain names it.
+    fn builder_exempt(&self, now_ms: f64) -> bool {
+        let Some(token) = self.options.builder_exemption.as_deref() else {
+            return false;
+        };
+        if self.options.testnet {
+            return false;
+        }
+        let network = if self.options.robinhood {
+            "robinhood"
+        } else {
+            "mainnet"
+        };
+        crate::builder_exemption::verify_accepted(token, network)
+            .is_ok_and(|exemption| exemption.covers(self.account.account_index, now_ms))
     }
 
     pub(crate) fn invalidate_protective_account(&mut self) {
@@ -1019,10 +1042,7 @@ impl Lighter {
             } else if *requested || cx.frame_fed() || job.handoff.is_some() {
                 // Frame-fed positions are the data source's; there is no read to wait for.
                 // A released proof has no call left to park a fresh read on either.
-                self.trade_finish(
-                    cx,
-                    not_sent("No open position available for this Lighter reduce-only order"),
-                );
+                self.trade_finish(cx, not_sent(safe_cex_engine::error::REDUCE_ONLY_REFUSED));
             } else {
                 if let Some(Step::Position { requested, .. }) =
                     self.trading.active.as_mut().unwrap().steps.front_mut()
@@ -1117,7 +1137,16 @@ impl Lighter {
             self.trade_finish(cx, not_sent("Lighter account is not loaded yet"));
             return;
         }
-        if self.builder().is_some()
+        let builder = match self.trading.active.as_ref().unwrap().builder {
+            Some(decided) => decided,
+            None => {
+                let decided = self.builder(cx.now);
+                self.trading.active.as_mut().unwrap().builder = Some(decided);
+                decided
+            }
+        };
+        let job = self.trading.active.as_ref().unwrap();
+        if builder.is_some()
             && job
                 .steps
                 .iter()
@@ -1259,7 +1288,7 @@ impl Lighter {
         }
         self.trading.active.as_mut().unwrap().effect = Some(effect.clone());
         self.trading.inflight = true;
-        if let Err((_, error)) = cx.request_signed_managed(
+        match cx.request_signed_managed(
             context,
             None,
             Method::Post,
@@ -1272,8 +1301,15 @@ impl Lighter {
                 grouped,
             })),
         ) {
-            self.trading.inflight = false;
-            self.trade_finish(cx, error.venue_error());
+            Ok(request) => {
+                if let Some(job) = self.trading.active.as_mut() {
+                    job.submission_request = Some(request);
+                }
+            }
+            Err((_, error)) => {
+                self.trading.inflight = false;
+                self.trade_finish(cx, error.venue_error());
+            }
         }
     }
 
@@ -1284,7 +1320,7 @@ impl Lighter {
         match self.trading.active.as_ref().unwrap().steps.front().unwrap() {
             Step::Position { .. } | Step::CancelProof | Step::RestoreProof => unreachable!(),
             Step::Place(orders) => {
-                let builder = self.builder();
+                let builder = self.job_builder();
                 Ok((
                     orders
                         .iter()
@@ -1300,7 +1336,7 @@ impl Lighter {
                 vec![sign::Transaction::Grouped {
                     grouping: *grouping,
                     orders: orders.iter().map(|p| p.native.clone()).collect(),
-                    builder: self.builder(),
+                    builder: self.job_builder(),
                 }],
                 Effect::Place,
             )),
@@ -1441,7 +1477,8 @@ impl Lighter {
                     && let Ok(approval) = serde_json::from_str::<ApprovalReply>(response.body)
                     && approval.code.as_ref().and_then(Number::integer) == Some(200)
                 {
-                    let builder = self.builder().unwrap();
+                    // Approval is read only for a job whose latched decision kept the fee.
+                    let builder = self.job_builder().unwrap();
                     let valid = approval
                         .accounts
                         .iter()
@@ -1575,6 +1612,7 @@ impl Lighter {
                             uncertain(UNCERTAIN_RESULT)
                         };
                         error.presents = true;
+                        self.decoded_unknown_telemetry(cx, response.status, &error);
                         self.trade_finish(cx, error);
                         return;
                     }
@@ -1713,6 +1751,9 @@ impl Lighter {
                         });
                     } else if !self.trade_refusal(cx, &context, code.unwrap(), &error.message) {
                         return;
+                    }
+                    if error.outcome == Some(Outcome::Unknown) {
+                        self.decoded_unknown_telemetry(cx, response.status, &error);
                     }
                     self.trade_finish(cx, error);
                     return;
@@ -2082,6 +2123,24 @@ impl Lighter {
         error
     }
 
+    fn decoded_unknown_telemetry(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        status: u16,
+        error: &VenueError,
+    ) {
+        // Engine-sealed HTTP/transport failures never enter the submission decoder.
+        if let Some(job) = self.trading.active.as_mut()
+            && let Some(request) = job.submission_request
+        {
+            job.unknown_reported = true;
+            let placed = job.unknown_journal().placed;
+            let event =
+                crate::telemetry::unknown(job.command, request, Some(status), error, &placed);
+            cx.event(event.level, event.code, event.message, event.fields);
+        }
+    }
+
     fn trade_finish(&mut self, cx: &mut Cx<'_, Pending>, error: impl Into<VenueError>) {
         let mut error = error.into();
         if self.protective_finish(cx, &mut error) {
@@ -2117,16 +2176,18 @@ impl Lighter {
                         error.message,
                         serde_json::to_string(&journal.unknown).unwrap()
                     );
-                    cx.event(
-                        safe_cex_engine::Level::Error,
-                        "order.outcome_unknown",
-                        error.message.clone(),
-                        vec![
-                            ("command", job.command.into()),
-                            ("outcome", "unknown".into()),
-                            ("journal", serde_json::to_string(journal).unwrap().into()),
-                        ],
-                    );
+                    if !job.unknown_reported
+                        && let Some(request) = job.submission_request
+                    {
+                        let event = crate::telemetry::unknown(
+                            job.command,
+                            request,
+                            None,
+                            &error,
+                            &journal.placed,
+                        );
+                        cx.event(event.level, event.code, event.message, event.fields);
+                    }
                 }
             }
 

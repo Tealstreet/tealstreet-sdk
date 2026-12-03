@@ -175,8 +175,9 @@ fn protective_children_continue_after_a_row_refusal_but_stop_on_envelope_failure
     }
 }
 
+/// An entry with an attached take profit: a plain limit would be amended in place.
 fn seed_normal(h: &mut Harness) {
-    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"4","filledSize":"0","price":"60000","state":"live"}]}"#);
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"4","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1"}]}"#);
 }
 
 fn amend(h: &mut Harness, id: &str, price: Option<f64>, amount: Option<f64>) {

@@ -19,6 +19,21 @@ reads retain the same fee-field precedence, currency and missing-value handling.
 `tests/history.rs` covers charges, rebates, zero and missing fees through both
 endpoints. See the [OKX v5 fee definitions](https://www.okx.com/docs-v5/en/).
 
+## Fill history paging (AGT-390)
+
+A window read (a lower bound and no limit) walks
+[`fills`](https://www.okx.com/docs-v5/en/#order-book-trading-trade-get-transaction-details-last-3-days)
+then [`fills-history`](https://www.okx.com/docs-v5/en/#order-book-trading-trade-get-transaction-details-last-3-months)
+in pages of 100, newest first, by `after=<smallest billId seen>`. Both endpoints
+serve the same bills, so the archive continues below the recent endpoint's
+oldest one. Pages are paced 100 ms on `fills` (60 requests per 2 s) and 250 ms
+on `fills-history` (10 per 2 s). Each endpoint gets the orders axis's 50-page
+budget; a spent budget ends the window `pageBudget`, a repeated cursor
+`cursorStalled`, and a failed or unsigned later page `laterPageFailed`. A page
+that could not reach its 20 s leg timeout inside the command wait is not sent;
+the window ends `requestBudget`. Each stop keeps the accepted rows. A limited read still takes one page per endpoint, without a
+cursor. OKX no longer reports `pageFull`.
+
 ## Execution parity
 
 The retained TypeScript adapter is the authority for trading rules. This change
@@ -155,6 +170,19 @@ also retain passive per-order outcomes on failure. Dispatch, retry, store and
 aggregate outcome rules are unchanged. Missing or unusable row diagnostics are
 explicitly unavailable; contradictory acknowledgements remain Unknown.
 
+Settings refusals OKX documents in its Account error range (59001, 59002, 59101, 59102,
+59104, 59105, 59107, 59109, 59112, 59128, 59132–59139, 59668, 59669, 59670; 59000, 59103
+and 59108 were listed already) are proven refusals: the setting is unchanged and the
+command fails Rejected with OKX's own reason. 59669 ("Cancel cross-margin TP/SL,
+trailing, trigger, and chase orders…") answered every leverage change on a symbol
+with resting cross algos and read as Unknown (TEALSTREET-NEXT-ECJ). An unlisted code
+stays Unknown. When OKX's own reply leaves a leverage or position-mode write Unknown
+(a busy code, 50004, an unreadable 200), it says "Check your leverage" (or position
+mode) rather than open orders, and re-reads that one setting in the background so the
+shown value is the venue's. The read does not change the command's Unknown result:
+the engine never continues a Plan past an uncertain write. A 408/5xx the engine seals
+itself never reaches the venue, so it keeps the engine's generic wording and no re-read.
+
 `tests/write_errors.rs` records the [OKX v5 response shape](https://www.okx.com/docs-v5/en/#order-book-trading-trade-post-place-order)
 and pins decoded diagnostics, accepted siblings, unchanged settings on failure,
 and no extra writes after a failure. The fixture uses the public documentation's
@@ -177,6 +205,142 @@ Only `0`/`1`/`2` envelopes settle per row; any other nonzero envelope stops.
 With no refused rows the command completes. Rows that are
 unproven, identity-mismatched or timed out (`51412`, etc.) still stop as Unknown,
 and nothing is retried. Pins: `tests/cancel_partial.rs`.
+
+## Entry-cancel TP/SL cascade (TEAL-19)
+
+OKX keeps attached TP/SL as standalone `order-algo` writes, so cancelling only
+the entry used to leave its legs live.
+
+**The link.** A single-lot bracket shares one client ID stem: the broker code,
+random characters, then `LK` and a two-digit write count at a fixed offset
+(characters 28–31), 31 in all. Any client recognises the link whatever broker
+code it runs with, including a sub-broker override. The count
+(base 62, 1–3,843) is how many writes can follow the entry's batch up to its
+last leg. A command with more than that is refused before any write, so no
+bracket loses its link.
+- The entry's `clOrdId` adds one character naming the legs it was placed with:
+  `B` (both), `S` (stop-loss) or `T` (take-profit).
+- Each leg's `algoClOrdId` adds `s` or `t`.
+- A 32-character caller-supplied client ID with `LK` at that offset is refused,
+  and new plain generated IDs never carry it there.
+- A plain ID placed before this change matches the shape about once in 80,000.
+  For such an ID, the leg checks below find no leg, so nothing extra is
+  cancelled and the cancel still succeeds.
+
+**The cascade.** A cancel reads back each entry that is linked with no fill
+known, and each entry known only from its placement acknowledgement. The same
+command then:
+
+1. cancels the entry as before;
+2. reads the entry back (`GET /api/v5/trade/order`). A fill above 0 ends the
+   cascade there. This entry is known linked, so a row whose `clOrdId` is missing
+   or doesn't read as a link, or differs from the `clOrdId` placed (held from the
+   store or the placement acknowledgement), names its legs as "may still be open";
+3. if that row says `canceled` (or `mmp_canceled`) with `accFillSz` 0, reads
+   each leg the entry names, by its linked `algoClOrdId`
+   (`GET /api/v5/trade/order-algo`);
+4. cancels a leg only if OKX reports it active (`live`, `partially_effective`
+   or `pause`), it
+   carries the exact linked ID, is reduce-only and is on the entry's opposite
+   side, and this command doesn't already cancel it.
+
+The link is kept across incomplete updates: a stream or census row that omits
+`clOrdId` keeps the known one, and this client remembers each link it placed
+until that order is terminal. The placed link outranks the store's, and only a
+terminal stream row drops it, so a conflicting update or read-back can't
+redirect a later cancel.
+
+An unfilled entry whose row has no client ID may still be another client's
+bracket. When OKX accepts its cancel and the cancel row doesn't itself show a
+non-bracket `clOrdId`, the entry is read back once by `ordId`:
+- a read-back carrying a link cascades (or warns) as above;
+- no client ID (an OKX-UI order) or a plain one: not a bracket, no warning;
+- a failed read-back names its possible legs as "may still be open".
+
+Legs come from OKX, not the store, so a cancel sent before the private stream
+delivers the rows still finds them. It works the same from any client: web,
+mobile/hosted or CLI.
+
+A partly filled entry keeps its legs for the filled part, whether the fill was
+already in the store or only shows up in the read-back. Nothing is left open
+silently. Each of these ends the command naming what may stay open:
+- a refused leg cancel;
+- an entry not confirmed cancelled, or a failed read;
+- a named leg OKX has no record of (`51603`) on an entry younger than its own
+  bound, `(count + 1) × 40 s + 30 s`, since its placement may still be in
+  flight. Each write takes at most two 20 s attempts and the extra write covers
+  the entry's own call. The 30 s is OKX's request-time tolerance, which bounds
+  the cancelling client's clock error. On an older entry the leg was never
+  placed. Inside the bound, a leg this client recorded as never created is also
+  absent: its own single reply row refused it with a `51xxx` and named no
+  order, it was never sent (Not Sent), or its placement command stopped before
+  sending it (TEALSTREET-NEXT-ES8: a take-profit ladder whose first leg was
+  refused, then cancelled at once). OKX alone can't tell such a leg from one
+  still in flight, so a leg placed from another client or session, accepted,
+  lost in transit, refused only by the whole reply (no row of its own), or
+  answered Unknown is still named. A placement row naming an `ordId` or
+  `algoId` makes a failing reply Unknown at any HTTP status, envelope or row
+  code, since the order may exist. The client keeps the last 256 such legs;
+- a leg row that fails the checks above, or in a state that is neither active
+  nor proven terminal (`effective`, `canceled`, `order_failed`,
+  `partially_failed`);
+- a lost leg cancel, or one the engine seals itself on a 408/5xx reply, which
+  also keeps its Unknown outcome.
+
+Every terminal path also carries the earlier unresolved legs and every cascade
+call left unsent. When that detail would overflow the roughly 4 KB terminal
+text budget, the terminal lists every linked entry the cancel covered instead,
+and every unlinked split lot (below), ending in "and N more" if even the list
+won't fit.
+
+Entries placed before this change have no link and keep the old behaviour:
+their legs stay open after the entry is cancelled.
+
+**Split entries (TEAL-185).** An entry larger than OKX's maximum order size is
+placed as several lots with ONE stop-loss and ONE take-profit, each sized to the
+whole amount, so the legs protect every lot together.
+- Each lot carries the bracket link with its index and the lot total, one
+  base-62 digit each, in the two characters before `LK`. The legs carry index
+  `0`. A lot ends in `X` (both legs), `Y` (stop-loss) or `Z` (take-profit), so
+  any lot's ID gives every sibling's and both legs'. A build that only knows
+  `B`/`S`/`T` reads a split lot as unlinked and keeps the old behaviour.
+- Every lot carries the first lot's write count, the largest, so each lot's
+  bound above stays an upper bound.
+- Cancelling any lot reads back each lot the command cancelled, then reads each
+  other lot by `clOrdId`, one at a time. The legs are read and cancelled only
+  when every lot is `canceled` or `mmp_canceled` with zero fill.
+- A lot that is still live, or any lot with a fill, keeps the legs with no
+  warning: a live lot still needs them and a fill stays protected. A lot that
+  can't be confirmed (failed read, no record, a row that isn't that lot, an
+  unexpected state) is named as "may still be open", and no leg is touched.
+- OKX keeps a cancelled, unfilled order for about two hours. Cancel the last lot
+  later than that and its siblings read as "no record", so the cancel warns
+  instead of cascading.
+- A lot OKX rejected at placement also reads as "no record", so cancelling the
+  rest of that bracket always warns instead of cancelling its legs. This is
+  deliberate: "no record" can't be told apart from a placement still in flight,
+  so cascading on it could cancel legs a live lot still needs (TEAL-199).
+- A lost sibling read is a failed follow-up read, not an unknown write outcome:
+  the lot cancels already settled, and the unread sibling is named.
+- **Boundary: `MAX_LINKED_LOTS` (20).** A bracket that splits into more lots
+  still places, unlinked, with its legs as before (lead ruling). Each of its
+  lots carries a marker in the link namespace (count `00`, which no link has,
+  and mark `U`). Cancelling an unfilled marked lot ends with a warning that its
+  stop-loss and take-profit may still be open; those legs are never cancelled.
+
+**Residual.** A plain order with a 32-character caller ID crafted as
+`…LK<count>S|T|B`, placed before this change, reads as linked.
+Cancelling it within its bound reports its phantom leg as unconfirmed. If
+software outside this SDK also placed a reduce-only algo on the opposite side
+with the exact linked `algoClOrdId`, that algo would be cancelled. This SDK
+never gives algos caller IDs.
+
+**Live check** (team key, 2026-12-01, DOGE-USDT-SWAP):
+- a full bracket and an SL-only bracket each lost every leg when only the entry
+  was cancelled;
+- a cancel sent before either leg row reached the store also cancelled both;
+- each result was confirmed in a fresh process;
+- a control run on the unchanged build left both `_sl` and `_tp` open.
 
 ## EEA private startup
 

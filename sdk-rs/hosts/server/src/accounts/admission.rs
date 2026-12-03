@@ -44,6 +44,9 @@ pub(crate) struct ProbePermit {
     verified_socket: Option<u64>,
     pub(super) public_join: Option<PublicJoinProof>,
     pub(super) registered_public: Option<Arc<PublicKey>>,
+    /// An explicit Delegated choice: the release bar it saw on arrival (`None`: no bar).
+    /// It lifts only that bar; a release during the proof is the newer choice and wins.
+    pub(super) claim: Option<Option<tokio::time::Instant>>,
 }
 impl ProbePermit {
     pub(super) fn check(&self, user: &str, init: &InitPayload) -> Result<(), ProbeRefusal> {
@@ -232,6 +235,9 @@ impl Registry {
         } else {
             None
         };
+        let claim = (init.signing_mode.as_deref() == Some("delegated")
+            && init.claim_delegated == Some(true))
+        .then(|| self.delegated_bar(&(user.to_owned(), registry_name.clone())));
         let current = Arc::new(AtomicBool::new(true));
         let mut pending = self.pending_inits.lock().unwrap();
         pending
@@ -260,6 +266,7 @@ impl Registry {
             verified_socket: None,
             public_join,
             registered_public: None,
+            claim,
         };
         permit.check(user, init)?;
         Ok(permit)
@@ -658,9 +665,14 @@ impl Registry {
                         .unwrap_or_default();
                     return ProbeRefusal::settings(conflict);
                 }
+                // A bar met after the proof is the same answer as one met on arrival.
+                if error == crate::accounts::DELEGATED_RELEASED {
+                    return ProbeRefusal::RELEASED;
+                }
                 for reason in [
                     crate::envelope::ModeTransitionRefusal::Busy,
                     crate::envelope::ModeTransitionRefusal::Unavailable,
+                    crate::envelope::ModeTransitionRefusal::Changed,
                 ] {
                     if error == reason.reason() {
                         return ProbeRefusal {
@@ -690,7 +702,7 @@ fn proof_timeout() -> Duration {
         ))
 }
 
-#[cfg(all(test, feature = "delegated-order-frames"))]
+#[cfg(test)]
 impl ProbePermit {
     pub(crate) fn verified_fixture(mut self, socket: u64) -> Self {
         self.verified_socket = Some(socket);

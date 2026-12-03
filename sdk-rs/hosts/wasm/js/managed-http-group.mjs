@@ -1,4 +1,11 @@
 import { requestFailureFields, transportFailureMessage } from './request-failure.mjs';
+// Marks a dispatched response handled at handoff: a later host failure can skip
+// `receive`, and the engine's cancel then rejects the response with nobody listening.
+export function observeResponse(response) {
+  void Promise.resolve(response).catch(() => {});
+  return response;
+}
+
 // Group resources are built and checked before the shared synchronous claim.
 export function bindGroup(manager, action, reason) {
   const { host } = manager;
@@ -92,7 +99,11 @@ function claimGroup(manager, group) {
             manager.assertCurrent(entry.resource);
             const sendBefore = bounds[i];
             if (!Number.isFinite(rawNow) || !Number.isFinite(sendBefore) || rawNow >= sendBefore) entry.failed = true;
-            else entry.response = entry.resource.bound.dispatch();
+            else {
+              // Before dispatch: a dispatch that throws may already have handed the request off.
+              try { host.noteSend('http', entry.resource.owner); } catch { /* Evidence cannot change the claim. */ }
+              entry.response = observeResponse(entry.resource.bound.dispatch());
+            }
           } catch (error) { entry.failed = true; entry.error = error; }
         }
       }
