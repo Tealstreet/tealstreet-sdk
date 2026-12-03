@@ -4,8 +4,8 @@ Read [`AGENTS.md`](AGENTS.md) first. It is the canonical root guidance for all
 coding agents in this mirror.
 
 Venue-specific notes go in that venue's own `sdk-rs/venues/<venue>/CLAUDE.md`
-(create it if missing), never in this file. Read it, with the venue's `README.md`,
-before changing that venue. This file keeps only rules that span venues: per-venue
+(create it if missing), never in this file. Read it, with the venue's `README.md`
+where one exists, before changing that venue. This file keeps only rules that span venues: per-venue
 pointers appended here made every venue PR conflict with the next.
 
 Package- and app-specific `CLAUDE.md` files still apply. Before editing package
