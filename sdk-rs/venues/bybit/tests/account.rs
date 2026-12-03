@@ -5026,3 +5026,107 @@ fn a_wallet_push_wins_over_an_older_read_still_in_flight() {
     h.reply(read.id, 200, WALLET);
     assert_balance(&h, (2000.5, 10.0, 100.0, 1915.5));
 }
+
+#[test]
+fn a_wallet_read_before_positions_loaded_pins_its_pnl_once_they_load() {
+    let mut h = Harness::started(credentials());
+    respond_startup(&mut h);
+    let orders = h.take("/v5/order/realtime?category=linear&settleCoin=USDT");
+    h.reply(orders.id, 200, EMPTY_LIST);
+    h.respond(
+        "/v5/order/realtime?category=linear&settleCoin=USDC",
+        200,
+        EMPTY_LIST,
+    );
+    // The wallet lands first; the positions it was read with follow.
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    h.respond(
+        "/v5/position/list?category=linear&settleCoin=USDT",
+        200,
+        POSITIONS,
+    );
+    h.respond(
+        "/v5/position/list?category=linear&settleCoin=USDC",
+        200,
+        EMPTY_LIST,
+    );
+    assert_balance(&h, (1000.5, 10.0, 100.0, 915.5));
+    h.now += 100.0;
+    mark(&mut h, "snapshot", "97000");
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+}
+
+#[test]
+fn a_partial_close_realizes_pnl_without_moving_free_before_the_wallet() {
+    let mut h = ready();
+    h.now += 100.0;
+    mark(&mut h, "snapshot", "96000");
+    // Half the long closes at 96000: 5 of its 10 PnL is realized into the total, not lost.
+    h.now += 100.0;
+    h.message(
+        "/v5/private",
+        &position_frame("0.005").replace(r#""unrealisedPnl":"15""#, r#""unrealisedPnl":"5""#),
+    );
+    h.now += 100.0;
+    mark(&mut h, "delta", "96000");
+    assert_balance(&h, (1005.5, 5.0, 100.0, 915.5));
+    mark(&mut h, "delta", "97000");
+    assert_balance(&h, (1005.5, 10.0, 100.0, 920.5));
+}
+
+#[test]
+fn a_mark_in_the_same_millisecond_as_the_read_cannot_revalue_it() {
+    let mut h = ready();
+    h.advance(POLL_MS);
+    // An older mark delivered just before the read, on the same host millisecond.
+    mark(&mut h, "snapshot", "90000");
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDT") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDT",
+            200,
+            &POSITIONS
+                .replace(r#""markPrice":"96000""#, r#""markPrice":"97000""#)
+                .replace(r#""unrealisedPnl":"10""#, r#""unrealisedPnl":"20""#),
+        );
+    }
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDC") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDC",
+            200,
+            EMPTY_LIST,
+        );
+    }
+    assert_eq!(h.engine.store().balance().upnl, 20.0);
+}
+
+#[test]
+fn a_close_after_its_wallet_push_does_not_cost_free_on_another_symbols_mark() {
+    let mut h = ready();
+    h.now += 100.0;
+    h.message(
+        "/v5/private",
+        &position_frame("1")
+            .replace("BTCUSDT", "ETHUSDT")
+            .replace(r#""entryPrice":"95000""#, r#""entryPrice":"5000""#)
+            .replace(r#""markPrice":"96000""#, r#""markPrice":"5000""#)
+            .replace(r#""unrealisedPnl":"15""#, r#""unrealisedPnl":"0""#),
+    );
+    // The BTCUSDT long closed for +10: its wallet push beats its position frame.
+    h.now += 100.0;
+    h.message(
+        "/v5/private",
+        r#"{"topic":"wallet","id":"w","creationTime":1,"data":[{"accountType":"UNIFIED","totalEquity":"1010.5","totalWalletBalance":"1010.5","totalMarginBalance":"1010.5","totalAvailableBalance":"1010.5","totalInitialMargin":"0","totalMaintenanceMargin":"0","coin":[{"coin":"USDT","equity":"1010.5","walletBalance":"1010.5","usdValue":"1010.5"}]}]}"#,
+    );
+    h.now += 100.0;
+    h.message(
+        "/v5/private",
+        &position_frame("0").replace(r#""unrealisedPnl":"15""#, r#""unrealisedPnl":"0""#),
+    );
+    assert_balance(&h, (1010.5, 0.0, 0.0, 1010.5));
+    h.now += 100.0;
+    h.message(
+        PUBLIC_LINEAR,
+        r#"{"topic":"tickers.ETHUSDT","type":"snapshot","data":{"symbol":"ETHUSDT","markPrice":"5001"}}"#,
+    );
+    assert_balance(&h, (1010.5, 1.0, 0.0, 1011.5));
+}

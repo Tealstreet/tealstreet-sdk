@@ -1917,3 +1917,38 @@ fn hyro_signed_reads_carry_no_broker_referer() {
         Some("Tealstreet")
     );
 }
+
+#[test]
+fn hyro_balance_keeps_the_venue_pnl_across_marks() {
+    // Hyro snapshots replace rows without mark anchors, so marks must not revalue them.
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    hyro_snapshot(&mut h);
+    assert!(h.engine.store().loaded().positions);
+    let row = r#"{"symbol":"BTCUSDT","positionIdx":0,"side":"Buy","size":"1","avgPrice":"50000","markPrice":"51000","positionValue":"51000","leverage":"10","unrealisedPnl":"100","curRealisedPnl":"0","positionIM":"10"}"#;
+    h.message(
+        "/v5/private",
+        &format!(r#"{{"topic":"position","data":[{row}]}}"#),
+    );
+    h.advance(5_000.0);
+    let read = POSITIONS
+        .replace(r#""markPrice":"51000""#, r#""markPrice":"52000""#)
+        .replace(r#""unrealisedPnl":"100""#, r#""unrealisedPnl":"200""#);
+    h.respond("/v5/order/realtime", 200, EMPTY);
+    h.respond("/v5/position/list", 200, &read);
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    assert_eq!(h.engine.store().positions()[0].unrealized_pnl, 200.0);
+    h.now += 100.0;
+    let public = h.socket("/v5/public/linear").unwrap();
+    h.event(Event::WsOpened { socket: public });
+    h.message(
+        "/v5/public/linear",
+        r#"{"topic":"tickers.BTCUSDT","type":"snapshot","data":{"symbol":"BTCUSDT","markPrice":"52001"}}"#,
+    );
+    assert_eq!(
+        h.engine.store().ticker("BTCUSDT").map(|t| t.mark),
+        Some(52001.0)
+    );
+    let balance = h.engine.store().balance();
+    assert_eq!((balance.upnl, balance.total), (200.0, 900.0));
+}
