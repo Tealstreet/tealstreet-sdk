@@ -2996,15 +2996,15 @@ keeps its cap.
 | --- | ---: | ---: | ---: |
 | combined | 18530573 | 18505728 | 18541568 |
 
-## 2026-12-03 — #4036 raises the combined cap
+## 2026-12-03 — master combined cap restored at `dc565d7b`
 
-At #4036 head `6954a5a5` (master `dc565d7b` merged), Rust SDK run 47045000984 fails
-`combined consumers` (job 144043096097) and `replay combined consumers` (job
-144043096054) with `combined wasm 18542966 exceeds 18541568 bytes`. The growth is
-TEAL-244's WEEX limit-band check on top of current master. Rule 17 gives
-ceil((18542966 + 10 KiB) / 1 KiB) KiB = 18553856; every family keeps its cap. The
-later TEAL-29 amend PRs re-measure against this cap after #4036 lands.
+Master `dc565d7b` (#4035 merged) fails `combined consumers` (job 144042550454) and
+`replay combined consumers` (job 144042550536) in Rust SDK run 47044800175 with
+`combined wasm 18545990 exceeds 18541568 bytes`, so no beta wasm release exists for it.
+The growth comes from the PRs merged since the last passing master. Rule 17 gives
+ceil((18545990 + 10 KiB) / 1 KiB) KiB = 18556928; every family keeps its cap. Open PRs
+carrying their own combined raise merge master and re-measure against this value.
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined | 18542966 | 18541568 | 18553856 |
+| combined | 18545990 | 18541568 | 18556928 |
