@@ -811,6 +811,11 @@ pub enum Command {
         command: CommandId,
         symbol: String,
     },
+    /// A row from this account's UI, used only by the frame-fed manual writer.
+    CancelVisibleOrder {
+        command: CommandId,
+        order: Box<crate::model::Order>,
+    },
     SetLeverage {
         command: CommandId,
         symbol: String,
@@ -883,6 +888,7 @@ impl Command {
             Self::PlaceOrders { .. } => Intent::Place,
             Self::CancelOrders { .. }
             | Self::CancelOrdersWithSymbols { .. }
+            | Self::CancelVisibleOrder { .. }
             | Self::CancelSymbolOrders { .. }
             | Self::Venue {
                 action: VenueAction::CancelAccountOrders,
@@ -920,6 +926,7 @@ impl Command {
             | Self::AmendOrder { command, .. }
             | Self::CancelOrders { command, .. }
             | Self::CancelOrdersWithSymbols { command, .. }
+            | Self::CancelVisibleOrder { command, .. }
             | Self::CancelSymbolOrders { command, .. }
             | Self::SetLeverage { command, .. }
             | Self::SetMarginType { command, .. }
@@ -6832,6 +6839,24 @@ impl<V: Venue> Engine<V> {
                 cx.refuse_before_entry(command, crate::protective_amend::refused(reason));
             }
             Event::Command(command) => {
+                let command = if let Command::CancelVisibleOrder { command, order } = command {
+                    if !cx.io.core.frame_fed || !cx.store.keep_visible_cancel_order(&order) {
+                        cx.refuse_before_entry(
+                            command,
+                            VenueError::new(
+                                "Visible order cancellation requires this page's open row",
+                            )
+                            .outcome(crate::Outcome::NotSent),
+                        );
+                        return;
+                    }
+                    Command::CancelOrders {
+                        command,
+                        ids: vec![order.id],
+                    }
+                } else {
+                    command
+                };
                 // AGT-120: legs on an order that can only reduce would outlive the position,
                 // so the whole command is refused before any lock, fence or venue sees it.
                 if let Command::PlaceOrders { command, orders } = &command

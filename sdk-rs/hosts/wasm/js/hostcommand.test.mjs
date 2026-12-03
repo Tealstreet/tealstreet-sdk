@@ -899,7 +899,7 @@ test('malformed later-page metadata cannot smuggle values or mark ordinary resul
     assert.equal((await promise).historyFailure, undefined);
   }
 });
-for (const op of ['placeOrders', 'cancelOrders', 'cancelOrdersWithSymbols', 'amendOrder',
+for (const op of ['placeOrders', 'cancelOrders', 'cancelOrdersWithSymbols', 'cancelVisibleOrder', 'amendOrder',
   'amendOrderWithSymbol', 'cancelSymbolOrders', 'setLeverage', 'setMarginType', 'setPositionMode',
   'setStpMode', 'setAccountTier', 'scheduleCancel']) {
   test(`settled write errors retain only the captured command name: ${op}`, async () => {

@@ -950,7 +950,15 @@ say its orders are unloaded, or from a refused or skipped orders delta (or one t
 next snapshot;
 then a cancel sends anyway and an amend is refused `notSent` with the static
 `PAGE_ORDERS_LOADING` (TEAL-290); a symbol cancel, which a
-nuke sends per symbol, never waits. The host feeds it
+nuke sends per symbol, never waits. During that stale/unloaded window, symbol
+cancels also collect the matching rows from this account's UI FrameStore.
+After all active page bulk cancels/nuke legs settle, `cancelVisibleOrder` sends
+those rows independently through the page engine's bounded kept-copy path.
+Extra failures neither delay nor fail the main operation. Cancel-all includes
+UI symbols even when the source's current order read omits them. Native rows
+and terminal evidence take precedence; the extra command is refused outside
+frame-fed engines and never publishes its copy into current orders (TEAL-303).
+The host feeds it
 the data source's SCXF frames with `ingestSourceFrame(bytes, snapshot)` (a
 delta before the first snapshot is dropped, so it asks the source for one) and
 the engine's own frames fill the UI store. Books, candles and fills still come

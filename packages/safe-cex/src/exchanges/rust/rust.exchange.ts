@@ -847,6 +847,8 @@ export class RustEngineExchange extends BaseExchange {
   private pageBaseline = false;
   /** The page engine skipped a source frame carrying orders: they are stale until a snapshot. */
   private pageOrdersStale = false;
+  private pageBulkCancels = 0;
+  private visibleCancels = new Map<string, { order: Order; assertCurrent: () => void }>();
   /** Recent (source write time - arrival) samples, and the offset last handed to the engine. */
   private sourceClockSamples: number[] = [];
   private sourceClockOffset?: number;
@@ -2306,6 +2308,8 @@ export class RustEngineExchange extends BaseExchange {
     send: () => Promise<T>,
     sendSource?: (admitted: WorkerAdmission) => Promise<T>,
   ): Promise<T> => {
+    const bulkCancel = ['cancelSymbolOrders', 'cancelAllOrders', 'nuke', 'nukeOrders'].includes(method);
+    if (bulkCancel) this.pageBulkCancels += 1;
     try {
       if (this.isDelegatedMirror) throw this.pageWriterUnavailable(method);
       const admitted = this.captureWorkerAdmission();
@@ -2344,7 +2348,24 @@ export class RustEngineExchange extends BaseExchange {
         (method === 'placeOrder' || method === 'placeOrders' || method === 'placeOrderWithClientOrderId');
       if (!callerReports) this.reportCommandError(error);
       throw error;
+    } finally {
+      if (bulkCancel) {
+        this.pageBulkCancels -= 1;
+        this.flushVisibleCancels();
+      }
     }
+  };
+
+  private flushVisibleCancels = () => {
+    if (this.pageBulkCancels || !this.visibleCancels.size) return;
+    setTimeout(() => {
+      if (this.pageBulkCancels) return;
+      const pending = [...this.visibleCancels.values()];
+      this.visibleCancels.clear();
+      for (const { order, assertCurrent } of pending) {
+        void this.command({ op: 'cancelVisibleOrder', order }, { report: false, assertCurrent }).catch(() => {});
+      }
+    }, 0);
   };
 
   /** Source readiness cannot authorize the page engine's independent instrument read. */
@@ -3419,7 +3440,17 @@ export class RustEngineExchange extends BaseExchange {
   };
 
   cancelSymbolOrders = async (symbol: string) => {
-    await this.writeCommand(claimWriteTiming('cancelSymbolOrders'), { op: 'cancelSymbolOrders', symbol });
+    const assertCurrent = this.capturePageWriteAdmission('cancelSymbolOrders', [symbol]);
+    const visible =
+      this.frameFed && (this.pageOrdersStale || this.pageOrdersLoaded === false)
+        ? this.store.orders.filter((order) => order.symbol === symbol)
+        : [];
+    try {
+      await this.writeCommand(claimWriteTiming('cancelSymbolOrders'), { op: 'cancelSymbolOrders', symbol });
+    } finally {
+      // The outer bulk operation drains these only after every main nuke leg settles.
+      for (const order of visible) this.visibleCancels.set(order.id, { order, assertCurrent });
+    }
   };
 
   nuke = async (_tries = 0) => this.runNativeNuke(true);
@@ -3737,7 +3768,12 @@ export class RustEngineExchange extends BaseExchange {
     assertCurrent();
     await this.cancelEachSymbol(
       assertCurrent,
-      new Set([...orders.map((order) => order.symbol), ...this.attemptedPlacementSymbols, ...alsoSymbols]),
+      new Set([
+        ...orders.map((order) => order.symbol),
+        ...this.store.orders.map((order) => order.symbol),
+        ...this.attemptedPlacementSymbols,
+        ...alsoSymbols,
+      ]),
     );
   };
 

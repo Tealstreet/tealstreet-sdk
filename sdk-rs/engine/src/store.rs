@@ -708,6 +708,25 @@ impl Store {
             .map(|(_, order)| order)
     }
 
+    /// Keep a UI-visible open row for a cancel without publishing it as current state.
+    /// Native evidence wins over the UI copy, including terminal or conflicting rows.
+    pub(crate) fn keep_visible_cancel_order(&mut self, order: &Order) -> bool {
+        let open = |row: &Order| !matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled);
+        if order.id.is_empty() || order.symbol.is_empty() || !open(order) {
+            return false;
+        }
+        if let Some(known) = self.order(&order.id).or_else(|| self.lost_order(&order.id)) {
+            return known.symbol == order.symbol && open(known);
+        }
+        self.lost_orders
+            .retain(|(at, _)| self.clock - at < LOST_ORDER_KEPT_MS);
+        if self.lost_orders.len() == LOST_ORDERS_KEPT {
+            self.lost_orders.pop_front();
+        }
+        self.lost_orders.push_back((self.clock, order.clone()));
+        true
+    }
+
     /// A venue reported these orders finished: their kept copies, if any, end.
     pub fn forget_lost_orders(&mut self, ids: &[&str]) {
         if !self.lost_orders.is_empty() {
