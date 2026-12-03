@@ -1,0 +1,13 @@
+# BingX agent notes
+
+BingX swap LIMIT price moves use `cancelReplace`, which has no mode that keeps the original
+when the new order is refused. Quantity bounds and `tradeMinUSDT` are refused `notSent` first;
+a reply that cancelled without a replacement says so, and other backend refusals say the order
+may have been cancelled and end Unknown, so the orders are re-read (TEAL-32). See `sdk-rs/venues/bingx/README.md`.
+
+Cancelling an unfilled single-lot BingX bracket entry also cancels its linked TP/SL legs
+(TEAL-179), as on OKX; a partly filled entry keeps them. Link and failure rules:
+`sdk-rs/venues/bingx/README.md` "Entry-cancel TP/SL cascade".
+
+BingX sent cancel/amend invalid-input diagnostics carry only closed request shape;
+its bounds and replacement-provenance semantics live in `sdk-rs/venues/bingx/README.md`.
