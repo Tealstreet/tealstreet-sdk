@@ -72,3 +72,26 @@ fn a_refused_frame_keeps_a_held_setting_it_contradicts() {
         "the hold is not released"
     );
 }
+
+#[test]
+fn an_unreadable_snapshot_still_resets_the_account_but_keeps_holds() {
+    let mut engine = crate::test_support::seeded_engine(Page);
+    engine.set_frame_fed().unwrap();
+    let mut source = Store::default();
+    source.set_markets(vec![crate::ingest::tests::market("BTCUSDT")]);
+    source.set_loaded(|bits| bits.orders = true);
+    source.set_hedged(true);
+    engine
+        .apply_frame(0., &frame(&source, false), true)
+        .unwrap();
+    assert!(engine.store().loaded().orders);
+    hold_hedged(&mut engine);
+    // A snapshot cut short fails to parse: it still says the old orders are gone.
+    let whole = frame(&source, false);
+    assert!(engine.apply_frame(1., &whole[..12], true).is_err());
+    assert!(
+        !engine.store().loaded().orders,
+        "the old orders are not current"
+    );
+    assert!(engine.store().hedged(), "the held hedge flag stands");
+}
