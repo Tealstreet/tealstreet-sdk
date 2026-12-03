@@ -182,6 +182,83 @@ fn a_page_engine_without_its_sources_orders_says_they_are_still_loading() {
     page.take("/v5/order/cancel");
 }
 
+#[test]
+fn named_cancels_use_loading_aware_refusals_without_sending() {
+    for loaded in [false, true] {
+        let mut source = ready();
+        if !loaded {
+            source.engine.store_mut().reset_account();
+        }
+        let frame = source.engine.snapshot_frame(source.now).to_vec();
+        let mut h = page(&[&frame]);
+        h.command(Command::CancelOrdersWithSymbols {
+            command: 12,
+            orders: vec![CancelOrderRef {
+                id: "77".into(),
+                symbol: "ETHUSDT".into(),
+            }],
+            own_orders: false,
+        });
+        let error = failure(&h, 12);
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+        let wording = if loaded {
+            "isn’t among your open orders"
+        } else {
+            "Open orders are still loading"
+        };
+        assert!(error.message.contains(wording), "{error:?}");
+        assert_eq!(cancels(&h), 0, "{:?}", h.paths());
+    }
+}
+
+/// A parseable absence row is not proof of absence when the HTTP result failed.
+#[test]
+fn a_server_error_batch_keeps_copies_and_never_resends() {
+    for status in [200, 500, 503] {
+        for code in [110001, 170213] {
+            let mut h = ready();
+            let first = h.engine.store().order(ORDER_ID).unwrap().clone();
+            let mut second = first.clone();
+            second.id = "second-order".into();
+            h.engine.store_mut().set_orders(vec![first, second]);
+            h.engine.store_mut().set_orders(vec![]);
+            h.command(Command::CancelOrders {
+                command: 13,
+                ids: vec![ORDER_ID.into(), "second-order".into()],
+            });
+            let request = h.take("/v5/order/cancel-batch");
+            h.reply(
+                request.id,
+                status,
+                &format!(
+                    r#"{{"retCode":0,"retMsg":"OK","result":{{"list":[{{"category":"linear","symbol":"ETHUSDT","orderId":"{ORDER_ID}","orderLinkId":""}},{{"category":"linear","symbol":"ETHUSDT","orderId":"second-order","orderLinkId":""}}]}},"retExtInfo":{{"list":[{{"code":{code},"msg":"Order does not exist"}},{{"code":0,"msg":"OK"}}]}},"time":1}}"#
+                ),
+            );
+            let unproven = status >= 500;
+            if unproven {
+                assert_eq!(failure(&h, 13).outcome, Some(Outcome::Unknown));
+                assert!(h.result(13).unwrap().is_err());
+            }
+            for id in [ORDER_ID, "second-order", STOP_LOSS, TAKE_PROFIT] {
+                assert_eq!(
+                    h.engine.store().lost_order(id).is_some(),
+                    unproven,
+                    "status={status}, code={code}, id={id}"
+                );
+            }
+            h.advance(10_000.0);
+            assert_eq!(cancels(&h), 0, "never resent: {:?}", h.paths());
+            if unproven {
+                // A later explicit user cancel can still route from the retained copy.
+                cancel(&mut h, 14, ORDER_ID);
+                let next = h.take("/v5/order/cancel");
+                assert!(body(&next).contains(ORDER_ID));
+                assert!(body(&next).contains("ETHUSDT"));
+            }
+        }
+    }
+}
+
 const STOP_LOSS: &str = "fd4300ae-7847-404e-b947-b46980a4d140__stop_loss";
 const TAKE_PROFIT: &str = "fd4300ae-7847-404e-b947-b46980a4d140__take_profit";
 const TREE: [&str; 3] = [ORDER_ID, STOP_LOSS, TAKE_PROFIT];

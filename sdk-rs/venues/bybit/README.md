@@ -90,8 +90,13 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   the kept copies of its attached `<id>__stop_loss` / `<id>__take_profit` legs
   that name it as parent; an Unknown answer keeps them all and is never resent.
   `110001` still leaves listed rows for the order read, since it may be a fill.
-  An id with no row or kept copy is still refused NotSent and never guessed onto
-  a symbol: "Open orders are still loading" while the store's orders are
+  Unknown includes a parseable HTTP 5xx body with a `110001`/`170213` row: the
+  [error codes](https://bybit-exchange.github.io/docs/v5/error) and
+  [batch cancel contract](https://bybit-exchange.github.io/docs/v5/order/batch-cancel)
+  give no guarantee that an absence code overrides a server error (TEAL-300).
+  An id with no row or kept copy is refused NotSent unless
+  `CancelOrdersWithSymbols` carries `own_orders`, and is otherwise never guessed
+  onto a symbol: "Open orders are still loading" while the store's orders are
   unloaded, otherwise "isn’t among your open orders".
 - Protective-edit proof pages can contain ordinary orders without a trigger
   source. The edited/cancelled stop still requires its exact known `triggerBy`;
