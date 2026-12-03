@@ -2275,6 +2275,7 @@ impl Okx {
                     .then(|| readable_rows(data.get()))
                     .flatten();
                 let rows = readable.as_deref().unwrap_or(data.get());
+                let mut applied = false;
                 let _ = json::each::<OrderRow<'_>>(rows, |row| {
                     if cx.store.market_by_id(row.inst_id).is_none() {
                         cx.notice(
@@ -2324,6 +2325,7 @@ impl Okx {
                     {
                         return;
                     }
+                    applied = true;
                     self.account.revision += 1;
                     self.account.order_versions.insert(
                         native_id.into(),
@@ -2380,6 +2382,10 @@ impl Okx {
                         }
                     }
                 });
+                // A fill or cancel frees reserved margin now, not at the next read or tick (TEAL-271).
+                if applied {
+                    self.recalculate(cx);
+                }
             }
             "positions" => {
                 let mut valid = false;
