@@ -546,10 +546,7 @@ impl BybitLinear {
                     {
                         Some(order) => Ok(order.clone()),
                         None if *own_orders => Ok(named.limit_stand_in()),
-                        None => Err(format!(
-                            "Order {} not found; cancellation requires its row",
-                            named.id
-                        )),
+                        None => Err(unreconciled_cancel(cx.store, &named.id)),
                     }
                 })
                 .collect::<Result<Vec<Order>, String>>()

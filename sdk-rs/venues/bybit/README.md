@@ -87,10 +87,14 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   a page engine's later source snapshot) is cancelled from that kept copy, by its
   own symbol, in `CancelOrders` and `CancelOrdersWithSymbols` alike (AGT-394,
   TEAL-289). An accepted cancel or a `110001`/`170213` answer ends the copy; an
-  Unknown answer keeps it and is never resent. An id with no row or kept copy is
-  still refused NotSent and never guessed onto a symbol: "Open orders are still
-  loading" while the store's orders are unloaded, otherwise "isn’t among your open
-  orders".
+  Unknown answer keeps it and is never resent. This includes a parseable HTTP
+  5xx body with a `110001`/`170213` row: the [error codes](https://bybit-exchange.github.io/docs/v5/error)
+  and [batch cancel contract](https://bybit-exchange.github.io/docs/v5/order/batch-cancel)
+  give no guarantee that an absence code overrides a server error (TEAL-300).
+  An id with no row or kept copy is refused NotSent unless
+  `CancelOrdersWithSymbols` carries `own_orders`, and is otherwise never guessed
+  onto a symbol: "Open orders are still loading" while the store's orders are
+  unloaded, otherwise "isn’t among your open orders".
 - Protective-edit proof pages can contain ordinary orders without a trigger
   source. The edited/cancelled stop still requires its exact known `triggerBy`;
   missing/changed target evidence fails the proof. A live or executed old stop

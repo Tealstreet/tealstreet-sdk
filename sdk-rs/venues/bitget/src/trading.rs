@@ -4946,7 +4946,7 @@ fn restore_canceling(cx: &mut Cx<'_, Pending>, call: &Planned) {
 }
 
 /// Puts a listed row back from Canceling. A dropped row's kept copy was never
-/// marked, and an update would end a size-0 stop's copy, so it is left alone.
+/// marked and needs no restoration; only venue evidence should change its copy.
 fn restore_status(cx: &mut Cx<'_, Pending>, order: &Order) {
     if cx.store.order(&order.id).is_none() {
         return;

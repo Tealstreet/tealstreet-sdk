@@ -227,8 +227,12 @@ A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or
 page engine's later source snapshot) is cancelled from that kept copy, by its own
 asset, in `CancelOrders` and `CancelOrdersWithSymbols` alike (AGT-394, TEAL-289).
 A cancel's success or already-gone answer ends the copy; an Unknown or refused
-answer keeps it, a size-0 whole-position stop included, and is never resent. An id
-with no row or kept copy is still refused NotSent and never guessed onto an asset:
+answer keeps it, a size-0 whole-position stop included, and is never resent. A
+`Creating` or `Updating` copy cannot prove whether the order rested, filled, or
+was cancelled; an unconfirmed cancel stays Unknown and keeps that copy until
+venue evidence resolves it (TEAL-300). An id with no row or kept copy is refused
+NotSent unless `CancelOrdersWithSymbols` carries `own_orders`, and is otherwise
+never guessed onto an asset:
 "Open orders are still loading" while the store's orders are unloaded, otherwise
 "isn’t among your open orders".
 
