@@ -2248,9 +2248,7 @@ export class RustEngineExchange extends BaseExchange {
     }
     const workerCall =
       this.isWorkerMirror && FRAME_FED_WRITES.has(method) ? this.sourceWorkerCall : this.callMethodInWorker;
-    // The optional identity observer is local to the page engine, never a worker RPC argument.
-    const workerArgs = method === 'cancelOrders' ? args.slice(0, 1) : args;
-    const call = () => (workerCall as (m: string, ...a: unknown[]) => Promise<unknown>)(method, ...workerArgs);
+    const call = () => (workerCall as (m: string, ...a: unknown[]) => Promise<unknown>)(method, ...args);
     return timing ? runWithWriteTiming(timing, call) : call();
   };
 

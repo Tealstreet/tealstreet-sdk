@@ -2099,7 +2099,14 @@ export class BaseExchange implements Exchange {
       };
       this.emitter.on('callMethod:done', handleDone);
       try {
-        this.emitter.dispatch('callMethod', { method, args, requestId, ...(timing ? { timing: timing.marks } : {}) });
+        // Cancel identity observers belong to the page engine and cannot cross structured clone.
+        const workerArgs = method === 'cancelOrders' ? args.slice(0, 1) : args;
+        this.emitter.dispatch('callMethod', {
+          method,
+          args: workerArgs,
+          requestId,
+          ...(timing ? { timing: timing.marks } : {}),
+        });
       } catch (error) {
         clearTimeout(timeout);
         this.pendingWorkerCalls.delete(abandon);

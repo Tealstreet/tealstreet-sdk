@@ -1,12 +1,14 @@
 import { afterEach, expect, it, vi } from 'vitest';
 
 import { BaseExchange } from '../../exchanges/base';
+import { RustEngineExchange } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
 import { setTelemetrySink } from '../../telemetry';
 
 const exchanges: BaseExchange[] = [];
-const createExchange = () => {
-  const exchange = new BaseExchange('bybit', { key: '', secret: '', publicDataOnly: true }, new FrameStore());
+const createExchange = (kind: 'base' | 'rust' = 'base'): BaseExchange => {
+  const Exchange = kind === 'rust' ? RustEngineExchange : BaseExchange;
+  const exchange = new Exchange('bybit', { key: '', secret: '', publicDataOnly: true }, new FrameStore());
   exchanges.push(exchange);
   return exchange;
 };
@@ -15,6 +17,19 @@ afterEach(() => {
   exchanges.splice(0).forEach((exchange) => exchange.dispose());
   setTelemetrySink({});
   vi.unstubAllGlobals();
+});
+
+it.each(['base', 'rust'] as const)('keeps a %s cancel observer out of the structured-clone worker bridge', async (kind) => {
+  const exchange = createExchange(kind);
+  const onIdentity = vi.fn();
+  const requests: unknown[] = [];
+  exchange.on('callMethod', (event: { requestId: string; method: string; args: unknown[] }) => {
+    requests.push(structuredClone(event));
+    exchange.emitter.emit('callMethod:done', { requestId: event.requestId, success: true });
+  });
+  await exchange.callMethodInWorker('cancelOrders', [], onIdentity);
+  expect(requests).toEqual([expect.objectContaining({ method: 'cancelOrders', args: [[]] })]);
+  expect(onIdentity).not.toHaveBeenCalled();
 });
 
 it('gives identical account instances distinct stable opaque identities', () => {
