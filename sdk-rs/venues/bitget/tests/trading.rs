@@ -665,7 +665,7 @@ fn rejected_amend_falls_back_but_cancel_failure_prevents_replacement() {
 }
 
 #[test]
-fn canceling_virtual_child_cancels_parent_and_tombstones_both_siblings() {
+fn canceling_virtual_child_with_its_parent_cancels_parent_and_tombstones_both_siblings() {
     let mut h = Harness::classic();
     order_event(
         &mut h,
@@ -673,7 +673,7 @@ fn canceling_virtual_child_cancels_parent_and_tombstones_both_siblings() {
     );
     h.command(Command::CancelOrders {
         command: 1,
-        ids: vec!["1__stop_loss".into()],
+        ids: vec!["1__stop_loss".into(), "1".into()],
     });
     let (request, p) = body(&mut h, "/batch-cancel-orders");
     assert_eq!(p["orderIdList"], json!([{"orderId":"1"}]));
