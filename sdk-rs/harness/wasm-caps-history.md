@@ -2995,3 +2995,16 @@ keeps its cap.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18530573 | 18505728 | 18541568 |
+
+## 2026-12-03 — #4036 raises the combined cap
+
+At #4036 head `6954a5a5` (master `dc565d7b` merged), Rust SDK run 47045000984 fails
+`combined consumers` (job 144043096097) and `replay combined consumers` (job
+144043096054) with `combined wasm 18542966 exceeds 18541568 bytes`. The growth is
+TEAL-244's WEEX limit-band check on top of current master. Rule 17 gives
+ceil((18542966 + 10 KiB) / 1 KiB) KiB = 18553856; every family keeps its cap. The
+later TEAL-29 amend PRs re-measure against this cap after #4036 lands.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18542966 | 18541568 | 18553856 |
