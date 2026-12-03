@@ -233,6 +233,7 @@ pub fn unload_account(store: &mut Store) {
     store.set_loaded(|bits| {
         bits.orders = false;
         bits.positions = false;
+        bits.positions_complete = false;
         bits.balance = false;
     });
 }
