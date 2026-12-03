@@ -3692,6 +3692,26 @@ impl Registry {
             })
     }
 
+    /// The one DELEGATED account `user` has on `venue` under `label` (its
+    /// registry name, or a label a live, parked, departed or retained client
+    /// used), for the Live Activity position read (TEAL-268). `None` when there
+    /// is none here or the label names more than one: never guess between two.
+    pub fn delegated_by_label(&self, user: &str, venue: &str, label: &str) -> Option<Arc<Account>> {
+        let candidates: Vec<Arc<Account>> = self
+            .accounts
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|account| account.user == user && account.venue == venue)
+            .cloned()
+            .collect();
+        let mut found = candidates
+            .into_iter()
+            .filter(|account| account.delegated().is_some() && account.has_label(label));
+        let one = found.next()?;
+        found.next().is_none().then_some(one)
+    }
+
     /// Whether `user` holds any private account here, live or parked.
     pub fn live_here(&self, user: &str) -> bool {
         self.accounts

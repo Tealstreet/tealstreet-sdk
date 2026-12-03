@@ -363,6 +363,29 @@ admission reservation is acquired before interruption-header authentication and
 before HTTP 101, then held until `Session` owns the socket count, without a gap.
 No job is stopped, parked, canceled or replayed by this route.
 
+### Live Activity position read (TEAL-268)
+
+`POST /proof/live-activity/position {userId,exchange,accountName,symbol}` serves
+the router's Live Activity read (NX TEAL-267) behind the same fail-closed Access
+verifier and request limits as every `/proof/*` route. It answers
+`{status:"open",position:{side,size,entryPrice?,unrealizedPnl?}}`,
+`{status:"flat"}` or `{status:"unavailable"}`, `Cache-Control: no-store`, and
+logs nothing about the user or position.
+
+**It is a pure read.** It never admits a client, holds or parks an account,
+touches the DELEGATED 48 h retention clock, or starts, revives or restores
+anything: it finds an existing account with `Registry::delegated_by_label` and
+reads its store through the engine handle, with a one-second deadline.
+
+**`flat` is answered only for a DELEGATED account this box holds**, under that
+exact user, venue and label, whose markets and positions have loaded, when no
+non-zero leg exists for the symbol. Anything else (no such account, a label
+naming two accounts, an unloaded store, an unknown symbol, equal hedged legs, a
+closed engine or the deadline) is `unavailable`. The router asks every possible
+owner and shows flat only when all of them say flat, so a box that said flat for
+an account it does not hold would clear an open card. Account names are counted
+in characters (at most 128), as the router and news-gateway count them.
+
 Both timestamps are Unix wall-clock milliseconds, captured once with
 `expiresAt = checkedAt + TEALSTREET_IDLE_RELEASE_TTL_MS`. A repeat of the same
 `(userId,requestId)` while the idle latch lives returns the exact original proof,
