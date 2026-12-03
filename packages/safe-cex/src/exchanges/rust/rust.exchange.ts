@@ -576,6 +576,15 @@ const sourceFrameHasOrders = (buffer: ArrayBuffer): boolean => {
   }
 };
 
+/** For a frame the page engine missed: one too malformed to read may have carried orders. */
+const sourceFrameMayHaveOrders = (buffer: ArrayBuffer): boolean => {
+  try {
+    return Boolean(new Frame(buffer).orders());
+  } catch {
+    return true;
+  }
+};
+
 /** Frames whose clock samples estimate the data source's offset, and the change worth resetting it for. */
 const SOURCE_CLOCK_SAMPLES = 20;
 const SOURCE_CLOCK_STEP_MS = 25;
@@ -1432,7 +1441,7 @@ export class RustEngineExchange extends BaseExchange {
     const page = host !== undefined && (snapshot || this.pageBaseline);
     // A live page engine that skips an orders frame, whether or not the UI takes it, is stale.
     const pageStarved = host !== undefined && !page;
-    if (pageStarved && !this.pageOrdersStale && sourceFrameHasOrders(frame)) this.pageOrdersStale = true;
+    if (pageStarved && !this.pageOrdersStale && sourceFrameMayHaveOrders(frame)) this.pageOrdersStale = true;
     if (!display && !page) return false;
     let rejected = false;
     // The source owns every account section, including algos and derived rows.
@@ -1470,7 +1479,7 @@ export class RustEngineExchange extends BaseExchange {
       diagnosticConsole.error(`${this.name} source frame refused`, error);
       // A refused delta may have stopped before its ORDERS (a bad MARKETS, an unparseable
       // frame); a refused snapshot already replaces or unloads them.
-      if (!snapshot && sourceFrameHasOrders(frame)) this.pageOrdersStale = true;
+      if (!snapshot && sourceFrameMayHaveOrders(frame)) this.pageOrdersStale = true;
       // Publish the loaded bits the refused frame left before the next write is admitted.
       try {
         host.flush();

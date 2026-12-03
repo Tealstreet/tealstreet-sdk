@@ -57,7 +57,8 @@ failed MARKETS section still refuses the whole frame. A snapshot it cannot parse
 whose MARKETS fails, unloads orders, positions and balance, keeping their rows and kept
 lost-order copies. Page order cancels and amends
 wait up to `PAGE_ORDERS_WAIT_MS` while the page engine's orders are unloaded, or once it
-refused or skipped a delta carrying orders, until its next snapshot. A cancel then sends for the
+refused or skipped a delta carrying orders (or too malformed to tell), until its next
+snapshot. A cancel then sends for the
 engine to answer; an amend, which those rows would size, is refused `PAGE_ORDERS_LOADING`; symbol cancels (a nuke sends one per symbol) never wait. Public-only
 mirrors accept source frames without constructing a page engine.
 
