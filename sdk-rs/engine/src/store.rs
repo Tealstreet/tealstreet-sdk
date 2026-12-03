@@ -717,18 +717,21 @@ impl Store {
     }
 
     /// Remembers the open rows of `before` the list no longer has.
-    fn note_lost(&mut self, before: Vec<Order>) {
+    fn note_lost(&mut self, before: Vec<Order>, limit: usize) {
         let clock = self.clock;
         let orders = &self.orders;
         let listed = |id: &str| orders.iter().any(|order| order.id == id);
         self.lost_orders
             .retain(|(at, order)| clock - at < LOST_ORDER_KEPT_MS && !listed(&order.id));
+        while self.lost_orders.len() > limit {
+            self.lost_orders.pop_front();
+        }
         for order in before {
             // Any row of it is newer evidence than a copy kept earlier.
             self.lost_orders.retain(|(_, kept)| kept.id != order.id);
             let open = !matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled);
             if open && !listed(&order.id) {
-                if self.lost_orders.len() == LOST_ORDERS_KEPT {
+                if self.lost_orders.len() == limit {
                     self.lost_orders.pop_front();
                 }
                 self.lost_orders.push_back((clock, order));
@@ -910,7 +913,7 @@ impl Store {
         if next != self.orders {
             self.orders_revision = self.orders_revision.saturating_add(1);
             let before = std::mem::replace(&mut self.orders, next);
-            self.note_lost(before);
+            self.note_lost(before, LOST_ORDERS_KEPT);
             self.changes.orders = true;
         } else if self.read_covers.any() {
             // The cover moved: send it, beside the unchanged rows.
@@ -932,7 +935,10 @@ impl Store {
     /// so they start empty and unloaded (markets and tickers stay).
     pub fn reset_account(&mut self) {
         let before = std::mem::take(&mut self.orders);
-        self.note_lost(before);
+        // These rows may be relisted by ORDERS. Reserve bounded room until
+        // set_orders removes those copies and restores the normal lost-row limit.
+        let limit = LOST_ORDERS_KEPT.saturating_add(before.len());
+        self.note_lost(before, limit);
         self.orders_revision = self.orders_revision.saturating_add(1);
         self.read_covers.reset();
         self.positions.clear();
@@ -956,7 +962,7 @@ impl Store {
         self.orders_revision = self.orders_revision.saturating_add(1);
         self.read_covers.mutated_all();
         let before = std::mem::replace(&mut self.orders, orders);
-        self.note_lost(before);
+        self.note_lost(before, LOST_ORDERS_KEPT);
         self.changes.orders = true;
         self.set_loaded(|loaded| loaded.orders = true);
     }
@@ -2173,6 +2179,39 @@ mod tests {
             stop_loss: None,
             extra: None,
         }
+    }
+
+    #[test]
+    fn account_reset_reserves_room_until_relisted_orders_are_removed() {
+        let mut store = Store::default();
+        store.set_orders(
+            (0..LOST_ORDERS_KEPT)
+                .map(|i| snapshot_order(&format!("lost-{i}")))
+                .collect(),
+        );
+        let open: Vec<_> = (0..=LOST_ORDERS_KEPT)
+            .map(|i| snapshot_order(&format!("open-{i}")))
+            .collect();
+        store.set_orders(open.clone());
+        store.reset_account();
+        assert_eq!(store.lost_orders.len(), LOST_ORDERS_KEPT + open.len());
+        for i in 0..LOST_ORDERS_KEPT {
+            assert!(store.lost_order(&format!("lost-{i}")).is_some());
+        }
+        store.set_orders(open);
+        assert_eq!(store.lost_orders.len(), LOST_ORDERS_KEPT);
+        for i in 0..LOST_ORDERS_KEPT {
+            assert!(store.lost_order(&format!("lost-{i}")).is_some());
+        }
+
+        // Truly omitted rows still obey the ordinary oldest-first bound.
+        store.reset_account();
+        store.set_orders(vec![]);
+        assert_eq!(store.lost_orders.len(), LOST_ORDERS_KEPT);
+        assert!(store.lost_order("lost-63").is_none());
+        assert!(store.lost_order("open-0").is_none());
+        assert!(store.lost_order("open-1").is_some());
+        assert!(store.lost_order("open-64").is_some());
     }
 
     #[test]

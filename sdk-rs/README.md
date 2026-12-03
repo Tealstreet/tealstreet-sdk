@@ -16,6 +16,11 @@ before the store builds lookup tables and native UI frames. Live recovery can
 still append an omitted ticker. Keeping the unused catalogue slots through frame
 projection raises the WASM memory high-water mark, which cannot shrink afterward.
 
+Lost-order cancel routing keeps the latest 64 dropped open rows for one day.
+An account reset temporarily allows another copy per previous order row, so rows
+about to be relisted cannot evict earlier lost orders. The incoming `ORDERS`
+section removes relisted copies before restoring the 64-row limit.
+
 Venue-reported positive position leverage is authoritative. Market settings,
 including successful settings writes, only fill unknown position leverage;
 they cannot confirm a new leverage for an existing position. Fills retain each
