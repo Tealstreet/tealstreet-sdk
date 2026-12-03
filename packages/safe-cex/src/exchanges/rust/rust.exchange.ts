@@ -1461,6 +1461,13 @@ export class RustEngineExchange extends BaseExchange {
     } catch (error) {
       this.pageBaseline = false;
       diagnosticConsole.error(`${this.name} source frame refused`, error);
+      // A refused frame may still have reset or revoked the engine's orders: publish its
+      // status now, so a cancel admitted before the periodic flush still waits for them.
+      try {
+        host.flush();
+      } catch (flushError) {
+        diagnosticConsole.error(`${this.name} flush after a refused source frame failed`, flushError);
+      }
       return false;
     }
   }
