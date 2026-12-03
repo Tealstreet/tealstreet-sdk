@@ -4063,16 +4063,9 @@
     },
     {
       "venue": "bybit",
-      "tapeSha256": "56798558c75cb19e17c87699cdac6e458702c96fe225fdf77fddf3861208990b",
+      "tapeSha256": "793bd01bc9fde94878ff461785282407d8bcfa16680554b7aa198a3cd891407c",
       "tape": "sdk-rs/harness/tapes/bybit-private.jsonl",
       "diagnostics": [
-        {
-          "divergence": "Execution count/order/size/price differs, including duplicate or average-price TS fills previously repaired only at the end.",
-          "keys": [
-            "checkpoint 1 account.fills.length",
-            "checkpoint 1 account.fills[0]"
-          ]
-        },
         {
           "divergence": "Native/caller client ID is missing or differs between the actual TS receiver and Rust frame.",
           "keys": [
@@ -4081,22 +4074,12 @@
             "account orders[6].clientOrderId",
             "checkpoint 0 account.orders[1].clientOrderId",
             "checkpoint 1 account.orders[1].clientOrderId",
-            "checkpoint 1 account.orders[2].clientOrderId",
-            "checkpoint 2 account.orders[1].clientOrderId",
             "checkpoint 2 account.orders[2].clientOrderId",
-            "checkpoint 2 account.orders[5].clientOrderId",
-            "checkpoint 3 account.orders[1].clientOrderId",
             "checkpoint 3 account.orders[2].clientOrderId",
-            "checkpoint 3 account.orders[5].clientOrderId",
             "checkpoint 4 account.orders[2].clientOrderId",
-            "checkpoint 4 account.orders[3].clientOrderId",
-            "checkpoint 4 account.orders[6].clientOrderId",
             "checkpoint 5 account.orders[2].clientOrderId",
-            "checkpoint 5 account.orders[3].clientOrderId",
-            "checkpoint 5 account.orders[6].clientOrderId",
             "checkpoint 6 account.orders[2].clientOrderId",
             "checkpoint 6 account.orders[3].clientOrderId",
-            "checkpoint 6 account.orders[6].clientOrderId",
             "checkpoint 7 account.orders[2].clientOrderId",
             "checkpoint 7 account.orders[3].clientOrderId",
             "checkpoint 7 account.orders[6].clientOrderId",
@@ -4108,11 +4091,7 @@
         {
           "divergence": "Open-order lifecycle, bracket shape, terminal retention or economic fields differ at this boundary.",
           "keys": [
-            "checkpoint 3 account.orders[5].rejectReason",
-            "checkpoint 4 account.orders[6].rejectReason",
-            "checkpoint 5 account.orders[6].rejectReason",
-            "checkpoint 6 account.orders[0].status",
-            "checkpoint 6 account.orders[6].rejectReason",
+            "checkpoint 4 account.orders[0].status",
             "checkpoint 7 account.orders[1].status",
             "checkpoint 7 account.orders[3].status",
             "checkpoint 7 account.orders[4].status",
@@ -4128,16 +4107,16 @@
             "account orders[5].parentId",
             "checkpoint 0 account.orders[2].parentId",
             "checkpoint 0 account.orders[3].parentId",
+            "checkpoint 1 account.orders[2].parentId",
             "checkpoint 1 account.orders[3].parentId",
-            "checkpoint 1 account.orders[4].parentId",
             "checkpoint 2 account.orders[3].parentId",
             "checkpoint 2 account.orders[4].parentId",
             "checkpoint 3 account.orders[3].parentId",
             "checkpoint 3 account.orders[4].parentId",
+            "checkpoint 4 account.orders[3].parentId",
             "checkpoint 4 account.orders[4].parentId",
-            "checkpoint 4 account.orders[5].parentId",
+            "checkpoint 5 account.orders[3].parentId",
             "checkpoint 5 account.orders[4].parentId",
-            "checkpoint 5 account.orders[5].parentId",
             "checkpoint 6 account.orders[4].parentId",
             "checkpoint 6 account.orders[5].parentId",
             "checkpoint 7 account.orders[4].parentId",
@@ -4175,14 +4154,14 @@
     },
     {
       "venue": "bybitdemo",
-      "tapeSha256": "54fb571d1e33aea9a1f14c235ed45c69c3b2198cb40e82cad27fdfc634bcab14",
+      "tapeSha256": "8a8f049e1a1c31dfbbd4b7b89a6a92eed31f100b479c1a695dbd390cfd8f38aa",
       "tape": "sdk-rs/harness/tapes/bybitdemo-private.jsonl",
       "diagnostics": [
         {
           "divergence": "Execution count/order/size/price differs, including duplicate or average-price TS fills previously repaired only at the end.",
           "keys": [
-            "checkpoint 2 account.fills.length",
-            "checkpoint 2 account.fills[1]"
+            "checkpoint 5 account.fills.length",
+            "checkpoint 5 account.fills[0]"
           ]
         },
         {
@@ -4210,20 +4189,20 @@
     },
     {
       "venue": "bybitinverse",
-      "tapeSha256": "f9253b219a9a58c3bb6ec891ace5540d156a31bef858789e3567dc9fc7afb719",
+      "tapeSha256": "0b122a4401c543bca09614d4379f95d1e44c907fa2b8684efff002b226eb4c55",
       "tape": "sdk-rs/harness/tapes/bybitinverse-private.jsonl",
       "diagnostics": [
         {
           "divergence": "Execution count/order/size/price differs, including duplicate or average-price TS fills previously repaired only at the end.",
           "keys": [
-            "checkpoint 2 account.fills.length",
-            "checkpoint 2 account.fills[1]"
+            "checkpoint 5 account.fills.length",
+            "checkpoint 5 account.fills[0]"
           ]
         },
         {
           "divergence": "Open-order lifecycle, bracket shape, terminal retention or economic fields differ at this boundary.",
           "keys": [
-            "checkpoint 5 account.orders[2].status"
+            "checkpoint 4 account.orders[1].status"
           ]
         },
         {
@@ -4270,20 +4249,13 @@
     },
     {
       "venue": "bybitspot",
-      "tapeSha256": "c0cf53f0f968673ce7878e2728f0623c6821257299e8849c3cbf309a58b312f8",
+      "tapeSha256": "82d065a3c23c310d0cba854f9e590a28e54a3b86a191ecbdecc6e8f7362ee223",
       "tape": "sdk-rs/harness/tapes/bybitspot-private.jsonl",
       "diagnostics": [
         {
-          "divergence": "Execution count/order/size/price differs, including duplicate or average-price TS fills previously repaired only at the end.",
-          "keys": [
-            "checkpoint 2 account.fills.length",
-            "checkpoint 2 account.fills[1]"
-          ]
-        },
-        {
           "divergence": "Open-order lifecycle, bracket shape, terminal retention or economic fields differ at this boundary.",
           "keys": [
-            "checkpoint 5 account.orders[1].status"
+            "checkpoint 2 account.orders[0].status"
           ]
         },
         {
@@ -4312,11 +4284,7 @@
             "checkpoint 5 markets[0].limits.amount.max",
             "checkpoint 5 markets[0].precision.amount",
             "checkpoint 5 markets[1].limits.amount.max",
-            "checkpoint 5 markets[1].precision.amount",
-            "checkpoint 6 markets[0].limits.amount.max",
-            "checkpoint 6 markets[0].precision.amount",
-            "checkpoint 6 markets[1].limits.amount.max",
-            "checkpoint 6 markets[1].precision.amount"
+            "checkpoint 5 markets[1].precision.amount"
           ]
         }
       ]
@@ -16972,19 +16940,13 @@
     },
     {
       "venue": "hyrotrader",
-      "tapeSha256": "d950c8d866bffaa14a08439a36b77174a3c8421155481accfede6dd5cd0b66ac",
+      "tapeSha256": "fda841cb48d50607465f2fcc3e49276600ad9407bc71861edd6bdecb14281976",
       "tape": "sdk-rs/harness/tapes/hyrotrader-private.jsonl",
       "diagnostics": [
         {
-          "divergence": "Native time-in-force is absent or differs in the TS/Rust order views.",
-          "keys": [
-            "checkpoint 3 account.orders[0].timeInForce"
-          ]
-        },
-        {
           "divergence": "Native/caller client ID is missing or differs between the actual TS receiver and Rust frame.",
           "keys": [
-            "checkpoint 3 account.orders[0].clientOrderId"
+            "checkpoint 2 account.orders[0].clientOrderId"
           ]
         },
         {

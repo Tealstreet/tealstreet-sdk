@@ -31,6 +31,10 @@ are documented in [`sdk-rs/venues/bybit/README.md`](sdk-rs/venues/bybit/README.m
 The engine owns the clocks and fences; only a validated native `10006` rejection
 is known, never resendable. Contradictory and unproven responses remain Unknown.
 
+A Bybit amend ack answers the command but never moves a row or removes a leg: it asks
+for an order census (a snapshot on HyroTrader), and only that census and private frames
+move rows (TEAL-226). See [`sdk-rs/venues/bybit/README.md`](sdk-rs/venues/bybit/README.md#amend-acknowledgements-teal-226).
+
 Hyperliquid candle reads retain their original deadline while a requested public
 catalogue row is pending and its discovery is reading or retrying; stalled
 discovery refuses at once as unavailable. Known markets stay immediate; settled
