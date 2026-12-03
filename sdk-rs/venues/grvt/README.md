@@ -79,6 +79,7 @@ that then aborts (an execution raced the cancel) leaves the row Canceling, never
 Open, and the order census that follows may remove it. Until a terminal frame of
 that lifecycle (same native id or creation time) arrives, its order frames are
 still accepted despite the census tombstone: the fill progress they carry is
-recorded, and the terminal frame ends the store's lost-order copy. Non-terminal
-frames never bring the row back. Any other tombstoned lifecycle keeps dropping
-its late frames.
+recorded, and the terminal frame ends the store's lost-order copy. A terminal
+frame without a native id keeps the one already known, so no later frame of the
+lifecycle passes as a new one. Non-terminal frames never bring the row back.
+Any other tombstoned lifecycle keeps dropping its late frames.

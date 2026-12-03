@@ -4047,6 +4047,12 @@ fn review_a_a_lost_rows_refused_cancel_keeps_its_copy_for_a_retry() {
 /// lifecycle's delayed frames must still be accepted, never dropped by its tombstone.
 #[test]
 fn a_fill_during_an_acknowledged_amend_cancel_survives_an_empty_census() {
+    acknowledged_amend_cancel_with_a_delayed_fill(false);
+    // A sparse terminal frame without the native id must not let a later frame
+    // of the known lifecycle pass as a new one and reopen the order.
+    acknowledged_amend_cancel_with_a_delayed_fill(true);
+}
+fn acknowledged_amend_cancel_with_a_delayed_fill(sparse: bool) {
     let (mut e, socket) = authenticated();
     seed(&mut e);
     let get = http(
@@ -4116,7 +4122,10 @@ fn a_fill_during_an_acknowledged_amend_cancel_survives_an_empty_census() {
     let census = http(census, "open_orders");
     reply(&mut e, &census, 200, r#"{"r":[]}"#);
     assert!(e.store().order("42").is_none());
-    let delayed = order_frame("CANCELLED", "0.3", "1700000000010000000");
+    let mut delayed = order_frame("CANCELLED", "0.3", "1700000000010000000");
+    if sparse {
+        delayed = delayed.replace("\"oi\":\"0x1234\",", "");
+    }
     e.handle(
         NOW + 5.,
         Event::WsMessage {

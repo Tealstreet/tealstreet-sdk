@@ -2218,6 +2218,20 @@ impl Grvt {
                         let native = decoded.native_id;
                         let mut order = decoded.order;
                         if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                            // A sparse terminal frame keeps the lifecycle's known native id:
+                            // a None would let its later frames pass as a new lifecycle.
+                            let native = native.or_else(|| {
+                                self.account
+                                    .acked_cancels
+                                    .remove(&order.id)
+                                    .and_then(|(native, _)| native)
+                                    .or_else(|| {
+                                        self.account
+                                            .terminal
+                                            .get(&order.id)
+                                            .and_then(|(_, native)| native.clone())
+                                    })
+                            });
                             self.account.acked_cancels.remove(&order.id);
                             self.remember_terminal(order.id.clone(), updated_ns, native);
                             cx.store.remove_orders(&[&order.id]);
