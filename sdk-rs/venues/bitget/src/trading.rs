@@ -1420,6 +1420,20 @@ impl BitgetFutures {
         true
     }
 
+    /// A dropped row's kept copy, when its cancel route is still proven: a trigger
+    /// order routes by its plan entry (`cancel_calls`), which a later source frame
+    /// may no longer carry, and a guessed plan type or endpoint could read 25204 as done.
+    fn routable_lost_order<'s>(
+        &self,
+        store: &'s safe_cex_engine::Store,
+        id: &str,
+    ) -> Option<&'s Order> {
+        store.lost_order(id).filter(|order| {
+            !(is_algo(order.kind) && (order.parent_id.is_none() || self.account.uta))
+                || self.account.plans.contains_key(&order.id)
+        })
+    }
+
     fn plan_job(&self, cx: &Cx<'_, Pending>, job: &mut Job) -> Result<(), String> {
         match &job.intent {
             Command::PlaceOrders { orders, .. } => {
@@ -1444,7 +1458,7 @@ impl BitgetFutures {
                             Ok(native_id(order))
                         } else if self.trading.acknowledged.contains_key(id) {
                             Ok(id.clone())
-                        } else if let Some(order) = cx.store.lost_order(id) {
+                        } else if let Some(order) = self.routable_lost_order(cx.store, id) {
                             lost.push(order.clone());
                             Ok(native_id(order))
                         } else {
@@ -1486,7 +1500,7 @@ impl BitgetFutures {
                         match cx
                             .store
                             .order(&named.id)
-                            .or_else(|| cx.store.lost_order(&named.id))
+                            .or_else(|| self.routable_lost_order(cx.store, &named.id))
                         {
                             Some(order) => Ok(order.clone()),
                             None if *own_orders => Ok(named.limit_stand_in()),
@@ -4925,6 +4939,10 @@ fn restore_canceling(cx: &mut Cx<'_, Pending>, call: &Planned) {
         _ => &[],
     };
     for order in orders {
+        // A dropped row's kept copy was never marked; an update would end a size-0 stop's copy.
+        if cx.store.order(&order.id).is_none() {
+            continue;
+        }
         cx.store.update_order(&order.id, |current| {
             if current.status == OrderStatus::Canceling {
                 current.status = order.status;
