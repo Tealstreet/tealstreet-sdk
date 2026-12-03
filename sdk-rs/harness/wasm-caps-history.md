@@ -3067,6 +3067,22 @@ The Phemex replace-ack census (TEAL-275) adds bounded re-reads and frame-fed ame
 tracking. At #4042 head `ad9f4993`, the Phemex family measures 2347801 and
 `combined consumers` measures 18592417 (job 144506039136). Rule 17 gives
 
+## 2026-12-03 — #4082 raises the combined cap at 83f82f9e
+
+The Bitget/BloFin lone-leg cancel fix adds preset-leg clears to the Bitget module. At #4082
+head `83f82f9e`, `replay combined consumers` measures 18589192 (job 144506651967) and every
+venue family passes. Rule 17 gives ceil((18589192 + 10 KiB) / 1 KiB) KiB = 18599936.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18589192 | 18588672 | 18599936 |
+
+## 2026-12-03 — #4082 raises the Bitget and combined caps at 05effdae
+
+After merging master `7c304680` (#4070 and #4078), #4082 head `05effdae` measures the Bitget
+family at 3031209 (`wasm family (bitget)` job 144535016870; bitgetusdc shares the module) and
+`replay combined consumers` at 18608536 (job 144535016787). Rule 17 gives
+
 ## 2026-12-03 — #4071 raises every family cap and combined at 3b22f97c
 
 TEAL-303 adds per-command pinned rows for UI-only cancels to the shared engine store, so every
@@ -3088,6 +3104,19 @@ After merging master `7c304680` (#4070 and #4078), #4042 head `69544ac6` measure
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18613252 | 18608128 | 18624512 |
+
+| bitget | 3031209 | 3024896 | 3042304 |
+| combined | 18608536 | 18608128 | 18619392 |
+
+## 2026-12-03 — #4082 raises the combined cap at 495362c8
+
+After merging master `9e458bbf` (#4042), #4082 head `495362c8` measures `replay combined consumers` at
+18627041 (job 144584396242); every venue family passes. Rule 17 gives
+ceil((18627041 + 10 KiB) / 1 KiB) KiB = 18637824.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18627041 | 18624512 | 18637824 |
 
 | combined | 18664597 (job 144568594989) | 18608128 | 18675712 |
 | apexomni | 2332787 (job 144568595538) | 2318336 | 2343936 |

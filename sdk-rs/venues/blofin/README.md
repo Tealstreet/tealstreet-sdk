@@ -48,6 +48,12 @@ stays unconfirmed. Legacy TS
 cancelled and re-placed such an entry, which lost it to any of those refusals;
 this is a deliberate parity exception.
 
+An attached leg's native cancel target is its entry, so cancelling only the leg
+would cancel the entry. A listed inline leg named without its entry is refused
+NotSent before any write; named with its entry, it rides the entry's one cancel.
+The docs say amend-order removes a leg whose trigger price is sent as `0`, but how a
+removed leg reads back has not been captured, and every native edit here must read back.
+
 Leg edits on a partly filled entry keep the guarded cancel and re-place. Between
 the cancel and the replacement the entry is read through `order-detail`: it must
 read `canceled`/`partially_canceled` with the fills the replacement was planned

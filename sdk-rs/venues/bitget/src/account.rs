@@ -3773,7 +3773,7 @@ fn order_row_symbol(store: &safe_cex_engine::Store, item: &str) -> String {
 }
 
 /// A leg mapped from a limit row's preset TP/SL, unlike a strategy order's legs, which set a trigger.
-fn is_preset_child(order: &Order) -> bool {
+pub(crate) fn is_preset_child(order: &Order) -> bool {
     order.parent_id.is_some() && order.trigger_type.is_none()
 }
 

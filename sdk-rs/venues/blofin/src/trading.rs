@@ -2377,6 +2377,22 @@ impl Blofin {
                             );
                         }
                     }
+                    // An inline leg's native cancel target is its entry: alone, that cancel
+                    // ends the entry. No removal of only the leg is proven, so it refuses.
+                    if let Some(leg) = ids.iter().find(|id| {
+                        cx.store.order(id).is_some_and(|o| {
+                            matches!(o.kind, OrderType::StopLoss | OrderType::TakeProfit)
+                                && !matches!(o.status, OrderStatus::Closed | OrderStatus::Canceled)
+                        }) && self.account.sources.get(*id).is_some_and(|s| {
+                            s.tpsl_id.is_empty()
+                                && !s.order_id.is_empty()
+                                && !ids.contains(&s.order_id)
+                        })
+                    }) {
+                        return Err(format!(
+                            "Order {leg} is attached to its entry, so it wasn’t cancelled: BloFin would cancel the entry with it. Edit it, or cancel the entry."
+                        ));
+                    }
                     let mut preserved = Vec::new();
                     let mut seen = HashSet::new();
                     for id in &ids {
