@@ -110,7 +110,9 @@ are re-read over REST every 5 s tick; flat accounts keep the 60 s safety reconci
 
 - PnL: a linear position's unrealized PnL moves from the mark its row was valued
   at to a ticker mark observed strictly after that row (a REST row dates from when
-  its read was sent). Inverse, option and HyroTrader rows keep the venue's figure.
+  its read was sent). Rows without a valid positive `markPrice` keep the venue's
+  PnL and contribute no mark adjustment to `free`, including USDC rows. Inverse,
+  option and HyroTrader rows also keep the venue's figure.
 - Base: when a wallet arrives (and once positions have loaded), each open row's
   PnL and mark are captured as that wallet saw them. A positions read sent within
   1 s of a REST wallet read and landing after it recaptures its own rows at the
@@ -122,11 +124,18 @@ are re-read over REST every 5 s tick; flat accounts keep the 60 s safety reconci
 - `total` is equity less the captured PnL of the same rows `upnl` covers, so
   `total + upnl` is the wallet's equity when it arrives and no later read moves
   `total`. Before positions load, and on HyroTrader, it stays `equity − PnL`.
-- Unified `free` moves by what marks moved the open linear positions since the
-  capture (latest mark less captured mark, times current size). Fills are not
-  mark moves: their realized PnL arrives with their wallet push. If that push
+- Unified `free` carries the mark adjustment of the remaining open linear
+  contracts since capture. On a size increase, the existing contracts retain their
+  adjustment and the added contracts start at the new row's valuation mark; later
+  marks apply to the combined size. A reduction retains the remaining size's
+  proportional share, and a close or side reversal drops the old adjustment.
+  These rules apply to position pushes and REST rows alike. Missing anchors drop
+  the adjustment; a later anchored row starts at its own mark. Fills' realized
+  PnL, fees and margin changes wait for their wallet push or the next successful
+  wallet read (scheduled every 5 s while open); network delay or failure can extend
+  that wait. They are not inferred from a size change. If that push
   beats the fill's position frame, `total` keeps the closed row's PnL until the
-  next wallet read (at most one 5 s tick). Classic and coin-only `free` and
+  next successful wallet read. Classic and coin-only `free` and
   `used` wait for the next wallet.
 - A wallet push drops any wallet read still in flight, so an older read never
   overwrites it.
