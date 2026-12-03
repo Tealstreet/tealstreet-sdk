@@ -69,43 +69,6 @@ authorize another physical attempt of that write or release its uncertainty
 fence. Documented signature refusals at non-ambiguous statuses keep their bounded
 retry; account and prerequisite read retries are unchanged.
 
-## Amend read-back (TEAL-226)
-
-Crypto.com documents an amend ack as "simply a confirmation of the request", and
-says `amend-order` "performs cancel and then create behind the scene". So the ack
-alone never moves the stored row. The command still succeeds at the ack; only the
-row waits.
-
-When the ack names the amended `order_id`, the order is read back by id:
-`private/get-order-detail` for a limit, `private/advanced/get-order-detail` for a
-trigger order. An ack naming another order proves nothing about this one; it
-sends no read and owes an order census. A read that rests and shows the requested
-`limit_price` (or `ref_price`) and `quantity` is the newest state there is unless
-the stored row is newer. The row then moves to the read's own row, stamped with
-its `update_time` and keeping the larger fill, even if it changed since planning.
-These move nothing:
-
-- a stored row newer than the read, since the newer write already stands;
-- a stored row at the read's own time showing a different price or size, which
-  owes an order census;
-- a failed, refused, unconfirming or untimed read, which owes an order census.
-
-An owed census (`orders_owed`) makes the next cycle read the orders, whatever the
-four-cycle rhythm says. One owed after a cycle's order read went out runs another
-cycle.
-
-Every frame and census row is ordered by its `update_time` against the stored
-row's `last_update`. One older than the stored row moves no price or size but
-advances a larger fill. A frame at its time showing a different price or size is
-treated the same and also owes a census. A census row at that time applies: a
-write after the census went out keeps its newer order version, so the census is
-the later state and settles the tie without another read. Otherwise the newer row
-applies and still keeps the larger fill. A time more than five minutes ahead of the clock takes the stored row's time
-instead, so one skewed row cannot hold the order off for good.
-
-The private replay tape records the amend's `get-order-detail` answer, so the
-replay exercises the read-back rather than its failure path.
-
 ## Unknown-outcome telemetry
 
 Crypto.com opts into the engine's immutable Unknown-outcome hook. Native-decoded

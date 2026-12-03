@@ -1,7 +1,6 @@
 //! Crypto.com Exchange v1 perpetual derivatives on the sans-I/O engine.
 use safe_cex_engine::ControlFrame;
 mod account;
-mod amend_read_back;
 mod depth_query;
 mod history;
 mod identity;
@@ -57,8 +56,6 @@ pub enum Pending {
         context: safe_cex_engine::request_context::Context,
     },
     Account(account::Request),
-    /// An acknowledged amend's order, read back before its row moves (TEAL-226).
-    AmendReadBack(Box<amend_read_back::Request>),
     Trade(trading::Request),
     History(history::Request),
     PublicTrades(Box<public_trades::Request>),
@@ -771,10 +768,7 @@ impl Venue for Cryptocom {
         match pending {
             Pending::History(request) => self.history_item(cx, request, item),
             Pending::PublicTrades(trade) => trade.item(cx, item),
-            Pending::Trade(_)
-            | Pending::Identity(_)
-            | Pending::BookQuery { .. }
-            | Pending::AmendReadBack(_) => {}
+            Pending::Trade(_) | Pending::Identity(_) | Pending::BookQuery { .. } => {}
             Pending::Account(request) => self.account_item(cx, request, item),
             Pending::Markets {
                 rows,
@@ -894,15 +888,6 @@ impl Venue for Cryptocom {
             self.trade_response(cx, request, response);
             return;
         }
-        if let Pending::AmendReadBack(request) = pending {
-            let context = request.context.context().clone();
-            let delivered = cx.validate_background_read_http_delivery(&context).is_ok();
-            let _ = cx.finish_http_context(&context);
-            if delivered {
-                self.amend_read_back_response(cx, *request, response.body);
-            }
-            return;
-        }
         let error = match serde_json::from_str::<RestEnvelope>(response.body) {
             Ok(e) if e.code != 0 => Some(format!("Crypto.com API Error {}: {}", e.code, e.message)),
             _ if !(200..300).contains(&response.status) => {
@@ -937,10 +922,7 @@ impl Venue for Cryptocom {
             return;
         }
         match pending {
-            Pending::Trade(_)
-            | Pending::Identity(_)
-            | Pending::BookQuery { .. }
-            | Pending::AmendReadBack(_) => unreachable!(),
+            Pending::Trade(_) | Pending::Identity(_) | Pending::BookQuery { .. } => unreachable!(),
             Pending::History(request) => self.history_response(cx, request),
             Pending::PublicTrades(trade) => self.public_trades_response(cx, *trade, response, None),
             Pending::Account(request) => self.account_response(cx, request),
@@ -1069,9 +1051,6 @@ impl Venue for Cryptocom {
             reads::FailureRecovery::Strict
         };
         match pending {
-            pending @ Pending::AmendReadBack(_) => {
-                self.amend_read_back_failed(cx, pending, missing_list())
-            }
             Pending::Identity(request) => self.identity_reject(cx, request, missing_list()),
             Pending::History(request) => self.history_failed(cx, request, missing_list(), recovery),
             Pending::Account(request) => {
@@ -1104,7 +1083,6 @@ impl Venue for Cryptocom {
         error: safe_cex_engine::VenueError,
     ) {
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
-            pending @ Pending::AmendReadBack(_) => self.amend_read_back_failed(cx, pending, error),
             Pending::Identity(request) => self.identity_reject(cx, request, error),
             Pending::History(request) => self.history_reject(cx, request, error),
             Pending::Trade(request) => self.trade_reject(cx, request, error),
@@ -1128,7 +1106,6 @@ impl Venue for Cryptocom {
         error: safe_cex_engine::VenueError,
     ) {
         match pending {
-            pending @ Pending::AmendReadBack(_) => self.amend_read_back_failed(cx, pending, error),
             Pending::Trade(request) => self.trade_failed(cx, request, error),
             Pending::Identity(request) => self.identity_failed(cx, request, error),
             Pending::History(request) => {
@@ -1155,11 +1132,6 @@ impl Venue for Cryptocom {
             let _ = cx.finish_http_context(context);
         }
         match pending {
-            pending @ Pending::AmendReadBack(_) => self.amend_read_back_failed(
-                cx,
-                pending,
-                safe_cex_engine::VenueError::new(error).kind(safe_cex_engine::ErrorKind::Network),
-            ),
             Pending::BookQuery { context } => {
                 let _ = cx.fail_context(
                     &context,

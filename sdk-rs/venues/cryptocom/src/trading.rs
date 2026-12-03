@@ -59,16 +59,11 @@ fn local_mutation_policy() -> Policy {
 #[derive(Clone)]
 pub enum Call {
     Place(Option<OrderIdentityReceipt>),
-    /// Its read-back, sent once the ack names the order (TEAL-226).
-    Amend(Box<crate::amend_read_back::ReadBack>),
+    Amend,
     Cancel,
     CancelSymbol,
-    LeverageAccount {
-        leverage: f64,
-    },
-    Leverage {
-        leverage: f64,
-    },
+    LeverageAccount { leverage: f64 },
+    Leverage { leverage: f64 },
 }
 #[derive(Clone)]
 pub struct Step {
@@ -377,12 +372,6 @@ impl Cryptocom {
                 let mut params = Params::default()
                     .text("order_id", &id)
                     .text("new_quantity", num::format(amount));
-                let read = crate::amend_read_back::ReadBack::new(
-                    order,
-                    advanced(order.kind),
-                    price,
-                    amount,
-                );
                 let path = if advanced(order.kind) {
                     params = params.text("new_ref_price", num::format(price));
                     "private/advanced/amend-order"
@@ -397,7 +386,7 @@ impl Cryptocom {
                     Ok(single(Step {
                         path,
                         params,
-                        call: Call::Amend(Box::new(read)),
+                        call: Call::Amend,
                     })),
                 )
             }
@@ -960,7 +949,7 @@ impl Cryptocom {
         };
         let parsed = match &envelope {
             Ok(envelope) if envelope.code == 0 && (200..300).contains(&response.status) => {
-                if let Call::Place(_) | Call::Amend(_) = request.step.call {
+                if let Call::Place(_) | Call::Amend = request.step.call {
                     #[derive(Deserialize)]
                     struct Created<'a> {
                         #[serde(borrow)]
@@ -998,7 +987,6 @@ impl Cryptocom {
             )),
             Err(_) => Err("invalid Crypto.com response".into()),
         };
-        let acked = parsed.as_ref().ok().cloned().flatten();
         let fact = match parsed {
             Ok(order_id) => {
                 if let Some(id) = &order_id
@@ -1087,20 +1075,11 @@ impl Cryptocom {
             let _ = cx.command_error_context(context, message);
         }
         if accepted {
-            match &request.step.call {
-                Call::Amend(read) => {
-                    cx.store.invalidate_order_snapshots();
-                    // An ack naming another order proves nothing about this one.
-                    if acked.as_deref() == Some(read.id()) {
-                        self.send_amend_read_back(cx, (**read).clone());
-                    } else {
-                        self.reconcile(cx);
-                    }
-                }
-                Call::Place(_) | Call::Cancel | Call::CancelSymbol => {
+            match request.step.call {
+                Call::Place(_) | Call::Amend | Call::Cancel | Call::CancelSymbol => {
                     cx.store.invalidate_order_snapshots()
                 }
-                &Call::Leverage { leverage } => {
+                Call::Leverage { leverage } => {
                     let settings: Vec<_> = cx
                         .store
                         .markets()
@@ -1123,7 +1102,7 @@ impl Call {
     fn intent(&self) -> Intent {
         match self {
             Self::Place(_) => Intent::Place,
-            Self::Amend(_) => Intent::Amend,
+            Self::Amend => Intent::Amend,
             Self::Cancel | Self::CancelSymbol => Intent::Cancel,
             Self::Leverage { .. } => Intent::Setting,
             Self::LeverageAccount { .. } => Intent::Read,

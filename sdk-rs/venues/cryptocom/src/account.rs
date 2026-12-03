@@ -15,24 +15,6 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
-/// How far a venue time may run ahead of the clock and still order writes.
-const MAX_VENUE_TIME_AHEAD_MS: f64 = 300_000.0;
-
-/// Whether two rows of one order differ in price or size.
-pub(crate) fn differs(a: &Order, b: &Order) -> bool {
-    let near = |x: f64, y: f64| (x - y).abs() <= y.abs() * 1e-9 + 1e-12;
-    !near(a.price, b.price) || !near(a.amount, b.amount)
-}
-
-/// `order` with the larger of its own fill and `stored`'s, and what is left of it.
-pub(crate) fn with_larger_fill(mut order: Order, stored: &Order) -> Order {
-    if stored.filled > order.filled {
-        order.filled = stored.filled;
-        order.remaining = (order.amount - order.filled).max(0.0);
-    }
-    order
-}
-
 /// How soon `readPositions` tries again after a read a newer stream row held.
 const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
 /// A skipped row is an error only when the store has no copy for it to keep.
@@ -104,9 +86,6 @@ pub struct Account {
     order_token: Option<OrderSnapshotToken>,
     /// An uncertain placement asked for an order read dispatched after its mark.
     reconcile_owed: bool,
-    /// An unconfirmed amend owes an order census (TEAL-226): the next cycle reads the
-    /// orders, and one owed after that cycle's order read went out runs another.
-    orders_owed: bool,
     /// The order read in flight started after every such ask, so it may release the fence.
     order_read_fresh: bool,
     /// Bumped at every write dispatch and end. A census whose count moved between its
@@ -231,19 +210,12 @@ impl OrderRow<'_> {
                     _ => Some(TimeInForce::GoodTillCancel),
                 }
             },
-            // A venue time far ahead of the clock would hold every later write off for
-            // good: it takes the stored row's time instead (TEAL-226).
-            last_update: match self
+            last_update: self
                 .update_time
                 .or(self.time_updated)
                 .or(self.create_time)
                 .or(self.time_created)
-            {
-                Some(at) if at > now + MAX_VENUE_TIME_AHEAD_MS => {
-                    known.map_or(now, |o| o.last_update)
-                }
-                at => at.unwrap_or(now),
-            },
+                .unwrap_or(now),
             trigger_type: None,
             take_profit: None,
             stop_loss: None,
@@ -479,18 +451,6 @@ impl Cryptocom {
         } else if !self.account.busy {
             self.account.reconcile_owed = true;
         }
-        self.reconcile(cx);
-    }
-    /// A row written outside the stream (a proven amend) counts as the newest write.
-    pub(crate) fn order_written(&mut self, id: &str) {
-        self.account.revision += 1;
-        self.account
-            .order_versions
-            .insert(id.to_owned(), self.account.revision);
-    }
-    /// An order census that survives a cycle already in flight.
-    pub(crate) fn owe_order_census(&mut self, cx: &mut Cx<'_, Pending>) {
-        self.account.orders_owed = true;
         self.reconcile(cx);
     }
     pub(crate) fn reconcile(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -910,10 +870,7 @@ impl Cryptocom {
                         "missing balance summary",
                     );
                 }
-                if self.account.count.is_multiple_of(4)
-                    || self.account.reconcile_owed
-                    || self.account.orders_owed
-                {
+                if self.account.count.is_multiple_of(4) || self.account.reconcile_owed {
                     let Some(token) = cx.store.begin_orders_snapshot() else {
                         cx.notice(
                             Level::Error,
@@ -928,7 +885,6 @@ impl Cryptocom {
                     self.account.order_read_fresh =
                         std::mem::take(&mut self.account.reconcile_owed);
                     self.account.census_writes = self.account.writes;
-                    self.account.orders_owed = false;
                     self.read_account(cx, Read::Orders, 0);
                 } else {
                     self.account.count += 1;
@@ -986,19 +942,11 @@ impl Cryptocom {
                                     })
                                     .cloned(),
                             );
-                            // A stored row newer than the census row stands, with the larger
-                            // fill (TEAL-226). One at the same time was written before the
-                            // census went out (a later write keeps its newer version above),
-                            // so the census is the later state and settles it (Codex on #4026).
                             for row in &mut regular {
-                                let Some(live) = current.iter().find(|live| live.id == row.id)
-                                else {
-                                    continue;
-                                };
-                                if live.last_update > row.last_update {
-                                    *row = with_larger_fill(live.clone(), row);
-                                } else if row.status == OrderStatus::Open {
-                                    *row = with_larger_fill(row.clone(), live);
+                                if let Some(live) = current.iter().find(|live| live.id == row.id)
+                                    && live.last_update > row.last_update
+                                {
+                                    *row = live.clone();
                                 }
                             }
                             self.account
@@ -1018,7 +966,7 @@ impl Cryptocom {
                     }
                     self.account.count += 1;
                     self.schedule_reconcile(cx);
-                    if self.account.reconcile_owed || self.account.orders_owed {
+                    if self.account.reconcile_owed {
                         self.reconcile(cx);
                     }
                 }
@@ -1089,37 +1037,13 @@ impl Cryptocom {
                         self.account.advanced_orders.insert(id(row.order_id));
                     }
                     let order = row.order(cx.now, cx.store.order(&id(row.order_id)));
-                    let stored = cx.store.order(&order.id).cloned();
-                    let tie = stored.as_ref().is_some_and(|stored| {
-                        stored.last_update == order.last_update
-                            && order.status == OrderStatus::Open
-                            && differs(stored, &order)
-                    });
-                    if let Some(stored) = stored
-                        .as_ref()
-                        .filter(|stored| stored.last_update > order.last_update || tie)
+                    if cx
+                        .store
+                        .order(&order.id)
+                        .is_some_and(|o| o.last_update > order.last_update)
                     {
-                        // Older than the stored row, or at its time showing something
-                        // else: only its fill, which never runs backwards, is taken, and
-                        // a tie is read again (TEAL-226).
-                        if order.filled > stored.filled {
-                            let filled = order.filled;
-                            cx.store.update_order(&order.id, |stored| {
-                                stored.filled = filled;
-                                stored.remaining = (stored.amount - filled).max(0.0);
-                            });
-                        }
-                        if tie {
-                            self.owe_order_census(cx);
-                        }
                         return;
                     }
-                    let order = match &stored {
-                        Some(stored) if order.status == OrderStatus::Open => {
-                            with_larger_fill(order, stored)
-                        }
-                        _ => order,
-                    };
                     if self.account.terminal.contains(&order.id)
                         && order.status == OrderStatus::Open
                     {

@@ -11195,7 +11195,7 @@
     {
       "venue": "cryptocom",
       "tape": "sdk-rs/harness/tapes/cryptocom-private.jsonl",
-      "tapeSha256": "910bb758aec2fe5fa147899c046a93eafbd6b875face6202bfdd8dcaf3898bae",
+      "tapeSha256": "4f8906f32518d5ef67894073bc93b78897dda4aa6a66cb5e9738b8e41e6894fd",
       "diagnostics": [
         {
           "failures": [
@@ -11205,14 +11205,6 @@
           "category": "ts-unsupported",
           "rationale": "AGT-83: Rust sends the venue's native per-execution id as the live Fill id, so equal partial fills of one order stay distinct from a replay. The cryptocom TypeScript reference emits the order id as the fill id and carries no execution identity.",
           "evidence": "sdk-rs/harness/tapes/cryptocom-private.jsonl live execution rows carry native ids; the venue crate's unit tests pin Fill.id to them with order_id unchanged (AGT-83)."
-        },
-        {
-          "failures": [
-            "checkpoint 4 account.orders[0].price: ts=90500.04 rust=90510"
-          ],
-          "category": "rust-better",
-          "rationale": "TEAL-226: Crypto.com's amend ack does not prove the edit, so Rust reads the order back with get-order-detail (a Rust-only tape request) and moves the row once that read shows the new price. TypeScript sends no read-back and keeps the pre-amend price until the later user.order frame.",
-          "evidence": "sdk-rs/harness/private-tape-cryptocom.mjs records the get-order-detail read-back after amend-order; sdk-rs/venues/cryptocom/tests/amend_read_back.rs pins that only a confirming read moves the row."
         }
       ]
     },
