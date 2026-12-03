@@ -202,9 +202,10 @@ fn list(raw: &RawValue) -> Result<&RawValue, Malformed> {
     object(raw)?.required("list")
 }
 
-/// Reuse the strict object decoder for owned create-batch scope, preserving
-/// the map and positional sequence forms accepted by the former serde structs.
-pub(crate) fn reduce_only_batch_targets(body: &str) -> Option<Vec<(String, String)>> {
+/// Each create-batch row's symbol and side, through the strict object decoder,
+/// preserving the map and positional sequence forms accepted by the former serde
+/// structs. Any row may resize reduce-only peers: a fill that shrinks the position.
+pub(crate) fn batch_targets(body: &str) -> Option<Vec<(String, String)>> {
     let raw: &RawValue = serde_json::from_str(body).ok()?;
     let requests = if is_object(raw) {
         object(raw).ok()?.required("request").ok()?
@@ -223,13 +224,13 @@ pub(crate) fn reduce_only_batch_targets(body: &str) -> Option<Vec<(String, Strin
     for row in rows {
         let target = if is_object(row) {
             let fields = object(row).ok()?;
-            if fields.required("reduceOnly").ok()?.get().trim() != "true" {
+            if !fields.raw("reduceOnly").ok()?.is_none_or(optional_bool) {
                 return None;
             }
             (fields.text("symbol").ok()??, fields.text("side").ok()??)
         } else {
             let fields = elements(row).ok()?;
-            if fields.len() != 3 || fields[2].get().trim() != "true" {
+            if fields.len() != 3 || !optional_bool(fields[2]) {
                 return None;
             }
             (string(fields[0]).ok()?, string(fields[1]).ok()?)
@@ -237,6 +238,10 @@ pub(crate) fn reduce_only_batch_targets(body: &str) -> Option<Vec<(String, Strin
         targets.push(target);
     }
     Some(targets)
+}
+
+fn optional_bool(raw: &RawValue) -> bool {
+    matches!(raw.get().trim(), "true" | "false" | "null")
 }
 
 fn code(raw: &RawValue) -> Result<i64, Malformed> {

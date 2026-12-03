@@ -143,8 +143,10 @@ may already have cancelled a stop retain Unknown and Open Orders guidance.
 This per-engine budget cannot account for another app or engine using the same UID.
 
 Create-batch may acknowledge a reduce-only peer resize alongside the new order.
+Any order whose fill shrinks the position does this, reduce-only or not (live,
+2026-12-03: a marketable plain sell listed the new order, then the resized peer).
 Immediately before dispatch, the native plan snapshots bounded open, nonvirtual,
-same-symbol/same-side reduce-only peer IDs, only for an entirely reduce-only batch.
+same-symbol/same-side reduce-only peer IDs for every create-batch.
 Aligned response/status rows may subtract those known peers; requested echoes
 match their targets, and a single remaining unnamed identity is unambiguous.
 Multiple unnamed new identities, foreign/duplicate IDs, conflicting echoes,

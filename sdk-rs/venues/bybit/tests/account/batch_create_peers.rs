@@ -48,8 +48,12 @@ fn protected_position(partial_tp: bool) -> Harness {
 }
 
 fn slice(h: &mut Harness, command: u32) -> HttpRequest {
+    sell(h, command, true)
+}
+
+fn sell(h: &mut Harness, command: u32, reduce_only: bool) -> HttpRequest {
     let mut order = limit("BTCUSDT", OrderSide::Sell, 0.001, 63_940.1);
-    order.reduce_only = Some(true);
+    order.reduce_only = Some(reduce_only);
     place(h, command, vec![order]);
     let request = h.take("/v5/order/create-batch");
     let body: serde_json::Value = serde_json::from_str(body(&request)).unwrap();
@@ -59,7 +63,7 @@ fn slice(h: &mut Harness, command: u32) -> HttpRequest {
         "one physical target, not two sends"
     );
     assert_eq!(body["request"][0]["qty"], "0.001");
-    assert_eq!(body["request"][0]["reduceOnly"], true);
+    assert_eq!(body["request"][0]["reduceOnly"], reduce_only);
     request
 }
 
@@ -105,6 +109,28 @@ fn create_batch_reduce_only_peer_resize_returns_only_the_new_slice() {
     }
 }
 
+/// Live 2026-12-03: a marketable sell that is not reduce-only shrank the position;
+/// the ack named the new order, then the resized reduce-only peer, neither echoed.
+#[test]
+fn create_batch_position_reducing_fill_peer_resize_returns_only_the_new_order() {
+    for reversed in [false, true] {
+        let mut h = protected_position(false);
+        let request = sell(&mut h, 6106, false);
+        let ids = if reversed {
+            [PEER, SLICE]
+        } else {
+            [SLICE, PEER]
+        };
+        h.reply(request.id, 200, &answer(&ids, &[0, 0]));
+        let result = h.result(6106).expect("native command settles");
+        let ids: Vec<String> = serde_json::from_str(result.as_ref().unwrap()).unwrap();
+        assert_eq!(ids, [SLICE], "the peer is not a caller order");
+        assert!(!h.unknown.contains(&6106));
+        assert!(!h.has_request("/v5/order/create-batch"));
+        assert!(!h.has_request("/v5/order/create"));
+    }
+}
+
 #[test]
 fn create_batch_peer_proof_keeps_misaligned_foreign_and_contradictory_rows_unknown() {
     for (ids, codes) in [
@@ -113,16 +139,18 @@ fn create_batch_peer_proof_keeps_misaligned_foreign_and_contradictory_rows_unkno
         (vec![SLICE, SLICE], vec![0, 0]),
         (vec![SLICE, PEER], vec![0, 110007]),
     ] {
-        let mut h = protected_position(false);
-        let request = slice(&mut h, 6101);
-        h.reply(request.id, 200, &answer(&ids, &codes));
-        assert!(matches!(h.result(6101), Some(Err(_))));
-        assert!(h.unknown.contains(&6101));
-        assert!(
-            !h.has_request("/v5/order/create-batch"),
-            "no resend on uncertainty"
-        );
-        assert!(!h.has_request("/v5/order/create"));
+        for reduce_only in [true, false] {
+            let mut h = protected_position(false);
+            let request = sell(&mut h, 6101, reduce_only);
+            h.reply(request.id, 200, &answer(&ids, &codes));
+            assert!(matches!(h.result(6101), Some(Err(_))));
+            assert!(h.unknown.contains(&6101));
+            assert!(
+                !h.has_request("/v5/order/create-batch"),
+                "no resend on uncertainty"
+            );
+            assert!(!h.has_request("/v5/order/create"));
+        }
     }
 }
 
@@ -163,24 +191,26 @@ fn create_batch_peer_scope_is_symbol_side_reduce_only_and_open() {
         ("reduceOnly", serde_json::json!(false)),
         ("orderStatus", serde_json::json!("Cancelled")),
     ] {
-        let mut h = ready();
-        let mut peer = serde_json::json!({"category":"linear","symbol":"BTCUSDT",
+        for reduce_only in [true, false] {
+            let mut h = ready();
+            let mut peer = serde_json::json!({"category":"linear","symbol":"BTCUSDT",
             "orderId":PEER,"side":"Sell","orderType":"Limit","orderStatus":"New",
             "price":"64840.7","qty":"0.002","leavesQty":"0.002","cumExecQty":"0",
             "reduceOnly":true,"positionIdx":0});
-        peer[field] = value;
-        h.message(
-            "/v5/private",
-            &serde_json::json!({"topic":"order","data":[peer]}).to_string(),
-        );
-        let request = slice(&mut h, 6104);
-        h.reply(request.id, 200, &answer(&[SLICE, PEER], &[0, 0]));
-        assert!(
-            matches!(h.result(6104), Some(Err(_))),
-            "{field} cannot prove a peer"
-        );
-        assert!(h.unknown.contains(&6104));
-        assert!(!h.has_request("/v5/order/create-batch"));
+            peer[field] = value.clone();
+            h.message(
+                "/v5/private",
+                &serde_json::json!({"topic":"order","data":[peer]}).to_string(),
+            );
+            let request = sell(&mut h, 6104, reduce_only);
+            h.reply(request.id, 200, &answer(&[SLICE, PEER], &[0, 0]));
+            assert!(
+                matches!(h.result(6104), Some(Err(_))),
+                "{field} cannot prove a peer"
+            );
+            assert!(h.unknown.contains(&6104));
+            assert!(!h.has_request("/v5/order/create-batch"));
+        }
     }
 }
 

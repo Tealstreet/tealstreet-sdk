@@ -152,7 +152,7 @@ fn create_peer_ids(planned: &Planned, store: &safe_cex_engine::Store) -> Vec<Str
     if !matches!(planned.call, Call::PlaceBatch { .. }) {
         return Vec::new();
     }
-    let Some(targets) = ack::reduce_only_batch_targets(&planned.body) else {
+    let Some(targets) = ack::batch_targets(&planned.body) else {
         return Vec::new();
     };
     store

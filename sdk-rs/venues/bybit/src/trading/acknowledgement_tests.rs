@@ -1,13 +1,14 @@
 use super::*;
 
 #[test]
-fn reduce_only_scope_matches_the_original_serde_decoder() {
+fn create_batch_scope_matches_the_original_serde_decoder() {
     fn original(body: &str) -> Option<Vec<(String, String)>> {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Target {
             symbol: String,
             side: String,
+            #[allow(dead_code)]
             reduce_only: Option<bool>,
         }
         #[derive(serde::Deserialize)]
@@ -16,7 +17,7 @@ fn reduce_only_scope_matches_the_original_serde_decoder() {
             orders: Vec<Target>,
         }
         let batch: Batch = serde_json::from_str(body).ok()?;
-        if batch.orders.is_empty() || batch.orders.iter().any(|row| row.reduce_only != Some(true)) {
+        if batch.orders.is_empty() {
             return None;
         }
         Some(
@@ -37,6 +38,9 @@ fn reduce_only_scope_matches_the_original_serde_decoder() {
         format!("[[{row}]]"),
         r#"{"request":[["BTCUSDT","Sell",true]]}"#.into(),
         r#"[[["BTCUSDT","Sell",true]]]"#.into(),
+        r#"{"request":[{"symbol":"BTCUSDT","side":"Sell"}]}"#.into(),
+        r#"{"request":[["BTCUSDT","Sell",false]]}"#.into(),
+        r#"{"request":[["BTCUSDT","Sell",null]]}"#.into(),
         r#"{"request":[]}"#.into(),
         r#"{"request":null}"#.into(),
         r#"{"request":[["BTCUSDT","Sell"]]}"#.into(),
@@ -65,7 +69,7 @@ fn reduce_only_scope_matches_the_original_serde_decoder() {
     }
     bodies.push(format!(r#"{{"request":[{}]}}"#, vec![row; 501].join(",")));
     for body in bodies {
-        assert_eq!(reduce_only_batch_targets(&body), original(&body), "{body}");
+        assert_eq!(batch_targets(&body), original(&body), "{body}");
     }
 }
 
