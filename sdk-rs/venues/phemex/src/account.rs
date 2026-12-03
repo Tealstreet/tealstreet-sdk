@@ -100,6 +100,8 @@ pub struct OrdersRead {
     symbol: String,
     generation: u64,
     snapshot: Option<safe_cex_engine::store::OrderSnapshotToken>,
+    /// Amended orders whose listed price this read, sent after their acks, moves.
+    amended: Vec<String>,
 }
 #[derive(Default)]
 struct Reconcile {
@@ -118,7 +120,19 @@ struct Reconcile {
     resting: Vec<String>,
     /// Lost placements a later cancel-all must still cancel if the read reveals them.
     cancel: Vec<(String, u64)>,
+    /// Amended orders an amend census owes a listed price (TEAL-226).
+    amended: Vec<String>,
 }
+/// The census a symbol's amend burst asks for 250 ms after its last ack, and the
+/// confirming one 2 s after it, for a replica that lagged past the first (TEAL-226).
+#[derive(Default)]
+struct AmendCensus {
+    ids: Vec<String>,
+    census: Option<TimerId>,
+    confirm: Option<TimerId>,
+}
+const AMEND_CENSUS_MS: f64 = 250.;
+const AMEND_CONFIRM_MS: f64 = 2_000.;
 /// Reads with rows this engine cannot map before giving up on a symbol.
 const INCOMPLETE_READS: u32 = 3;
 const RESTING_ROWS_READ_MS: f64 = 60_000.;
@@ -216,6 +230,7 @@ pub struct State {
     reconcile: HashMap<String, Reconcile>,
     reconcile_timer: Option<TimerId>,
     resting_timer: Option<TimerId>,
+    amend_census: HashMap<String, AmendCensus>,
     /// Re-reads while a replacement waits on its cancel: a read already in flight
     /// when the cancel landed shows the old order, and nothing else asks again.
     replace_refresh: Vec<TimerId>,
@@ -2028,6 +2043,7 @@ impl PhemexPerpetuals {
                 symbol: symbol.clone(),
                 generation,
                 snapshot: cx.store.begin_orders_snapshot(),
+                amended: self.account.reconcile[&symbol].amended.clone(),
             };
             let read = match self.background_read(
                 cx,
@@ -2122,6 +2138,7 @@ impl PhemexPerpetuals {
         let mut foreign = false;
         let mut published = Vec::new();
         let mut listed = HashSet::new();
+        let mut amended_prices = HashMap::new();
         let list_len = rows.len();
         for raw in rows {
             let Ok(row) = serde_json::from_str::<OrderRow<'_>>(raw.get()) else {
@@ -2156,7 +2173,7 @@ impl PhemexPerpetuals {
                 complete = false;
                 continue;
             }
-            if row.orders(cx.now).is_none() {
+            let Some(orders) = row.orders(cx.now) else {
                 cx.notice(
                     Level::Warn,
                     code::ROW_SKIPPED,
@@ -2164,6 +2181,11 @@ impl PhemexPerpetuals {
                 );
                 complete = false;
                 continue;
+            };
+            if read.amended.iter().any(|id| *id == *row.order_id)
+                && let Some(order) = orders.iter().find(|order| *order.id == *row.order_id)
+            {
+                amended_prices.insert(order.id.clone(), order.price);
             }
             // The private stream stays authoritative for every order it already reported.
             if cx.store.order(&row.order_id).is_some()
@@ -2174,7 +2196,7 @@ impl PhemexPerpetuals {
             {
                 continue;
             }
-            published.extend(row.orders(cx.now).expect("validated native mapping"));
+            published.extend(orders);
             self.record_write_order(&row);
         }
         let receipt = if self.has_late_subjects(&read.symbol) && cx.store.loaded().orders {
@@ -2212,6 +2234,9 @@ impl PhemexPerpetuals {
             self.retire_late_subjects(cx, Some((&read.symbol, read.generation, receipt)));
         }
         self.cancel_late_orders(cx, &read, complete);
+        if !outran {
+            self.apply_amend_census(cx, &read, &amended_prices, complete && !foreign);
+        }
         let symbol = read.symbol.clone();
         if !complete {
             let Some(entry) = self.account.reconcile.get_mut(&symbol) else {
@@ -2335,6 +2360,95 @@ impl PhemexPerpetuals {
             self.orders_reconcile(cx);
         }
     }
+    /// A replace ack only means Phemex accepted the edit (`PendingReplace`), so it
+    /// moves no row: a census 250 ms after the symbol's last ack, and a confirming one
+    /// at 2 s, read it back. A burst of acks on a symbol shares both (TEAL-226).
+    pub(crate) fn schedule_amend_census(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        symbol: &str,
+        id: &str,
+    ) {
+        // Frame-fed: the source's frames move the row; nothing is read here.
+        if self.credentials.is_none() || cx.frame_fed() {
+            return;
+        }
+        let burst = self
+            .account
+            .amend_census
+            .entry(symbol.to_owned())
+            .or_default();
+        for timer in [burst.census.take(), burst.confirm.take()]
+            .into_iter()
+            .flatten()
+        {
+            cx.clear_timer(timer);
+        }
+        if !burst.ids.iter().any(|owed| owed == id) {
+            burst.ids.push(id.to_owned());
+        }
+        burst.census = Some(cx.set_timer(AMEND_CENSUS_MS));
+        burst.confirm = Some(cx.set_timer(AMEND_CONFIRM_MS));
+    }
+    /// Owes the symbol a read for its amended orders; one already out reads again after it.
+    fn amend_census_due(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
+        let Some((symbol, burst)) = self
+            .account
+            .amend_census
+            .iter_mut()
+            .find(|(_, burst)| burst.census == Some(timer) || burst.confirm == Some(timer))
+        else {
+            return false;
+        };
+        let symbol = symbol.clone();
+        if burst.census == Some(timer) {
+            burst.census = None;
+        } else {
+            burst.confirm = None;
+        }
+        let ids = if burst.census.is_none() && burst.confirm.is_none() {
+            self.account
+                .amend_census
+                .remove(&symbol)
+                .map_or_else(Vec::new, |burst| burst.ids)
+        } else {
+            burst.ids.clone()
+        };
+        let entry = self.account.reconcile.entry(symbol).or_default();
+        entry.generation += 1;
+        for id in ids {
+            if !entry.amended.contains(&id) {
+                entry.amended.push(id);
+            }
+        }
+        self.orders_reconcile(cx);
+        true
+    }
+    /// A census that went out after the acks moves each amended open row to its
+    /// listed price. An unlisted one stays: absence here proves nothing (TEAL-212).
+    /// A read that skipped rows still owes the ones it did not list.
+    fn apply_amend_census(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        read: &OrdersRead,
+        listed: &HashMap<String, f64>,
+        whole: bool,
+    ) {
+        for id in &read.amended {
+            if let Some(price) = listed.get(id) {
+                cx.store.update_order(id, |order| {
+                    if order.status == OrderStatus::Open {
+                        order.price = *price;
+                    }
+                });
+            }
+        }
+        if let Some(entry) = self.account.reconcile.get_mut(&read.symbol) {
+            entry
+                .amended
+                .retain(|id| !read.amended.contains(id) || !whole && !listed.contains_key(id));
+        }
+    }
     pub(crate) fn orders_read_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -2434,6 +2548,9 @@ impl PhemexPerpetuals {
         if self.account.reconcile_timer == Some(timer) {
             self.account.reconcile_timer = None;
             self.orders_reconcile(cx);
+            return true;
+        }
+        if self.amend_census_due(cx, timer) {
             return true;
         }
         if self.account.refresh == Some(timer) {

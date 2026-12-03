@@ -257,7 +257,10 @@ fn listed(price: &str) -> String {
 }
 
 /// The census and confirming census an ack answered at `acked` schedules.
-fn census_timers(actions: &[Action], acked: f64) -> (safe_cex_engine::TimerId, safe_cex_engine::TimerId) {
+fn census_timers(
+    actions: &[Action],
+    acked: f64,
+) -> (safe_cex_engine::TimerId, safe_cex_engine::TimerId) {
     let timer = |due: f64| {
         actions
             .iter()
@@ -281,7 +284,10 @@ fn an_accepted_replace_moves_no_row_until_its_census() {
     let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
     assert_eq!(done(&a).as_deref(), Ok(r#"["old"]"#));
     assert_eq!(e.store().order("old").unwrap().price, 69000.);
-    assert!(open_order_reads(&a).is_empty(), "the census waits out replica lag");
+    assert!(
+        open_order_reads(&a).is_empty(),
+        "the census waits out replica lag"
+    );
     let (census, _) = census_timers(&a, 1001.);
     let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
     assert_eq!(read.len(), 1);
@@ -327,7 +333,10 @@ fn a_census_that_misses_the_amended_order_never_hides_it() {
         200,
         r#"{"code":10002,"msg":"OM_ORDER_NOT_FOUND","data":null}"#,
     );
-    let stored = e.store().order("old").expect("the amended order stays in view");
+    let stored = e
+        .store()
+        .order("old")
+        .expect("the amended order stays in view");
     assert_eq!(stored.status, OrderStatus::Open);
     assert_eq!(stored.price, 69000.);
 }
@@ -348,7 +357,14 @@ fn a_frame_after_the_census_went_out_outranks_it() {
         "orders_p":replace_rows("69000", "67900")
     })
     .to_string();
-    at(&mut e, 1260., Event::WsMessage { socket, text: &text });
+    at(
+        &mut e,
+        1260.,
+        Event::WsMessage {
+            socket,
+            text: &text,
+        },
+    );
     assert_open_at(&e, 67900.);
     reply(&mut e, 1300., &read[0], 200, &listed("69000"));
     assert_open_at(&e, 67900.);
@@ -372,7 +388,13 @@ fn a_burst_of_replaces_shares_its_censuses() {
             amount: None,
         }),
     );
-    let a = reply(&mut e, 1150., &writes(&a)[0], 200, &replaced("67800", "0.1").to_string());
+    let a = reply(
+        &mut e,
+        1150.,
+        &writes(&a)[0],
+        200,
+        &replaced("67800", "0.1").to_string(),
+    );
     assert_eq!(done(&a).as_deref(), Ok(r#"["old"]"#));
     for timer in [census, confirm] {
         assert!(

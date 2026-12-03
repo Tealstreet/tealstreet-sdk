@@ -2732,17 +2732,11 @@ impl PhemexPerpetuals {
                     {
                         return Err("Phemex replace acknowledgement does not prove the edit".into());
                     }
-                    // The proven ack carries the new price. A REST read keeps a stored row
-                    // as it is, so only this write or a later Replace/ReAdded frame moves it.
-                    // PendingReplace is not applied yet: a fill frame that closed the order
-                    // first keeps the price it filled at.
                     known_effects = true;
-                    cx.store.update_order(&before.id, |order| {
-                        if order.status == OrderStatus::Open {
-                            order.price = *price;
-                        }
-                    });
                     cx.store.invalidate_order_snapshots();
+                    // PendingReplace is accepted, not applied: the ack moves no row, and
+                    // its censuses or the ReAdded frame do (TEAL-226).
+                    self.schedule_amend_census(cx, &before.symbol, &before.id);
                     // The edited order keeps its id; a DELEGATED receipt settles an
                     // ID-less ordinary amend as Unknown (TEAL-212).
                     if let Some(job) = request
