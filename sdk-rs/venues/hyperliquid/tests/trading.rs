@@ -2111,7 +2111,7 @@ fn a_rowless_perp_id_another_caller_names_is_refused_unsent() {
         })
         .expect("a refusal");
     assert!(
-        error.message.contains("Order 77 not found"),
+        error.message.contains("Order 77 isn’t among your open orders"),
         "{}",
         error.message
     );
