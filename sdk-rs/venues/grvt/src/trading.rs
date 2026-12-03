@@ -758,7 +758,7 @@ impl Grvt {
         match &request.step.effect {
             Effect::CancelExact(target) => self.guard_exact_cancel(cx, &request.plan, target),
             Effect::Inspect(amend) => self.guard_amend(cx, &amend.target),
-            Effect::Place(_) | Effect::Verify(_) => request
+            Effect::Place(_) | Effect::Verify(_) | Effect::Cancel(_) => request
                 .plan
                 .guard
                 .as_ref()
@@ -1482,8 +1482,11 @@ impl Grvt {
             self.trade_finish(cx, plan, None);
             return;
         };
-        if matches!(step.effect, Effect::Place(_) | Effect::Verify(_))
-            && let Some(target) = plan.guard.as_ref()
+        // The amend's cancel is guarded too: a fill can land during its book read.
+        if matches!(
+            step.effect,
+            Effect::Place(_) | Effect::Verify(_) | Effect::Cancel(_)
+        ) && let Some(target) = plan.guard.as_ref()
             && let Err(error) = self.guard_amend(cx, target)
         {
             self.trade_finish(cx, plan, Some(not_sent(error)));

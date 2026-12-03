@@ -284,3 +284,66 @@ fn the_live_doge_rules_refuse_the_captured_losses() {
     let actions = reply(&mut e, &read, 200, &probes.mini);
     assert!(sent(&actions, "cancel_order"));
 }
+
+/// Amend 42 to a post-only 110 and stop at the live book read.
+fn at_book_read(e: &mut Engine<Grvt>) -> HttpRequest {
+    let get = amend(e, Some(110.), None);
+    http(reply(e, &get, 200, OPEN), "/lite/v1/mini")
+}
+fn fill_arrives(e: &mut Engine<Grvt>, socket: SocketId) {
+    e.handle(
+        NOW + 4.,
+        Event::WsMessage {
+            socket,
+            text: execution_frame(),
+        },
+    );
+    drain(e);
+}
+fn aborted_before_the_cancel(e: &Engine<Grvt>, actions: &[Action]) {
+    let error = failure(actions);
+    assert_eq!(error.outcome, Some(Outcome::NotSent), "{error:?}");
+    assert!(error.message.contains("execution"), "{}", error.message);
+    assert!(!sent(actions, "cancel_order") && !sent(actions, "create_order"));
+    assert_eq!(e.store().order("42").unwrap().status, OrderStatus::Open);
+}
+
+#[test]
+fn a_fill_during_the_book_read_aborts_before_the_cancel() {
+    let (mut e, socket) = authenticated();
+    seed(&mut e);
+    let read = at_book_read(&mut e);
+    fill_arrives(&mut e, socket);
+    let actions = reply(&mut e, &read, 200, &mini("90", "110.1"));
+    aborted_before_the_cancel(&e, &actions);
+}
+
+#[test]
+fn a_fill_before_the_cancels_authentication_resend_aborts_it() {
+    let (mut e, socket) = authenticated();
+    seed(&mut e);
+    let read = at_book_read(&mut e);
+    let cancel = http(
+        reply(&mut e, &read, 200, &mini("90", "110.1")),
+        "cancel_order",
+    );
+    // The fill lands while the cancel is in flight; its 401 is resent after a login.
+    fill_arrives(&mut e, socket);
+    let login = http(
+        reply(&mut e, &cancel, 401, r#"{"c":1000,"m":"expired"}"#),
+        "auth/api_key/login",
+    );
+    e.handle(
+        NOW + 5.,
+        Event::HttpResponse {
+            request: login.id,
+            response: Response {
+                status: 200,
+                headers: "Set-Cookie: gravity=renewed-session; Path=/\nX-Grvt-Account-Id: renewed-account",
+                body: r#"{"sub_account_id":"9007199254740993"}"#,
+            },
+        },
+    );
+    let actions: Vec<_> = drain(&mut e).collect();
+    aborted_before_the_cancel(&e, &actions);
+}
