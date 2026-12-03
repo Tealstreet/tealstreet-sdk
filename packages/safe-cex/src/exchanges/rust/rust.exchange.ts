@@ -833,6 +833,8 @@ export class RustEngineExchange extends BaseExchange {
   private sourceBaseline = false;
   /** The page write engine's own baseline: it takes frames the UI rejected for display (TEAL-290). */
   private pageBaseline = false;
+  /** The page engine refused a frame and skips deltas until a snapshot: its orders are stale. */
+  private pageBaselineLost = false;
   /** Recent (source write time - arrival) samples, and the offset last handed to the engine. */
   private sourceClockSamples: number[] = [];
   private sourceClockOffset?: number;
@@ -1457,17 +1459,15 @@ export class RustEngineExchange extends BaseExchange {
       host.applyFrame(frame, snapshot);
       host.flush();
       this.pageBaseline = true;
+      if (this.pageBaselineLost) {
+        this.pageBaselineLost = false;
+        for (const wake of this.startupWaiters) wake();
+      }
       return true;
     } catch (error) {
       this.pageBaseline = false;
+      this.pageBaselineLost = true;
       diagnosticConsole.error(`${this.name} source frame refused`, error);
-      // A refused frame may still have reset or revoked the engine's orders: publish its
-      // status now, so a cancel admitted before the periodic flush still waits for them.
-      try {
-        host.flush();
-      } catch (flushError) {
-        diagnosticConsole.error(`${this.name} flush after a refused source frame failed`, flushError);
-      }
       return false;
     }
   }
@@ -2335,8 +2335,9 @@ export class RustEngineExchange extends BaseExchange {
     });
 
   /**
-   * A page engine that has not yet taken its source's orders would refuse a cancel of a row
-   * the UI shows. Waits, bounded, for them; then the write goes to the engine regardless.
+   * A page engine that has not yet taken its source's orders, or refused a frame and skips
+   * deltas until a snapshot, would refuse a cancel of a row the UI shows. Waits, bounded,
+   * for them; then the write goes to the engine regardless.
    */
   private untilPageOrders = (): Promise<void> =>
     new Promise((resolve, reject) => {
@@ -2349,7 +2350,7 @@ export class RustEngineExchange extends BaseExchange {
       const wake = () => {
         const failure = this.engineFailure ?? this.startupFailure;
         if (failure || this.isDisposed) finish(failure ?? new Error('Exchange disposed during page order load'));
-        else if (this.pageOrdersLoaded !== false) finish();
+        else if (this.pageOrdersLoaded !== false && !this.pageBaselineLost) finish();
       };
       const timeout = setTimeout(() => finish(), Math.min(PAGE_ORDERS_WAIT_MS, this.startupWriteWaitMs));
       this.startupWaiters.add(wake);

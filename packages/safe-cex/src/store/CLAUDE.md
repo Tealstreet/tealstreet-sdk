@@ -53,7 +53,7 @@ page engine refused to cancel (TEAL-290, TEALSTREET-NEXT-DZG). The mirror's own
 frame-recovery snapshot also feeds the page engine. In the engine, a snapshot that
 fails one section still applies the rest (ORDERS above all) and then refuses.
 Page order cancels and amends wait up to `PAGE_ORDERS_WAIT_MS` for the page engine's
-orders, then send for the engine to answer; symbol cancels (a nuke sends one per
+orders (after it refuses a frame, for its next snapshot), then send for the engine to answer; symbol cancels (a nuke sends one per
 symbol) never wait. Public-only
 mirrors accept source frames without constructing a page engine.
 
