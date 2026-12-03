@@ -92,6 +92,43 @@ fn band_edges_are_inclusive_and_the_wire_price_is_checked() {
     }
 }
 #[test]
+fn decimal_band_edges_remain_inclusive_without_accepting_the_next_tick() {
+    for (active, min, max, edge, wire, outside) in [
+        (3.1, "0.2", "2", 0.62, "0.6200", 0.6199),
+        (0.1, "0.25", "0.7", 0.07, "0.0700", 0.0701),
+    ] {
+        let filters =
+            format!(r#"{{"tickSize":"0.0001","minMultiplier":"{min}","maxMultiplier":"{max}"}}"#);
+        let mut e = engine(&filters, OrderSide::Buy, active);
+        e.store_mut().update_ticker(SYMBOL, |t| {
+            t.bid = active;
+            t.ask = active;
+            t.last = active;
+        });
+        let out = amend(&mut e, Some(outside), None);
+        unchanged(&e, &out);
+        let out = amend(&mut e, Some(edge), None);
+        cancelled_then_placed(&mut e, &out, wire);
+    }
+}
+#[test]
+fn a_band_edge_between_ticks_is_not_rounded_into_an_allowed_price() {
+    let mut e = engine(
+        r#"{"tickSize":"0.0001","minMultiplier":"0.20001"}"#,
+        OrderSide::Buy,
+        3.1,
+    );
+    e.store_mut().update_ticker(SYMBOL, |t| {
+        t.bid = 3.1;
+        t.ask = 3.1;
+        t.last = 3.1;
+    });
+    let out = amend(&mut e, Some(0.62), None);
+    unchanged(&e, &out);
+    let out = amend(&mut e, Some(0.6201), None);
+    cancelled_then_placed(&mut e, &out, "0.6201");
+}
+#[test]
 fn active_price_is_the_median_of_bid_ask_and_last_not_mark_or_index() {
     for (bid, ask, last) in [(90., 100., 110.), (110., 90., 100.), (100., 110., 90.)] {
         let mut e = engine(BOUNDS, OrderSide::Buy, 100.);
@@ -150,6 +187,16 @@ fn published_multipliers_require_a_complete_active_price_before_cancel() {
         let out = amend(&mut e, Some(250.), None);
         unchanged(&e, &out);
     }
+}
+#[test]
+fn an_unrepresentable_published_band_keeps_the_order_open() {
+    let mut e = engine(
+        r#"{"tickSize":"0.01","maxMultiplier":"1e308"}"#,
+        OrderSide::Buy,
+        100.,
+    );
+    let out = amend(&mut e, Some(101.), None);
+    unchanged(&e, &out);
 }
 #[test]
 fn conditional_triggers_are_not_checked_as_limit_prices() {

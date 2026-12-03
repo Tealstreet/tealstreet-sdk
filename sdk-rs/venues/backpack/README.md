@@ -51,7 +51,9 @@ acceptance at the boundary.
 Only finite positive published bounds are used. If a multiplier is published
 but any of the three active-price inputs is absent, nonpositive or nonfinite,
 the amend is refused before cancellation. No reference price is guessed.
-Absolute bounds also apply without published multipliers. Catalogue limits update only with accepted catalogue rows, retaining
+Absolute bounds also apply without published multipliers. Multiplier products
+use bounded decimal arithmetic so an exactly-on-boundary wire price stays
+allowed; an unrepresentable product refuses before cancellation. Catalogue limits update only with accepted catalogue rows, retaining
 older limits alongside markets retained by a partial refresh. Prices can move
 after this check, so a later ambiguous replacement reply remains Unknown and is
 never retried. This is a deliberate parity exception: legacy TS cancels without

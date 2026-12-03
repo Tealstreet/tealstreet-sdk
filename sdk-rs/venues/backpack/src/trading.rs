@@ -536,6 +536,27 @@ fn ordinary(o: &PlaceOrderOpts) -> bool {
         && o.client_order_id.is_none()
 }
 
+/// Multiply decimal prices without introducing a binary-float error at an inclusive edge.
+/// The bounded integer product fails closed if an input cannot be represented.
+fn decimal_price_product(a: f64, b: f64) -> Option<f64> {
+    fn parts(value: f64) -> Option<(u128, usize)> {
+        let text = value.to_string();
+        let scale = text
+            .split_once('.')
+            .map_or(0, |(_, fraction)| fraction.len());
+        Some((text.replace('.', "").parse().ok()?, scale))
+    }
+    let (a, a_scale) = parts(a)?;
+    let (b, b_scale) = parts(b)?;
+    let product = a.checked_mul(b)?;
+    let scale = a_scale + b_scale;
+    let mut text = format!("{product:0>width$}", width = scale + 1);
+    if scale > 0 {
+        text.insert(text.len() - scale, '.');
+    }
+    num::parse_decimal(&text).filter(|p| *p > 0.)
+}
+
 impl Backpack {
     /// Limit bands use the median of best bid, best ask and last, not the mark (TEAL-239).
     fn limit_price_refusal(&self, cx: &Cx<'_, Pending>, o: &PlaceOrderOpts) -> Option<String> {
@@ -560,11 +581,25 @@ impl Backpack {
                 o.symbol,
             ));
         }
+        let min_band = active
+            .zip(min_multiplier)
+            .and_then(|(p, m)| decimal_price_product(p, m));
+        let max_band = active
+            .zip(max_multiplier)
+            .and_then(|(p, m)| decimal_price_product(p, m));
+        if (min_multiplier.is_some() && min_band.is_none())
+            || (max_multiplier.is_some() && max_band.is_none())
+        {
+            return Some(format!(
+                "Your {} order was not changed: Backpack's price band could not be calculated. Try again.",
+                o.symbol,
+            ));
+        }
         let bounds = [
             (true, positive(filter.min_price)),
             (false, positive(filter.max_price)),
-            (true, active.zip(min_multiplier).map(|(p, m)| p * m)),
-            (false, active.zip(max_multiplier).map(|(p, m)| p * m)),
+            (true, min_band),
+            (false, max_band),
         ];
         bounds.into_iter().find_map(|(lower, bound)| {
             let bound = bound.filter(|p| p.is_finite() && *p > 0.)?;
