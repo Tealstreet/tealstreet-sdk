@@ -23,6 +23,8 @@ const WALLET: &str = r#"{"retCode":0,"retMsg":"OK","result":{"list":[{"totalEqui
 const ORDER_ID: &str = "fd4300ae-7847-404e-b947-b46980a4d140";
 #[path = "account/batch_create_peers.rs"]
 mod batch_create_peers;
+#[path = "account/lost_row_cancel.rs"]
+mod lost_row_cancel;
 const OK_EMPTY: &str =
     r#"{"retCode":0,"retMsg":"OK","result":{},"retExtInfo":{},"time":1672281607343}"#;
 
