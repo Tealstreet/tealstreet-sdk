@@ -3034,3 +3034,15 @@ ceil((18577572 + 10 KiB) / 1 KiB) KiB = 18588672.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18577572 | 18573312 | 18588672 |
+
+## 2026-12-03 — #4068 raises the combined cap for positions completeness
+
+At #4068 head `81903765` (merged with master `3890c746`), `combined consumers` measures
+18626379 (job 144468878865) against the branch's provisional 18628608, which leaves less
+than the 10 KiB reserve. The growth is TEAL-294's completeness proof: the STATUS bit,
+the per-venue census grants, and the positions/STATUS framing on every split route. Rule 17
+gives ceil((18626379 + 10 KiB) / 1 KiB) KiB = 18636800.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18626379 | 18588672 | 18636800 |
