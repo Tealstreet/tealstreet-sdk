@@ -73,25 +73,61 @@ fn a_refused_frame_keeps_a_held_setting_it_contradicts() {
     );
 }
 
+fn open_order(id: String) -> crate::model::Order {
+    use crate::model::{Order, OrderSide, OrderStatus, OrderType};
+    Order {
+        id,
+        parent_id: None,
+        status: OrderStatus::Open,
+        symbol: "BTCUSDT".into(),
+        kind: OrderType::Limit,
+        side: OrderSide::Buy,
+        price: 90.0,
+        amount: 1.0,
+        filled: 0.0,
+        remaining: 1.0,
+        reduce_only: false,
+        close: None,
+        client_order_id: None,
+        time_in_force: None,
+        last_update: 1.0,
+        trigger_type: None,
+        take_profit: None,
+        stop_loss: None,
+        extra: None,
+    }
+}
+
 #[test]
-fn an_unreadable_snapshot_still_resets_the_account_but_keeps_holds() {
+fn an_unreadable_snapshot_unloads_the_orders_and_keeps_everything_else() {
     let mut engine = crate::test_support::seeded_engine(Page);
     engine.set_frame_fed().unwrap();
     let mut source = Store::default();
     source.set_markets(vec![crate::ingest::tests::market("BTCUSDT")]);
-    source.set_loaded(|bits| bits.orders = true);
     source.set_hedged(true);
+    source.set_orders(vec![open_order("omitted".into())]);
     engine
         .apply_frame(0., &frame(&source, false), true)
         .unwrap();
-    assert!(engine.store().loaded().orders);
+    // A snapshot that omits a live order keeps a copy for routing its cancel.
+    source.set_orders((0..64).map(|i| open_order(format!("open-{i}"))).collect());
+    engine
+        .apply_frame(1., &frame(&source, false), true)
+        .unwrap();
+    assert!(engine.store().lost_order("omitted").is_some());
     hold_hedged(&mut engine);
-    // A snapshot cut short fails to parse: it still says the old orders are gone.
+    // A snapshot cut short says nothing about any order: the old ones are no longer
+    // current, but neither they nor the kept copy are pushed out.
     let whole = frame(&source, false);
-    assert!(engine.apply_frame(1., &whole[..12], true).is_err());
+    assert!(engine.apply_frame(2., &whole[..12], true).is_err());
     assert!(
         !engine.store().loaded().orders,
         "the old orders are not current"
+    );
+    assert_eq!(engine.store().orders().len(), 64);
+    assert!(
+        engine.store().lost_order("omitted").is_some(),
+        "the kept copy stands"
     );
     assert!(engine.store().hedged(), "the held hedge flag stands");
 }
