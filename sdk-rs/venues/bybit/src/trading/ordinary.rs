@@ -2534,8 +2534,10 @@ impl BybitLinear {
             (Verdict::Satisfied(_), call) => {
                 if let Call::Cancel { ids } = call {
                     // Absent at Bybit: a dropped row's kept copy ends; the order read relists it if live.
-                    cx.store
-                        .forget_lost_orders(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+                    super::forget_lost_trees(
+                        cx,
+                        &ids.iter().map(String::as_str).collect::<Vec<_>>(),
+                    );
                     if let Some(report) = cancellations {
                         report.already_gone(error);
                     }
@@ -2880,7 +2882,7 @@ impl BybitLinear {
                     })
                     .map(|(id, _)| id.as_str())
                     .collect();
-                cx.store.forget_lost_orders(&absent);
+                super::forget_lost_trees(cx, &absent);
                 if !matches!(outcome, WriteResult::Failed(_)) {
                     let canceled: Vec<String> = rows
                         .iter()

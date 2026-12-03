@@ -721,6 +721,18 @@ impl Store {
             .is_some_and(|at| self.clock - at < LOST_ORDER_KEPT_MS)
     }
 
+    /// Every kept copy [`Store::lost_order`] still answers, e.g. to find the dropped
+    /// legs a native parent cancel also ends.
+    pub fn lost_orders(&self) -> impl Iterator<Item = &Order> {
+        self.lost_orders
+            .iter()
+            .chain(self.reset_orders.iter())
+            .filter(|(at, order)| {
+                self.clock - at < LOST_ORDER_KEPT_MS && self.order(&order.id).is_none()
+            })
+            .map(|(_, order)| order)
+    }
+
     /// A venue reported these orders finished: their kept copies, if any, end.
     pub fn forget_lost_orders(&mut self, ids: &[&str]) {
         self.reset_orders
@@ -2218,6 +2230,31 @@ mod tests {
             stop_loss: None,
             extra: None,
         }
+    }
+
+    #[test]
+    fn lost_order_iteration_covers_pending_copies_and_respects_lifetime_and_cleanup() {
+        let mut store = Store::default();
+        store.set_orders(vec![snapshot_order("confirmed")]);
+        store.set_orders(vec![snapshot_order("pending"), snapshot_order("visible")]);
+        store.set_clock(10.);
+        store.reset_account();
+        let ids = |store: &Store| {
+            let mut ids: Vec<_> = store.lost_orders().map(|order| order.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(&store), ["confirmed", "pending", "visible"]);
+        store.upsert_order(snapshot_order("visible"));
+        assert_eq!(ids(&store), ["confirmed", "pending"]);
+        store.set_clock(LOST_ORDER_KEPT_MS);
+        assert_eq!(ids(&store), ["pending"]);
+        assert!(store.lost_order("confirmed").is_none());
+        assert!(store.lost_order("pending").is_some());
+        store.forget_lost_orders(&["pending"]);
+        assert!(ids(&store).is_empty());
+        assert!(store.lost_order("pending").is_none());
+        assert!(store.order("visible").is_some());
     }
 
     #[test]

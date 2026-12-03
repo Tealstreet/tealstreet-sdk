@@ -1759,7 +1759,12 @@ export class BaseExchange implements Exchange {
   private workerFrameRecoveryAttempts = 0;
   private workerFrameRecoveryAt = 0;
   private workerFrameRecoveryRevision = 0;
+  private workerFrameLatestTime = -Infinity;
   private readonly workerFrameRejectedSections = new WorkerFrameRecoveryScopes();
+
+  protected noteWorkerFrameTime(time: number): void {
+    if (Number.isFinite(time)) this.workerFrameLatestTime = Math.max(this.workerFrameLatestTime, time);
+  }
 
   fetchEngineSnapshot = async (): Promise<EngineSnapshot> => {
     throw new Error('Account snapshots aren’t available for this exchange');
@@ -1849,6 +1854,8 @@ export class BaseExchange implements Exchange {
     }
     if (frame) {
       const decoded = frame;
+      // A partially rejected frame can still publish newer account sections.
+      this.noteWorkerFrameTime(decoded.time);
       try {
         const capabilities = decoded.capabilities();
         if (capabilities) this.adoptEngineCapabilities(capabilities);
@@ -1945,6 +1952,12 @@ export class BaseExchange implements Exchange {
         const requestSnapshot: BaseExchange['callMethodInWorker'] = this.callMethodInWorker;
         const snapshot = await requestSnapshot('fetchEngineSnapshot');
         if (!this.isDisposed && revision === this.workerFrameRecoveryRevision) {
+          const time = snapshot.frame.byteLength >= 16 ? new DataView(snapshot.frame).getFloat64(8, true) : NaN;
+          if (time < this.workerFrameLatestTime) {
+            // Unrepaired sections still need a snapshot; keep both consumers and retry.
+            this.workerFrameRecoveryQueued = true;
+            return;
+          }
           // Rule 5 / #3640 review: recovery establishes a new snapshot sequence domain.
           this.applyWorkerRecoverySnapshot(snapshot.frame);
         }

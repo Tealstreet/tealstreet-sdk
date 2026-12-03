@@ -86,11 +86,13 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
 - A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or
   a page engine's later source snapshot) is cancelled from that kept copy, by its
   own symbol, in `CancelOrders` and `CancelOrdersWithSymbols` alike (AGT-394,
-  TEAL-289). An accepted cancel or a `110001`/`170213` answer ends the copy; an
-  Unknown answer keeps it and is never resent. An id with no row or kept copy is
-  still refused NotSent and never guessed onto a symbol: "Open orders are still
-  loading" while the store's orders are unloaded, otherwise "isn’t among your open
-  orders".
+  TEAL-289). An accepted cancel or a `110001`/`170213` answer ends the copy, and
+  the kept copies of its attached `<id>__stop_loss` / `<id>__take_profit` legs
+  that name it as parent; an Unknown answer keeps them all and is never resent.
+  `110001` still leaves listed rows for the order read, since it may be a fill.
+  An id with no row or kept copy is still refused NotSent and never guessed onto
+  a symbol: "Open orders are still loading" while the store's orders are
+  unloaded, otherwise "isn’t among your open orders".
 - Protective-edit proof pages can contain ordinary orders without a trigger
   source. The edited/cancelled stop still requires its exact known `triggerBy`;
   missing/changed target evidence fails the proof. A live or executed old stop
@@ -108,7 +110,9 @@ are re-read over REST every 5 s tick; flat accounts keep the 60 s safety reconci
 
 - PnL: a linear position's unrealized PnL moves from the mark its row was valued
   at to a ticker mark observed strictly after that row (a REST row dates from when
-  its read was sent). Inverse, option and HyroTrader rows keep the venue's figure.
+  its read was sent). Rows without a valid positive `markPrice` keep the venue's
+  PnL and contribute no mark adjustment to `free`, including USDC rows. Inverse,
+  option and HyroTrader rows also keep the venue's figure.
 - Base: when a wallet arrives (and once positions have loaded), each open row's
   PnL and mark are captured as that wallet saw them. A positions read sent within
   1 s of a REST wallet read and landing after it recaptures its own rows at the
@@ -120,11 +124,18 @@ are re-read over REST every 5 s tick; flat accounts keep the 60 s safety reconci
 - `total` is equity less the captured PnL of the same rows `upnl` covers, so
   `total + upnl` is the wallet's equity when it arrives and no later read moves
   `total`. Before positions load, and on HyroTrader, it stays `equity − PnL`.
-- Unified `free` moves by what marks moved the open linear positions since the
-  capture (latest mark less captured mark, times current size). Fills are not
-  mark moves: their realized PnL arrives with their wallet push. If that push
+- Unified `free` carries the mark adjustment of the remaining open linear
+  contracts since capture. On a size increase, the existing contracts retain their
+  adjustment and the added contracts start at the new row's valuation mark; later
+  marks apply to the combined size. A reduction retains the remaining size's
+  proportional share, and a close or side reversal drops the old adjustment.
+  These rules apply to position pushes and REST rows alike. Missing anchors drop
+  the adjustment; a later anchored row starts at its own mark. Fills' realized
+  PnL, fees and margin changes wait for their wallet push or the next successful
+  wallet read (scheduled every 5 s while open); network delay or failure can extend
+  that wait. They are not inferred from a size change. If that push
   beats the fill's position frame, `total` keeps the closed row's PnL until the
-  next wallet read (at most one 5 s tick). Classic and coin-only `free` and
+  next successful wallet read. Classic and coin-only `free` and
   `used` wait for the next wallet.
 - A wallet push drops any wallet read still in flight, so an older read never
   overwrites it.
