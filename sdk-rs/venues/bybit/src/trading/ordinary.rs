@@ -2573,12 +2573,12 @@ impl BybitLinear {
         }
         // 110060 explicitly refuses native TP/SL modification. Input/price, gone-order,
         // auth/rate-limit and unproven replies retain the existing stop without cancelling.
-        if matches!(planned.call, Call::NativePartialStop { .. })
-            && code == 110060
-            && http_ok
-            && matches!(verdict, Verdict::Refused(_))
-        {
-            return Decision::NativeFallback(error);
+        if matches!(planned.call, Call::NativePartialStop { .. }) {
+            return if code == 110060 && http_ok && matches!(verdict, Verdict::Refused(_)) {
+                Decision::NativeFallback(error)
+            } else {
+                Decision::Failed(error)
+            };
         }
         match (verdict, &planned.call) {
             (Verdict::Satisfied(_), call) => {

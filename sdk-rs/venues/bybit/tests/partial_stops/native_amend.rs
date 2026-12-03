@@ -155,6 +155,25 @@ fn native_partial_stop_price_refusal_and_gone_order_never_cancel_or_replace() {
 }
 
 #[test]
+fn native_partial_auth_refusals_never_resend_or_fall_back() {
+    for code in [10002, 10004] {
+        let (mut h, profile) = native_drag();
+        let request = h.take("/v5/order/amend");
+        h.reply(
+            request.id,
+            200,
+            &format!(r#"{{"retCode":{code},"retMsg":"authentication refused","result":{{}},"retExtInfo":{{}},"time":1000}}"#),
+        );
+        h.advance(1_000.);
+        assert!(!h.has_request("/v5/order/amend"), "{code}");
+        assert!(!h.has_request(profile.cancel_path()), "{code}");
+        assert!(!h.has_request("/v5/position/trading-stop"), "{code}");
+        assert!(matches!(h.result(91), Some(Err(_))), "{code}: {:?}", h.done);
+        assert_eq!(h.engine.store().order("partial").unwrap().price, 90.);
+    }
+}
+
+#[test]
 fn native_partial_stop_unsupported_refusal_uses_the_existing_protected_fallback() {
     let (mut h, profile) = native_drag();
     let request = h.take("/v5/order/amend");
