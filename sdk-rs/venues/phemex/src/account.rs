@@ -149,7 +149,7 @@ struct AmendAccepted {
 }
 const AMEND_CENSUS_MS: f64 = 250.;
 const AMEND_CONFIRM_MS: f64 = 2_000.;
-/// Clean reads that can't prove an amended price (the 20-row cut, foreign rows)
+/// Clean reads that can't prove an amended price (the 20-row cut, foreign rows, an omission)
 /// before the amend is reported unconfirmed instead of read again.
 const AMEND_UNPROVEN_READS: u32 = 4;
 /// How long an accepted amend may stay unproven, across failed and outrun reads or
@@ -2265,8 +2265,7 @@ impl PhemexPerpetuals {
         }
         self.cancel_late_orders(cx, &read, complete);
         if !outran {
-            let whole = complete && !foreign && list_len < RESTING_LIST_MAX_ROWS;
-            self.apply_amend_census(cx, &read, &amended_prices, whole);
+            self.apply_amend_census(cx, &read, &amended_prices);
         } else {
             self.amend_census_outran(cx, &read);
         }
@@ -2643,14 +2642,14 @@ impl PhemexPerpetuals {
     /// has since ended. A listed row older than the order's last frame moves nothing:
     /// that frame, as on the frame path, already proved the price. A versioned row moves
     /// its fill quantities with its price, since its version then fences older frames.
-    /// Writing a row proves nothing: a listed amend settles only once its row shows the
-    /// accepted price, so a lagging census leaves it owed to the capped re-reads.
+    /// Writing a row proves nothing, and neither does an omission: an amend settles only
+    /// once its stored row shows the accepted price, so a lagging or omitting census
+    /// leaves it owed to the capped re-reads.
     fn apply_amend_census(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         read: &OrdersRead,
         listed: &HashMap<String, (Order, u64)>,
-        whole: bool,
     ) {
         for id in &read.amended {
             if let Some((row, version)) = listed.get(id) {
@@ -2684,19 +2683,16 @@ impl PhemexPerpetuals {
             }
         }
         let shown: HashSet<&str> = (read.amended.iter())
-            .filter(|id| listed.contains_key(*id) && self.amend_shown(cx, id))
+            .filter(|id| self.amend_shown(cx, id))
             .map(String::as_str)
             .collect();
         if let Some(entry) = self.account.reconcile.get_mut(&read.symbol) {
             entry.amend_reasked = false;
             entry.amended.retain(|(id, owed)| {
-                let settled = if listed.contains_key(id) {
-                    shown.contains(id.as_str())
-                } else {
-                    whole
-                };
                 !Self::amend_ended(cx, id)
-                    && (*owed > read.generation || !read.amended.contains(id) || !settled)
+                    && (*owed > read.generation
+                        || !read.amended.contains(id)
+                        || !shown.contains(id.as_str()))
             });
         }
     }

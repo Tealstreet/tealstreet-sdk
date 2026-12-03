@@ -1329,3 +1329,70 @@ fn a_census_showing_the_accepted_price_after_a_lagging_one_settles_it() {
     assert_eq!(place.len(), 1, "{a:?}");
     assert_eq!(p(&place[0], "priceRp").as_deref(), Some("67900"));
 }
+
+/// Review on #4042 at 78965fc5: the replica can omit an amended order between its
+/// `ReplaceToCanceled` and `ReAdded` rows, so a read that omits it proves no price
+/// while the stored row stays open. Two empty censuses leave the resize waiting;
+/// the amend is then reported unconfirmed once and read no more after its deadline.
+#[test]
+fn a_resize_waits_while_both_censuses_omit_the_amended_order() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let mut early = None;
+    let (reads, seen) = drive_answering(&mut e, a, 1001., 600_000., |e, now, read| {
+        let mut seen = reply(e, now, read, 200, &rows(vec![]));
+        if now > 3001. && early.is_none() {
+            let attempt = resize(e, now);
+            early = Some(attempt.clone());
+            seen.extend(attempt);
+        }
+        seen
+    });
+    let early = early.expect("a read after the confirming census");
+    assert!(writes(&early).is_empty(), "{early:?}");
+    assert!(
+        failure(&early).message.contains("still confirming"),
+        "{early:?}"
+    );
+    assert_open_at(&e, 69000.);
+    assert_amend_retired(&mut e, &reads, &seen);
+}
+
+/// Control for the above: a frame that cancels the amended order ends it, which
+/// settles the amend. Its reads stop and nothing is reported.
+#[test]
+fn an_omitted_amend_whose_order_a_frame_ends_is_settled() {
+    let (mut e, socket) = authenticated("Merged");
+    resting(&mut e, socket);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let mut answered = 0;
+    let (reads, seen) = drive_answering(&mut e, a, 1001., 600_000., |e, now, read| {
+        answered += 1;
+        let seen = reply(e, now, read, 200, &rows(vec![]));
+        if answered == 1 {
+            ws_orders(
+                e,
+                socket,
+                vec![json!({
+                    "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy",
+                    "posSide":"Merged","ordType":"Limit","ordStatus":"Canceled",
+                    "execStatus":"Canceled","action":"Cancel","orderQty":"0.1","cumQty":"0",
+                    "leavesQty":"0","priceRp":"69000","timeInForce":"GoodTillCancel",
+                    "transactTimeNs":1_960_000_000_u64
+                })],
+            );
+        }
+        seen
+    });
+    assert!(
+        e.store()
+            .order("old")
+            .is_none_or(|order| order.status == OrderStatus::Canceled),
+        "the frame ended the order"
+    );
+    assert!(reads.len() <= 3, "the ended amend owes no reads: {reads:?}");
+    assert_eq!(amend_reports(&seen), 0, "{seen:?}");
+}
