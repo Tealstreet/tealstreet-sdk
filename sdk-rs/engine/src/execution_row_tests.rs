@@ -59,6 +59,7 @@ mod row_execution {
             element: Element {
                 index: 0,
                 client_order_id: None,
+                role: None,
             },
             result: ElementResult::Placed {
                 order_ids: vec![id.into()],

@@ -7,6 +7,7 @@ fn row(result: ElementResult) -> ElementOutcome {
         element: Element {
             index: 0,
             client_order_id: None,
+            role: None,
         },
         result,
     }
