@@ -122,6 +122,10 @@ fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
             post(user_idle_release).with_state(proof.clone()),
         )
         .route(
+            "/proof/live-activity/position",
+            post(live_activity_position).with_state(proof.clone()),
+        )
+        .route(
             "/lease/router-heartbeat",
             post(router_heartbeat)
                 .with_state(proof)
@@ -409,6 +413,82 @@ async fn user_drain_proof(
             .proof(&request.user_id, &request.drain_id),
     )
     .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LivePositionRequest {
+    user_id: String,
+    exchange: String,
+    account_name: String,
+    symbol: String,
+}
+
+/// How long the account's engine thread may take to answer the read.
+const LIVE_POSITION_READ: Duration = Duration::from_millis(1000);
+
+/// One user's DELEGATED position on one symbol, for the router's Live Activity
+/// read (TEAL-267/268). Access-checked like every `/proof/*` route; the router
+/// asks only the user's owner boxes. Logs nothing about the user or position.
+async fn live_activity_position(
+    State(proof): State<Arc<Proof>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = proof.authorize(&headers, peer).await {
+        return status.into_response();
+    }
+    let Ok(request) = serde_json::from_slice::<LivePositionRequest>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if request.user_id.is_empty()
+        || request.user_id.len() > 512
+        || request.exchange.is_empty()
+        || request.exchange.len() > 32
+        || request.account_name.is_empty()
+        // Characters, as the router and news-gateway count an account name.
+        || request.account_name.chars().count() > 128
+        || request.symbol.is_empty()
+        || request.symbol.len() > 64
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let answer = match proof.registry.delegated_by_label(
+        &request.user_id,
+        &request.exchange,
+        &request.account_name,
+    ) {
+        None => crate::live_position::LivePosition::Unavailable,
+        Some(account) => {
+            let registry = proof.registry.clone();
+            let handle = account.handle.clone();
+            let read = handle.read(move |store| {
+                let LivePositionRequest {
+                    user_id,
+                    exchange,
+                    account_name,
+                    symbol,
+                } = request;
+                crate::live_position::read_resolved(
+                    &registry,
+                    &account,
+                    (&user_id, &exchange, &account_name),
+                    store,
+                    &symbol,
+                )
+            });
+            match tokio::time::timeout(LIVE_POSITION_READ, read).await {
+                Ok(Some(answer)) => answer,
+                _ => crate::live_position::LivePosition::Unavailable,
+            }
+        }
+    };
+    let mut response = axum::Json(answer.to_json()).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));

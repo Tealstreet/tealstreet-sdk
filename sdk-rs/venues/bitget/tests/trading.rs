@@ -1429,7 +1429,7 @@ fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch
             actions.iter().any(|a| matches!(
                 a,
                 Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.legacy_text().contains("456") && error.legacy_text().contains("not found")
+                    if error.legacy_text().contains("456") && error.legacy_text().contains("isn’t among your open orders")
             )),
             "missing cancellation error: {actions:?}"
         );
@@ -1470,7 +1470,7 @@ fn acknowledged_cancel_route_survives_missing_store_preflight_but_not_an_unknown
             assert!(out.iter().any(|a| matches!(
                 a,
                 Action::Notice(Notice::CommandFailed { command: 992, error })
-                    if error.legacy_text().contains("missing") && error.legacy_text().contains("not found")
+                    if error.legacy_text().contains("missing") && error.legacy_text().contains("isn’t among your open orders")
             )));
         } else {
             let cancel = out

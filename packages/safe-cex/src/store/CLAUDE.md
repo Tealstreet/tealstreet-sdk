@@ -43,7 +43,13 @@ Worker recovery creates a fresh native source; it does not ship reset objects.
 
 A page mirror applies source frames once through `applyWorkerFrame`. Its
 optional page write engine consumes those bytes for signing and write fences;
-that engine's output cannot overwrite the source's account state. Public-only
+that engine's output cannot overwrite the source's account state. The page
+engine keeps its own baseline: a frame whose books, candles or fills the UI
+rejects (the UI still publishes its ORDERS) still feeds it, as do later deltas
+while the UI waits for its snapshot. A delta a live page engine skips for want
+of its own baseline returns false and asks again for a snapshot, so the host
+never takes it as proven and stops re-asking. Withholding it showed Open Orders rows the
+page engine refused to cancel (TEAL-290, TEALSTREET-NEXT-DZG). Public-only
 mirrors accept source frames without constructing a page engine.
 
 Derived sections replace socketHealth, activeChasers, activeTWAPs, ordersRisk,

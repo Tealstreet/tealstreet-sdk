@@ -2,7 +2,7 @@
 import type { WasmEngineLike } from '@tealstreet/safe-cex-wasm/host';
 import type { Exchange } from '../exchanges/base';
 import type { WasmEngineModule } from '../exchanges/rust/rust.exchange';
-import type { ExchangeName } from '../types';
+import type { ExchangeName, Order } from '../types';
 import type { AppSettingsWorkerType } from '../webworker/AppSettingsWorkerType';
 import type { ExchangeMetadataWorkerType } from '../webworker/ExchangeMetadataWorkerType';
 
@@ -15,7 +15,7 @@ import {
   RustEngineExchange,
   setWasmEngineLoader,
 } from '../exchanges/rust/rust.exchange';
-import { FrameStore } from '../store/frameStore';
+import { FrameApplyError, FrameStore } from '../store/frameStore';
 import { OrderSide, OrderStatus, OrderType, PositionSide } from '../types';
 import { CallMethodHandler } from '../webworker/handlers/CallMethodHandler';
 import { consumerFrame } from './cutover/consumerFrame';
@@ -517,9 +517,7 @@ describe('frame-fed main-thread mirror', () => {
       await vi.advanceTimersByTimeAsync(120_000);
       expect(bridged).toHaveLength(2);
       // The user was told couldn’t confirm that, so the late confirmation says what is known.
-      expect(errors).toEqual([
-        'The chase has stopped. Check your open orders and positions for fills.',
-      ]);
+      expect(errors).toEqual(['The chase has stopped. Check your open orders and positions for fills.']);
     } finally {
       vi.useRealTimers();
     }
@@ -833,6 +831,68 @@ describe('frame-fed main-thread mirror', () => {
     ]);
   });
 
+  // TEAL-290 (Sentry TEALSTREET-NEXT-DZG): the UI publishes a frame's ORDERS even when it
+  // rejects that frame's books, candles or fills. The page engine, which signs the user's
+  // cancels, must still get those orders, or Open Orders shows rows a cancel cannot reach.
+  it('feeds the page engine a source frame whose display sections the UI rejected', async () => {
+    const fake = fakeEngine();
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    const needsSnapshot = vi.fn();
+    exchange.on('frameFed:needsSnapshot', needsSnapshot);
+    const store = exchange.store as FrameStore;
+    const ingest = store.ingest.bind(store);
+    const rejectBooks = vi.spyOn(store, 'ingest').mockImplementationOnce((frame, options) => {
+      ingest(frame, options);
+      throw new FrameApplyError('Order book snapshot required for BTCUSDT', true);
+    });
+    const resting = {
+      id: 'resting',
+      symbol: 'BTCUSDT',
+      status: OrderStatus.Open,
+      type: OrderType.Limit,
+      side: OrderSide.Buy,
+      price: 90,
+      amount: 1,
+      filled: 0,
+      remaining: 1,
+      reduceOnly: false,
+    } as Order;
+    const withOrders = consumerFrame({ orders: [resting] });
+    exchange.ingestSourceFrame(withOrders, false);
+    expect(rejectBooks).toHaveBeenCalledOnce();
+    expect(exchange.store.orders.map((row) => row.id)).toEqual(['resting']);
+    expect(needsSnapshot).toHaveBeenCalledOnce();
+    expect(fake.applied.at(-1)).toEqual({ snapshot: false, bytes: withOrders.byteLength });
+    // While the UI waits for its snapshot, the page engine keeps taking the source's deltas.
+    const later = consumerFrame({ orders: [] });
+    exchange.ingestSourceFrame(later, false);
+    expect(fake.applied.at(-1)).toEqual({ snapshot: false, bytes: later.byteLength });
+  });
+
+  // #4061 review: NX treats an accepted delta as a proven baseline and cancels its snapshot
+  // re-ask, so a delta the page engine skipped for want of one must not read as accepted.
+  it('keeps asking for a snapshot while the page engine lacks one, even as the UI takes deltas', async () => {
+    const fake = fakeEngine();
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    expect(exchange.ingestSourceFrame(consumerFrame({}), true)).toBe(true);
+    const needsSnapshot = vi.fn();
+    exchange.on('frameFed:needsSnapshot', needsSnapshot);
+    fake.refuseNext = true;
+    expect(exchange.ingestSourceFrame(consumerFrame({}), false)).toBe(false);
+    fake.refuseNext = true;
+    expect(exchange.ingestSourceFrame(consumerFrame({}), true)).toBe(false);
+    expect(needsSnapshot).toHaveBeenCalledTimes(2);
+    const applied = fake.applied.length;
+    expect(exchange.ingestSourceFrame(consumerFrame({}), false)).toBe(false);
+    expect(fake.applied).toHaveLength(applied);
+    expect(needsSnapshot).toHaveBeenCalledTimes(3);
+    expect(exchange.ingestSourceFrame(consumerFrame({}), true)).toBe(true);
+    expect(exchange.ingestSourceFrame(consumerFrame({}), false)).toBe(true);
+  });
+
   it("measures its data source's clock from the frames it ingests", async () => {
     vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
     vi.spyOn(performance, 'now').mockReturnValue(0);
@@ -975,7 +1035,9 @@ describe('frame-fed main-thread mirror', () => {
     ])('refuses incomplete or malformed worker proof %j', async (proof, reason) => {
       const read = vi.fn().mockResolvedValue(proof);
       const { mirror } = await proofWorker(read);
-      await expect(mirror.nukePositions()).rejects.toThrow(`Nuke couldn’t confirm all positions were closed: ${reason}`);
+      await expect(mirror.nukePositions()).rejects.toThrow(
+        `Nuke couldn’t confirm all positions were closed: ${reason}`,
+      );
       expect(read).toHaveBeenCalledOnce();
     });
   });
