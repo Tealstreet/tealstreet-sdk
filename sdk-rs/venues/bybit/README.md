@@ -100,6 +100,35 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   and REST snapshots. A timeout/transport failure is not proof of a rejected
   order; retain the existing identity-based reconciliation before retrying.
 
+## Balance between wallet events
+
+Bybit's `wallet` and `position` topics push on fills, fees and transfers, never on
+mark moves. While a position is open (and for 30 s after), positions and the wallet
+are re-read over REST every 5 s tick; flat accounts keep the 60 s safety reconcile.
+
+- PnL: a linear position's unrealized PnL moves from the mark its row was valued
+  at to a ticker mark observed strictly after that row (a REST row dates from when
+  its read was sent). Inverse, option and HyroTrader rows keep the venue's figure.
+- Base: when a wallet arrives (and once positions have loaded), each open row's
+  PnL and mark are captured as that wallet saw them. A positions read sent within
+  1 s of a REST wallet read and landing after it recaptures its own rows at the
+  read's own marks and PnL (never a later tick); a push is newer than any read in
+  flight and keeps its own. A USDC row valued at the store's ticker dates from its
+  arrival, so it is never recaptured. A wallet pushed before positions loaded takes
+  its base from the first positions read; rows a snapshot removed leave the base. A position opened after its wallet joins the
+  base at its first mark and PnL.
+- `total` is equity less the captured PnL of the same rows `upnl` covers, so
+  `total + upnl` is the wallet's equity when it arrives and no later read moves
+  `total`. Before positions load, and on HyroTrader, it stays `equity − PnL`.
+- Unified `free` moves by what marks moved the open linear positions since the
+  capture (latest mark less captured mark, times current size). Fills are not
+  mark moves: their realized PnL arrives with their wallet push. If that push
+  beats the fill's position frame, `total` keeps the closed row's PnL until the
+  next wallet read (at most one 5 s tick). Classic and coin-only `free` and
+  `used` wait for the next wallet.
+- A wallet push drops any wallet read still in flight, so an older read never
+  overwrites it.
+
 ## Amend acknowledgements (TEAL-226)
 
 A `/v5/order/amend` ack (`retCode` 0) only means Bybit accepted the edit, so on
