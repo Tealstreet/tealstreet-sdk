@@ -146,12 +146,19 @@ impl Okx {
         let at = venue_ms(row.u_time, cx.now);
         let mapped = self.orders(cx, row);
         match self.account.read_order(&read.native, read.mark, at) {
-            // A newer write already stands; older frames cannot move it back.
-            ReadOrder::Older => return,
+            // A newer write already stands; older frames cannot move it back, but
+            // the read's fill, which never runs backwards, is taken (Codex on #4026).
+            ReadOrder::Older => return self.advance_fill(cx, &mapped),
             // Nothing orders the read against an untimed write: re-read.
-            ReadOrder::Unordered => return self.census(cx),
+            ReadOrder::Unordered => {
+                self.advance_fill(cx, &mapped);
+                return self.census(cx);
+            }
             // A write at the read's own time showing something else: re-read.
-            ReadOrder::Tie if conflicts(cx.store, &mapped) => return self.census(cx),
+            ReadOrder::Tie if conflicts(cx.store, &mapped) => {
+                self.advance_fill(cx, &mapped);
+                return self.census(cx);
+            }
             ReadOrder::Tie | ReadOrder::Current => {}
         }
         // Ordered after every write the order took, a timed read is the newest state

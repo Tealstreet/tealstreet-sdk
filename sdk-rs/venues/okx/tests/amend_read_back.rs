@@ -993,3 +993,76 @@ fn an_equal_time_census_row_never_lowers_the_fill() {
     let kept = row(&e, "123");
     assert!((kept.filled - 0.02).abs() < 1e-12, "{kept:?}");
 }
+
+#[test]
+fn a_read_back_older_than_the_stored_row_still_takes_its_fill() {
+    let (mut e, private, _) = live();
+    frame(&mut e, private, &order("38000", "4", "0", 1_000, ""), 5.0);
+    let write = amend(&mut e, "123", Some(38500.0), None, 6.0);
+    let out = answer_with(&mut e, &write, 200, &ord_ack(), 6.5);
+    let read = read_request(&out).expect("a read-back");
+    frame(&mut e, private, &order("38500", "4", "0", 3_000, ""), 7.0);
+    answer_with(
+        &mut e,
+        &read,
+        200,
+        &envelope(&order("38500", "4", "2", 2_000, "")),
+        7.5,
+    );
+    let kept = row(&e, "123");
+    assert_eq!(kept.price, 38500.0);
+    assert!((kept.filled - 0.02).abs() < 1e-12, "{kept:?}");
+}
+
+#[test]
+fn a_census_after_an_untimed_frame_restores_the_venue_state() {
+    let (mut e, private, _) = live();
+    frame(&mut e, private, &order("38000", "4", "0", 1_000, ""), 5.0);
+    let write = amend(&mut e, "123", Some(38500.0), None, 6.0);
+    ack_and_read(
+        &mut e,
+        &write,
+        &ord_ack(),
+        &order("38500", "4", "0", 2_000, ""),
+        7.0,
+    );
+    // A delayed untimed frame lands, being unordered.
+    frame(
+        &mut e,
+        private,
+        &order("38000", "4", "0", 0, "").replace(r#","uTime":"0""#, ""),
+        8.0,
+    );
+    assert_eq!(row(&e, "123").price, 38000.0);
+    // The next edit's read fails, so a census reads the venue's real state.
+    let write = amend(&mut e, "123", Some(38600.0), None, 9.0);
+    let out = answer_with(&mut e, &write, 200, &ord_ack(), 9.5);
+    let read = read_request(&out).expect("a read-back");
+    let out = answer_with(&mut e, &read, 500, "gateway", 10.0);
+    let census: Vec<Action> = out
+        .into_iter()
+        .filter(|a| matches!(a, Action::Http(r) if r.url.contains("orders-pending")))
+        .collect();
+    assert!(!census.is_empty());
+    answer(&mut e, census, &order("38500", "4", "0", 2_000, ""), 11.0);
+    assert_eq!(row(&e, "123").price, 38500.0);
+}
+
+#[test]
+fn a_stale_census_rows_fill_survives_a_fresher_frame() {
+    let (mut e, private, _) = live();
+    frame(&mut e, private, &order("38000", "4", "0", 1_000, ""), 5.0);
+    let write = amend(&mut e, "123", Some(38500.0), None, 6.0);
+    let out = answer_with(&mut e, &write, 200, &ord_ack(), 6.5);
+    let read = read_request(&out).expect("a read-back");
+    let out = answer_with(&mut e, &read, 500, "gateway", 7.0);
+    let census: Vec<Action> = out
+        .into_iter()
+        .filter(|a| matches!(a, Action::Http(r) if r.url.contains("orders-pending")))
+        .collect();
+    // A frame lands after the census went out; the census answers from before it.
+    frame(&mut e, private, &order("38000", "4", "0", 2_000, ""), 8.0);
+    answer(&mut e, census, &order("38000", "4", "2", 1_500, ""), 9.0);
+    let kept = row(&e, "123");
+    assert!((kept.filled - 0.02).abs() < 1e-12, "{kept:?}");
+}

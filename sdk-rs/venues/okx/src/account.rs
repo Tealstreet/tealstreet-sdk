@@ -354,7 +354,7 @@ pub(crate) enum ReadOrder {
     Tie,
 }
 /// One order's writes: the sequence of the last, the sequence of the last
-/// untimed one, and the newest venue time any of them carried.
+/// untimed one, and the newest venue time any carried since that untimed one.
 #[derive(Clone, Copy, Default)]
 struct OrderWrites {
     last: u64,
@@ -369,7 +369,12 @@ impl AccountState {
         writes.last = seq;
         match updated {
             Some(at) => writes.newest = writes.newest.max(Some(at)),
-            None => writes.untimed = seq,
+            // An untimed write stands unordered, so no earlier time fences what
+            // follows it: the next timed row can land (Codex on #4026).
+            None => {
+                writes.untimed = seq;
+                writes.newest = None;
+            }
         }
     }
     /// Where the write sequence stands, for a read-back to compare against.
@@ -1431,8 +1436,12 @@ impl Okx {
                     .collect();
                 self.rearm_skips("order:", clean, mapped.iter().map(String::as_str));
                 // Rejected rows keep their stored copies; versions and terminals still apply.
-                let mut rows: Vec<_> = rows
-                    .commit(cx.store.orders().iter().cloned(), |o| o.id.clone())
+                let committed = rows.commit(cx.store.orders().iter().cloned(), |o| o.id.clone());
+                // Each row's fill, which never runs backwards, is taken after the commit
+                // even where a newer version, a stale time or a refusal keeps the stored
+                // row (Codex on #4026).
+                let mut census_fills: Vec<Order> = committed.clone();
+                let mut rows: Vec<_> = committed
                     .into_iter()
                     .filter(|o| {
                         !self
@@ -1475,17 +1484,12 @@ impl Okx {
                     })
                     .map(|(id, _)| id.as_str())
                     .collect();
-                let mut stale_fills: Vec<Order> = rows
-                    .iter()
-                    .filter(|o| stale.contains(native(&o.id)))
-                    .cloned()
-                    .collect();
-                // An admitted resting row keeps a larger stored fill too.
-                stale_fills.extend(
+                // An admitted row keeps a larger stored fill too.
+                census_fills.extend(
                     rows.iter()
-                        .filter(|o| !stale.contains(native(&o.id)) && o.status == OrderStatus::Open)
                         .filter_map(|o| cx.store.order(&o.id).filter(|stored| stored.filled > o.filled))
-                        .cloned(),
+                        .cloned()
+                        .collect::<Vec<_>>(),
                 );
                 if !stale.is_empty() {
                     rows.retain(|o| !stale.contains(native(&o.id)));
@@ -1548,6 +1552,7 @@ impl Okx {
                     .commit_orders_read_from(earliest, scope, |_| true, rows, &cover_unproven)
                     .is_none()
                 {
+                    self.advance_fill(cx, &census_fills);
                     self.census_follow_up(cx, started);
                     return;
                 }
@@ -1557,7 +1562,7 @@ impl Okx {
                         self.account.note_order_write(native, *at);
                     }
                 }
-                self.advance_fill(cx, &stale_fills);
+                self.advance_fill(cx, &census_fills);
                 if tie {
                     self.census(cx);
                 }
