@@ -946,7 +946,6 @@ impl Cryptocom {
                     ) {
                         let clean = regular.rejected() == 0 && rows.rejected() == 0;
                         let unproven: Vec<String> = [regular.unproven(), rows.unproven()].concat();
-                        let mut tied = false;
                         let committed = cx.store.commit_orders_snapshot([token], |current| {
                             if clean {
                                 self.account.order_skips.clear();
@@ -988,18 +987,15 @@ impl Cryptocom {
                                     .cloned(),
                             );
                             // A stored row newer than the census row stands, with the larger
-                            // fill; one at the same time showing something else stands too
-                            // and is read again (TEAL-226).
+                            // fill (TEAL-226). One at the same time was written before the
+                            // census went out (a later write keeps its newer version above),
+                            // so the census is the later state and settles it (Codex on #4026).
                             for row in &mut regular {
                                 let Some(live) = current.iter().find(|live| live.id == row.id)
                                 else {
                                     continue;
                                 };
-                                let tie = live.last_update == row.last_update
-                                    && live.status == OrderStatus::Open
-                                    && differs(live, row);
-                                tied |= tie;
-                                if live.last_update > row.last_update || tie {
+                                if live.last_update > row.last_update {
                                     *row = with_larger_fill(live.clone(), row);
                                 } else if row.status == OrderStatus::Open {
                                     *row = with_larger_fill(row.clone(), live);
@@ -1010,7 +1006,6 @@ impl Cryptocom {
                                 .retain(|id| regular.iter().any(|row| row.id == *id));
                             regular
                         });
-                        self.account.orders_owed |= tied;
                         // Both lists published cleanly from a read started after the mark,
                         // with no write dispatched or ended while either leg was out.
                         if committed && std::mem::take(&mut self.account.order_read_fresh) {

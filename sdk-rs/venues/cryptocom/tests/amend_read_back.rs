@@ -333,7 +333,7 @@ fn a_stale_census_row_keeps_the_proven_row_but_advances_its_fill() {
 }
 
 #[test]
-fn a_conflicting_census_row_at_the_proofs_own_time_keeps_the_row_and_reads_again() {
+fn a_census_row_at_the_proofs_own_time_settles_the_row_without_another_read() {
     let mut h = ready();
     amend(&mut h, 1, ID, 95.0, None, ID);
     let read = read_request(&mut h).expect("a read-back");
@@ -341,9 +341,10 @@ fn a_conflicting_census_row_at_the_proofs_own_time_keeps_the_row_and_reads_again
     amend(&mut h, 2, ID, 96.0, None, ID);
     let failed = read_request(&mut h).expect("second read-back");
     h.respond(&failed, r#"{"code":10001,"message":"SYS_ERROR"}"#);
+    // Issued after the proof, the census is the later state at that millisecond.
     assert!(answer_census(&mut h, &order("90", "1", "0", 2_000)));
-    assert_eq!(shape(&h, ID).0, 95.0);
-    assert!(census_asked(&h), "{:?}", h.actions);
+    assert_eq!(shape(&h, ID).0, 90.0);
+    assert!(!census_asked(&h), "{:?}", h.actions);
 }
 
 #[test]
@@ -363,4 +364,15 @@ fn a_read_back_older_than_the_stored_row_still_takes_its_fill() {
     let read = read_request(&mut h).expect("a read-back");
     h.respond(&read, &detail(&order("95", "1", "0.4", 2_000)));
     assert_eq!(shape(&h, ID), (95.0, 1.0, 0.4, 0.6, OPEN));
+}
+
+#[test]
+fn a_census_settles_an_update_in_the_same_venue_millisecond() {
+    let mut h = ready();
+    // A later venue update in the same millisecond cannot be ordered: a census.
+    h.ws("user.order", &order("91", "1", "0", 1_000));
+    assert_eq!(shape(&h, ID).0, 90.0);
+    assert!(answer_census(&mut h, &order("91", "1", "0", 1_000)));
+    assert_eq!(shape(&h, ID).0, 91.0);
+    assert!(!census_asked(&h), "{:?}", h.actions);
 }

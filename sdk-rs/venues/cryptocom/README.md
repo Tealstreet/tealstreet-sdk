@@ -95,10 +95,12 @@ four-cycle rhythm says. One owed after a cycle's order read went out runs anothe
 cycle.
 
 Every frame and census row is ordered by its `update_time` against the stored
-row's `last_update`. One older than the stored row, or at its time showing a
-different price or size, moves no price or size but advances a larger fill; such a
-tie also owes a census. Otherwise the newer row applies and still keeps the larger
-fill. A time more than five minutes ahead of the clock takes the stored row's time
+row's `last_update`. One older than the stored row moves no price or size but
+advances a larger fill. A frame at its time showing a different price or size is
+treated the same and also owes a census. A census row at that time applies: a
+write after the census went out keeps its newer order version, so the census is
+the later state and settles the tie without another read. Otherwise the newer row
+applies and still keeps the larger fill. A time more than five minutes ahead of the clock takes the stored row's time
 instead, so one skewed row cannot hold the order off for good.
 
 The private replay tape records the amend's `get-order-detail` answer, so the
