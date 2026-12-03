@@ -26,9 +26,9 @@ const ACCOUNT_INFO_RETRY_MAX_MS: f64 = 60_000.0;
 /// Positions and the wallet are re-read this often; the stream carries
 /// changes in between, so this only repairs what a dropped frame missed.
 const RECONCILE_INTERVAL_MS: f64 = 5_000.0;
-/// While the private topics are live, positions (with no position open) and the
+/// While the private topics are live and no position is open, positions and the
 /// wallet come from them; REST re-reads them only this often as a safety
-/// reconcile (TS polled every tick).
+/// reconcile (TS polled every tick). An open position keeps both per-tick reads.
 const SAFETY_RECONCILE_MS: f64 = 60_000.0;
 /// /v5/position/list lags the private stream: a read issued this soon after a
 /// symbol's frame may omit it, so the frame wins (TS merges for the same 1 s).
@@ -203,6 +203,8 @@ pub struct Mapped {
 
 pub struct MappedPosition {
     pub position: Position,
+    /// The mark its unrealized PnL was valued at, when the row says.
+    mark: Option<f64>,
     greeks: Option<OptionGreeks>,
     /// Placeholder rows repeat a symbol; the most informative one wins.
     score: u32,
@@ -256,6 +258,9 @@ pub struct Wallet {
     maintenance_margin: Option<f64>,
     used_from_coins: Option<f64>,
     available_from_coins: Option<f64>,
+    /// The open positions' PnL when this wallet arrived: `total` subtracts it, never a
+    /// later one, and later marks move `free` only by what changed since.
+    reference_upnl: Option<f64>,
 }
 
 struct HyroSnapshot {
@@ -1005,6 +1010,9 @@ pub fn map_position(
         }
     });
     let mut unrealized = or_zero(&p.unrealised_pnl);
+    let mut valued_at = present(&p.mark_price)
+        .map(float)
+        .filter(|mark| mark.is_finite() && *mark > 0.0);
     // USDC contracts report PnL settled differently; TS values them at mark.
     if !option
         && !p.symbol.ends_with("USDT")
@@ -1019,6 +1027,7 @@ pub fn map_position(
             -1.0
         };
         unrealized = direction * (ticker.mark * contracts - entry_price * contracts);
+        valued_at = Some(ticker.mark);
     }
     let margin = or_zero(&p.position_im);
     let updated = or_zero(&p.updated_time);
@@ -1062,6 +1071,7 @@ pub fn map_position(
             margin_size: (margin > 0.0).then_some(margin),
             last_update: Some(now),
         },
+        mark: valued_at,
         score,
         updated,
     }
@@ -1120,7 +1130,13 @@ impl Wallet {
             maintenance_margin: finite(float_of(&account.total_maintenance_margin)),
             used_from_coins: used,
             available_from_coins: available,
+            reference_upnl: None,
         }
+    }
+
+    fn at(mut self, upnl: f64) -> Self {
+        self.reference_upnl = Some(upnl);
+        self
     }
 
     /// The account balance against `upnl`, the open positions' unrealized
@@ -1129,16 +1145,25 @@ impl Wallet {
     fn balance(&self, upnl: f64) -> Balance {
         let used_top = (self.initial_margin.is_some() || self.maintenance_margin.is_some())
             .then(|| self.maintenance_margin.unwrap_or(0.0) + self.initial_margin.unwrap_or(0.0));
+        // The unified margin balance carries unrealized PnL one for one, so the
+        // aggregate free figures follow the marks; coin and classic figures do not.
+        let moved = self
+            .reference_upnl
+            .map_or(0.0, |reference| upnl - reference);
         let available_top = self.margin_balance.map(|margin| match self.initial_margin {
-            Some(initial) => (margin - initial).max(0.0),
-            None => margin,
+            Some(initial) => (margin + moved - initial).max(0.0),
+            None => (margin + moved).max(0.0),
         });
         Balance {
-            total: subtract(self.equity.or(self.wallet_balance).unwrap_or(0.0), upnl),
+            total: subtract(
+                self.equity.or(self.wallet_balance).unwrap_or(0.0),
+                self.reference_upnl.unwrap_or(upnl),
+            ),
             upnl,
             used: used_top.or(self.used_from_coins).unwrap_or(0.0),
             free: self
                 .available
+                .map(|available| (available + moved).max(0.0))
                 .or(available_top)
                 .or(self.available_from_coins)
                 .or(self.wallet_balance)
@@ -1156,13 +1181,38 @@ fn inverse_remaining(native: f64, price: f64) -> f64 {
     }
 }
 
-fn open_upnl(store: &Store) -> f64 {
+/// Open positions' unrealized PnL at the current mark: Bybit pushes neither wallet
+/// nor position frames on mark moves. A linear row moves from the mark it was
+/// valued at to a ticker mark seen since; inverse, option and unanchored rows keep
+/// the venue's figure.
+fn open_upnl(store: &Store, valued_at: &HashMap<String, (f64, f64)>) -> f64 {
     store
         .positions()
         .iter()
         .map(|p| {
-            if is_inverse_symbol(&p.symbol) && p.contracts > 0.0 {
-                p.unrealized_pnl * p.notional / p.contracts
+            if is_inverse_symbol(&p.symbol) {
+                if p.contracts > 0.0 {
+                    p.unrealized_pnl * p.notional / p.contracts
+                } else {
+                    p.unrealized_pnl
+                }
+            } else if p.contracts > 0.0
+                && Category::for_symbol(&p.symbol) != Category::Option
+                && let Some(&(anchor, at)) = valued_at.get(&p.id)
+                && store
+                    .reference_seen_at(&p.symbol, StopTriggerType::MarkPrice)
+                    .is_some_and(|seen| seen >= at)
+                && let Some(mark) = store
+                    .ticker(&p.symbol)
+                    .map(|ticker| ticker.mark)
+                    .filter(|mark| mark.is_finite() && *mark > 0.0)
+            {
+                let direction = if p.side == PositionSide::Long {
+                    1.0
+                } else {
+                    -1.0
+                };
+                p.unrealized_pnl + direction * (mark - anchor) * p.contracts
             } else {
                 p.unrealized_pnl
             }
@@ -2228,8 +2278,8 @@ impl BybitLinear {
             self.fetch_orders(cx);
         }
         let reconcile = self.account_reads_due(now);
-        // Position unrealized PnL is venue-reported and the position topic may push
-        // only on position changes, so an open position keeps its per-tick read.
+        // Position unrealized PnL is venue-reported and neither the position nor the
+        // wallet topic pushes on mark moves, so an open position keeps both per-tick reads.
         if cx
             .store
             .positions()
@@ -2245,6 +2295,8 @@ impl BybitLinear {
         }
         if reconcile {
             self.account.last_account_read_at = now;
+        }
+        if reconcile || recently_open {
             self.fetch_wallet(cx);
         }
     }
@@ -2485,7 +2537,13 @@ impl BybitLinear {
                         self.fail_hyro(cx, "malformed private wallet event");
                         return;
                     }
-                    self.account.wallet = Some(Wallet::from_wire(account));
+                    // A read sent before this push may land after it: drop it, the next tick reads again.
+                    if !self.variant.is_hyro() && self.account.wallet_in_flight {
+                        self.account.wallet_in_flight = false;
+                        self.account.wallet_epoch = self.account.wallet_epoch.wrapping_add(1);
+                    }
+                    self.account.wallet =
+                        Some(Wallet::from_wire(account).at(open_upnl(cx.store, &self.valued_at)));
                     // A push may list only changed coins; merge, keeping explicit zeros.
                     let mut coins = self.account.coins.take().unwrap_or_default();
                     for coin in coin_balances(account) {
@@ -2755,6 +2813,7 @@ impl BybitLinear {
             if position.contracts > 0.0 {
                 self.account.last_open_position_at = cx.now;
             }
+            self.value_at(&position.id, mapped.mark, cx.now);
             cx.store.upsert_position(position);
             if self.category == Category::Option {
                 cx.store.set_position_greeks(greek_rows);
@@ -2769,10 +2828,35 @@ impl BybitLinear {
         // Only the PnL follows the stream; the total waits for the wallet.
         if cx.store.loaded().balance {
             let balance = Balance {
-                upnl: open_upnl(cx.store),
+                upnl: open_upnl(cx.store, &self.valued_at),
                 ..cx.store.balance().clone()
             };
             cx.store.set_balance(balance);
+        }
+    }
+
+    fn value_at(&mut self, id: &str, mark: Option<f64>, now: f64) {
+        match mark {
+            Some(mark) => {
+                self.valued_at.insert(id.to_owned(), (mark, now));
+            }
+            None => {
+                self.valued_at.remove(id);
+            }
+        }
+    }
+
+    /// A mark move on an open position revalues the balance between wallet reads.
+    pub(crate) fn on_mark(&mut self, cx: &mut Cx<'_, Pending>, symbol: &str) {
+        if let Some(wallet) = self.wallet
+            && cx
+                .store
+                .positions()
+                .iter()
+                .any(|position| position.contracts > 0.0 && position.symbol == symbol)
+        {
+            cx.store
+                .set_balance(wallet.balance(open_upnl(cx.store, &self.valued_at)));
         }
     }
 
@@ -2784,7 +2868,8 @@ impl BybitLinear {
             }
         }
         if let Some(wallet) = self.wallet {
-            cx.store.set_balance(wallet.balance(open_upnl(cx.store)));
+            cx.store
+                .set_balance(wallet.balance(open_upnl(cx.store, &self.valued_at)));
         }
     }
 
@@ -3282,7 +3367,8 @@ impl BybitLinear {
                             }
                             self.finish_hyro_snapshot(cx);
                         } else {
-                            self.account.wallet = Some(wallet);
+                            self.account.wallet =
+                                Some(wallet.at(open_upnl(cx.store, &self.valued_at)));
                             self.account.coins = Some(coins);
                             self.commit_balance(cx);
                         }
@@ -3670,6 +3756,7 @@ impl BybitLinear {
             }
         });
         for row in best {
+            self.value_at(&row.position.id, row.mark, cx.now);
             cx.store.upsert_position(row.position);
         }
         if self.category_enabled(Category::Option) {
@@ -3871,6 +3958,22 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wallet_without_unified_aggregates_anchors_its_total_and_keeps_coin_free() {
+        // Classic (CONTRACT) wallets carry coin rows only; their free excludes PnL.
+        let account: WalletAccount<'_> = serde_json::from_str(
+            r#"{"accountType":"CONTRACT","coin":[{"coin":"USDT","equity":"1010","walletBalance":"1000","totalPositionIM":"95","totalOrderIM":"0","locked":"0","bonus":"0"}]}"#,
+        )
+        .unwrap();
+        let wallet = Wallet::from_wire(&account).at(10.0);
+        let (read, moved) = (wallet.balance(10.0), wallet.balance(30.0));
+        assert_eq!(
+            (moved.total, moved.free, moved.used),
+            (read.total, read.free, read.used)
+        );
+        assert_eq!((read.free, moved.upnl), (905.0, 30.0));
+    }
 
     #[test]
     fn hyro_failure_retries_transients_until_the_streak_and_never_counts_local_refusals() {

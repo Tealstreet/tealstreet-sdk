@@ -357,6 +357,9 @@ pub struct BybitLinear {
     derivatives: HashMap<String, DerivativeProduct>,
     order_caps: HashMap<String, OrderCaps>,
     wallet: Option<account::Wallet>,
+    /// Each position's mark and engine time when its unrealized PnL was read
+    /// (`account::open_upnl`).
+    valued_at: HashMap<String, (f64, f64)>,
     orders_loaded: HashSet<Category>,
     positions_loaded: HashSet<Category>,
     variant: Variant,
@@ -622,6 +625,7 @@ impl BybitLinear {
             derivatives: HashMap::new(),
             order_caps: HashMap::new(),
             wallet: None,
+            valued_at: HashMap::new(),
             orders_loaded: HashSet::new(),
             positions_loaded: HashSet::new(),
             variant: options.variant,
@@ -2097,6 +2101,9 @@ impl BybitLinear {
                 on_ticker(cx, &event.data, self.variant);
                 cx.store
                     .observe_ticker_fields(&event.data.symbol, inherited);
+                if event.data.mark_price.value.is_some() {
+                    self.on_mark(cx, symbol);
+                }
             } else {
                 self.public.ticker_references.remove(symbol);
             }

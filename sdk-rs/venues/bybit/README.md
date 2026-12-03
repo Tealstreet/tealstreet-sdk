@@ -92,6 +92,18 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   and REST snapshots. A timeout/transport failure is not proof of a rejected
   order; retain the existing identity-based reconciliation before retrying.
 
+## Balance between wallet events
+
+Bybit's `wallet` and `position` topics push on fills, fees and transfers, never on
+mark moves. While a position is open (and for 30 s after), positions and the wallet
+are re-read over REST every 5 s tick; flat accounts keep the 60 s safety reconcile.
+Between reads, a linear position's unrealized PnL moves from the mark its row was
+valued at to any ticker mark observed since; inverse and option rows keep the
+venue's figure. `total` subtracts the PnL captured when its wallet arrived, never a
+later one, and unified `free` moves one for one with the PnL change. Classic and
+coin-only `free` and `used` wait for the next wallet. A wallet push drops any
+wallet read still in flight, so an older read never overwrites it.
+
 ## Amend acknowledgements (TEAL-226)
 
 A `/v5/order/amend` ack (`retCode` 0) only means Bybit accepted the edit, so on

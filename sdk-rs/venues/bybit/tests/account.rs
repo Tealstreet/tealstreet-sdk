@@ -3700,11 +3700,17 @@ fn live_private_topics_turn_position_and_wallet_polls_into_a_60s_safety_reconcil
     // Live topics: no position or wallet reads for the next 55 s of ticks...
     // (a live venue answers the private pings, so the socket stays up).
     let pong = r#"{"success":true,"ret_msg":"pong","conn_id":"c","op":"pong"}"#;
-    // Positions keep their tick for a while after the snapshot's open position went flat.
+    // Positions and the wallet keep their tick for a while after the snapshot's
+    // open position went flat: Bybit pushes neither on mark moves.
     for _ in 0..6 {
         h.advance(POLL_MS);
         h.message("/v5/private", pong);
-        assert!(!h.has_request("/v5/account/wallet-balance"));
+        assert_eq!(
+            h.has_request("/v5/account/wallet-balance"),
+            h.has_request("/v5/position/list"),
+            "{:?}",
+            h.paths()
+        );
         drain_account_reads(&mut h);
     }
     for _ in 0..5 {
@@ -3727,7 +3733,7 @@ fn live_private_topics_turn_position_and_wallet_polls_into_a_60s_safety_reconcil
 }
 
 #[test]
-fn an_open_position_keeps_its_per_tick_position_read_while_the_wallet_waits() {
+fn an_open_position_keeps_its_per_tick_position_and_wallet_reads() {
     let mut h = Harness::started(credentials());
     respond_startup(&mut h);
     respond_snapshot(&mut h);
@@ -3755,15 +3761,18 @@ fn an_open_position_keeps_its_per_tick_position_read_while_the_wallet_waits() {
     for _ in 0..11 {
         h.advance(POLL_MS);
         h.message("/v5/private", pong);
-        // Venue-reported unrealized PnL: positions every tick; the wallet waits.
+        // Neither topic pushes on mark moves: positions and the wallet every tick.
         assert!(h.has_request("/v5/position/list"), "{:?}", h.paths());
         assert!(
-            !h.has_request("/v5/account/wallet-balance"),
+            h.has_request("/v5/account/wallet-balance"),
             "{:?}",
             h.paths()
         );
         while h.has_request("/v5/position/list") {
             h.respond("/v5/position/list", 200, POSITIONS);
+        }
+        while h.has_request("/v5/account/wallet-balance") {
+            h.respond("/v5/account/wallet-balance", 200, WALLET);
         }
     }
 }
@@ -4906,4 +4915,114 @@ fn a_stop_closing_the_position_with_attached_legs_is_refused_before_any_write() 
         "{}",
         body(&create)
     );
+}
+
+const PUBLIC_LINEAR: &str = "/v5/public/linear";
+
+fn mark(h: &mut Harness, kind: &str, price: &str) {
+    h.message(
+        PUBLIC_LINEAR,
+        &format!(
+            r#"{{"topic":"tickers.BTCUSDT","type":"{kind}","data":{{"symbol":"BTCUSDT","markPrice":"{price}"}}}}"#
+        ),
+    );
+}
+
+fn assert_balance(h: &Harness, expected: (f64, f64, f64, f64)) {
+    let balance = h.engine.store().balance();
+    let actual = (balance.total, balance.upnl, balance.used, balance.free);
+    for (a, e) in [
+        (actual.0, expected.0),
+        (actual.1, expected.1),
+        (actual.2, expected.2),
+        (actual.3, expected.3),
+    ] {
+        assert!((a - e).abs() < 1e-9, "{actual:?} != {expected:?}");
+    }
+}
+
+#[test]
+fn a_mark_move_revalues_the_balance_with_no_wallet_or_position_push() {
+    // Bybit's wallet and position topics stay silent while only the mark moves.
+    let mut h = ready();
+    assert_balance(&h, (1000.5, 10.0, 100.0, 915.5));
+    h.now += 100.0;
+    mark(&mut h, "snapshot", "96000");
+    assert_balance(&h, (1000.5, 10.0, 100.0, 915.5));
+    mark(&mut h, "delta", "97000");
+    // The BTCUSDT long (0.01 valued at 96000) gains 10; free follows, total holds.
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+    mark(&mut h, "delta", "94000");
+    assert_balance(&h, (1000.5, -10.0, 100.0, 895.5));
+    // Another symbol's mark leaves it alone.
+    h.message(
+        PUBLIC_LINEAR,
+        r#"{"topic":"tickers.ETHUSDT","type":"snapshot","data":{"symbol":"ETHUSDT","markPrice":"5000"}}"#,
+    );
+    assert_balance(&h, (1000.5, -10.0, 100.0, 895.5));
+}
+
+#[test]
+fn a_mark_seen_before_the_position_read_cannot_revalue_it() {
+    let mut h = ready();
+    h.now += 100.0;
+    mark(&mut h, "snapshot", "90000");
+    h.advance(POLL_MS);
+    // A newer read valued the long at 97000; the older stream mark must not undo it.
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDT") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDT",
+            200,
+            &POSITIONS
+                .replace(r#""markPrice":"96000""#, r#""markPrice":"97000""#)
+                .replace(r#""unrealisedPnl":"10""#, r#""unrealisedPnl":"20""#),
+        );
+    }
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDC") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDC",
+            200,
+            EMPTY_LIST,
+        );
+    }
+    assert_eq!(h.engine.store().balance().upnl, 20.0);
+}
+
+#[test]
+fn a_position_read_between_wallet_reads_never_moves_the_total() {
+    let mut h = ready();
+    h.advance(POLL_MS);
+    // Positions land first, valued at a newer mark; the wallet read is still out.
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDT") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDT",
+            200,
+            &POSITIONS
+                .replace(r#""markPrice":"96000""#, r#""markPrice":"97000""#)
+                .replace(r#""unrealisedPnl":"10""#, r#""unrealisedPnl":"20""#),
+        );
+    }
+    while h.has_request("/v5/position/list?category=linear&settleCoin=USDC") {
+        h.respond(
+            "/v5/position/list?category=linear&settleCoin=USDC",
+            200,
+            EMPTY_LIST,
+        );
+    }
+    // The total keeps the PnL its wallet was read with; free moves by the change.
+    assert_balance(&h, (1000.5, 20.0, 100.0, 925.5));
+}
+
+#[test]
+fn a_wallet_push_wins_over_an_older_read_still_in_flight() {
+    let mut h = ready();
+    h.advance(POLL_MS);
+    let read = h.take("/v5/account/wallet-balance");
+    h.message(
+        "/v5/private",
+        r#"{"topic":"wallet","id":"w","creationTime":1,"data":[{"accountType":"UNIFIED","totalEquity":"2010.5","totalWalletBalance":"2000.5","totalMarginBalance":"2010.5","totalAvailableBalance":"1915.5","totalInitialMargin":"95","totalMaintenanceMargin":"5","coin":[{"coin":"USDT","equity":"2010.5","walletBalance":"2000.5","usdValue":"2010.5"}]}]}"#,
+    );
+    assert_balance(&h, (2000.5, 10.0, 100.0, 1915.5));
+    h.reply(read.id, 200, WALLET);
+    assert_balance(&h, (2000.5, 10.0, 100.0, 1915.5));
 }
