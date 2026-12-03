@@ -24,3 +24,22 @@ base class's whole-batch maximum-size preflight (`base.ts:1211-1223`).
 `/capi/v3/placeTpSlOrder` has no tp/sl fields, so a stop or take-profit entry dropped its
 attached legs. `plan_orders` now refuses the whole command before any write with the engine's shared `stop_entry_legs_refusal` copy. A
 `conditional` entry still carries them as `presetStopLossPrice`/`presetTakeProfitPrice`.
+
+## Limit amends (TEAL-244)
+
+WEEX documents no modify for a regular futures order (`/capi/v3/modifyTpSlOrder` edits
+only TP/SL plan orders), so a limit amend stays cancel-then-place. If WEEX refused the
+replacement after the cancel landed, the order was lost. Before that cancel, the
+tick-rounded replacement price is now checked against the catalogue's
+`buyLimitPriceRatio`/`sellLimitPriceRatio` ([exchangeInfo](https://www.weex.com/api-doc/products/futures/Market_API/GetContractInfo)),
+the same check Bitget uses (TEAL-31).
+WEEX does not name the band's reference price. A buy above `(1 + ratio)` times, or a sell
+below `(1 - ratio)` times, any live mark, last or index price is refused `NotSent`, and the
+order is left untouched. Resizes are checked at the order's own price. If no ratio is
+published or no price is live, nothing is guessed. Conditional triggers are not checked.
+
+PARITY-EXCEPTION: legacy TS cancels and replaces without a check. No WEEX key was
+available, so this band has not been checked live, and WEEX documents no band refusal
+code. A replacement refused after the cancel is still a loss: it reads "cancelled and its
+replacement was declined" for a documented refusal, and stays Unknown otherwise. It is
+never resent.

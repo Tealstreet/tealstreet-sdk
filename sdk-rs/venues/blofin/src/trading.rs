@@ -218,6 +218,8 @@ struct Job {
     restore: VecDeque<Step>,
     /// The put-back is under way: the replacement was refused.
     restoring: bool,
+    /// Re-reads of a cancelled original that did not yet read as cancelled.
+    verify_reads: u8,
 }
 /// The amended order (and the entry it is attached to) as planned, and the
 /// replacement trigger's reference: the cancel goes only while all still hold.
@@ -339,8 +341,9 @@ struct ProvenRow {
     /// The (price, amount) it showed when the edit was planned.
     observed: (f64, f64),
     price: f64,
-    /// A size edit: the amount in base units and the native size left.
-    size: Option<(f64, f64)>,
+    /// A size edit: the proven total in base units and in native size, and the
+    /// contract size. What is left counts fills seen when the proof lands.
+    size: Option<(f64, f64, f64)>,
 }
 #[derive(Default)]
 enum Commit {
@@ -774,6 +777,7 @@ impl Job {
             guard: None,
             restore: VecDeque::new(),
             restoring: false,
+            verify_reads: 0,
         }
     }
 }
@@ -1552,15 +1556,13 @@ impl Blofin {
             })
             .transpose()?;
         let contract = m.contract_size.unwrap_or(1.0);
+        let filled = order
+            .extra
+            .as_ref()
+            .and_then(|e| e.filled_in_placement_units)
+            .unwrap_or(order.filled / contract);
         let size = amount
-            .map(|total| {
-                let filled = order
-                    .extra
-                    .as_ref()
-                    .and_then(|e| e.filled_in_placement_units)
-                    .unwrap_or(order.filled / contract);
-                num::left_of_total(total, filled)
-            })
+            .map(|total| num::left_of_total(total, filled))
             .transpose()?;
         let leg = matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit);
         let sl = order.kind == OrderType::StopLoss;
@@ -1602,10 +1604,9 @@ impl Blofin {
         let mut texts = Vec::new();
         let mut rows = Vec::new();
         let mut leg_edit = None;
-        // A size edit leaves the total asked for; `size` is what is left of it.
-        let proven_size = amount
-            .zip(size)
-            .map(|(total, size)| (crate::account::clean(total * contract), size));
+        // A size edit leaves the total asked for.
+        let proven_size =
+            amount.map(|total| (crate::account::clean(total * contract), total, contract));
         let (path, read, key) = if leg && !source.tpsl_id.is_empty() {
             // A standalone TP/SL order: its legs and size.
             if let Some(trigger) = trigger {
@@ -1737,53 +1738,63 @@ impl Blofin {
             && source.order_id == order.id
             && source.tpsl_id.is_empty()
             && source.algo_id.is_empty()
-            && trigger.is_some()
-            && amount.is_none_or(|total| {
-                (num::adjust(total, m.precision.amount)
-                    - num::adjust(order.amount / contract, m.precision.amount))
-                .abs()
-                    < m.precision.amount / 2.0
-            })
         {
-            // A resting limit's price move keeps its attached legs; an out-of-band,
-            // matching post-only or leg-crossing move is refused and changes nothing
-            // (live 2026-12-01/03). `newSize` may not count fills: resizes replace.
+            // A resting limit's price move or resize keeps its attached legs; an
+            // out-of-band, matching post-only or leg-crossing move is refused and
+            // changes nothing (live 2026-12-01/03). `newSize` is the new total: BloFin
+            // requires it to be no less than the filled size. Restating the total is no resize.
+            let resize = amount
+                .map(|total| num::adjust(total, m.precision.amount))
+                .filter(|total| {
+                    (total - num::adjust(order.amount / contract, m.precision.amount)).abs()
+                        >= m.precision.amount / 2.0
+                });
+            if let Some(total) = resize {
+                positive(total, "amend size")?;
+                // The rounded total, not the request, must still leave a remainder.
+                num::left_of_total(total, filled)?;
+                body.new_size = Some(num::format(total));
+                fields.push(("size", total));
+            }
             if let Some(price) = trigger {
                 body.new_price = Some(num::format(price));
                 fields.push(("price", price));
-                // The legs must read as stored: each trigger, and the execution price
-                // and reference type wherever the stored order knows them.
-                if source.tp > 0.0 || source.sl > 0.0 {
-                    fields.push(("tpTriggerPrice", source.tp));
-                    fields.push(("slTriggerPrice", source.sl));
-                    for (trigger, order_price, kind, names) in [
-                        (
-                            source.tp,
-                            source.tp_order_price,
-                            &source.tp_type,
-                            ("tpOrderPrice", "tpTriggerPriceType"),
-                        ),
-                        (
-                            source.sl,
-                            source.sl_order_price,
-                            &source.sl_type,
-                            ("slOrderPrice", "slTriggerPriceType"),
-                        ),
-                    ] {
-                        if trigger > 0.0 && order_price != 0.0 {
-                            fields.push((names.0, order_price));
-                        }
-                        if trigger > 0.0 && !kind.is_empty() {
-                            texts.push((names.1, kind.clone()));
-                        }
-                    }
-                }
+            }
+            if trigger.is_some() || resize.is_some() {
                 rows.push(ProvenRow {
                     id: order.id.clone(),
                     observed: (order.price, order.amount),
-                    price,
-                    size: None,
+                    price: trigger.unwrap_or(order.price),
+                    size: resize
+                        .map(|total| (crate::account::clean(total * contract), total, contract)),
                 });
+            }
+            // The legs must read as stored: each trigger, and the execution price
+            // and reference type wherever the stored order knows them.
+            if source.tp > 0.0 || source.sl > 0.0 {
+                fields.push(("tpTriggerPrice", source.tp));
+                fields.push(("slTriggerPrice", source.sl));
+                for (trigger, order_price, kind, names) in [
+                    (
+                        source.tp,
+                        source.tp_order_price,
+                        &source.tp_type,
+                        ("tpOrderPrice", "tpTriggerPriceType"),
+                    ),
+                    (
+                        source.sl,
+                        source.sl_order_price,
+                        &source.sl_type,
+                        ("slOrderPrice", "slTriggerPriceType"),
+                    ),
+                ] {
+                    if trigger > 0.0 && order_price != 0.0 {
+                        fields.push((names.0, order_price));
+                    }
+                    if trigger > 0.0 && !kind.is_empty() {
+                        texts.push((names.1, kind.clone()));
+                    }
+                }
             }
             body.order_id = Some(&source.order_id);
             (
@@ -1875,20 +1886,26 @@ impl Blofin {
             }
             cx.store.update_order(&row.id, |order| {
                 order.price = row.price;
-                if let Some((amount, native)) = row.size {
+                if let Some((amount, total, contract)) = row.size {
+                    // A fill that landed while the edit was in flight counts against the new total.
+                    let filled = order
+                        .extra
+                        .as_ref()
+                        .and_then(|e| e.filled_in_placement_units)
+                        .unwrap_or(order.filled / contract);
                     order.amount = amount;
-                    order.remaining = crate::account::clean(amount - order.filled);
+                    order.remaining = crate::account::clean((amount - order.filled).max(0.0));
                     order.close = None;
                     order
                         .extra
                         .get_or_insert_with(OrderExtra::default)
-                        .remaining_native = Some(native);
+                        .remaining_native = Some(crate::account::clean((total - filled).max(0.0)));
                 }
                 order.last_update = now;
             });
             let after = (
                 row.price,
-                row.size.map_or(before.amount, |(amount, _)| amount),
+                row.size.map_or(before.amount, |(amount, ..)| amount),
             );
             if changed(before.price, after.0).is_some() || changed(before.amount, after.1).is_some()
             {
@@ -3126,33 +3143,41 @@ impl Blofin {
         }
         let current = Some((&request.slot, &request.context));
         if let Effect::Verify(target) = &request.step.effect {
-            let verified = (200..300).contains(&response.status)
-                && check(&response).is_ok()
-                && serde_json::from_str::<Data<OneOrMany<OrderDetail<'_>>>>(response.body)
-                    .ok()
-                    .is_some_and(|reply| {
-                        let row = match &reply.data {
-                            OneOrMany::One(row) => Some(row),
-                            OneOrMany::Many(rows) if rows.len() == 1 => rows.first(),
-                            _ => None,
-                        };
-                        row.is_some_and(|row| {
-                            row.inst_id == target.inst_id
-                                && row.order_id == target.id
-                                && matches!(row.state.as_ref(), "canceled" | "partially_canceled")
-                                && row.filled_size.parse::<f64>().ok().is_some_and(|filled| {
-                                    filled.is_finite()
-                                        && filled >= 0.0
-                                        && filled == target.filled_native
-                                })
-                        })
-                    });
-            return if verified {
-                self.drive(cx, active, At::Data(&request.slot, &request.context))
-            } else {
-                let error = VenueError::new("BloFin replacement final order verification failed");
-                self.end(cx, active, current, error)
-            };
+            let read = verify_read(&response, target);
+            if read == VerifyRead::Cancelled {
+                return self.drive(cx, active, At::Data(&request.slot, &request.context));
+            }
+            // A cancel BloFin has not finished yet is read again; a fill is final.
+            if read == VerifyRead::Pending && active.job.verify_reads + 1 < VERIFY_READS {
+                active.job.verify_reads += 1;
+                active.job.steps.push_front(Step {
+                    write_index: None,
+                    placement: None,
+                    receipts: Vec::new(),
+                    orders: Vec::new(),
+                    path: request.step.path,
+                    body: String::new(),
+                    effect: Effect::Verify(target.clone()),
+                    delay: 0.0,
+                });
+                let plan = active.plan.clone().expect("live Plan");
+                let next = serial(active.job.steps.front().expect("the re-read"));
+                return match cx.continue_serial_plan_after(
+                    &plan,
+                    &request.slot,
+                    &request.context,
+                    VERIFY_PAUSE_MS,
+                    next,
+                ) {
+                    Ok(()) => self.trading.active = Some(active),
+                    Err(reason) => {
+                        let error = VenueError::new(reason.venue_error().message);
+                        self.end(cx, active, current, error)
+                    }
+                };
+            }
+            let error = VenueError::new("BloFin replacement final order verification failed");
+            return self.end(cx, active, current, error);
         }
         if let Effect::VerifyAmend(check) = &request.step.effect {
             return match amend_mismatch(&response, check) {
@@ -3962,6 +3987,57 @@ fn amend_mismatch(response: &Response<'_>, expected: &AmendCheck) -> Option<Read
         }
     }
     None
+}
+
+/// How many times the order a replacement cancelled is read before the edit gives up.
+const VERIFY_READS: u8 = 3;
+const VERIFY_PAUSE_MS: u32 = 500;
+
+#[derive(PartialEq)]
+enum VerifyRead {
+    /// Cancelled with exactly the fills the replacement was planned from.
+    Cancelled,
+    /// Not readable, not listed, or still resting: the cancel may not have landed yet.
+    Pending,
+    /// Filled, or more fills in any state: the replacement would be mis-sized.
+    Progressed,
+}
+
+fn verify_read(response: &Response<'_>, target: &Target) -> VerifyRead {
+    if !(200..300).contains(&response.status) || check(response).is_err() {
+        return VerifyRead::Pending;
+    }
+    let Ok(reply) = serde_json::from_str::<Data<OneOrMany<OrderDetail<'_>>>>(response.body) else {
+        return VerifyRead::Pending;
+    };
+    let row = match &reply.data {
+        OneOrMany::One(row) => Some(row),
+        OneOrMany::Many(rows) if rows.len() == 1 => rows.first(),
+        _ => None,
+    };
+    let Some(row) = row.filter(|row| row.inst_id == target.inst_id && row.order_id == target.id)
+    else {
+        return VerifyRead::Pending;
+    };
+    let filled = row
+        .filled_size
+        .parse::<f64>()
+        .ok()
+        .filter(|f| f.is_finite() && *f >= 0.0);
+    // Planned fills may come from base units divided by the contract size.
+    let same_fills = filled.is_some_and(|filled| {
+        (filled - target.filled_native).abs() <= target.filled_native.abs() * 1e-9 + 1e-12
+    });
+    // More fills than planned stop the edit whatever the state, so a later stale read
+    // cannot pass a replacement sized from the planned fill.
+    if filled.is_some_and(|filled| filled > target.filled_native && !same_fills) {
+        return VerifyRead::Progressed;
+    }
+    match row.state.as_ref() {
+        "canceled" | "partially_canceled" if same_fills => VerifyRead::Cancelled,
+        "canceled" | "partially_canceled" | "filled" => VerifyRead::Progressed,
+        _ => VerifyRead::Pending,
+    }
 }
 
 /// BloFin refuses placements in Multi-Position mode with this code.

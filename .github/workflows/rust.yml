@@ -1019,6 +1019,11 @@ jobs:
             corepack yarn rust:private-tape-okx --venue "$venue"
             corepack yarn -s rust:gate:record --venue "$venue" --tape "sdk-rs/harness/tapes/$venue-private.jsonl" --books ''
           done
+      - name: OKX full-position TP/SL leg join and deletion (Rust-only correctness)
+        if: matrix.venue == 'okx'
+        run: |
+          corepack yarn rust:private-tape-okx --legs-only
+          corepack yarn -s rust:gate:record --venue okx --tape sdk-rs/harness/tapes/okx-legs-private.jsonl --books ''
 
       - name: Bybit inverse/spot/demo public data (correctness)
         if: matrix.venue == 'bybit'
@@ -1516,6 +1521,11 @@ jobs:
             corepack yarn rust:private-tape-okx --venue "$venue"
             corepack yarn -s rust:gate:record --venue "$venue" --tape "sdk-rs/harness/tapes/$venue-private.jsonl" --runs "$PRIVATE_REPLAY_RUNS" --books ''
           done
+      - name: OKX full-position TP/SL leg join and deletion (Rust-only correctness)
+        if: matrix.venue == 'okx'
+        run: |
+          corepack yarn rust:private-tape-okx --legs-only
+          corepack yarn -s rust:gate:record --venue okx --tape sdk-rs/harness/tapes/okx-legs-private.jsonl --runs "$PRIVATE_REPLAY_RUNS" --books ''
 
       - name: Bybit inverse/spot/demo public data (correctness, CPU and memory)
         if: matrix.venue == 'bybit'
