@@ -2964,3 +2964,18 @@ ceil((measured + 10 KiB) / 1 KiB) KiB for each.
 | woo | 3034264 | 3044352 | 3045376 |
 | okx | 2307717 | 2313216 | 2318336 |
 | combined | 18494919 | 18492416 | 18505728 |
+
+## 2026-12-03 — #3989 raises the GRVT family and combined caps
+
+At #3989 head `0ad84a5a` (master `00a46feb` merged in), Rust SDK run 47022687233 fails
+`wasm family (grvt)` (job 143968724987) with `venue wasm 2265281 exceeds 2258944
+bytes`, and `combined consumers` (job 143968724952) with `combined wasm 18511233
+exceeds 18492416 bytes`. Master `00a46feb` alone measures grvt 2247896 B (sealed
+`wasm-family-grvt`, run 46900713205) and combined 18494919 B, so this PR's own growth
+is 17385 B in the family and 16314 B combined: TEAL-183's GRVT entry-cancel TP/SL
+cascade. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| grvt | 2265281 | 2258944 | 2276352 |
+| combined | 18511233 | 18505728 | 18522112 |
