@@ -63,10 +63,6 @@ fn no_cancel_or_placement(h: &Harness) {
     );
 }
 
-/// An entry carrying an attached take profit: its edits still cancel and re-place,
-/// where a plain limit is amended in place.
-const ATTACHED_TP: &str = r#","tpTriggerPrice":"65000","tpOrderPrice":"-1""#;
-
 fn seed_limit(h: &mut Harness, id: &str, extra: &str) {
     h.ws(&format!(r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"{id}","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"60000","state":"live"{extra}}}]}}"#));
 }
@@ -128,14 +124,14 @@ fn an_internal_error_on_an_order_replacement_says_it_may_be_gone() {
     let mut h = Harness::new();
     h.open_private();
     h.seed();
-    seed_limit(&mut h, "12", ATTACHED_TP);
+    seed_limit(&mut h, "12", "");
     h.handle(
         1.0,
         Event::Command(Command::AmendOrder {
             command: 7,
             id: "12".into(),
             price: Some(61000.0),
-            amount: None,
+            amount: Some(12.0),
         }),
     );
     h.collect();

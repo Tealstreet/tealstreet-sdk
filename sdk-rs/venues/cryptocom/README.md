@@ -69,6 +69,16 @@ authorize another physical attempt of that write or release its uncertainty
 fence. Documented signature refusals at non-ambiguous statuses keep their bounded
 retry; account and prerequisite read retries are unchanged.
 
+## Amend acknowledgements (TEAL-226)
+
+Crypto.com documents an amend ack as "simply a confirmation of the request", and
+`amend-order` "performs cancel and then create behind the scene". So the ack
+answers the command and moves no row. It asks for an order census 250 ms after the
+last ack, and one confirming census 2 s after it, for a replica that lagged past
+the first; neither waits for the 10 s poll. A burst of acks shares both, so it costs
+two censuses. A census already running reads again right after it ends. The census
+and the private order frames move the rows, under the existing census ordering.
+
 ## Unknown-outcome telemetry
 
 Crypto.com opts into the engine's immutable Unknown-outcome hook. Native-decoded
