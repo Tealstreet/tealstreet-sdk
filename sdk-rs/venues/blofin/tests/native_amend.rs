@@ -1330,3 +1330,55 @@ fn a_tpsl_frame_newer_than_the_read_back_keeps_its_stop() {
     h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":"66000","slTriggerPrice":"57000","size":"4","state":"live"}]}"#);
     assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
 }
+
+/// A fill that lands while a resize is in flight counts against the new total: the
+/// stored remainder is the proven total less the fills seen when the proof lands,
+/// and a later stop edit re-places only that remainder (PR #4065 review).
+#[test]
+fn a_fill_during_a_resize_leaves_the_new_total_less_every_fill() {
+    let mut h = Harness::new();
+    attached(&mut h, "2", "partially_filled");
+    amend(&mut h, OrderType::Limit, None, Some(12.0));
+    let r = h.take("amend-order");
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"4","price":"60000","state":"partially_filled","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"}]}"#);
+    h.respond(
+        r,
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"12","filledSize":"4","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1","state":"partially_filled"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    let row = stored(&h, "12");
+    assert_eq!(row.amount, 0.012);
+    assert!((row.remaining - 0.008).abs() < 1e-12, "{}", row.remaining);
+    assert_eq!(
+        row.extra.as_ref().and_then(|e| e.remaining_native),
+        Some(8.0)
+    );
+
+    h.e.store_mut().update_ticker("BTCUSDT", |t| {
+        t.mark = 60010.0;
+        t.last = 60005.0;
+        t.index = 60000.0;
+    });
+    h.actions.clear();
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "cancel-batch-orders",
+        r#"{"code":"0","data":[{"orderId":"12","code":"0","msg":null}]}"#,
+    );
+    let timer = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == h.now + 350.0 => Some(*timer),
+            _ => None,
+        })
+        .expect("the post-cancel pause");
+    let at = h.now + 350.0;
+    h.handle(at, Event::TimerFired { timer });
+    h.collect();
+    h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"partially_canceled","filledSize":"4"}}"#);
+    let replacement = h.take("batch-orders");
+    assert_eq!(body(&replacement)[0]["size"], "8", "12 total less 4 filled");
+}
