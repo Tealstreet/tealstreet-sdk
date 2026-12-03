@@ -23,11 +23,38 @@ orders, including after a gap.
 
 Split dispatch follows the legacy TypeScript adapter in
 `packages/safe-cex/src/__tests__/reference/backpack/backpack.exchange.ts`.
-Legacy rows round without rechecking wire quantity bounds or native maximum
-prices. Independent rows, pairs, cancel batches and protective children continue
+Legacy placements round without rechecking wire quantity bounds or native
+maximum prices. Limit amends check published price bounds before cancelling. Independent rows, pairs, cancel batches and protective children continue
 after a proven refusal; Unknown stops the remaining writes. A failed entry skips
 its own protective children.
 These inherited partial-placement cases remain known issues for Sam.
+
+## Limit amends (TEAL-239)
+
+Backpack's [order API](https://docs.backpack.exchange/#tag/Order) documents execute,
+query and cancel, but no native order modify. Before cancelling a resting limit,
+we check its tick-rounded replacement price against the market's published
+`minPrice`/`maxPrice` and `minMultiplier`/`maxMultiplier`.
+[Limit Price Bands](https://support.backpack.exchange/technical-docs/trading/futures-specs#limit-price-bands)
+defines the multiplier reference as the median of best bid, best ask and last
+trade, for both sides. Mark and index prices are not that reference. A price
+outside a bound is refused `NotSent`, leaving the original order open. A resize
+checks the original price; conditional trigger edits keep their existing path.
+
+The [live catalogue](https://api.backpack.exchange/api/v1/markets), checked on
+2026-12-04, publishes these fields: SOL_USDC_PERP had `minMultiplier=0.25`,
+`maxMultiplier=2`, `minPrice=0.01`, `maxPrice=1000` and `tickSize=0.01`.
+No private trading probe was run; the rule and its reference are published and
+the public endpoint confirms the parameters. This does not claim live order
+acceptance at the boundary.
+
+Only finite positive published bounds are used. Without all three finite
+positive active-price inputs, no multiplier bound is invented; absolute bounds
+still apply. Catalogue limits update only with accepted catalogue rows, retaining
+older limits alongside markets retained by a partial refresh. Prices can move
+after this check, so a later ambiguous replacement reply remains Unknown and is
+never retried. This is a deliberate parity exception: legacy TS cancels without
+checking the published limit band.
 
 ## Entry-cancel TP/SL cascade (TEAL-180)
 
