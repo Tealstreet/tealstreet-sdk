@@ -3117,3 +3117,14 @@ After merging master `7c304680` (#4070 and #4078), #4042 head `69544ac6` measure
 | txflow | 2375347 (job 144568595884) | 2359296 | 2385920 |
 | weex | 2259558 (job 144568595726) | 2241536 | 2270208 |
 | woo | 3082927 (job 144568595874) | 3056640 | 3093504 |
+
+## 2026-12-03 — #4071 raises the Phemex and combined caps at 8ea2f4ba
+
+After the preempt, pin-retirement and Lighter cancel-id fixes and the master merge of `9a328ade` (#4042, #4072),
+#4071 head `8ea2f4ba` measures the Phemex family at 2375731 (job 144614934557) and `replay combined consumers`
+at 18692625 (job 144614932893); the other 26 families pass. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| phemex | 2375731 | 2370560 | 2386944 |
+| combined | 18692625 | 18675712 | 18703360 |
