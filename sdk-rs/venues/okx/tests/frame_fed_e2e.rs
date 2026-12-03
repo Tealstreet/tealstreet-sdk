@@ -605,3 +605,40 @@ fn the_page_refuses_hedge_mode_for_a_spot_mode_account_it_learned_from_frames() 
         }
     }
 }
+
+/// TEAL-226: a frame-fed page never reads the order list after an amend ack; the
+/// source's next frame carries the edit.
+#[test]
+fn a_frame_fed_amend_ack_schedules_no_census() {
+    let mut source = source();
+    let mut page = frame_fed();
+    let snapshot = source.snapshot_frame(2.0).to_vec();
+    page.apply_frame(2.0, &snapshot, true).unwrap();
+    let amended = send(
+        &mut page,
+        Command::AmendOrder {
+            command: 1,
+            id: "701".into(),
+            price: Some(39100.),
+            amount: None,
+        },
+        3.0,
+    );
+    let sent = requests(&amended);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(path(sent[0]).1.ends_with("/api/v5/trade/amend-order"));
+    reply(
+        &mut page,
+        sent[0],
+        &envelope(r#"{"ordId":"701","clOrdId":"","reqId":"","sCode":"0","sMsg":""}"#),
+        3.1,
+    );
+    let after = prepared(&mut page, 3.1);
+    assert!(
+        !after
+            .iter()
+            .any(|a| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms == 3.1 + 250.0 || *at_ms == 3.1 + 2_000.0)),
+        "no census timers: {after:?}"
+    );
+    assert!(requests(&after).is_empty(), "no read after the ack");
+}
