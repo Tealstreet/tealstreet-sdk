@@ -3008,3 +3008,20 @@ once its job measures this head.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | hyperliquid | 2550706 | 2540544 | 2561024 |
+
+## 2026-12-03 — #3809 raises the BloFin, KuCoin and combined caps
+
+At #3809 head `37dee8cd` (master `dc565d7b` merged), Rust SDK run 47046119886 fails
+`wasm family (blofin)` (job 144047087864, `web blofin: venue wasm 2291383 exceeds
+2290688 bytes`), `wasm family (kucoin)` (job 144047087804, `web kucoin: venue wasm
+2076593 exceeds 2074624 bytes`) and `combined consumers` (job 144047087268, `combined
+wasm 18567557 exceeds 18541568 bytes`). The growth is TEAL-238's shared engine
+authority (row-attributed planned executions) plus the Hyperliquid batch path; the
+two families had the least reserve. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB)
+KiB for each; every other family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| blofin | 2291383 | 2290688 | 2301952 |
+| kucoin | 2076593 | 2074624 | 2086912 |
+| combined | 18567557 | 18541568 | 18578432 |
