@@ -28,6 +28,13 @@ const EDIT_SENT: &str =
     r#"{"success":true,"data":{"status":"EDIT_SENT"},"timestamp":1796273371113}"#;
 
 fn loaded() -> (TestEngine, SocketId) {
+    let (e, socket) = loaded_with(POS, TRAILING);
+    assert_eq!(e.store().order("500").unwrap().price, 59000.0);
+    (e, socket)
+}
+
+/// Seeds the account with `positions` and the `algo` orders.
+fn loaded_with(positions: &str, algo: &str) -> (TestEngine, SocketId) {
     let mut e = safe_cex_engine::test_support::seeded_engine(Woo::new(Options {
         key: Some("replay-key".into()),
         secret: Some("replay-secret".into()),
@@ -55,15 +62,14 @@ fn loaded() -> (TestEngine, SocketId) {
     response(&mut e, &info, 30.0, INFO);
     actions.extend(e.drain_actions());
     for (path, body) in [
-        ("/v3/positions", POS),
+        ("/v3/positions", positions),
         ("/v1/orders?", NO_ORDERS),
-        ("/v3/algo/orders?", TRAILING),
+        ("/v3/algo/orders?", algo),
     ] {
         let r = http(&actions, path);
         response(&mut e, &r, 40.0, body);
         actions.extend(e.drain_actions());
     }
-    assert_eq!(e.store().order("500").unwrap().price, 59000.0);
     (e, socket)
 }
 
@@ -346,6 +352,45 @@ fn a_trigger_through_the_market_is_refused_before_sending() {
     e.store_mut().update_ticker("BTCUSDT", |t| t.last = 59000.0);
     let a = price_edit(&mut e, 59200.0, "60000");
     assert!(writes(&a).is_empty());
+    let error = outcome(&a).unwrap_err();
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert!(
+        error.message.contains("trigger at once"),
+        "{}",
+        error.message
+    );
+}
+
+/// Codex on #4039 at dee380c4: the callback rounds to the tick, so a requested
+/// trigger clear of the market can still land on it; the rounded trigger is guarded.
+#[test]
+fn a_rounded_callback_that_lands_on_the_market_is_refused_before_sending() {
+    let (mut e, _) = loaded();
+    e.store_mut()
+        .update_ticker("BTCUSDT", |t| t.last = 60000.04);
+    let a = price_edit(&mut e, 60000.0, "60010.04");
+    assert!(
+        writes(&a).is_empty(),
+        "callback 10.04 rounds to 10, trigger 60000.04"
+    );
+    let error = outcome(&a).unwrap_err();
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert!(
+        error.message.contains("trigger at once"),
+        "{}",
+        error.message
+    );
+
+    let short = POS.replace("\"holding\":0.02", "\"holding\":-0.02");
+    let buy = TRAILING.replace("\"side\":\"SELL\"", "\"side\":\"BUY\"");
+    let (mut e, _) = loaded_with(&short, &buy);
+    e.store_mut()
+        .update_ticker("BTCUSDT", |t| t.last = 59999.96);
+    let a = price_edit(&mut e, 60000.0, "59989.96");
+    assert!(
+        writes(&a).is_empty(),
+        "callback 10.04 rounds to 10, trigger 59999.96"
+    );
     let error = outcome(&a).unwrap_err();
     assert_eq!(error.outcome, Some(Outcome::NotSent));
     assert!(

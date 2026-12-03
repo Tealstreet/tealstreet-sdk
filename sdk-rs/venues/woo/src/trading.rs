@@ -956,14 +956,6 @@ impl Woo {
                 num::format(reference)
             ));
         }
-        // A trigger already through the market would fire the stop at once.
-        if (sell && read.price >= reference) || (!sell && read.price <= reference) {
-            return Err(format!(
-                "A trailing stop at {} would trigger at once against the market {}; nothing was changed",
-                num::format(read.price),
-                num::format(reference)
-            ));
-        }
         // The position as it stands now: a fill during the read may have changed it.
         let closing = if sell {
             PositionSide::Long
@@ -990,6 +982,19 @@ impl Woo {
                 "WOO trailing stop price must be {} its high-water mark {}",
                 if sell { "below" } else { "above" },
                 num::format(extreme)
+            ));
+        }
+        // Guard the trigger WOO will use: the rounded callback can move it onto the market.
+        let trigger = if sell {
+            extreme - callback
+        } else {
+            extreme + callback
+        };
+        if (sell && trigger >= reference) || (!sell && trigger <= reference) {
+            return Err(format!(
+                "A trailing stop at {} would trigger at once against the market {}; nothing was changed",
+                num::format(trigger),
+                num::format(reference)
             ));
         }
         #[derive(Serialize)]

@@ -127,7 +127,9 @@ as does a mark behind the market (a sell's below its trigger reference, a buy's
 above it), which would put the trigger past the market; the user is told to cancel
 and re-place. WOO can still move the mark in the milliseconds between the read and
 the edit; that window is an accepted residual. A price on the wrong side of the
-mark is refused `NotSent` too.
+mark is refused `NotSent` too, and so is a trigger at or through the market. That
+check uses the trigger WOO will apply, the mark less the tick-rounded callback, so
+rounding can't move a trigger that cleared the market onto it.
 Every refusal answered 400 synchronously and left the stop working unchanged: a
 value out of range or off the tick (`-1000`, `errorCode` 317065/317074, classified
 `Rejected` only in that exact shape) and switching between value and rate (`-1005`).
