@@ -479,6 +479,36 @@ test('a read a command issues and finishes before its first write is acknowledge
   const reads = recorder.records.filter((row) => row.type === 'http' && row.method === 'GET');
   assert.deepEqual(reads.map((row) => row.afterCommand), [0, 1]);
   assert.equal(recorder.records.find((row) => row.method === 'PUT').afterCommand, 1);
+  // The read precedes its write on the tape, so replay answers it before the PUT.
+  assert.ok(recorder.records.indexOf(reads[0]) < recorder.records.findIndex((row) => row.method === 'PUT'));
+});
+
+test('a command that writes nothing keeps its reads at its own stage, however often startup polls', async () => {
+  const url = 'https://example.com/account';
+  let balance = '10';
+  const recorder = createPrivateRecorder(makeLive(async () => ({ status: 200, body: bytes(`{"balance":"${balance}"}`) })));
+  await recorder.transport.request({ method: 'GET', url });
+  balance = '9';
+  await recorder.command({ op: 'fetchBalance' }, () => recorder.transport.request({ method: 'GET', url }));
+  const reads = recorder.records.filter((row) => row.type === 'http');
+  assert.deepEqual(reads.map((row) => row.afterCommand), [0, 1]);
+  const tape = new Tape(recorder.records);
+  assert.deepEqual([1, 2, 3].map(() => JSON.parse(tape.respond('GET', url).body).balance), ['10', '10', '10']);
+  tape.commandIndex = 1;
+  assert.equal(JSON.parse(tape.respond('GET', url).body).balance, '9');
+});
+
+test('a read finished after its command settled keeps that command stage', async () => {
+  const url = 'https://example.com/account';
+  let finish;
+  const recorder = createPrivateRecorder(makeLive((request) => request.method === 'GET' && finish === undefined
+    ? new Promise((resolve) => { finish = resolve; })
+    : Promise.resolve({ status: 200, body: bytes('{"balance":"10"}') })));
+  let pending;
+  await recorder.command({ op: 'fetchBalance' }, async () => { pending = recorder.transport.request({ method: 'GET', url }); });
+  finish({ status: 200, body: bytes('{"balance":"9"}') });
+  await pending;
+  assert.deepEqual(recorder.records.filter((row) => row.type === 'http').map((row) => row.afterCommand), [1]);
 });
 
 test('a streamed read is staged only when its final response body bytes arrive', async () => {
