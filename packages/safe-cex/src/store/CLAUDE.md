@@ -53,7 +53,8 @@ page engine refused to cancel (TEAL-290, TEALSTREET-NEXT-DZG). The mirror's own
 frame-recovery snapshot also feeds the page engine. In the engine, a frame (snapshot
 or delta) that fails one section still applies the rest (ORDERS above all) and then
 refuses; a failed ORDERS, POSITIONS or BALANCE section clears its loaded bit, and a
-failed MARKETS section still refuses the whole frame. Page order cancels and amends
+failed MARKETS section still refuses the whole frame. A snapshot it cannot even parse
+still resets the account, so its old orders never read as current. Page order cancels and amends
 wait up to `PAGE_ORDERS_WAIT_MS` while the page engine's orders are unloaded, or once it
 skipped a delta carrying orders while waiting for a snapshot, then send for the engine
 to answer; symbol cancels (a nuke sends one per symbol) never wait. Public-only

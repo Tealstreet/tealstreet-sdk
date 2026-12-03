@@ -5637,7 +5637,18 @@ impl<V: Venue> Engine<V> {
         }
         self.expire_read_roots(now);
         self.store.set_clock(now);
-        let parsed = crate::ingest::parse(frame)?;
+        let parsed = match crate::ingest::parse(frame) {
+            Ok(parsed) => parsed,
+            // A snapshot replaces the account even when unreadable: the old orders must
+            // not read as current, or a page cancel is refused for a row the UI shows.
+            Err(error) if snapshot => {
+                let kept = self.io.core.setting_holds.keep(&self.store);
+                self.store.reset_account();
+                crate::setting_holds::SettingHolds::reimpose(&mut self.store, kept);
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let expired = self.io.core.setting_holds.expire(now);
         let kept = self.io.core.setting_holds.keep(&self.store);
         let applied =
