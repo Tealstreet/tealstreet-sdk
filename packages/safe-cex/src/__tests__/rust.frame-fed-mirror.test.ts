@@ -12,6 +12,7 @@ import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import {
   PAGE_MARKETS_LOADING,
   PAGE_MARKETS_MISSING,
+  PAGE_ORDERS_LOADING,
   PAGE_ORDERS_WAIT_MS,
   RustEngineExchange,
   setWasmEngineLoader,
@@ -1110,6 +1111,29 @@ describe('frame-fed main-thread mirror', () => {
     void exchange.cancelSymbolOrders('BTCUSDT').catch(() => undefined);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(fake.commands.filter(({ op }) => op.startsWith('cancelSymbolOrders'))).toHaveLength(1);
+  });
+
+  // #4063 review: an amend sized from stale or unloaded rows can over-fill (a cancel-replace
+  // of a partly filled order at its full size), so unlike a cancel it is not sent blind.
+  it('refuses an amend as not sent once the page orders wait runs out', async () => {
+    const fake = fakeEngine();
+    fake.ordersLoaded = false;
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    vi.useFakeTimers();
+    try {
+      const amend = exchange.updateOrder({
+        order: { ...order, id: 'placed-1', status: OrderStatus.Open, filled: 0, remaining: 1, reduceOnly: false },
+        update: { price: 3 },
+      } as never);
+      const refused = expect(amend).rejects.toMatchObject({ outcome: 'notSent', message: PAGE_ORDERS_LOADING });
+      await vi.advanceTimersByTimeAsync(PAGE_ORDERS_WAIT_MS);
+      await refused;
+      expect(fake.commands.some(({ op }) => op.startsWith('amendOrder'))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("measures its data source's clock from the frames it ingests", async () => {
