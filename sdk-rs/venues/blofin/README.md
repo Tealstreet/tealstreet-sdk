@@ -174,6 +174,26 @@ Success code `0` and aggregate status codes `1`/`2` retain their row semantics.
 An uncertain error envelope emits one `order.outcome_unknown` event alongside
 the existing logical child-failure report and its per-element journal.
 
+A row a snapshot dropped while it was open (`Store::lost_order`: a census that
+omitted it, or a page engine's later source snapshot) is cancelled from that kept
+copy by its own symbol and the route the copy proves (AGT-394, TEAL-289): an
+order on `cancel-batch-orders`, a trigger (a Conditional, whose id is its algoId)
+on `cancel-algo`, a standalone TP/SL leg on `cancel-tpsl` by its tpslId. A leg
+attached inline to its entry, unless its entry is cancelled with it, a placement
+still creating, and one leg of a tpsl whose other leg is still held, unless both
+are cancelled together, stay refused: `cancel-tpsl` would end the other leg unasked.
+Each native target carries one cleanup set, whichever route the request names first
+(a listed row, a placement acknowledgement or a kept copy): its listed rows, the
+requested kept copies routed to it, for an entry its own kept copy and the kept legs
+attached to it inline, and for a tpsl the kept copies of its legs. An accepted cancel
+or an already-gone answer (`1000`, `102068`) ends that whole set, answering as for
+a listed row; an Unknown answer keeps all of it and is never resent. A copy is
+never marked Canceling or reopened.
+An id with no row, acknowledgement or routable copy is refused NotSent and never
+guessed onto a symbol: "Open orders are still loading" while the store's orders are
+unloaded, otherwise "isn’t among your open orders". BloFin does not answer
+`CancelOrdersWithSymbols`, so a named cancel is refused before planning.
+
 ## Stale request timestamps (152405)
 
 BloFin refuses an `ACCESS-TIMESTAMP` more than 60 s behind its clock with 152405,

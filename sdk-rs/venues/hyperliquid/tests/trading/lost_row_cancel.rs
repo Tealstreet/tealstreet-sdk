@@ -4,6 +4,7 @@
 //! asset (TEAL-23).
 use super::*;
 use safe_cex_engine::Outcome;
+use safe_cex_engine::model::OrderStatus;
 
 const STOP: &str = r#"{"channel":"orderUpdates","data":[{"order":{"coin":"BTC","oid":9,"side":"A","limitPx":"80","triggerPx":"80","origSz":"0","sz":"0","reduceOnly":true,"orderType":"Stop Market","isTrigger":true,"isPositionTpsl":true},"status":"open"}]}"#;
 const CANCELLED: &str =
@@ -266,4 +267,86 @@ fn a_page_engine_without_its_sources_orders_says_they_are_still_loading() {
     assert!(error.message.contains("still loading"), "{}", error.message);
     cancel(&mut e, 10, "9");
     write(&mut e);
+}
+
+#[test]
+fn named_cancels_use_loading_aware_refusals_without_sending() {
+    for loaded in [false, true] {
+        let (mut source, _) = ready("disabled");
+        if !loaded {
+            source.store_mut().reset_account();
+        }
+        let frame = source.snapshot_frame(1500.0).to_vec();
+        let mut e = page(&[&frame]);
+        e.handle(
+            2000.0,
+            Event::Command(Command::CancelOrdersWithSymbols {
+                command: 12,
+                orders: vec![safe_cex_engine::model::CancelOrderRef {
+                    id: "77".into(),
+                    symbol: "BTC-PERP".into(),
+                }],
+                own_orders: false,
+            }),
+        );
+        let actions = fire_timers(&mut e);
+        assert_eq!(writes(&actions), 0, "{actions:?}");
+        let error = failed(&actions, 12).expect("a refusal");
+        assert_eq!(error.outcome, Some(Outcome::NotSent));
+        let wording = if loaded {
+            "isn’t among your open orders"
+        } else {
+            "Open orders are still loading"
+        };
+        assert!(error.message.contains(wording), "{error:?}");
+    }
+}
+
+/// Pending local status is not evidence of a cancel outcome. Only the venue's
+/// success may retire the copy; an Unknown or refusal leaves its identity usable.
+#[test]
+fn pending_copies_survive_unconfirmed_cancels_and_end_on_success() {
+    for status in [OrderStatus::Creating, OrderStatus::Updating] {
+        for answer in [None, Some("refused"), Some("success")] {
+            let (mut e, socket) = ready("disabled");
+            open_order(&mut e, socket, 1900.0);
+            e.store_mut().set_order_status("9", status);
+            e.store_mut().set_orders(vec![]);
+            assert_eq!(e.store().lost_order("9").unwrap().status, status);
+            e.drain_plain().for_each(drop);
+            cancel(&mut e, 13, "9");
+            let request = write(&mut e);
+            match answer {
+                None => e.handle(
+                    2001.0,
+                    Event::HttpFailed {
+                        request: request.id,
+                        error: "connection reset",
+                    },
+                ),
+                Some("refused") => reply_at(
+                    &mut e,
+                    &request,
+                    2001.0,
+                    r#"{"status":"ok","response":{"type":"cancel","data":{"statuses":[{"error":"Too many cancels"}]}}}"#,
+                ),
+                Some(_) => reply_at(&mut e, &request, 2001.0, CANCELLED),
+            }
+            let mut actions = fire_timers(&mut e);
+            actions.extend(advance_packet_timers(&mut e, Vec::new(), 20_000.0));
+            assert_eq!(writes(&actions), 0, "never resent: {actions:?}");
+            if answer == Some("success") {
+                assert!(done(&actions, 13), "{actions:?}");
+                assert!(e.store().lost_order("9").is_none());
+            } else {
+                assert!(!done(&actions, 13), "{actions:?}");
+                let error = failed(&actions, 13).expect("cancel did not succeed");
+                if answer.is_none() {
+                    assert_eq!(error.outcome, Some(Outcome::Unknown));
+                }
+                assert_eq!(e.store().lost_order("9").unwrap().status, status);
+                assert!(e.store().order("9").is_none());
+            }
+        }
+    }
 }

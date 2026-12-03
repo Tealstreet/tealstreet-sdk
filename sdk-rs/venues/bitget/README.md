@@ -131,10 +131,12 @@ orders their Open Orders still showed). A trigger order's copy is used only whil
 its plan entry still names its route; a later source frame without it leaves the
 copy unsent rather than guessing a plan type or endpoint. 25204 ends it as done,
 like a listed row; an Unknown or refused answer keeps the copy and is never
-resent. An id with no row, acknowledgement or kept copy
-is still refused NotSent and never guessed onto a symbol: "Open orders are still
-loading" while the store's orders are unloaded, otherwise "isn’t among your open
-orders".
+resent. An entry's presets share its native id, so its accepted or 25204 cancel
+also ends the kept copies of `<id>__stop_loss` / `<id>__take_profit` that name
+it as parent, with no second cancel; a stream frame ending the entry does too.
+An id with no row, acknowledgement or kept copy is still refused NotSent and
+never guessed onto a symbol: "Open orders are still loading" while the store's
+orders are unloaded, otherwise "isn’t among your open orders".
 
 An entry's preset TP/SL shares the entry's native id, so cancelling only the leg
 never sends that id to a cancel endpoint, which would end the entry. A Classic leg

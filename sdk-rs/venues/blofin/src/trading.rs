@@ -589,6 +589,119 @@ fn minted(cx: &Cx<'_, Pending>) -> Result<String, String> {
     .take(32)
     .collect())
 }
+/// A kept copy of `id` and its cancel family (0 order, 1 tpsl, 2 algo), when the copy
+/// itself proves the route: never a placement still creating, nor a leg attached inline
+/// to its entry, nor one leg of a tpsl whose other leg would end with it unasked.
+fn lost_cancel_route<'s>(
+    store: &'s safe_cex_engine::Store,
+    id: &str,
+    ids: &[String],
+) -> Option<(&'s Order, u8)> {
+    let order = store
+        .lost_order(id)
+        .filter(|o| o.status != OrderStatus::Creating && !o.id.starts_with("creating:"))
+        .filter(|o| o.parent_id.is_none())?;
+    let family = match (order.kind, id.split_once("__")) {
+        (OrderType::Limit | OrderType::Market, None) => 0,
+        (OrderType::Conditional, None) => 2,
+        (OrderType::TakeProfit, Some((real, "take_profit")))
+        | (OrderType::StopLoss, Some((real, "stop_loss"))) => {
+            let other = if order.kind == OrderType::TakeProfit {
+                "stop_loss"
+            } else {
+                "take_profit"
+            };
+            let sibling = format!("{real}__{other}");
+            let held = store.order(&sibling).is_some() || store.lost_order(&sibling).is_some();
+            if real.is_empty() || (held && !ids.contains(&sibling)) {
+                return None;
+            }
+            1
+        }
+        _ => return None,
+    };
+    Some((order, family))
+}
+/// Every row the native cancel of `real` on `family` ends, whichever route asked: its
+/// listed rows, the kept copies requested here that route to it, a cancelled entry's own
+/// kept copy with the kept legs proven attached to it inline, and a tpsl's kept legs.
+fn cancel_store_ids(
+    store: &safe_cex_engine::Store,
+    ids: &[String],
+    family: u8,
+    real: &str,
+) -> Vec<String> {
+    let mut out: Vec<String> = store
+        .orders()
+        .iter()
+        .filter(|o| o.id == real || o.id.split("__").next() == Some(real))
+        .map(|o| o.id.clone())
+        .collect();
+    let routed = |id: &str| lost_cancel_route(store, id, ids).is_some_and(|(_, f)| f == family);
+    let mut kept: Vec<String> = ids
+        .iter()
+        .filter(|id| id.split("__").next() == Some(real) && routed(id))
+        .cloned()
+        .collect();
+    let legs = ["take_profit", "stop_loss"].map(|suffix| format!("{real}__{suffix}"));
+    match family {
+        0 => {
+            if routed(real) {
+                kept.push(real.to_string());
+            }
+            kept.extend(
+                legs.into_iter()
+                    .filter(|leg| inline_leg_of(store, leg) == Some(real)),
+            );
+        }
+        1 => kept.extend(
+            legs.into_iter()
+                .filter(|leg| tpsl_leg_of(store, leg) == Some(real)),
+        ),
+        _ => {}
+    }
+    for id in kept {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+/// The tpsl whose kept standalone leg `id` is: its one cancel-tpsl ends every leg.
+fn tpsl_leg_of<'i>(store: &safe_cex_engine::Store, id: &'i str) -> Option<&'i str> {
+    let order = store
+        .lost_order(id)
+        .filter(|o| o.parent_id.is_none() && o.status != OrderStatus::Creating)?;
+    let suffix = match order.kind {
+        OrderType::TakeProfit => "__take_profit",
+        OrderType::StopLoss => "__stop_loss",
+        _ => return None,
+    };
+    id.strip_suffix(suffix).filter(|real| !real.is_empty())
+}
+/// The entry whose kept inline leg `id` is: it has no native target of its own.
+fn inline_leg_of<'s>(store: &'s safe_cex_engine::Store, id: &str) -> Option<&'s str> {
+    let order = store.lost_order(id)?;
+    let parent = order.parent_id.as_deref()?;
+    let suffix = match order.kind {
+        OrderType::TakeProfit => "take_profit",
+        OrderType::StopLoss => "stop_loss",
+        _ => return None,
+    };
+    (id.split_once("__") == Some((parent, suffix))).then_some(parent)
+}
+/// Why a cancel of `id` with no row, acknowledgement or routable kept copy is refused unsent.
+fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
+    if store.loaded().orders {
+        format!(
+            "Order {id} isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        )
+    } else {
+        format!(
+            "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
+        )
+    }
+}
 fn trigger(value: Option<StopTriggerType>) -> &'static str {
     match value {
         Some(StopTriggerType::MarkPrice) => "mark",
@@ -1312,11 +1425,57 @@ impl Blofin {
         let mut seen = HashSet::new();
         for id in ids {
             let Some(order) = cx.store.order(id) else {
-                let target = self.trading.acknowledged.get(id).ok_or_else(|| {
-                    format!("Order {id} not found; cancellation requires a reconciled order")
-                })?;
-                if seen.insert((target.family, target.id.clone())) {
-                    out.push(target.clone());
+                if let Some(target) = self.trading.acknowledged.get(id) {
+                    if seen.insert((target.family, target.id.clone())) {
+                        // An acknowledged id ends the same rows and copies as a listed one.
+                        let store_ids = cancel_store_ids(cx.store, ids, target.family, &target.id);
+                        out.push(Target {
+                            store_ids,
+                            ..target.clone()
+                        });
+                    }
+                    continue;
+                }
+                // A row a snapshot dropped may still rest: its kept copy names its symbol
+                // and native route (AGT-394, TEAL-289).
+                let Some((order, family)) = lost_cancel_route(cx.store, id, ids) else {
+                    // A kept inline leg rides the cancel of its entry requested with it.
+                    let entry = inline_leg_of(cx.store, id).filter(|entry| {
+                        ids.iter().any(|other| other == entry)
+                            && (cx.store.order(entry).is_some_and(|o| {
+                                matches!(o.kind, OrderType::Limit | OrderType::Market)
+                                    && !matches!(
+                                        o.status,
+                                        OrderStatus::Closed | OrderStatus::Canceled
+                                    )
+                            }) || lost_cancel_route(cx.store, entry, ids)
+                                .is_some_and(|(_, f)| f == 0))
+                    });
+                    if entry.is_some() {
+                        continue;
+                    }
+                    return Err(unreconciled_cancel(cx.store, id));
+                };
+                let m = cx
+                    .store
+                    .market(&order.symbol)
+                    .ok_or("Unknown cancel market")?;
+                let real = id.split("__").next().unwrap_or(id);
+                if seen.insert((family, real.to_string())) {
+                    // Rows and copies sharing the native id end with its answer, never reopened.
+                    let store_ids = cancel_store_ids(cx.store, ids, family, real);
+                    out.push(Target {
+                        id: real.to_string(),
+                        inst_id: m.id.clone(),
+                        family,
+                        store_ids,
+                        filled: order.filled,
+                        filled_native: order
+                            .extra
+                            .as_ref()
+                            .and_then(|e| e.filled_in_placement_units)
+                            .unwrap_or(order.filled / m.contract_size.unwrap_or(1.0)),
+                    });
                 }
                 continue;
             };
@@ -1348,13 +1507,7 @@ impl Blofin {
                 family
             };
             if seen.insert((family, real.to_string())) {
-                let store_ids = cx
-                    .store
-                    .orders()
-                    .iter()
-                    .filter(|o| o.id == real || o.id.split("__").next() == Some(real))
-                    .map(|o| o.id.clone())
-                    .collect();
+                let store_ids = cancel_store_ids(cx.store, ids, family, real);
                 let native_order = cx.store.order(real).unwrap_or(order);
                 let filled_native = native_order
                     .extra
