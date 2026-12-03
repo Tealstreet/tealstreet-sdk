@@ -2807,21 +2807,40 @@ impl BitunixFutures {
         // required; otherwise only the echoed IDs are proven. A sweep's targets are its rows.
         let clean = !require_ack && !malformed && rejected.is_empty();
         let all = clean && !sweep;
+        // A target's answer is evidence only from a well-formed reply that answers it exactly
+        // once; a contradictory or malformed reply proves nothing, so its kept copies stay.
+        let sole_answer = |raw: &str| {
+            let echoed = succeeded.iter().any(|id| id.as_str() == raw);
+            let mut failed = failures.iter().filter(|f| f.order_id == raw);
+            let answer = match (echoed, failed.next()) {
+                (true, None) => Ok(()),
+                (false, Some(f)) => Err(f.error_code),
+                _ => return None,
+            };
+            (!malformed && failed.next().is_none()).then_some(answer)
+        };
+        let accepted = |raw: &str| all || matches!(sole_answer(raw), Some(Ok(())));
+        // Absent at Bitunix: the target's sole answer is `20007`.
+        let not_found =
+            |raw: &str| matches!(sole_answer(raw), Some(Err(Some(code))) if code.0 == 20007);
         let mut canceled = Vec::new();
         for (id, raw) in ids.iter().zip(&raw_ids) {
             if all || succeeded.contains(raw) {
                 canceled.push(id.clone());
-                cx.store.update_order(id, |row| {
-                    if !matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled) {
-                        row.status = OrderStatus::Canceled;
-                    }
-                });
+                // Updating a rowless id ends its kept copy, so that needs trustworthy evidence.
+                if cx.store.order(id).is_some() || accepted(raw) {
+                    cx.store.update_order(id, |row| {
+                        if !matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                            row.status = OrderStatus::Canceled;
+                        }
+                    });
+                }
             }
         }
         // A covered leg ends with its entry, also as a row a CREATE restored before the reply.
         let mut canceled_covered = Vec::new();
         for (id, raw) in covered.iter().zip(&covered_raw) {
-            if all || succeeded.iter().any(|s| s == raw) {
+            if accepted(raw) {
                 canceled_covered.push(id.clone());
                 cx.store.update_order(id, |row| {
                     if !matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled) {
@@ -2835,23 +2854,10 @@ impl BitunixFutures {
             .zip(raw_ids.iter().map(String::as_str))
             .chain(covered.iter().zip(covered_raw.iter().copied()))
             .collect();
-        // Absent at Bitunix only on a well-formed reply whose sole answer for the target is
-        // `20007`; contradictory or malformed replies prove nothing, so the copies stay.
-        let not_found = |raw: &str| {
-            let mut answers = failures.iter().filter(|f| f.order_id == raw);
-            !malformed
-                && !succeeded.iter().any(|id| id.as_str() == raw)
-                && answers
-                    .next()
-                    .is_some_and(|f| f.error_code.is_some_and(|c| c.0 == 20007))
-                && answers.next().is_none()
-        };
         // Cancelled or absent at Bitunix: a dropped row's kept copy ends; a census relists it if live.
         let ended: Vec<&str> = reported
             .iter()
-            .filter(|(id, raw)| {
-                canceled.contains(id) || canceled_covered.contains(id) || not_found(raw)
-            })
+            .filter(|(_, raw)| accepted(raw) || not_found(raw))
             .map(|(id, _)| id.as_str())
             .collect();
         cx.store.forget_lost_orders(&ended);

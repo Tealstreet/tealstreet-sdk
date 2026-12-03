@@ -505,8 +505,8 @@ fn an_unknown_cancel_keeps_the_dropped_tree() {
     }
 }
 
-/// A `20007` row ends the kept tree only as valid, uniquely correlated evidence for its
-/// target: a contradictory or malformed reply ends Unknown and keeps every copy.
+/// A success echo or `20007` row ends the kept tree only as valid, uniquely correlated
+/// evidence for its target: a contradictory or malformed reply ends Unknown and keeps every copy.
 fn dropped_tree_kept_on(answer: &str) {
     let mut h = dropped();
     h.cancel(7, "one");
@@ -530,6 +530,20 @@ fn a_contradicted_not_found_row_keeps_the_dropped_tree() {
 fn a_not_found_row_in_a_malformed_reply_keeps_the_dropped_tree() {
     dropped_tree_kept_on(
         r#"{"code":0,"data":{"successList":42,"failureList":[{"orderId":"one","errorCode":20007,"errorMsg":"Order not found"}]}}"#,
+    );
+}
+
+#[test]
+fn a_contradicted_success_echo_keeps_the_dropped_tree() {
+    dropped_tree_kept_on(
+        r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[{"orderId":"one","errorCode":20007,"errorMsg":"Order not found"}]}}"#,
+    );
+}
+
+#[test]
+fn a_duplicated_success_echo_keeps_the_dropped_tree() {
+    dropped_tree_kept_on(
+        r#"{"code":0,"data":{"successList":[{"orderId":"one"},{"orderId":"one"}],"failureList":[]}}"#,
     );
 }
 
