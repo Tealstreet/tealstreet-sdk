@@ -1008,6 +1008,22 @@ describe('frame-fed main-thread mirror', () => {
     expect(cancels()).toHaveLength(1);
   });
 
+  // #4063 review: a refused snapshot can reset the page engine's orders; the next cancel must
+  // see that at once, not after the periodic flush.
+  it('holds a cancel straight after a refused frame cost the page engine its orders', async () => {
+    const fake = fakeEngine();
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    fake.ordersLoaded = false;
+    fake.refuseNext = true;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    const cancels = () => fake.commands.filter(({ op }) => op.startsWith('cancelOrders'));
+    void exchange.cancelOrders([restingOrder]).catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(cancels()).toEqual([]);
+  });
+
   it('sends a held cancel once the page orders wait runs out, for the engine to answer', async () => {
     const fake = fakeEngine();
     fake.ordersLoaded = false;
