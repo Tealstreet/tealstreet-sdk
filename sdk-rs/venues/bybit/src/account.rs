@@ -207,6 +207,8 @@ pub struct MappedPosition {
     pub position: Position,
     /// The mark its unrealized PnL was valued at, when the row says.
     mark: Option<f64>,
+    /// Valued at the store's ticker when mapped (USDC rows), not at the read's send.
+    marked_on_arrival: bool,
     greeks: Option<OptionGreeks>,
     /// Placeholder rows repeat a symbol; the most informative one wins.
     score: u32,
@@ -1012,6 +1014,7 @@ pub fn map_position(
     let mut valued_at = present(&p.mark_price)
         .map(float)
         .filter(|mark| mark.is_finite() && *mark > 0.0);
+    let mut marked_on_arrival = false;
     // USDC contracts report PnL settled differently; TS values them at mark.
     if !option
         && !p.symbol.ends_with("USDT")
@@ -1027,6 +1030,7 @@ pub fn map_position(
         };
         unrealized = direction * (ticker.mark * contracts - entry_price * contracts);
         valued_at = Some(ticker.mark);
+        marked_on_arrival = true;
     }
     let margin = or_zero(&p.position_im);
     let updated = or_zero(&p.updated_time);
@@ -1071,6 +1075,7 @@ pub fn map_position(
             last_update: Some(now),
         },
         mark: valued_at,
+        marked_on_arrival,
         score,
         updated,
     }
@@ -2902,6 +2907,10 @@ impl BybitLinear {
         }
         let unrevalued = HashMap::new();
         let values = self.wallet_values.get_or_insert_with(HashMap::new);
+        // A row a flat snapshot removed carries no PnL into the base.
+        values.retain(|id, _| store.position(id).is_some());
+        self.wallet_marks
+            .retain(|id, _| store.position(id).is_some());
         for position in store.positions() {
             let valued = self.valued_at.get(&position.id).copied();
             let from_read = valued.is_some_and(|(_, at)| at == sent_at)
@@ -3883,7 +3892,12 @@ impl BybitLinear {
         });
         // A read's rows were valued when it was sent: a ticker seen since is newer.
         for row in best {
-            self.value_at(&row.position.id, row.mark, join.issued_at);
+            let at = if row.marked_on_arrival {
+                cx.now
+            } else {
+                join.issued_at
+            };
+            self.value_at(&row.position.id, row.mark, at);
             cx.store.upsert_position(row.position);
         }
         if self.category_enabled(Category::Option) {
@@ -3900,8 +3914,10 @@ impl BybitLinear {
         // A REST wallet read sent with this read and landing while it was out saw
         // these rows as the read did: they are its base, at the read's own marks and
         // PnL, never a later tick. A push is newer than both and keeps its own.
-        if self.wallet_arrived_at >= join.issued_at
-            && (self.wallet_sent_at - join.issued_at).abs() <= CONCURRENT_READ_MS
+        // A wallet without a base yet (one pushed before positions loaded) takes it here.
+        if self.wallet_values.is_none()
+            || self.wallet_arrived_at >= join.issued_at
+                && (self.wallet_sent_at - join.issued_at).abs() <= CONCURRENT_READ_MS
         {
             self.recapture_from_read(cx.store, join.issued_at, category, spot);
         }
