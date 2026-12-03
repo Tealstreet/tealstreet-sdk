@@ -47,6 +47,14 @@ engine or local signing, and every write is a typed v1 action over the existing
 hosted WebSocket. Current contract: `docs/plans/callers/delegated-action-frames.md`;
 older mode/transport discussions are explicitly superseded where they disagree.
 
+OKX amend acks answer the command and move no row; each burst gets a census at
+250 ms and a confirming one at 2 s (TEAL-226). See
+[`sdk-rs/venues/okx/README.md`](sdk-rs/venues/okx/README.md#amend-acknowledgements-teal-226).
+
+Crypto.com amend acks also answer the command and move no row, with the same 250 ms
+and 2 s censuses (TEAL-226). See
+[`sdk-rs/venues/cryptocom/README.md`](sdk-rs/venues/cryptocom/README.md#amend-acknowledgements-teal-226).
+
 OKX EEA config-before-catalogue startup and bounded signature refusals are
 documented in [`sdk-rs/venues/okx/README.md`](sdk-rs/venues/okx/README.md#eea-private-startup).
 OKX's native write-diagnostic section also documents empty-envelope cancellation
@@ -98,6 +106,11 @@ MEXC has no regular-limit modify. A limit amend that would cancel first reads th
 (`maxBidPrice`/`minAskPrice` from the contract ticker) and refuses `NotSent` past it or when it
 cannot be read; computing it from cached quotes failed live (TEAL-29).
 See `sdk-rs/venues/mexc/README.md` "Limit amends".
+
+KuCoin Classic Futures has no order modify. A limit amend, including a bracketed entry,
+reads the contract's live `buyLimit`/`sellLimit` before its cancel and refuses `NotSent` past
+it or when it cannot be read. The edge moves with mark, so a refusal after the cancel still says
+the order was cancelled (TEAL-242). See `sdk-rs/venues/kucoin/README.md` "Futures limit amends".
 
 WEEX has no regular-order modify either. A limit amend checks the tick-rounded price against the
 published `buyLimitPriceRatio`/`sellLimitPriceRatio` before its cancel. WEEX names no reference

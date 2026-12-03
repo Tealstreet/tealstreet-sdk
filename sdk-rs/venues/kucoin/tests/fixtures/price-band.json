@@ -1,0 +1,50 @@
+{
+  "captured": "2026-12-03: KuCoin Futures mainnet through the Tokyo tradetunnel, team test account, CROSS margin (TEAL-242); signature headers not recorded, contract row trimmed to its price fields",
+  "contract": {
+    "request": {
+      "method": "GET",
+      "url": "https://api-futures.kucoin.com/api/v1/contracts/NEARUSDTM"
+    },
+    "response": {
+      "status": 200,
+      "body": "{\"code\":\"200000\",\"data\":{\"symbol\":\"NEARUSDTM\",\"status\":\"Open\",\"tickSize\":0.001,\"markPrice\":3.283,\"indexPrice\":3.283,\"lastTradePrice\":3.281,\"orderPriceRange\":0.1,\"buyLimit\":3.611,\"sellLimit\":2.955,\"maxPrice\":1000000}}"
+    }
+  },
+  "pastBuyLimit": {
+    "request": {
+      "method": "POST",
+      "url": "https://api-futures.kucoin.com/api/v1/orders",
+      "body": "{\"symbol\":\"NEARUSDTM\",\"type\":\"limit\",\"side\":\"buy\",\"price\":\"3.61\",\"size\":5,\"leverage\":5,\"marginMode\":\"CROSS\",\"postOnly\":false}"
+    },
+    "buyLimitRead": 3.6,
+    "response": {
+      "status": 200,
+      "body": "{\"msg\":\"Order price cannot be higher than 3.6.\",\"code\":\"300011\"}"
+    }
+  },
+  "pastSellLimit": {
+    "request": {
+      "method": "POST",
+      "url": "https://api-futures.kucoin.com/api/v1/orders",
+      "body": "{\"symbol\":\"NEARUSDTM\",\"type\":\"limit\",\"side\":\"sell\",\"price\":\"2.936\",\"size\":5,\"leverage\":5,\"marginMode\":\"CROSS\",\"postOnly\":false}"
+    },
+    "sellLimitRead": 2.946,
+    "response": {
+      "status": 200,
+      "body": "{\"msg\":\"Order price cannot be lower than 2.946.\",\"code\":\"300012\"}"
+    }
+  },
+  "movedAfterRead": {
+    "note": "the edge moved one tick in the ~150 ms after this read: buyLimit read 3.611, a buy at 3.612 was refused at 3.61",
+    "buyLimitRead": 3.611,
+    "request": {
+      "method": "POST",
+      "url": "https://api-futures.kucoin.com/api/v1/orders",
+      "body": "{\"symbol\":\"NEARUSDTM\",\"type\":\"limit\",\"side\":\"buy\",\"clientOid\":\"teal242-buy-1796271495359\",\"price\":\"3.612\",\"size\":\"1\",\"leverage\":5,\"marginMode\":\"CROSS\",\"timeInForce\":\"GTC\"}"
+    },
+    "response": {
+      "status": 200,
+      "body": "{\"msg\":\"Order price cannot be higher than 3.61.\",\"code\":\"300011\"}"
+    }
+  }
+}
