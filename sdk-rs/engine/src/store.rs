@@ -715,18 +715,15 @@ impl Store {
     }
 
     /// Pin a UI-only row until its cancel settles without evicting native lost copies.
-    /// Current rows need no extra cancel; native kept identity wins over UI identity.
+    /// A snapshot may catch up after the bulk cancel planned: current native identity
+    /// wins, but that row still needs the extra cancel.
     pub(crate) fn keep_visible_cancel_order(
         &mut self,
         command: crate::CommandId,
         order: &Order,
     ) -> bool {
         let open = |row: &Order| !matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled);
-        if order.id.is_empty()
-            || order.symbol.is_empty()
-            || !open(order)
-            || self.order(&order.id).is_some()
-        {
+        if order.id.is_empty() || order.symbol.is_empty() || !open(order) {
             return false;
         }
         if self
@@ -736,7 +733,10 @@ impl Store {
         {
             return false;
         }
-        let kept = self.lost_order(&order.id).unwrap_or(order);
+        let kept = self
+            .order(&order.id)
+            .or_else(|| self.lost_order(&order.id))
+            .unwrap_or(order);
         if kept.symbol != order.symbol || !open(kept) {
             return false;
         }

@@ -420,7 +420,12 @@ impl Lighter {
                 for id in ids {
                     // The ID a placement returned is its client index.
                     let known_client = self.account.client_orders.contains_key(&id);
-                    let id = if cx.store.order(&id).is_some() {
+                    let id = if cx
+                        .store
+                        .order(&id)
+                        .or_else(|| cx.store.lost_order(&id))
+                        .is_some()
+                    {
                         id
                     } else {
                         self.account.client_orders.get(&id).cloned().unwrap_or(id)
@@ -439,7 +444,11 @@ impl Lighter {
                         );
                         return;
                     }
-                    let row = cx.store.order(&id).cloned();
+                    let row = cx
+                        .store
+                        .order(&id)
+                        .or_else(|| cx.store.lost_order(&id))
+                        .cloned();
                     let Some(order) =
                         row.or_else(|| self.account.unnamed_placements.get(&id).cloned())
                     else {

@@ -1307,7 +1307,8 @@ impl Blofin {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         for id in ids {
-            let Some(order) = cx.store.order(id) else {
+            let current = cx.store.order(id);
+            let Some(order) = current.or_else(|| cx.store.lost_order(id)) else {
                 let target = self.trading.acknowledged.get(id).ok_or_else(|| {
                     format!("Order {id} not found; cancellation requires a reconciled order")
                 })?;
@@ -1332,6 +1333,12 @@ impl Blofin {
             };
             let real = id.split("__").next().unwrap_or(id);
             let source = self.account.sources.get(id);
+            if current.is_none() && family != 0 && source.is_none() {
+                return Err(
+                    "The BloFin protective order’s details need to load before it can be cancelled"
+                        .into(),
+                );
+            }
             if family == 2 && source.is_none_or(|s| s.algo_id != *id || s.inst_id != m.id) {
                 return Err("The BloFin conditional order’s details need to load before it can be cancelled".into());
             }

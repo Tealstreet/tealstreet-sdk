@@ -9,6 +9,7 @@ import type { ExchangeMetadataWorkerType } from '../webworker/ExchangeMetadataWo
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
+import visibleCancelOrder from '../../../../sdk-rs/engine/tests/fixtures/visible-cancel-order.json';
 import {
   PAGE_MARKETS_LOADING,
   PAGE_MARKETS_MISSING,
@@ -1207,6 +1208,20 @@ describe('frame-fed main-thread mirror', () => {
     await vi.advanceTimersByTimeAsync(1);
     expect(fake.commands.filter(({ op }) => op === 'cancelSymbolOrders')).toHaveLength(2);
     expect(fake.commands.filter(({ op }) => op === 'cancelVisibleOrder')).toEqual([]);
+  });
+
+  it('TEAL-303: the wire fixture is the actual FrameStore row sent by the page', async () => {
+    const fake = fakeEngine({ venue: 'bitget' });
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    fake.refuseNext = true;
+    exchange.ingestSourceFrame(consumerFrame({}), false);
+    exchange.ingestSourceFrame(nativeStoreFrame({ orders: [visibleCancelOrder as Order] }), false);
+    vi.useFakeTimers();
+    await exchange.cancelSymbolOrders('BTCUSDT');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fake.commands.find(({ op }) => op === 'cancelVisibleOrder')?.order).toEqual(visibleCancelOrder);
   });
 
   it('TEAL-303: extra row failure is isolated and other symbols are excluded', async () => {

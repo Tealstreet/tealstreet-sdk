@@ -953,14 +953,19 @@ then a cancel sends anyway and an amend is refused `notSent` with the static
 nuke sends per symbol, never waits. During that stale/unloaded window, venues whose symbol cancel can miss unseen
 orders also collect the matching rows from this account's UI FrameStore.
 After all active page bulk cancels/nuke legs settle, `cancelVisibleOrder` sends
-those rows one at a time through the page engine's kept-copy path. Their
+those rows one at a time through the page engine's kept-copy path. This also
+keeps extra requests off the venue queue while a nuke is closing positions. Their
 copies last only until the command settles and do not evict native lost rows.
 A later bulk cancel retires active extras first, preserving Unknown for a
 sent cancel, so no extra can block a subsequent nuke.
 Extra failures neither delay nor fail the main operation. Cancel-all includes
 UI symbols even when the source's current order read omits them. Native rows
-and terminal evidence take precedence; the extra command is refused outside
-frame-fed engines and never publishes its copy into current orders (TEAL-303).
+and terminal evidence take precedence; an open native row that caught up after
+the bulk cancel still receives its extra cancel. The extra command is refused outside
+frame-fed engines and never publishes its copy into current orders. Venue planners
+must consult kept copies for explicit cancels, while retaining their routing
+checks: a trigger whose native plan metadata is unavailable is refused unsent,
+never guessed onto an endpoint or plan type (TEAL-303).
 The host feeds it
 the data source's SCXF frames with `ingestSourceFrame(bytes, snapshot)` (a
 delta before the first snapshot is dropped, so it asks the source for one) and

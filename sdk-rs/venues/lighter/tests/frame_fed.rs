@@ -286,6 +286,41 @@ fn a_cancel_of_an_ingested_order_is_its_one_write() {
 }
 
 #[test]
+fn a_stale_page_cancels_a_visible_row_missing_from_its_store() {
+    let (mut e, mut timers) = fed();
+    let mut visible = e.store().order("42").unwrap().clone();
+    visible.id = "43".into();
+    assert!(e.apply_frame(NOW, &[0], false).is_err());
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelSymbolOrders {
+            command: 20,
+            symbol: "ETH".into(),
+        }),
+    );
+    let sent = http(&seed_nonce(&mut e, &mut timers));
+    assert_eq!(sent.len(), 1);
+    ack(&mut e, &mut timers, &sent[0]);
+    assert!(e.store().order("43").is_none());
+    assert!(e.store().lost_order("43").is_none());
+    e.handle(
+        NOW,
+        Event::Command(Command::CancelVisibleOrder {
+            command: 21,
+            order: Box::new(visible),
+        }),
+    );
+    let sent = http(&run(&mut e, &mut timers, NOW));
+    assert_eq!(sent.len(), 1, "the UI-only row must reach the venue");
+    assert!(sent[0].body.as_deref().unwrap().contains("tx_type=15"));
+    let done = ack(&mut e, &mut timers, &sent[0]);
+    assert!(matches!(
+        terminal(&done, 21),
+        Some(Notice::CommandDone { .. })
+    ));
+}
+
+#[test]
 fn an_unknown_placement_is_never_re_sent_or_read_back() {
     let (mut e, mut timers) = fed();
     place(&mut e, 4, vec![limit(90.0)]);

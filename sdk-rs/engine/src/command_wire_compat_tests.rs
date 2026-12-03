@@ -1173,3 +1173,16 @@ fn ignored_values_are_validated_like_every_other_value() {
         }
     }
 }
+
+#[test]
+fn visible_cancel_decodes_the_ui_frame_store_row() {
+    let row = include_str!("../tests/fixtures/visible-cancel-order.json");
+    let json = format!(r#"{{"op":"cancelVisibleOrder","command":303,"order":{row}}}"#);
+    let Command::CancelVisibleOrder { command, order } = decode_command(&json).unwrap() else {
+        panic!("expected visible cancel");
+    };
+    assert_eq!(command, 303);
+    assert_eq!(order.id, "resting");
+    assert_eq!(order.symbol, "BTCUSDT");
+    assert_eq!(order.kind, crate::model::OrderType::Limit);
+}

@@ -458,3 +458,71 @@ fn queued_visible_rows_do_not_evict_each_other_or_real_lost_copies() {
     }
     assert!(h.engine.store().lost_order("real-0").is_some());
 }
+
+#[test]
+fn a_ui_only_trigger_uses_proven_plan_metadata_and_refuses_to_guess() {
+    let mut source = Harness::classic();
+    source.private_message(PLAN);
+    let visible = source.engine.store().order("target").unwrap().clone();
+    source.engine.store_mut().set_orders(vec![]);
+    let routed = source.engine.snapshot_frame(source.now).to_vec();
+    let mut fresh = Harness::classic();
+    fresh.engine.store_mut().set_orders(vec![]);
+    let unrouted = fresh.engine.snapshot_frame(fresh.now).to_vec();
+    for (frame, has_route) in [(&routed, true), (&unrouted, false)] {
+        let mut h = page(Some(frame));
+        assert!(h.engine.apply_frame(h.now, &[0], false).is_err());
+        h.command(Command::CancelSymbolOrders {
+            command: 200,
+            symbol: "BTCUSDT".into(),
+        });
+        assert!(h.requests.is_empty());
+        visible_cancel(&mut h, 201, &visible);
+        if has_route {
+            let request = h.take("/cancel-plan-order");
+            let body = request.body.unwrap();
+            assert!(
+                body.contains("target") && body.contains("pos_loss") && body.contains("BTCUSDT"),
+                "{body}"
+            );
+        } else {
+            assert!(
+                h.requests.is_empty(),
+                "an unproven route must never send a cancel"
+            );
+            assert_eq!(failure(&h).outcome, Some(Outcome::NotSent));
+            assert!(
+                h.done
+                    .iter()
+                    .any(|(id, result)| *id == 200 && result.is_ok()),
+                "extra refusal must not fail the nuke"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_extra_still_cancels_when_a_snapshot_catches_up_after_the_main_nuke() {
+    let mut source = Harness::classic();
+    let visible = source.engine.store().order("1").unwrap().clone();
+    let caught_up = source.engine.snapshot_frame(source.now).to_vec();
+    source.engine.store_mut().set_orders(vec![]);
+    let before = source.engine.snapshot_frame(source.now).to_vec();
+    let mut h = page(Some(&before));
+    h.command(Command::CancelSymbolOrders {
+        command: 210,
+        symbol: "BTCUSDT".into(),
+    });
+    assert!(h.requests.is_empty());
+    h.engine.apply_frame(h.now, &caught_up, true).unwrap();
+    assert!(h.engine.store().order("1").is_some());
+    visible_cancel(&mut h, 211, &visible);
+    let request = h.take("/batch-cancel-orders");
+    assert!(
+        request
+            .body
+            .as_deref()
+            .unwrap()
+            .contains(r#""orderId":"1""#)
+    );
+}
