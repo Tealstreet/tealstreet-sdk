@@ -355,8 +355,9 @@ pub fn apply(
         });
         return Err(error);
     }
-    // A snapshot's STATUS cannot prove a table the same frame did not carry.
-    if snapshot && !applied.positions {
+    // A snapshot's STATUS cannot prove a table the same frame did not carry, and a
+    // table that arrives without its STATUS cannot keep the previous table's proof.
+    if (snapshot && !applied.positions) || (applied.positions && !applied.status) {
         store.invalidate_positions();
     }
     Ok(applied)
@@ -1170,6 +1171,74 @@ pub(crate) mod tests {
         source.invalidate_positions();
         ingest(&mut source, &mut state, &mut target, false);
         assert!(!target.positions_complete());
+    }
+
+    /// Copy of `frame` keeping only `kinds` and its string table, as a split route sends it.
+    fn only(frame: &[u8], kinds: &[u16]) -> Vec<u8> {
+        let mut out = frame[..16].to_vec();
+        let mut count = 0u16;
+        let mut at = 16;
+        while at < frame.len() {
+            let kind = u16::from_le_bytes([frame[at], frame[at + 1]]);
+            let length = u32::from_le_bytes(frame[at + 4..at + 8].try_into().unwrap()) as usize;
+            if kind == section::STRINGS || kinds.contains(&kind) {
+                out.extend_from_slice(&frame[at..at + 8 + length]);
+                count += 1;
+            }
+            at += 8 + length;
+        }
+        out[6..8].copy_from_slice(&count.to_le_bytes());
+        out
+    }
+
+    /// Codex on #4068 at 435edbcd: a replacement table never inherits the previous
+    /// population's proof. Only the STATUS beside it keeps or grants completeness.
+    #[test]
+    fn a_positions_table_without_its_status_cannot_inherit_proof() {
+        let mut source = Store::default();
+        source.set_positions(vec![]);
+        source.reconcile_positions(true);
+        let pending = source.take_pending();
+        let mut writer = FrameWriter::new(Vec::new(), 0.0);
+        source.write(&pending, &mut writer);
+        let snapshot = writer.finish();
+        let proven = || {
+            let mut target = Store::default();
+            let mut state = IngestState::default();
+            apply(&mut target, &mut state, &parse(&snapshot).unwrap(), true).unwrap();
+            assert!(target.positions_complete());
+            (target, state)
+        };
+        source.upsert_position(native_position());
+        // A valid upsert leaves completeness unchanged; STATUS is still written.
+        let pending = source.take_pending();
+        let mut writer = FrameWriter::new(Vec::new(), 0.0);
+        source.write(&pending, &mut writer);
+        let frame = writer.finish();
+        let kinds: Vec<u16> = crate::wire::sections(&frame)
+            .map(|(kind, _)| kind)
+            .collect();
+        assert!(
+            kinds.contains(&section::POSITIONS) && kinds.contains(&section::STATUS),
+            "the source writes STATUS beside every positions table: {kinds:?}"
+        );
+        let (mut whole, mut state) = proven();
+        apply(&mut whole, &mut state, &parse(&frame).unwrap(), false).unwrap();
+        assert!(
+            whole.positions_complete() && whole.positions().len() == 1,
+            "a healthy table-only update keeps proof"
+        );
+        let (mut target, mut state) = proven();
+        let table = only(&frame, &[section::POSITIONS]);
+        apply(&mut target, &mut state, &parse(&table).unwrap(), false).unwrap();
+        assert_eq!(target.positions().len(), 1);
+        assert!(
+            !target.positions_complete(),
+            "a table without its STATUS cannot keep the previous table's proof"
+        );
+        let status = only(&frame, &[section::STATUS]);
+        apply(&mut target, &mut state, &parse(&status).unwrap(), false).unwrap();
+        assert!(target.positions_complete(), "its STATUS restores proof");
     }
 
     #[test]

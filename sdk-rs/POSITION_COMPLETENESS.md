@@ -32,6 +32,14 @@ unqualified success from incomplete state; explicit `skipped` answers still
 name the unrepresented exposure. Native/browser close-all and all-symbol
 leverage paths require proof before interpreting missing rows as flat.
 
+A positions table and the STATUS that governs it commit together. The source
+writes STATUS beside every POSITIONS section, and every split route keeps them
+in one message: the native size segmenter, and the hosted readiness-barrier,
+selected-ticker and financial-reference publications. Receivers (frame-fed
+engines and FrameStore) revoke proof when a POSITIONS section arrives without
+STATUS, so a future split can only withhold proof until its STATUS, never show a
+replacement table under the previous population's proof.
+
 A private spot-only account (Binance, Bybit, Coinbase portfolio, Hyperliquid,
 Kraken, KuCoin and BingX spot) holds no derivative positions, so its empty table
 is reconciled complete. A snapshot frame proves completeness only when it also

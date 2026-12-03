@@ -1,3 +1,5 @@
+import type { StoreData } from '../generated/StoreData';
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { Frame } from '@tealstreet/safe-cex-wasm/wire';
@@ -221,6 +223,59 @@ it('a sequence gap revokes published completeness until a recovery snapshot', ()
   expect(() => store.ingest(frame(fixtures.empty), { seq: 4 })).toThrow('sequence gap');
   expect(store.loaded.positionsComplete).toBe(false);
   expect(store.loaded.positions).toBe(true);
+});
+
+// Codex on #4068 at 435edbcd: a split route delivered a replacement POSITIONS table
+// before its STATUS, so the table briefly showed the previous population's proof.
+describe('a positions table and its completeness commit together', () => {
+  const proven = () => {
+    const store = new FrameStore();
+    store.ingest(frame(fixtures.ready), { snapshot: true });
+    store.apply(nativeFixture({ loaded: { ...store.loaded, positionsComplete: true } }));
+    expect(store.loaded.positionsComplete).toBe(true);
+    return store;
+  };
+  /** Proof after each message, and whether the replacement table was visible then. */
+  const deliver = (store: FrameStore, messages: Array<Partial<StoreData>>) =>
+    messages.map((data) => {
+      store.apply(nativeFixture(data));
+      return [data.positions !== undefined, store.loaded.positionsComplete === true] as const;
+    });
+  const replaced = (steps: ReadonlyArray<readonly [boolean, boolean]>) =>
+    steps.filter((_, index) => steps.slice(0, index + 1).some(([table]) => table)).map(([, proof]) => proof);
+
+  // Each split route's messages, in order: the table, then display/public data, then STATUS.
+  const routes = (complete: boolean, store: FrameStore) => {
+    const loaded = { ...store.loaded, positionsComplete: complete };
+    return {
+      'native size split': [{ positions: [] }, { balance: store.balance }, { loaded }],
+      'hosted readiness barrier': [{ positions: [], balance: store.balance }, { balance: store.balance }, { loaded }],
+      'senders keeping STATUS with POSITIONS': [{ balance: store.balance }, { positions: [], loaded }],
+    } satisfies Record<string, Array<Partial<StoreData>>>;
+  };
+
+  it.each(Object.keys(routes(false, new FrameStore())))(
+    'never shows an incomplete replacement table with true proof: %s',
+    (route) => {
+      const store = proven();
+      const steps = deliver(store, routes(false, store)[route as keyof ReturnType<typeof routes>]);
+      expect(replaced(steps).length).toBeGreaterThan(0);
+      expect(replaced(steps)).toEqual(replaced(steps).map(() => false));
+      expect(store.positions).toEqual([]);
+    },
+  );
+
+  it.each(Object.keys(routes(true, new FrameStore())))('a healthy table update regains proof: %s', (route) => {
+    const store = proven();
+    const steps = deliver(store, routes(true, store)[route as keyof ReturnType<typeof routes>]);
+    expect(steps.at(-1)).toEqual([expect.any(Boolean), true]);
+  });
+
+  it('keeps proof at every message when STATUS travels with its table', () => {
+    const store = proven();
+    const steps = deliver(store, routes(true, store)['senders keeping STATUS with POSITIONS']);
+    expect(steps.map(([, proof]) => proof)).toEqual([true, true]);
+  });
 });
 
 it('keeps order and position update counters monotonic through snapshot recovery and reset', () => {

@@ -703,7 +703,10 @@ Each connection/account pump coalesces ticker values, observation timestamps and
 books, retaining the latest value per field/level and encoding book deletions
 against its own last published baseline. It does not drop raw deltas or queue a
 history of frames. The first snapshot is immediate; a catalogue/readiness barrier
-publishes dependent public rows before announcing readiness. Output sequences
+publishes dependent public rows before announcing readiness. Its `POSITIONS` (with
+dependent greeks/holdings) waits to travel in the same frame as that `STATUS`, so
+no client shows a replacement table under the previous table's completeness proof
+(TEAL-294). Output sequences
 stay contiguous and filtered frames keep their original string references.
 Cadence/deadline maintenance runs after each received item, before another
 receive, so a ready inbox cannot starve publication or live interval updates.
@@ -734,8 +737,8 @@ the source table is replaced or the selection changes; per-row diffs become
 `TICKER_DELTAS` on output rows and observations are remapped to them. Books,
 private sections and every unpaced frame without ticker sections keep their
 original bytes. An unpaced frame with ticker sections is split into its other
-sections, then the selected tickers, then any `STATUS`, so readiness still follows
-public rows. A changed selection publishes at once rather than at the pacing
+sections, then the selected tickers, then any `POSITIONS` unit together with its
+`STATUS`, so readiness still follows public rows and completeness stays with its table. A changed selection publishes at once rather than at the pacing
 deadline; clearing it sends the full table once, after which source frames pass
 through again. Before the snapshot nothing publishes. Resumed sockets and
 re-snapshots follow the interval's rules. An older server ignores the init field
@@ -1598,6 +1601,7 @@ while the public timer is waiting. Catalogue publication avoids references to a
 public catalogue still queued by pacing. Such structural changes are infrequent;
 ordinary quantity changes retain existing pacing. Legacy full-table bytes pass
 unchanged. All private section payloads/string references and their relative order
-remain original; source ticker observations are remapped, never replaced with a
+remain original, and each frame's `STATUS` stays beside its positions table after
+the union; source ticker observations are remapped, never replaced with a
 receipt timestamp. Unreadable financial state uses the existing resnapshot path
 instead of guessing which ticker rows can be removed. No wire or input limit changes.

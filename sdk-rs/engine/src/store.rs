@@ -1747,7 +1747,9 @@ impl Store {
         if changes.settings {
             self.write_settings(w);
         }
-        if changes.status {
+        // Every positions table carries the STATUS that governs its completeness, so a
+        // receiver commits both together and revokes proof on a table that arrives alone.
+        if changes.status || changes.positions {
             let l = self.loaded;
             let loaded = [
                 (l.balance, loaded_flag::BALANCE),
@@ -1775,6 +1777,8 @@ impl Store {
             w.u32s([loaded, flags]);
             w.f64(self.latency.unwrap_or(0.0));
             w.end();
+        }
+        if changes.status {
             if let Some(stats) = &self.public_message_stats {
                 w.begin(section::PUBLIC_MESSAGE_HANDLER_STATS);
                 w.u32s([stats.len() as u32, 1]);
