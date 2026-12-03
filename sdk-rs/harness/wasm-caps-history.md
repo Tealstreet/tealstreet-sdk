@@ -3035,6 +3035,32 @@ ceil((18577572 + 10 KiB) / 1 KiB) KiB = 18588672.
 | --- | ---: | ---: | ---: |
 | combined | 18577572 | 18573312 | 18588672 |
 
+## 2026-12-03 — #4070 raises the combined cap
+
+At #4070 head `c8bd563a` (merged onto master `78f64546`), Rust SDK run 47124519704
+fails `combined consumers` (job 144318676329) and `replay combined consumers` (job
+144318676188) with `combined wasm 18581797 exceeds 18562048 bytes`. Master `78f64546`
+alone measures 18561815 in its own run 47123560729 (jobs 144314861647 and
+144314861587), so all 19982 B of growth is #4070's TEAL-302 lost-order copy
+retention in `engine/src/store.rs`; master contributes none. Every family job passes
+and keeps its cap. Rule 17 gives ceil((18581797 + 10 KiB) / 1 KiB) KiB = 18592768.
+
+Re-measured at head `0e52d75a` merged onto master `df48f8ce`: 18590862 B against
+master's own 18570866 (run 47132091147, job 144345416335), so #4070 grows combined
+by 19996 B.
+
+Re-measured at head `57e02a2b` (TEAL-307 added) merged onto master `242fd0f1`: Rust SDK
+run 47152602047, `combined consumers` job 144419031036 measures 18597881 B. Master
+`242fd0f1` alone measures 18577572 (run 47141914967, job 144380581108), and master
+`3890c746` (#4073, caps only) measures the same 18577572 (run 47159112079, `replay
+combined consumers` job 144442453875), so #4070 grows combined by 20309 B. #4073 set
+master's combined to 18588672; rule 17 on that base gives
+ceil((18577572 + 20309 + 10 KiB) / 1 KiB) KiB = 18608128.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18597881 (18577572 + 20309) | 18588672 | 18608128 |
+
 ## 2026-12-03 — #4068 raises the combined cap for positions completeness
 
 At #4068 head `81903765` (merged with master `3890c746`), `combined consumers` measures

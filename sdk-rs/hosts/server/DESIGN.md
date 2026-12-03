@@ -383,8 +383,13 @@ non-zero net leg exists for the symbol. The label is resolved again in the
 account's engine turn, at the same moment as the store read, so a label that
 moved to another account while the read queued, and back, never answers for it.
 A label naming two accounts of any signing mode is ambiguous, so a COSIGNED twin
-never yields its DELEGATED namesake's position. Everything else is
-`unavailable`, including no open leg: `loaded.positions` does not prove every
+never yields its DELEGATED namesake's position. Each label scan snapshots the
+membership, holder-label and signing-mode generations before reading labels,
+then verifies all of them after reading. Mutations advance their generation
+under the corresponding lock. Resolution tries at most three scans;
+continued mutation or any poisoned scan lock answers `unavailable` without
+panicking on the engine task. Owner and venue filtering is unchanged. Everything
+else is `unavailable`, including no open leg: `loaded.positions` does not prove every
 venue row was kept (a rejected or dropped row leaves it set, TEAL-294), so the
 route never infers `flat`, and a card with no position shows price only. A row
 that cannot prove its size (non-finite contracts, or zero contracts with

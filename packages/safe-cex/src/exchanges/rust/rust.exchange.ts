@@ -1468,6 +1468,12 @@ export class RustEngineExchange extends BaseExchange {
 
   /** Applies one source frame to the page write engine; false when it refuses it. */
   private feedPageEngine(host: EngineHostType, frame: ArrayBuffer, snapshot: boolean): boolean {
+    try {
+      // This consumer can advance while the UI is waiting for recovery.
+      this.noteWorkerFrameTime(new Frame(frame).time);
+    } catch {
+      // The native engine below still owns ingestion/refusal of malformed frames.
+    }
     this.noteSourceClock(host, frame);
     let accepted: boolean;
     let published = true;

@@ -894,6 +894,12 @@ impl Kucoin {
                 error = error.venue_code(envelope.code).venue_message(envelope.msg);
                 if envelope.code == crate::wire::IP_REFUSED {
                     error = error.ip_whitelist_refused();
+                } else if error.kind.is_none()
+                    && let Some(kind) = crate::wire::key_refusal_kind(envelope.code)
+                {
+                    // Like the IP refusal, the account's auth failure rather than a failed read:
+                    // unclassified, a refused passphrase was also reported as `request.failed`.
+                    error.kind = Some(kind);
                 }
             }
             cx.startup_read_refused(&crate::wire::write_failure(

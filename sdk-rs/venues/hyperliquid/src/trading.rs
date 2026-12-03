@@ -550,10 +550,7 @@ impl Hyperliquid {
                         {
                             Some(order) => Ok(order.clone()),
                             None if own_orders => Ok(named.limit_stand_in()),
-                            None => Err(format!(
-                                "Order {} not found; cancellation requires its row",
-                                named.id
-                            )),
+                            None => Err(unreconciled_cancel(cx.store, &named.id)),
                         }
                     })
                     .collect::<Result<Vec<_>, String>>();
@@ -1757,11 +1754,7 @@ impl Hyperliquid {
                     if let Status::Error { error } = &status
                         && !(idempotent_cancel && only_terminal_cancel(error))
                     {
-                        cx.store.update_order(&o.id, |live| {
-                            if live.status == OrderStatus::Canceling {
-                                live.status = o.status;
-                            }
-                        });
+                        restore_cancel_status(cx, &o);
                         continue;
                     }
                     if matches!(status, Status::Error { .. })
@@ -1905,11 +1898,7 @@ impl Hyperliquid {
         }
         if let Effect::Cancel(orders) = effect {
             for o in orders {
-                cx.store.update_order(&o.id, |live| {
-                    if live.status == OrderStatus::Canceling {
-                        live.status = o.status;
-                    }
-                });
+                restore_cancel_status(cx, o);
             }
         }
     }
@@ -2292,6 +2281,18 @@ fn parse_reply(raw: &str) -> Result<(String, Vec<Status>), ReplyError> {
         data.data.map_or_else(Vec::new, |data| data.statuses),
     ))
 }
+/// Only listed rows were marked Canceling. A kept Creating/Updating copy is not
+/// terminal evidence; restoring it through Store::update_order would discard it.
+fn restore_cancel_status(cx: &mut Cx<'_, Pending>, order: &Order) {
+    if cx.store.order(&order.id).is_some() {
+        cx.store.update_order(&order.id, |live| {
+            if live.status == OrderStatus::Canceling {
+                live.status = order.status;
+            }
+        });
+    }
+}
+
 /// Why a cancel of `id` with no row or kept copy is refused unsent.
 fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
     if store.loaded().orders {
