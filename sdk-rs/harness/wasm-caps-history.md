@@ -3034,3 +3034,13 @@ ceil((18577572 + 10 KiB) / 1 KiB) KiB = 18588672.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18577572 | 18573312 | 18588672 |
+
+## 2026-12-03 — #4082 raises the combined cap at 83f82f9e
+
+The Bitget/BloFin lone-leg cancel fix adds preset-leg clears to the Bitget module. At #4082
+head `83f82f9e`, `replay combined consumers` measures 18589192 (job 144506651967) and every
+venue family passes. Rule 17 gives ceil((18589192 + 10 KiB) / 1 KiB) KiB = 18599936.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18589192 | 18588672 | 18599936 |
