@@ -2130,3 +2130,5 @@ fn a_rowless_perp_id_an_algo_names_is_cancelled_on_its_asset() {
         serde_json::json!({"a":0,"o":77})
     );
 }
+#[path = "trading/lost_row_cancel.rs"]
+mod lost_row_cancel;
