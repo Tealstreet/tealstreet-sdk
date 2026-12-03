@@ -75,7 +75,6 @@ struct TrailingRead {
     side: OrderSide,
     price: f64,
     tick: f64,
-    quantity: String,
 }
 pub struct Request {
     command: CommandId,
@@ -859,7 +858,6 @@ impl Woo {
                         side: order.side,
                         price,
                         tick: m.precision.price,
-                        quantity: num::format(contracts),
                     },
                 ))]));
             }
@@ -930,10 +928,7 @@ impl Woo {
             .map_err(|_| TRAILING_UNREAD)?;
         if (row.algo_order_id != read.root && row.algo_order_id != read.id)
             || row.algo_type != "TRAILING_STOP"
-            || row
-                .algo_status
-                .as_deref()
-                .is_some_and(|s| !matches!(s, "NEW" | "REPLACED"))
+            || !matches!(row.algo_status.as_deref(), Some("NEW" | "REPLACED"))
         {
             return Err(
                 "WOO no longer reports this trailing stop as working; nothing was changed".into(),
@@ -961,6 +956,27 @@ impl Woo {
                 num::format(reference)
             ));
         }
+        // A trigger already through the market would fire the stop at once.
+        if (sell && read.price >= reference) || (!sell && read.price <= reference) {
+            return Err(format!(
+                "A trailing stop at {} would trigger at once against the market {}; nothing was changed",
+                num::format(read.price),
+                num::format(reference)
+            ));
+        }
+        // The position as it stands now: a fill during the read may have changed it.
+        let closing = if sell {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        let quantity = cx
+            .store
+            .positions()
+            .iter()
+            .find(|p| p.symbol == read.symbol && p.side == closing && positive(p.contracts))
+            .ok_or("WOO trailing stop requires an open closing-side position")?
+            .contracts;
         let callback = num::adjust(
             if sell {
                 extreme - read.price
@@ -978,9 +994,9 @@ impl Woo {
         }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
-        struct Edit<'a> {
+        struct Edit {
             callback_value: String,
-            quantity: &'a str,
+            quantity: String,
         }
         Ok(write(
             Method::Put,
@@ -988,7 +1004,7 @@ impl Woo {
             vec![],
             Some(json(&Edit {
                 callback_value: num::format(callback),
-                quantity: &read.quantity,
+                quantity: num::format(quantity),
             })?),
             Accepted::TrailingEdit(read.id.clone()),
         ))

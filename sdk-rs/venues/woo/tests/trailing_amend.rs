@@ -320,3 +320,53 @@ fn an_edit_answer_without_edit_sent_is_unknown_and_never_resent() {
         assert!(writes(&a).is_empty(), "nothing is resent: {body}");
     }
 }
+
+/// CodeRabbit on #4039 at e1e38dd6: a read without a working status proves nothing.
+#[test]
+fn a_read_without_a_working_status_is_refused_before_sending() {
+    for status in ["", r#""algoStatus":"CANCELLED","#] {
+        let (mut e, _) = loaded();
+        let a = amend(&mut e, 100.0, Some(59200.0), None);
+        let read = stop_read(&a);
+        let body = read_body("60000").replace(r#""algoStatus":"NEW","#, status);
+        let a = reply(&mut e, &read, 105.0, 200, &body);
+        assert!(writes(&a).is_empty(), "{body}");
+        assert_eq!(
+            outcome(&a).unwrap_err().outcome,
+            Some(Outcome::NotSent),
+            "{body}"
+        );
+    }
+}
+
+/// CodeRabbit on #4039 at e1e38dd6: a trigger already through the market would fire at once.
+#[test]
+fn a_trigger_through_the_market_is_refused_before_sending() {
+    let (mut e, _) = loaded();
+    e.store_mut().update_ticker("BTCUSDT", |t| t.last = 59000.0);
+    let a = price_edit(&mut e, 59200.0, "60000");
+    assert!(writes(&a).is_empty());
+    let error = outcome(&a).unwrap_err();
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert!(
+        error.message.contains("trigger at once"),
+        "{}",
+        error.message
+    );
+}
+
+/// CodeRabbit on #4039 at e1e38dd6: the edit covers the position as it is after the read.
+#[test]
+fn the_edit_covers_the_position_as_it_stands_after_the_read() {
+    let (mut e, _) = loaded();
+    let a = amend(&mut e, 100.0, Some(59200.0), None);
+    let read = stop_read(&a);
+    let mut position = e.store().positions()[0].clone();
+    position.contracts = 0.015;
+    e.store_mut().set_positions(vec![position]);
+    let a = reply(&mut e, &read, 105.0, 200, &read_body("60000"));
+    assert_eq!(
+        writes(&a)[0].body.as_deref(),
+        Some(r#"{"callbackValue":"800","quantity":"0.015"}"#)
+    );
+}
