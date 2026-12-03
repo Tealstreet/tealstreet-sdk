@@ -3339,6 +3339,14 @@ impl Okx {
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
+        // A leg join or deletion is still an amend-algos ack: it moves no row
+        // and asks for the census an edit's ack does (TEAL-231).
+        let leg_amended = !matches!(job.finish, Finish::Amend(_))
+            && job
+                .steps
+                .front()
+                .is_some_and(|step| step.path == "/api/v5/trade/amend-algos")
+            && acks.iter().any(|a| matches!(a.s_code, "" | "0"));
         job.steps.pop_front();
         if let Some(trailing) = job.trailing.as_mut()
             && trailing.phase == TrailingPhase::Cancel
@@ -3408,6 +3416,9 @@ impl Okx {
                     self.end(cx, request.command, Some(&request), error, false);
                 }
             }
+        }
+        if leg_amended {
+            self.schedule_amend_census(cx);
         }
         if read_after {
             self.account_refresh(cx);

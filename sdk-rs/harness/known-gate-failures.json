@@ -39037,6 +39037,19 @@
     },
     {
       "venue": "okx",
+      "tapeSha256": "4b17e61cdb8615670b675a8282a51276d7bd2c0823366279fa20537d3f4e2ea9",
+      "tape": "sdk-rs/harness/tapes/okx-legs-private.jsonl",
+      "diagnostics": [
+        {
+          "divergence": "TEAL-231: the TS reference never joined a lone full-position TP/SL leg to the held algo or deleted one leg of it (it sends order-algo and cancel-algos), so it cannot model amend-algos leg acks or the census they ask for. Rust is replayed alone and must equal the tape expected account (private-tape-okx.mjs --legs-only).",
+          "keys": [
+            "retired TS oracle: Rust replayed alone against the tape expected state"
+          ]
+        }
+      ]
+    },
+    {
+      "venue": "okx",
       "tapeSha256": "4e9c2e6dd39a393c993c3c4e3b8f9a628f29a34cc4ec85ddbba3bd465eee23bb",
       "tape": "sdk-rs/harness/tapes/okx-private.jsonl",
       "diagnostics": [
