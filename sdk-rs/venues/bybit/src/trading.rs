@@ -1545,9 +1545,14 @@ impl BybitLinear {
                     },
                 }],
             });
-            // TEAL-312: mainnet proved trigger-only edits retain the native stop on refusal.
-            // Keep quantity edits and SL/TP conversion on their existing replacement path.
-            if native_price_only && !self.variant.is_hyro() && kind == order.kind {
+            // TEAL-312 proved linear Market stops retain protection on native refusal.
+            // A trigger-only Limit edit could leave its execution price beyond the trigger.
+            if native_price_only
+                && !self.variant.is_hyro()
+                && self.category_for(&order.symbol) == Category::Linear
+                && limit.is_none()
+                && kind == order.kind
+            {
                 let native = Body::new()
                     .str("category", self.category_for(&order.symbol).as_str())
                     .str("symbol", &order.symbol)

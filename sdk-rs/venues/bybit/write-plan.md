@@ -49,15 +49,17 @@ reports these decisions without making them.
 | Trading-stop, partial-stop replacement | Native category, symbol and position index |
 | Leverage, margin mode, position mode | Native symbol/coin scope or setting endpoint |
 
-Partial TP/SL trigger moves that retain the same kind and quantity first use
-`/v5/order/amend` with the existing `orderId` and `triggerPrice` (TEAL-312).
+Linear Market Partial TP/SL trigger moves that retain the same kind and quantity
+first use `/v5/order/amend` with the existing `orderId` and `triggerPrice` (TEAL-312).
 The ack retains the existing row and requests the normal amend census; it never
 cancels or synthesizes a replacement. Price/input refusals, gone orders, auth
 errors and uncertain replies end the edit without cancellation. Only a definite,
 uncontradicted `110060` unsupported-TP/SL-modification reply enables the guarded
 cancel/replace fallback. Its cancellation repeats the original order, position
-and reference checks at release. HyroTrader, quantity changes and conversion
-between SL and TP retain their existing replacement semantics.
+and reference checks at release. Limit stops, inverse, HyroTrader, quantity changes
+and conversion between SL and TP retain their existing replacement semantics.
+Trigger-only native amendments would leave a Limit stop's execution price unchanged,
+and inverse native amendments have not been verified live.
 
 The live probe on 2026-12-03 used minimum-notional DOGEUSDT positions through the
 shared Tealstreet transport. Both Partial and Full LastPrice market SLs kept their

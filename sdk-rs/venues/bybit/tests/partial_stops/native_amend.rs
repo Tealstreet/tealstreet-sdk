@@ -23,6 +23,70 @@ fn native_drag() -> (Harness, Profile) {
 }
 
 #[test]
+fn price_only_limit_partial_drag_keeps_the_existing_market_replacement_path() {
+    for profile in PROFILES {
+        for kind in ["StopLoss", "TakeProfit"] {
+            let mut h = ready(profile);
+            seed_limit_partial(&mut h, profile, kind);
+            h.command(Command::AmendOrder {
+                command: 91,
+                id: "partial".into(),
+                price: Some(if kind == "StopLoss" { 85.0 } else { 115.0 }),
+                amount: None,
+            });
+            assert!(!h.has_request("/v5/order/amend"), "{profile:?} {kind}");
+            accept_cancel(&mut h, profile);
+            let request = h.take("/v5/position/trading-stop");
+            let wire: serde_json::Value = serde_json::from_str(body(&request)).unwrap();
+            assert_eq!(wire["tpslMode"], "Partial");
+            assert_eq!(
+                wire[if kind == "StopLoss" {
+                    "stopLoss"
+                } else {
+                    "takeProfit"
+                }],
+                if kind == "StopLoss" { "85" } else { "115" }
+            );
+            for field in ["slOrderType", "tpOrderType", "slLimitPrice", "tpLimitPrice"] {
+                assert!(wire.get(field).is_none(), "legacy TS omits {field}");
+            }
+            h.reply(request.id, 200, OK);
+            assert!(matches!(h.result(91), Some(Ok(_))));
+        }
+    }
+}
+
+#[test]
+fn price_only_inverse_partial_drag_keeps_the_existing_replacement_path() {
+    for profile in PROFILES.into_iter().filter(|profile| profile.inverse()) {
+        let mut h = ready(profile);
+        seed(
+            &mut h,
+            profile,
+            "Sell",
+            "StopLoss",
+            "LastPrice",
+            false,
+            true,
+        );
+        h.command(Command::AmendOrder {
+            command: 91,
+            id: "partial".into(),
+            price: Some(95.0),
+            amount: None,
+        });
+        assert!(!h.has_request("/v5/order/amend"), "{profile:?}");
+        accept_cancel(&mut h, profile);
+        let request = h.take("/v5/position/trading-stop");
+        let wire: serde_json::Value = serde_json::from_str(body(&request)).unwrap();
+        assert_eq!(wire["category"], "inverse");
+        assert_eq!(wire["stopLoss"], "95");
+        h.reply(request.id, 200, OK);
+        assert!(matches!(h.result(91), Some(Ok(_))));
+    }
+}
+
+#[test]
 fn native_partial_stop_amend_acceptance_keeps_the_original_order_until_census() {
     let (mut h, profile) = native_drag();
     assert!(!h.has_request(profile.cancel_path()));
