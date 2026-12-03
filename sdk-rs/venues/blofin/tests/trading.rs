@@ -2094,7 +2094,7 @@ fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch
             actions.iter().any(|a| matches!(
                 a,
                 Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.message.contains("456") && error.message.contains("not found")
+                    if error.message.contains("456") && error.message.contains("isn’t among your open orders")
                         && error.outcome == Some(safe_cex_engine::Outcome::NotSent)
             )),
             "missing cancellation error: {actions:?}"
@@ -2177,7 +2177,7 @@ fn mixed_unknown_cancel_keeps_ack_route_and_sends_no_partial_write() {
         assert!(h.actions.iter().any(|action| matches!(
             action,
             Action::Notice(Notice::CommandFailed { command: 991, error })
-                if error.legacy_text().contains("missing") && error.legacy_text().contains("not found")
+                if error.legacy_text().contains("missing") && error.legacy_text().contains("isn’t among your open orders")
         )));
         h.handle(
             3.,

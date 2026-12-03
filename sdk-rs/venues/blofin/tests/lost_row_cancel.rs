@@ -319,9 +319,15 @@ fn a_page_engine_cancels_a_row_a_later_snapshot_dropped() {
     let mut page = page(&[&listed, &without]);
     assert!(page.e.store().order("12").is_none());
     cancel(&mut page, 7, &["12"]);
-    let payload = body(&page.take("cancel-batch-orders"));
+    let request = page.take("cancel-batch-orders");
+    let payload = body(&request);
     assert_eq!(payload[0]["orderId"], "12", "{payload}");
     assert_eq!(payload[0]["instId"], "BTC-USDT", "{payload}");
+    // Trading commands run one at a time: the trigger's cancel follows this answer.
+    page.respond(
+        request,
+        r#"{"code":"0","data":[{"orderId":"12","code":"0"}]}"#,
+    );
     cancel(&mut page, 8, &["81"]);
     let payload = body(&page.take("cancel-algo"));
     assert_eq!(payload["algoId"], "81", "{payload}");
@@ -348,4 +354,26 @@ fn a_page_engine_without_its_sources_orders_says_they_are_still_loading() {
     );
     cancel(&mut page, 10, &["12"]);
     page.take("cancel-batch-orders");
+}
+
+/// A placement still creating has no native id yet: its copy is never cancelled.
+#[test]
+fn a_dropped_placement_still_creating_is_refused_unsent() {
+    let mut h = listed(&[LIMIT]);
+    let mut creating = h.e.store().order("12").unwrap().clone();
+    creating.id = "creating:Pending1".into();
+    creating.status = safe_cex_engine::model::OrderStatus::Creating;
+    h.e.store_mut().upsert_order(creating);
+    h.e.store_mut().set_orders(vec![]);
+    assert!(h.e.store().lost_order("creating:Pending1").is_some());
+    h.requests.clear();
+    cancel(&mut h, 7, &["creating:Pending1"]);
+    assert_eq!(cancels(&h), 0, "{:?}", h.requests);
+    let error = failure(&h, 7);
+    assert_eq!(error.outcome, Some(Outcome::NotSent));
+    assert!(
+        error.message.contains("isn’t among your open orders"),
+        "{}",
+        error.message
+    );
 }

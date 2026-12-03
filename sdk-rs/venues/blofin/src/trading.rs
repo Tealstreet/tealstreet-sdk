@@ -586,6 +586,51 @@ fn minted(cx: &Cx<'_, Pending>) -> Result<String, String> {
     .take(32)
     .collect())
 }
+/// A kept copy of `id` and its cancel family (0 order, 1 tpsl, 2 algo), when the copy
+/// itself proves the route: never a placement still creating, nor a leg attached inline
+/// to its entry, nor one leg of a tpsl whose other leg would end with it unasked.
+fn lost_cancel_route<'s>(
+    store: &'s safe_cex_engine::Store,
+    id: &str,
+    ids: &[String],
+) -> Option<(&'s Order, u8)> {
+    let order = store
+        .lost_order(id)
+        .filter(|o| o.status != OrderStatus::Creating && !o.id.starts_with("creating:"))
+        .filter(|o| o.parent_id.is_none())?;
+    let family = match (order.kind, id.split_once("__")) {
+        (OrderType::Limit | OrderType::Market, None) => 0,
+        (OrderType::Conditional, None) => 2,
+        (OrderType::TakeProfit, Some((real, "take_profit")))
+        | (OrderType::StopLoss, Some((real, "stop_loss"))) => {
+            let other = if order.kind == OrderType::TakeProfit {
+                "stop_loss"
+            } else {
+                "take_profit"
+            };
+            let sibling = format!("{real}__{other}");
+            let held = store.order(&sibling).is_some() || store.lost_order(&sibling).is_some();
+            if real.is_empty() || (held && !ids.contains(&sibling)) {
+                return None;
+            }
+            1
+        }
+        _ => return None,
+    };
+    Some((order, family))
+}
+/// Why a cancel of `id` with no row, acknowledgement or routable kept copy is refused unsent.
+fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
+    if store.loaded().orders {
+        format!(
+            "Order {id} isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        )
+    } else {
+        format!(
+            "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
+        )
+    }
+}
 fn trigger(value: Option<StopTriggerType>) -> &'static str {
     match value {
         Some(StopTriggerType::MarkPrice) => "mark",
@@ -1308,11 +1353,41 @@ impl Blofin {
         let mut seen = HashSet::new();
         for id in ids {
             let Some(order) = cx.store.order(id) else {
-                let target = self.trading.acknowledged.get(id).ok_or_else(|| {
-                    format!("Order {id} not found; cancellation requires a reconciled order")
-                })?;
-                if seen.insert((target.family, target.id.clone())) {
-                    out.push(target.clone());
+                if let Some(target) = self.trading.acknowledged.get(id) {
+                    if seen.insert((target.family, target.id.clone())) {
+                        out.push(target.clone());
+                    }
+                    continue;
+                }
+                // A row a snapshot dropped may still rest: its kept copy names its symbol
+                // and native route (AGT-394, TEAL-289).
+                let (order, family) = lost_cancel_route(cx.store, id, ids)
+                    .ok_or_else(|| unreconciled_cancel(cx.store, id))?;
+                let m = cx
+                    .store
+                    .market(&order.symbol)
+                    .ok_or("Unknown cancel market")?;
+                let real = id.split("__").next().unwrap_or(id);
+                if seen.insert((family, real.to_string())) {
+                    // Copies sharing the native id end with its answer, never reopened.
+                    let store_ids = ids
+                        .iter()
+                        .filter(|other| other.split("__").next() == Some(real))
+                        .filter(|other| cx.store.lost_order(other).is_some())
+                        .cloned()
+                        .collect();
+                    out.push(Target {
+                        id: real.to_string(),
+                        inst_id: m.id.clone(),
+                        family,
+                        store_ids,
+                        filled: order.filled,
+                        filled_native: order
+                            .extra
+                            .as_ref()
+                            .and_then(|e| e.filled_in_placement_units)
+                            .unwrap_or(order.filled / m.contract_size.unwrap_or(1.0)),
+                    });
                 }
                 continue;
             };
