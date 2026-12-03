@@ -3107,3 +3107,14 @@ the Bybit family at 2820330 (job 144534998525), and `replay combined consumers` 
 | bitget | 3031130 | 3024896 | 3042304 |
 | bybit | 2820330 | 2818048 | 2831360 |
 | combined | 18649335 | 18636800 | 18660352 |
+
+## 2026-12-03 — #4068 raises the Bitunix and combined caps at f6870bcc
+
+After merging master `9e458bbf` (#4042 and #4062), #4068 head `f6870bcc` measures the Bitunix family at
+2213031 (job 144584678811) and `replay combined consumers` at 18667839 (job 144584676383); every other
+family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitunix | 2213031 | 2210816 | 2224128 |
+| combined | 18667839 | 18660352 | 18678784 |
