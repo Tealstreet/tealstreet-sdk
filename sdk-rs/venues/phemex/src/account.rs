@@ -2198,7 +2198,7 @@ impl PhemexPerpetuals {
             if read.amended.iter().any(|id| *id == *row.order_id)
                 && let Some(order) = orders.iter().find(|order| *order.id == *row.order_id)
             {
-                amended_prices.insert(order.id.clone(), order.price);
+                amended_prices.insert(order.id.clone(), (order.price, row.version()));
             }
             // The private stream stays authoritative for every order it already reported.
             if cx.store.order(&row.order_id).is_some()
@@ -2500,17 +2500,28 @@ impl PhemexPerpetuals {
     /// listed price. An unlisted one stays: absence here proves nothing (TEAL-212).
     /// A read that skipped rows still owes the ones it did not list, and a listed
     /// price a pending cancel or update kept off its row stays owed, unless the order
-    /// has since ended.
+    /// has since ended. A listed row older than the order's last frame moves nothing:
+    /// that frame, as on the frame path, already proved the price.
     fn apply_amend_census(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         read: &OrdersRead,
-        listed: &HashMap<String, f64>,
+        listed: &HashMap<String, (f64, u64)>,
         whole: bool,
     ) {
         let mut applied = HashSet::new();
         for id in &read.amended {
-            if let Some(price) = listed.get(id) {
+            if let Some((price, version)) = listed.get(id) {
+                if *version > 0
+                    && self
+                        .account
+                        .order_versions
+                        .get(id)
+                        .is_some_and(|last| version < last)
+                {
+                    applied.insert(id.as_str());
+                    continue;
+                }
                 cx.store.update_order(id, |order| {
                     if order.status == OrderStatus::Open {
                         order.price = *price;

@@ -942,3 +942,43 @@ fn an_accepted_cancel_ends_the_amend_census() {
             .is_none_or(|order| order.status == OrderStatus::Canceled)
     );
 }
+
+/// Review on #4042 at 6b4e0c79: the `ReAdded` frame lands before the census goes
+/// out, so the read is not outrun, yet a lagging replica lists the older row. Its
+/// version is older than the frame's, so it never puts back the pre-replace price.
+#[test]
+fn a_census_listing_a_row_older_than_its_frame_keeps_the_frame_price() {
+    let (mut e, socket) = authenticated("Merged");
+    resting(&mut e, socket);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, confirm) = census_timers(&a, 1001.);
+    let text = json!({
+        "type":"incremental","timestamp":2_000_000_000_u64,
+        "orders_p":replace_rows("69000", "67900")
+    })
+    .to_string();
+    at(
+        &mut e,
+        1100.,
+        Event::WsMessage {
+            socket,
+            text: &text,
+        },
+    );
+    assert_open_at(&e, 67900.);
+    let lagging = rows(vec![json!({
+        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+        "orderType":"Limit","ordStatus":"New","orderQtyRq":"0.1","cumQtyRq":"0",
+        "leavesQtyRq":"0.1","priceRp":"69000","timeInForce":"GoodTillCancel",
+        "transactTimeNs":1_900_000_000_u64
+    })]);
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    assert_eq!(read.len(), 1);
+    reply(&mut e, 1300., &read[0], 200, &lagging);
+    assert_open_at(&e, 67900.);
+    for read in open_order_reads(&at(&mut e, 3001., Event::TimerFired { timer: confirm })) {
+        reply(&mut e, 3050., &read, 200, &lagging);
+    }
+    assert_open_at(&e, 67900.);
+}
