@@ -127,6 +127,8 @@ struct Reconcile {
     amended: Vec<(String, u64)>,
     /// Clean reads since the burst's census that could not prove an amended price.
     amend_unproven: u32,
+    /// Opened by an amend census alone: once its amends retire, nothing else is owed.
+    amend_only: bool,
 }
 /// The census a symbol's amend burst asks for 250 ms after its last ack, and the
 /// confirming one 2 s after it, for a replica that lagged past the first (TEAL-226).
@@ -136,11 +138,23 @@ struct AmendCensus {
     census: Option<TimerId>,
     confirm: Option<TimerId>,
 }
+/// An accepted amend's price, owed until source evidence shows it on the row or the
+/// order ends. Its deadline bounds the wait whatever reads fail or are outrun.
+struct AmendAccepted {
+    symbol: String,
+    price: f64,
+    deadline: TimerId,
+    /// Frame-fed: no census runs, so only the source's frames settle it.
+    frame_fed: bool,
+}
 const AMEND_CENSUS_MS: f64 = 250.;
 const AMEND_CONFIRM_MS: f64 = 2_000.;
 /// Clean reads that can't prove an amended price (the 20-row cut, foreign rows)
 /// before the amend is reported unconfirmed instead of read again.
 const AMEND_UNPROVEN_READS: u32 = 4;
+/// How long an accepted amend may stay unproven, across failed and outrun reads or
+/// frame-fed silence, before it is reported unconfirmed and its wait retires.
+const AMEND_DEADLINE_MS: f64 = 30_000.;
 /// Reads with rows this engine cannot map before giving up on a symbol.
 const INCOMPLETE_READS: u32 = 3;
 const RESTING_ROWS_READ_MS: f64 = 60_000.;
@@ -239,8 +253,8 @@ pub struct State {
     reconcile_timer: Option<TimerId>,
     resting_timer: Option<TimerId>,
     amend_census: HashMap<String, AmendCensus>,
-    /// Each owed amend's accepted price, until a census or frame shows it on the row.
-    amend_accepted: HashMap<String, f64>,
+    /// Each accepted amend's price, until source evidence settles it or its deadline.
+    amend_accepted: HashMap<String, AmendAccepted>,
     /// Re-reads while a replacement waits on its cancel: a read already in flight
     /// when the cancel landed shows the old order, and nothing else asks again.
     replace_refresh: Vec<TimerId>,
@@ -1849,6 +1863,7 @@ impl PhemexPerpetuals {
             entry.not_before = entry.not_before.max(not_before);
             entry.incomplete = 0;
             entry.abandoned = false;
+            entry.amend_only = false;
             if let Some(id) = lost
                 .filter(|order| order.symbol == symbol)
                 .and_then(|order| order.client_order_id.clone())
@@ -2200,7 +2215,7 @@ impl PhemexPerpetuals {
             if read.amended.iter().any(|id| *id == *row.order_id)
                 && let Some(order) = orders.iter().find(|order| *order.id == *row.order_id)
             {
-                amended_prices.insert(order.id.clone(), (order.price, row.version()));
+                amended_prices.insert(order.id.clone(), (order.clone(), row.version()));
             }
             // The private stream stays authoritative for every order it already reported.
             if cx.store.order(&row.order_id).is_some()
@@ -2385,11 +2400,15 @@ impl PhemexPerpetuals {
     pub(crate) fn owe_order_reads(&mut self, cx: &mut Cx<'_, Pending>, symbols: &[String]) {
         let mut owed = false;
         for symbol in symbols.iter().filter(|symbol| !symbol.is_empty()) {
-            if !self.account.reconcile.contains_key(symbol) {
-                self.account
-                    .reconcile
-                    .insert(symbol.clone(), Reconcile::default());
-                owed = true;
+            match self.account.reconcile.get_mut(symbol) {
+                // The ask is now owed this entry's read, not only its amends'.
+                Some(entry) => entry.amend_only = false,
+                None => {
+                    self.account
+                        .reconcile
+                        .insert(symbol.clone(), Reconcile::default());
+                    owed = true;
+                }
             }
         }
         if owed {
@@ -2399,6 +2418,7 @@ impl PhemexPerpetuals {
     /// A replace ack only means Phemex accepted the edit (`PendingReplace`), so it
     /// moves no row: a census 250 ms after the symbol's last ack, and a confirming one
     /// at 2 s, read it back. A burst of acks on a symbol shares both (TEAL-226).
+    /// Frame-fed, nothing is read: the source's frames settle the accepted price.
     pub(crate) fn schedule_amend_census(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -2406,8 +2426,19 @@ impl PhemexPerpetuals {
         id: &str,
         price: f64,
     ) {
-        // Frame-fed: the source's frames move the row; nothing is read here.
-        if self.credentials.is_none() || cx.frame_fed() {
+        if self.credentials.is_none() {
+            return;
+        }
+        let accepted = AmendAccepted {
+            symbol: symbol.to_owned(),
+            price,
+            deadline: cx.set_timer(AMEND_DEADLINE_MS),
+            frame_fed: cx.frame_fed(),
+        };
+        if let Some(earlier) = self.account.amend_accepted.insert(id.to_owned(), accepted) {
+            cx.clear_timer(earlier.deadline);
+        }
+        if cx.frame_fed() {
             return;
         }
         let burst = self
@@ -2426,19 +2457,83 @@ impl PhemexPerpetuals {
         }
         burst.census = Some(cx.set_timer(AMEND_CENSUS_MS));
         burst.confirm = Some(cx.set_timer(AMEND_CONFIRM_MS));
-        let mut accepted = std::mem::take(&mut self.account.amend_accepted);
-        accepted.retain(|owed, _| self.amend_owed(owed));
-        accepted.insert(id.to_owned(), price);
-        self.account.amend_accepted = accepted;
     }
-    /// Whether an amend's accepted price is still owed a census and not yet on the
-    /// row: an edit that inherits the row's price would send the old one back.
+    /// Whether an amend's accepted price is still owed and not yet on the row: an edit
+    /// that inherits the row's price would send the old one back.
     pub(crate) fn amend_price_unproven(&self, order: &Order) -> bool {
         self.account
             .amend_accepted
             .get(&order.id)
-            .is_some_and(|accepted| *accepted != order.price)
-            && self.amend_owed(&order.id)
+            .is_some_and(|accepted| {
+                accepted.price != order.price && (accepted.frame_fed || self.amend_owed(&order.id))
+            })
+    }
+    /// Frame-fed: a source frame that shows the accepted price, or ends the order,
+    /// settles its amend.
+    pub(crate) fn settle_frame_fed_amends(&mut self, cx: &mut Cx<'_, Pending>) {
+        let settled: Vec<_> = (self.account.amend_accepted.iter())
+            .filter(|(id, accepted)| {
+                accepted.frame_fed
+                    && (Self::amend_ended(cx, id)
+                        || cx
+                            .store
+                            .order(id)
+                            .is_some_and(|order| order.price == accepted.price))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in settled {
+            if let Some(accepted) = self.account.amend_accepted.remove(&id) {
+                cx.clear_timer(accepted.deadline);
+            }
+        }
+    }
+    /// An accepted amend still unproven at its deadline is reported unconfirmed, and
+    /// its census reads and edit wait retire. Other reconciliation work on the symbol stays.
+    fn amend_deadline(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
+        let Some(id) = (self.account.amend_accepted.iter())
+            .find(|(_, accepted)| accepted.deadline == timer)
+            .map(|(id, _)| id.clone())
+        else {
+            return false;
+        };
+        let accepted = self
+            .account
+            .amend_accepted
+            .remove(&id)
+            .expect("found deadline");
+        let owed = accepted.frame_fed || self.amend_owed(&id);
+        let symbol = accepted.symbol;
+        if let Some(burst) = self.account.amend_census.get_mut(&symbol) {
+            burst.ids.retain(|owed| *owed != id);
+            if burst.ids.is_empty()
+                && let Some(burst) = self.account.amend_census.remove(&symbol)
+            {
+                for timer in [burst.census, burst.confirm].into_iter().flatten() {
+                    cx.clear_timer(timer);
+                }
+            }
+        }
+        if let Some(entry) = self.account.reconcile.get_mut(&symbol) {
+            entry.amended.retain(|(owed, _)| *owed != id);
+            if entry.amend_only
+                && entry.amended.is_empty()
+                && entry.lost.is_empty()
+                && entry.unconfirmed.is_empty()
+                && entry.resting.is_empty()
+                && entry.cancel.is_empty()
+            {
+                self.account.reconcile.remove(&symbol);
+            }
+        }
+        let shown = cx
+            .store
+            .order(&id)
+            .is_some_and(|order| order.price == accepted.price);
+        if owed && !shown && !Self::amend_ended(cx, &id) {
+            Self::amend_unconfirmed(cx, &symbol, std::iter::once(id));
+        }
+        true
     }
     fn amend_owed(&self, id: &str) -> bool {
         self.account
@@ -2497,7 +2592,14 @@ impl PhemexPerpetuals {
             Self::amend_unconfirmed(cx, &symbol, ids.into_iter());
             return true;
         }
-        let entry = self.account.reconcile.entry(symbol.clone()).or_default();
+        let entry = self
+            .account
+            .reconcile
+            .entry(symbol.clone())
+            .or_insert_with(|| Reconcile {
+                amend_only: true,
+                ..Reconcile::default()
+            });
         if fresh {
             entry.amend_unproven = 0;
         }
@@ -2539,17 +2641,18 @@ impl PhemexPerpetuals {
     /// A read that skipped rows still owes the ones it did not list, and a listed
     /// price a pending cancel or update kept off its row stays owed, unless the order
     /// has since ended. A listed row older than the order's last frame moves nothing:
-    /// that frame, as on the frame path, already proved the price.
+    /// that frame, as on the frame path, already proved the price. A versioned row moves
+    /// its fill quantities with its price, since its version then fences older frames.
     fn apply_amend_census(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         read: &OrdersRead,
-        listed: &HashMap<String, (f64, u64)>,
+        listed: &HashMap<String, (Order, u64)>,
         whole: bool,
     ) {
         let mut applied = HashSet::new();
         for id in &read.amended {
-            if let Some((price, version)) = listed.get(id) {
+            if let Some((row, version)) = listed.get(id) {
                 if *version > 0
                     && self
                         .account
@@ -2563,7 +2666,13 @@ impl PhemexPerpetuals {
                 let mut moved = false;
                 cx.store.update_order(id, |order| {
                     if order.status == OrderStatus::Open {
-                        order.price = *price;
+                        order.price = row.price;
+                        if *version > 0 {
+                            order.amount = row.amount;
+                            order.filled = row.filled;
+                            order.remaining = row.remaining;
+                            order.last_update = row.last_update;
+                        }
                         moved = true;
                     }
                 });
@@ -2716,7 +2825,7 @@ impl PhemexPerpetuals {
             self.orders_reconcile(cx);
             return true;
         }
-        if self.amend_census_due(cx, timer) {
+        if self.amend_census_due(cx, timer) || self.amend_deadline(cx, timer) {
             return true;
         }
         if self.account.refresh == Some(timer) {

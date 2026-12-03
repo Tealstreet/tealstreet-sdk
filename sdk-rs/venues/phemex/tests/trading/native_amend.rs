@@ -693,9 +693,22 @@ fn cut_list() -> String {
 fn drive(
     e: &mut Engine<PhemexPerpetuals>,
     seen: Vec<Action>,
-    mut now: f64,
+    now: f64,
     body: &str,
     until: f64,
+) -> (Vec<f64>, Vec<Action>) {
+    drive_answering(e, seen, now, until, |e, now, read| {
+        reply(e, now, read, 200, body)
+    })
+}
+
+/// `drive`, with each open-order read answered by `answer`.
+fn drive_answering(
+    e: &mut Engine<PhemexPerpetuals>,
+    seen: Vec<Action>,
+    mut now: f64,
+    until: f64,
+    mut answer: impl FnMut(&mut Engine<PhemexPerpetuals>, f64, &HttpRequest) -> Vec<Action>,
 ) -> (Vec<f64>, Vec<Action>) {
     let mut timers: Vec<(safe_cex_engine::TimerId, f64)> = Vec::new();
     let mut reads = Vec::new();
@@ -715,7 +728,7 @@ fn drive(
             for read in sent {
                 reads.push(now);
                 now += 1.;
-                queue.extend(reply(e, now, &read, 200, body));
+                queue.extend(answer(e, now, &read));
             }
             continue;
         }
@@ -1118,4 +1131,134 @@ fn an_amend_on_an_abandoned_symbol_is_reported_once() {
     );
     let second = at(&mut e, 102_050., Event::TimerFired { timer: confirm });
     assert!(!amend_unconfirmed(&second), "reported once: {second:?}");
+}
+
+/// The replace frame's census row once 0.04 of the order filled before the replace.
+fn listed_after_fill() -> String {
+    rows(vec![json!({
+        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+        "orderType":"Limit","ordStatus":"PartiallyFilled","orderQtyRq":"0.1","cumQtyRq":"0.04",
+        "leavesQtyRq":"0.06","priceRp":"67900","timeInForce":"GoodTillCancel",
+        "transactTimeNs":1_950_000_300_u64
+    })])
+}
+
+/// Review on #4042 at b255b2b4: a census that moves the row holds the listed row's
+/// version, so it moves that row's fill quantities too. With only its price copied, the
+/// delayed frame of a fill before the replace was fenced out and its fill never stored.
+#[test]
+fn a_census_holding_the_row_version_moves_its_fill_quantities() {
+    let (mut e, socket) = authenticated("Merged");
+    resting(&mut e, socket);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, _) = census_timers(&a, 1001.);
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    reply(&mut e, 1300., &read[0], 200, &listed_after_fill());
+    let fill = json!({
+        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+        "ordType":"Limit","ordStatus":"PartiallyFilled","execStatus":"MakerFill",
+        "action":"New","tradeType":"Trade","execID":"fill-1","execQty":"0.04",
+        "execPriceRp":"69000","orderQty":"0.1","cumQty":"0.04","leavesQty":"0.06",
+        "priceRp":"69000","timeInForce":"GoodTillCancel","transactTimeNs":1_950_000_200_u64
+    });
+    ws_orders(&mut e, socket, vec![fill]);
+    let stored = e.store().order("old").unwrap();
+    assert_eq!(stored.status, OrderStatus::Open);
+    assert_eq!(
+        stored.price, 67900.,
+        "the older frame's price stays fenced out"
+    );
+    assert_eq!(stored.filled, 0.04, "{stored:?}");
+    assert_eq!(stored.remaining, 0.06, "{stored:?}");
+}
+
+fn amend_reports(actions: &[Action]) -> usize {
+    actions
+        .iter()
+        .filter(|a| {
+            matches!(a, Action::Notice(Notice::Event(event)) if event.message.contains("order old was amended"))
+        })
+        .count()
+}
+
+/// The accepted amend's deadline, set by the ack answered at 1001.
+const AMEND_DEADLINE: f64 = 1001. + 30_000.;
+
+/// Asserts the amend was reported once, its reads stopped at its deadline, and a
+/// resize after it no longer waits on the accepted price.
+fn assert_amend_retired(e: &mut Engine<PhemexPerpetuals>, reads: &[f64], seen: &[Action]) {
+    assert_eq!(
+        amend_reports(seen),
+        1,
+        "reported unconfirmed once: {reads:?}"
+    );
+    assert!(
+        reads.iter().all(|at| *at <= AMEND_DEADLINE),
+        "no read is owed past the deadline: {reads:?}"
+    );
+    let cancel = writes(&resize(e, 600_001.));
+    assert_eq!(
+        cancel.len(),
+        1,
+        "the retired amend no longer holds the resize"
+    );
+    assert!(
+        cancel[0].url.contains("/g-orders/cancel?"),
+        "{}",
+        cancel[0].url
+    );
+}
+
+/// Review on #4042 at b255b2b4: a failed census read proves nothing and owes another,
+/// without spending the clean-read budget. The amend's deadline bounds it: reported
+/// unconfirmed once, its reads end and the resize it held proceeds.
+#[test]
+fn an_amend_whose_census_reads_keep_failing_retires_at_its_deadline() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (reads, seen) = drive_answering(&mut e, a, 1001., 600_000., |e, now, read| {
+        at(
+            e,
+            now,
+            Event::HttpFailed {
+                request: read.id,
+                error: "connection reset",
+            },
+        )
+    });
+    assert!(reads.len() >= 3, "the failures were read again: {reads:?}");
+    assert_amend_retired(&mut e, &reads, &seen);
+}
+
+/// Review on #4042 at b255b2b4: a census another BTCUSDT order's change outran proves
+/// nothing, and each outrun asked again without spending the clean-read budget, though
+/// every read listed a valid row. The deadline bounds it as it bounds failures.
+#[test]
+fn an_amend_whose_censuses_keep_being_outrun_retires_at_its_deadline() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let mut change = 0.;
+    let (reads, seen) = drive_answering(&mut e, a, 1001., 600_000., |e, now, read| {
+        change += 1.;
+        let mut other = order("other");
+        other.client_order_id = Some("other".into());
+        other.price = 60_000. + change;
+        e.store_mut().upsert_order(other);
+        reply(e, now, read, 200, &listed("67900"))
+    });
+    assert!(
+        reads.len() >= 3,
+        "the outrun reads were asked again: {reads:?}"
+    );
+    assert_eq!(
+        e.store().order("old").unwrap().price,
+        69000.,
+        "an outrun read moves nothing"
+    );
+    assert_amend_retired(&mut e, &reads, &seen);
 }

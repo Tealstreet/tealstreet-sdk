@@ -2741,7 +2741,7 @@ impl PhemexPerpetuals {
                     known_effects = true;
                     cx.store.invalidate_order_snapshots();
                     // PendingReplace is accepted, not applied: the ack moves no row, and
-                    // its censuses or the ReAdded frame do (TEAL-226).
+                    // its censuses or the ReAdded frame (frame-fed, the source's) do (TEAL-226).
                     self.schedule_amend_census(cx, &before.symbol, &before.id, *price);
                     // The edited order keeps its id; a DELEGATED receipt settles an
                     // ID-less ordinary amend as Unknown (TEAL-212).
