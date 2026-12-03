@@ -1504,3 +1504,212 @@ fn drb_cancel_fanout_unknown_lists_no_cancelled_target_as_placed() {
         "{events:?}"
     );
 }
+
+/// TEAL-248: an INTX account's amend is the gateway's native edit or a refusal
+/// before any write. It never cancels first, so a refused edit leaves the order.
+#[test]
+fn every_intx_amend_is_one_native_edit_or_refused_before_any_write() {
+    fn resting(symbol: &str) -> Order {
+        Order {
+            id: "USDC-1".into(),
+            parent_id: None,
+            status: OrderStatus::Open,
+            symbol: symbol.into(),
+            kind: OrderType::Limit,
+            side: OrderSide::Buy,
+            price: 65000.,
+            amount: 0.01,
+            filled: 0.,
+            remaining: 0.01,
+            reduce_only: false,
+            close: None,
+            client_order_id: None,
+            time_in_force: Some(TimeInForce::GoodTillCancel),
+            last_update: 1.,
+            trigger_type: None,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        }
+    }
+    fn writes(a: &[Action]) -> Vec<String> {
+        requests(a)
+            .iter()
+            .filter_map(|r| packet(r)["method"].as_str().map(String::from))
+            .filter(|m| m != "public/auth" && !m.starts_with("private/get_"))
+            .collect()
+    }
+    fn advanced_trade(a: &[Action]) -> bool {
+        a.iter().any(|a| {
+            matches!(a, Action::Http(r)
+                if r.url.starts_with("https://api.coinbase.com/api/v3/brokerage/orders"))
+        })
+    }
+    type Shape = fn(&mut Order);
+    /// Name, order shape, new price, new size, and whether it is a native edit.
+    type Case = (&'static str, Shape, Option<f64>, Option<f64>, bool);
+    let plain: Shape = |_| {};
+    let cases: [Case; 13] = [
+        ("zero-fill limit price", plain, Some(66000.), None, true),
+        ("zero-fill limit size", plain, None, Some(0.02), true),
+        (
+            "post-only",
+            |o| o.time_in_force = Some(TimeInForce::PostOnly),
+            Some(66000.),
+            None,
+            true,
+        ),
+        (
+            "reduce-only",
+            |o| o.reduce_only = true,
+            Some(66000.),
+            None,
+            true,
+        ),
+        (
+            "partially filled",
+            |o| {
+                o.filled = 0.004;
+                o.remaining = 0.006
+            },
+            Some(66000.),
+            None,
+            true,
+        ),
+        (
+            "stop",
+            |o| o.kind = OrderType::StopLoss,
+            Some(66000.),
+            None,
+            false,
+        ),
+        (
+            "market",
+            |o| o.kind = OrderType::Market,
+            Some(66000.),
+            None,
+            false,
+        ),
+        (
+            "attached stop-loss",
+            |o| o.stop_loss = Some(60000.),
+            Some(66000.),
+            None,
+            false,
+        ),
+        (
+            "linked leg",
+            |o| o.parent_id = Some("USDC-0".into()),
+            Some(66000.),
+            None,
+            false,
+        ),
+        ("no change", plain, None, None, false),
+        (
+            "legacy INTX symbol",
+            |o| o.symbol = "BTC-PERP-INTX".into(),
+            Some(66000.),
+            None,
+            false,
+        ),
+        (
+            "spot symbol",
+            |o| o.symbol = "BTC-USD".into(),
+            Some(66000.),
+            None,
+            false,
+        ),
+        (
+            "not open",
+            |o| o.status = OrderStatus::Canceling,
+            Some(66000.),
+            None,
+            false,
+        ),
+    ];
+    for (case, shape, price, amount, edits) in cases {
+        let mut e = engine();
+        let mut order = resting(SYMBOL);
+        shape(&mut order);
+        e.store_mut().set_orders(vec![order]);
+        let a = command(
+            &mut e,
+            Command::AmendOrder {
+                command: 2,
+                id: "USDC-1".into(),
+                price,
+                amount,
+            },
+        );
+        assert!(!advanced_trade(&a), "{case}: {a:?}");
+        if !edits {
+            assert!(writes(&a).is_empty(), "{case}: {a:?}");
+            assert!(
+                a.iter().any(
+                    |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 2, error })
+                    if error.outcome == Some(Outcome::NotSent))
+                ),
+                "{case}: {a:?}"
+            );
+            continue;
+        }
+        assert_eq!(writes(&a), ["private/edit"], "{case}");
+        let r = requests(&a)
+            .into_iter()
+            .find(|r| packet(r)["method"] == "private/edit")
+            .unwrap();
+        assert_eq!(packet(&r)["params"]["order_id"], "USDC-1", "{case}");
+        // A definite refusal and an unlisted code (Unknown) both end the command
+        // with no follow-up write and the order still resting.
+        for (refusal, outcome) in [
+            ("insufficient_margin", Outcome::Rejected),
+            ("unknown", Outcome::Unknown),
+        ] {
+            let mut e = engine();
+            let mut order = resting(SYMBOL);
+            shape(&mut order);
+            e.store_mut().set_orders(vec![order]);
+            let a = command(
+                &mut e,
+                Command::AmendOrder {
+                    command: 2,
+                    id: "USDC-1".into(),
+                    price,
+                    amount,
+                },
+            );
+            let r = requests(&a)
+                .into_iter()
+                .find(|r| packet(r)["method"] == "private/edit")
+                .unwrap();
+            let body = json!({"jsonrpc":"2.0","id":packet(&r)["id"],"error":fixtures()[refusal]})
+                .to_string();
+            e.handle(
+                safe_cex_engine::test_support::dispatch_now(&e).max(1001.),
+                Event::HttpResponse {
+                    request: r.id,
+                    response: Response {
+                        status: 200,
+                        headers: "",
+                        body: &body,
+                    },
+                },
+            );
+            let a = prepared_now(&mut e);
+            assert!(
+                a.iter().any(
+                    |a| matches!(a, Action::Notice(Notice::CommandFailed { command: 2, error })
+                    if error.outcome == Some(outcome))
+                ),
+                "{case} {refusal}: {a:?}"
+            );
+            assert!(writes(&a).is_empty(), "{case} {refusal}: {a:?}");
+            assert!(!advanced_trade(&a), "{case} {refusal}: {a:?}");
+            assert_eq!(
+                e.store().order("USDC-1").unwrap().status,
+                OrderStatus::Open,
+                "{case} {refusal}"
+            );
+        }
+    }
+}

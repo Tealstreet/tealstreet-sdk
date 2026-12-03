@@ -805,11 +805,7 @@ impl Session {
         for _ in 0..100 {
             let mut writes = vec![];
             for r in self.collect() {
-                if r.method == safe_cex_engine::Method::Post
-                    || self.kind == "INTX"
-                        && r.url.contains("/orders/historical/")
-                        && !r.url.contains("/batch")
-                {
+                if r.method == safe_cex_engine::Method::Post {
                     writes.push(r);
                 } else {
                     self.answer(r);
@@ -1135,25 +1131,23 @@ fn above_max_batch_keeps_prefix_and_publishes_unknown_row_without_sending_suffix
 #[test]
 fn above_max_amendments_still_refuse_before_any_write() {
     // TS native edit bound: packages/safe-cex/src/__tests__/reference/coinbase/coinbase.exchange.ts:1573.
-    for (kind, symbol) in [("DEFAULT", "BTC-USD"), ("INTX", "BTC-PERP-INTX")] {
-        let mut s = Session::new(kind, false).ready();
-        s.seed("old", symbol, "1", "100");
-        s.e.store_mut()
-            .update_markets(|market| market.limits.amount.max = 5.);
-        s.command(Command::AmendOrder {
-            command: 92,
-            id: "old".into(),
-            price: None,
-            amount: Some(26.),
-        });
-        assert!(s.done(92).unwrap_err().contains("outside market limits"));
-        assert!(
-            !s.requests
-                .iter()
-                .any(|r| r.method == safe_cex_engine::Method::Post)
-        );
-        assert_eq!(s.e.store().order("old").unwrap().status, OrderStatus::Open);
-    }
+    let mut s = Session::new("DEFAULT", false).ready();
+    s.seed("old", "BTC-USD", "1", "100");
+    s.e.store_mut()
+        .update_markets(|market| market.limits.amount.max = 5.);
+    s.command(Command::AmendOrder {
+        command: 92,
+        id: "old".into(),
+        price: None,
+        amount: Some(26.),
+    });
+    assert!(s.done(92).unwrap_err().contains("outside market limits"));
+    assert!(
+        !s.requests
+            .iter()
+            .any(|r| r.method == safe_cex_engine::Method::Post)
+    );
+    assert_eq!(s.e.store().order("old").unwrap().status, OrderStatus::Open);
 }
 
 #[test]
@@ -1512,86 +1506,6 @@ fn cancel_checks_every_native_result_and_only_successes_become_canceling() {
         OrderStatus::Canceling
     );
     assert_eq!(s.e.store().order("two").unwrap().status, OrderStatus::Open);
-}
-
-#[test]
-fn malformed_cancel_ids_never_terminalize_or_replace() {
-    let mut s = Session::new("INTX", false).ready();
-    s.seed("old", "BTC-PERP-INTX", "1", "100");
-    s.command(Command::AmendOrder {
-        command: 7,
-        id: "old".into(),
-        price: Some(101.0),
-        amount: None,
-    });
-    let r = s.write();
-    s.reply(
-        r,
-        200,
-        r#"{"results":[{"order_id":"wrong","success":true}]}"#,
-    );
-    assert!(s.done(7).is_err());
-    assert_eq!(s.e.store().order("old").unwrap().status, OrderStatus::Open);
-}
-
-#[test]
-fn intx_amend_waits_for_zero_fill_terminal_confirmation_and_mints_new_client_id() {
-    let mut s = Session::new("INTX", false).ready();
-    s.seed("old", "BTC-PERP-INTX", "1", "100");
-    s.command(Command::AmendOrder {
-        command: 8,
-        id: "old".into(),
-        price: Some(101.0),
-        amount: None,
-    });
-    let r = s.write();
-    assert!(r.url.ends_with("/batch_cancel"));
-    s.reply(r, 200, r#"{"results":[{"order_id":"old","success":true}]}"#);
-    let r = s.write();
-    assert_eq!(r.method, safe_cex_engine::Method::Get);
-    assert!(r.url.ends_with("/historical/old"));
-    assert_eq!(
-        s.e.store().order("old").unwrap().status,
-        OrderStatus::Canceling
-    );
-    s.reply(r,200,r#"{"order":{"order_id":"old","product_id":"BTC-PERP-INTX","status":"CANCELLED","filled_size":"0"}}"#);
-    let r = s.write();
-    let wire = create_wire(&r);
-    assert_ne!(wire.client_order_id, "original-client");
-    assert_eq!(
-        wire.order_configuration
-            .limit_limit_gtc
-            .unwrap()
-            .limit_price,
-        "101"
-    );
-    s.reply(
-        r,
-        200,
-        r#"{"success":true,"success_response":{"order_id":"new"}}"#,
-    );
-    assert_eq!(s.done(8).unwrap(), r#"["new"]"#);
-    assert_eq!(
-        s.e.store().order("old").unwrap().status,
-        OrderStatus::Canceled
-    );
-}
-
-#[test]
-fn acknowledged_but_still_open_cancellation_never_places_replacement() {
-    let mut s = Session::new("INTX", false).ready();
-    s.seed("old", "BTC-PERP-INTX", "1", "100");
-    s.command(Command::AmendOrder {
-        command: 9,
-        id: "old".into(),
-        price: Some(101.0),
-        amount: None,
-    });
-    let r = s.write();
-    s.reply(r, 200, r#"{"results":[{"order_id":"old","success":true}]}"#);
-    let r = s.write();
-    s.reply(r,200,r#"{"order":{"order_id":"old","product_id":"BTC-PERP-INTX","status":"CANCEL_QUEUED","filled_size":"0"}}"#);
-    assert!(s.done(9).is_err());
 }
 
 #[test]
@@ -3148,41 +3062,6 @@ fn cancelled_foreign_orders_are_not_cancelled_again() {
     assert!(s.done(325).is_ok());
 }
 
-fn read_credentials() -> safe_cex_engine::ReadCredentials {
-    serde_json::from_str(&format!(
-        r#"{{"key":"organizations/test/apiKeys/read","secret":"{}"}}"#,
-        STANDARD.encode([9; 32])
-    ))
-    .unwrap()
-}
-
-#[test]
-fn intx_amend_cancellation_proof_is_read_with_the_trading_key() {
-    let mut s = Session::with_options(
-        "INTX",
-        Options {
-            key: "organizations/test/apiKeys/test".into(),
-            secret: STANDARD.encode([7; 32]),
-            read_credentials: Some(read_credentials()),
-            ..Default::default()
-        },
-    )
-    .ready();
-    s.seed("old", "BTC-PERP-INTX", "1", "100");
-    s.command(Command::AmendOrder {
-        command: 326,
-        id: "old".into(),
-        price: Some(101.0),
-        amount: None,
-    });
-    let r = s.write();
-    s.reply(r, 200, r#"{"results":[{"order_id":"old","success":true}]}"#);
-    let r = s.write();
-    assert!(r.url.ends_with("/historical/old"));
-    assert!(jwt_subject(&r).ends_with("/test"));
-    assert_eq!(r.route, Some(safe_cex_engine::RequestRoute::Primary));
-}
-
 #[test]
 fn concurrent_read_key_rejections_never_deactivate_the_account() {
     let mut s = read_key_session("portfolio-one");
@@ -3271,31 +3150,4 @@ fn transient_then_mismatched_key_check_still_discovers_the_portfolio() {
     assert_eq!(portfolios, 1);
     s.collect();
     assert!(!s.deactivated);
-}
-
-#[test]
-fn an_intx_limit_whose_replacement_is_refused_says_the_order_is_gone() {
-    let mut s = Session::new("INTX", false).ready();
-    s.seed("old", "BTC-PERP-INTX", "1", "100");
-    s.command(Command::AmendOrder {
-        command: 8,
-        id: "old".into(),
-        price: Some(101.0),
-        amount: None,
-    });
-    let r = s.write();
-    s.reply(r, 200, r#"{"results":[{"order_id":"old","success":true}]}"#);
-    let r = s.write();
-    s.reply(r,200,r#"{"order":{"order_id":"old","product_id":"BTC-PERP-INTX","status":"CANCELLED","filled_size":"0"}}"#);
-    let r = s.write();
-    s.reply(
-        r,
-        200,
-        r#"{"success":false,"error_response":{"error":"INSUFFICIENT_FUND","message":"refused"}}"#,
-    );
-    let error = s.done(8).unwrap_err();
-    assert!(
-        error.contains("order was cancelled and its replacement was declined"),
-        "{error}"
-    );
 }
