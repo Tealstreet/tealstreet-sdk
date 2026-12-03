@@ -276,3 +276,96 @@ fn create_batch_dispatch_snapshot_survives_a_terminal_peer_stream_update() {
     );
     assert!(!h.has_request("/v5/order/create-batch"));
 }
+
+fn hedged_long_with_peer() -> Harness {
+    let mut h = coherent_hedge();
+    h.message(
+        "/v5/private",
+        &serde_json::json!({"topic":"order","data":[{
+            "category":"linear","symbol":"BTCUSDT","orderId":PEER,"orderLinkId":"",
+            "side":"Sell","orderType":"Limit","orderStatus":"New","price":"99000",
+            "qty":"0.010","leavesQty":"0.010","cumExecQty":"0","reduceOnly":true,
+            "positionIdx":1,"createdTime":"1000","updatedTime":"1000"
+        }]})
+        .to_string(),
+    );
+    assert!(h.engine.store().order(PEER).unwrap().reduce_only);
+    h
+}
+
+fn hedged_sell(reduce_only: bool, link: &str) -> PlaceOrderOpts {
+    let mut order = limit("BTCUSDT", OrderSide::Sell, 0.001, 96_100.0);
+    order.reduce_only = Some(reduce_only);
+    order.client_order_id = Some(link.into());
+    order
+}
+
+/// A hedged plain Sell opens the short (positionIdx 2) and cannot shrink the
+/// long, so it cannot have resized the long's reduce-only Sell peer.
+#[test]
+fn create_batch_hedged_opening_row_cannot_prove_a_closing_peer() {
+    for (close_code, open_code, settles) in [(110007, 0, false), (0, 110007, true)] {
+        let mut h = hedged_long_with_peer();
+        place(
+            &mut h,
+            6108,
+            vec![
+                hedged_sell(true, "caller-close"),
+                hedged_sell(false, "caller-open"),
+            ],
+        );
+        let request = h.take("/v5/order/create-batch");
+        let sent: serde_json::Value = serde_json::from_str(body(&request)).unwrap();
+        assert_eq!(sent["request"][0]["positionIdx"], 1);
+        assert_eq!(sent["request"][1]["positionIdx"], 2);
+        let id = |code: i64, id: &str| {
+            if code == 0 {
+                id.to_owned()
+            } else {
+                String::new()
+            }
+        };
+        h.reply(
+            request.id,
+            200,
+            &serde_json::json!({"retCode":0,"retMsg":"OK",
+                "result":{"list":[
+                    {"orderId":id(close_code, "new-close"),"orderLinkId":"caller-close"},
+                    {"orderId":id(open_code, "new-open"),"orderLinkId":"caller-open"},
+                    {"orderId":PEER,"orderLinkId":""}]},
+                "retExtInfo":{"list":[{"code":close_code,"msg":""},{"code":open_code,"msg":""},{"code":0,"msg":"OK"}]}
+            })
+            .to_string(),
+        );
+        assert!(matches!(h.result(6108), Some(Err(_))));
+        assert_eq!(
+            !h.unknown.contains(&6108),
+            settles,
+            "close code {close_code}"
+        );
+        assert!(!h.has_request("/v5/order/create-batch"));
+        assert!(!h.has_request("/v5/order/create"));
+    }
+}
+
+#[test]
+fn create_batch_hedged_closing_row_proves_its_peer_resize() {
+    let mut h = hedged_long_with_peer();
+    place(&mut h, 6109, vec![hedged_sell(false, "caller-open")]);
+    let request = h.take("/v5/order/create-batch");
+    h.reply(request.id, 200, &answer(&[SLICE, PEER], &[0, 0]));
+    assert!(
+        h.unknown.contains(&6109),
+        "an opening Sell beside the closing peer stays Unknown"
+    );
+
+    let mut h = hedged_long_with_peer();
+    place(&mut h, 6110, vec![hedged_sell(true, "caller-close")]);
+    let request = h.take("/v5/order/create-batch");
+    h.reply(request.id, 200, &answer(&[SLICE, PEER], &[0, 0]));
+    let result = h.result(6110).unwrap().as_ref().unwrap();
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(result).unwrap(),
+        [SLICE]
+    );
+}

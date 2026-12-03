@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn create_batch_scope_matches_the_original_serde_decoder() {
-    fn original(body: &str) -> Option<Vec<(String, String)>> {
+    fn original(body: &str) -> Option<Vec<(String, String, Option<i64>)>> {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Target {
@@ -10,6 +10,7 @@ fn create_batch_scope_matches_the_original_serde_decoder() {
             side: String,
             #[allow(dead_code)]
             reduce_only: Option<bool>,
+            position_idx: Option<i64>,
         }
         #[derive(serde::Deserialize)]
         struct Batch {
@@ -24,7 +25,7 @@ fn create_batch_scope_matches_the_original_serde_decoder() {
             batch
                 .orders
                 .into_iter()
-                .map(|row| (row.symbol, row.side))
+                .map(|row| (row.symbol, row.side, row.position_idx))
                 .collect(),
         )
     }
@@ -45,6 +46,8 @@ fn create_batch_scope_matches_the_original_serde_decoder() {
         r#"{"request":null}"#.into(),
         r#"{"request":[["BTCUSDT","Sell"]]}"#.into(),
         r#"{"request":[["BTCUSDT","Sell",true,0]]}"#.into(),
+        r#"{"request":[["BTCUSDT","Sell",true,null]]}"#.into(),
+        r#"{"request":[["BTCUSDT","Sell",true,1,2]]}"#.into(),
         format!(r#"{{"request":[{row}],"request":[{row}]}}"#),
         r#"{"request":[{"symbol":"BTCUSDT","symbol":"ETHUSDT","side":"Sell","reduceOnly":true}]}"#.into(),
         r#"{"request":[{"symbol":"BTCUSDT","side":"Sell","reduceOnly":null,"reduceOnly":true}]}"#.into(),
@@ -56,6 +59,15 @@ fn create_batch_scope_matches_the_original_serde_decoder() {
             r#"{{"request":[{{"symbol":"BTCUSDT","side":"Sell","reduceOnly":{value}}}]}}"#
         ));
     }
+    for value in ["0", "1", "2", "null", "1.5", r#""1""#, "true", "-1"] {
+        bodies.push(format!(
+            r#"{{"request":[{{"symbol":"BTCUSDT","side":"Sell","positionIdx":{value}}}]}}"#
+        ));
+    }
+    bodies.push(
+        r#"{"request":[{"symbol":"BTCUSDT","side":"Sell","positionIdx":1,"positionIdx":2}]}"#
+            .into(),
+    );
     for field in ["symbol", "side"] {
         for value in ["null", "1", "true", "[]", "{}"] {
             bodies.push(format!(r#"{{"request":[{row}]}}"#).replace(

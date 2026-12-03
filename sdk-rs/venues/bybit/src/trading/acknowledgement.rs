@@ -202,10 +202,11 @@ fn list(raw: &RawValue) -> Result<&RawValue, Malformed> {
     object(raw)?.required("list")
 }
 
-/// Each create-batch row's symbol and side, through the strict object decoder,
-/// preserving the map and positional sequence forms accepted by the former serde
-/// structs. Any row may resize reduce-only peers: a fill that shrinks the position.
-pub(crate) fn batch_targets(body: &str) -> Option<Vec<(String, String)>> {
+/// Each create-batch row's symbol, side and position index, through the strict
+/// object decoder, preserving the map and positional sequence forms accepted by
+/// the former serde structs. Any row may resize reduce-only peers: a fill that
+/// shrinks the position.
+pub(crate) fn batch_targets(body: &str) -> Option<Vec<(String, String, Option<i64>)>> {
     let raw: &RawValue = serde_json::from_str(body).ok()?;
     let requests = if is_object(raw) {
         object(raw).ok()?.required("request").ok()?
@@ -227,13 +228,25 @@ pub(crate) fn batch_targets(body: &str) -> Option<Vec<(String, String)>> {
             if !fields.raw("reduceOnly").ok()?.is_none_or(optional_bool) {
                 return None;
             }
-            (fields.text("symbol").ok()??, fields.text("side").ok()??)
+            let position_idx = match fields.raw("positionIdx").ok()? {
+                Some(raw) => optional_int(raw)?,
+                None => None,
+            };
+            (
+                fields.text("symbol").ok()??,
+                fields.text("side").ok()??,
+                position_idx,
+            )
         } else {
             let fields = elements(row).ok()?;
-            if fields.len() != 3 || !optional_bool(fields[2]) {
+            if fields.len() != 4 || !optional_bool(fields[2]) {
                 return None;
             }
-            (string(fields[0]).ok()?, string(fields[1]).ok()?)
+            (
+                string(fields[0]).ok()?,
+                string(fields[1]).ok()?,
+                optional_int(fields[3])?,
+            )
         };
         targets.push(target);
     }
@@ -242,6 +255,11 @@ pub(crate) fn batch_targets(body: &str) -> Option<Vec<(String, String)>> {
 
 fn optional_bool(raw: &RawValue) -> bool {
     matches!(raw.get().trim(), "true" | "false" | "null")
+}
+
+/// `Some(None)` for null; `None` when the value is not an integer.
+fn optional_int(raw: &RawValue) -> Option<Option<i64>> {
+    serde_json::from_str::<Option<i64>>(raw.get()).ok()
 }
 
 fn code(raw: &RawValue) -> Result<i64, Malformed> {

@@ -168,8 +168,16 @@ fn create_peer_ids(planned: &Planned, store: &safe_cex_engine::Store) -> Vec<ack
             let rows: Vec<usize> = targets
                 .iter()
                 .enumerate()
-                .filter(|(_, (symbol, side))| {
-                    *symbol == order.symbol && *side == super::side_text(order.side)
+                .filter(|(_, (symbol, side, position_idx))| {
+                    // A hedged row resizes a peer only by closing its leg:
+                    // Sell closes the long (1), Buy the short (2).
+                    let closes = match position_idx {
+                        None | Some(0) => true,
+                        Some(1) => side == "Sell",
+                        Some(2) => side == "Buy",
+                        Some(_) => false,
+                    };
+                    closes && *symbol == order.symbol && *side == super::side_text(order.side)
                 })
                 .map(|(row, _)| row)
                 .collect();
