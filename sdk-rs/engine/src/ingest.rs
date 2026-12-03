@@ -1079,6 +1079,19 @@ pub(crate) mod tests {
         assert!(store.loaded().orders);
     }
 
+    /// Claude on #4068 at c6890edb: a refused snapshot unloads the account, and the
+    /// raw completeness bit the algos read must not outlive the positions table.
+    #[test]
+    fn a_refused_snapshot_clears_positions_completeness() {
+        let mut store = Store::default();
+        store.set_positions(vec![]);
+        store.reconcile_positions(true);
+        assert!(store.loaded().positions_complete);
+        unload_account(&mut store);
+        let loaded = store.loaded();
+        assert!(!loaded.positions && !loaded.positions_complete);
+    }
+
     #[test]
     fn a_failed_account_section_is_not_reported_loaded() {
         let mut source = Store::default();
