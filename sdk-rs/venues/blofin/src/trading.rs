@@ -1659,8 +1659,6 @@ impl Blofin {
             && source.order_id == order.id
             && source.tpsl_id.is_empty()
             && source.algo_id.is_empty()
-            && source.tp <= 0.0
-            && source.sl <= 0.0
             && trigger.is_some()
             && amount.is_none_or(|total| {
                 (num::adjust(total, m.precision.amount)
@@ -1669,12 +1667,16 @@ impl Blofin {
                     < m.precision.amount / 2.0
             })
         {
-            // A plain resting limit's price move: BloFin refuses an out-of-band or
-            // matching post-only edit and keeps the order (live, 2026-12-01). Whether
-            // `newSize` counts fills is undocumented, so a resize keeps the replacement.
+            // A resting limit's price move keeps its attached legs; an out-of-band,
+            // matching post-only or leg-crossing move is refused and changes nothing
+            // (live 2026-12-01/03). `newSize` may not count fills: resizes replace.
             if let Some(price) = trigger {
                 body.new_price = Some(num::format(price));
                 fields.push(("price", price));
+                if source.tp > 0.0 || source.sl > 0.0 {
+                    fields.push(("tpTriggerPrice", source.tp));
+                    fields.push(("slTriggerPrice", source.sl));
+                }
                 rows.push(ProvenRow {
                     id: order.id.clone(),
                     observed: (order.price, order.amount),
