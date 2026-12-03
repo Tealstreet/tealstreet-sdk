@@ -1429,8 +1429,14 @@ impl BitgetFutures {
         id: &str,
     ) -> Option<&'s Order> {
         store.lost_order(id).filter(|order| {
-            !(is_algo(order.kind) && (order.parent_id.is_none() || self.account.uta))
-                || self.account.plans.contains_key(&order.id)
+            if !(is_algo(order.kind) && (order.parent_id.is_none() || self.account.uta)) {
+                return true;
+            }
+            // UTA routes by the entry itself; Classic needs a plan type it can name.
+            self.account
+                .plans
+                .get(&order.id)
+                .is_some_and(|plan| self.account.uta || plan_type(plan).is_some())
         })
     }
 
@@ -4385,11 +4391,7 @@ impl BitgetFutures {
         order: &Order,
         unproven: String,
     ) {
-        cx.store.update_order(&order.id, |current| {
-            if current.status == OrderStatus::Canceling {
-                current.status = order.status;
-            }
-        });
+        restore_status(cx, order);
         self.check_unknown_cancels(cx, std::slice::from_ref(order));
         // The cancel's fact is Accepted (Bitget answered it); the plan's fate is not.
         if let Some(plan) = &job.plan {
@@ -4939,16 +4941,21 @@ fn restore_canceling(cx: &mut Cx<'_, Pending>, call: &Planned) {
         _ => &[],
     };
     for order in orders {
-        // A dropped row's kept copy was never marked; an update would end a size-0 stop's copy.
-        if cx.store.order(&order.id).is_none() {
-            continue;
-        }
-        cx.store.update_order(&order.id, |current| {
-            if current.status == OrderStatus::Canceling {
-                current.status = order.status;
-            }
-        });
+        restore_status(cx, order);
     }
+}
+
+/// Puts a listed row back from Canceling. A dropped row's kept copy was never
+/// marked, and an update would end a size-0 stop's copy, so it is left alone.
+fn restore_status(cx: &mut Cx<'_, Pending>, order: &Order) {
+    if cx.store.order(&order.id).is_none() {
+        return;
+    }
+    cx.store.update_order(&order.id, |current| {
+        if current.status == OrderStatus::Canceling {
+            current.status = order.status;
+        }
+    });
 }
 
 /// A failed protection rollback keeps the original refusal and returns the
