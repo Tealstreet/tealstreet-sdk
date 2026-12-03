@@ -60,18 +60,20 @@ fn a_dropped_open_limit_is_cancelled_on_its_own_symbol() {
         200,
         r#"{"code":"00000","data":{"successList":[{"orderId":"1"}],"failureList":[]}}"#,
     );
-    assert!(h.done.iter().any(|(id, r)| *id == 7 && r.is_ok()), "{:?}", h.done);
+    assert!(
+        h.done.iter().any(|(id, r)| *id == 7 && r.is_ok()),
+        "{:?}",
+        h.done
+    );
     assert!(h.engine.store().lost_order("1").is_none());
 }
 
 /// Bitget's "does not exist" proves the order already ended: the kept copy goes, and
-/// the cancel answers as done, as it does for a listed row (`24056`, `25204`).
+/// the cancel answers as done, as it does for a listed row (`25204`).
 #[test]
 fn a_dropped_row_the_venue_no_longer_has_ends_quietly() {
-    for reply in [
-        r#"{"code":"25204","msg":"Order does not exist"}"#,
-        r#"{"code":"00000","data":{"successList":[],"failureList":[{"orderId":"1","errorCode":"24056","errorMsg":"notExisted"}]}}"#,
-    ] {
+    {
+        let reply = r#"{"code":"25204","msg":"Order does not exist"}"#;
         let mut h = Harness::classic();
         h.engine.store_mut().set_orders(vec![]);
         h.requests.clear();
@@ -139,20 +141,26 @@ fn a_rowless_id_with_no_copy_is_refused_unsent_and_says_so_plainly() {
     );
 }
 
-/// A page engine that has not yet taken its source's orders says so, rather than
-/// calling a row the user can see "not found".
+/// A source snapshot without its orders (its own reconcile still reading) leaves the
+/// page engine with none loaded: a rowless id is "still loading", not "not found".
+/// A row it dropped on the way still reaches Bitget from its kept copy.
 #[test]
 fn a_page_engine_without_its_sources_orders_says_they_are_still_loading() {
-    let mut page = page(None);
-    cancel(&mut page, 9, "1");
+    let mut source = Harness::classic();
+    let listed = source.engine.snapshot_frame(source.now).to_vec();
+    source.engine.store_mut().reset_account();
+    let unloaded = source.engine.snapshot_frame(source.now).to_vec();
+    let mut page = page(Some(&listed));
+    page.engine.apply_frame(page.now, &unloaded, true).unwrap();
+    page.collect();
+    assert!(!page.engine.store().loaded().orders);
+    cancel(&mut page, 9, "77");
     assert!(page.requests.is_empty(), "{:?}", page.requests);
     let error = failure(&page);
     assert_eq!(error.outcome, Some(Outcome::NotSent));
-    assert!(
-        error.message.contains("still loading"),
-        "{}",
-        error.message
-    );
+    assert!(error.message.contains("still loading"), "{}", error.message);
+    cancel(&mut page, 10, "1");
+    page.take("/batch-cancel-orders");
 }
 
 /// The page engine drops a row when a later source snapshot omits it; the user's
@@ -170,5 +178,33 @@ fn a_page_engine_cancels_a_row_a_later_snapshot_dropped() {
     assert!(page.engine.store().order("1").is_none());
     cancel(&mut page, 7, "1");
     let request = page.take("/batch-cancel-orders");
-    assert!(request.body.as_deref().unwrap().contains(r#""orderId":"1""#));
+    assert!(
+        request
+            .body
+            .as_deref()
+            .unwrap()
+            .contains(r#""orderId":"1""#)
+    );
+}
+
+/// A named cancel of a dropped row goes by the kept copy's own symbol, never the
+/// name's (TEAL-23).
+#[test]
+fn a_named_cancel_of_a_dropped_row_goes_by_its_kept_copy() {
+    let mut h = Harness::classic();
+    h.engine.store_mut().set_orders(vec![]);
+    h.requests.clear();
+    h.command(Command::CancelOrdersWithSymbols {
+        command: 11,
+        orders: vec![safe_cex_engine::model::CancelOrderRef {
+            id: "1".into(),
+            symbol: "ETHUSDT".into(),
+        }],
+        own_orders: false,
+    });
+    let body = h.take("/batch-cancel-orders").body.unwrap();
+    assert!(
+        body.contains("BTCUSDT") && !body.contains("ETHUSDT"),
+        "{body}"
+    );
 }

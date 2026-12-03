@@ -1434,32 +1434,32 @@ impl BitgetFutures {
                 job.batch_error = below_lot;
             }
             Command::CancelOrders { ids, .. } => {
+                // A row a snapshot dropped may still rest: its kept copy names its
+                // symbol and plan type (AGT-394, TEALSTREET-NEXT-DZG).
+                let mut lost = Vec::new();
                 let native = ids
                     .iter()
                     .map(|id| {
-                        cx.store
-                            .order(id)
-                            .map(native_id)
-                            .or_else(|| {
-                                self.trading
-                                    .acknowledged
-                                    .contains_key(id)
-                                    .then(|| id.clone())
-                            })
-                            .ok_or_else(|| {
-                                format!(
-                                    "Order {id} not found; cancellation requires a reconciled order"
-                                )
-                            })
+                        if let Some(order) = cx.store.order(id) {
+                            Ok(native_id(order))
+                        } else if self.trading.acknowledged.contains_key(id) {
+                            Ok(id.clone())
+                        } else if let Some(order) = cx.store.lost_order(id) {
+                            lost.push(order.clone());
+                            Ok(native_id(order))
+                        } else {
+                            Err(unreconciled_cancel(cx.store, id))
+                        }
                     })
                     .collect::<Result<HashSet<_>, String>>()?;
-                let orders: Vec<_> = cx
+                let mut orders: Vec<_> = cx
                     .store
                     .orders()
                     .iter()
                     .filter(|o| native.contains(&native_id(o)))
                     .cloned()
                     .collect();
+                orders.extend(lost);
                 job.calls = self.cancel_calls(cx, &orders, true)?.into();
                 for (_, call) in ids
                     .iter()
@@ -1482,13 +1482,19 @@ impl BitgetFutures {
             } => {
                 let orders = orders
                     .iter()
-                    .map(|named| match cx.store.order(&named.id) {
-                        Some(order) => Ok(order.clone()),
-                        None if *own_orders => Ok(named.limit_stand_in()),
-                        None => Err(format!(
-                            "Order {} not found; cancellation requires its row",
-                            named.id
-                        )),
+                    .map(|named| {
+                        match cx
+                            .store
+                            .order(&named.id)
+                            .or_else(|| cx.store.lost_order(&named.id))
+                        {
+                            Some(order) => Ok(order.clone()),
+                            None if *own_orders => Ok(named.limit_stand_in()),
+                            None => Err(format!(
+                                "Order {} not found; cancellation requires its row",
+                                named.id
+                            )),
+                        }
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 job.calls = self.cancel_calls(cx, &orders, true)?.into();
@@ -4597,6 +4603,18 @@ fn floor_lot(v: f64, step: f64) -> f64 {
         clean(((v / step) + 1e-10).floor() * step)
     } else {
         v
+    }
+}
+/// Why a cancel of `id` with no row, acknowledgement or kept copy is refused unsent.
+fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
+    if store.loaded().orders {
+        format!(
+            "Order {id} isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        )
+    } else {
+        format!(
+            "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
+        )
     }
 }
 fn native_id(order: &Order) -> String {
