@@ -2965,6 +2965,37 @@ ceil((measured + 10 KiB) / 1 KiB) KiB for each.
 | okx | 2307717 | 2313216 | 2318336 |
 | combined | 18494919 | 18492416 | 18505728 |
 
+## 2026-12-01 — #3981 raises the Backpack family cap
+
+At #3981 head `dc3206bc`, Rust SDK run 46764178662 fails `wasm family (backpack)`
+(job 143061358574) and `replay measurement (backpack)` (job 143061359212) with
+`venue wasm 2312798 exceeds 2290688 bytes`. The growth is the TEAL-180
+entry-cancel TP/SL cascade: bracket links, the entry and leg read-backs, lenient
+reply rows and their diagnostics. Rule 17 gives ceil((2312798 + 10 KiB) / 1 KiB)
+KiB = 2323456; every other family keeps its cap.
+
+The same run's `replay combined consumers` (job 143061357812) measured 18415614
+bytes against 18369536. That figure includes #3953's OKX growth, which #3953 raises
+itself, so the combined cap is not raised here: it is sized from a CI run after
+#3953 and #3974 land and master is merged, counting only #3981's growth.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| backpack | 2312798 | 2290688 | 2323456 |
+
+## 2026-12-03 — #3981 raises the combined cap
+
+At #3981 head `d21c4a62` (master `15785d7f` merged), Rust SDK run 47024055051
+fails `combined consumers` (job 143973461173) and `replay combined consumers`
+(job 143973461203) with `combined wasm 18530573 exceeds 18505728 bytes`. #3953
+and #3974 have landed, so the growth is #3981's TEAL-180 Backpack cascade alone.
+Rule 17 gives ceil((18530573 + 10 KiB) / 1 KiB) KiB = 18541568; every family
+keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18530573 | 18505728 | 18541568 |
+
 ## 2026-12-03 — #3962 raises the Binance family cap
 
 At #3962 head `0e968d43`, Rust SDK run 47023385496 fails `wasm family (binance)`
