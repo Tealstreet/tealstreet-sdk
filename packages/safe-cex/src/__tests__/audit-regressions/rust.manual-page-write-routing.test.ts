@@ -171,6 +171,42 @@ describe('manual page writes never fall back to the hosted RPC', () => {
     vi.restoreAllMocks();
   });
 
+  it.each(['direct', 'worker-helper'])(
+    'retains the cancel observer across page readiness through %s',
+    async (entry) => {
+      vi.useFakeTimers();
+      const fake = fakeEngine();
+      const module = lastModule!;
+      let release = () => {};
+      const startup = new Promise<WasmEngineModule>((resolve) => {
+        release = () => resolve(module);
+      });
+      setWasmEngineLoader(() => startup);
+      const mirror = mirrorWith(fake);
+      exchange = mirror.exchange;
+      const onIdentity = vi.fn();
+      const pending =
+        entry === 'direct'
+          ? exchange.cancelOrders([], onIdentity)
+          : exchange.callMethodInWorker('cancelOrders', [], onIdentity);
+      await flush();
+      expect(onIdentity).not.toHaveBeenCalled();
+      release();
+      await flush();
+      await expect(exchange.frameFedReady).resolves.toBe(true);
+      // This fixture has no source orders frame, so cancel keeps its existing bounded wait.
+      await vi.advanceTimersByTimeAsync(10_000);
+      await pending;
+      const command = fake.commands.find(({ op }) => op === 'cancelOrders');
+      expect(command).toBeDefined();
+      expect(onIdentity).toHaveBeenCalledExactlyOnceWith({
+        instanceId: exchange.engineInstanceId,
+        commandId: command!.command,
+      });
+      expect(mirror.calls).toEqual([]);
+    },
+  );
+
   it.each(['direct', 'worker-helper'])('waits for page readiness for leverage through %s', async (entry) => {
     const fake = fakeEngine();
     const module = lastModule;

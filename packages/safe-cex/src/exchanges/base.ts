@@ -6,6 +6,7 @@ import type { JoinProofResponse } from '../joinProof.types';
 import type { PositionRecord } from '../journal/position.types';
 import type { FrameStore } from '../store/frameStore';
 import type { WorkerFrameRejection } from '../store/workerFrameRecoveryScopes';
+import type { CommandTelemetryObserver } from '../telemetry';
 import type { EnhancedAxiosError } from '../utils/axiosErrorEnhancer';
 import type { HttpFailureRecord } from '../utils/httpFailureContext';
 import type {
@@ -533,7 +534,7 @@ export interface Exchange {
   mintClientOrderId: (opts: PlaceOrderOpts) => string | undefined;
   findOrderByClientOrderId: (symbol: string, clientOrderId: string) => Promise<ClientOrderLookup>;
   updateOrder: (opts: UpdateOrderOpts) => Promise<string[]>;
-  cancelOrders: (orders: Order[]) => Promise<void>;
+  cancelOrders: (orders: Order[], onCommandIdentity?: CommandTelemetryObserver) => Promise<void>;
   cancelSymbolOrders: (symbol: string) => Promise<void>;
   cancelAllOrders: () => Promise<void>;
   scheduleCancel: (time?: number | null) => Promise<void>;
@@ -1256,7 +1257,7 @@ export class BaseExchange implements Exchange {
     return [] as string[];
   };
 
-  cancelOrders = async (_orders: Order[]) => {
+  cancelOrders = async (_orders: Order[], _onCommandIdentity?: CommandTelemetryObserver) => {
     await Promise.reject(new Error('Not implemented'));
   };
 

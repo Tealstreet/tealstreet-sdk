@@ -1,5 +1,8 @@
 import { diagnosticText, redactDiagnosticData } from './utils/diagnosticRedaction';
 
+export type CommandTelemetryIdentity = Readonly<{ instanceId: string; commandId: number }>;
+export type CommandTelemetryObserver = (identity: CommandTelemetryIdentity) => void;
+
 /**
  * Where safe-cex reports errors and product events. Nothing is sent unless the host
  * registers a sink with `setTelemetrySink`; the SDK never ships telemetry itself.

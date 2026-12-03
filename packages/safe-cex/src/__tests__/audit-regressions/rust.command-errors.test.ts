@@ -150,6 +150,7 @@ it.each(['same-order', 'another-order'])(
   async (ordinaryId) => {
     const r = await fixture();
     const captureException = vi.fn();
+    const cleanupIdentity = vi.fn();
     setTelemetrySink({ captureException });
     r.onCommand(() => []);
     const target = {
@@ -161,12 +162,17 @@ it.each(['same-order', 'another-order'])(
       reduceOnly: false,
       lastUpdate: 0,
     };
-    const cleanup = r.exchange.cancelOrders([target]).catch((error: unknown) => error);
+    const cleanup = r.exchange.cancelOrders([target], cleanupIdentity).catch((error: unknown) => error);
     const ordinary = r.exchange.cancelOrders([{ ...target, id: ordinaryId }]).catch((error: unknown) => error);
     const commands = r.commands.filter(({ op }) => op === 'cancelOrders');
     expect(commands).toHaveLength(2);
     const [cleanupCommand, ordinaryCommand] = commands;
     expect(cleanupCommand.command).not.toBe(ordinaryCommand.command);
+    expect(cleanupIdentity).toHaveBeenCalledExactlyOnceWith({
+      instanceId: r.exchange.engineInstanceId,
+      commandId: cleanupCommand.command,
+    });
+    expect(captureException).not.toHaveBeenCalled();
     const detail: VenueErrorDetail = { message: 'order already gone', kind: 'rejected', outcome: 'notSent' };
 
     r.deliver([{ op: 'done', command: ordinaryCommand.command, error: detail.message, detail }]);
@@ -176,6 +182,7 @@ it.each(['same-order', 'another-order'])(
       instanceId: r.exchange.engineInstanceId,
       commandId: ordinaryCommand.command,
     });
+    expect(captureException.mock.calls[0][1].engine).not.toEqual(cleanupIdentity.mock.calls[0][0]);
     expect(ordinaryError).toMatchObject({ commandId: ordinaryCommand.command, outcome: 'notSent' });
 
     r.deliver([{ op: 'done', command: cleanupCommand.command, error: detail.message, detail }]);
@@ -185,9 +192,30 @@ it.each(['same-order', 'another-order'])(
       instanceId: r.exchange.engineInstanceId,
       commandId: cleanupCommand.command,
     });
+    expect(captureException.mock.calls[1][1].engine).toEqual(cleanupIdentity.mock.calls[0][0]);
     expect(cleanupError).toMatchObject({ commandId: cleanupCommand.command, outcome: 'notSent' });
   },
 );
+
+it('publishes a cancel identity before synchronous refusal and ignores observer failures', async () => {
+  const r = await fixture();
+  const observed: unknown[] = [];
+  const onIdentity = vi.fn((identity) => {
+    observed.push(identity);
+    throw new Error('observer failed');
+  });
+  const captureException = vi.fn();
+  setTelemetrySink({ captureException });
+  r.onCommand(({ command }) => {
+    return [{ op: 'done', command, error: 'venue refused' }];
+  });
+  const error = await r.exchange.cancelOrders([], onIdentity).catch((error: unknown) => error);
+  expect(error).toMatchObject({ message: 'venue refused', commandId: 1 });
+  expect(captureException).toHaveBeenCalledTimes(1);
+  expect(onIdentity.mock.invocationCallOrder[0]).toBeLessThan(captureException.mock.invocationCallOrder[0]);
+  expect(Object.isFrozen(observed[0])).toBe(true);
+  expect(observed).toContainEqual(captureException.mock.calls[0][1].engine);
+});
 
 it('retains applied cancel batch counts and the unknown index without created order IDs', async () => {
   const r = await fixture();

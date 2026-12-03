@@ -15,6 +15,7 @@ import type {
 } from '@tealstreet/safe-cex-wasm/host';
 import type { ExchangeErrorKind } from '../../commandOutcome';
 import type { JoinProofResponse } from '../../joinProof.types';
+import type { CommandTelemetryObserver } from '../../telemetry';
 import type {
   AccountGreeks,
   Candle,
@@ -2247,7 +2248,9 @@ export class RustEngineExchange extends BaseExchange {
     }
     const workerCall =
       this.isWorkerMirror && FRAME_FED_WRITES.has(method) ? this.sourceWorkerCall : this.callMethodInWorker;
-    const call = () => (workerCall as (m: string, ...a: unknown[]) => Promise<unknown>)(method, ...args);
+    // The optional identity observer is local to the page engine, never a worker RPC argument.
+    const workerArgs = method === 'cancelOrders' ? args.slice(0, 1) : args;
+    const call = () => (workerCall as (m: string, ...a: unknown[]) => Promise<unknown>)(method, ...workerArgs);
     return timing ? runWithWriteTiming(timing, call) : call();
   };
 
@@ -3225,7 +3228,14 @@ export class RustEngineExchange extends BaseExchange {
       timing,
       timeoutMs,
       assertCurrent,
-    }: { report?: boolean; timing?: WriteTiming; timeoutMs?: number; assertCurrent?: () => void } = {},
+      onCommandId,
+    }: {
+      report?: boolean;
+      timing?: WriteTiming;
+      timeoutMs?: number;
+      assertCurrent?: () => void;
+      onCommandId?: (commandId: number) => void;
+    } = {},
   ): Promise<T> => {
     // Unreported: the account has nothing to read, which is not an error the user caused.
     if (this.options.publicDataOnly === true && PRIVATE_HISTORY_OPS.has(command.op))
@@ -3249,6 +3259,7 @@ export class RustEngineExchange extends BaseExchange {
         ...(assertCurrent ? { assertCurrent } : {}),
         ...(timing ? { onStage: timing.mark } : {}),
         ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+        ...(onCommandId ? { onCommandId } : {}),
       };
       // A call admitted before readiness must still belong to this engine at handoff.
       if (!this.algoOwnerCurrent(this.twapOwnerBinding)) {
@@ -3292,9 +3303,10 @@ export class RustEngineExchange extends BaseExchange {
     claimed: ReturnType<typeof claimWriteTiming>,
     command: { op: string; [field: string]: unknown },
     assertCurrent?: () => void,
+    onCommandId?: (commandId: number) => void,
   ): Promise<T> => {
     try {
-      const result = await this.command<T>(command, { timing: claimed.timing, assertCurrent });
+      const result = await this.command<T>(command, { timing: claimed.timing, assertCurrent, onCommandId });
       if (claimed.owned) emitWriteTiming(this, claimed.timing, 'ok');
       return result;
     } catch (error) {
@@ -3405,17 +3417,25 @@ export class RustEngineExchange extends BaseExchange {
     return Array.isArray(result) ? result : withReplacementClientOrderId(result.orderIds, result.clientOrderId);
   };
 
-  cancelOrders = async (orders: Order[]) => {
+  cancelOrders = async (orders: Order[], onCommandIdentity?: CommandTelemetryObserver) => {
     const timing = claimWriteTiming('cancelOrders');
+    const onCommandId = onCommandIdentity
+      ? (commandId: number) => onCommandIdentity(Object.freeze({ instanceId: this.engineInstanceId, commandId }))
+      : undefined;
     const descriptors = orders.map(({ id, symbol, type }) => ({ id, symbol, type }));
     if (this.capabilityRecord?.cancelWithSymbols) {
-      await this.writeCommand(timing, { op: 'cancelOrdersWithSymbols', orders: descriptors });
+      await this.writeCommand(timing, { op: 'cancelOrdersWithSymbols', orders: descriptors }, undefined, onCommandId);
     } else
-      await this.writeCommand(timing, {
-        op: 'cancelOrders',
-        ids: orders.map((order) => order.id),
-        orders: descriptors,
-      });
+      await this.writeCommand(
+        timing,
+        {
+          op: 'cancelOrders',
+          ids: orders.map((order) => order.id),
+          orders: descriptors,
+        },
+        undefined,
+        onCommandId,
+      );
   };
 
   cancelSymbolOrders = async (symbol: string) => {

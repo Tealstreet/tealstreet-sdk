@@ -125,6 +125,16 @@ describe('Every non-frame-fed beta venue keeps a manual writer', () => {
     expect(new Set(sourceVenues).size).toBe(sourceVenues.length);
   });
 
+  it.each(entries)('keeps cancel telemetry observers out of source RPCs through %s', async (entry) => {
+    const { exchange, senders } = mirror(sourceVenues[0], { signingMode: 'local' }, 'worker');
+    const onIdentity = vi.fn();
+    await (entry === 'direct'
+      ? exchange.cancelOrders(cancellations, onIdentity)
+      : exchange.callMethodInWorker('cancelOrders', cancellations, onIdentity));
+    expect(senders.worker).toHaveBeenCalledExactlyOnceWith({ method: 'cancelOrders', args: [cancellations] });
+    expect(onIdentity).not.toHaveBeenCalled();
+  });
+
   for (const venue of sourceVenues) {
     for (const mode of modes) {
       for (const entry of entries) {

@@ -1952,9 +1952,16 @@ minted once per exchange instance and exposed as `exchange.engineInstanceId`.
 When the refusing error has a valid host `commandId`, `context.engine.commandId`
 identifies that exact command on that engine. Consumers must match both fields
 to correlate concurrent cancels, including cancels of the same order; an instance
-or order match alone is insufficient. Read the live mark on that exact exchange
-at capture time. These fields are correlation context, not account identity or
-Sentry grouping tags. The existing redacted copy and worker reports are unchanged.
+or order match alone is insufficient. `exchange.cancelOrders(orders, onIdentity)`
+optionally calls `onIdentity({ instanceId, commandId })` before processing native replies,
+so a cleanup caller can install its exact-command mark before the sink runs.
+The callback survives page-readiness waits, receives a frozen identity and cannot
+change the outcome by throwing. It is local to the page engine and is not sent
+through a worker/source RPC; source-routed or pre-allocation refusals provide no
+callback and must not be inferred to be cleanup. Read the live mark on that exact
+exchange at capture time. These fields are correlation context, not account
+identity or Sentry grouping tags. The existing redacted copy and worker reports
+are unchanged.
 
 **A transient read is still reported, tagged `transient_read_op: <op>`**, and logged
 at warning level. Only the caller can say it was a read: `RustEngineExchange.command`

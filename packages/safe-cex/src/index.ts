@@ -260,7 +260,7 @@ export const createPublicExchange = async (
 };
 
 export { setTelemetrySink } from './telemetry';
-export type { TelemetryContext, TelemetrySink } from './telemetry';
+export type { CommandTelemetryIdentity, CommandTelemetryObserver, TelemetryContext, TelemetrySink } from './telemetry';
 
 /**
  * Account-based exchange creation

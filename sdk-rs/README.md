@@ -25,6 +25,13 @@ hedged side's leverage and the selected margin-mode boundary.
 
 ### Host ownership observation and teardown
 
+`CommandOptions.onCommandId` observes a command's allocated numeric ID after
+native admission, before processing actions/replies, including synchronous refusals.
+Observer exceptions are ignored; the callback does not receive or modify command
+data. Refusals before ID allocation and failed native invocations do not call it.
+The SDK pairs this ID with its opaque instance ID for page-local cancel telemetry;
+it does not alter native order identity or outcomes.
+
 `EngineHost.algosRunning` is a nonterminal ownership observation: a retired or
 unavailable owner returns false without failing the engine, freeing resources,
 settling commands or emitting `onDead`. Normal account teardown can therefore
