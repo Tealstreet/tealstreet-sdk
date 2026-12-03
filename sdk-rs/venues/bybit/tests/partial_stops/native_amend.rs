@@ -112,6 +112,32 @@ fn native_partial_stop_unsupported_refusal_uses_the_existing_protected_fallback(
 }
 
 #[test]
+fn malformed_native_partial_refusals_never_authorize_cancellation() {
+    for (result, ext) in [
+        (r#"{"orderId":"other","orderLinkId":3}"#, "{}"),
+        (r#"{"orderId":"partial","orderLinkId":3}"#, "{}"),
+        (r#"{"orderId":"partial","orderId":"partial"}"#, "{}"),
+        ("{}", r#"{"list":[],"list":[]}"#),
+        ("{}", r#"{"list":3}"#),
+        ("{}", r#"{"orderId":"other","orderLinkId":3}"#),
+        ("{}", r#"{"unknown":null}"#),
+        (r#"{"unknown":null}"#, "{}"),
+    ] {
+        let (mut h, profile) = native_drag();
+        let request = h.take("/v5/order/amend");
+        let reply = format!(
+            r#"{{"retCode":110060,"retMsg":"unsupported","result":{result},"retExtInfo":{ext}}}"#
+        );
+        h.reply(request.id, 200, &reply);
+        h.advance(1_000.);
+        assert!(h.unknown.contains(&91), "{reply}: {:?}", h.done);
+        assert!(!h.has_request(profile.cancel_path()), "{reply}");
+        assert!(!h.has_request("/v5/position/trading-stop"), "{reply}");
+        assert_eq!(h.engine.store().order("partial").unwrap().price, 90.);
+    }
+}
+
+#[test]
 fn native_partial_stop_unknown_transport_never_replays_or_falls_back() {
     let (mut h, profile) = native_drag();
     let request = h.take("/v5/order/amend");

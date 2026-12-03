@@ -2525,7 +2525,14 @@ impl BybitLinear {
                 | Call::PartialStop { .. }
                 | Call::RestorePartialStop { .. }
         ) && probe.verdict().kind() == Some(ErrorKind::RateLimited);
-        let weaken = protective_rate_limit
+        // Lossy ID extraction cannot authorize a destructive fallback: validate
+        // both nested objects, including duplicates and unknown fields, first.
+        let malformed_native_refusal = matches!(planned.call, Call::NativePartialStop { .. })
+            && own_target
+                .as_deref()
+                .is_none_or(|target| ack::clean_amend_refusal(result, ext, target).is_err());
+        let weaken = malformed_native_refusal
+            || protective_rate_limit
             || (probe.verdict() == Verdict::RateLimitRefused
                 && ack::clean_rate_limit_refusal(result, ext).is_err())
             || match probe.verdict() {
