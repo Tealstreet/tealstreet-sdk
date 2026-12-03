@@ -4,11 +4,12 @@
 //! `/admin/live-activity/position` (TEAL-267), which asks this box's
 //! Access-checked `/proof/live-activity/position` for the user's owner boxes.
 //!
-//! The answer is `open`, `flat` or `unavailable`. `unavailable` is never
-//! `flat`: no account here, an account that is not DELEGATED, one still
-//! loading, a symbol the account does not list, or a position the card cannot
-//! show (two hedged legs of equal size) all answer `unavailable`, because the
-//! card must never tell someone holding a position that they hold none.
+//! The answer is `open` or `unavailable`, never `flat`: a loaded store does not
+//! prove every venue row was kept (TEAL-294), and the card must never tell
+//! someone holding a position that they hold none. No account here, an account
+//! that is not DELEGATED, one still loading, a symbol the account does not
+//! list, no open leg, or a position the card cannot show (two hedged legs of
+//! equal size) all answer `unavailable`.
 
 use safe_cex_engine::Store;
 use safe_cex_engine::model::{Position, PositionSide};
@@ -22,7 +23,6 @@ pub enum LivePosition {
         entry_price: Option<f64>,
         unrealized_pnl: Option<f64>,
     },
-    Flat,
     Unavailable,
 }
 
@@ -47,7 +47,6 @@ impl LivePosition {
                 }
                 json!({ "status": "open", "position": position })
             }
-            LivePosition::Flat => json!({ "status": "flat" }),
             LivePosition::Unavailable => json!({ "status": "unavailable" }),
         }
     }
@@ -70,7 +69,7 @@ pub fn read(store: &Store, symbol: &str) -> LivePosition {
 
 /// One card's worth of position for `symbol`: hedged legs are netted, an
 /// entry price is shown only when one leg is open, and two equal legs (net
-/// zero, still exposed) are `Unavailable` rather than `Flat`.
+/// zero, still exposed) and no open leg at all are `Unavailable`.
 pub fn summarise(positions: &[Position], symbol: &str) -> LivePosition {
     let rows: Vec<&Position> = positions.iter().filter(|p| p.symbol == symbol).collect();
     // Zero contracts alone do not prove flat: a row with notional left is exposure.
@@ -82,7 +81,7 @@ pub fn summarise(positions: &[Position], symbol: &str) -> LivePosition {
     }
     let legs: Vec<&Position> = rows.into_iter().filter(|p| p.contracts != 0.0).collect();
     if legs.is_empty() {
-        return LivePosition::Flat;
+        return LivePosition::Unavailable;
     }
     let signed = |p: &Position| match p.side {
         PositionSide::Long => p.contracts.abs(),
@@ -105,15 +104,20 @@ pub fn summarise(positions: &[Position], symbol: &str) -> LivePosition {
     }
 }
 
-/// The position `account` holds on `symbol`, when `label` still names it.
+/// The position `account` holds on `symbol`, when `label` still names it. Run in the
+/// account's engine turn, so the label is resolved at the same moment as the store
+/// read: a label that moved away and back while the read queued cannot answer.
 pub(crate) fn read_resolved(
-    _registry: &crate::accounts::Registry,
-    _account: &std::sync::Arc<crate::accounts::Account>,
-    _label: (&str, &str, &str),
+    registry: &crate::accounts::Registry,
+    account: &std::sync::Arc<crate::accounts::Account>,
+    (user, venue, label): (&str, &str, &str),
     store: &Store,
     symbol: &str,
 ) -> LivePosition {
-    read(store, symbol)
+    match registry.delegated_by_label(user, venue, label) {
+        Some(named) if std::sync::Arc::ptr_eq(&named, account) => read(store, symbol),
+        _ => LivePosition::Unavailable,
+    }
 }
 
 #[cfg(test)]

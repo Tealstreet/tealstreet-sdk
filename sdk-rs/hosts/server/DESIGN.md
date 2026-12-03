@@ -368,8 +368,8 @@ No job is stopped, parked, canceled or replayed by this route.
 `POST /proof/live-activity/position {userId,exchange,accountName,symbol}` serves
 the router's Live Activity read (NX TEAL-267) behind the same fail-closed Access
 verifier and request limits as every `/proof/*` route. It answers
-`{status:"open",position:{side,size,entryPrice?,unrealizedPnl?}}`,
-`{status:"flat"}` or `{status:"unavailable"}`, `Cache-Control: no-store`, and
+`{status:"open",position:{side,size,entryPrice?,unrealizedPnl?}}`
+or `{status:"unavailable"}`, never `flat`, with `Cache-Control: no-store`, and
 logs nothing about the user or position.
 
 **It is a pure read.** It never admits a client, holds or parks an account,
@@ -377,17 +377,18 @@ touches the DELEGATED 48 h retention clock, or starts, revives or restores
 anything: it finds an existing account with `Registry::delegated_by_label` and
 reads its store through the engine handle, with a one-second deadline.
 
-**`flat` is answered only for a DELEGATED account this box holds**, under that
-exact user, venue and label, whose markets and positions have loaded, when no
-non-zero leg exists for the symbol. Anything else is `unavailable`: no such
-account, or a label naming two accounts of any signing mode (resolved before
-the DELEGATED check, so a COSIGNED twin never yields its DELEGATED namesake's
-position). It is also `unavailable` for an unloaded store, an unknown symbol,
-equal hedged legs, a closed engine or the deadline. A row that cannot prove
-flat answers `unavailable` too: non-finite contracts, or zero contracts with
-notional left. So does an account whose label or mode changed during the read. The router asks every possible
-owner and shows flat only when all of them say flat, so a box that said flat for
-an account it does not hold would clear an open card. Account names are counted
+**`open` is answered only for a DELEGATED account this box holds**, under that
+exact user, venue and label, whose markets and positions have loaded, when a
+non-zero net leg exists for the symbol. The label is resolved again in the
+account's engine turn, at the same moment as the store read, so a label that
+moved to another account while the read queued, and back, never answers for it.
+A label naming two accounts of any signing mode is ambiguous, so a COSIGNED twin
+never yields its DELEGATED namesake's position. Everything else is
+`unavailable`, including no open leg: `loaded.positions` does not prove every
+venue row was kept (a rejected or dropped row leaves it set, TEAL-294), so the
+route never infers `flat`, and a card with no position shows price only. A row
+that cannot prove its size (non-finite contracts, or zero contracts with
+notional left) is `unavailable` too. Account names are counted
 in characters (at most 128), as the router and news-gateway count them.
 
 Both timestamps are Unix wall-clock milliseconds, captured once with
