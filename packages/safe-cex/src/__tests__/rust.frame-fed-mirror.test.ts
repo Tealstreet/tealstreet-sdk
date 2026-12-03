@@ -1028,6 +1028,18 @@ describe('frame-fed main-thread mirror', () => {
     }
   });
 
+  // A nuke cancels symbol by symbol through cancelSymbolOrders; it must not wait per symbol.
+  it('never holds a symbol cancel for the page engine orders', async () => {
+    const fake = fakeEngine();
+    fake.ordersLoaded = false;
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    void exchange.cancelSymbolOrders('BTCUSDT').catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fake.commands.filter(({ op }) => op.startsWith('cancelSymbolOrders'))).toHaveLength(1);
+  });
+
   it("measures its data source's clock from the frames it ingests", async () => {
     vi.spyOn(Date, 'now').mockReturnValue(1_800_000_000_000);
     vi.spyOn(performance, 'now').mockReturnValue(0);
