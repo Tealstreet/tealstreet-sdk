@@ -8587,3 +8587,14 @@ fn a_resting_frame_without_a_cleared_leg_removes_it() {
     );
     assert!(h.engine.store().order("o1__stop_loss").is_none());
 }
+
+#[test]
+fn a_resting_frame_omitting_a_leg_field_keeps_the_leg() {
+    let stop = r#","stopLoss":"90","slTriggerBy":"MarkPrice""#;
+    let mut h = ready_with_o1(Variant::Linear, stop);
+    h.message(
+        "/v5/private",
+        &format!(r#"{{"topic":"order","data":[{}]}}"#, resting_o1("100", "")),
+    );
+    assert!(h.engine.store().order("o1__stop_loss").is_some());
+}
