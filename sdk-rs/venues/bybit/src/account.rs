@@ -250,6 +250,21 @@ fn keep_larger_fill(store: &Store, mapped: &mut Mapped) {
     }
 }
 
+/// The larger fills of rows a read mapped but cannot apply: a cumulative fill the
+/// venue sent is never dropped with the rest of the read (Codex on #4026).
+pub(crate) fn advance_mapped_fills(cx: &mut Cx<'_, Pending>, rows: &[Mapped]) {
+    for mapped in rows {
+        let parent = &mapped.orders[0];
+        if valid_order(parent)
+            && cx.store.order(&parent.id).is_some_and(|stored| {
+                stored.status == OrderStatus::Open && parent.filled > stored.filled
+            })
+        {
+            advance_fill(cx, parent);
+        }
+    }
+}
+
 /// Whether a row's orders differ in price or size from the stored ones, or the
 /// stored order holds a leg the row lacks: membership is compared both ways.
 pub(crate) fn conflicts(store: &Store, orders: &[Order]) -> bool {
@@ -477,7 +492,7 @@ pub(crate) enum ReadOrder {
 const MAX_VENUE_TIME_AHEAD_MS: f64 = 300_000.0;
 
 /// One order's writes: the sequence of the last, the sequence of the last
-/// untimed one, and the newest venue time any carried since that untimed one.
+/// untimed one, and the newest venue time any of them carried.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct OrderWrites {
     last: u64,
@@ -493,12 +508,9 @@ impl AccountState {
         writes.last = seq;
         match updated {
             Some(at) => writes.newest = writes.newest.max(Some(at)),
-            // An untimed write stands unordered, so no earlier time fences what
-            // follows it: the next timed row can land (Codex on #4026).
-            None => {
-                writes.untimed = seq;
-                writes.newest = None;
-            }
+            // An untimed write keeps the known bound: an older frame still cannot
+            // undo a proof, and a census at that time settles the tie.
+            None => writes.untimed = seq,
         }
     }
 
@@ -583,7 +595,7 @@ fn finite(value: f64) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-fn valid_order(order: &Order) -> bool {
+pub(crate) fn valid_order(order: &Order) -> bool {
     [order.price, order.amount, order.filled, order.remaining]
         .into_iter()
         .all(|v| v.is_finite() && v >= 0.0)
@@ -1817,6 +1829,7 @@ impl BybitLinear {
             .snapshot_guard
             .admit(!moved, HYRO_OVERTAKEN_READS)
         {
+            advance_mapped_fills(cx, snapshot.orders.as_deref().unwrap_or_default());
             if self.account.ready {
                 // Hyro streams no wallet, so order/position frames cannot make it stale.
                 self.account.wallet = snapshot.wallet;
@@ -1874,11 +1887,16 @@ impl BybitLinear {
             // stand, with its fill. At that write's own time the snapshot settles the
             // tie only if it went out after the order's last write; an overtaken one
             // the guard admitted keeps the newer write (Codex on #4026).
-            let kept = match self.stale_order_row(cx.store, &mapped) {
-                Some(Stale::Older) => true,
-                Some(Stale::Tie) => self.account.written_since(&id, snapshot.write_mark),
-                None => false,
-            };
+            // A row not newer by venue time than a write since the snapshot went out
+            // (tied, older, untimed or skewed) keeps that write: the guard admits an
+            // overtaken third read (Codex on #4026).
+            let newer = mapped.updated.is_some_and(|at| {
+                self.account
+                    .newest_write(&id)
+                    .is_none_or(|newest| at > newest)
+            });
+            let kept = self.stale_order_row(cx.store, &mapped) == Some(Stale::Older)
+                || (!newer && self.account.written_since(&id, snapshot.write_mark));
             if kept {
                 orders.extend(Self::kept_rows(cx.store, &mapped));
                 continue;
@@ -1887,6 +1905,22 @@ impl BybitLinear {
             keep_larger_fill(cx.store, &mut mapped);
             orders.extend(mapped.orders);
         }
+        // An order written after the snapshot went out (placed, or proven) may be
+        // missing from an overtaken snapshot the guard admitted: its rows stand.
+        let unseen: Vec<Order> = cx
+            .store
+            .orders()
+            .iter()
+            .filter(|order| {
+                let parent = parent_order_id(&order.id);
+                !orders
+                    .iter()
+                    .any(|shown: &Order| parent_order_id(&shown.id) == parent)
+                    && self.account.written_since(parent, snapshot.write_mark)
+            })
+            .cloned()
+            .collect();
+        orders.extend(unseen);
         let active: HashSet<_> = orders
             .iter()
             .filter(|order| order.status == OrderStatus::Open)
@@ -2827,15 +2861,13 @@ impl BybitLinear {
             // A timed resting frame is the order's whole state, as a census row is:
             // a stored leg it no longer carries is gone (Claude on #4026).
             if mapped.updated.is_some() {
-                let gone: Vec<String> = cx
-                    .store
-                    .orders()
-                    .iter()
-                    .filter(|order| {
-                        order.parent_id.as_deref() == Some(parent.as_str())
-                            && !mapped.orders.iter().any(|shown| shown.id == order.id)
+                let gone: Vec<String> = ["__stop_loss", "__take_profit"]
+                    .into_iter()
+                    .map(|suffix| format!("{parent}{suffix}"))
+                    .filter(|id| {
+                        cx.store.order(id).is_some()
+                            && !mapped.orders.iter().any(|shown| shown.id == *id)
                     })
-                    .map(|order| order.id.clone())
                     .collect();
                 if !gone.is_empty() {
                     let ids: Vec<&str> = gone.iter().map(String::as_str).collect();
@@ -3588,6 +3620,7 @@ impl BybitLinear {
             return;
         }
         if join.revision != self.account.revision {
+            advance_mapped_fills(cx, &join.rows);
             self.fetch_orders(cx);
             return;
         }
@@ -3677,6 +3710,16 @@ impl BybitLinear {
                 merged.push((*order).clone());
             }
         }
+        // A frame that landed while the census was out stands, but one older by venue
+        // time than the census row leaves the order behind it: read again.
+        let overtaken_by_census = census_times.iter().any(|((id, _), updated)| {
+            fresh.contains_key(id.as_str())
+                && updated.is_some_and(|at| {
+                    self.account
+                        .newest_write(id)
+                        .is_none_or(|newest| at > newest)
+                })
+        });
         census_times.retain(|((id, _), _)| !fresh.contains_key(id.as_str()));
         for order in cx.store.orders().iter().filter(|o| {
             self.owns_symbol(&o.symbol)
@@ -3773,6 +3816,9 @@ impl BybitLinear {
             {
                 advance_fill(cx, &Order { filled, ..stored });
             }
+        }
+        if overtaken_by_census {
+            self.refresh_order_source(cx);
         }
         self.orders_loaded.insert(self.category);
         if self

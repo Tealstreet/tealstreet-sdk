@@ -230,11 +230,12 @@ fn a_failed_or_empty_read_back_leaves_the_row_untouched() {
         assert_eq!(h.engine.store().order("o1"), Some(&before), "{body}");
         // The command answered at the ack; a failed read makes no second claim.
         assert!(h.result(7).unwrap().is_ok(), "{body}");
+        assert_eq!(h.done.iter().filter(|(c, _)| *c == 7).count(), 1, "{body}");
     }
 }
 
 #[test]
-fn a_read_back_of_an_ended_order_moves_nothing() {
+fn a_read_back_of_an_ended_order_moves_nothing_but_its_fill() {
     let mut h = ready(Variant::Linear);
     h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
     close_private(&mut h);
@@ -245,7 +246,8 @@ fn a_read_back_of_an_ended_order_moves_nothing() {
         "o1",
         &listed("101", "1", "1", 2_000, "").replace("\"New\"", "\"Filled\""),
     );
-    assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.0, 1.0));
+    // It moves no price or size, but the fill the venue sent is kept (Codex on #4026).
+    assert_eq!(shape(&h, "o1"), (100.0, 1.0, 1.0, 0.0));
 }
 
 #[test]
@@ -1167,6 +1169,148 @@ fn an_overtaken_hyro_snapshot_at_the_proofs_time_keeps_the_newer_write() {
             "settleCoin=USDT",
             200,
             &page(&listed("100", "1", "0", 2_000, "")),
+        );
+        h.respond("/v5/position/list", 200, EMPTY);
+        h.respond("/v5/account/wallet-balance", 200, WALLET);
+        assert_eq!(shape(&h, "o1").0, 101.0);
+        if !h.has_request("settleCoin=USDT") {
+            break;
+        }
+    }
+}
+
+#[test]
+fn an_older_frame_after_an_untimed_one_cannot_undo_a_proof() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    h.message(
+        "/v5/private",
+        &row("101", "1", "0", 0, "").replace(r#","updatedTime":"0""#, ""),
+    );
+    h.message("/v5/private", &row("100", "1", "0", 1_500, ""));
+    assert_eq!(shape(&h, "o1").0, 101.0);
+}
+
+#[test]
+fn a_census_a_frame_overtook_with_an_older_venue_time_reads_again() {
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, ""));
+    h.requests.clear();
+    h.now += 1.0;
+    reconnect(&mut h);
+    // A frame at 1500 lands while the census is out; the census reads 2000.
+    h.now += 1.0;
+    h.message("/v5/private", &row("101", "1", "0", 1_500, ""));
+    settle_startup_reads(&mut h, &listed("102", "1", "0", 2_000, ""));
+    assert!(h.has_request("settleCoin=USDT&limit=50"), "{:?}", h.paths());
+    answer_order_reads(&mut h, &listed("102", "1", "0", 2_000, ""));
+    assert_eq!(shape(&h, "o1").0, 102.0);
+}
+
+#[test]
+fn a_read_back_with_a_negative_remainder_confirms_nothing() {
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, ""));
+    h.requests.clear();
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    read_back(
+        &mut h,
+        "o1",
+        &listed("101", "1", "0", 2_000, "").replace(r#""leavesQty":"1""#, r#""leavesQty":"-1""#),
+    );
+    assert_eq!(shape(&h, "o1").0, 100.0);
+    assert!(h.has_request("/v5/order/realtime?category=linear&settleCoin=USDT"));
+}
+
+#[test]
+fn a_timed_read_adds_a_leg_the_store_lacks_to_its_resting_parent() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    read_back(
+        &mut h,
+        "o1",
+        &listed(
+            "101",
+            "1",
+            "0",
+            2_000,
+            r#","stopLoss":"90","slTriggerBy":"MarkPrice""#,
+        ),
+    );
+    assert_eq!(shape(&h, "o1").0, 101.0);
+    assert_eq!(h.engine.store().order("o1__stop_loss").unwrap().price, 90.0);
+}
+
+#[test]
+fn an_overtaken_hyro_snapshot_keeps_an_order_written_after_it_went_out() {
+    let mut h = ready(Variant::Hyrotrader);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    h.advance(5_000.0);
+    let placed = row("200", "1", "0", 2_000, "").replace(r#""orderId":"o1""#, r#""orderId":"o2""#);
+    for _ in 0..3 {
+        assert!(h.has_request("settleCoin=USDT"), "{:?}", h.paths());
+        // An order placed while the snapshot is out, which its orders read missed.
+        h.message("/v5/private", &placed);
+        h.respond(
+            "settleCoin=USDT",
+            200,
+            &page(&listed("100", "1", "0", 1_000, "")),
+        );
+        h.respond("/v5/position/list", 200, EMPTY);
+        h.respond("/v5/account/wallet-balance", 200, WALLET);
+        assert!(h.engine.store().order("o2").is_some());
+        if !h.has_request("settleCoin=USDT") {
+            break;
+        }
+    }
+}
+
+#[test]
+fn an_unconfirming_read_back_still_takes_its_fill() {
+    let mut h = ready(Variant::Linear);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    read_back(&mut h, "o1", &listed("100", "1", "0.4", 2_000, ""));
+    assert_eq!(shape(&h, "o1"), (100.0, 1.0, 0.4, 0.6));
+}
+
+#[test]
+fn a_census_refused_for_a_moved_revision_still_takes_its_fills() {
+    let mut h = ready_keep(Variant::Linear);
+    settle_startup_reads(&mut h, &listed("100", "1", "0", 1_000, ""));
+    h.requests.clear();
+    h.now += 1.0;
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    reconnect(&mut h);
+    // The proof lands while the census is out, moving the revision.
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    answer_order_reads(&mut h, &listed("100", "1", "0.4", 1_500, ""));
+    assert_eq!(shape(&h, "o1"), (101.0, 1.0, 0.4, 0.6));
+}
+
+#[test]
+fn an_overtaken_hyro_snapshot_with_an_untimed_row_keeps_the_newer_write() {
+    let mut h = ready(Variant::Hyrotrader);
+    h.message("/v5/private", &row("100", "1", "0", 1_000, ""));
+    let request = amend(&mut h, "o1", Some(101.0), None);
+    ack(&mut h, &request, "o1");
+    h.advance(5_000.0);
+    read_back(&mut h, "o1", &listed("101", "1", "0", 2_000, ""));
+    for _ in 0..3 {
+        assert!(h.has_request("settleCoin=USDT"), "{:?}", h.paths());
+        h.message("/v5/private", &row("101", "1", "0", 2_000, ""));
+        h.respond(
+            "settleCoin=USDT",
+            200,
+            &page(&listed("100", "1", "0", 0, "").replace(r#","updatedTime":"0""#, "")),
         );
         h.respond("/v5/position/list", 200, EMPTY);
         h.respond("/v5/account/wallet-balance", 200, WALLET);

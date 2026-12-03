@@ -2,7 +2,10 @@
 //! once a read of the order by id shows the edit, on every variant. Rules and
 //! their reasons: the README's "Amend read-back".
 use super::{STOP_LOSS_SUFFIX, TAKE_PROFIT_SUFFIX, spot_order_filter};
-use crate::account::{Mapped, ReadOrder, Request, advance_fill, conflicts, map_order};
+use crate::account::{
+    Mapped, ReadOrder, Request, advance_fill, advance_mapped_fills, conflicts, map_order,
+    valid_order,
+};
 use crate::sign::Query;
 use crate::wire::{Listed, OrderRow};
 use crate::{BybitLinear, Pending, Rest, Then};
@@ -165,9 +168,15 @@ impl BybitLinear {
                     .find(|row| row.order_id.as_ref() == read.order_id)
                     .and_then(|row| map_order(row, cx.store, cx.now, hyro))
             });
-        let Some(mapped) = mapped.filter(|mapped| read.confirmed_by(mapped)) else {
+        // A row the frame and census paths would refuse confirms nothing either.
+        let Some(mapped) = mapped.filter(|mapped| mapped.orders.iter().all(valid_order)) else {
             return self.refresh_order_source(cx);
         };
+        // Unconfirming, it moves nothing but its fill, which never runs backwards.
+        if !read.confirmed_by(&mapped) {
+            advance_mapped_fills(cx, std::slice::from_ref(&mapped));
+            return self.refresh_order_source(cx);
+        }
         match self
             .account
             .read_order(&read.order_id, read.mark, mapped.updated)
@@ -236,6 +245,21 @@ impl BybitLinear {
                     && (ordered || observed.is_some_and(|observed| reads(order, observed)))
             });
             if already {
+                continue;
+            }
+            // A timed read showing a leg the store lacks adds it to a resting parent.
+            if stored.is_none()
+                && ordered
+                && shown.is_some_and(|order| order.parent_id.is_some())
+                && cx
+                    .store
+                    .order(&read.order_id)
+                    .is_some_and(|parent| parent.status == OrderStatus::Open)
+            {
+                cx.store.upsert_order(Order {
+                    last_update: now,
+                    ..shown.expect("checked above").clone()
+                });
                 continue;
             }
             // Untimed and changed since the send, no longer resting, or a row the

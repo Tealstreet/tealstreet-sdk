@@ -111,21 +111,27 @@ changed since the send, for example through an earlier in-flight edit's proof.
 Only an untimed read also needs the row to read the (price, amount) it read when
 the amend was sent; otherwise it re-reads the orders.
 
-These cases move nothing and re-read the orders:
+A failed or refused read moves nothing and re-reads the orders. An unconfirming
+read does the same but still advances a larger cumulative fill it shows.
+These confirming reads cannot move the requested price, size or legs, but still
+advance a larger cumulative fill, and re-read the orders:
 
-- a failed, refused or unconfirming read;
 - a read an untimed write since the send leaves unordered;
 - a read at a write's own time that shows something else.
 
-A read older than a recorded write moves nothing and needs no re-read, since the
-newer write already stands: a timed resting frame carries the order's whole state,
-so it also removes a stored leg it no longer shows, as a census row does. A confirming read keeps the larger of its own fill
-and the stored one, even when the row already showed it, and records its time.
+A confirming read older than a recorded write advances a larger fill and needs no
+re-read, since the newer write already stands. A confirming read keeps the larger
+of its own fill and the stored one, even when the row already showed it, and
+records its time. A timed read also adds a leg it shows that the store lacks to
+the resting parent. A read whose row the frame and census paths would refuse (a
+negative or non-finite number) confirms nothing.
 The proof also bumps the order revision, so a Hyro snapshot read before it is
 read again.
 
 Clearing an attached leg (`stopLoss`/`takeProfit` amended to `0`) is an amend too.
-The leg goes only once the read shows it gone, not on the ack.
+The ack never removes the leg. It goes once the read-back shows it gone, or once
+a newer timed resting frame no longer carries it: such a frame is the order's
+whole state, as a census row is.
 
 Every frame, census row, Hyro snapshot row and proof records the newest
 `updatedTime` the order has taken. A time more than five minutes ahead of the
@@ -139,9 +145,15 @@ is treated the same, and also re-reads the orders. A census or snapshot row at
 that time applies instead: the read was issued after the write, so it is the
 later state at that millisecond and settles the tie without another read. A
 write landing after the read went out is kept: by the census's fresh-row merge,
+which reads again when the census row is newer by venue time than that write,
 and by a Hyro snapshot comparing the order's write sequence against the one it
-went out at, since the snapshot guard admits an overtaken third read. Terminal frames always apply. An untimed frame applies and
-clears the recorded time, since nothing orders it. A census or snapshot prunes
+went out at, since the snapshot guard admits an overtaken third read. Such a
+snapshot also keeps an order written since it went out that it does not list, or
+lists untimed or no newer than that write. A census or snapshot refused whole (its
+revision moved, or the guard turned it away) still advances the larger fills of
+the rows it mapped.
+Terminal frames always apply. An untimed frame applies but keeps the recorded
+time, so an older frame still cannot undo a proof. A census or snapshot prunes
 the records of orders it removed.
 
 Demo, HyroTrader and Brazil used to publish the amend from the ack
