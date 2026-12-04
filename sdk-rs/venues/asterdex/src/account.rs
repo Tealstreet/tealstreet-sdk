@@ -723,10 +723,11 @@ impl AsterDex {
         }
     }
     /// An order this client marked cancelled that Aster later reports live: stream
-    /// frames and snapshots reach it again, and it shows open until they do.
-    pub(crate) fn revive_order(&mut self, cx: &mut Cx<'_, Pending>, id: &str) {
+    /// frames and snapshots reach it again, and it shows open until they do. Returns
+    /// whether this client had marked it cancelled.
+    pub(crate) fn revive_order(&mut self, cx: &mut Cx<'_, Pending>, id: &str) -> bool {
         if self.account.canceled_ids.remove(id).is_none() {
-            return;
+            return false;
         }
         self.account.order_revision += 1;
         self.account.terminal.remove(id);
@@ -740,6 +741,7 @@ impl AsterDex {
             order.last_update = cx.now;
             cx.store.upsert_order(order);
         }
+        true
     }
     pub(crate) fn on_account_item(
         &mut self,

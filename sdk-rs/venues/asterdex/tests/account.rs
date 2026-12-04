@@ -2695,13 +2695,19 @@ fn an_unproven_cascade_leg_cancel_keeps_the_leg_live_for_stream_and_snapshots() 
     let (_, result) = h.done.iter().find(|(id, _)| *id == 40).unwrap();
     let message = result.as_ref().unwrap_err();
     assert!(message.contains("may still be open"), "{message}");
-    let status = |h: &H| h.engine.store().order("101").map(|o| o.status);
-    assert_eq!(status(&h), Some(OrderStatus::Open));
+    let row = |h: &H| h.engine.store().order("101").map(|o| (o.status, o.price));
+    assert_eq!(row(&h), Some((OrderStatus::Open, 90.0)));
     h.ws(leg(12, "95"));
-    assert_eq!(status(&h), Some(OrderStatus::Open));
+    assert_eq!(row(&h), Some((OrderStatus::Open, 95.0)));
+    // The startup snapshot predates the stream frames; the fresh one follows it.
+    let mut later = live.clone();
+    later["stopPrice"] = json!("85");
+    later["time"] = json!(13);
     h.fire_after(10_000.0);
-    h.reply("/openOrders", &format!("[{live}]"));
-    assert_eq!(status(&h), Some(OrderStatus::Open));
+    h.reply("/openOrders", &format!("[{later}]"));
+    h.fire_after(1_000.0);
+    h.reply("/openOrders", &format!("[{later}]"));
+    assert_eq!(row(&h), Some((OrderStatus::Open, 85.0)));
 }
 
 #[test]

@@ -787,6 +787,112 @@ fn an_edited_leg_keeps_its_link() {
 }
 
 #[test]
+fn a_put_back_leg_keeps_its_link() {
+    use safe_cex_engine::write_plan::ElementResult;
+    let mut h = Harness::new();
+    h.load(r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","pricePrecision":1,"quantityPrecision":3,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"0.001","minQty":"0.001","maxQty":"2"}]}]}"#);
+    let i = h
+        .requests
+        .iter()
+        .position(|r| r.url.contains("/openOrders"))
+        .unwrap();
+    let read = h.requests.remove(i);
+    h.reply(read, &format!(r#"[{{"orderId":100,"symbol":"BTCUSDT","type":"LIMIT","side":"BUY","price":"9000","origQty":"1","executedQty":"0","reduceOnly":false,"closePosition":false,"status":"NEW","timeInForce":"GTC","clientOrderId":"{}"}},{{"orderId":101,"symbol":"BTCUSDT","type":"STOP_MARKET","side":"SELL","price":"0","stopPrice":"9300","origQty":"1","executedQty":"0","reduceOnly":true,"closePosition":false,"workingType":"CONTRACT_PRICE","priceProtect":false,"status":"NEW","timeInForce":"GTC","clientOrderId":"{}"}}]"#, entry_id('s'), leg_client('s')));
+    h.engine.store_mut().set_tickers(vec![Ticker {
+        symbol: "BTCUSDT".into(),
+        last: 10000.0,
+        mark: 10000.0,
+        ..Ticker::default()
+    }]);
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: "101".into(),
+        price: Some(9200.04),
+        amount: None,
+    });
+    let cancel = h.take(Method::Delete);
+    h.reply(cancel, &leg_row("101", 's', "CANCELED"));
+    let place = h.take(Method::Post);
+    h.reply(
+        place,
+        r#"{"code":-2021,"msg":"Order would immediately trigger."}"#,
+    );
+    let restore = h.take(Method::Post);
+    assert_eq!(query(&restore, "newClientOrderId"), Some(leg_client('s')));
+    h.reply(restore, r#"{"orderId":104}"#);
+    assert!(h.result(1).is_err());
+    // The put-back is cancelled with its entry before the store sees it, and its
+    // cancel and the cascade's read both prove nothing.
+    assert!(h.engine.store().order("104").is_none());
+    h.cancel(&["100", "104"]);
+    let cancel = h.take_cancel("100");
+    h.reply(
+        cancel,
+        &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    let own = h.take_cancel("104");
+    h.reply(own, "{}");
+    let read = h.expect_read();
+    assert_eq!(query(&read, "origClientOrderId"), Some(leg_client('s')));
+    h.reply_status(read, 400, ORDER_GONE);
+    h.no_order_calls();
+    let (_, error) = h.failures.last().expect("the command fails visibly");
+    assert!(
+        error.message.contains("may still be open"),
+        "{}",
+        error.message
+    );
+    let rows = error.elements.as_ref().expect("each cancel's result");
+    assert!(
+        matches!(rows[1].result, ElementResult::Unknown { .. }),
+        "{:?}",
+        rows[1].result
+    );
+}
+
+#[test]
+fn a_leg_known_only_from_its_acknowledgement_stays_cancellable_while_it_may_be_open() {
+    let mut h = Harness::new();
+    let mut opts = limit();
+    opts["takeProfit"] = json!(9500.09);
+    h.place(opts);
+    let placed = h.take(Method::Post);
+    let client = query(&placed, "newClientOrderId").unwrap();
+    let leg = format!("{}t", &client[..28]);
+    h.reply(placed, r#"{"orderId":100}"#);
+    let tp = h.take(Method::Post);
+    h.reply(tp, r#"{"orderId":102}"#);
+    assert!(h.engine.store().order("102").is_none());
+    h.cancel(&["100", "102"]);
+    let cancel = h.take_cancel("100");
+    h.reply(
+        cancel,
+        &row("100", &client, "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    // The caller's own cancel answers without a row; the cascade then reads the leg
+    // live, and its own cancel of it proves nothing.
+    let own = h.take_cancel("102");
+    h.reply(own, "{}");
+    let read = h.expect_read();
+    h.reply(
+        read,
+        &row("102", &leg, "TAKE_PROFIT_MARKET", "SELL", "NEW", "0"),
+    );
+    let again = h.take_cancel("102");
+    h.reply_status(again, 502, "Bad Gateway");
+    h.no_order_calls();
+    let message = h.failure(2);
+    assert!(message.contains("may still be open"), "{message}");
+    // A retry by its ID alone still reaches Aster.
+    h.command(Command::CancelOrders {
+        command: 3,
+        ids: vec!["102".into()],
+    });
+    let retry = h.take_cancel("102");
+    assert_eq!(query(&retry, "symbol").as_deref(), Some("BTCUSDT"));
+}
+
+#[test]
 fn a_v3_cascade_reads_and_cancels_on_the_v3_routes() {
     let mut h = Harness::options(v3_options());
     h.engine.store_mut().set_orders(vec![

@@ -1896,8 +1896,20 @@ impl AsterDex {
             }
         }
         job.queue_cascade(follow);
+        // A reopened order the store hasn't seen keeps the route its cancel removed.
+        let symbol = match link {
+            cascade::Link::Leg(index, _) => {
+                job.cascade.as_ref().map(|c| c.symbol(index).to_owned())
+            }
+            cascade::Link::Entry(_) => None,
+        };
         for id in &reopened {
-            self.revive_order(cx, id);
+            if self.revive_order(cx, id)
+                && let Some(symbol) = &symbol
+                && cx.store.order(id).is_none()
+            {
+                self.trading.acknowledged.insert(id.clone(), symbol.clone());
+            }
         }
         let Some(job) = self.trading.jobs.get_mut(&command) else {
             return;
@@ -2140,7 +2152,9 @@ impl AsterDex {
             call: Call::Place {
                 symbol: order.symbol.clone(),
                 position_side,
-                link: None,
+                link: (native.query.value("newClientOrderId"))
+                    .filter(|client| cascade::is_leg_link(Some(client)))
+                    .map(str::to_owned),
             },
             role: None,
         });
