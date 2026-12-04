@@ -140,8 +140,9 @@ pub struct Okx {
     /// Exact missing public topics stay retired across socket reconnections
     /// while the catalogue keeps their instrument: interest key to the `instId`.
     refused_public_topics: HashMap<String, String>,
-    /// Held instruments the last complete catalogue omitted: kept in the store
-    /// for their position or order, but never streamed until OKX lists them.
+    /// Held instruments the last complete catalogue omitted, kept in the store
+    /// for their position or order. They stream as before; their relisting
+    /// releases what OKX refused meanwhile.
     unlisted_instruments: HashSet<String>,
     /// When a retired topic last asked for a catalogue refresh.
     retired_refresh_at: Option<f64>,
@@ -1711,10 +1712,14 @@ impl Venue for Okx {
                             .push(market.id.clone());
                     }
                 }
-                // Only OKX's own listing decides what streams and what stays retired;
-                // a row kept for a holding is no proof OKX still lists it.
-                let unlisted_before = self.unlisted_instruments.clone();
+                // A held instrument OKX omits keeps streaming; only what OKX refuses
+                // retires. Its relisting, or its leaving the store, releases those.
                 let refused_before = self.refused_public_topics.len();
+                let relisted: HashSet<String> = self
+                    .unlisted_instruments
+                    .intersection(&rows_listed)
+                    .cloned()
+                    .collect();
                 if let Some(listed) = listed {
                     self.unlisted_instruments = cx
                         .store
@@ -1723,22 +1728,22 @@ impl Venue for Okx {
                         .filter(|market| !listed.contains(&market.id))
                         .map(|market| market.id.clone())
                         .collect();
-                    // An unlisted instrument takes its retired topics with it, so a
-                    // relisting subscribes afresh; a still-listed one stays retired.
-                    let products = &self.products;
-                    let underlyings: HashSet<&str> = listed
-                        .iter()
-                        .filter_map(|id| products.get(id))
-                        .map(|product| product.underlying.as_str())
-                        .collect();
-                    self.refused_public_topics
-                        .retain(|_, id| listed.contains(id) || underlyings.contains(id.as_str()));
                 } else {
                     self.unlisted_instruments
-                        .retain(|id| !rows_listed.contains(id));
+                        .retain(|id| !relisted.contains(id));
                 }
-                let streams_changed = self.unlisted_instruments != unlisted_before
-                    || self.refused_public_topics.len() != refused_before;
+                let relisted_underlyings: HashSet<&str> = relisted
+                    .iter()
+                    .filter_map(|id| self.products.get(id))
+                    .map(|product| product.underlying.as_str())
+                    .collect();
+                let underlying_products = &self.underlying_products;
+                self.refused_public_topics.retain(|_, id| {
+                    let kept =
+                        cx.store.market_by_id(id).is_some() || underlying_products.contains_key(id);
+                    kept && !relisted.contains(id) && !relisted_underlyings.contains(id.as_str())
+                });
+                let streams_changed = self.refused_public_topics.len() != refused_before;
                 let authenticated = match self.finish_eea_config(cx) {
                     Some(Ok(())) => true,
                     Some(Err(())) => break 'settle,

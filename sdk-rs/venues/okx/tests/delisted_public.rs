@@ -91,7 +91,7 @@ fn reconnect_at(e: &mut Engine<Okx>, socket: SocketId, now: f64) -> (SocketId, V
             Action::WsConnect { socket, url, .. } if url.ends_with("/public") => Some(*socket),
             _ => None,
         })
-        .expect("replacement public socket");
+        .unwrap_or_else(|| panic!("no replacement public socket at {now}: {out:?}"));
     e.handle(now + 5_990.0, Event::WsOpened { socket });
     (socket, prepared(e, now + 5_990.0))
 }
@@ -216,12 +216,12 @@ fn an_unlisted_instrument_the_account_holds_stays_in_the_catalogue() {
     reply(&mut e, &request, &envelope(MARKET), 5.0);
     prepared(&mut e, 5.0);
     assert!(e.store().market_by_id(RVN).is_some());
-    // Kept for the order, but OKX no longer lists it: nothing of it streams.
+    // Kept for the order: only its refused channel stays retired.
     let replay = reconnect(&mut e, public);
-    for channel in ["tickers", "mark-price", "open-interest", "funding-rate"] {
-        assert!(!has_topic(&replay, "subscribe", channel, RVN), "{channel}");
+    assert!(!has_topic(&replay, "subscribe", "open-interest", RVN));
+    for channel in ["tickers", "mark-price", "funding-rate"] {
+        assert!(has_topic(&replay, "subscribe", channel, RVN), "{channel}");
     }
-    assert!(has_topic(&replay, "subscribe", "tickers", "BTC-USDT-SWAP"));
 }
 
 /// An open order on RVN keeps its market row through a delisting.
@@ -396,51 +396,116 @@ fn a_refusal_inside_the_refresh_window_refreshes_when_it_ends() {
     assert!(markets_refresh(&prepared(&mut e, at)));
 }
 
-/// Codex #4089: a held instrument OKX stops listing keeps its store row, yet
-/// its absence still releases its retired topics, so its relisting streams again.
+/// Codex #4089: a catalogue omitting a held instrument is no refusal of its
+/// streams; nothing OKX did not refuse is unsubscribed or left out of replay.
+#[test]
+fn a_held_instrument_a_catalogue_omits_keeps_its_unrefused_streams() {
+    for omitted in [false, true] {
+        let (mut e, public, _) = subscribed();
+        hold_rvn(&mut e);
+        e.handle(
+            4.0,
+            Event::Command(safe_cex_engine::Command::SubscribeOrderBook {
+                symbol: e.store().market_by_id(RVN).unwrap().symbol.clone(),
+            }),
+        );
+        let opened = prepared(&mut e, 4.0);
+        let opened = release_paced(&mut e, 4.0, opened);
+        assert!(has_topic(&opened, "subscribe", "books", RVN), "{opened:?}");
+        // Only BTC is refused; the still-listed control keeps RVN in the catalogue.
+        let listed = format!("{MARKET},{}", MARKET.replace("BTC", "RVN"));
+        let markets = if omitted { MARKET } else { listed.as_str() };
+        let out = refuse_and_refresh(
+            &mut e,
+            public,
+            "open-interest",
+            "BTC-USDT-SWAP",
+            markets,
+            4.0,
+        );
+        assert!(e.store().market_by_id(RVN).is_some(), "{omitted}");
+        for channel in [
+            "tickers",
+            "mark-price",
+            "open-interest",
+            "funding-rate",
+            "books",
+        ] {
+            assert!(
+                !has_topic(&out, "unsubscribe", channel, RVN),
+                "{omitted} {channel}"
+            );
+        }
+        let replay = reconnect(&mut e, public);
+        for channel in [
+            "tickers",
+            "mark-price",
+            "open-interest",
+            "funding-rate",
+            "books",
+        ] {
+            assert!(
+                has_topic(&replay, "subscribe", channel, RVN),
+                "{omitted} {channel}"
+            );
+        }
+    }
+}
+
+/// Codex #4089: a held instrument OKX stops listing keeps a refused topic
+/// retired, never retried per refresh, until OKX lists it again.
 #[test]
 fn a_held_instrument_relisted_after_its_absence_streams_its_refused_topic() {
     let listed = format!("{MARKET},{}", MARKET.replace("BTC", "RVN"));
-    // The control's absence refresh comes from an unrelated refusal; both recover.
+    // The control's refreshes come from unrelated refusals; RVN streams throughout.
     for refused in [false, true] {
         let (mut e, public, _) = subscribed();
         hold_rvn(&mut e);
         let first = if refused { RVN } else { "BTC-USDT-SWAP" };
-        let absence = refuse_and_refresh(&mut e, public, "tickers", first, MARKET, 4.0);
+        refuse_and_refresh(&mut e, public, "tickers", first, MARKET, 4.0);
         assert!(e.store().market_by_id(RVN).is_some(), "{refused}");
-        assert!(
-            !has_topic(&absence, "subscribe", "tickers", RVN),
-            "{refused}"
-        );
         let (public, replay) = reconnect_at(&mut e, public, 60_000.0);
-        assert!(
-            !has_topic(&replay, "subscribe", "tickers", RVN),
-            "{refused}"
+        assert_eq!(has_topic(&replay, "subscribe", "tickers", RVN), !refused);
+
+        // Another refresh still omitting RVN neither retries nor reports it.
+        let again = refuse_and_refresh(
+            &mut e,
+            public,
+            "mark-price",
+            "BTC-USDT-SWAP",
+            MARKET,
+            70_000.0,
         );
+        assert!(!has_topic(&again, "subscribe", "tickers", RVN), "{refused}");
+        assert!(
+            rejections(&again).iter().all(|(_, m)| !m.contains(RVN)),
+            "{refused}: {again:?}"
+        );
+
         e.store_mut().set_orders(Vec::new());
+        let (public, _) = reconnect_at(&mut e, public, 130_000.0);
         let relisting = refuse_and_refresh(
             &mut e,
             public,
             "funding-rate",
             "BTC-USDT-SWAP",
             &listed,
-            70_000.0,
+            140_000.0,
         );
-        assert!(
-            has_topic(&relisting, "subscribe", "tickers", RVN),
-            "{refused}: {relisting:?}"
-        );
-        let (_, replay) = reconnect_at(&mut e, public, 80_000.0);
+        if refused {
+            assert!(
+                has_topic(&relisting, "subscribe", "tickers", RVN),
+                "{relisting:?}"
+            );
+        }
+        let (_, replay) = reconnect_at(&mut e, public, 150_000.0);
         assert!(
             has_topic(&replay, "subscribe", "tickers", RVN),
             "{refused}: {replay:?}"
         );
-        // BTC stays listed, so its refused channel stays retired.
-        assert!(!has_topic(
-            &replay,
-            "subscribe",
-            "funding-rate",
-            "BTC-USDT-SWAP"
-        ));
+        // BTC stayed listed, so its refused channels stay retired.
+        for channel in ["funding-rate", "mark-price"] {
+            assert!(!has_topic(&replay, "subscribe", channel, "BTC-USDT-SWAP"));
+        }
     }
 }
