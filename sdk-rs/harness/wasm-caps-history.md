@@ -3554,7 +3554,8 @@ Positions completeness census (TEAL-294). At #4068 head `dfe0ec22`, Rust SDK run
 their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
 The raise is the commit that adds this entry.
 
-Growth against master `82f5cbac` (this PR's base; master run 47349860182): bitget +7285 B (master 3095650 B), bitrue +1636 B (master 2140769 B), combined +48545 B (master 18767474 B), kucoin +3047 B (master 2107652 B).
+Run 47352768376 measured #4068 merged into master `90443ddf` (the CI merge ref; same sizes and caps as `82f5cbac`).
+Growth against master `90443ddf` (master run 47352744421): bitget +7285 B (master 3095650 B), bitrue +1636 B (master 2140769 B), combined +48545 B (master 18767474 B), kucoin +3047 B (master 2107652 B). Combined cap before is this PR's earlier raise (master 18769920); family caps before are master's.
 Cause: #4068's clean-census position completeness in shared position code and the bitget, bitrue and kucoin venues.
 
 | module | measured B | cap before | cap after |
