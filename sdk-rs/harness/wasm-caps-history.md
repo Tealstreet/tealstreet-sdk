@@ -3179,3 +3179,13 @@ other family fits. Rule 17 gives ceil((2470720 + 10 KiB) / 1 KiB) KiB = 2481152.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | asterdex | 2470720 | 2469888 | 2481152 |
+
+## 2026-12-04 — #3882 raises caps at 3d3db067
+
+order-minimum follow-ups (#3882) At #3882 head `3d3db067`, Rust SDK run 47260883655 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18704163 (job 144800271378) | 18703360 | 18714624 |
+| bitget | 3070909 (job 144800272211) | 3068928 | 3081216 |
