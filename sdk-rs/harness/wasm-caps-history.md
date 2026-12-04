@@ -3219,6 +3219,100 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 | combined | 18720252 (job 144864258546) | 18719744 | 18731008 |
 | lighter | 2519299 (job 144864259192) | 2518016 | 2530304 |
 
+## 2026-12-03 — #3809 raises the Hyperliquid family cap
+
+At #3809 head `b2f20691`, Rust SDK run 47042754561 fails `wasm family (hyperliquid)`
+(job 144035656687) with `web hyperliquid: venue wasm 2550706 exceeds 2540544 bytes`.
+The growth is TEAL-238's batched placement: row-attributed planned executions in the
+engine and the Hyperliquid batch path. Rule 17 gives ceil((2550706 + 10 KiB) / 1 KiB)
+KiB = 2561024; every other family keeps its cap. The combined cap is sized separately
+once its job measures this head.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| hyperliquid | 2550706 | 2540544 | 2561024 |
+
+## 2026-12-03 — #3809 raises the BloFin, KuCoin and combined caps
+
+At #3809 head `37dee8cd` (master `dc565d7b` merged), Rust SDK run 47046119886 fails
+`wasm family (blofin)` (job 144047087864, `web blofin: venue wasm 2291383 exceeds
+2290688 bytes`), `wasm family (kucoin)` (job 144047087804, `web kucoin: venue wasm
+2076593 exceeds 2074624 bytes`) and `combined consumers` (job 144047087268, `combined
+wasm 18567557 exceeds 18541568 bytes`). The growth is TEAL-238's shared engine
+authority (row-attributed planned executions) plus the Hyperliquid batch path; the
+two families had the least reserve. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB)
+KiB for each; every other family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| blofin | 2291383 | 2290688 | 2301952 |
+| kucoin | 2076593 | 2074624 | 2086912 |
+| combined | 18567557 | 18541568 | 18578432 |
+
+## 2026-12-04 — #3809 raises five family caps and combined at f07d9a82
+
+TEAL-238 batches queued Hyperliquid placement commands through shared engine row-execution code, so
+several venue modules grow. At #3809 head `f07d9a82` (master `a2bf5190` merged in), Rust SDK run 47252522440
+measures the families below over their caps and `replay combined consumers` at 18655358; the other 22
+families pass. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18655358 (job 144772257221) | 18637824 | 18666496 |
+| backpack | 2332548 (job 144772257944) | 2329600 | 2342912 |
+| bingx | 2450832 (job 144772257973) | 2446336 | 2461696 |
+| bitunix | 2213146 (job 144772257865) | 2210816 | 2224128 |
+| bybit | 2824258 (job 144772257811) | 2818048 | 2835456 |
+| kucoinspot | 2792522 (job 144772257962) | 2792448 | 2803712 |
+
+## 2026-12-04 — #3809 raises caps at c7b58dcc
+
+After merging master `73a091de` (#4071 raised every family), TEAL-238's Hyperliquid batching growth stacks on top. At #3809 head `c7b58dcc`, Rust SDK run 47255732366 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18722532 (job 144783345538) | 18703360 | 18733056 |
+| bitget | 3075109 (job 144783346404) | 3068928 | 3086336 |
+| hyperliquid | 2578347 (job 144783346462) | 2567168 | 2588672 |
+
+## 2026-12-04 — #3809 raises caps at abbafffc
+
+AGT-145 (#3809) At #3809 head `abbafffc`, Rust SDK run 47280389332 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18738601 (job 144864967538) | 18733056 | 18749440 |
+| lighter | 2520712 (job 144864968340) | 2518016 | 2531328 |
+
+## 2026-12-04 — #3809 raises caps at 4015e3e2
+
+AGT-145 (#3809) At #3809 head `4015e3e2`, Rust SDK run 47287290055 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| backpack | 2356837 (job 144887830758) | 2355200 | 2367488 |
+| bitunix | 2237685 (job 144887830791) | 2236416 | 2248704 |
+| bybit | 2863455 (job 144887830784) | 2862080 | 2874368 |
+
+## 2026-12-04 — #3809 raises caps at 97716d78
+
+Hyperliquid burst batching. At #3809 head `97716d78`, Rust SDK run 47290438188 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+Raised in commit `71e24316`.
+
+Growth against master `07fe166d` (#3809's base; master run 47290141569 measures blofin 2325298 B and
+kucoinspot 2821334 B): blofin +6036 B, kucoinspot +10799 B. Cause: #3809's cross-command batching code
+in `sdk-rs/engine` (shared row execution), which every venue family links. Master already sat under the
+10 KiB reserve for both (5326 B and 10026 B left), so the growth crossed the byte ceiling.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| blofin | 2331334 (job 144898295293) | 2330624 | 2341888 |
+| kucoinspot | 2832133 (job 144898295271) | 2831360 | 2842624 |
+
 ## 2026-12-01 — #3870 OKX, KuCoin, BloFin, WEEX and Bitunix Unknown telemetry raises the combined cap
 
 #3870 wires the engine-sealed Unknown telemetry hook into OKX, KuCoin, BloFin, WEEX
