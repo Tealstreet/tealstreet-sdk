@@ -3489,7 +3489,8 @@ GRVT entry-cancel cascade (TEAL-183). At #3989 head `cfcc05b5`, Rust SDK run 473
 their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
 The raise is the commit that adds this entry.
 
-Growth against master `82f5cbac` (this PR's base; master run 47349860182): combined +61410 B (master 18767474 B).
+Run 47353295937 measured #3989 merged into master `90443ddf` (the CI merge ref; same sizes and caps as `82f5cbac`).
+Growth against master `90443ddf` (master run 47352744421): combined +61410 B (master 18767474 B). Cap before is this PR's earlier raise; master's cap is 18769920.
 Cause: #3989's GRVT entry-cancel cascade in `sdk-rs/venues/grvt`.
 
 | module | measured B | cap before | cap after |
