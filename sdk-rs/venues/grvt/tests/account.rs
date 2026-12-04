@@ -1939,3 +1939,18 @@ fn missing_position_feed_revokes_completeness() {
         }
     }
 }
+
+#[test]
+fn completeness_review_zero_size_census_requires_native_notional() {
+    for value in ["", r#","n":"0""#] {
+        let mut h = Harness::new(true);
+        h.authenticate();
+        h.open();
+        h.reply(
+            "positions",
+            &format!(r#"{{"r":[{{"i":"BTC_USDT_Perp","s":"0"{value}}}]}}"#),
+            "",
+        );
+        assert_eq!(h.engine.store().positions_complete(), !value.is_empty());
+    }
+}

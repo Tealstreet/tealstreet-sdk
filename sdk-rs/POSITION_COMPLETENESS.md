@@ -27,8 +27,10 @@ nothing about price/PnL freshness or whether a read was issued after a write;
 
 STATUS loaded bit 5 carries the proof through native snapshots, frame-fed
 engines, WASM and FrameStore. Old sources without that bit are incomplete.
-FrameStore also requires successfully decoded account sections, so STATUS by
-itself cannot establish proof. Risk projections clear when proof is revoked,
+FrameStore and frame-fed engines also require successfully decoded positions,
+so STATUS alone cannot establish proof. Malformed frames or rejected catalogues
+revoke proof and require a new decoded position table before STATUS can restore it.
+Risk projections clear when proof is revoked,
 including on a STATUS-only update. Fresh position reads cannot answer an empty
 unqualified success from incomplete state; explicit `skipped` answers still
 name the unrepresented exposure. Native/browser close-all and all-symbol
@@ -133,3 +135,12 @@ missing data, Paradex missing JSON and truncated binary template 22, Phemex
 rejected first rows fencing both older slices, and TxFlow malformed state.
 BloFin/Crypto.com/Bitget numeric failures were observed before the strict mapping
 fixes, alongside the original red-first Bybit/MEXC and later Bitunix regressions.
+
+The follow-up rejection audit also covers BingX zero-size residual PnL (including
+unlisted markets), Binance linear zero-size rows without native notional, GRVT
+REST zero-size rows without native value, and scalar/null members of Lighter's
+position maps. GRVT's compact zero-size stream closure remains valid but cannot
+grant census proof. Bybit Inactive-only notifications fence older censuses, and
+foreign zero-size rows require explicit zero value before they can be omitted.
+Each of these paths has a regression and clean census controls; the concrete
+venue failures and malformed-frame proof leaks were observed before their fixes.

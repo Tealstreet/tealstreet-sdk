@@ -73,6 +73,43 @@ fn a_refused_frame_keeps_a_held_setting_it_contradicts() {
     );
 }
 
+#[test]
+fn completeness_review_malformed_frames_need_a_new_position_table() {
+    let mut engine = crate::test_support::seeded_engine(Page);
+    engine.set_frame_fed().unwrap();
+    let mut source = Store::default();
+    source.set_markets(vec![crate::ingest::tests::market("BTCUSDT")]);
+    source.set_positions(vec![]);
+    source.set_loaded(|loaded| loaded.positions = true);
+    source.reconcile_positions(true);
+    let mut bad_markets = FrameWriter::new(Vec::new(), 0.);
+    bad_markets.begin(section::MARKETS);
+    bad_markets.u32(1);
+    bad_markets.end();
+    for malformed in [vec![0], bad_markets.finish()] {
+        engine
+            .apply_frame(0., &frame(&source, false), true)
+            .unwrap();
+        assert!(engine.store().positions_complete());
+        assert!(engine.apply_frame(1., &malformed, false).is_err());
+        assert!(!engine.store().positions_complete());
+        let mut status = FrameWriter::new(Vec::new(), 2.);
+        status.begin(section::STATUS);
+        status.u32(
+            crate::wire::loaded_flag::POSITIONS | crate::wire::loaded_flag::POSITIONS_COMPLETE,
+        );
+        status.u32(0);
+        status.f64(0.);
+        status.end();
+        engine.apply_frame(2., &status.finish(), false).unwrap();
+        assert!(!engine.store().positions_complete());
+        engine
+            .apply_frame(3., &frame(&source, false), true)
+            .unwrap();
+        assert!(engine.store().positions_complete());
+    }
+}
+
 fn open_order(id: String) -> crate::model::Order {
     use crate::model::{Order, OrderSide, OrderStatus, OrderType};
     Order {

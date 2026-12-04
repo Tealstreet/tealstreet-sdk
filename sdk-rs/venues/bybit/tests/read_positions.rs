@@ -165,6 +165,30 @@ fn completeness_unreadable_first_snapshot_never_proves_flat() {
 }
 
 #[test]
+fn completeness_review_inactive_notification_fences_an_older_census() {
+    let (mut h, symbol) = ready(Variant::Linear);
+    assert!(h.engine.store().positions_complete());
+    read(&mut h, 303);
+    h.message("/v5/private", &format!(r#"{{"topic":"position","data":[{{"symbol":"{symbol}","positionIdx":0,"side":"Buy","size":"1","positionValue":"51000","positionStatus":"Inactive"}}]}}"#));
+    assert!(!h.engine.store().positions_complete());
+    answer_all(&mut h, POSITIONS, EMPTY);
+    assert!(!h.engine.store().positions_complete());
+    read(&mut h, 304);
+    answer_all(&mut h, POSITIONS, EMPTY);
+    assert!(h.engine.store().positions_complete());
+}
+
+#[test]
+fn completeness_review_foreign_zero_requires_a_known_zero_value() {
+    let (mut h, _) = ready(Variant::Linear);
+    read(&mut h, 305);
+    let unknown_value = foreign_row("0").replace(r#","positionValue":"0""#, "");
+    answer_all(&mut h, POSITIONS, &unknown_value);
+    assert!(!h.engine.store().positions_complete());
+    assert!(matches!(h.result(305), Some(Ok(answer)) if answer.contains("BTC-27JUN25-100000-C")));
+}
+
+#[test]
 fn completeness_zero_size_with_notional_survives_snapshot_and_stream() {
     for stream in [false, true] {
         let (mut h, symbol) = ready(Variant::Linear);

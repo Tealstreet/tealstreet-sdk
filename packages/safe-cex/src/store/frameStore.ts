@@ -410,12 +410,6 @@ export class FrameStore {
     ) {
       this.needsSnapshot = true;
       this.invalidateMarketIdentity();
-      // Dropped deltas may have changed positions: absence is unproven until a snapshot.
-      if (this.loaded.positionsComplete) {
-        const loaded = { ...this.loaded };
-        delete loaded.positionsComplete;
-        this.publish({ loaded });
-      }
       throw new FrameApplyError('Frame sequence gap requires snapshot');
     }
     if (snapshot) {
@@ -561,7 +555,7 @@ export class FrameStore {
 
     this.marketsNeedSnapshot = marketsFailed;
     if (marketsFailed) {
-      this.invalidateMarketIdentity();
+      attempt(() => this.invalidateMarketIdentity());
       this.invalidMarketFrames.add(frame);
       // A rejected catalogue cannot replace the last accepted indexed sections.
       delete update.markets;
@@ -774,6 +768,11 @@ export class FrameStore {
     this.appliedSections &= ~(LOADED_FLAG.MARKETS | LOADED_FLAG.ORDERS | LOADED_FLAG.POSITIONS | LOADED_FLAG.TICKERS);
     this.marketsNeedSnapshot = true;
     this.bookFrames.clear();
+    if (this.loaded.positionsComplete) {
+      const loaded = { ...this.loaded };
+      delete loaded.positionsComplete;
+      this.publish({ loaded });
+    }
   }
 
   marketSymbolsFor(frame: Frame): readonly string[] {

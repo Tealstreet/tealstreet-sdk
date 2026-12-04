@@ -242,6 +242,25 @@ it('a sequence gap revokes published completeness until a recovery snapshot', ()
   expect(store.loaded.positions).toBe(true);
 });
 
+it('a malformed source frame revokes published proof before recovery', () => {
+  const store = new FrameStore();
+  store.ingest(frame(fixtures.ready), { snapshot: true });
+  store.apply(nativeFixture({ loaded: { ...store.loaded, positionsComplete: true } }));
+  expect(store.loaded.positionsComplete).toBe(true);
+  const positions = store.positions;
+  expect(() => new Frame(new ArrayBuffer(1))).toThrow();
+  store.invalidateMarketIdentity();
+  expect(store.loaded.positionsComplete).toBeUndefined();
+  expect(store.positions).toBe(positions);
+  expect(() => store.apply(nativeFixture({ loaded: { ...store.loaded, positionsComplete: true } }))).toThrow(
+    'Market identity requires a snapshot',
+  );
+  expect(store.loaded.positionsComplete).toBeUndefined();
+  store.ingest(frame(fixtures.ready), { snapshot: true });
+  store.apply(nativeFixture({ loaded: { ...store.loaded, positionsComplete: true } }));
+  expect(store.loaded.positionsComplete).toBe(true);
+});
+
 // Codex on #4068 at 435edbcd: a split route delivered a replacement POSITIONS table
 // before its STATUS, so the table briefly showed the previous population's proof.
 describe('a positions table and its completeness commit together', () => {

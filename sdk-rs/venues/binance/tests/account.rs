@@ -1495,6 +1495,23 @@ fn completeness_zero_size_with_notional_is_not_flat() {
 }
 
 #[test]
+fn completeness_review_zero_size_requires_native_notional() {
+    for notional in [None, Some("0")] {
+        let mut h = ready();
+        let mut row: serde_json::Value = serde_json::from_str(POSITION_RISK).unwrap();
+        row[0]["positionAmt"] = serde_json::json!("0");
+        match notional {
+            Some(value) => row[0]["notional"] = serde_json::json!(value),
+            None => {
+                row[0].as_object_mut().unwrap().remove("notional");
+            }
+        }
+        advance_to_position_read(&mut h, &row.to_string());
+        assert_eq!(h.engine.store().positions_complete(), notional.is_some());
+    }
+}
+
+#[test]
 fn an_unreadable_position_amount_keeps_that_leg_until_a_valid_snapshot_omits_it() {
     let mut h = ready();
     let row = |side: &str, amount: &str| {

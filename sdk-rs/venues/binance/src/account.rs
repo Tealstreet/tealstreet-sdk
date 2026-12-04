@@ -1000,7 +1000,8 @@ impl BinanceFutures {
                 };
                 if signed == 0.0 {
                     let notional = p.notional.as_deref().map(num::parse_decimal);
-                    if notional == Some(None)
+                    if (!self.is_inverse() && notional.is_none())
+                        || notional == Some(None)
                         || (self.is_inverse() && notional.flatten().is_some_and(|n| n != 0.0))
                     {
                         let key = rejected_position_key(&p.symbol, &p.position_side);
@@ -1013,7 +1014,7 @@ impl BinanceFutures {
                         );
                         return;
                     }
-                    if !self.is_inverse() && notional.flatten().is_none_or(|n| n == 0.0) {
+                    if !self.is_inverse() && notional.flatten() == Some(0.0) {
                         return;
                     }
                 }

@@ -158,6 +158,8 @@ pub fn parse(frame: &[u8]) -> Result<Frame<'_>, IngestError> {
 /// What persists between ingested frames: the source's market table.
 #[derive(Default)]
 pub struct IngestState {
+    /// STATUS can certify only a position table decoded since the last refusal.
+    pub(crate) positions_decoded: bool,
     /// The source's market symbols, by its market index.
     pub source_markets: Vec<String>,
     /// The source's native market ids, by its market index.
@@ -245,9 +247,14 @@ pub fn apply(
     frame: &Frame<'_>,
     snapshot: bool,
 ) -> Result<Applied, IngestError> {
+    if snapshot {
+        state.positions_decoded = false;
+    }
     // MARKETS first: every other section indexes the source's table.
     for section in frame.sections.iter().filter(|s| s.kind == section::MARKETS) {
         if let Err(error) = markets(state, frame, section) {
+            state.positions_decoded = false;
+            store.invalidate_positions();
             if snapshot {
                 unload_account(store);
             }
@@ -310,10 +317,12 @@ pub fn apply(
                 }
                 section::POSITIONS => {
                     if let Err(error) = positions(store, state, frame, section) {
+                        state.positions_decoded = false;
                         store.invalidate_positions();
                         return Err(error);
                     }
                     applied.positions = true;
+                    state.positions_decoded = true;
                 }
                 section::BALANCE => balance(store, state, frame, section)?,
                 section::SETTINGS => {
@@ -345,19 +354,22 @@ pub fn apply(
             failed.push(section.kind);
         }
     }
+    let proof_allowed = state.positions_decoded
+        && (!applied.positions || applied.status)
+        && !failed.contains(&section::STATUS);
     if let Some(error) = first_error {
         // A STATUS past the failure may have called the failed table loaded.
         store.set_loaded(|bits| {
             bits.orders &= !failed.contains(&section::ORDERS);
             bits.positions &= !failed.contains(&section::POSITIONS);
-            bits.positions_complete &= bits.positions;
+            bits.positions_complete &= bits.positions && proof_allowed;
             bits.balance &= !failed.contains(&section::BALANCE);
         });
         return Err(error);
     }
     // A snapshot's STATUS cannot prove a table the same frame did not carry, and a
     // table that arrives without its STATUS cannot keep the previous table's proof.
-    if (snapshot && !applied.positions) || (applied.positions && !applied.status) {
+    if !proof_allowed {
         store.invalidate_positions();
     }
     Ok(applied)
@@ -1147,8 +1159,8 @@ pub(crate) mod tests {
         assert!(store.loaded().positions && !store.positions_complete());
         status(false, &mut store);
         assert!(
-            store.positions_complete(),
-            "a delta STATUS carries source proof"
+            !store.positions_complete(),
+            "a delta STATUS cannot invent a decoded position table"
         );
     }
 
@@ -1230,6 +1242,32 @@ pub(crate) mod tests {
         );
         let (mut target, mut state) = proven();
         let table = only(&frame, &[section::POSITIONS]);
+        for (with_table, failed_kind) in [
+            (true, section::BALANCE),
+            (true, section::STATUS),
+            (false, section::STATUS),
+        ] {
+            let partial = only(
+                &frame,
+                if with_table {
+                    &[section::POSITIONS]
+                } else {
+                    &[]
+                },
+            );
+            let mut parsed = parse(&partial).unwrap();
+            parsed.sections.push(Section {
+                kind: failed_kind,
+                revision: 0,
+                payload: &[],
+            });
+            let (mut target, mut state) = proven();
+            assert!(apply(&mut target, &mut state, &parsed, false).is_err());
+            assert!(
+                !target.positions_complete(),
+                "a refused STATUS or unpaired table cannot keep proof"
+            );
+        }
         apply(&mut target, &mut state, &parse(&table).unwrap(), false).unwrap();
         assert_eq!(target.positions().len(), 1);
         assert!(

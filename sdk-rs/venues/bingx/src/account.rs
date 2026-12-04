@@ -1096,7 +1096,7 @@ impl Account {
                 };
                 let symbol = row.symbol.replace('-', "");
                 if self.untracked_market(cx, &symbol) {
-                    if row.position_amt != 0.0 {
+                    if row.position_amt != 0.0 || row.unrealized_profit != 0.0 {
                         cx.store.invalidate_positions();
                         // Ruled: one unreadable market must not hide every other position.
                         if self.skipped_markets.contains(&symbol) {
@@ -1160,7 +1160,7 @@ impl Account {
                         }
                     }
                 }
-                if row.position_amt == 0.0 {
+                if row.position_amt == 0.0 && row.unrealized_profit == 0.0 {
                     return;
                 }
                 let notional = row.position_amt.abs() * row.avg_price + row.unrealized_profit;

@@ -706,16 +706,17 @@ pub(crate) fn decode_order(text: &str, store: &Store, now: f64) -> Result<Decode
     })
 }
 
-fn position(text: &str, store: &Store, now: f64) -> Result<PositionRecord, String> {
+fn position(text: &str, store: &Store, now: f64, census: bool) -> Result<PositionRecord, String> {
     let wire: PositionWire<'_> = serde_json::from_str(text).map_err(|_| "Invalid GRVT position")?;
     let market = market(store, &wire.instrument)
         .ok_or_else(|| format!("Unknown GRVT position instrument {}", wire.instrument))?;
-    if wire.size.0 != 0.
-        && (wire.entry.is_none()
-            || wire.notional.is_none()
-            || wire.upnl.is_none()
-            || wire.leverage.is_none()
-            || wire.liquidation.is_none())
+    if (census && wire.notional.is_none())
+        || (wire.size.0 != 0.
+            && (wire.entry.is_none()
+                || wire.notional.is_none()
+                || wire.upnl.is_none()
+                || wire.leverage.is_none()
+                || wire.liquidation.is_none()))
     {
         return Err("Incomplete GRVT position".into());
     }
@@ -1323,7 +1324,7 @@ impl Grvt {
                 rows, positions, ..
             } => {
                 cx.store.invalidate_positions();
-                match position(item, cx.store, cx.now) {
+                match position(item, cx.store, cx.now, true) {
                     Ok(p) => rows.push(p),
                     Err(_) => {
                         let listed =
@@ -2288,7 +2289,7 @@ impl Grvt {
                 self.account.orders_timer = Some(cx.set_timer(1_000.));
             }
             "v1.position" => {
-                match position(feed.get(), cx.store, cx.now) {
+                match position(feed.get(), cx.store, cx.now, false) {
                     Ok(record) => {
                         self.account.healthy_since.get_or_insert(cx.now);
                         let time = record.time;

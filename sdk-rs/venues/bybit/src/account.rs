@@ -2834,6 +2834,9 @@ impl BybitLinear {
             .iter()
             .filter(|r| self.trades_row(&r.category, &r.symbol))
             .collect();
+        if !rows.is_empty() {
+            self.account.position_version = self.account.position_version.wrapping_add(1);
+        }
         for row in rows {
             // The legs a mode switch left behind: their mode and leverage are stale.
             if present(&row.position_status) == Some("Inactive") {
@@ -2889,7 +2892,6 @@ impl BybitLinear {
             return;
         }
         cx.store.set_hedged(self.any_hedged());
-        self.account.position_version += 1;
         self.admit_new_rows(cx.store);
         // A wallet with its own PnL base keeps its total; otherwise only the PnL follows.
         if let Some(wallet) = self.wallet
@@ -3222,7 +3224,7 @@ impl BybitLinear {
                 if !self.trades_row(&row.category, &row.symbol) {
                     // A supplied nonzero or unreadable value beside zero size is not flat.
                     let flat = present(&row.size).is_some_and(|s| s.parse() == Ok(0.0))
-                        && present(&row.position_value).is_none_or(|v| v.parse() == Ok(0.0));
+                        && present(&row.position_value).is_some_and(|v| v.parse() == Ok(0.0));
                     if !flat && cx.store.market(&row.symbol).is_none() {
                         unlisted.push(row.symbol.to_string());
                     }

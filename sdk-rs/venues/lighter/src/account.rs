@@ -521,6 +521,8 @@ fn each_row<'a, T: Deserialize<'a>>(
                     serde_json::from_str(rows.get()).map_err(|e| e.to_string())?,
                     Some(&market),
                 );
+            } else {
+                return Err("Invalid account row collection".into());
             }
         }
         Ok(())

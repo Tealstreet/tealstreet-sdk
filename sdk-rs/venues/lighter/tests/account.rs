@@ -1813,3 +1813,30 @@ fn unreadable_nested_account_population_revokes_completeness() {
     );
     assert!(!e.store().positions_complete());
 }
+
+#[test]
+fn completeness_review_scalar_snapshot_members_are_not_empty_censuses() {
+    for (positions, complete) in [
+        ("{\"1\":null}", false),
+        ("{\"1\":0}", false),
+        ("{}", true),
+        ("[]", true),
+    ] {
+        let (mut e, socket) = ready_unopened();
+        e.handle(NOW, Event::WsOpened { socket });
+        let held = requests(&mut e);
+        for request in held {
+            if request.url.contains("/account?") {
+                reply(
+                    &mut e,
+                    &request,
+                    200,
+                    &format!(
+                        r#"{{"code":200,"accounts":[{{"index":718895,"collateral":"1000","total_asset_value":"1000","available_balance":"900","positions":{positions}}}]}}"#
+                    ),
+                );
+            }
+        }
+        assert_eq!(e.store().positions_complete(), complete, "{positions}");
+    }
+}
