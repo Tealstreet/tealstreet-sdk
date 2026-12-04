@@ -4,6 +4,7 @@ import {
   classifiedError,
   deserializeCommandError,
   exchangeErrorCategory,
+  engineEventClassified,
   exchangeErrorTags,
   isErrorReported,
   markErrorReported,
@@ -280,6 +281,8 @@ it('keeps closed history row evidence through worker serialization without extra
 describe('closed history diagnostic tags', () => {
   it.each([
     'ORDER_GONE',
+    'REDUCE_ONLY_NO_POSITION',
+    'POST_ONLY_WOULD_TAKE',
     'HISTORY_RATE_LIMITED',
     'HISTORY_AUTH_INVALID',
     'HISTORY_AUTH_PERMISSION',
@@ -369,4 +372,12 @@ it('never copies arbitrary command text into classified error tags', () => {
     expect(classifiedError(error)).not.toHaveProperty('command');
     expect(exchangeErrorTags(error)).not.toHaveProperty('error_command');
   }
+});
+
+it.each(['REDUCE_ONLY_NO_POSITION', 'POST_ONLY_WOULD_TAKE'] as const)('keeps %s through the worker and public error event', (causeCode) => {
+  const error = { message: 'localized venue text', kind: 'rejected', outcome: 'rejected', causeCode };
+  const serialized = serializeCommandError(error);
+  expect(classifiedError(serialized)).toMatchObject({ kind: 'rejected', outcome: 'rejected', causeCode });
+  expect(engineEventClassified({ code: 'order.rejected', fields: { causeCode } })).toEqual({ causeCode });
+  expect(classifiedError({ causeCode: 'UNRECOGNIZED_CODE' })).toBeUndefined();
 });

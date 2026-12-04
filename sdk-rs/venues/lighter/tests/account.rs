@@ -1756,6 +1756,11 @@ fn post_only_crossing_has_a_plain_message_and_retains_rejection_classification()
         assert!(
             error
                 .fields
+                .contains(&("causeCode", "POST_ONLY_WOULD_TAKE".into()))
+        );
+        assert!(
+            error
+                .fields
                 .contains(&("venueMessage", "canceled-post-only".into()))
         );
         assert!(e.store().order("61").is_none());

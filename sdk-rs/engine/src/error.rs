@@ -106,6 +106,10 @@ pub struct BuilderAuthorization {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ErrorCause {
+    /// Native proof that a closing order has no position to reduce.
+    ReduceOnlyNoPosition,
+    /// Native proof of a post-only refusal or auto-cancel because it would match.
+    PostOnlyWouldTake,
     /// The venue says the target order was already filled or cancelled, and this
     /// write changed nothing: an expected refusal, never set on an Unknown outcome.
     OrderGone,
@@ -121,6 +125,20 @@ pub enum ErrorCause {
     HistoryWindowMismatch,
     HistoryNetwork,
     HistoryTimeout,
+}
+
+impl ErrorCause {
+    pub fn order_refusal_str(self) -> Option<&'static str> {
+        match self {
+            Self::ReduceOnlyNoPosition => Some("REDUCE_ONLY_NO_POSITION"),
+            Self::PostOnlyWouldTake => Some("POST_ONLY_WOULD_TAKE"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn expected_refusal(self) -> bool {
+        self == Self::OrderGone || self.order_refusal_str().is_some()
+    }
 }
 
 /// Closed native row schemas; never includes a symbol, identity or response text.
@@ -743,6 +761,7 @@ impl VenueError {
         Self::new(post_only_refused_text(&message.into()))
             .kind(ErrorKind::Rejected)
             .outcome(Outcome::Rejected)
+            .cause_code(ErrorCause::PostOnlyWouldTake)
             .venue_message(venue_text)
     }
 

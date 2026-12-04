@@ -295,6 +295,8 @@ fn only_documented_correlated_errors_prove_refusal() {
         // send() releases private/buy: rate limiting cannot prove a write was refused.
         let expected = if code == 10028 {
             Verdict::Unknown(Some(kind))
+        } else if code == 11054 {
+            Verdict::RefusedCause(safe_cex_engine::ErrorCause::PostOnlyWouldTake)
         } else {
             Verdict::Refused(kind)
         };

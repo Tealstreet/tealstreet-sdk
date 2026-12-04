@@ -3893,6 +3893,12 @@ impl crate::engine::CoreCx<'_> {
     #[inline(never)]
     fn notice_error(&mut self, level: Level, code: &'static str, error: &VenueError) {
         let mut fields = Vec::new();
+        if let Some(cause) = error
+            .cause_code
+            .and_then(crate::ErrorCause::order_refusal_str)
+        {
+            fields.push(("causeCode", cause.into()));
+        }
         if let Some(kind) = error.kind {
             fields.push(("kind", kind.as_str().into()));
         }
@@ -4208,7 +4214,14 @@ impl crate::engine::CoreCx<'_> {
         let notice = match result {
             Ok(result) => Notice::CommandDone { command, result },
             Err(error) => {
-                let error = error.with_ip_whitelist_hint();
+                let mut error = error.with_ip_whitelist_hint();
+                if error
+                    .cause_code
+                    .is_some_and(crate::ErrorCause::expected_refusal)
+                    && error.outcome != Some(crate::Outcome::Rejected)
+                {
+                    error.cause_code = None;
+                }
                 if credential_evidence {
                     count_auth_failure(self.io.core, Some(&error));
                 }
@@ -9266,6 +9279,38 @@ mod streaming_tests {
     }
 
     #[test]
+    fn legacy_completions_drop_expected_refusal_causes_after_effects_or_uncertainty() {
+        for outcome in [
+            None,
+            Some(crate::Outcome::Unknown),
+            Some(crate::Outcome::NotSent),
+            Some(crate::Outcome::Rejected),
+        ] {
+            let mut engine = frame_engine();
+            let mut cx = Cx {
+                now: 1.,
+                store: &mut engine.store,
+                io: &mut engine.io,
+            };
+            let mut error =
+                VenueError::new("native").cause_code(crate::ErrorCause::PostOnlyWouldTake);
+            error.outcome = outcome;
+            cx.fail(9, error);
+            let error = engine
+                .drain_actions()
+                .find_map(|action| match action {
+                    Action::Notice(Notice::CommandFailed { error, .. }) => Some(error),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                error.cause_code.is_some(),
+                outcome == Some(crate::Outcome::Rejected)
+            );
+        }
+    }
+
+    #[test]
     fn command_errors_are_attributed_before_done_but_replyless_errors_stay_visible() {
         let mut engine = frame_engine();
         let before = engine.snapshot_frame(0.).to_vec();
@@ -12011,6 +12056,22 @@ mod public_retry_tests {
                 })
                 .unwrap()
         };
+        for cause in [
+            crate::ErrorCause::ReduceOnlyNoPosition,
+            crate::ErrorCause::PostOnlyWouldTake,
+        ] {
+            cx.notice_error(
+                Level::Error,
+                log_code::ORDER_REJECTED,
+                &VenueError::new("native").cause_code(cause),
+            );
+            let notice = event(std::mem::take(&mut cx.io.core.actions));
+            assert!(
+                notice
+                    .fields
+                    .contains(&("causeCode", cause.order_refusal_str().unwrap().into()))
+            );
+        }
         let balance = VenueError {
             venue_code: Some("-2019".into()),
             venue_message: Some("Margin is insufficient.".into()),
