@@ -3205,3 +3205,13 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 
 | combined | 18704163 (job 144800271378) | 18703360 | 18714624 |
 | bitget | 3070909 (job 144800272211) | 3068928 | 3081216 |
+
+## 2026-12-04 — #3882 raises caps at ab35c768
+
+order-minimum-follow-ups (#3882) At #3882 head `ab35c768`, Rust SDK run 47280186136 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18720252 (job 144864258546) | 18719744 | 18731008 |
+| lighter | 2519299 (job 144864259192) | 2518016 | 2530304 |
