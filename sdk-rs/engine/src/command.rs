@@ -58,6 +58,10 @@ enum CommandIn {
         command: u32,
         ids: Vec<String>,
     },
+    CancelVisibleOrder {
+        command: u32,
+        order: Box<crate::model::Order>,
+    },
     #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
     CancelOrdersWithSymbols {
         command: u32,
@@ -233,6 +237,7 @@ enum Op {
     RepairSubscription,
     PlaceOrders,
     CancelOrders,
+    CancelVisibleOrder,
     #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
     CancelOrdersWithSymbols,
     AmendOrder,
@@ -352,6 +357,13 @@ struct PlaceOrdersIn {
 struct CancelOrdersIn {
     command: u32,
     ids: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(expecting = "struct variant CommandIn::CancelVisibleOrder with 2 elements")]
+struct CancelVisibleOrderIn {
+    command: u32,
+    order: Box<crate::model::Order>,
 }
 
 #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
@@ -706,6 +718,10 @@ fn decode_payload(op: Op, json: &str) -> Result<CommandIn, serde_json::Error> {
         Op::CancelOrders => {
             let CancelOrdersIn { command, ids } = payload(json)?;
             CommandIn::CancelOrders { command, ids }
+        }
+        Op::CancelVisibleOrder => {
+            let CancelVisibleOrderIn { command, order } = payload(json)?;
+            CommandIn::CancelVisibleOrder { command, order }
         }
         #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
         Op::CancelOrdersWithSymbols => {
@@ -1223,6 +1239,9 @@ impl From<CommandIn> for Command {
                 command,
                 query: Query::PublicTrades { symbol, limit },
             },
+            CommandIn::CancelVisibleOrder { command, order } => {
+                Self::CancelVisibleOrder { command, order }
+            }
             CommandIn::CancelSymbolOrders { command, symbol } => {
                 Self::CancelSymbolOrders { command, symbol }
             }

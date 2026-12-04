@@ -9,6 +9,7 @@ import type { ExchangeMetadataWorkerType } from '../webworker/ExchangeMetadataWo
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
+import visibleCancelOrder from '../../../../sdk-rs/engine/tests/fixtures/visible-cancel-order.json';
 import {
   PAGE_MARKETS_LOADING,
   PAGE_MARKETS_MISSING,
@@ -27,6 +28,7 @@ import { engineCapabilities } from './fixtures/engineCapabilities';
 const order = { symbol: 'BTCUSDT', type: OrderType.Limit, side: OrderSide.Buy, amount: 1, price: 2 };
 
 type Fake = {
+  venue: ExchangeName;
   commands: Array<{ op: string; [field: string]: unknown }>;
   applied: Array<{ snapshot: boolean; bytes: number }>;
   started: number;
@@ -34,6 +36,9 @@ type Fake = {
   refuseNext?: boolean;
   /** The next flush throws before the engine publishes its frame. */
   flushFailsNext?: boolean;
+  hangVisibleCancel?: boolean;
+  failVisibleCancel?: boolean;
+  hangSymbol?: string;
   /** The next placement leaves an uncertain write, held as its engine names it. */
   holdOrders?: { symbols: string; liftAfterMs: number };
   offsets: Array<number | undefined>;
@@ -47,6 +52,7 @@ let lastModule: WasmEngineModule | undefined;
 
 const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as ExchangeName } = {}): Fake => {
   const fake: Fake = {
+    venue,
     commands: [],
     applied: [],
     started: 0,
@@ -72,6 +78,7 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
     );
   const engine = {
     syncHostTime: () => true,
+    httpCommandOwner: () => undefined,
     capabilities: () => engineCapabilities(venue),
     construction: () => JSON.stringify({ frameFed, canSign: true, publicDataOnly: false }),
     start: () => {
@@ -88,9 +95,18 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
     httpFailed: idle,
     timer: idle,
     command: (json: string) => {
-      const command = JSON.parse(json) as { op: string; command?: number };
+      const command = JSON.parse(json) as { op: string; command?: number; symbol?: string };
       fake.commands.push(command);
-      const result = ['placeOrders', 'amendOrder', 'amendOrderWithSymbol'].includes(command.op) ? ['placed-1'] : null;
+      if (command.op === 'cancelVisibleOrder' && fake.hangVisibleCancel) return '[]';
+      if (command.op === 'cancelSymbolOrders' && command.symbol === fake.hangSymbol) return '[]';
+      if (command.op === 'cancelVisibleOrder' && fake.failVisibleCancel)
+        return JSON.stringify([{ op: 'done', command: command.command, error: 'extra refused' }]);
+      const result =
+        command.op === 'readPositions'
+          ? { skipped: [], open: [] }
+          : ['placeOrders', 'amendOrder', 'amendOrderWithSymbol'].includes(command.op)
+            ? ['placed-1']
+            : null;
       if (command.command === undefined) return '[]';
       const done = { op: 'done', command: command.command, result: JSON.stringify(result) };
       // A confirmed settings write holds it over the source, as a frame-fed venue does.
@@ -141,8 +157,14 @@ const fakeEngine = ({ supported = true, frameFed = true, venue = 'bybit' as Exch
 const mirrorWith = (fake: Fake, failure?: Record<string, unknown>, results: Record<string, unknown> = {}) => {
   void fake;
   const exchange = new RustEngineExchange(
-    'bybit',
-    { key: 'k', secret: 's', workerMirror: true, publicDataOnly: false },
+    fake.venue,
+    {
+      key: 'k',
+      secret: 's',
+      ...(fake.venue.startsWith('bitget') ? { passphrase: 'fixture' } : {}),
+      workerMirror: true,
+      publicDataOnly: false,
+    },
     new FrameStore(),
   );
   const calls: string[] = [];
@@ -157,11 +179,13 @@ const mirrorWith = (fake: Fake, failure?: Record<string, unknown>, results: Reco
     const result =
       event.method in results
         ? results[event.method]
-        : event.method === 'stopAccountAlgos'
-          ? { stoppedChasers: ['c-1'], stoppedTwaps: [] }
-          : event.method.startsWith('fetch')
-            ? []
-            : null;
+        : event.method === 'readPositions'
+          ? { skipped: [], open: [] }
+          : event.method === 'stopAccountAlgos'
+            ? { stoppedChasers: ['c-1'], stoppedTwaps: [] }
+            : event.method.startsWith('fetch')
+              ? []
+              : null;
     exchange.emitter.emit('callMethod:done', { requestId: event.requestId, success: true, result });
   });
   return { exchange, calls, orderAsks };
@@ -1166,6 +1190,170 @@ describe('frame-fed main-thread mirror', () => {
     void exchange.cancelSymbolOrders('BTCUSDT').catch(() => undefined);
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(fake.commands.filter(({ op }) => op.startsWith('cancelSymbolOrders'))).toHaveLength(1);
+  });
+
+  it.each([
+    ['symbol', false],
+    ['cancel-all', false],
+    ['nuke', false],
+    ['nuke-orders', false],
+    ['symbol', true],
+    ['cancel-all', true],
+    ['nuke', true],
+    ['nuke-orders', true],
+  ] as const)('TEAL-303: %s cancels a UI-only row without waiting (unloaded=%s)', async (operation, unloaded) => {
+    const fake = fakeEngine({ venue: 'bitget' });
+    fake.hangVisibleCancel = true;
+    fake.ordersLoaded = !unloaded;
+    const mirror = mirrorWith(fake);
+    exchange = mirror.exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    fake.refuseNext = true;
+    exchange.ingestSourceFrame(consumerFrame({}), false);
+    exchange.ingestSourceFrame(consumerFrame({ orders: [restingOrder] }), false);
+    expect(exchange.store.orders.map(({ id }) => id)).toEqual(['resting']);
+    const before = fake.applied.length;
+    vi.useFakeTimers();
+    let settled = false;
+    const pending = (
+      operation === 'symbol'
+        ? exchange.cancelSymbolOrders('BTCUSDT')
+        : operation === 'cancel-all'
+          ? exchange.cancelAllOrders()
+          : operation === 'nuke'
+            ? exchange.nuke()
+            : exchange.nukeOrders()
+    ).then(() => {
+      settled = true;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toBe(true);
+    await pending;
+    expect(fake.commands).toContainEqual(expect.objectContaining({ op: 'cancelSymbolOrders', symbol: 'BTCUSDT' }));
+    expect(fake.commands).toContainEqual(
+      expect.objectContaining({ op: 'cancelVisibleOrder', order: expect.objectContaining(restingOrder) }),
+    );
+    expect(fake.applied).toHaveLength(before);
+    expect(mirror.calls).not.toContain('cancelOrders');
+  });
+
+  it('TEAL-303: extra cancels cannot enter the venue queue ahead of another nuke symbol', async () => {
+    const fake = fakeEngine({ venue: 'bitget' });
+    fake.hangSymbol = 'ETHUSDT';
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    fake.refuseNext = true;
+    exchange.ingestSourceFrame(consumerFrame({}), false);
+    exchange.ingestSourceFrame(
+      nativeStoreFrame({ orders: [restingOrder, { ...restingOrder, id: 'eth', symbol: 'ETHUSDT' }] }),
+      false,
+    );
+    vi.useFakeTimers();
+    void exchange.nukeOrders().catch(() => {});
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fake.commands.filter(({ op }) => op === 'cancelSymbolOrders')).toHaveLength(2);
+    expect(fake.commands.filter(({ op }) => op === 'cancelVisibleOrder')).toEqual([]);
+  });
+
+  it('TEAL-303: the wire fixture is the actual FrameStore row sent by the page', async () => {
+    const fake = fakeEngine({ venue: 'bitget' });
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    fake.refuseNext = true;
+    exchange.ingestSourceFrame(consumerFrame({}), false);
+    exchange.ingestSourceFrame(nativeStoreFrame({ orders: [visibleCancelOrder as Order] }), false);
+    vi.useFakeTimers();
+    await exchange.cancelSymbolOrders('BTCUSDT');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fake.commands.find(({ op }) => op === 'cancelVisibleOrder')?.order).toEqual(visibleCancelOrder);
+  });
+
+  it('TEAL-303: extra row failure is isolated and other symbols are excluded', async () => {
+    const fake = fakeEngine({ venue: 'bitget' });
+    fake.failVisibleCancel = true;
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    fake.refuseNext = true;
+    exchange.ingestSourceFrame(consumerFrame({}), false);
+    exchange.ingestSourceFrame(
+      nativeStoreFrame({ orders: [restingOrder, { ...restingOrder, id: 'eth', symbol: 'ETHUSDT' }] }),
+      false,
+    );
+    const errors = vi.fn();
+    exchange.on('error', errors);
+    vi.useFakeTimers();
+    await exchange.cancelSymbolOrders('BTCUSDT');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fake.commands.filter(({ op }) => op === 'cancelVisibleOrder')).toEqual([
+      expect.objectContaining({ order: expect.objectContaining({ id: 'resting', symbol: 'BTCUSDT' }) }),
+    ]);
+    expect(errors).not.toHaveBeenCalled();
+  });
+
+  it('TEAL-303: a queued extra row cannot cross an owner change', async () => {
+    const fake = fakeEngine({ venue: 'bitget' });
+    exchange = mirrorWith(fake).exchange;
+    const owner = { ownerId: 'original', generation: 1 };
+    exchange.setWorkerOwner(() => owner);
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    fake.refuseNext = true;
+    exchange.ingestSourceFrame(consumerFrame({}), false);
+    exchange.ingestSourceFrame(consumerFrame({ orders: [restingOrder] }), false);
+    vi.useFakeTimers();
+    await exchange.cancelSymbolOrders('BTCUSDT');
+    owner.generation += 1;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fake.commands.filter(({ op }) => op === 'cancelVisibleOrder')).toEqual([]);
+  });
+
+  it('TEAL-303: a healthy page cancels its UI symbol without an extra row cancel', async () => {
+    const fake = fakeEngine({ venue: 'bitget' });
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({ orders: [restingOrder] }), true);
+    vi.useFakeTimers();
+    await exchange.cancelAllOrders();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fake.commands.filter(({ op }) => op === 'cancelSymbolOrders')).toHaveLength(1);
+    expect(fake.commands.filter(({ op }) => op === 'cancelVisibleOrder')).toEqual([]);
+  });
+
+  it('TEAL-303: a refused delegated bulk cancel never queues a late extra', async () => {
+    const fake = fakeEngine({ venue: 'bitget' });
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    fake.refuseNext = true;
+    exchange.ingestSourceFrame(consumerFrame({}), false);
+    exchange.ingestSourceFrame(consumerFrame({ orders: [restingOrder] }), false);
+    exchange.options = { ...exchange.options, signingMode: 'delegated' };
+    vi.useFakeTimers();
+    await expect(exchange.cancelAllOrders()).rejects.toMatchObject({ outcome: 'notSent' });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fake.commands.filter(({ op }) => op === 'cancelVisibleOrder')).toEqual([]);
+  });
+
+  it('TEAL-303: more than 64 failing extras each get an independent attempt', async () => {
+    const fake = fakeEngine({ venue: 'bitget' });
+    fake.failVisibleCancel = true;
+    exchange = mirrorWith(fake).exchange;
+    await exchange.frameFedReady;
+    exchange.ingestSourceFrame(consumerFrame({}), true);
+    fake.refuseNext = true;
+    exchange.ingestSourceFrame(consumerFrame({}), false);
+    exchange.ingestSourceFrame(
+      consumerFrame({ orders: Array.from({ length: 70 }, (_, i) => ({ ...restingOrder, id: `ui-${i}` })) }),
+      false,
+    );
+    vi.useFakeTimers();
+    await exchange.nukeOrders();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(fake.commands.filter(({ op }) => op === 'cancelVisibleOrder')).toHaveLength(70);
   });
 
   // #4063 review: an amend sized from stale or unloaded rows can over-fill (a cancel-replace
