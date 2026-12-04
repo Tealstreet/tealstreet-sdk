@@ -3470,3 +3470,14 @@ Cause: #3870's Unknown-outcome telemetry in `sdk-rs/engine` and the okx, kucoin,
 | combined | 18759645 (job 144942146807) | 18749440 | 18769920 |
 | kucoin | 2113059 (job 144942147435) | 2110464 | 2123776 |
 | okx | 2349567 (job 144942147522) | 2348032 | 2360320 |
+
+## 2026-12-04 — #3870 raises caps at 265383af
+
+Unknown telemetry for okx, kucoin, blofin, weex and bitunix, after the master merge of 36d445df. At #3870 head `265383af`, Rust SDK run 47339676264 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+Cause: #3870's Unknown-outcome telemetry in `sdk-rs/engine` and five venue crates, in the combined package.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18772921 (job 145064978646) | 18769920 | 18783232 |
