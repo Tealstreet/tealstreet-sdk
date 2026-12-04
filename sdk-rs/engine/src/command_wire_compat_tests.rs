@@ -66,6 +66,10 @@ mod legacy {
             command: u32,
             ids: Vec<String>,
         },
+        CancelVisibleOrder {
+            command: u32,
+            order: Box<crate::model::Order>,
+        },
         #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
         CancelOrdersWithSymbols {
             command: u32,
@@ -302,6 +306,9 @@ mod legacy {
                 CommandIn::RepairSubscription { topic } => Self::RepairSubscription(topic),
                 CommandIn::PlaceOrders { command, orders } => Self::PlaceOrders { command, orders },
                 CommandIn::CancelOrders { command, ids } => Self::CancelOrders { command, ids },
+                CommandIn::CancelVisibleOrder { command, order } => {
+                    Self::CancelVisibleOrder { command, order }
+                }
                 #[cfg(any(feature = "command-asterdex", feature = "command-kucoinspot"))]
                 CommandIn::CancelOrdersWithSymbols { command, orders } => {
                     Self::CancelOrdersWithSymbols {
@@ -578,6 +585,14 @@ fn examples() -> Vec<Vec<(&'static str, &'static str)>> {
             ("op", r#""placeOrders""#),
             ("command", "2"),
             ("orders", Box::leak(format!("[{order}]").into_boxed_str())),
+        ],
+        vec![
+            ("op", r#""cancelVisibleOrder""#),
+            ("command", "29"),
+            (
+                "order",
+                r#"{"id":"visible","symbol":"BTCUSDT","status":"open","type":"limit","side":"buy","price":90,"amount":1,"filled":0,"remaining":1,"reduceOnly":false,"lastUpdate":0}"#,
+            ),
         ],
         vec![
             ("op", r#""cancelOrders""#),
@@ -1157,4 +1172,17 @@ fn ignored_values_are_validated_like_every_other_value() {
             );
         }
     }
+}
+
+#[test]
+fn visible_cancel_decodes_the_ui_frame_store_row() {
+    let row = include_str!("../tests/fixtures/visible-cancel-order.json");
+    let json = format!(r#"{{"op":"cancelVisibleOrder","command":303,"order":{row}}}"#);
+    let Command::CancelVisibleOrder { command, order } = decode_command(&json).unwrap() else {
+        panic!("expected visible cancel");
+    };
+    assert_eq!(command, 303);
+    assert_eq!(order.id, "resting");
+    assert_eq!(order.symbol, "BTCUSDT");
+    assert_eq!(order.kind, crate::model::OrderType::Limit);
 }

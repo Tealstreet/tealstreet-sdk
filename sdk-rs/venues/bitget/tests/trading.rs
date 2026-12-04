@@ -665,7 +665,7 @@ fn rejected_amend_falls_back_but_cancel_failure_prevents_replacement() {
 }
 
 #[test]
-fn canceling_virtual_child_cancels_parent_and_tombstones_both_siblings() {
+fn canceling_virtual_child_with_its_parent_cancels_parent_and_tombstones_both_siblings() {
     let mut h = Harness::classic();
     order_event(
         &mut h,
@@ -673,7 +673,7 @@ fn canceling_virtual_child_cancels_parent_and_tombstones_both_siblings() {
     );
     h.command(Command::CancelOrders {
         command: 1,
-        ids: vec!["1__stop_loss".into()],
+        ids: vec!["1__stop_loss".into(), "1".into()],
     });
     let (request, p) = body(&mut h, "/batch-cancel-orders");
     assert_eq!(p["orderIdList"], json!([{"orderId":"1"}]));
@@ -1429,7 +1429,7 @@ fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch
             actions.iter().any(|a| matches!(
                 a,
                 Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.legacy_text().contains("456") && error.legacy_text().contains("not found")
+                    if error.legacy_text().contains("456") && error.legacy_text().contains("isn’t among your open orders")
             )),
             "missing cancellation error: {actions:?}"
         );
@@ -1470,7 +1470,7 @@ fn acknowledged_cancel_route_survives_missing_store_preflight_but_not_an_unknown
             assert!(out.iter().any(|a| matches!(
                 a,
                 Action::Notice(Notice::CommandFailed { command: 992, error })
-                    if error.legacy_text().contains("missing") && error.legacy_text().contains("not found")
+                    if error.legacy_text().contains("missing") && error.legacy_text().contains("isn’t among your open orders")
             )));
         } else {
             let cancel = out

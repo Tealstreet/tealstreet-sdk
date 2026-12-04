@@ -123,6 +123,37 @@ sending (TEAL-25): a Classic batch cancel answering 24056 (not existed) on a wro
 symbol would count as done while the order rests on its real one. A listed row's
 own symbol routes its cancel.
 
+A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or a
+page engine's later source snapshot) is cancelled from that kept copy, by its own
+symbol and plan type, in `CancelOrders` and `CancelOrdersWithSymbols` alike
+(AGT-394; Sentry TEALSTREET-NEXT-DZG, where Bitget LOCAL users could not cancel
+orders their Open Orders still showed). A trigger order's copy is used only while
+its plan entry still names its route; a later source frame without it leaves the
+copy unsent rather than guessing a plan type or endpoint. 25204 ends it as done,
+like a listed row; an Unknown or refused answer keeps the copy and is never
+resent. An entry's presets share its native id, so its accepted or 25204 cancel
+also ends the kept copies of `<id>__stop_loss` / `<id>__take_profit` that name
+it as parent, with no second cancel; a stream frame ending the entry does too.
+An id with no row, acknowledgement or kept copy is still refused NotSent and
+never guessed onto a symbol: "Open orders are still loading" while the store's
+orders are unloaded, otherwise "isn’t among your open orders".
+
+An entry's preset TP/SL shares the entry's native id, so cancelling only the leg
+never sends that id to a cancel endpoint, which would end the entry. A Classic leg
+on a listed, open, unfilled limit entry is removed by `modify-order` with that
+preset at `"0"` and the sibling restated, since Classic drops an omitted preset
+([Classic modify-order](https://www.bitget.com/api-doc/contract/trade/Modify-Order):
+"If there was a SL value and a 0 is filled in…, the existing SL will be deleted";
+"modify the preset TPSL will not cancel the old order"). The entry and sibling stay.
+A sibling, here and in a preset leg edit, is restated only while the entry's latest
+state carries it and a live child agrees on its price; a cleared or venue-removed
+leg is never restated, and any disagreement refuses NotSent.
+The reply must echo the entry's id: an Unknown answer keeps every row and is never
+resent, and a refusal changes nothing. A dropped leg's kept copy, an unlisted, partly
+filled or non-limit entry, and any UTA entry leg (v3 `modify-order` needs a qty or
+price beside the preset) are refused NotSent. A leg named with its entry still rides
+the entry's single cancel.
+
 Classic entry presets expose no documented trigger selector; their default is
 UNPROVEN without a DEMO capture. Explicit selections refuse before send, and
 preset children retain only their returned `fill_price` / `mark_price` reference.

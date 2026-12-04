@@ -454,7 +454,7 @@ fn cancellation_missing_from_store_errors_before_any_write_even_in_a_mixed_batch
             actions.iter().any(|action| matches!(
                 action,
                 Action::Notice(Notice::CommandFailed { command: 991, error })
-                    if error.legacy_text().contains("missing-native-order") && error.legacy_text().contains("not found")
+                    if error.legacy_text().contains("missing-native-order") && error.legacy_text().contains("isn’t among your open orders")
             )),
             "missing cancellation error: {actions:?}"
         );

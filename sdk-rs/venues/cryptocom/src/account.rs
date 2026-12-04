@@ -17,6 +17,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// How soon `readPositions` tries again after a read a newer stream row held.
 const FRESH_POSITIONS_RETRY_MS: f64 = 500.0;
+const AMEND_CENSUS_MS: f64 = 250.0;
+const AMEND_CONFIRM_MS: f64 = 2_000.0;
 /// A skipped row is an error only when the store has no copy for it to keep.
 fn skip_level(stored: bool) -> Level {
     if stored { Level::Warn } else { Level::Error }
@@ -107,6 +109,10 @@ pub struct Account {
     order_skips: RowReports<String>,
     /// Stored order ids last seen in the advanced list or channel; the rest are regular.
     advanced_orders: HashSet<String>,
+    /// The census an amend burst asks for 250 ms after its last ack (TEAL-226).
+    pub(crate) amend_census: Option<TimerId>,
+    /// One confirming census 2 s after the burst's last ack, past a lagging replica.
+    pub(crate) amend_confirm: Option<TimerId>,
 }
 
 #[derive(Deserialize)]
@@ -451,6 +457,26 @@ impl Cryptocom {
         } else if !self.account.busy {
             self.account.reconcile_owed = true;
         }
+        self.reconcile(cx);
+    }
+    /// An amend ack is "simply a confirmation of the request", so the burst it ends
+    /// gets a census and a confirming one; neither waits for the 10 s poll.
+    pub(crate) fn schedule_amend_census(&mut self, cx: &mut Cx<'_, Pending>) {
+        for timer in [
+            self.account.amend_census.take(),
+            self.account.amend_confirm.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            cx.clear_timer(timer);
+        }
+        self.account.amend_census = Some(cx.set_timer(AMEND_CENSUS_MS));
+        self.account.amend_confirm = Some(cx.set_timer(AMEND_CONFIRM_MS));
+    }
+    /// An owed census reads orders in the next cycle, or right after the running one.
+    pub(crate) fn amend_census_due(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.reconcile_owed = true;
         self.reconcile(cx);
     }
     pub(crate) fn reconcile(&mut self, cx: &mut Cx<'_, Pending>) {

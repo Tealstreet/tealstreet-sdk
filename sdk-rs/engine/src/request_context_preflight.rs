@@ -142,6 +142,24 @@ impl ContextRegistry {
         }
     }
 
+    /// A write Preflight holding exactly `attempts` physical attempts, outside
+    /// every delivery, whose failure seal holds once they are discarded.
+    pub(in crate::engine) fn unsent_preflight_sealable(
+        &self,
+        preflight: &Preflight,
+        attempts: usize,
+    ) -> bool {
+        self.preflight_owner(preflight).is_ok_and(|owner| {
+            let CommandPhase::Preflight(state) = &owner.phase else {
+                unreachable!()
+            };
+            state.policy.purpose == PreflightPurpose::WriteAfterReads
+                && owner.pending == attempts
+                && owner.deliveries == 0
+                && state.validate_seal(None, true, 0, 0).is_ok()
+        })
+    }
+
     fn inherit_preflight_uncertainty(&mut self, preflight: &Preflight) -> Result<(), Error> {
         let owner = self.preflight_owner(preflight)?;
         let CommandPhase::Preflight(state) = &owner.phase else {

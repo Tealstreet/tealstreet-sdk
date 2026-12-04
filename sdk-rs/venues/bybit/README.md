@@ -83,6 +83,21 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   so the symbol is proven. Any other caller's rowless id is refused NotSent before
   sending (TEAL-25), since `110001` on a wrong symbol would satisfy the cancel while
   the order rests on its real one. A listed row's own symbol routes its cancel.
+- A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or
+  a page engine's later source snapshot) is cancelled from that kept copy, by its
+  own symbol, in `CancelOrders` and `CancelOrdersWithSymbols` alike (AGT-394,
+  TEAL-289). An accepted cancel or a `110001`/`170213` answer ends the copy, and
+  the kept copies of its attached `<id>__stop_loss` / `<id>__take_profit` legs
+  that name it as parent; an Unknown answer keeps them all and is never resent.
+  `110001` still leaves listed rows for the order read, since it may be a fill.
+  Unknown includes a parseable HTTP 5xx body with a `110001`/`170213` row: the
+  [error codes](https://bybit-exchange.github.io/docs/v5/error) and
+  [batch cancel contract](https://bybit-exchange.github.io/docs/v5/order/batch-cancel)
+  give no guarantee that an absence code overrides a server error (TEAL-300).
+  An id with no row or kept copy is refused NotSent unless
+  `CancelOrdersWithSymbols` carries `own_orders`, and is otherwise never guessed
+  onto a symbol: "Open orders are still loading" while the store's orders are
+  unloaded, otherwise "isn’t among your open orders".
 - Protective-edit proof pages can contain ordinary orders without a trigger
   source. The edited/cancelled stop still requires its exact known `triggerBy`;
   missing/changed target evidence fails the proof. A live or executed old stop
@@ -91,6 +106,64 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
 - Private reconnects require the existing correlated auth/subscription handshake
   and REST snapshots. A timeout/transport failure is not proof of a rejected
   order; retain the existing identity-based reconciliation before retrying.
+
+## Balance between wallet events
+
+Bybit's `wallet` and `position` topics push on fills, fees and transfers, never on
+mark moves. While a position is open (and for 30 s after), positions and the wallet
+are re-read over REST every 5 s tick; flat accounts keep the 60 s safety reconcile.
+
+- PnL: a linear position's unrealized PnL moves from the mark its row was valued
+  at to a ticker mark observed strictly after that row (a REST row dates from when
+  its read was sent). Rows without a valid positive `markPrice` keep the venue's
+  PnL and contribute no mark adjustment to `free`, including USDC rows. Inverse,
+  option and HyroTrader rows also keep the venue's figure.
+- Base: when a wallet arrives (and once positions have loaded), each open row's
+  PnL and mark are captured as that wallet saw them. A positions read sent within
+  1 s of a REST wallet read and landing after it recaptures its own rows at the
+  read's own marks and PnL (never a later tick); a push is newer than any read in
+  flight and keeps its own. A USDC row valued at the store's ticker dates from its
+  arrival, so it is never recaptured. A wallet pushed before positions loaded takes
+  its base from the first positions read; rows a snapshot removed leave the base. A position opened after its wallet joins the
+  base at its first mark and PnL.
+- `total` is equity less the captured PnL of the same rows `upnl` covers, so
+  `total + upnl` is the wallet's equity when it arrives and no later read moves
+  `total`. Before positions load, and on HyroTrader, it stays `equity − PnL`.
+- Unified `free` carries the mark adjustment of the remaining open linear
+  contracts since capture. On a size increase, the existing contracts retain their
+  adjustment and the added contracts start at the new row's valuation mark; later
+  marks apply to the combined size. A reduction retains the remaining size's
+  proportional share, and a close or side reversal drops the old adjustment.
+  These rules apply to position pushes and REST rows alike. Missing anchors drop
+  the adjustment; a later anchored row starts at its own mark. Fills' realized
+  PnL, fees and margin changes wait for their wallet push or the next successful
+  wallet read (scheduled every 5 s while open); network delay or failure can extend
+  that wait. They are not inferred from a size change. If that push
+  beats the fill's position frame, `total` keeps the closed row's PnL until the
+  next successful wallet read. Classic and coin-only `free` and
+  `used` wait for the next wallet.
+- A wallet push drops any wallet read still in flight, so an older read never
+  overwrites it.
+
+## Amend acknowledgements (TEAL-226)
+
+A `/v5/order/amend` ack (`retCode` 0) only means Bybit accepted the edit, so on
+every variant it answers the command and moves no row. Amending an order's
+price, size or trigger, and clearing an attached `stopLoss`/`takeProfit` (an
+amend to `0`), both ask for an order census (a reconciliation snapshot on
+HyroTrader). The census goes out 250 ms after the last ack, past the replica lag
+a write can leave, and one confirming census follows 2 s after it, for a replica
+that lagged past the first: frames never remove a cleared leg. A burst of acks
+shares both, so it costs two reads. That census and the private
+order frames are the only things that move order rows or their legs, under the
+existing census ordering: the fresh-row merge and the engine's per-symbol refusal
+keep anything written after the census went out. Frames keep master's rule: they add or
+update rows and never remove a leg, since a delayed frame could otherwise remove a
+newer one. A cleared leg goes when the census lands.
+
+On Linear the amended price usually shows from its private frame. Demo,
+HyroTrader and Brazil have no reliable private order stream, so they show it one
+REST round trip after the ack, when the census lands, instead of at the ack.
 
 ## Bybit REST write pacing
 
@@ -123,12 +196,18 @@ may already have cancelled a stop retain Unknown and Open Orders guidance.
 This per-engine budget cannot account for another app or engine using the same UID.
 
 Create-batch may acknowledge a reduce-only peer resize alongside the new order.
+Any order whose fill shrinks the position does this, reduce-only or not (live,
+2026-12-03: a marketable plain sell listed the new order, then the resized peer).
 Immediately before dispatch, the native plan snapshots bounded open, nonvirtual,
-same-symbol/same-side reduce-only peer IDs, only for an entirely reduce-only batch.
+same-symbol/same-side reduce-only peer IDs for every create-batch, each with the
+request rows that could resize it. In hedge mode only a row closing that leg
+counts (Sell on `positionIdx` 1, Buy on 2); an opening row never shrinks a position.
 Aligned response/status rows may subtract those known peers; requested echoes
 match their targets, and a single remaining unnamed identity is unambiguous.
 Multiple unnamed new identities, foreign/duplicate IDs, conflicting echoes,
-misaligned arrays or a rejected peer remain Unknown without resending. The peer
+misaligned arrays, a rejected peer, or a peer without an accepted caller row on
+its own symbol and side (nothing else could have resized it) remain Unknown
+without resending. The peer
 is never a caller result or algo-owned order; its private stream owns its state.
 Scope decoding shares the acknowledgement field codec, and duplicate checks
 borrow identities before moving caller results. Membership checks copy no ID strings.
