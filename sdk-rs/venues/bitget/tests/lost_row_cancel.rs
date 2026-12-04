@@ -782,10 +782,11 @@ fn uta_dropped_presets_named_with_their_entry_use_one_regular_cancel() {
         200,
         r#"{"code":"00000","data":{"orderId":"1"}}"#,
     );
-    assert!(h
-        .done
-        .iter()
-        .any(|(id, result)| *id == 73 && result.is_ok()));
+    assert!(
+        h.done
+            .iter()
+            .any(|(id, result)| *id == 73 && result.is_ok())
+    );
     for id in PRESET_TREE {
         assert!(h.engine.store().lost_order(id).is_none(), "{id}");
     }
@@ -795,9 +796,11 @@ fn uta_dropped_presets_named_with_their_entry_use_one_regular_cancel() {
 fn uta_dropped_presets_need_their_regular_parent_and_never_cancel_it_alone() {
     for keep_parent in [false, true] {
         let mut h = uta();
-    h.private_message(r#"{"arg":{"topic":"order"},"data":[{"category":"usdt-futures","orderId":"1","symbol":"BTCUSDT","qty":"2","price":"90","side":"buy","orderType":"limit","status":"live","stopLoss":"80","takeProfit":"120"}]}"#);
+        h.private_message(r#"{"arg":{"topic":"order"},"data":[{"category":"usdt-futures","orderId":"1","symbol":"BTCUSDT","qty":"2","price":"90","side":"buy","orderType":"limit","status":"live","stopLoss":"80","takeProfit":"120"}]}"#);
         let parent = h.engine.store().order("1").unwrap().clone();
-        h.engine.store_mut().set_orders(if keep_parent { vec![parent] } else { vec![] });
+        h.engine
+            .store_mut()
+            .set_orders(if keep_parent { vec![parent] } else { vec![] });
         h.requests.clear();
         cancel(&mut h, 74, "1__stop_loss");
         assert!(h.requests.is_empty(), "a leg alone must not end its entry");
