@@ -3397,7 +3397,7 @@ GRVT entry-cancel cascade (round 14). At #3989 head `0b4648ae`, Rust SDK run 473
 their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
 The raise is the commit that adds this entry.
 
-Growth against master `de45f62c` (this PR's base; master run 47316187277): grvt +57133 B (master 2284448 B).
+Growth against master `de45f62c` (this PR's base; master run 47316187277): grvt +57133 B (master 2284448 B). Master's combined size isn't printed (its run kept the full 10 KiB reserve under cap 18778112, so master ≤ 18767872 B); combined growth is therefore ≥ 44697 B.
 Cause: #3989's entry-cancel TP/SL cascade and fill-evidence retention in `sdk-rs/venues/grvt`.
 
 | module | measured B | cap before | cap after |
