@@ -412,7 +412,7 @@
     },
     {
       "venue": "asterdex",
-      "tapeSha256": "9941df213c594643872536d4633d7ed57a1d0b221df103420205a38f384731f3",
+      "tapeSha256": "95e896f61f9b3241aafbad544706d97ec8e2cd34e35f3c70acb3dc0474381d8c",
       "tape": "sdk-rs/harness/tapes/asterdex-private.jsonl",
       "diagnostics": [
         {
@@ -421,7 +421,6 @@
             "account orders[0].timeInForce",
             "account orders[1].timeInForce",
             "account orders[2].timeInForce",
-            "account orders[3].timeInForce",
             "checkpoint 0 account.orders[0].timeInForce",
             "checkpoint 1 account.orders[0].timeInForce",
             "checkpoint 2 account.orders[0].timeInForce",
@@ -430,20 +429,15 @@
             "checkpoint 3 account.orders[1].timeInForce",
             "checkpoint 4 account.orders[0].timeInForce",
             "checkpoint 4 account.orders[1].timeInForce",
-            "checkpoint 4 account.orders[2].timeInForce",
             "checkpoint 5 account.orders[0].timeInForce",
             "checkpoint 5 account.orders[1].timeInForce",
-            "checkpoint 5 account.orders[2].timeInForce",
             "checkpoint 6 account.orders[0].timeInForce",
             "checkpoint 6 account.orders[1].timeInForce",
-            "checkpoint 6 account.orders[2].timeInForce",
             "checkpoint 7 account.orders[0].timeInForce",
             "checkpoint 7 account.orders[1].timeInForce",
-            "checkpoint 7 account.orders[2].timeInForce",
             "checkpoint 8 account.orders[0].timeInForce",
             "checkpoint 8 account.orders[1].timeInForce",
-            "checkpoint 8 account.orders[2].timeInForce",
-            "checkpoint 8 account.orders[3].timeInForce"
+            "checkpoint 8 account.orders[2].timeInForce"
           ]
         },
         {
@@ -452,7 +446,6 @@
             "account orders[0].clientOrderId",
             "account orders[1].clientOrderId",
             "account orders[2].clientOrderId",
-            "account orders[3].clientOrderId",
             "checkpoint 0 account.orders[0].clientOrderId",
             "checkpoint 1 account.orders[0].clientOrderId",
             "checkpoint 2 account.orders[0].clientOrderId",
@@ -461,27 +454,47 @@
             "checkpoint 3 account.orders[1].clientOrderId",
             "checkpoint 4 account.orders[0].clientOrderId",
             "checkpoint 4 account.orders[1].clientOrderId",
-            "checkpoint 4 account.orders[2].clientOrderId",
             "checkpoint 5 account.orders[0].clientOrderId",
             "checkpoint 5 account.orders[1].clientOrderId",
-            "checkpoint 5 account.orders[2].clientOrderId",
             "checkpoint 6 account.orders[0].clientOrderId",
             "checkpoint 6 account.orders[1].clientOrderId",
-            "checkpoint 6 account.orders[2].clientOrderId",
             "checkpoint 7 account.orders[0].clientOrderId",
             "checkpoint 7 account.orders[1].clientOrderId",
-            "checkpoint 7 account.orders[2].clientOrderId",
             "checkpoint 8 account.orders[0].clientOrderId",
             "checkpoint 8 account.orders[1].clientOrderId",
-            "checkpoint 8 account.orders[2].clientOrderId",
-            "checkpoint 8 account.orders[3].clientOrderId"
+            "checkpoint 8 account.orders[2].clientOrderId"
           ]
         },
         {
-          "divergence": "Open-order lifecycle, bracket shape, terminal retention or economic fields differ at this boundary.",
+          "divergence": "AsterDEX V1 amend (TEAL-245): Aster retired the V1 order routes, so Rust refuses the V1 limit amend of 1002 before any write and cancels 1002 at its original price; the legacy TS reference cancels it and places replacement 1003. The amend result, the replacement rows and the impl-tagged amend frames (waits on the Rust side) differ; every other record is shared.",
           "keys": [
-            "checkpoint 3 account.orders[1].status",
-            "checkpoint 5 account.orders[2].status"
+            "account orders.length",
+            "account orders[2].amount",
+            "account orders[2].id",
+            "account orders[2].price",
+            "account orders[2].remaining",
+            "account orders[2].status",
+            "account orders[3]",
+            "checkpoint 4 account.orders.length",
+            "checkpoint 4 account.orders[1].status",
+            "checkpoint 4 account.orders[2]",
+            "checkpoint 4 recordIndex",
+            "checkpoint 5 account.orders.length",
+            "checkpoint 5 account.orders[2]",
+            "checkpoint 5 recordIndex",
+            "checkpoint 6 account.orders.length",
+            "checkpoint 6 account.orders[2]",
+            "checkpoint 7 account.orders.length",
+            "checkpoint 7 account.orders[2]",
+            "checkpoint 8 account.orders.length",
+            "checkpoint 8 account.orders[2].amount",
+            "checkpoint 8 account.orders[2].id",
+            "checkpoint 8 account.orders[2].price",
+            "checkpoint 8 account.orders[2].remaining",
+            "checkpoint 8 account.orders[2].status",
+            "checkpoint 8 account.orders[3]",
+            "command results[1].error",
+            "command results[1].ok"
           ]
         }
       ]

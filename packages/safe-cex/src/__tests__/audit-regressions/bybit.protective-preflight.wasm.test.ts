@@ -31,8 +31,10 @@ async function account(
   let fault: ReadFault = 'none';
   let afterCancel = () => {};
   let heldProof: { axis: ProofAxis; entered: () => void; resume: Promise<void> } | undefined;
-  let heldCancel: { entered: () => void; resume: Promise<void> } | undefined;
-  let beforeCancelReady: (() => void) | undefined;
+  let heldWrite: { path: string; entered: () => void; resume: Promise<void> } | undefined;
+  let beforeWriteReady: { path: string; callback: () => void } | undefined;
+  // TEAL-312: Bybit refuses native Partial stop edits it cannot apply with 110060.
+  let amendReply: 'unsupported' | 'accepted' = 'unsupported';
   let owner: Owner;
   const original = {
     category: 'linear',
@@ -75,10 +77,10 @@ async function account(
   const transport = (role: string): Transport => ({
     prepareHttp: async function (request) {
       const prepared = await prepareRecordedHttp.call(this, request);
-      const cancelling = role === 'page' && new URL(request.url).pathname.includes('/order/cancel');
-      if (cancelling && heldCancel) {
-        const held = heldCancel;
-        heldCancel = undefined;
+      const writePath = role === 'page' ? new URL(request.url).pathname : '';
+      if (heldWrite && writePath.includes(heldWrite.path)) {
+        const held = heldWrite;
+        heldWrite = undefined;
         held.entered();
         await held.resume;
       }
@@ -89,9 +91,9 @@ async function account(
           return {
             ...bound,
             ready() {
-              if (cancelling && beforeCancelReady) {
-                const before = beforeCancelReady;
-                beforeCancelReady = undefined;
+              if (beforeWriteReady && writePath.includes(beforeWriteReady.path)) {
+                const before = beforeWriteReady.callback;
+                beforeWriteReady = undefined;
                 before();
               }
               return bound.ready();
@@ -212,6 +214,23 @@ async function account(
           break;
         case '/v5/position/trading-stop':
           result = {};
+          break;
+        case '/v5/order/amend':
+          if (amendReply === 'unsupported') {
+            return {
+              status: 200,
+              body: new TextEncoder().encode(
+                JSON.stringify({
+                  retCode: 110060,
+                  retMsg: 'Under full TP/SL mode, it is not allowed to modify TP/SL',
+                  result: {},
+                  retExtInfo: {},
+                }),
+              ),
+            };
+          }
+          original.triggerPrice = JSON.parse(body ?? '{}').triggerPrice;
+          result = { orderId: original.orderId, orderLinkId: '' };
           break;
         default:
           throw new Error(`Unexpected fixture request ${method} ${path}`);
@@ -348,14 +367,17 @@ async function account(
     changeOwner: (value: Owner) => {
       owner = value;
     },
-    pauseCancel: () => {
+    acceptAmend: () => {
+      amendReply = 'accepted';
+    },
+    pauseWrite: (path: string) => {
       const entered = Promise.withResolvers<void>();
       const resumed = Promise.withResolvers<void>();
-      heldCancel = { entered: entered.resolve, resume: resumed.promise };
+      heldWrite = { path, entered: entered.resolve, resume: resumed.promise };
       return { entered: entered.promise, resume: resumed.resolve };
     },
-    beforeCancelReady: (callback: () => void) => {
-      beforeCancelReady = callback;
+    beforeWriteReady: (path: string, callback: () => void) => {
+      beforeWriteReady = { path, callback };
     },
     pauseProof: (axis: ProofAxis = 'target') => {
       const entered = Promise.withResolvers<void>();
@@ -409,7 +431,11 @@ describe('Bybit frame-fed COSIGNED protective edit preflight (real WASM)', () =>
       release();
     }
     await expect(result).resolves.toBe('applied');
-    expect(fixture.writes().map((call) => call.path)).toEqual(['/v5/order/cancel-batch', '/v5/position/trading-stop']);
+    expect(fixture.writes().map((call) => call.path)).toEqual([
+      '/v5/order/amend',
+      '/v5/order/cancel-batch',
+      '/v5/position/trading-stop',
+    ]);
   }, 15_000);
 
   for (const localPage of [false, true]) {
@@ -431,6 +457,7 @@ describe('Bybit frame-fed COSIGNED protective edit preflight (real WASM)', () =>
           if (transition === 'unchanged') {
             await expect(result).resolves.toEqual([]);
             expect(fixture.writes().map((call) => call.path)).toEqual([
+              '/v5/order/amend',
               '/v5/order/cancel-batch',
               '/v5/position/trading-stop',
             ]);
@@ -451,7 +478,50 @@ describe('Bybit frame-fed COSIGNED protective edit preflight (real WASM)', () =>
     it(`rechecks owner after deferred cancel preparation on a ${localPage ? 'local' : 'remote'} page`, async () => {
       const fixture = await account('StopLoss', 'Partial', localPage);
       fixture.bindOwner();
-      const gate = fixture.pauseCancel();
+      const gate = fixture.pauseWrite('/order/cancel');
+      const result = fixture.edit().catch((error: unknown) => error);
+      try {
+        await gate.entered;
+        fixture.changeOwner({ ownerId: 'B', generation: 2 });
+      } finally {
+        gate.resume();
+      }
+      const error = await result;
+      // The native amend was refused (110060), so the fenced cancel leaves the edit rejected.
+      expect(error).toMatchObject({
+        outcome: 'rejected',
+        venueCode: '110060',
+        elements: [
+          { index: 0, status: 'notSent' },
+          { index: 1, status: 'notSent', error: { outcome: 'notSent' } },
+          { index: 2, status: 'notSent' },
+        ],
+      });
+      expect(fixture.writes().map((call) => call.path)).toEqual(['/v5/order/amend']);
+      expect(fixture.page.store.orders).toContainEqual(fixture.order);
+    }, 15_000);
+    it(`rechecks owner after cancel readiness on a ${localPage ? 'local' : 'remote'} page`, async () => {
+      const fixture = await account('StopLoss', 'Partial', localPage);
+      fixture.bindOwner();
+      fixture.beforeWriteReady('/order/cancel', () => fixture.changeOwner({ ownerId: 'B', generation: 2 }));
+      const error = await fixture.edit().catch((error: unknown) => error);
+      // The native amend was refused (110060), so the fenced cancel leaves the edit rejected.
+      expect(error).toMatchObject({
+        outcome: 'rejected',
+        venueCode: '110060',
+        elements: [
+          { index: 0, status: 'notSent' },
+          { index: 1, status: 'notSent', error: { outcome: 'notSent' } },
+          { index: 2, status: 'notSent' },
+        ],
+      });
+      expect(fixture.writes().map((call) => call.path)).toEqual(['/v5/order/amend']);
+      expect(fixture.page.store.orders).toContainEqual(fixture.order);
+    }, 15_000);
+    it(`rechecks owner after deferred native amend preparation on a ${localPage ? 'local' : 'remote'} page`, async () => {
+      const fixture = await account('StopLoss', 'Partial', localPage);
+      fixture.bindOwner();
+      const gate = fixture.pauseWrite('/order/amend');
       const result = fixture.edit().catch((error: unknown) => error);
       try {
         await gate.entered;
@@ -462,10 +532,10 @@ describe('Bybit frame-fed COSIGNED protective edit preflight (real WASM)', () =>
       await expect(result).resolves.toMatchObject({ outcome: 'notSent' });
       expect(fixture.writes()).toEqual([]);
     }, 15_000);
-    it(`rechecks owner after cancel readiness on a ${localPage ? 'local' : 'remote'} page`, async () => {
+    it(`rechecks owner after native amend readiness on a ${localPage ? 'local' : 'remote'} page`, async () => {
       const fixture = await account('StopLoss', 'Partial', localPage);
       fixture.bindOwner();
-      fixture.beforeCancelReady(() => fixture.changeOwner({ ownerId: 'B', generation: 2 }));
+      fixture.beforeWriteReady('/order/amend', () => fixture.changeOwner({ ownerId: 'B', generation: 2 }));
       await expect(fixture.edit()).rejects.toMatchObject({ outcome: 'notSent' });
       expect(fixture.writes()).toEqual([]);
     }, 15_000);
@@ -474,7 +544,7 @@ describe('Bybit frame-fed COSIGNED protective edit preflight (real WASM)', () =>
       fixture.bindOwner();
       fixture.afterCancel(() => fixture.changeOwner({ ownerId: 'B', generation: 2 }));
       await expect(fixture.edit()).rejects.toMatchObject({ outcome: 'unknown' });
-      expect(fixture.writes().map((call) => call.path)).toEqual(['/v5/order/cancel-batch']);
+      expect(fixture.writes().map((call) => call.path)).toEqual(['/v5/order/amend', '/v5/order/cancel-batch']);
       await expect(
         fixture.page.placeOrder({
           symbol: 'BTCUSDT',
@@ -500,6 +570,7 @@ describe('Bybit frame-fed COSIGNED protective edit preflight (real WASM)', () =>
       await expect(fixture.source.readPositions()).rejects.toThrow('Signing provider');
       await expect(fixture.edit()).resolves.toEqual([]);
       expect(fixture.writes().map((call) => call.path)).toEqual([
+        '/v5/order/amend',
         '/v5/order/cancel-batch',
         '/v5/position/trading-stop',
       ]);
@@ -528,26 +599,49 @@ describe('Bybit frame-fed COSIGNED protective edit preflight (real WASM)', () =>
       await expect(fixture.edit()).rejects.toMatchObject({ outcome: 'notSent' });
       expect(fixture.writes()).toEqual([]);
     }, 15_000);
-    it(`keeps ${kind} cancel-then-place and post-cancel proof`, async () => {
+    it(`amends ${kind} natively after proof without cancelling`, async () => {
+      const fixture = await account(kind);
+      fixture.acceptAmend();
+      await expect(fixture.edit()).resolves.toEqual(['protective-1']);
+      expect(fixture.writes().map((call) => call.body)).toEqual([
+        `{"category":"linear","symbol":"BTCUSDT","orderId":"protective-1","triggerPrice":"${kind === 'StopLoss' ? 95 : 115}"}`,
+      ]);
+      const calls = fixture.pageCalls();
+      expect(
+        calls
+          .slice(
+            0,
+            calls.findIndex((call) => call.method === 'POST'),
+          )
+          .map((call) => call.path),
+      ).toEqual(['/v5/order/realtime', '/v5/order/realtime', '/v5/order/history']);
+      expect(fixture.rpc).toEqual([]);
+    }, 15_000);
+    it(`keeps ${kind} cancel-then-place and post-cancel proof after a native 110060 refusal`, async () => {
       const fixture = await account(kind);
       await expect(fixture.edit()).resolves.toEqual([]);
       expect(fixture.writes().map((call) => call.path)).toEqual([
+        '/v5/order/amend',
         '/v5/order/cancel-batch',
         '/v5/position/trading-stop',
       ]);
       expect(fixture.writes().map((call) => call.body)).toEqual([
+        `{"category":"linear","symbol":"BTCUSDT","orderId":"protective-1","triggerPrice":"${kind === 'StopLoss' ? 95 : 115}"}`,
         '{"category":"linear","request":[{"symbol":"BTCUSDT","orderId":"protective-1"}]}',
         kind === 'StopLoss'
           ? '{"category":"linear","symbol":"BTCUSDT","positionIdx":0,"tpslMode":"Partial","stopLoss":"95","slTriggerBy":"MarkPrice","slSize":"7"}'
           : '{"category":"linear","symbol":"BTCUSDT","positionIdx":0,"tpslMode":"Partial","takeProfit":"115","tpTriggerBy":"MarkPrice","tpSize":"7"}',
       ]);
       const calls = fixture.pageCalls();
-      const cancelIndex = calls.findIndex((call) => call.method === 'POST');
-      expect(calls.slice(0, cancelIndex).map((call) => call.path)).toEqual([
+      const amendIndex = calls.findIndex((call) => call.path === '/v5/order/amend');
+      const cancelIndex = calls.findIndex((call) => call.path === '/v5/order/cancel-batch');
+      // The proof precedes the first write; the refused amend changed nothing.
+      expect(calls.slice(0, amendIndex).map((call) => call.path)).toEqual([
         '/v5/order/realtime',
         '/v5/order/realtime',
         '/v5/order/history',
       ]);
+      expect(calls.slice(amendIndex + 1, cancelIndex).map((call) => call.path)).toEqual([]);
       expect(calls.slice(cancelIndex + 1, -1).map((call) => call.path)).toEqual([
         '/v5/order/realtime',
         '/v5/order/realtime',
@@ -567,16 +661,17 @@ describe('Bybit frame-fed COSIGNED protective edit preflight (real WASM)', () =>
     fixture.fault('afterCancel');
     await expect(fixture.edit()).rejects.toThrow(/Check your open orders for a second stop/);
     expect(fixture.writes().map((call) => call.path)).toEqual([
+      '/v5/order/amend',
       '/v5/order/cancel-batch',
       '/v5/position/trading-stop',
     ]);
-    expect(fixture.writes()[1]?.body).toContain('"stopLoss":"95"');
+    expect(fixture.writes()[2]?.body).toContain('"stopLoss":"95"');
   }, 15_000);
   it('ends explicitly Unprotected if the signer is lost after cancellation', async () => {
     const fixture = await account('StopLoss');
     fixture.afterCancel(() => fixture.disableSigner());
     await expect(fixture.edit()).rejects.toMatchObject({ protection: 'unprotected' });
-    expect(fixture.writes().map((call) => call.path)).toEqual(['/v5/order/cancel-batch']);
+    expect(fixture.writes().map((call) => call.path)).toEqual(['/v5/order/amend', '/v5/order/cancel-batch']);
   }, 15_000);
   it('does not cancel after the captured order changes during a proof read', async () => {
     const fixture = await account('StopLoss');
