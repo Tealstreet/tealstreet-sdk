@@ -3313,6 +3313,50 @@ in `sdk-rs/engine` (shared row execution), which every venue family links. Maste
 | blofin | 2331334 (job 144898295293) | 2330624 | 2341888 |
 | kucoinspot | 2832133 (job 144898295271) | 2831360 | 2842624 |
 
+## 2026-12-01 — #3869 Binance, BingX and Bitget Unknown telemetry raises the combined cap
+
+#3869 wires the engine-sealed Unknown telemetry hook into Binance, BingX and Bitget.
+At PR head `a75d9778a4d`, Rust SDK run 46532734249 fails `replay combined consumers`
+(job 142251516990): `combined wasm 18286298 exceeds 18285568 bytes`. Every family
+fits. Rule 17 gives ceil((18286298 + 10 KiB) / 1 KiB) KiB = 18296832.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18286298 | 18285568 | 18296832 |
+
+## 2026-12-04 — #3869 raises caps at 3332a814
+
+unknown-outcome telemetry (#3869) At #3869 head `3332a814`, Rust SDK run 47264683201 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18710558 (job 144812967548) | 18703360 | 18721792 |
+| bitget | 3071119 (job 144812967612) | 3068928 | 3082240 |
+
+## 2026-12-04 — #3869 raises caps at f3dab01a
+
+unknown-telemetry (#3869) At #3869 head `f3dab01a`, Rust SDK run 47280449860 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18726137 (job 144865108748) | 18721792 | 18737152 |
+
+## 2026-12-04 — #3869 raises caps at 662786f9
+
+Unknown telemetry for binance, bingx and bitget, after the master merge of e2979bc4. At #3869 head `662786f9`, Rust SDK run 47303703716 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `e2979bc4` (this PR's base; master run 47303447397): bingx +3518 B (master 2480622 B), combined +9571 B (master 18745975 B).
+Cause: #3869's Unknown-outcome telemetry in `sdk-rs/venues/binance`, `bingx` and `bitget`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18755546 (job 144942017180) | 18749440 | 18765824 |
+| bingx | 2484140 (job 144942017396) | 2481152 | 2494464 |
+
 ## 2026-12-03 — #3983 raises the AsterDEX family and combined caps
 
 At #3983 head `8df99792` (master `00a46feb` merged in), Rust SDK run 47022538340 fails
