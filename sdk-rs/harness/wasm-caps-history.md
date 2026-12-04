@@ -7,6 +7,17 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-04 — #4068 combined position completeness after master merge
+
+CI [47377055117](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47377055117)
+at `ddd57bcac33cc08b4ad86b47af6ee50efe0f9d50` measured the optimized combined
+web and Node modules at 18,930,299 bytes (SHA256
+`c1571085d688e9635573ca9faa51a3ffaa4a22cd39640df023ca9f7a4742b056`). Both
+combined-consumer jobs passed all 52 tests before the byte ceiling failed.
+The position completeness changes composed with master exceed the previous
+18,892,800-byte combined ceiling. Restore the 10 KiB reserve, rounded up to KiB:
+18,940,928 bytes. Family ceilings and build flags are unchanged.
+
 ## Cutover values (2026-11-19, master d68c0f8d2053)
 
 - combined: 18087936
