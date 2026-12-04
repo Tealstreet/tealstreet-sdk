@@ -3181,6 +3181,11 @@ ceil((2818738 + 10 KiB) / 1 KiB) KiB = 2829312.
 ## 2026-12-04 — #4024 raises caps at 6fe4f287
 
 TEAL-219 (#4024) At #4024 head `6fe4f287`, Rust SDK run 47261925388 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18709389 (job 144803745585) | 18703360 | 18719744 |
 
 ## 2026-12-03 — #3983 raises the AsterDEX family and combined caps
 
@@ -3216,8 +3221,6 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined | 18709389 (job 144803745585) | 18703360 | 18719744 |
-
 | combined | 18715491 (job 144783298494) | 18703360 | 18725888 |
 | asterdex | 2518091 (job 144783298493) | 2506752 | 2529280 |
 
