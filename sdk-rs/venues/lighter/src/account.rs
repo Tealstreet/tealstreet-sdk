@@ -139,6 +139,13 @@ pub struct Account {
     position_revision: HashMap<String, u64>,
     position_source: HashMap<String, (f64, bool)>,
     order_source: HashMap<String, f64>,
+    /// The venue time (ms) a proven modify executed at, by order id (TEAL-219).
+    modify_executed: HashMap<String, f64>,
+    /// What orders each order's applied writes against a proven modify (TEAL-219).
+    frame_times: HashMap<String, FrameTimes>,
+    /// Counts applied order writes no venue time orders, so a modify can tell
+    /// whether one landed after it was planned.
+    unordered_writes: u64,
     order_revision: HashMap<String, u64>,
     settings_revision: HashMap<String, u64>,
     suppressed: HashSet<String>,
@@ -300,6 +307,13 @@ struct PositionWire<'a> {
     timestamp: Option<Num>,
     #[serde(default)]
     transaction_time: Option<Num>,
+}
+/// The latest venue `transaction_time` (ms) among an order's applied writes, and
+/// the `unordered_writes` count at its latest write carrying none.
+#[derive(Default)]
+struct FrameTimes {
+    latest: f64,
+    unordered: u64,
 }
 #[derive(Default, Deserialize)]
 pub(crate) struct OrderWire<'a> {
@@ -663,7 +677,7 @@ fn normalized(text: &str) -> String {
     text.to_ascii_uppercase().replace(['-', ' '], "_")
 }
 /// Seconds, milliseconds or microseconds to milliseconds.
-fn venue_millis(time: f64) -> f64 {
+pub(crate) fn venue_millis(time: f64) -> f64 {
     if time >= 100_000_000_000_000.0 {
         time / 1000.0
     } else {
@@ -1036,6 +1050,12 @@ impl Lighter {
         self.account.orders_again |= self.account.orders_inflight && !cx.reconcile_reask();
         self.refresh_orders(cx);
     }
+    /// A census that must read the state after a write: one already in flight may
+    /// predate it, so another follows once that settles, answered or failed.
+    pub(crate) fn refresh_orders_after_write(&mut self, cx: &mut Cx<'_, Pending>) {
+        self.account.orders_again |= self.account.orders_inflight;
+        self.refresh_orders(cx);
+    }
     fn orders_settled(&mut self, cx: &mut Cx<'_, Pending>) {
         self.account.orders_inflight = false;
         if std::mem::take(&mut self.account.orders_again) {
@@ -1081,6 +1101,8 @@ impl Lighter {
         self.account.suppressed.contains(id)
     }
     pub(crate) fn record_cancel(&mut self, id: &str, _now: f64) {
+        self.account.modify_executed.remove(id);
+        self.account.frame_times.remove(id);
         self.protection.originals.remove(id);
         self.protection.complex.remove(id);
         self.account.revision += 1;
@@ -1100,6 +1122,37 @@ impl Lighter {
         self.account
             .order_revision
             .insert(id.into(), self.account.revision);
+    }
+    /// A proven modify of `id` executed at venue time `at` (ms): an order frame
+    /// carrying an earlier venue time was sent before it and is stale (TEAL-219).
+    pub(crate) fn record_modify_executed(&mut self, id: &str, at: f64) {
+        let executed = self.account.modify_executed.entry(id.into()).or_insert(at);
+        *executed = executed.max(at);
+    }
+    /// The `unordered_writes` count a modify planned now is compared against.
+    pub(crate) fn unordered_writes(&self) -> u64 {
+        self.account.unordered_writes
+    }
+    /// Whether a modify executed at venue time `at` (ms), planned at unordered-write
+    /// count `planned`, may move the row: every write since planning is stamped
+    /// before the tx, and none at or after it. An untimed frame or census row since
+    /// planning cannot be ordered, even one back at the planned value.
+    pub(crate) fn modify_movable(&self, id: &str, at: f64, planned: u64) -> bool {
+        self.account
+            .frame_times
+            .get(id)
+            .is_none_or(|times| times.latest < at && times.unordered <= planned)
+    }
+    /// Records an applied write to order `id`, by its venue `transaction_time` (ms).
+    fn note_order_write(&mut self, id: &str, venue_time: Option<f64>) {
+        let times = self.account.frame_times.entry(id.into()).or_default();
+        match venue_time {
+            Some(time) => times.latest = times.latest.max(time),
+            None => {
+                self.account.unordered_writes += 1;
+                times.unordered = self.account.unordered_writes;
+            }
+        }
     }
     pub(crate) fn record_placement(&mut self, order: Order) {
         self.account.revision += 1;
@@ -2222,6 +2275,21 @@ impl Lighter {
             self.census_follow_up(cx, census.started);
             return;
         }
+        // A census row carries no time that orders it against a proven modify.
+        for (order, _) in &census.originals {
+            if !refused.contains(&order.symbol)
+                && self
+                    .account
+                    .order_revision
+                    .get(&order.id)
+                    .copied()
+                    .unwrap_or(0)
+                    <= revision
+                && cx.store.order(&order.id).is_some()
+            {
+                self.note_order_write(&order.id, None);
+            }
+        }
         for (order, raw) in census.originals {
             if !refused.contains(&order.symbol)
                 && self
@@ -2242,6 +2310,12 @@ impl Lighter {
         self.protection
             .complex
             .retain(|id| cx.store.order(id).is_some());
+        self.account
+            .modify_executed
+            .retain(|id, _| cx.store.order(id).is_some());
+        self.account
+            .frame_times
+            .retain(|id, _| cx.store.order(id).is_some());
         cx.store.set_orders_loaded();
         let active = cx
             .store
@@ -2679,10 +2753,25 @@ impl Lighter {
         if let Some(raw) = payload.orders {
             let result = each_row(raw, |row: &RawValue, hint| {
                 if let Ok(Some(mut order)) = self.account_map_order(cx, row, hint) {
-                    if let Some(time) =
-                        event_time(frame.timestamp.as_ref(), frame.transaction_time.as_ref())
-                    {
+                    let frame_time =
+                        event_time(frame.timestamp.as_ref(), frame.transaction_time.as_ref());
+                    if let Some(time) = frame_time {
                         order.last_update = time;
+                    }
+                    // Only the frame's `transaction_time` (the tx that sent it) orders it
+                    // against a proven modify: `updated_at` is whole seconds, a row's own
+                    // time is not shown to advance on every change, and receipt time is local.
+                    let venue_time = frame
+                        .transaction_time
+                        .as_ref()
+                        .map(|n| n.0)
+                        .filter(|&time| time > 0.0)
+                        .map(venue_millis);
+                    if let (Some(time), Some(&executed)) =
+                        (venue_time, self.account.modify_executed.get(&order.id))
+                        && time < executed
+                    {
+                        return;
                     }
                     if self
                         .account
@@ -2695,6 +2784,13 @@ impl Lighter {
                     self.account
                         .order_source
                         .insert(order.id.clone(), order.last_update);
+                    // Only an accepted terminal frame ends the order's records.
+                    if matches!(order.status, OrderStatus::Closed | OrderStatus::Canceled) {
+                        self.account.modify_executed.remove(&order.id);
+                        self.account.frame_times.remove(&order.id);
+                    } else {
+                        self.note_order_write(&order.id, venue_time);
+                    }
                     let client_index = client_order_index(row);
                     self.trade_order_observed(
                         cx,
