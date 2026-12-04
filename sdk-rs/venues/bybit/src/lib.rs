@@ -1495,24 +1495,27 @@ impl BybitLinear {
         let mut topics: Vec<String> = Vec::new();
         let mut held = 0;
         let mut capped = false;
+        let refused = &self.public.refused_topics;
         for (_, topic, symbol, resubscribing) in streams {
+            // A refused stream or ticker takes no slot.
+            let stream = !refused.contains(&topic);
             let ticker = symbol
                 .map(|symbol| format!("tickers.{symbol}"))
-                .filter(|ticker| !topics.contains(ticker));
+                .filter(|ticker| !topics.contains(ticker) && !refused.contains(ticker));
             // An older stream never displaces a newer one, nor its ticker.
-            if topics.len() + held + 1 + usize::from(ticker.is_some()) > HYRO_TOPICS_PER_CONNECTION
+            if topics.len() + held + usize::from(stream) + usize::from(ticker.is_some())
+                > HYRO_TOPICS_PER_CONNECTION
             {
                 capped = true;
                 break;
             }
-            if resubscribing {
+            if stream && resubscribing {
                 held += 1;
-            } else {
+            } else if stream {
                 topics.push(topic);
             }
             topics.extend(ticker);
         }
-        topics.retain(|topic| !self.public.refused_topics.contains(topic));
         for ticker in self.ticker_topics(cx) {
             if topics.contains(&ticker) || self.public.refused_topics.contains(&ticker) {
                 continue;

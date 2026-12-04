@@ -99,6 +99,8 @@ pub enum Pending {
         rows: Vec<Market>,
         scope_start: usize,
         incomplete: bool,
+        /// An earlier product page of this chain skipped a malformed row.
+        partial: bool,
         invalid: bool,
     },
     Tickers {
@@ -166,7 +168,6 @@ pub struct Okx {
     skipped_instruments: HashSet<String>,
     /// Instruments skipped as malformed by the catalogue read in flight.
     skipping_instruments: HashSet<String>,
-    catalogue_partial: bool,
 }
 
 fn discovery_read_policy() -> safe_cex_engine::selected_read::ReadPolicy {
@@ -277,7 +278,6 @@ impl Okx {
             retired_refresh_at: None,
             retired_refresh_timer: None,
             skipping_instruments: HashSet::new(),
-            catalogue_partial: false,
         }
     }
 
@@ -467,6 +467,7 @@ impl Okx {
         kind: InstrumentType,
         rows: Vec<Market>,
         incomplete: bool,
+        partial: bool,
     ) {
         let private = self.options.eea && self.credentials.is_some();
         let scope = if private { "account" } else { "public" };
@@ -479,6 +480,7 @@ impl Okx {
                 kind,
                 scope_start: rows.len(),
                 incomplete,
+                partial,
                 rows,
                 invalid: false,
             },
@@ -512,8 +514,7 @@ impl Okx {
             return;
         }
         self.skipping_instruments.clear();
-        self.catalogue_partial = false;
-        self.load_markets(cx, InstrumentType::Swap, Vec::new(), false);
+        self.load_markets(cx, InstrumentType::Swap, Vec::new(), false, false);
     }
 
     fn load_tickers(
@@ -1636,16 +1637,18 @@ impl Venue for Okx {
                 invalid,
                 scope_start,
                 incomplete,
+                partial,
                 ..
             } => 'settle: {
                 let incomplete = incomplete || (invalid && rows.len() == scope_start);
-                self.catalogue_partial |= invalid;
+                // Partiality belongs to this chain: a newer load never clears it.
+                let partial = partial || invalid;
                 if let Some(next) = self.next_instrument_type(kind) {
                     // The settled product retires before the next one is admitted.
                     if let Some(context) = &discovery {
                         let _ = cx.finish_http_context(context);
                     }
-                    self.load_markets(cx, next, rows, incomplete);
+                    self.load_markets(cx, next, rows, incomplete, partial);
                     break 'settle;
                 }
                 self.catalogue_incomplete = incomplete;
@@ -1662,7 +1665,7 @@ impl Venue for Okx {
                     break 'settle;
                 }
                 // A partial catalogue commits so private reads start, and is re-read.
-                if incomplete || self.catalogue_partial {
+                if incomplete || partial {
                     self.public_failed(
                         cx,
                         true,
@@ -1679,18 +1682,22 @@ impl Venue for Okx {
                 // A complete catalogue drops what OKX no longer lists (a delisting);
                 // an instrument the account still holds a position or order in stays.
                 let rows_listed: HashSet<String> = rows.iter().map(|row| row.id.clone()).collect();
-                let listed = (!incomplete && !self.catalogue_partial).then_some(&rows_listed);
+                let listed = (!incomplete && !partial).then_some(&rows_listed);
                 let mut merged = cx.store.markets().to_vec();
-                let before = merged.len();
+                let mut dropped: HashSet<String> = HashSet::new();
                 if let Some(listed) = &listed {
                     let store = &*cx.store;
                     merged.retain(|market| {
-                        listed.contains(&market.id)
+                        let kept = listed.contains(&market.id)
                             || store.positions().iter().any(|p| p.symbol == market.symbol)
-                            || store.orders().iter().any(|o| o.symbol == market.symbol)
+                            || store.orders().iter().any(|o| o.symbol == market.symbol);
+                        if !kept {
+                            dropped.insert(market.symbol.clone());
+                        }
+                        kept
                     });
                 }
-                let removed = merged.len() != before;
+                let removed = !dropped.is_empty();
                 let mut added = false;
                 for row in rows {
                     if let Some(old) = merged.iter_mut().find(|old| old.id == row.id) {
@@ -1701,6 +1708,22 @@ impl Venue for Okx {
                     }
                 }
                 cx.store.set_markets(merged);
+                // A dropped market's last quote leaves with it.
+                if cx
+                    .store
+                    .tickers()
+                    .iter()
+                    .any(|t| dropped.contains(&t.symbol))
+                {
+                    let tickers = cx
+                        .store
+                        .tickers()
+                        .iter()
+                        .filter(|t| !dropped.contains(&t.symbol))
+                        .cloned()
+                        .collect();
+                    cx.store.set_tickers(tickers);
+                }
                 self.startup.ready(cx);
                 let mut skipped = std::mem::take(&mut self.skipping_instruments);
                 skipped.retain(|id| cx.store.market_by_id(id).is_none());

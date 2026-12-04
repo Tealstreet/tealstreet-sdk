@@ -509,3 +509,96 @@ fn a_held_instrument_relisted_after_its_absence_streams_its_refused_topic() {
         }
     }
 }
+
+/// CodeRabbit #4089: a delisted instrument's last ticker leaves with its market.
+#[test]
+fn a_delisted_instruments_ticker_leaves_with_its_market() {
+    let (mut e, public, _) = subscribed();
+    let symbol = e.store().market_by_id(RVN).unwrap().symbol.clone();
+    assert!(e.store().ticker(&symbol).is_some());
+    let btc = e
+        .store()
+        .market_by_id("BTC-USDT-SWAP")
+        .unwrap()
+        .symbol
+        .clone();
+    let kept = e.store().ticker(&btc).cloned().unwrap();
+    refuse_and_refresh(&mut e, public, "open-interest", RVN, MARKET, 4.0);
+    assert!(e.store().market_by_id(RVN).is_none());
+    assert!(
+        e.store().ticker(&symbol).is_none(),
+        "{:?}",
+        e.store().tickers()
+    );
+    assert_eq!(e.store().ticker(&btc), Some(&kept));
+}
+
+/// CodeRabbit #4089: a catalogue chain a newer load superseded must not prune
+/// with the newer chain's partial state. Its first page rejected RVN's row.
+#[test]
+fn a_superseded_catalogue_chain_never_prunes_what_it_rejected() {
+    let mut e = engine(FixtureOptions {
+        eea: true,
+        ..FixtureOptions::default()
+    });
+    e.start(0.0);
+    let listed = format!("{MARKET},{}", MARKET.replace("BTC", "RVN"));
+    let request = take_http(&mut prepared(&mut e, 0.0));
+    reply(&mut e, &request, &envelope(&listed), 1.0);
+    let request = take_http(&mut prepared(&mut e, 1.0));
+    reply(&mut e, &request, &envelope(""), 1.5);
+    let tickers = format!("{TICKER},{}", TICKER.replace("BTC", "RVN"));
+    let request = take_http(&mut prepared(&mut e, 1.5));
+    reply(&mut e, &request, &envelope(&tickers), 2.0);
+    let request = take_http(&mut prepared(&mut e, 2.0));
+    reply(&mut e, &request, &envelope(""), 2.5);
+    let sockets = prepared(&mut e, 2.5);
+    let public = sockets
+        .iter()
+        .find_map(|a| match a {
+            Action::WsConnect { socket, url, .. } if url.ends_with("/public") => Some(*socket),
+            _ => None,
+        })
+        .unwrap();
+    e.handle(3.0, Event::WsOpened { socket: public });
+    prepared(&mut e, 3.0);
+    assert!(e.store().market_by_id(RVN).is_some());
+
+    // The first refusal reads the catalogue; one inside the window waits for its end.
+    let refusal = native_refusal("funding-rate").replace(RVN, "BTC-USDT-SWAP");
+    ws(&mut e, public, &refusal);
+    let mut out = prepared(&mut e, 4.0);
+    let stale_swap = take_http(&mut out);
+    ws(
+        &mut e,
+        public,
+        &native_refusal("open-interest").replace(RVN, "BTC-USDT-SWAP"),
+    );
+    let (timer, at) = prepared(&mut e, 5.0)
+        .iter()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .expect("a refresh at the window's end");
+    let malformed = MARKET
+        .replace("BTC", "RVN")
+        .replace(r#""ctType":"linear""#, r#""ctType":"""#);
+    reply(
+        &mut e,
+        &stale_swap,
+        &envelope(&format!("{MARKET},{malformed}")),
+        at - 2.0,
+    );
+    let stale_futures = take_http(&mut prepared(&mut e, at - 2.0));
+    assert!(is_get(&stale_futures, "instType=FUTURES"));
+    e.handle(at, Event::TimerFired { timer });
+    assert!(markets_refresh(&prepared(&mut e, at)));
+    reply(&mut e, &stale_futures, &envelope(""), at + 1.0);
+    prepared(&mut e, at + 1.0);
+    assert!(
+        e.store().market_by_id(RVN).is_some(),
+        "{:?}",
+        e.store().markets()
+    );
+}

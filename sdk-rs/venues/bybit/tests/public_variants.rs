@@ -818,3 +818,38 @@ fn hyro_sequence_gap_at_the_cap_churns_only_the_gapped_book() {
         ]
     );
 }
+
+/// CodeRabbit #4089: a pair Bybit refused frees its slots before the cap is
+/// applied, so the next newest book streams with its ticker.
+#[test]
+fn hyro_refused_pair_frees_its_slots_for_the_next_newest_book() {
+    let mut h = Harness::started(public_options(Variant::Hyrotrader));
+    load(&mut h, "linear", &many_instruments(40), TICKERS, true);
+    for i in 0..17 {
+        h.command(Command::SubscribeOrderBook {
+            symbol: format!("M{i}USDT"),
+        });
+        h.advance(500.0);
+    }
+    let (live, _) = live_public_topics(&h);
+    assert!(!has_book(&live, "M0USDT"), "{live:?}");
+    let book = live
+        .iter()
+        .find(|t| t.starts_with("orderbook.") && t.ends_with(".M16USDT"))
+        .expect("the newest book is live")
+        .clone();
+    for topic in [book.as_str(), "tickers.M16USDT"] {
+        h.message(
+            "/v5/public/linear",
+            &format!(
+                r#"{{"success":false,"ret_msg":"error:handler not found, topic:{topic}","op":"subscribe"}}"#
+            ),
+        );
+    }
+    h.advance(500.0);
+    let (live, peak) = live_public_topics(&h);
+    assert!(peak <= 32, "Hyro connection reached {peak} topics");
+    assert!(!live.contains(&book) && !live.contains("tickers.M16USDT"));
+    assert!(has_book(&live, "M0USDT"), "{live:?}");
+    assert!(live.contains("tickers.M0USDT"), "{live:?}");
+}

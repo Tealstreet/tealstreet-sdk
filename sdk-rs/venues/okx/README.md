@@ -10,8 +10,10 @@ from reconnect replay and reported once, as a warning; a repeat refusal of it
 (a reconnect race, the unsubscribe's own refusal) is not reported again.
 Retirement refreshes instruments at most once a minute; a retirement inside that
 window refreshes them when it ends rather than not at all. A complete refreshed
-catalogue drops instruments OKX no longer lists unless the account holds a
-position or order in them; a partial one only adds and updates.
+catalogue drops instruments OKX no longer lists, with their last ticker, unless
+the account holds a position or order in them; a partial one only adds and
+updates. Partiality belongs to one catalogue read, so a newer read never turns an
+older partial one into a pruning one.
 
 Only a topic OKX refuses retires. A held instrument a complete catalogue omits
 keeps its store row and keeps streaming every topic OKX has not refused. A
