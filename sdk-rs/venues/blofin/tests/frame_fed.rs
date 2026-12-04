@@ -234,3 +234,54 @@ fn a_confirmed_margin_mode_outlasts_a_stale_source_frame_until_it_agrees() {
     let body = h.take("/trade/batch-orders").body.unwrap();
     assert!(body.contains(r#""marginMode":"isolated""#), "{body}");
 }
+
+#[test]
+fn a_stale_page_cancels_a_visible_row_missing_from_its_store() {
+    let mut source = Harness::new();
+    source.open_private();
+    source.seed();
+    source.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","price":"60000","state":"live"}]}"#);
+    let visible = source.e.store().order("12").unwrap().clone();
+    source.e.store_mut().set_orders(vec![]);
+    let frame = source.e.snapshot_frame(source.now).to_vec();
+    let mut h = Harness::frame_fed();
+    h.e.apply_frame(h.now, &frame, true).unwrap();
+    assert!(h.e.apply_frame(h.now, &[0], false).is_err());
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelSymbolOrders {
+            command: 20,
+            symbol: "BTCUSDT".into(),
+        }),
+    );
+    h.collect();
+    assert!(h.pending.is_empty());
+    assert!(!failed(&h, 20));
+    assert!(h.e.store().lost_order("12").is_none());
+    h.handle(
+        1.0,
+        Event::Command(Command::CancelVisibleOrder {
+            command: 21,
+            order: Box::new(visible),
+        }),
+    );
+    h.collect();
+    let request = h.take("cancel-batch-orders");
+    assert!(
+        request
+            .body
+            .as_deref()
+            .unwrap()
+            .contains(r#""orderId":"12""#)
+    );
+    h.respond(
+        request,
+        r#"{"code":"0","data":[{"orderId":"12","code":"0"}]}"#,
+    );
+    assert!(!failed(&h, 21));
+    assert!(
+        h.actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 21, .. })))
+    );
+}

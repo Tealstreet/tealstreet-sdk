@@ -2120,6 +2120,7 @@ fn command_id(command: &mut Command) -> Option<&mut u32> {
         | Command::PlaceOrders { command, .. }
         | Command::CancelOrders { command, .. }
         | Command::CancelOrdersWithSymbols { command, .. }
+        | Command::CancelVisibleOrder { command, .. }
         | Command::AmendOrder { command, .. }
         | Command::AmendOrderWithSymbol { command, .. }
         | Command::CancelSymbolOrders { command, .. }
