@@ -155,12 +155,28 @@ same `CancelOrders`/`CancelOrdersWithSymbols` command:
    order, so it is named, never counted as resolved. A cascaded PM
    leg's cancel is proven like any PM algo cancel (see PM algo cancel read-back).
 
+**A known fill always wins.** Any fill this session has seen for the entry keeps
+its legs, even when a later read-back reports none: its store row or lost copy,
+a cancel answer, a read-back, an order frame or an open-orders snapshot. Binance's
+cumulative fill per order ID is kept for the session and never evicted, so the
+evidence outlives the 16,384-trade dedupe window. It is checked at the read-back,
+at each leg read, before each leg cancel is sent, and once more as the command
+ends. A fill seen after a leg was cancelled keeps every leg not yet cancelled and
+names each cancelled one as possibly leaving the position unprotected, to be
+placed again; that command fails with outcome None even when every cancel was
+acknowledged. A fill Binance reports only after the command ended cannot change
+its result.
+
 A rowless own order's stand-in (see Lost-row cancels) is read back too on
 USD-M and COIN-M, since only Binance's row shows its link; on PM its client ID
-shows it. Legs come from Binance, not the store, so a cancel sent before the
-private stream delivers them still finds them. Each of these ends the command by naming
-what may stay open:
-- a refused, lost or engine-sealed leg cancel;
+shows it. Until its row is read it is named as an order, not an entry. Legs come
+from Binance, not the store, so a cancel sent before the private stream delivers
+them still finds them. Each of these ends the command by naming what `may still be
+open`:
+- a refused, lost or engine-sealed leg cancel, including a `-2011` answer to a
+  leg cancel, since a leg read `NEW` may since have started triggering;
+- in a command that covers a linked entry, the user's own algo cancel that fails,
+  by its kind and ID (as that entry's leg when its client ID shows it);
 - an entry read-back that fails, belongs to another order, or is not `CANCELED`;
 - a named leg Binance has no record of (`-2013`/`-2011`) on an entry younger than
   `(count + 1) × 40 s + 5 s`, since its placement may still be in flight. Each
@@ -172,7 +188,11 @@ what may stay open:
 - an entry the read-back shows ended with a fill. Its legs stay for the filled
   part, and the command says so. The fill reaches the stored row with the cancel
   reply's own rules, so a `-2011` cancel that marked it cancelled unfilled is
-  corrected.
+  corrected;
+- an entry the read-back shows still open with a fill (`PARTIALLY_FILLED` after a
+  `-2011` cancel). Its fill is kept in the store and with Binance's fill evidence,
+  open orders are read again, and the entry is named as possibly still open with
+  its legs kept.
 
 Every terminal path also names unsent cascade calls, including one a failure
 stops just before sending, such as a PM leg still settling at the command bound. When the detail would

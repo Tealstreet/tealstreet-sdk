@@ -144,9 +144,9 @@ pub fn bounded_notes(venue: &str, entries: &[&str], notes: Vec<String>) -> Strin
         return detailed;
     }
     let mut text = format!(
-        "{venue} couldn’t confirm every order this cancel covered was cancelled, \
-        including the stop-loss and take-profit of its entries. Check your open orders, \
-        including the stop-loss and take-profit of entries"
+        "{venue} couldn’t confirm every order this cancel covered was cancelled, so some, \
+        including the stop-loss and take-profit of its entries, may still be open. Check your \
+        open orders, including the stop-loss and take-profit of entries"
     );
     let mut listed = 0;
     for entry in entries {
@@ -214,5 +214,6 @@ mod tests {
         assert!(text.len() <= NOTE_BUDGET, "{}", text.len());
         assert!(text.contains(&entries[0]));
         assert!(text.ends_with("more"));
+        assert!(text.contains("may still be open"), "{text}");
     }
 }

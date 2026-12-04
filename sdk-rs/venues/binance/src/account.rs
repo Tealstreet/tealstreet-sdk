@@ -3756,6 +3756,16 @@ impl BinanceFutures {
             .map_or(0.0, |(filled, _)| *filled)
     }
 
+    /// A fill Binance reported for a native order that may still be open.
+    pub(crate) fn observe_native_fill(&mut self, symbol: &str, native: u64, filled: f64) {
+        let execution = self
+            .account
+            .native_executed
+            .entry((symbol.to_owned(), native))
+            .or_default();
+        execution.0 = execution.0.max(filled);
+    }
+
     pub(crate) fn observe_native_terminal(
         &mut self,
         cx: &mut Cx<'_, Pending>,

@@ -24,6 +24,10 @@ fn entry_row(client: &str, filled: &str) -> String {
 }
 
 fn ready_with(hedged: bool, client: &str, filled: &str) -> Harness {
+    ready_with_algos(hedged, client, filled, "[]")
+}
+
+fn ready_with_algos(hedged: bool, client: &str, filled: &str, algos: &str) -> Harness {
     let mut h = Harness::started(Options {
         key: Some("api-key".into()),
         secret: Some("secret".into()),
@@ -52,7 +56,7 @@ fn ready_with(hedged: bool, client: &str, filled: &str) -> Harness {
         row = row.replace(r#""positionSide":"BOTH""#, r#""positionSide":"LONG""#);
     }
     h.respond("/fapi/v1/openOrders", 200, &format!("[{row}]"));
-    h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
+    h.respond("/fapi/v1/openAlgoOrders", 200, algos);
     for path in ["/public/ws", "/market/ws", "/private/ws"] {
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });
@@ -880,6 +884,268 @@ fn a_pm_leg_still_settling_at_the_command_bound_is_named() {
         text.contains(&format!(
             "stop-loss leg {PM_LINK}s of cancelled entry {entry}"
         )),
+        "{text}"
+    );
+}
+
+/// A valid private fill frame for entry 77: Binance's own execution evidence.
+fn entry_fill_frame(h: &mut Harness, filled: &str) {
+    h.message(
+        "/private/ws",
+        &format!(
+            r#"{{"e":"ORDER_TRADE_UPDATE","E":3,"T":3,"o":{{"s":"BTCUSDT","c":"{LINK}B","S":"BUY","o":"LIMIT","f":"GTC","q":"0.010","p":"90","ap":"90","sp":"0","x":"TRADE","X":"PARTIALLY_FILLED","i":77,"l":"{filled}","z":"{filled}","L":"90","T":3,"t":5,"b":"0","a":"0","m":false,"R":false,"wt":"CONTRACT_PRICE","ot":"LIMIT","ps":"BOTH","cp":false,"rp":"0"}}}}"#
+        ),
+    );
+}
+
+fn failure_text(h: &Harness, command: u32) -> (String, Option<Outcome>) {
+    let (_, error) = h
+        .failures
+        .iter()
+        .rev()
+        .find(|(c, _)| *c == command)
+        .unwrap_or_else(|| panic!("command {command} failed: {:?}", h.result(command)));
+    (error.legacy_text(), error.outcome)
+}
+
+#[test]
+fn a_fill_in_the_cancel_ack_outranks_a_zero_fill_read_back() {
+    let mut h = ready(&format!("{LINK}B"));
+    h.now += SETTLED_MS;
+    cancel(&mut h, 9);
+    let entry = h.take("/fapi/v1/order");
+    h.reply(entry.id, 200, "", &cancel_ack("0.004"));
+    assert_eq!(h.engine.store().order("77").unwrap().filled, 0.004);
+    let read = h.take("/fapi/v1/order");
+    h.reply(read.id, 200, "", &read_back("CANCELED", "0", "BOTH"));
+    assert!(no_writes(&h), "{:?}", h.paths());
+    assert!(!h.has_request("algoOrder"), "{:?}", h.paths());
+    let (text, _) = failure_text(&h, 9);
+    assert!(
+        text.contains("entry 77") && text.contains("stop-loss and take-profit stay open"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_fill_frame_during_a_leg_read_keeps_that_leg() {
+    let mut h = ready(&format!("{LINK}B"));
+    // A recent entry: the engine still delivers its socket epoch's frames.
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    let sl = take_leg_read(&mut h, 's');
+    entry_fill_frame(&mut h, "0.004");
+    assert_eq!(h.engine.store().order("77").unwrap().filled, 0.004);
+    h.reply(
+        sl.id,
+        200,
+        "",
+        &algo_row(201, 's', "STOP_MARKET", true, "BOTH"),
+    );
+    assert!(no_writes(&h), "{:?}", h.paths());
+    assert!(!h.has_request("algoOrder"), "{:?}", h.paths());
+    let (text, _) = failure_text(&h, 9);
+    assert!(
+        text.contains("stop-loss and take-profit stay open"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_fill_after_one_leg_was_cancelled_keeps_the_other_and_names_the_cut_one() {
+    let mut h = ready(&format!("{LINK}B"));
+    // A recent entry: the engine still delivers its socket epoch's frames.
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    let sl = take_leg_read(&mut h, 's');
+    h.reply(
+        sl.id,
+        200,
+        "",
+        &algo_row(201, 's', "STOP_MARKET", true, "BOTH"),
+    );
+    let cancel = take_leg_cancel(&mut h, 201);
+    h.reply(
+        cancel.id,
+        200,
+        "",
+        r#"{"algoId":201,"code":"200","msg":"success"}"#,
+    );
+    let tp = take_leg_read(&mut h, 't');
+    entry_fill_frame(&mut h, "0.004");
+    h.reply(
+        tp.id,
+        200,
+        "",
+        &algo_row(202, 't', "TAKE_PROFIT_MARKET", true, "BOTH"),
+    );
+    assert!(no_writes(&h), "{:?}", h.paths());
+    let (text, outcome) = failure_text(&h, 9);
+    assert_eq!(outcome, None, "{text}");
+    assert!(
+        text.contains("its take-profit was kept")
+            && text.contains("its stop-loss was already cancelled")
+            && text.contains("unprotected")
+            && text.contains("Place it again"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_fill_during_the_last_leg_cancel_fails_the_command_unprotected() {
+    let mut h = ready(&format!("{LINK}B"));
+    // A recent entry: the engine still delivers its socket epoch's frames.
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    for (mark, algo, kind) in [('s', 201, "STOP_MARKET"), ('t', 202, "TAKE_PROFIT_MARKET")] {
+        let read = take_leg_read(&mut h, mark);
+        h.reply(read.id, 200, "", &algo_row(algo, mark, kind, true, "BOTH"));
+        let cancel = take_leg_cancel(&mut h, algo);
+        if mark == 't' {
+            entry_fill_frame(&mut h, "0.004");
+        }
+        h.reply(
+            cancel.id,
+            200,
+            "",
+            &format!(r#"{{"algoId":{algo},"code":"200","msg":"success"}}"#),
+        );
+    }
+    let (text, outcome) = failure_text(&h, 9);
+    assert_eq!(outcome, None, "{text}");
+    assert!(
+        text.contains("its stop-loss and take-profit were already cancelled")
+            && text.contains("unprotected")
+            && text.contains("Place them again"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_nonterminal_read_back_after_an_unknown_order_cancel_keeps_its_fill() {
+    let mut h = ready(&format!("{LINK}B"));
+    h.now += SETTLED_MS;
+    cancel(&mut h, 9);
+    let entry = h.take("/fapi/v1/order");
+    h.reply(
+        entry.id,
+        400,
+        "",
+        r#"{"code":-2011,"msg":"Unknown order sent."}"#,
+    );
+    let read = h.take("/fapi/v1/order");
+    h.reply(
+        read.id,
+        200,
+        "",
+        &read_back("PARTIALLY_FILLED", "0.004", "BOTH"),
+    );
+    assert!(no_writes(&h), "{:?}", h.paths());
+    assert!(!h.has_request("algoOrder"), "{:?}", h.paths());
+    let (text, _) = failure_text(&h, 9);
+    assert!(
+        text.contains("entry 77") && text.contains("PARTIALLY_FILLED"),
+        "{text}"
+    );
+    assert!(text.contains("may still be open"), "{text}");
+    assert_eq!(h.engine.store().order("77").unwrap().filled, 0.004);
+}
+
+#[test]
+fn an_unresolved_leg_is_named_as_possibly_open() {
+    let mut h = ready(&format!("{LINK}B"));
+    h.now += SETTLED_MS;
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    let sl = take_leg_read(&mut h, 's');
+    h.reply(
+        sl.id,
+        200,
+        "",
+        &algo_row(201, 's', "STOP_MARKET", true, "BOTH").replace("NEW", "TRIGGERING"),
+    );
+    let tp = take_leg_read(&mut h, 't');
+    h.reply(
+        tp.id,
+        200,
+        "",
+        &algo_row(202, 't', "TAKE_PROFIT_MARKET", true, "BOTH").replace("NEW", "CANCELED"),
+    );
+    let (text, outcome) = failure_text(&h, 9);
+    assert_eq!(outcome, None, "{text}");
+    assert!(
+        text.contains("stop-loss of cancelled entry 77") && text.contains("may still be open"),
+        "{text}"
+    );
+    assert!(!text.contains(".."), "{text}");
+}
+
+#[test]
+fn an_unknown_order_answer_to_a_leg_cancel_names_the_leg() {
+    for code in ["-2011", "-2013"] {
+        let mut h = ready(&format!("{LINK}S"));
+        h.now += SETTLED_MS;
+        cancel(&mut h, 9);
+        let entry = h.take("/fapi/v1/order");
+        h.reply(
+            entry.id,
+            200,
+            "",
+            &cancel_ack("0").replace("LK02B", "LK02S"),
+        );
+        let read = h.take("/fapi/v1/order");
+        h.reply(
+            read.id,
+            200,
+            "",
+            &read_back("CANCELED", "0", "BOTH").replace("LK02B", "LK02S"),
+        );
+        let sl = take_leg_read(&mut h, 's');
+        h.reply(
+            sl.id,
+            200,
+            "",
+            &algo_row(201, 's', "STOP_MARKET", true, "BOTH"),
+        );
+        let leg = take_leg_cancel(&mut h, 201);
+        h.reply(
+            leg.id,
+            400,
+            "",
+            &format!(r#"{{"code":{code},"msg":"Unknown order sent."}}"#),
+        );
+        let (text, _) = failure_text(&h, 9);
+        assert!(
+            text.contains("stop-loss leg 201 of cancelled entry 77")
+                && text.contains("may still be open"),
+            "{code}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_separately_requested_legs_failed_cancel_keeps_its_identity() {
+    let leg = algo_row(201, 's', "STOP_MARKET", true, "BOTH");
+    let mut h = ready_with_algos(false, &format!("{LINK}S"), "0", &format!("[{leg}]"));
+    assert!(h.engine.store().order("201").is_some(), "the leg row");
+    h.now += SETTLED_MS;
+    h.event(Event::Command(Command::CancelOrders {
+        command: 9,
+        ids: vec!["77".into(), "201".into()],
+    }));
+    let entry = h.take("/fapi/v1/order");
+    h.reply(
+        entry.id,
+        200,
+        "",
+        &cancel_ack("0").replace("LK02B", "LK02S"),
+    );
+    let leg = take_leg_cancel(&mut h, 201);
+    h.reply(
+        leg.id,
+        400,
+        "",
+        r#"{"code":-4001,"msg":"Price less than 0."}"#,
+    );
+    let (text, _) = failure_text(&h, 9);
+    assert!(
+        text.contains("stop-loss 201") && text.contains("may still be open"),
         "{text}"
     );
 }
