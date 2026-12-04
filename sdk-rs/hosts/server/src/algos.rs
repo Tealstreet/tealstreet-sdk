@@ -154,7 +154,7 @@ type NukeReadPause = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 /// The chases and TWAPs running on one account, readable off its engine thread.
 pub struct Running {
-    pub(crate) live_activities: Mutex<crate::live_algo::Activities>,
+    pub(crate) algo_snapshots: Mutex<crate::live_algo::Activities>,
     chases: AtomicUsize,
     twaps: AtomicUsize,
     /// Bumped whenever an account's count falls, so drained sockets recheck.
@@ -175,7 +175,7 @@ pub struct Running {
 impl Running {
     pub fn new(ended: Arc<tokio::sync::watch::Sender<u64>>) -> Self {
         Self {
-            live_activities: Mutex::default(),
+            algo_snapshots: Mutex::default(),
             chases: AtomicUsize::new(0),
             twaps: AtomicUsize::new(0),
             ended,
@@ -970,7 +970,7 @@ impl AccountPort for Port {
     }
     fn emit(&self, op: &str, data: String) {
         self.running
-            .live_activities
+            .algo_snapshots
             .lock()
             .unwrap()
             .observe(op, &data);
@@ -1273,7 +1273,7 @@ impl Port {
     fn apply(&self, snapshot: Snapshot, fills: Vec<Fill>, rejoined: bool) -> Change {
         // A rejoin's batch can carry fresh executions; a replayed one overwrites its own key.
         self.running
-            .live_activities
+            .algo_snapshots
             .lock()
             .unwrap()
             .note_fills(&fills);
@@ -1685,7 +1685,7 @@ pub(crate) async fn run_with_identity(
         // Listing TWAPs can emit (an owner change stops them), and every emit takes this lock.
         let chasers = serde_json::json!(book.live_activity_rows());
         let twaps = serde_json::json!(twap.active_twaps(&name));
-        let rows = running.live_activities.lock().unwrap().update(
+        let rows = running.algo_snapshots.lock().unwrap().update(
             chasers,
             twaps,
             &port.store.borrow().orders,
@@ -1754,7 +1754,7 @@ pub(crate) async fn run_with_identity(
                 Some(AlgoInput::RouterFence { stopped }) => {
                     if let Some(tap) = &tap { tap.end(); tap.flush_fills(&port.store(), true); }
                     // The fence settles nothing: every live row's outcome is unknown from here.
-                    running.live_activities.lock().unwrap().invalidate();
+                    running.algo_snapshots.lock().unwrap().invalidate();
                     // A user with no chases or TWAPs here has nothing this fence stopped to be told about.
                     let had_algos = !book.active_chasers().is_empty() || !twap.active_twaps(&name).is_empty();
                     for row in twap.active_twaps(&name) {
@@ -2064,7 +2064,7 @@ pub(crate) async fn run_with_identity(
                 // resume window expires (Dispose) or the browser is back.
                 Some(AlgoInput::Joined { socket, device, replaces, outbox, delivery }) => {
                     publish();
-                    let execs = running.live_activities.lock().unwrap().active_execs();
+                    let execs = running.algo_snapshots.lock().unwrap().active_execs();
                     for row in execs {
                         outbox(algo_msg(&name, "algo:activity", row.to_string()));
                     }
@@ -2084,7 +2084,7 @@ pub(crate) async fn run_with_identity(
         tap.end();
     }
     // Completions emitted while settling below still refine these rows; progress cannot revive them.
-    running.live_activities.lock().unwrap().invalidate();
+    running.algo_snapshots.lock().unwrap().invalidate();
     // Disposal contract: stop TWAPs, let chaser cancels settle, then the scope, then the engine.
     let (disposing, reason, stopped, server_stopped) = match ended {
         Some((reason, stopped, server_stopped)) => (true, reason, stopped, server_stopped),
