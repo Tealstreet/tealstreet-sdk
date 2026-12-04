@@ -3962,3 +3962,30 @@ the previous 18,992,919-byte GRVT composition and exceeds the retained
 19,003,392-byte ceiling by 10,852 bytes. Rule 17 restores the 10 KiB reserve,
 rounded up to KiB: 19,024,896 bytes, leaving 10,652 bytes above this measurement.
 Family ceilings and build flags remain unchanged.
+
+## 2026-12-04 — #4089 raises caps at ad61fdaf
+
+OKX/Bybit retire refused public topics (round 4). At #4089 head `ad61fdaf`, Rust SDK run 47354503818 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Run 47354503818 measured #4089 merged into master `90443ddf` (the CI merge ref); head `0b6d6b01` merges that master, so the trees match.
+Growth against master `90443ddf` (master run 47352744421): combined +5600 B (master 18767474 B). Cap before is master's.
+Cause: #4089's topic-retirement code in `sdk-rs/venues/okx` and `sdk-rs/venues/bybit`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18773074 (job 145116882228) | 18769920 | 18784256 |
+
+## 2026-12-04 — #4089 raises caps at 139ac089
+
+OKX/Bybit retire refused public topics, after master 962715d6. At #4089 head `139ac089`, Rust SDK run 47360610173 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `962715d6` (CI's merged master; master run 47360167352): combined +5587 B (master 18781166 B).
+Cause: #4089's topic-retirement code in `sdk-rs/venues/okx` and `sdk-rs/venues/bybit`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18786753 (job 145138819687) | 18784256 | 18797568 |

@@ -235,6 +235,10 @@ struct Connection {
     tickers_capped: bool,
     /// Reference values established by this socket's ticker snapshot lineage.
     ticker_references: HashMap<String, [Option<f64>; 3]>,
+    /// Topics Bybit refused as unknown ("handler not found", e.g. an expired
+    /// dated contract): not replayed on this feed's reconnects while the
+    /// catalogue keeps their market.
+    refused_topics: HashSet<String>,
 }
 
 impl Connection {
@@ -245,6 +249,7 @@ impl Connection {
             feed: None,
             tickers_capped: false,
             ticker_references: HashMap::new(),
+            refused_topics: HashSet::new(),
         }
     }
 }
@@ -1416,16 +1421,19 @@ impl BybitLinear {
 
     /// The current category's public topics: live books, candles, trades, then
     /// tickers. Tickers are capped so the requested topics always fit the
-    /// engine's interest bound; the bool reports a cap.
+    /// engine's interest bound; the bool reports a cap. A view on a market the
+    /// catalogue no longer lists waits, unsubscribed, for its relisting.
     fn public_interests(&self, cx: &Cx<'_, Pending>) -> (Vec<Interest>, bool) {
         if self.variant.is_hyro() {
             return self.hyro_public_interests(cx);
         }
         let mut topics: Vec<String> = Vec::new();
         let spot = self.variant.is_spot();
+        let listed = |symbol: &str| cx.store.market(symbol).is_some();
         for (symbol, state) in &self.books {
             if (!spot && Category::for_symbol(symbol) != self.category)
                 || matches!(state.sync, Sync::Resubscribing(_))
+                || !listed(symbol)
             {
                 continue;
             }
@@ -1434,16 +1442,18 @@ impl BybitLinear {
         topics.extend(
             self.candles
                 .keys()
-                .filter(|(symbol, _)| self.owns_symbol(symbol))
+                .filter(|(symbol, _)| self.owns_symbol(symbol) && listed(symbol))
                 .filter_map(|(symbol, interval)| Self::kline_topic(symbol, *interval)),
         );
         topics.extend(
             self.trade_subscribers
                 .keys()
-                .filter(|symbol| self.owns_symbol(symbol))
+                .filter(|symbol| self.owns_symbol(symbol) && listed(symbol))
                 .map(|symbol| format!("publicTrade.{symbol}")),
         );
-        let tickers = self.ticker_topics(cx);
+        let mut tickers = self.ticker_topics(cx);
+        topics.retain(|topic| !self.public.refused_topics.contains(topic));
+        tickers.retain(|topic| !self.public.refused_topics.contains(topic));
         let room = MAX_INTERESTS.saturating_sub(topics.len());
         let capped = tickers.len() > room;
         topics.extend(tickers.into_iter().take(room));
@@ -1463,8 +1473,9 @@ impl BybitLinear {
     fn hyro_public_interests(&self, cx: &Cx<'_, Pending>) -> (Vec<Interest>, bool) {
         // (opened, topic, symbol whose ticker rides beside it, slot held empty)
         let mut streams: Vec<(u64, String, Option<&str>, bool)> = Vec::new();
+        let listed = |symbol: &str| cx.store.market(symbol).is_some();
         for (symbol, state) in &self.books {
-            if Category::for_symbol(symbol) == self.category {
+            if Category::for_symbol(symbol) == self.category && listed(symbol) {
                 streams.push((
                     state.opened,
                     Self::book_topic(self.paths.book_depth, symbol),
@@ -1477,6 +1488,7 @@ impl BybitLinear {
         for ((symbol, interval), (_, opened)) in &self.candles {
             if let Some(topic) = Self::kline_topic(symbol, *interval)
                 && self.owns_symbol(symbol)
+                && listed(symbol)
             {
                 streams.push((*opened, topic, Some(symbol), false));
             }
@@ -1485,25 +1497,29 @@ impl BybitLinear {
         let mut topics: Vec<String> = Vec::new();
         let mut held = 0;
         let mut capped = false;
+        let refused = &self.public.refused_topics;
         for (_, topic, symbol, resubscribing) in streams {
+            // A refused stream or ticker takes no slot.
+            let stream = !refused.contains(&topic);
             let ticker = symbol
                 .map(|symbol| format!("tickers.{symbol}"))
-                .filter(|ticker| !topics.contains(ticker));
+                .filter(|ticker| !topics.contains(ticker) && !refused.contains(ticker));
             // An older stream never displaces a newer one, nor its ticker.
-            if topics.len() + held + 1 + usize::from(ticker.is_some()) > HYRO_TOPICS_PER_CONNECTION
+            if topics.len() + held + usize::from(stream) + usize::from(ticker.is_some())
+                > HYRO_TOPICS_PER_CONNECTION
             {
                 capped = true;
                 break;
             }
-            if resubscribing {
+            if stream && resubscribing {
                 held += 1;
-            } else {
+            } else if stream {
                 topics.push(topic);
             }
             topics.extend(ticker);
         }
         for ticker in self.ticker_topics(cx) {
-            if topics.contains(&ticker) {
+            if topics.contains(&ticker) || self.public.refused_topics.contains(&ticker) {
                 continue;
             }
             if topics.len() + held == HYRO_TOPICS_PER_CONNECTION {
@@ -2094,6 +2110,45 @@ impl BybitLinear {
         }
     }
 
+    /// Bybit's `handler not found, topic:<topic>` refuses a topic it does not
+    /// know, such as an expired dated contract's ticker. Each desired topic it
+    /// names is retired for this feed; `Some(true)` when one is newly retired,
+    /// `Some(false)` when all were already, `None` when it names none we want.
+    fn retire_unknown_topics(&mut self, cx: &Cx<'_, Pending>, message: &str) -> Option<bool> {
+        if !message.contains("handler not found") {
+            return None;
+        }
+        let named: Vec<&str> = message
+            .split("topic:")
+            .skip(1)
+            .filter_map(|rest| {
+                let topic = rest.split([',', ' ']).next()?.trim();
+                (!topic.is_empty()).then_some(topic)
+            })
+            .collect();
+        if named.is_empty() {
+            return None;
+        }
+        if named
+            .iter()
+            .all(|topic| self.public.refused_topics.contains(*topic))
+        {
+            return Some(false);
+        }
+        // Bind the refusal to a real desired interest, never arbitrary wire input.
+        let desired = self.public_interests(cx).0;
+        let mut retired = false;
+        for topic in named {
+            if desired
+                .iter()
+                .any(|interest| interest.key.as_ref() == topic)
+            {
+                retired |= self.public.refused_topics.insert(topic.to_owned());
+            }
+        }
+        retired.then_some(true)
+    }
+
     fn on_public_frame(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
         let Some(topic) = topic(text) else {
             if let Ok(frame) = serde_json::from_str::<OpFrame>(text)
@@ -2101,8 +2156,17 @@ impl BybitLinear {
             {
                 let op = frame.op.as_deref().unwrap_or_default();
                 let message = frame.ret_msg.as_deref().unwrap_or_default();
+                let level = match self.retire_unknown_topics(cx, message) {
+                    // Already reported: a reconnect race or the unsubscribe's own refusal.
+                    Some(false) => return,
+                    Some(true) => {
+                        self.sync_public_interests(cx);
+                        Level::Warn
+                    }
+                    None => Level::Error,
+                };
                 cx.notice(
-                    Level::Error,
+                    level,
                     code::SUBSCRIPTION_REJECTED,
                     format!("[WS]{op}:{message}"),
                 );
