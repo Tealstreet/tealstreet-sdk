@@ -142,6 +142,29 @@ stable nonce identity (`localSigner.primary.stableId`) and an account migration;
 deriving that identity from key hashes or slot names is forbidden. If Kraken Spot
 demand appears, this identity and migration work is the path to hosted signing.
 
+## Kraken Spot native amend
+
+A proven `/0/private/AmendOrder` (an ack carrying a non-empty `amend_id`) moves the
+stored row at once (TEAL-219): a limit amend's price, a stop-loss/take-profit
+amend's trigger, and a size amend's amount. `order_qty` is the order's total size,
+so remaining is the new total less the filled part; a size cut to the filled part
+or below, which Kraken answers by cancelling the remainder, moves nothing and waits
+for the frame or census. With the private socket down no frame follows and the
+next `OpenOrders` census is up to 10 s away. Only a row still reading exactly the
+(price, amount) it read when the amend was sent (or resent, after a signature
+retry) moves: a row a frame changed meanwhile is
+left as that frame set it, since nothing says which of the two is newer. The comparison is taken at send, not when the amend was
+queued, because a frame landing while it waited is older than the amend. Refused and unproven amends move nothing.
+
+Nothing orders a frame against the ack: the `amended` execution event carries no
+`amend_id`, Kraken documents no per-order edit sequence, and the ack carries no
+time. So no frame is held back. A frame the socket sent before the edit (an
+earlier fill, an external amend's event) shows when it arrives, and the frames
+behind it on the same socket, ending with the edit's own `amended` event, put the
+row right; if the socket drops first, the next `OpenOrders` census does. An
+earlier count of owed `amended` events was dropped on #4024's review: an external
+amend's event could pay it, and a lost event left later updates held back.
+
 ## Position liquidation prices
 
 Futures [`open_positions`](https://docs.kraken.com/exchange/api-reference/futures-websocket/open_position)

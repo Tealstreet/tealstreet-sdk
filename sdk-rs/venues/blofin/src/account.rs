@@ -192,6 +192,10 @@ pub(crate) struct Account {
     pub sources: HashMap<String, Source>,
     /// Proven native edits no frame has shown yet, by store id.
     pub(crate) amend_fences: HashMap<String, AmendFence>,
+    /// Counts writes to `sources`; `source_written` holds each source's latest, so an
+    /// attached-leg proof can tell whether its entry's source moved since planning.
+    pub(crate) source_writes: u64,
+    pub(crate) source_written: HashMap<String, u64>,
     fills: HashMap<String, ExecutionPrefix>,
     fill_order: VecDeque<String>,
     terminal: HashSet<String>,
@@ -2019,6 +2023,10 @@ impl Blofin {
                                 )
                                 .is_some();
                             if committed {
+                                self.account.source_writes += 1;
+                                let seq = self.account.source_writes;
+                                self.account.source_written =
+                                    next.keys().map(|id| (id.clone(), seq)).collect();
                                 self.account.sources = next;
                                 cx.store.set_orders_loaded();
                                 refused_symbols = refused;
@@ -2233,6 +2241,7 @@ impl Blofin {
                                 let first_terminal = !self.account.terminal.contains(&order.id);
                                 self.account.remember_terminal(&order.id);
                                 self.account.sources.remove(&order.id);
+                                self.account.source_written.remove(&order.id);
                                 // BloFin accepts a reduce-only order with nothing to reduce and then
                                 // cancels it without a word. Say what happened, once, and claim no
                                 // cause: not the user's cancel, provably unfilled, within seconds.
@@ -2308,6 +2317,10 @@ impl Blofin {
                                 self.account.observe_live_order(&order.id);
                             }
                             self.account.amend_fences.remove(&order.id);
+                            self.account.source_writes += 1;
+                            self.account
+                                .source_written
+                                .insert(order.id.clone(), self.account.source_writes);
                             self.account
                                 .sources
                                 .insert(order.id.clone(), source.clone());
