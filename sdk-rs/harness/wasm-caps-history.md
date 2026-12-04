@@ -3584,3 +3584,16 @@ Cause: #3962's Binance entry-cancel TP/SL cascade in `sdk-rs/venues/binance`.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18867522 (job 145110375844) | 18856960 | 18878464 |
+
+## 2026-12-04 — #3962 raises caps at 18028f64
+
+Binance entry-cancel cascade (TEAL-178), after master 962715d6. At #3962 head `18028f64`, Rust SDK run 47361385745 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `962715d6` (CI's merged master; master run 47360167352): combined +100588 B (master 18781166 B).
+Cause: #3962's Binance entry-cancel TP/SL cascade in `sdk-rs/venues/binance`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18881754 (job 145142034224) | 18878464 | 18892800 |
