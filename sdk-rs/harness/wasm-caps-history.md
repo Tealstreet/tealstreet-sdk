@@ -3412,6 +3412,29 @@ are unchanged. All family jobs completed; Bitget alone exceeded its ceiling.
 | okx | 2348879 (job 144986761582) | 2359296 | 2359296 |
 | combined | 18759214 (job 144986760066) | 18765824 | 18769920 |
 
+## 2026-12-04 — #4087 raises caps at 94f2bfb7
+
+TEAL-292 (#4087) At #4087 head `94f2bfb7`, Rust SDK run 47287678253 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitget | 3069296 (job 144889117168) | 3068928 | 3080192 |
+
+## 2026-12-04 — #4087 raises caps at 0a92be89
+
+Bitget lost-row cancel, after the master merge of e2979bc4. At #4087 head `0a92be89`, Rust SDK run 47304514237 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `e2979bc4` (this PR's base; master run 47303447397): bitget +8471 B (master 3081976 B), combined +8258 B (master 18745975 B).
+Cause: #4087's lost-row cancel and UTA preset routing in `sdk-rs/venues/bitget`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18754233 (job 144945020016) | 18749440 | 18764800 |
+| bitget | 3090447 (job 144945020081) | 3086336 | 3101696 |
+
 ## 2026-12-01 — #3870 OKX, KuCoin, BloFin, WEEX and Bitunix Unknown telemetry raises the combined cap
 
 #3870 wires the engine-sealed Unknown telemetry hook into OKX, KuCoin, BloFin, WEEX

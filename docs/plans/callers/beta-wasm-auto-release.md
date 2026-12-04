@@ -50,3 +50,11 @@ After a master push, the
 even while CPU jobs remain pending. Missing or unsuccessful coverage still
 refuses publication; `RUST_BETA_HOLD`, exact-tag custody and input deduplication
 remain enforced. The later completion-triggered run should be a successful no-op.
+
+Tag read-back: GitHub can 404 a tag it has just created (run 47316187277 for
+de45f62cbc4), so the guard retries a read-back 404 with 1, 2, 4 and 8 s waits
+and fails only on a persistent 404. A rerun of a run that created its tag but
+published no release resumes on that tag only when it is lightweight and names
+exactly `sdk_sha`; the guard never moves, recreates or deletes a tag. This takes
+effect for commits that contain the change, because the release runs the guard
+from the `sdk_sha` checkout.
