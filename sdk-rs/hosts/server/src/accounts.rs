@@ -5568,48 +5568,56 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_stopped_algo_host_never_serves_its_live_activity_as_running() {
-        tokio::task::LocalSet::new()
-            .run_until(async {
-                let link = SignerLink::new(7, Arc::new(|_| true));
-                let (account, inbox) = held_account_on(
-                    Idle,
-                    Some(link.clone()),
-                    String::new(),
-                    Arc::new(crate::algos::Running::default()),
-                );
-                let account = run_algos(account, link, inbox);
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                let row = serde_json::json!({"jobId":"exec", "algoType":"exec", "symbol":"EXEC",
-                    "status":"running", "target":1, "filled":0, "updatedAt":now_ms()});
-                let activities = || account.running.live_activities.lock().unwrap();
-                activities().observe("algo:activity", &row.to_string());
-                assert_eq!(
-                    activities().read("exec", "EXEC", "exec")["algo"]["status"],
-                    "running"
-                );
-                account
-                    .algos
-                    .as_ref()
-                    .unwrap()
-                    .send(crate::algos::AlgoInput::Dispose {
-                        reason: "no browser".into(),
-                        stopped: None,
-                        server_stopped: None,
+        let dispose = || crate::algos::AlgoInput::Dispose {
+            reason: "no browser".into(),
+            stopped: None,
+            server_stopped: None,
+        };
+        let fence = || crate::algos::AlgoInput::RouterFence {
+            stopped: Box::new(|_| {}),
+        };
+        for (exit, stop) in [
+            ("dispose", &dispose as &dyn Fn() -> crate::algos::AlgoInput),
+            ("router fence", &fence),
+        ] {
+            tokio::task::LocalSet::new()
+                .run_until(async {
+                    let link = SignerLink::new(7, Arc::new(|_| true));
+                    let (account, inbox) = held_account_on(
+                        Idle,
+                        Some(link.clone()),
+                        String::new(),
+                        Arc::new(crate::algos::Running::default()),
+                    );
+                    let account = run_algos(account, link, inbox);
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    let row = serde_json::json!({"jobId":"exec", "algoType":"exec", "symbol":"EXEC",
+                        "status":"running", "target":1, "filled":0, "updatedAt":now_ms()});
+                    let activities = || account.running.live_activities.lock().unwrap();
+                    activities().observe("algo:activity", &row.to_string());
+                    assert_eq!(
+                        activities().read("exec", "EXEC", "exec")["algo"]["status"],
+                        "running"
+                    );
+                    account.algos.as_ref().unwrap().send(stop()).unwrap();
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while activities().read("exec", "EXEC", "exec")["algo"]["status"]
+                            == "running"
+                        {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
                     })
-                    .unwrap();
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while activities().read("exec", "EXEC", "exec")["algo"]["status"] == "running" {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
+                    .await
+                    .unwrap_or_else(|_| panic!("the {exit} invalidates its live rows"));
+                    // Late progress from a step still settling cannot make it live again.
+                    activities().observe("algo:activity", &row.to_string());
+                    let read = activities().read("exec", "EXEC", "exec");
+                    assert_eq!(read["algo"]["status"], "unknown", "{exit}");
+                    assert_eq!(read["algo"]["endsAt"], serde_json::Value::Null);
+                    assert!(activities().active_execs().is_empty());
                 })
-                .await
-                .expect("the stopped host invalidates its live rows");
-                let read = activities().read("exec", "EXEC", "exec");
-                assert_eq!(read["algo"]["status"], "unknown");
-                assert_eq!(read["algo"]["endsAt"], serde_json::Value::Null);
-                assert!(activities().active_execs().is_empty());
-            })
-            .await;
+                .await;
+        }
     }
 
     #[tokio::test]

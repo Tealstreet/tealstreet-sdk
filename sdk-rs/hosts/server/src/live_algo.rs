@@ -12,6 +12,10 @@ const AWAITED_ORDERS: usize = 64;
 const HELD_ORDERS: usize = 1024;
 /// Retired order ids one job remembers, so a re-listed one is never counted twice.
 const RETIRED_ORDERS: usize = 256;
+/// Ended, filled orders one job keeps until their executions arrive to price them.
+const PRICING_ORDERS: usize = 64;
+/// Executions the account keeps; past it unmatched ones go first, then tracked ones.
+const EXECUTIONS: usize = 8192;
 
 #[derive(Clone, Copy)]
 struct Measured {
@@ -44,6 +48,8 @@ impl Totals {
 struct JobOrders {
     awaited: VecDeque<String>,
     held: HashMap<String, Measured>,
+    /// Ended with fills the engine reported before the executions that price them.
+    pricing: VecDeque<(String, Measured)>,
     retired: VecDeque<String>,
     settled: Totals,
     /// An owned order went unmeasured: its fills are a lower bound with no average.
@@ -52,10 +58,7 @@ struct JobOrders {
 
 impl JobOrders {
     fn own(&mut self, id: &str) {
-        if self.held.contains_key(id)
-            || self.awaited.iter().any(|known| known == id)
-            || self.retired.iter().any(|known| known == id)
-        {
+        if self.tracks(id) || self.retired.iter().any(|known| known == id) {
             return;
         }
         if self.awaited.len() == AWAITED_ORDERS {
@@ -83,19 +86,57 @@ impl JobOrders {
         }
     }
 
-    fn retire(&mut self, id: &str) {
-        if let Some(fill) = self.held.remove(id) {
-            self.settled.add(&fill);
-            if self.retired.len() == RETIRED_ORDERS {
-                self.retired.pop_front();
-            }
-            self.retired.push_back(id.into());
+    /// Orders whose executions may still change this job's totals.
+    fn tracks(&self, id: &str) -> bool {
+        self.held.contains_key(id)
+            || self.awaited.iter().any(|known| known == id)
+            || self.pricing.iter().any(|(known, _)| known == id)
+    }
+
+    fn tracked(&self) -> impl Iterator<Item = &str> {
+        self.held
+            .keys()
+            .chain(&self.awaited)
+            .chain(self.pricing.iter().map(|(id, _)| id))
+            .map(String::as_str)
+    }
+
+    /// Ends a held order; returns the ids folded into `settled`, whose executions are spent.
+    fn retire(&mut self, id: &str) -> Vec<String> {
+        let Some(fill) = self.held.remove(id) else {
+            return Vec::new();
+        };
+        if fill.filled == 0.0 || fill.price.is_some() {
+            self.settle(id.into(), &fill);
+            return vec![id.into()];
         }
+        let mut spent = Vec::new();
+        if self.pricing.len() == PRICING_ORDERS
+            && let Some((old, unpriced)) = self.pricing.pop_front()
+        {
+            // Its quantity still counts; `Totals::add` withholds the job's average.
+            self.settle(old.clone(), &unpriced);
+            spent.push(old);
+        }
+        self.pricing.push_back((id.into(), fill));
+        spent
+    }
+
+    fn settle(&mut self, id: String, fill: &Measured) {
+        self.settled.add(fill);
+        if self.retired.len() == RETIRED_ORDERS {
+            self.retired.pop_front();
+        }
+        self.retired.push_back(id);
     }
 
     fn totals(&self) -> Totals {
         let mut totals = self.settled;
-        for fill in self.held.values() {
+        for fill in self
+            .held
+            .values()
+            .chain(self.pricing.iter().map(|(_, f)| f))
+        {
             totals.add(fill);
         }
         totals
@@ -104,6 +145,8 @@ impl JobOrders {
 
 #[derive(Default)]
 pub(crate) struct Activities {
+    /// The algo host stopped: only a completion event may change a row's outcome now.
+    stopped: bool,
     rows: HashMap<String, Value>,
     completions: HashMap<String, (&'static str, Value)>,
     /// Jobs a typed unknown order outcome halted; a later snapshot never revives them.
@@ -127,9 +170,31 @@ impl Activities {
                 );
             }
         }
+        if self.executions.len() <= EXECUTIONS {
+            return;
+        }
+        let Self {
+            orders, executions, ..
+        } = self;
+        let tracked: HashSet<&str> = orders.values().flat_map(JobOrders::tracked).collect();
+        executions.retain(|(_, order, _), _| tracked.contains(order.as_str()));
+        // Halving keeps this scan amortised; past it no tracked average is provable.
+        if executions.len() > EXECUTIONS / 2 {
+            let evidenced: HashSet<&str> = executions.keys().map(|(_, o, _)| o.as_str()).collect();
+            for job in orders.values_mut() {
+                let dropped = job.tracked().any(|order| evidenced.contains(order));
+                job.incomplete |= dropped;
+            }
+            executions.clear();
+        }
     }
 
     pub fn observe(&mut self, op: &str, data: &str) {
+        self.record(op, data);
+        self.hold_stopped();
+    }
+
+    fn record(&mut self, op: &str, data: &str) {
         let Ok(value) = serde_json::from_str::<Value>(data) else {
             return;
         };
@@ -224,8 +289,14 @@ impl Activities {
                         .as_f64()
                         .filter(|v| v.is_finite() && *v >= 0.0)
                     {
+                        // The same quantity keeps its price; a new one waits for the journal's.
+                        if row["filled"]
+                            .as_f64()
+                            .is_none_or(|old| (old - fill).abs() > 1e-9)
+                        {
+                            row["averagePrice"] = Value::Null;
+                        }
                         row["filled"] = json!(fill);
-                        row["averagePrice"] = Value::Null;
                     }
                     row["endsAt"] = Value::Null;
                     row["updatedAt"] = json!(crate::accounts::now_ms());
@@ -252,11 +323,20 @@ impl Activities {
         }
         self.measure(orders, &listed);
         self.refresh();
+        self.hold_stopped();
         self.rows.values().cloned().collect()
     }
 
-    /// The algo host stopped: no row it kept may still be served as live.
+    /// The algo host stopped: no row it kept, or a later progress report, may be served as live.
     pub fn invalidate(&mut self) {
+        self.stopped = true;
+        self.hold_stopped();
+    }
+
+    fn hold_stopped(&mut self) {
+        if !self.stopped {
+            return;
+        }
         let now = crate::accounts::now_ms();
         for row in self.rows.values_mut() {
             if !ended(row) {
@@ -306,7 +386,9 @@ impl Activities {
                     continue;
                 }
                 // Only a completion event says how a job ended; a snapshot claims no outcome.
+                // A stopped chase may still be settling its cancel, so it is no longer running.
                 let status = match raw["status"].as_str() {
+                    _ if raw["isStopped"] == true => "unknown",
                     None => "running",
                     Some(status @ ("running" | "paused" | "idle")) => status,
                     Some(_) => "unknown",
@@ -360,23 +442,33 @@ impl Activities {
                 if !filled.is_finite() || filled < 0.0 {
                     continue;
                 }
-                let (amount, cost) = executions
-                    .iter()
-                    .filter(|((symbol, id, _), _)| symbol == &order.symbol && id == &order.id)
-                    .fold((0.0, 0.0), |(amount, cost), (_, fill)| {
-                        (amount + fill.0, cost + fill.0 * fill.1)
-                    });
-                let price = (amount > 0.0 && (amount - order.filled).abs() <= amount * 1e-8)
-                    .then_some(cost / amount);
                 job.measure(
                     &order.id,
                     Measured {
                         filled,
                         base: order.filled,
-                        price,
+                        price: price(executions, &order.symbol, &order.id, order.filled),
                     },
                 );
             }
+            let mut spent = Vec::new();
+            job.pricing.retain(|(order, fill)| {
+                let Some(price) = price(executions, symbol, order, fill.base) else {
+                    return true;
+                };
+                spent.push((
+                    order.clone(),
+                    Measured {
+                        price: Some(price),
+                        ..*fill
+                    },
+                ));
+                false
+            });
+            for (order, fill) in &spent {
+                job.settle(order.clone(), fill);
+            }
+            let mut spent: Vec<_> = spent.into_iter().map(|(order, _)| order).collect();
             // An order ends once the venue closes it, or once it leaves both the book and its job.
             let current = listed.get(id);
             let ended: Vec<_> = job
@@ -393,7 +485,9 @@ impl Activities {
                 .cloned()
                 .collect();
             for order in ended {
-                job.retire(&order);
+                spent.extend(job.retire(&order));
+            }
+            for order in spent {
                 executions.retain(|(row_symbol, row_order, _), _| {
                     row_symbol != symbol || row_order != &order
                 });
@@ -447,9 +541,6 @@ impl Activities {
                 self.rows.remove(&id);
             }
         }
-        if self.executions.len() > 8192 {
-            self.executions.clear();
-        }
         if self.completions.len() > 512 {
             self.completions.clear();
         }
@@ -473,6 +564,22 @@ impl Activities {
             .map(|row| json!({ "status": "algo", "algo": row }))
             .unwrap_or_else(|| json!({ "status": "unavailable" }))
     }
+}
+
+/// The average of an order's executions, once they account for all of its fills.
+fn price(
+    executions: &HashMap<(String, String, String), (f64, f64)>,
+    symbol: &str,
+    order: &str,
+    filled: f64,
+) -> Option<f64> {
+    let (amount, cost) = executions
+        .iter()
+        .filter(|((row_symbol, row_order, _), _)| row_symbol == symbol && row_order == order)
+        .fold((0.0, 0.0), |(amount, cost), (_, fill)| {
+            (amount + fill.0, cost + fill.0 * fill.1)
+        });
+    (amount > 0.0 && (amount - filled).abs() <= amount * 1e-8).then_some(cost / amount)
 }
 
 /// Outcomes only a completion event can report; no snapshot replaces them.
@@ -801,5 +908,166 @@ mod journal_tests {
         assert!(job.awaited.is_empty());
         assert!(job.incomplete);
         assert_eq!(algo(&activities, "t", "twap")["averagePrice"], Value::Null);
+    }
+
+    #[test]
+    fn a_stopped_chase_settling_its_cancel_is_not_running() {
+        let mut activities = Activities::default();
+        let mut rows = chase(&["a"]);
+        activities.update(rows.clone(), json!([]), &[order("a", "open", 0.0)]);
+        assert_eq!(algo(&activities, "c", "chaser")["status"], "running");
+        rows[0]["isStopped"] = json!(true);
+        rows[0]["stopReason"] = json!("User cancelled");
+        // Its cancel may retry for minutes while the row stays in the book.
+        for _ in 0..3 {
+            activities.update(rows.clone(), json!([]), &[order("a", "open", 0.0)]);
+            let row = algo(&activities, "c", "chaser");
+            assert_eq!(row["status"], "unknown");
+            assert_eq!(row["endsAt"], Value::Null);
+        }
+        activities.observe(
+            "chaser:complete",
+            r#"{"id":"c","stopReason":"User cancelled","filled":0}"#,
+        );
+        activities.update(json!([]), json!([]), &[]);
+        assert_eq!(algo(&activities, "c", "chaser")["status"], "stopped");
+    }
+
+    #[test]
+    fn progress_after_the_host_stopped_never_revives_a_row() {
+        let mut activities = Activities::default();
+        let exec = json!({"jobId":"e","algoType":"exec","symbol":"BTCUSDT","status":"running",
+            "completedSteps":0,"updatedAt":crate::accounts::now_ms()});
+        activities.observe("algo:activity", &exec.to_string());
+        activities.update(json!([]), twap(&[]), &[]);
+        activities.invalidate();
+        // One step of `wait 1s; wait 10m` finishes while its chases settle.
+        let mut progress = exec.clone();
+        progress["completedSteps"] = json!(1);
+        activities.observe("algo:activity", &progress.to_string());
+        activities.observe(
+            "twap:stateUpdate",
+            r#"{"t":{"options":{"side":"buy","activeMarket":{"symbol":"BTCUSDT"}},
+                "state":{"status":"running","size":2}}}"#,
+        );
+        activities.observe(
+            "algo:start",
+            r#"{"id":"c","symbol":"BTCUSDT","side":"buy","size":1}"#,
+        );
+        activities.update(chase(&[]), twap(&[]), &[]);
+        for (id, kind) in [("e", "exec"), ("t", "twap"), ("c", "chaser")] {
+            assert_eq!(algo(&activities, id, kind)["status"], "unknown", "{id}");
+        }
+        assert!(activities.active_execs().is_empty());
+        // A genuine terminal observation still refines it.
+        progress["status"] = json!("failed");
+        activities.observe("algo:activity", &progress.to_string());
+        assert_eq!(algo(&activities, "e", "exec")["status"], "failed");
+    }
+
+    #[test]
+    fn a_completion_confirming_the_measured_quantity_keeps_its_average() {
+        let mut activities = Activities::default();
+        activities.note_fills(&[fill("a", "f", 1.0, 100.0)]);
+        let rows = json!([{"id":"c","symbol":"BTCUSDT","side":"buy","size":2,"filled":1,
+            "currentOrderIds":["a"]}]);
+        activities.update(rows, json!([]), &[order("a", "open", 1.0)]);
+        assert_eq!(
+            algo(&activities, "c", "chaser")["averagePrice"].as_f64(),
+            Some(100.0)
+        );
+        activities.observe(
+            "chaser:complete",
+            r#"{"id":"c","stopReason":"User cancelled","filled":1}"#,
+        );
+        let row = algo(&activities, "c", "chaser");
+        assert_eq!(row["status"], "stopped");
+        assert_eq!(row["averagePrice"].as_f64(), Some(100.0));
+        // A different quantity is unpriced until the journal can price it.
+        activities.observe(
+            "chaser:complete",
+            r#"{"id":"c","stopReason":"User cancelled","filled":1.5}"#,
+        );
+        assert_eq!(
+            algo(&activities, "c", "chaser")["averagePrice"],
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn an_order_closed_before_its_executions_arrive_is_priced_once_they_do() {
+        let mut activities = Activities::default();
+        activities.update(json!([]), twap(&["a"]), &[order("a", "open", 0.0)]);
+        // The engine reports it closed before the feed batch carrying its fill.
+        activities.update(json!([]), twap(&[]), &[order("a", "closed", 1.0)]);
+        let row = algo(&activities, "t", "twap");
+        assert_eq!(row["filled"].as_f64(), Some(1.0));
+        assert_eq!(row["averagePrice"], Value::Null);
+        activities.note_fills(&[fill("a", "f", 1.0, 101.0)]);
+        activities.update(json!([]), twap(&[]), &[]);
+        let row = algo(&activities, "t", "twap");
+        assert_eq!(row["filled"].as_f64(), Some(1.0));
+        assert_eq!(row["averagePrice"].as_f64(), Some(101.0));
+        let job = &activities.orders["t"];
+        assert!(job.pricing.is_empty() && job.held.is_empty());
+        assert!(activities.executions.is_empty());
+    }
+
+    #[test]
+    fn unpriced_ended_orders_are_bounded_and_keep_their_quantity() {
+        let mut activities = Activities::default();
+        for n in 0..=PRICING_ORDERS {
+            let id = format!("p{n}");
+            activities.update(json!([]), twap(&[&id]), &[order(&id, "open", 0.0)]);
+            activities.update(json!([]), twap(&[]), &[order(&id, "closed", 1.0)]);
+        }
+        let job = &activities.orders["t"];
+        assert_eq!(job.pricing.len(), PRICING_ORDERS);
+        let row = algo(&activities, "t", "twap");
+        assert_eq!(row["filled"].as_f64(), Some((PRICING_ORDERS + 1) as f64));
+        // The evicted order was folded unpriced: no later evidence can price the job.
+        activities.note_fills(
+            &(0..=PRICING_ORDERS)
+                .map(|n| fill(&format!("p{n}"), &format!("f{n}"), 1.0, 100.0))
+                .collect::<Vec<_>>(),
+        );
+        activities.update(json!([]), twap(&[]), &[]);
+        assert!(activities.orders["t"].pricing.is_empty());
+        let row = algo(&activities, "t", "twap");
+        assert_eq!(row["filled"].as_f64(), Some((PRICING_ORDERS + 1) as f64));
+        assert_eq!(row["averagePrice"], Value::Null);
+    }
+
+    #[test]
+    fn unrelated_executions_never_evict_a_tracked_orders_evidence() {
+        let mut activities = Activities::default();
+        activities.note_fills(&[fill("a", "f", 0.5, 100.0)]);
+        activities.update(json!([]), twap(&["a"]), &[order("a", "open", 0.5)]);
+        for n in 0..3 * EXECUTIONS {
+            activities.note_fills(&[fill(&format!("other{n}"), &format!("x{n}"), 1.0, 1.0)]);
+            assert!(activities.executions.len() <= EXECUTIONS);
+        }
+        activities.update(json!([]), twap(&["a"]), &[order("a", "open", 0.5)]);
+        assert_eq!(
+            algo(&activities, "t", "twap")["averagePrice"].as_f64(),
+            Some(100.0)
+        );
+        assert!(!activities.orders["t"].incomplete);
+    }
+
+    #[test]
+    fn tracked_evidence_past_its_budget_is_explicitly_incomplete() {
+        let mut activities = Activities::default();
+        activities.update(json!([]), twap(&["a"]), &[order("a", "open", 0.0)]);
+        let fills: Vec<_> = (0..=EXECUTIONS)
+            .map(|n| fill("a", &format!("f{n}"), 0.001, 100.0))
+            .collect();
+        activities.note_fills(&fills);
+        assert!(activities.executions.is_empty());
+        assert!(activities.orders["t"].incomplete);
+        activities.update(json!([]), twap(&["a"]), &[order("a", "open", 0.5)]);
+        let row = algo(&activities, "t", "twap");
+        assert_eq!(row["filled"].as_f64(), Some(0.5));
+        assert_eq!(row["averagePrice"], Value::Null);
     }
 }

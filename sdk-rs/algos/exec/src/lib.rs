@@ -406,7 +406,7 @@ impl Exec {
 
     fn issue(&mut self, mut pending: Pending, method: &str, args: Value, host: &mut impl Host) {
         #[cfg(not(target_arch = "wasm32"))]
-        self.activities.context(pending.activity, &args, host);
+        self.activities.context(pending.activity, &args, true, host);
         let token = self.id();
         let parallel = pending.parallel;
         pending.current_place = matches!(method, "placeOrder" | "placeOrders");
@@ -776,6 +776,8 @@ impl Exec {
                         },
                     );
                     self.chains.insert(id, chain);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.activities.context((id, step), &args, false, host);
                     match host.call_scoped(token, method, args, parallel) {
                         Ok(()) if !parallel => return,
                         Ok(()) => {}

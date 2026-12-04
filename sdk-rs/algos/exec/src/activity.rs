@@ -64,7 +64,14 @@ impl Activities {
         self.emit(id, host);
         step
     }
-    pub fn context(&mut self, (id, step): (u64, usize), args: &Value, host: &mut impl Host) {
+    /// A direct call's side names the orders it selects, not a direction it trades.
+    pub fn context(
+        &mut self,
+        (id, step): (u64, usize),
+        args: &Value,
+        trades: bool,
+        host: &mut impl Host,
+    ) {
         let Some(p) = self.0.get_mut(&id) else { return };
         let Some(context) = p.active.get_mut(&step) else {
             return;
@@ -76,7 +83,7 @@ impl Activities {
         if let Some(symbol) = order["symbol"].as_str() {
             context.0 = symbol.into();
         }
-        if let Some(side @ ("buy" | "sell")) = order["side"].as_str() {
+        if let Some(side @ ("buy" | "sell")) = order["side"].as_str().filter(|_| trades) {
             context.1 = side.into();
         }
         self.emit(id, host);

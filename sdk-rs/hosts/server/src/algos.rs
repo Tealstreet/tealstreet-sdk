@@ -1271,13 +1271,12 @@ impl Port {
     }
 
     fn apply(&self, snapshot: Snapshot, fills: Vec<Fill>, rejoined: bool) -> Change {
-        if !rejoined {
-            self.running
-                .live_activities
-                .lock()
-                .unwrap()
-                .note_fills(&fills);
-        }
+        // A rejoin's batch can carry fresh executions; a replayed one overwrites its own key.
+        self.running
+            .live_activities
+            .lock()
+            .unwrap()
+            .note_fills(&fills);
         let change = projection::apply(&mut self.store.borrow_mut(), snapshot, fills, rejoined);
         self.placed.sync_markets(self.store.borrow().markets.keys());
         change
@@ -1754,6 +1753,8 @@ pub(crate) async fn run_with_identity(
             input = inbox.recv() => match input {
                 Some(AlgoInput::RouterFence { stopped }) => {
                     if let Some(tap) = &tap { tap.end(); tap.flush_fills(&port.store(), true); }
+                    // The fence settles nothing: every live row's outcome is unknown from here.
+                    running.live_activities.lock().unwrap().invalidate();
                     // A user with no chases or TWAPs here has nothing this fence stopped to be told about.
                     let had_algos = !book.active_chasers().is_empty() || !twap.active_twaps(&name).is_empty();
                     for row in twap.active_twaps(&name) {
@@ -2082,7 +2083,7 @@ pub(crate) async fn run_with_identity(
     if let Some(tap) = &tap {
         tap.end();
     }
-    // Completions emitted while settling below still refine these rows.
+    // Completions emitted while settling below still refine these rows; progress cannot revive them.
     running.live_activities.lock().unwrap().invalidate();
     // Disposal contract: stop TWAPs, let chaser cancels settle, then the scope, then the engine.
     let (disposing, reason, stopped, server_stopped) = match ended {

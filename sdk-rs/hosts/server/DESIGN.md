@@ -1627,14 +1627,21 @@ connected clients; `algo:orders` associates acknowledged TWAP slice identities.
 Only a completion event reports `completed`, `stopped` or `failed`, and no later
 snapshot replaces those. Terminal `unknown` (with null `endsAt`) marks a TWAP
 halted by a typed `twap:outcome`, which no later snapshot revives; a running job
-missing from the account's complete chaser/TWAP lists, or any non-terminal row
-when its algo host stops. Those two may run again if a restore lists them.
-Completions emitted while the host settles still refine them.
+missing from the account's complete chaser/TWAP lists, which may run again if a
+restore lists it; a chase whose `isStopped` is set while its cancel settles; and
+any non-terminal row when its algo host stops, whether by dispose, feed end or
+router fence. Once the host stops, later progress or listings cannot make a row
+live again; completions emitted while it settles still refine them.
 
 Each job's order journal is bounded: at most 64 unmeasured owned ids and 1024
 held (measured) orders. Overflow drops the id and withholds `averagePrice`, leaving
 measured fills as a lower bound. A held order retires into cumulative totals once
 the venue closes it, or once it has left both the book and its job's current ids. The
 last 256 retired ids are remembered so a re-listed one is never counted twice.
+A filled order that ends before its executions arrive waits, up to 64 per job,
+for them to price it; overflow folds the oldest in unpriced. The account keeps
+at most 8192 executions from every batch, rejoins included: unmatched ones are
+evicted first, and tracked evidence over half that budget is dropped and marks
+its jobs incomplete. A completion confirming the measured quantity keeps its average.
 
 Hosted activity observers and snapshot-only chaser/TWAP events compile only for native targets. Browser WASM retains its existing algo execution and app-owned LOCAL activity updates.

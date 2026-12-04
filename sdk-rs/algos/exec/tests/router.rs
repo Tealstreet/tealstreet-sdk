@@ -336,3 +336,14 @@ fn activity_exists_for_empty_invalid_and_read_only_execs() {
         assert_ne!(activities(&p).last().unwrap()["status"], "running");
     }
 }
+#[test]
+fn activity_reports_the_symbol_a_direct_call_selected() {
+    let mut e = Exec::default();
+    let mut p = port();
+    e.handle(&request("cancel ghi789"), &mut p);
+    assert_eq!(p.calls[0].1, "cancelOrders");
+    let state = activities(&p).last().unwrap().to_owned().clone();
+    assert_eq!(state["status"], "running");
+    assert_eq!(state["currentStepSymbol"], "ETHUSDT");
+    assert_eq!(state["currentStepSide"], "");
+}
