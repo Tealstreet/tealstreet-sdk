@@ -3233,3 +3233,129 @@ fn an_overflowing_record_doubts_only_the_entries_its_dropped_report_names() {
         );
     }
 }
+
+/// Codex #3989 round 16: 1,024 other linked entries' order frames, then the
+/// target's first frame and its legs' frames, then unattributed fills. The
+/// target's own frame records its association just as the prune boundary is
+/// crossed; the identity stays held until the frame installs it, so its
+/// honest zero-fill read-back still cancels both legs. Controls: 1,023 earlier
+/// frames, and the target learned first.
+#[test]
+fn a_first_order_frame_keeps_the_association_it_records() {
+    for (case, count, target_first) in [
+        ("1,024 earlier frames", 1_024, false),
+        ("1,023 earlier frames", 1_023, false),
+        ("target first", 1_024, true),
+    ] {
+        let (mut e, socket) = authenticated_on(&busy_catalog());
+        let others: Vec<String> = linked_entries(count)
+            .iter()
+            .map(|(co, oi, instrument)| order_frame(&linked_row(co, oi, instrument, "OPEN", "0")))
+            .collect();
+        let target: Vec<String> = entry_and_legs()
+            .iter()
+            .map(|row| order_frame(row))
+            .collect();
+        let frames: Vec<&String> = if target_first {
+            target.iter().chain(&others).collect()
+        } else {
+            others.iter().chain(&target).collect()
+        };
+        for text in frames {
+            frame(&mut e, socket, text);
+        }
+        assert_eq!(e.store().order(ENTRY).map(|o| o.filled), Some(0.), "{case}");
+        unrelated_fills(&mut e, socket, "0");
+        let actions = cascade_with(&mut e, |row| row, case);
+        assert!(
+            matches!(finished(&actions), Some(Ok(_))),
+            "{case}: {actions:?}"
+        );
+    }
+}
+
+/// CodeRabbit #3989: GRVT client IDs are unique only among active orders, so
+/// a fill under the entry's client ID may be an earlier lifecycle's. While the
+/// entry's native ID is unknown, the read-back's native ID decides: a fill under
+/// another native ID raises doubt and names the legs; one under this native ID
+/// keeps them, as the fill requires (control).
+#[test]
+fn an_earlier_lifecycles_fill_never_silently_keeps_the_legs() {
+    for (case, native, this_lifecycle) in [
+        (
+            "earlier lifecycle",
+            "0x01010104037b0e3a0000000137dc0009",
+            false,
+        ),
+        ("this lifecycle", ENTRY_NATIVE, true),
+    ] {
+        let (mut e, socket) = authenticated();
+        seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+        frame(&mut e, socket, &contradicting_fill(ENTRY, native));
+        let actions = cancel(&mut e, &[ENTRY]);
+        let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+        let mut actions = reply(
+            &mut e,
+            &http(&actions, "v1/order"),
+            200,
+            &entry_row(ENTRY, "CANCELLED", "0"),
+        );
+        while finished(&actions).is_none() {
+            assert!(try_http(&actions, "cancel_order").is_none(), "{case}");
+            actions = answer_legs(&mut e, &actions);
+        }
+        assert!(try_http(&actions, "cancel_order").is_none(), "{case}");
+        match finished(&actions) {
+            Some(Ok(_)) => assert!(this_lifecycle, "{case}: {actions:?}"),
+            Some(Err(error)) => {
+                assert!(!this_lifecycle, "{case}: {}", error.message);
+                assert!(
+                    error.message.contains(&format!(
+                        "GRVT couldn’t confirm entry {ENTRY} was cancelled unfilled (GRVT reported a fill that couldn’t be matched to it for certain), so any stop-loss or take-profit placed with it may still be open. It may have filled, so check its fills and your position before changing them"
+                    )),
+                    "{case}: {}",
+                    error.message
+                );
+            }
+            None => unreachable!(),
+        }
+    }
+}
+
+/// CodeRabbit #3989: the entry fills while its legs are being read, and that
+/// read is unreadable or fails. Its legs may protect a position, so the
+/// warning says to check the entry first, never to cancel them.
+#[test]
+fn an_unread_leg_of_a_filled_entry_is_never_called_safe_to_cancel() {
+    for unreadable in [true, false] {
+        let (mut e, socket) = authenticated();
+        seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+        let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+        let legs = http(&actions, "open_orders");
+        entry_fill(&mut e, socket, ENTRY);
+        let actions = if unreadable {
+            reply(&mut e, &legs, 200, r#"{"x":1}"#)
+        } else {
+            reply(&mut e, &legs, 503, "unavailable")
+        };
+        assert!(try_http(&actions, "cancel_order").is_none());
+        let error = failure(&actions);
+        for id in ["stop-loss", "take-profit"] {
+            assert!(
+                error.message.contains(&format!(
+                    "The {id} of cancelled entry {ENTRY} may still be open"
+                )),
+                "unreadable {unreadable}: {}",
+                error.message
+            );
+        }
+        assert!(
+            error.message.contains(
+                "The entry may have filled, so check the entry’s fills and your position before changing it"
+            ),
+            "unreadable {unreadable}: {}",
+            error.message
+        );
+        assert!(!error.message.contains("cancel it if"), "{}", error.message);
+    }
+}

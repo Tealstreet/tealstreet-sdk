@@ -1811,7 +1811,7 @@ impl Grvt {
         if let Effect::Cascade(link) = request.step.effect {
             // A cascade call never ends the command: its failure is named.
             if let Some(cascade) = &mut request.plan.cascade {
-                cascade.failed(link, &error, outcome);
+                cascade.failed(self, cx, link, &error, outcome);
             }
             self.trade_step(cx, *request.plan);
             return;

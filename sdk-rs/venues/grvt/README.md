@@ -104,7 +104,10 @@ never splits an order, so every bracket links.
 entry's cancel is acknowledged, the same command:
 
 1. reads the entry back (`lite/v1/order`). A fill above 0 ends the cascade
-   there. The row must carry the entry's exact linked client ID and a native
+   there, as does a fill already seen once the entry's native ID is known
+   (GRVT reuses client IDs once an order is no longer active, so until then
+   the read-back's native ID tells this lifecycle's fill from an earlier
+   one's, and an earlier one's only raises doubt). The row must carry the entry's exact linked client ID and a native
    ID (the one already known, if any), this subaccount when it names one
    (GRVT scopes client IDs to a subaccount), symbol and side, and say
    `CANCELLED`. A malformed traded size is no proof of zero;
@@ -171,6 +174,8 @@ one record per client and native ID pair. An ID stays held while a cascade may
 still act on it: a stored order or its lost copy (at most 64), a row the
 census in flight has listed (GRVT holds it before the census commits it, so a
 census large enough to forget its own early rows' mappings never prunes them),
+an identity whose association is being recorded (its frame or placement
+installs the order only afterwards),
 either side of an identity the native-ID map keeps (at most 1,000), or an
 entry whose stored or lost leg is held. A report is pruned once neither of its IDs is held, past
 1,024 records and twice their size after the last prune; held records are
@@ -256,7 +261,9 @@ ending in "and N more" (ruling 3): legs cancelled for an entry that filled or
 may have, or whose cancel's outcome is unknown ("check which remain, and
 place again only those that are gone"), and legs that may still be open
 ("check those entries' fills and your open orders before cancelling any"). A
-leg kept because its entry may have filled is never called safe to cancel. The opening clause says not every leg was cancelled only when one may
+leg kept because its entry may have filled is never called safe to cancel:
+once a fill was seen or can't be ruled out, every warning about the entry or
+its legs says to check its fills and position before changing them. The opening clause says not every leg was cancelled only when one may
 still be open; otherwise it says a fill may have left the position unprotected.
 NX keeps a warning on screen only by an exact phrase (`unmanagedOrderRisk.ts`):
 every possibly-open note says `may still be open`, and every unprotected note

@@ -302,6 +302,9 @@ struct Linked {
     cut: Vec<OrderType>,
     /// Legs whose cascade cancel has an unknown outcome: they may be gone.
     unsure: Vec<OrderType>,
+    /// A fill was seen, or couldn't be ruled out: its warnings then never tell
+    /// the user to cancel a leg, only to check the entry first.
+    fill_possible: bool,
 }
 struct Owed {
     kind: OrderType,
@@ -318,8 +321,13 @@ impl Linked {
         } else {
             ("order", "if it was a bracket entry, ")
         };
+        let advice = if self.fill_possible {
+            "It may have filled, so check its fills and your position before changing them"
+        } else {
+            "Cancel them if you no longer want them"
+        };
         format!(
-            "GRVT couldn’t confirm {order} {} was cancelled unfilled ({reason}), so {bracket}any stop-loss or take-profit placed with it may still be open. Cancel them if you no longer want them",
+            "GRVT couldn’t confirm {order} {} was cancelled unfilled ({reason}), so {bracket}any stop-loss or take-profit placed with it may still be open. {advice}",
             self.id
         )
     }
@@ -376,8 +384,13 @@ impl Linked {
         Some(leg_id(stem, kind))
     }
     fn leg_unknown(&self, kind: OrderType, read: bool, reason: &str) -> String {
+        let advice = if self.fill_possible {
+            "The entry may have filled, so check the entry’s fills and your position before changing it"
+        } else {
+            "Check your open orders and cancel it if it’s still there"
+        };
         format!(
-            "The {} may still be open ({reason}). Check your open orders and cancel it if it’s still there",
+            "The {} may still be open ({reason}). {advice}",
             self.leg(kind, read)
         )
     }
@@ -531,6 +544,7 @@ pub(super) fn attach(grvt: &Grvt, cx: &Cx<'_, Pending>, plan: &mut Plan) {
             owed: Vec::new(),
             cut: Vec::new(),
             unsure: Vec::new(),
+            fill_possible: false,
         });
     }
     if !cascade.entries.is_empty() {
@@ -651,6 +665,11 @@ impl Cascade {
     /// The command is ending: a fill seen, or not ruled out, for an entry after
     /// the cascade cancelled its legs is named, even when no leg cancel followed it.
     pub(super) fn finish(&mut self, grvt: &Grvt, cx: &Cx<'_, Pending>) {
+        // The notes for anything left unresolved are worded from here.
+        for index in 0..self.entries.len() {
+            let entry = &mut self.entries[index];
+            entry.fill_possible |= !matches!(execution(grvt, cx, entry), Execution::None);
+        }
         for index in 0..self.entries.len() {
             let entry = &self.entries[index];
             if entry.cut.is_empty() && entry.unsure.is_empty() {
@@ -757,6 +776,7 @@ impl Cascade {
                 None
             }
             Err(reason) => {
+                entry.fill_possible |= !matches!(execution(grvt, cx, entry), Execution::None);
                 let text = entry.unconfirmed(&reason);
                 entry.state = State::Settled;
                 self.note(index, Hazard::Open, text);
@@ -773,8 +793,9 @@ impl Cascade {
         body: &str,
     ) -> Result<bool, String> {
         let entry = &mut self.entries[index];
-        if let Execution::Filled = execution(grvt, cx, entry) {
-            // A fill already seen outranks a read-back reporting none.
+        // A fill already seen outranks a read-back reporting none, once the
+        // entry's native ID tells this lifecycle's fill from an earlier one's.
+        if entry.native.is_some() && matches!(execution(grvt, cx, entry), Execution::Filled) {
             return Ok(false);
         }
         let raw: Reply<'_> =
@@ -830,6 +851,7 @@ impl Cascade {
             }
             (execution, ..) => execution,
         };
+        entry.fill_possible |= !matches!(execution, Execution::None);
         if order.filled > 0. || matches!(execution, Execution::Filled) {
             // A partly filled entry keeps its legs for the filled part.
             return Ok(false);
@@ -875,13 +897,15 @@ impl Cascade {
         }
         let entry = &mut self.entries[index];
         entry.state = State::Settled;
+        // The reply's own executions reached the watch first (`executions`).
+        let seen = execution(grvt, cx, entry);
+        let filled = matches!(seen, Execution::Filled);
+        entry.fill_possible |= !matches!(seen, Execution::None);
         let Ok(snapshot) = serde_json::from_str::<Snapshot<'_>>(body) else {
             self.legs_unknown(index, "GRVT’s open orders couldn’t be read");
             return Vec::new();
         };
         let account = grvt.trade_account().ok();
-        // The reply's own executions reached the watch first (`executions`).
-        let filled = matches!(execution(grvt, cx, entry), Execution::Filled);
         let mut steps = Vec::new();
         let owed: Vec<OrderType> = entry.owed.iter().map(|owed| owed.kind).collect();
         for kind in owed {
@@ -969,7 +993,17 @@ impl Cascade {
         }
     }
     /// A cascade call failed. A leg cancel is named, and keeps an unknown outcome.
-    pub(super) fn failed(&mut self, link: Link, error: &VenueError, outcome: Outcome) {
+    pub(super) fn failed(
+        &mut self,
+        grvt: &Grvt,
+        cx: &Cx<'_, Pending>,
+        link: Link,
+        error: &VenueError,
+        outcome: Outcome,
+    ) {
+        let (Link::Entry(index) | Link::Legs(index) | Link::Cancel(index, _)) = link;
+        let entry = &mut self.entries[index];
+        entry.fill_possible |= !matches!(execution(grvt, cx, entry), Execution::None);
         match link {
             Link::Entry(index) => {
                 let text = self.entries[index].unconfirmed(&error.message);

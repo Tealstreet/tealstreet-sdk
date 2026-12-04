@@ -122,10 +122,11 @@ pub(crate) struct Account {
     /// naming only that native ID still names the entry. A new lifecycle removes it.
     associations: HashMap<String, String>,
     associations_bound: usize,
-    /// Client and native IDs of the rows the census in flight has listed so far.
-    /// GRVT holds those orders before the census commits them to the store, so
-    /// no prune meanwhile may forget them. Cleared as each census ends.
-    censused: HashSet<String>,
+    /// Client and native IDs GRVT reported that the session hasn't committed
+    /// yet, so no prune meanwhile may forget them: the rows the census in flight
+    /// has listed (cleared as each census ends), and the identity whose
+    /// association is being recorded, which its frame commits next.
+    staged: HashSet<String>,
     /// The latest GRVT time of evidence dropped while nothing held its order,
     /// and how many times that happened: an entry associated only afterwards
     /// can't rule its fill out unless created later (`associate`).
@@ -273,7 +274,7 @@ impl Account {
         let kept = &self.entry_fills;
         let unnamed =
             |id: &str| !id.is_empty() && !kept.iter().any(|k| k.client == id || k.native == id);
-        let held = holder(&self.native_ids, &self.associations, &self.censused, store);
+        let held = holder(&self.native_ids, &self.associations, &self.staged, store);
         let mut lost = false;
         let mut doubt = Vec::new();
         if unnamed(&dropped.client) {
@@ -323,7 +324,7 @@ impl Account {
         self.prune_associations(store);
     }
     fn prune_associations(&mut self, store: &Store) {
-        let held = holder(&self.native_ids, &self.associations, &self.censused, store);
+        let held = holder(&self.native_ids, &self.associations, &self.staged, store);
         let unheld: Vec<String> = self
             .associations
             .keys()
@@ -348,7 +349,7 @@ impl Account {
     /// (`holder`): no cascade can act on that lifecycle. Dropped evidence is
     /// `lose`t, never forgotten.
     fn prune(&mut self, store: &Store) {
-        let held = holder(&self.native_ids, &self.associations, &self.censused, store);
+        let held = holder(&self.native_ids, &self.associations, &self.staged, store);
         let mut lost: Option<u64> = None;
         self.entry_fills.retain(
             |crate::trading::cascade::Evidence {
@@ -396,7 +397,15 @@ impl Account {
         }
         self.associations
             .insert(client.to_owned(), native.to_owned());
+        // Its frame or placement installs the order only after this returns:
+        // the identity stays held through this call's own prune.
+        let staged = [client, native].map(|id| self.staged.insert(id.to_owned()));
         self.bound_evidence(store);
+        for (id, staged) in [client, native].into_iter().zip(staged) {
+            if staged {
+                self.staged.remove(id);
+            }
+        }
     }
     fn lost_since(&self, since: Since) -> bool {
         match since {
@@ -1236,21 +1245,22 @@ fn report(row: &str, kind: Row) -> Option<Report<'_>> {
     }
 }
 /// Whether an entry-cancel cascade may still act on an ID: a stored order's, a
-/// lost copy's, a row's the census in flight listed, either side of an identity
+/// lost copy's, a staged one's (a census row in flight, or an identity being
+/// recorded), either side of an identity
 /// the native map keeps, or a possible entry's associated native ID while its
 /// client ID is held. The store and census track open orders, and lost copies (64) and
 /// identities (1,000) are capped; `names_held` adds an entry's legs.
 fn holder<'a>(
     native_ids: &'a HashMap<String, String>,
     associations: &'a HashMap<String, String>,
-    censused: &'a HashSet<String>,
+    staged: &'a HashSet<String>,
     store: &'a Store,
 ) -> impl Fn(&str) -> bool + 'a {
     let stored: HashSet<&str> = store.orders().iter().map(|o| o.id.as_str()).collect();
     let natives: HashSet<&str> = native_ids.values().map(String::as_str).collect();
     let mapped = move |id: &str| {
         stored.contains(id)
-            || censused.contains(id)
+            || staged.contains(id)
             || native_ids.contains_key(id)
             || natives.contains(id)
             || store.lost_order(id).is_some()
@@ -1829,8 +1839,8 @@ impl Grvt {
             },
             Request::Orders { rows, orders, .. } => match decode_order(item, cx.store, cx.now) {
                 Ok(o) => {
-                    self.account.censused.insert(o.order.id.clone());
-                    self.account.censused.extend(o.native_id.clone());
+                    self.account.staged.insert(o.order.id.clone());
+                    self.account.staged.extend(o.native_id.clone());
                     // GRVT reported this pair whatever becomes of the census.
                     if let Some(native) = &o.native_id {
                         let since = Since::Created(o.created_ns);
@@ -2318,7 +2328,7 @@ impl Grvt {
                         self.account.orders_timer = Some(cx.set_timer(1_000.));
                     }
                 }
-                self.account.censused.clear();
+                self.account.staged.clear();
             }
             Request::Leverage {
                 revision,
@@ -2572,7 +2582,7 @@ impl Grvt {
             Request::Orders { .. } => {
                 self.account.orders_pending = false;
                 self.account.census_covers = None;
-                self.account.censused.clear();
+                self.account.staged.clear();
                 if std::mem::take(&mut self.account.orders_again) {
                     self.refresh_orders(cx);
                 }
