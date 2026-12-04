@@ -478,7 +478,7 @@ async fn live_activity_position(
                 .registry
                 .hosted_by_label(&request.user_id, &request.exchange, &request.account_name)
                 .and_then(|account| {
-                    let answer = account.running.live_activities.lock().ok()?.read(
+                    let answer = account.running.algo_snapshots.lock().ok()?.read(
                         job,
                         &request.symbol,
                         kind,

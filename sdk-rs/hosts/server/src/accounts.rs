@@ -5705,7 +5705,7 @@ pub(crate) mod tests {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     let row = serde_json::json!({"jobId":"exec", "algoType":"exec", "symbol":"EXEC",
                         "status":"running", "target":1, "filled":0, "updatedAt":now_ms()});
-                    let activities = || account.running.live_activities.lock().unwrap();
+                    let activities = || account.running.algo_snapshots.lock().unwrap();
                     activities().observe("algo:activity", &row.to_string());
                     assert_eq!(
                         activities().read("exec", "EXEC", "exec")["algo"]["status"],
