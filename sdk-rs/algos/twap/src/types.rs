@@ -84,6 +84,15 @@ impl TwapOptions {
             .and_then(Value::as_str)
             .unwrap_or("")
     }
+
+    /// The order kind a slice is sent as: chaser and limit slices rest at a price.
+    pub fn slice_kind(&self) -> crate::OrderKind {
+        if self.use_limit_orders || self.use_chaser_orders {
+            crate::OrderKind::Limit
+        } else {
+            crate::OrderKind::Market
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -1524,10 +1524,23 @@ impl ChaserBook {
                     && ids.is_empty()
                     && !lost
                 {
-                    self.error(&format!(
-                        "Chaser for {} stopped: {refused}: {}",
-                        chase.options.symbol, error.message
-                    ));
+                    // Refused before sending (the engine's minimum order size): no venue
+                    // answered, so its own text is the reason.
+                    let unsent = error.outcome == Some(Outcome::NotSent)
+                        && error.kind != Some(ErrorKind::AuthInvalid)
+                        && error.kind != Some(ErrorKind::AuthPermission);
+                    let reason = if unsent { &error.message } else { reason };
+                    if unsent {
+                        self.error(&format!(
+                            "Chaser for {} stopped: {}",
+                            chase.options.symbol, error.message
+                        ));
+                    } else {
+                        self.error(&format!(
+                            "Chaser for {} stopped: {refused}: {}",
+                            chase.options.symbol, error.message
+                        ));
+                    }
                     chase.mark_complete(reason);
                     self.check_and_mark_if_complete(chase);
                     return Vec::new();
