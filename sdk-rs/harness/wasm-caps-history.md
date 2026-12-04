@@ -3178,6 +3178,10 @@ ceil((2818738 + 10 KiB) / 1 KiB) KiB = 2829312.
 | --- | ---: | ---: | ---: |
 | bybit | 2818738 | 2818048 | 2829312 |
 
+## 2026-12-04 — #4024 raises caps at 6fe4f287
+
+TEAL-219 (#4024) At #4024 head `6fe4f287`, Rust SDK run 47261925388 measures the modules below over
+
 ## 2026-12-03 — #3989 raises the GRVT family and combined caps
 
 At #3989 head `0ad84a5a` (master `00a46feb` merged in), Rust SDK run 47022687233 fails
@@ -3200,5 +3204,7 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
+| combined | 18709389 (job 144803745585) | 18703360 | 18719744 |
+
 | combined | 18747378 (job 144832686776) | 18703360 | 18757632 |
 | grvt | 2326359 (job 144832686777) | 2291712 | 2336768 |
