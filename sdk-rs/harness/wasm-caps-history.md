@@ -3300,6 +3300,13 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 
 Positions completeness. At #4068 head `c518193b`, Rust SDK run 47290361484 measures the modules below over
 their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+Raised in commit `e88b3de9`.
+
+Growth against master `07fe166d` (#4068's base; master run 47290141569 measures backpack 2354129 B and
+bitunix 2234762 B): backpack +3716 B, bitunix +4320 B. Cause: #4068's position-completeness reporting in
+`sdk-rs/engine`, `sdk-rs/safe-cex-types` and each venue crate, including `sdk-rs/venues/backpack` and
+`sdk-rs/venues/bitunix`. Master already sat under the 10 KiB reserve for both (1071 B and 1654 B left), so
+the growth crossed the byte ceiling.
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
