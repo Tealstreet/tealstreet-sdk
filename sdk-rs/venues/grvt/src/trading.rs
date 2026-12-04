@@ -33,6 +33,7 @@ const UNKNOWN_TEXT: &str =
 
 /// Only the exact captured pair: a 400 with integer `c` 2400 and exactly this `m`.
 /// Anything else, including another message under 2400, keeps the ordinary classification.
+// Native code and captured text are pinned below; 2400 no-position API reference: https://api-docs.grvt.io/trading_api/
 fn reduce_only_refusal(response: &Response<'_>) -> Option<VenueError> {
     #[derive(Deserialize)]
     struct Refusal {
@@ -42,7 +43,9 @@ fn reduce_only_refusal(response: &Response<'_>) -> Option<VenueError> {
     let refusal = serde_json::from_str::<Refusal>(response.body).ok()?;
     (response.status == 400 && refusal.c == REDUCE_ONLY_CODE && refusal.m == REDUCE_ONLY_MESSAGE)
         .then(|| {
-            VenueError::reduce_only_refused(refusal.m).venue_code(REDUCE_ONLY_CODE.to_string())
+            VenueError::reduce_only_refused(refusal.m)
+                .cause_code(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition)
+                .venue_code(REDUCE_ONLY_CODE.to_string())
         })
 }
 
@@ -2217,3 +2220,21 @@ fn not_sent(error: impl Into<VenueError>) -> VenueError {
 }
 
 mod amend_checks;
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn captured_no_position_refusal_is_typed() {
+        let response = safe_cex_engine::Response {
+            status: 400,
+            headers: "",
+            body: r#"{"c":2400,"m":"Reduce only order with no position"}"#,
+        };
+        let error = reduce_only_refusal(&response).unwrap();
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["causeCode"],
+            "REDUCE_ONLY_NO_POSITION"
+        );
+    }
+}

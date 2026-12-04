@@ -141,6 +141,10 @@ fn a_post_only_refusal_keeps_its_words_and_ends_with_the_engine_reason() {
     assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Rejected));
     assert_eq!(error.outcome, Some(Outcome::Rejected));
     assert_eq!(error.venue_message.as_deref(), Some("canceled-post-only"));
+    assert_eq!(
+        error.cause_code,
+        Some(safe_cex_engine::ErrorCause::PostOnlyWouldTake)
+    );
 }
 
 #[test]

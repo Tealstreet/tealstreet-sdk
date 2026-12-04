@@ -3357,6 +3357,61 @@ Cause: #3869's Unknown-outcome telemetry in `sdk-rs/venues/binance`, `bingx` and
 | combined | 18755546 (job 144942017180) | 18749440 | 18765824 |
 | bingx | 2484140 (job 144942017396) | 2481152 | 2494464 |
 
+## 2026-12-04 — #4090 typed expected-refusal causes
+
+These initial BingX, OKX and combined caps were set by commit
+`739f49447cca0cfc113e220d08f87ec256c002fe`.
+
+At #4090 head `e00e1ae90dc2d61d72deea271dad8f2628f52cbc`, Rust SDK run
+[47311875437](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47311875437)
+builds GitHub merge ref `6909be6a404ec4dbc96dcb46715abb2545ff3512` over master
+`e2979bc4aeda6503a91aa0fdc3828a1b712b2b84`. Typed refusal classification,
+structured notices and propagation add 583 B to BingX, 1329 B to OKX and 3679 B
+to combined versus that master's run 47303447397. The old caps had 530 B, 482 B
+and 3465 B left, so each crosses its ceiling.
+
+The family artifacts were downloaded and their seals, source/run, module hashes
+and current input fingerprints validated by `update-wasm-caps.mjs`. Combined
+consumers passed 52 tests before the byte-cap gate reported the matching web and
+Node measurement below (SHA-256 `b64c688989d2e4c8354ac2775bcc3361974fe90fa18b4d4ed56217abb833e5a5`).
+Rule 17 restores the 10 KiB reserve, rounded up to KiB; no code/profile changes.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bingx | 2481205 (job 144969977488) | 2481152 | 2492416 |
+| okx | 2348879 (job 144969977854) | 2348032 | 2359296 |
+| combined | 18749654 (job 144969976725) | 18749440 | 18760704 |
+
+## 2026-12-04 — #4090 measured caps after merging master
+
+The cap-setting commit is the direct child of merge
+`fd3a0a7e23c1f43ca849bad96e7e557e587e2fb3` with subject
+`chore(wasm): set merged TEAL-208 caps from CI`; it adds this entry and sets
+the changed caps below. OKX retains its cap from `739f49447cca0cfc113e220d08f87ec256c002fe`;
+the merged measurement gives the same target. Both #3869 and #4090 history entries remain.
+
+Rust SDK run [47316728942](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47316728942)
+measures the merged source through CI merge ref
+`57225daf771cdaac87e9e0c18764260367e40129`. Downloaded family artifacts pass
+seal, run, source fingerprint and module hash validation. Web and Node sizes
+are equal for these modules. Each target is exactly
+`ceil((measured + 10240) / 1024) * 1024`, without taking the branch maximum.
+The combined package is from the same CI run; both modules have SHA-256
+`b3c05762407ac4c6d7eec4f1751f939d2e68d5adf82b577ee6b2b67e5e225b5f`.
+
+Against master `de45f62cbc470f8b91fecdc5219a7a78119d4940` artifacts from run
+47316187277, growth is BingX +576 B (2484140 B), Bitget +1515 B (3085651 B),
+OKX +1329 B (2347550 B), and combined +3668 B (18755546 B). It comes from
+the typed refusal classifiers and structured notice metadata; build profiles
+are unchanged. All family jobs completed; Bitget alone exceeded its ceiling.
+
+| module | measured B | cap at merge | measured cap B |
+| --- | ---: | ---: | ---: |
+| bingx | 2484716 (job 144986761521) | 2494464 | 2495488 |
+| bitget | 3087166 (job 144986761681) | 3086336 | 3097600 |
+| okx | 2348879 (job 144986761582) | 2359296 | 2359296 |
+| combined | 18759214 (job 144986760066) | 18765824 | 18769920 |
+
 ## 2026-12-03 — #3983 raises the AsterDEX family and combined caps
 
 At #3983 head `8df99792` (master `00a46feb` merged in), Rust SDK run 47022538340 fails

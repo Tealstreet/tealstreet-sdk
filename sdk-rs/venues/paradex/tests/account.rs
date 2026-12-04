@@ -1695,7 +1695,7 @@ fn a_post_only_cancel_keeps_its_notice_and_ends_with_the_typed_reason() {
     );
     assert!(h.actions.iter().any(|a| matches!(a,
         Action::Notice(safe_cex_engine::Notice::Event(event))
-            if event.message == expected)));
+            if event.message == expected && event.fields.contains(&("causeCode", "POST_ONLY_WOULD_TAKE".into())))));
 }
 
 #[test]

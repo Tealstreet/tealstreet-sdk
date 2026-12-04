@@ -54,6 +54,13 @@ const SERIAL: SerialCall = SerialCall {
 pub(crate) const CODES: CodeTable = CodeTable {
     // Rows match first to last, so the exact codes below win over the 51xxx range.
     rows: &[
+        // 51169: No position in this direction to reduce/close.
+        // https://www.okx.com/docs-v5/en/#error-code-trade-class
+        Row {
+            key: Key::Int(51169),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition),
+            only: None,
+        },
         // docs-v5: filled, canceled or absent. This proves Cancel only, not
         // which terminal state a later order frame or census will publish.
         Row {
@@ -3525,7 +3532,10 @@ impl Okx {
             }
         }
         let mut error = rejection(message, code, status);
-        if matches!(verdict, Ok(Verdict::Refused(_) | Verdict::RefusedResend(_))) {
+        if matches!(
+            verdict,
+            Ok(Verdict::Refused(_) | Verdict::RefusedCause(_) | Verdict::RefusedResend(_))
+        ) {
             // 51503 ("already filled or canceled") refusing an amend that changed nothing.
             if code == Some("51503")
                 && request.path == "/api/v5/trade/amend-order"
@@ -4021,7 +4031,7 @@ fn native_refusal(
     Ok(
         if matches!(
             fact.verdict(),
-            Verdict::Refused(_) | Verdict::RefusedResend(_)
+            Verdict::Refused(_) | Verdict::RefusedCause(_) | Verdict::RefusedResend(_)
         ) {
             ElementResult::NotSent {
                 error: Some(Box::new(error)),
@@ -4729,5 +4739,65 @@ mod code_tests {
             CODES.verdict(&native("51999", ""), Intent::Place),
             Verdict::Refused(_)
         ));
+    }
+}
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn typed_refusals_keep_unknown_statuses_and_codes_untyped() {
+        use safe_cex_engine::classify::{self, Intent, Native, NativeCode, Released};
+        for (code, cause) in [(51169, "REDUCE_ONLY_NO_POSITION")] {
+            let native = Native {
+                code: NativeCode::Int(code),
+                message: "localized native text",
+            };
+            for status in [200, 400, 408, 429, 500, 503] {
+                let response = safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body: "",
+                };
+                let fact = classify::fact(
+                    &CODES,
+                    Intent::Place,
+                    Released::Response(&response),
+                    Some(&native),
+                    "unchanged text",
+                );
+                let wire = serde_json::to_value(fact.error()).unwrap();
+                if matches!(status, 200 | 400) {
+                    assert_eq!(wire["causeCode"], cause, "code {code}");
+                    assert_eq!(wire["kind"], "rejected");
+                    assert_eq!(wire["outcome"], "rejected");
+                } else {
+                    assert!(wire.get("causeCode").is_none());
+                    assert_eq!(wire["outcome"], "unknown");
+                }
+                assert_eq!(wire["message"], "unchanged text");
+            }
+        }
+        let native = Native {
+            code: NativeCode::Int(99999999),
+            message: "No position Post Only",
+        };
+        let response = safe_cex_engine::Response {
+            status: 200,
+            headers: "",
+            body: "",
+        };
+        assert!(
+            classify::fact(
+                &CODES,
+                Intent::Place,
+                Released::Response(&response),
+                Some(&native),
+                "native"
+            )
+            .error()
+            .cause_code
+            .is_none()
+        );
     }
 }
