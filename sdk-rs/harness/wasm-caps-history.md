@@ -3390,3 +3390,17 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18767833 (job 144886157748) | 18757632 | 18778112 |
+
+## 2026-12-04 — #3989 raises caps at 0b4648ae
+
+GRVT entry-cancel cascade (round 14). At #3989 head `0b4648ae`, Rust SDK run 47329175892 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `de45f62c` (this PR's base; master run 47316187277): grvt +57133 B (master 2284448 B).
+Cause: #3989's entry-cancel TP/SL cascade and fill-evidence retention in `sdk-rs/venues/grvt`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18812569 (job 145028977529) | 18778112 | 18823168 |
+| grvt | 2341581 (job 145028978174) | 2336768 | 2352128 |
