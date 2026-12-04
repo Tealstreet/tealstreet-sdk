@@ -685,6 +685,7 @@ impl Coinbase {
                 cx.store.set_balance(balance);
             }
             Kind::Positions => {
+                cx.store.invalidate_positions();
                 let mut ids = HashSet::new();
                 let mut positions = rows(value)?
                     .into_iter()
@@ -725,6 +726,7 @@ impl Coinbase {
                     Self::drb_setting(cx, p);
                 }
                 cx.store.set_positions(positions);
+                cx.store.reconcile_positions(true);
             }
             Kind::Orders => {
                 let Some(token) = orders_token else {
@@ -1025,6 +1027,7 @@ impl Coinbase {
         true
     }
     fn drb_changes(&mut self, cx: &mut Cx<'_, Pending>, value: Value) -> Result<(), String> {
+        cx.store.invalidate_positions();
         #[derive(Deserialize)]
         struct Changes {
             #[serde(default)]

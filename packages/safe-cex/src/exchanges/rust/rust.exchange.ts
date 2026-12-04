@@ -3644,7 +3644,10 @@ export class RustEngineExchange extends BaseExchange {
         continue;
       }
       const left = await this.positionsStillOpen();
-      if (!left.length) return;
+      if (!left.length) {
+        if (!this.store.loaded.positionsComplete) throw new Error(NUKE_NOT_CONFIRMED);
+        return;
+      }
       if (round === NUKE_FLAT_ROUNDS - 1)
         throw new Error(`Nuke did not leave the account flat: ${describeOpen(left)} still open`);
     }
@@ -3754,7 +3757,11 @@ export class RustEngineExchange extends BaseExchange {
     }
     const amount = nativePositionSize(position, market);
     if (amount === null || !Number.isFinite(amount) || amount < 0) throw new Error('invalid close size');
-    if (amount === 0) return undefined;
+    if (amount === 0) {
+      // Zero is flat only when neither published quantity says otherwise.
+      if (position.notional !== 0 || position.contracts !== 0) throw new Error('invalid close size');
+      return undefined;
+    }
     return {
       symbol: position.symbol,
       side: position.side === PositionSide.Long ? OrderSide.Sell : OrderSide.Buy,
@@ -3776,7 +3783,7 @@ export class RustEngineExchange extends BaseExchange {
     // Unloaded rows are not "none": the failure may be that they never loaded.
     const list = (rows: string, loaded: boolean) => rows || (loaded ? 'none' : 'unknown, not loaded');
     this.log(
-      `Nuke incomplete. Open orders: ${list(orders, this.store.loaded.orders)}. Open positions: ${list(positions, this.store.loaded.positions)}.`,
+      `Nuke incomplete. Open orders: ${list(orders, this.store.loaded.orders)}. Open positions: ${list(positions, this.store.loaded.positionsComplete === true)}.`,
       LogSeverity.Error,
     );
   };
@@ -3854,6 +3861,8 @@ export class RustEngineExchange extends BaseExchange {
       assertCurrent();
       if (this.isDisposed) return;
       const liveSymbols = new Set(positions.map((position) => position.symbol));
+      if (!this.store.loaded.positionsComplete)
+        this.rejectPreflight('Positions are incomplete; no leverage changes were sent');
       const flatSymbols = new Set(
         Object.values(this.store.positionSettings ?? {})
           .map((settings) => settings.symbol)

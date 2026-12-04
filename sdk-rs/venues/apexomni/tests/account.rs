@@ -1638,3 +1638,17 @@ fn a_documented_login_refusal_ends_the_socket_as_a_refused_key() {
         "{actions:?}"
     );
 }
+
+#[test]
+fn malformed_account_position_population_revokes_completeness() {
+    let (mut e, socket) = ready();
+    ws(&mut e, socket, 50.0, r#"{"op":"login","success":true}"#);
+    assert!(e.store().positions_complete());
+    ws(
+        &mut e,
+        socket,
+        100.0,
+        r#"{"topic":"ws_zk_accounts_v3","contents":{"positions":"bad"}}"#,
+    );
+    assert!(!e.store().positions_complete());
+}

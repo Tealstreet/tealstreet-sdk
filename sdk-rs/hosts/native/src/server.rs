@@ -2275,7 +2275,9 @@ fn section_parent(kind: u16) -> Option<u16> {
 /// in sequence equals applying the frame, given that each carries the header and
 /// full string table, dependent sections stay with their parent, and STATUS
 /// (loaded and hedge flags) arrives last with the SETTINGS that read its hedge
-/// flag. `None` when the frame is malformed or a unit cannot fit with the table.
+/// flag and the POSITIONS whose completeness it carries, so no segment shows a
+/// replacement table under the previous table's proof. `None` when the frame is
+/// malformed or a unit cannot fit with the table.
 fn segment_frame(frame: &[u8], max: usize) -> Option<Vec<Arc<[u8]>>> {
     use safe_cex_engine::wire::section;
     const HEADER: usize = 16;
@@ -2306,6 +2308,10 @@ fn segment_frame(frame: &[u8], max: usize) -> Option<Vec<Arc<[u8]>>> {
         return None;
     }
     if !tail.is_empty() {
+        if let Some(index) = units.iter().position(|unit| unit.0 == section::POSITIONS) {
+            let (_, _, positions) = units.remove(index);
+            tail.splice(0..0, positions);
+        }
         units.push((section::STATUS, tail.iter().map(|s| s.len()).sum(), tail));
     }
     let fixed = HEADER + strings.len();
@@ -2535,6 +2541,7 @@ mod tests {
             balance,
             orders,
             positions,
+            positions_complete: false,
         };
         assert_eq!(
             first_unloaded(Loaded::default(), true, true),
@@ -3698,6 +3705,63 @@ mod tests {
         assert!(segment_frame(&frame, 1_000).is_none());
         let orphan = kinded_frame(&[(TICKERS, 400), (POSITION_GREEKS, 400), (BOOK, 400)]);
         assert!(segment_frame(&orphan, 900).is_none());
+    }
+
+    /// Codex on #4068 at 435edbcd: a segment carrying a replacement POSITIONS table
+    /// before its STATUS showed that table under the previous population's proof.
+    #[test]
+    fn segments_commit_a_positions_table_with_its_completeness() {
+        use safe_cex_engine::{Store, ingest, wire::FrameWriter, wire::section};
+        let write = |source: &mut Store, display: usize| {
+            let pending = source.take_pending();
+            let mut w = FrameWriter::new(Vec::new(), 5.0);
+            source.write(&pending, &mut w);
+            // Display data written after the account sections, as candles are.
+            w.begin(section::CANDLES);
+            w.f64s(std::iter::repeat_n(1.0, display / 8));
+            w.end();
+            w.finish()
+        };
+        let mut checked = 0;
+        // false: an unreadable leg withholds proof; true: a healthy update keeps it.
+        for complete in [false, true] {
+            let mut source = Store::default();
+            source.set_positions(vec![]);
+            source.reconcile_positions(true);
+            let snapshot = write(&mut source, 0);
+            source.set_positions(vec![]);
+            source.reconcile_positions(complete);
+            let frame = write(&mut source, 800);
+            for max in (200..frame.len()).step_by(8) {
+                let Some(segments) = segment_frame(&frame, max) else {
+                    continue;
+                };
+                if segments.len() < 2 {
+                    continue;
+                }
+                let mut receiver = Store::default();
+                let mut state = ingest::IngestState::default();
+                let parsed = ingest::parse(&snapshot).unwrap();
+                ingest::apply(&mut receiver, &mut state, &parsed, true).unwrap();
+                assert!(receiver.positions_complete());
+                let mut replaced = false;
+                for (index, segment) in segments.iter().enumerate() {
+                    let parsed = ingest::parse(segment).unwrap();
+                    ingest::apply(&mut receiver, &mut state, &parsed, false).unwrap();
+                    replaced |= safe_cex_engine::wire::sections(segment)
+                        .any(|(kind, _)| kind == section::POSITIONS);
+                    assert_eq!(
+                        receiver.positions_complete(),
+                        !replaced || complete,
+                        "complete={complete}: segment {index} of {} at {max} bytes",
+                        segments.len()
+                    );
+                }
+                assert!(replaced);
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "some limit splits the frame");
     }
 
     /// H6 (codex-hcmq3f): a segment carrying ORDERS without ORDERS_READ would

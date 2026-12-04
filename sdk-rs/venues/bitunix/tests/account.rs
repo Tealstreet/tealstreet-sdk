@@ -1448,3 +1448,52 @@ fn symbol_settings_reply_after_a_settings_ack_cannot_restore_old_values() {
             .all(|p| p.leverage == 30.0 && p.margin_type == Some(MarginType::Isolated))
     );
 }
+
+#[test]
+fn position_notification_without_data_revokes_completeness() {
+    let (mut e, socket) = startup();
+    assert!(e.store().positions_complete());
+    event(&mut e, socket, r#"{"ch":"position"}"#);
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
+fn position_notification_without_data_fences_an_older_empty_census() {
+    let (mut e, socket) = startup();
+    assert!(e.store().positions_complete());
+    event(&mut e, socket, r#"{"ch":"position","data":{}}"#);
+    let timer = e
+        .drain_actions()
+        .find_map(|action| match action {
+            Action::SetTimer {
+                timer,
+                at_ms: 1100.0,
+            } => Some(timer),
+            _ => None,
+        })
+        .unwrap();
+    e.handle(1100.0, Event::TimerFired { timer });
+    let read = requests(&mut e)
+        .into_iter()
+        .find(|r| r.url.contains("get_pending_positions"))
+        .unwrap();
+    e.handle(
+        1200.0,
+        Event::WsMessage {
+            socket,
+            text: r#"{"ch":"position"}"#,
+        },
+    );
+    e.handle(
+        1300.0,
+        Event::HttpResponse {
+            request: read.id,
+            response: safe_cex_engine::Response {
+                status: 200,
+                headers: "",
+                body: r#"{"code":0,"data":[]}"#,
+            },
+        },
+    );
+    assert!(!e.store().positions_complete());
+}

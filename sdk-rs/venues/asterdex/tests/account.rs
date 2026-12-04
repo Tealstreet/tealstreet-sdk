@@ -2671,6 +2671,14 @@ fn v3_limit_amend_to_the_filled_size_is_refused_before_any_modify() {
     }
 }
 
+#[test]
+fn malformed_account_update_revokes_completeness() {
+    let mut h = H::new();
+    assert!(h.engine.store().positions_complete());
+    h.ws(serde_json::json!({"e":"ACCOUNT_UPDATE","a":{"P":"bad"}}));
+    assert!(!h.engine.store().positions_complete());
+}
+
 /// TEAL-181: a cascade leg whose cancel reply doesn't prove it ended stays live, so
 /// later stream frames and snapshots keep reporting it.
 #[test]

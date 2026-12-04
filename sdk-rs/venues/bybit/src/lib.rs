@@ -377,6 +377,7 @@ pub struct BybitLinear {
     wallet_values: Option<HashMap<String, f64>>,
     orders_loaded: HashSet<Category>,
     positions_loaded: HashSet<Category>,
+    positions_clean: HashSet<Category>,
     variant: Variant,
     paths: Paths,
     config_error: Option<String>,
@@ -648,6 +649,7 @@ impl BybitLinear {
             wallet_values: None,
             orders_loaded: HashSet::new(),
             positions_loaded: HashSet::new(),
+            positions_clean: HashSet::new(),
             variant: options.variant,
             paths,
             config_error,
@@ -1786,6 +1788,8 @@ impl BybitLinear {
         );
         if self.category == Category::Option && !self.option_degraded {
             self.option_degraded = true;
+            self.positions_clean.remove(&Category::Option);
+            cx.store.invalidate_positions();
             // Publish the working products now; options join when they load.
             let category = self.category;
             for other in self.categories() {

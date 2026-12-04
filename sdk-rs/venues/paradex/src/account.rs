@@ -915,6 +915,24 @@ impl Account {
         if !self.handles_socket(socket) || !self.open {
             return;
         }
+        #[derive(Deserialize)]
+        struct PositionTopic<'a> {
+            method: &'a str,
+            #[serde(borrow)]
+            params: PositionChannel<'a>,
+        }
+        #[derive(Deserialize)]
+        struct PositionChannel<'a> {
+            channel: &'a str,
+        }
+        if self.authenticated
+            && serde_json::from_str::<PositionTopic<'_>>(text).is_ok_and(|event| {
+                event.method == "subscription" && event.params.channel == "positions"
+            })
+        {
+            cx.store.invalidate_positions();
+            self.bump_positions();
+        }
         let Ok(message) = serde_json::from_str::<Message<'_>>(text) else {
             return;
         };
@@ -1022,6 +1040,10 @@ impl Account {
     pub fn on_binary(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId, bytes: &[u8]) {
         if !self.handles_socket(socket) || !self.open || !self.authenticated {
             return;
+        }
+        if bytes.get(2..4).is_some_and(|id| id == 22u16.to_le_bytes()) {
+            cx.store.invalidate_positions();
+            self.bump_positions();
         }
         let result =
             crate::sbe::Frame::parse(bytes).and_then(|mut frame| self.binary(cx, &mut frame));
@@ -1432,6 +1454,9 @@ impl Account {
         });
     }
     pub fn on_item(&mut self, cx: &mut Cx<'_, Pending>, request: &mut Request, item: &str) {
+        if matches!(request, Request::Positions { .. }) {
+            cx.store.invalidate_positions();
+        }
         let registered = registered_market(
             cx,
             &self.excluded_perps,
@@ -1774,6 +1799,9 @@ impl Account {
                         }
                     }
                     cx.store.set_positions(snapshot);
+                    cx.store.reconcile_positions(
+                        coverage.rejected() == 0 && !held && unlisted.is_empty(),
+                    );
                     self.update_upnl(cx);
                     if coverage.rejected() != 0 {
                         let error = VenueError::new("Paradex positions: a row could not be mapped");
@@ -2223,6 +2251,8 @@ impl Account {
         true
     }
     fn position_message(&mut self, cx: &mut Cx<'_, Pending>, text: &str) -> bool {
+        cx.store.invalidate_positions();
+        self.bump_positions();
         let Ok(rows) = raw_rows(text) else {
             return false;
         };
@@ -2279,6 +2309,7 @@ impl Account {
                 cx.store.update_positions(|p| {
                     if p.symbol == symbol {
                         p.contracts = 0.;
+                        p.notional = 0.;
                     }
                 });
             }

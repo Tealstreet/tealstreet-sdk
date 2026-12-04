@@ -654,6 +654,22 @@ impl Venue for Cryptocom {
             }
             return;
         }
+        #[derive(serde::Deserialize)]
+        struct PositionEvidence<'a> {
+            #[serde(borrow)]
+            result: PositionTopic<'a>,
+        }
+        #[derive(serde::Deserialize)]
+        struct PositionTopic<'a> {
+            channel: &'a str,
+        }
+        if channel == 1
+            && serde_json::from_str::<PositionEvidence<'_>>(text)
+                .is_ok_and(|event| event.result.channel == "user.positions")
+        {
+            cx.store.invalidate_positions();
+            self.account.revision += 1;
+        }
         let result = (|| {
             let envelope: Envelope<'_> = serde_json::from_str(text)?;
             if envelope.method == "public/heartbeat" {

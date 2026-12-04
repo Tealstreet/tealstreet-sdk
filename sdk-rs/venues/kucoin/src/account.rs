@@ -547,6 +547,10 @@ pub(crate) struct Metadata<'a> {
 }
 
 impl Kucoin {
+    pub(crate) fn observe_position_notification(&mut self, cx: &mut Cx<'_, Pending>) {
+        cx.store.invalidate_positions();
+        self.account.revision += 1;
+    }
     pub(crate) fn account_revision(&self) -> u64 {
         self.account.revision
     }
@@ -698,6 +702,9 @@ impl Kucoin {
         request: &mut Request,
         item: &str,
     ) {
+        if matches!(request.read, Read::Positions) {
+            cx.store.invalidate_positions();
+        }
         match request.read {
             Read::Positions => match serde_json::from_str::<PositionRow>(item) {
                 Ok(row) => {
@@ -708,6 +715,7 @@ impl Kucoin {
                         request.invalid = true;
                         cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED, "KuCoin owned position market unavailable; preserving previous snapshot");
                     } else {
+                        request.skipped_symbols.insert(unified.clone());
                         cx.notice(
                             Level::Warn,
                             code::ROW_SKIPPED,
@@ -903,6 +911,10 @@ impl Kucoin {
             if let Read::Margin(symbol) | Read::Leverage(symbol) = &request.read {
                 self.account.metadata.remove(symbol);
             }
+            // A failed read cannot keep proving absence.
+            if matches!(request.read, Read::Positions) {
+                cx.store.invalidate_positions();
+            }
             self.account_finished(cx);
             return;
         }
@@ -997,6 +1009,11 @@ impl Kucoin {
                     }
                 });
                 cx.store.set_positions(positions);
+                cx.store.reconcile_positions(
+                    !request.unidentified
+                        && request.skipped_symbols.is_empty()
+                        && request.revision == self.account.revision,
+                );
             }
             Read::Orders(stop) => {
                 let page = envelope

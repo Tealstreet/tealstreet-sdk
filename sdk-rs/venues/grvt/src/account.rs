@@ -1032,16 +1032,17 @@ pub(crate) fn decode_order(text: &str, store: &Store, now: f64) -> Result<Decode
     })
 }
 
-fn position(text: &str, store: &Store, now: f64) -> Result<PositionRecord, String> {
+fn position(text: &str, store: &Store, now: f64, census: bool) -> Result<PositionRecord, String> {
     let wire: PositionWire<'_> = serde_json::from_str(text).map_err(|_| "Invalid GRVT position")?;
     let market = market(store, &wire.instrument)
         .ok_or_else(|| format!("Unknown GRVT position instrument {}", wire.instrument))?;
-    if wire.size.0 != 0.
-        && (wire.entry.is_none()
-            || wire.notional.is_none()
-            || wire.upnl.is_none()
-            || wire.leverage.is_none()
-            || wire.liquidation.is_none())
+    if (census && wire.notional.is_none())
+        || (wire.size.0 != 0.
+            && (wire.entry.is_none()
+                || wire.notional.is_none()
+                || wire.upnl.is_none()
+                || wire.leverage.is_none()
+                || wire.liquidation.is_none()))
     {
         return Err("Incomplete GRVT position".into());
     }
@@ -1811,32 +1812,38 @@ impl Grvt {
         match request {
             Request::Positions {
                 rows, positions, ..
-            } => match position(item, cx.store, cx.now) {
-                Ok(p) => rows.push(p),
-                Err(_) => {
-                    let listed = serde_json::from_str::<RowInstrument<'_>>(item)
-                        .ok()
-                        .map(|row| match market(cx.store, &row.instrument) {
-                            Some(m) => (m.symbol.clone(), true),
-                            None => (row.instrument.to_string(), false),
-                        });
-                    let symbol = listed.as_ref().map(|(symbol, _)| symbol.clone());
-                    let message = match &symbol {
-                        Some(symbol) => format!("Skipped malformed GRVT position row {symbol}"),
-                        None => "Skipped malformed GRVT position row without an instrument".into(),
-                    };
-                    let key = format!("position:{}", symbol.as_deref().unwrap_or_default());
-                    // An unlisted instrument hides no position the store could show.
-                    let stored = match &listed {
-                        Some((symbol, true)) => cx.store.position(symbol).is_some(),
-                        Some((_, false)) => true,
-                        None => !cx.store.positions().is_empty(),
-                    };
-                    let level = skip_level(stored);
-                    log_skip(cx, &mut self.account.skip_logged, key, level, message);
-                    positions.reject(symbol);
+            } => {
+                cx.store.invalidate_positions();
+                match position(item, cx.store, cx.now, true) {
+                    Ok(p) => rows.push(p),
+                    Err(_) => {
+                        let listed =
+                            serde_json::from_str::<RowInstrument<'_>>(item)
+                                .ok()
+                                .map(|row| match market(cx.store, &row.instrument) {
+                                    Some(m) => (m.symbol.clone(), true),
+                                    None => (row.instrument.to_string(), false),
+                                });
+                        let symbol = listed.as_ref().map(|(symbol, _)| symbol.clone());
+                        let message = match &symbol {
+                            Some(symbol) => format!("Skipped malformed GRVT position row {symbol}"),
+                            None => {
+                                "Skipped malformed GRVT position row without an instrument".into()
+                            }
+                        };
+                        let key = format!("position:{}", symbol.as_deref().unwrap_or_default());
+                        // An unlisted instrument hides no position the store could show.
+                        let stored = match &listed {
+                            Some((symbol, true)) => cx.store.position(symbol).is_some(),
+                            Some((_, false)) => true,
+                            None => !cx.store.positions().is_empty(),
+                        };
+                        let level = skip_level(stored);
+                        log_skip(cx, &mut self.account.skip_logged, key, level, message);
+                        positions.reject(symbol);
+                    }
                 }
-            },
+            }
             Request::Orders { rows, orders, .. } => match decode_order(item, cx.store, cx.now) {
                 Ok(o) => {
                     self.account.staged.insert(o.order.id.clone());
@@ -2247,11 +2254,12 @@ impl Grvt {
                                     s.margin_type = Some(margin)
                                 });
                             }
-                            if position.contracts > 0. {
+                            if position.contracts != 0.0 || position.notional != 0.0 {
                                 positions.push(position);
                             }
                         }
                     }
+                    let complete = positions.rejected() == 0;
                     let accepted =
                         positions.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                     seen.extend(accepted.iter().map(|p| p.id.clone()));
@@ -2266,6 +2274,7 @@ impl Grvt {
                         }
                     }
                     cx.store.set_positions(accepted);
+                    cx.store.reconcile_positions(complete);
                     self.sync_balance_upnl(cx);
                 } else {
                     cx.store.set_positions(cx.store.positions().to_vec());
@@ -2634,6 +2643,28 @@ impl Grvt {
             cx.send(socket, ControlFrame::heartbeat("pong"));
             return true;
         }
+        #[derive(Deserialize)]
+        struct PositionTopic<'a> {
+            #[serde(borrow, rename = "s", alias = "stream")]
+            stream: Str<'a>,
+            #[serde(borrow, default, rename = "r", alias = "result")]
+            result: Option<&'a RawValue>,
+            #[serde(borrow, default, rename = "first_sequence_number")]
+            first: Option<&'a RawValue>,
+        }
+        if self.account.authenticated
+            && serde_json::from_str::<PositionTopic<'_>>(text).is_ok_and(|event| {
+                // Only an acknowledgement PrivateMessage would accept skips the fence.
+                let acknowledgement = event.first.is_some_and(|raw| {
+                    serde_json::from_str::<Vec<Text<'_>>>(raw.get())
+                        .is_ok_and(|seq| !seq.is_empty())
+                });
+                event.stream == "v1.position" && event.result.is_none() && !acknowledgement
+            })
+        {
+            cx.store.invalidate_positions();
+            self.account.positions_revision += 1;
+        }
         let Ok(message) = serde_json::from_str::<PrivateMessage<'_>>(text) else {
             self.account.miss(crate::trading::cascade::BLIND);
             cx.notice(
@@ -2772,10 +2803,9 @@ impl Grvt {
                 self.account.orders_timer = Some(cx.set_timer(1_000.));
             }
             "v1.position" => {
-                match position(feed.get(), cx.store, cx.now) {
+                match position(feed.get(), cx.store, cx.now, false) {
                     Ok(record) => {
                         self.account.healthy_since.get_or_insert(cx.now);
-                        self.account.positions_revision += 1;
                         let time = record.time;
                         let position = record.position;
                         if self

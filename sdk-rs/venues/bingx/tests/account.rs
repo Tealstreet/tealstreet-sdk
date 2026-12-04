@@ -4627,3 +4627,30 @@ fn an_update_without_a_client_id_still_allows_an_amendment() {
         );
     }
 }
+
+#[test]
+fn malformed_position_envelope_revokes_completeness() {
+    let mut h = Harness::ready();
+    assert!(h.engine.store().positions_complete());
+    h.message(r#"{"e":"ACCOUNT_UPDATE","a":{"P":"bad"}}"#);
+    assert!(!h.engine.store().positions_complete());
+}
+
+#[test]
+fn completeness_review_zero_size_residual_value_is_not_flat() {
+    for symbol in ["BTC-USDT", "UNKNOWN-USDT"] {
+        let mut h = Harness::new();
+        h.respond(KEY, 200, r#"{"listenKey":"key-one"}"#);
+        h.respond(MODE, 200, r#"{"code":0,"data":{"dualSidePosition":false}}"#);
+        let row = POSITION
+            .replace("BTC-USDT", symbol)
+            .replace(r#""positionAmt":"0.1""#, r#""positionAmt":"0""#)
+            .replace(r#""unrealizedProfit":"10""#, r#""unrealizedProfit":"20""#);
+        h.respond(POSITIONS, 200, &row);
+        assert!(!h.engine.store().positions_complete(), "{symbol}");
+        if symbol == "BTC-USDT" {
+            let position = &h.engine.store().positions()[0];
+            assert_eq!((position.contracts, position.notional), (0.0, 20.0));
+        }
+    }
+}

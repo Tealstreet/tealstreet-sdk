@@ -1443,6 +1443,33 @@ fn a_refused_key_ends_the_start_with_the_reason() {
 }
 
 #[test]
+fn malformed_unlisted_position_cannot_certify_empty_population() {
+    let positions = POSITIONS
+        .replace("SOL_USDC_PERP", "MISSING_USDC_PERP")
+        .replace("\"netQuantity\":\"5\"", "\"netQuantity\":\"bad\"");
+    let (e, _, _, _) = ready_catalogue(MARKETS, &positions, "[]");
+    assert!(e.store().loaded().positions);
+    assert!(e.store().positions().is_empty());
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
+fn missing_position_payload_revokes_completeness() {
+    let (mut e, socket) = ready();
+    e.handle(1000.0, Event::WsOpened { socket });
+    seed_requests(&mut e, 1000.0);
+    assert!(e.store().positions_complete());
+    e.handle(
+        2000.0,
+        Event::WsMessage {
+            socket,
+            text: r#"{"stream":"account.positionUpdate.SOL_USDC_PERP"}"#,
+        },
+    );
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
 fn native_expiry_reasons_reach_the_host_as_closed_refusal_causes() {
     for (reason, cause) in [
         ("StopWithoutPosition", Some("REDUCE_ONLY_NO_POSITION")),

@@ -1171,6 +1171,33 @@ impl Venue for Okx {
             self.account_prices(cx);
             return;
         }
+        #[derive(serde::Deserialize)]
+        struct PositionTopic<'a> {
+            #[serde(default, borrow)]
+            event: Option<&'a serde_json::value::RawValue>,
+            #[serde(borrow)]
+            arg: PositionChannel<'a>,
+        }
+        #[derive(serde::Deserialize)]
+        struct PositionChannel<'a> {
+            channel: &'a str,
+        }
+        if self.connections[channel]
+            .feed
+            .is_some_and(|feed| cx.socket_authenticated(feed))
+            && serde_json::from_str::<PositionTopic<'_>>(text).is_ok_and(|message| {
+                message.arg.channel == "positions"
+                    && message.event.is_none_or(|event| {
+                        !matches!(
+                            event.get(),
+                            r#""subscribe""# | r#""unsubscribe""# | r#""error""# | r#""login""#
+                        )
+                    })
+            })
+        {
+            cx.store.invalidate_positions();
+            self.account.revision += 1;
+        }
         let Ok(message) = serde_json::from_str::<wire::Message<'_>>(text) else {
             return;
         };

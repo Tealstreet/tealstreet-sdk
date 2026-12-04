@@ -1698,3 +1698,23 @@ fn a_skipped_order_with_an_id_is_an_error_only_when_no_stored_copy_is_kept() {
     let (drained, _) = drain_then_next_cycle(&mut e);
     assert!(logs(&drained, Level::Error).is_empty());
 }
+
+#[test]
+fn missing_position_data_revokes_completeness_and_fences_an_older_census() {
+    let (mut e, actions) = started(true);
+    let socket = private_socket(&actions);
+    e.handle(NOW, Event::WsOpened { socket });
+    complete(&mut e, &actions, NORMAL, ALGO);
+    assert!(e.store().positions_complete());
+    let pending = next_cycle(&mut e);
+    e.handle(
+        NOW,
+        Event::WsMessage {
+            socket,
+            text: r#"{"e":"positions"}"#,
+        },
+    );
+    assert!(!e.store().positions_complete());
+    complete(&mut e, &pending, NORMAL, ALGO);
+    assert!(!e.store().positions_complete());
+}

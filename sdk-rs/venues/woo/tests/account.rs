@@ -1227,10 +1227,12 @@ fn one_unmappable_position_row_neither_freezes_nor_drops_the_rest() {
     );
     assert_eq!(e.store().positions().len(), 1);
     assert_eq!(e.store().positions()[0].contracts, 0.02);
+    // The unreadable uncatalogued ETH row is named beside the anonymous one.
     assert!(e.drain_actions().any(|a| matches!(a,
         Action::Notice(safe_cex_engine::Notice::Event(safe_cex_engine::LogEvent { level: safe_cex_engine::Level::Warn, message, .. }))
-            if message.contains("WOO positions: skipped 1")
+            if message.contains("WOO positions: skipped 2")
     )));
+    assert!(!e.store().positions_complete());
 }
 #[test]
 fn unidentified_position_row_keeps_every_stored_position() {
