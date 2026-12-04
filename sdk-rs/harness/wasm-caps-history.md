@@ -3598,6 +3598,94 @@ Cause: #3962's Binance entry-cancel TP/SL cascade in `sdk-rs/venues/binance`.
 | --- | ---: | ---: | ---: |
 | combined | 18881754 (job 145142034224) | 18878464 | 18892800 |
 
+## 2026-12-03 — #3989 raises the GRVT family and combined caps
+
+At #3989 head `0ad84a5a` (master `00a46feb` merged in), Rust SDK run 47022687233 fails
+`wasm family (grvt)` (job 143968724987) with `venue wasm 2265281 exceeds 2258944
+bytes`, and `combined consumers` (job 143968724952) with `combined wasm 18511233
+exceeds 18492416 bytes`. Master `00a46feb` alone measures grvt 2247896 B (sealed
+`wasm-family-grvt`, run 46900713205) and combined 18494919 B, so this PR's own growth
+is 17385 B in the family and 16314 B combined: TEAL-183's GRVT entry-cancel TP/SL
+cascade. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| grvt | 2265281 | 2258944 | 2276352 |
+| combined | 18511233 | 18505728 | 18522112 |
+
+## 2026-12-04 — #3989 raises caps at 0caded60
+
+TEAL-183 GRVT entry-cancel cascade (#3989) At #3989 head `0caded60`, Rust SDK run 47270597449 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18747378 (job 144832686776) | 18703360 | 18757632 |
+| grvt | 2326359 (job 144832686777) | 2291712 | 2336768 |
+
+## 2026-12-04 — #3989 raises caps at a8b760ee
+
+TEAL-183 (#3989) At #3989 head `a8b760ee`, Rust SDK run 47286746876 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18767833 (job 144886157748) | 18757632 | 18778112 |
+
+## 2026-12-04 — #3989 raises caps at 0b4648ae
+
+GRVT entry-cancel cascade (round 14). At #3989 head `0b4648ae`, Rust SDK run 47329175892 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `de45f62c` (this PR's base; master run 47316187277): grvt +57133 B (master 2284448 B). Master's combined (job 144984512431) measures 18755546 B: combined +57023 B.
+Cause: #3989's entry-cancel TP/SL cascade and fill-evidence retention in `sdk-rs/venues/grvt`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18812569 (job 145028977529) | 18778112 | 18823168 |
+| grvt | 2341581 (job 145028978174) | 2336768 | 2352128 |
+
+## 2026-12-04 — #3989 raises caps at cfcc05b5
+
+GRVT entry-cancel cascade (TEAL-183). At #3989 head `cfcc05b5`, Rust SDK run 47353295937 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Run 47353295937 measured #3989 merged into master `90443ddf` (the CI merge ref; same sizes and caps as `82f5cbac`).
+Growth against master `90443ddf` (master run 47352744421): combined +61410 B (master 18767474 B). Cap before is this PR's earlier raise; master's cap is 18769920.
+Cause: #3989's GRVT entry-cancel cascade in `sdk-rs/venues/grvt`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18828884 (job 145112457552) | 18823168 | 18839552 |
+
+## 2026-12-04 — #3989 raises caps at 6d52f550
+
+GRVT entry-cancel cascade (TEAL-183), after master 962715d6. At #3989 head `6d52f550`, Rust SDK run 47360637688 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `962715d6` (CI's merged master; master run 47360167352): combined +61444 B (master 18781166 B).
+Cause: #3989's GRVT entry-cancel cascade in `sdk-rs/venues/grvt`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18842610 (job 145140376867) | 18839552 | 18852864 |
+
+## 2026-12-04 — #3989 raises caps at e695e106
+
+GRVT entry-cancel cascade (TEAL-183), after master 57636bd4. At #3989 head `e695e106`, Rust SDK run 47374956847 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `57636bd4` (CI's merged master; master run 47374568588): combined +61303 B (master 18881754 B).
+Cause: #3989's GRVT entry-cancel cascade in `sdk-rs/venues/grvt`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18943057 (job 145188454226) | 18892800 | 18954240 |
+
 ## 2026-12-03 — #3983 raises the AsterDEX family and combined caps
 
 At #3983 head `8df99792` (master `00a46feb` merged in), Rust SDK run 47022538340 fails
