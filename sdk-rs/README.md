@@ -389,3 +389,43 @@ generation fences. Core preserves captured slot/scope through streamed and
 buffered continuations, suppresses recovery on missing lists, and emits ordered
 `Notice::AccountAuth` context to the host. Public/unsigned/trading requests remain
 untagged; generic HTTP or business success is not credential evidence.
+
+
+## Expected order refusal causes (TEAL-208)
+
+`VenueError.causeCode` adds two closed values without changing `kind`, `outcome`,
+legacy message text, or the meaning of `venueCode`:
+
+- `REDUCE_ONLY_NO_POSITION`: native evidence says there is no position to close.
+- `POST_ONLY_WOULD_TAKE`: native evidence says post-only would take liquidity.
+
+The optional field reaches WASM `done.detail`, `ExchangeError`, worker command
+serialization, and the public error-event classification. Background
+`order.rejected` events carry it in `fields.causeCode`. The host declaration
+exports `OrderRefusalCause`; TS command classification accepts only those two
+values. Unknown codes remain untyped, even if their messages contain those words.
+The UI chooses warning colour; SDK error levels and write authority stay unchanged.
+
+No-position command mappings cover OKX 51169, Bitget Classic 22002/31008 and UTA
+25227/25601, BingX 101205/109420, Bitunix 30004/30018, GRVT's captured 2400,
+KuCoin's captured 300009, and Paradex REDUCE_ONLY_NO_POSITION. The existing exact
+captured text/status guards on GRVT and KuCoin remain in force. Post-only mappings
+cover Binance -5022 placements, BingX 101215, BloFin 102060 amends, Crypto.com
+43005, Coinbase derivatives 11054, Hyperliquid BadAloPx rows and Kraken
+postWouldExecute sends. Native post-only cancellations also carry the cause for
+Bybit EC_PostOnlyWillTakeLiquidity, Bitget post_only_cancel, OKX cancelSource 31,
+Lighter canceled-post-only, Paradex POST_ONLY_WOULD_CROSS and Backpack PostOnlyTaker.
+Backpack StopWithoutPosition carries the no-position cause.
+
+Broader reduce-only refusals (including Binance/Aster -2022, Bybit 110017,
+Phemex 11011, Hyperliquid ReduceOnly, Lighter canceled-reduce-only and WOO's
+insufficient-position refusal) do not establish an absent position and stay
+untyped. A replacement that loses the original, an uncertain command or a
+partially effective command must retain error presentation; the engine clears
+expected-refusal causes when aggregating such commands. Per-element evidence is
+retained so consumers can still inspect individual refusals.
+
+The published WEEX and Orderly error tables contain no dedicated codes for either
+case; their command errors stay untyped. Backpack's REST error schema likewise
+has no documented dedicated code, so its new mapping uses documented stream
+expiry reasons only. No speculative code or message-substring mapping is added.

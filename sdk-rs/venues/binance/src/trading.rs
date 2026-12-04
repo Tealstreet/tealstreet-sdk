@@ -1748,8 +1748,11 @@ impl BinanceFutures {
                 };
                 unproven |= verdict.kind() == Some(ErrorKind::RateLimited);
                 // A signature refusal is as proven as any; once the cancel landed it is not resent.
-                let refused =
-                    !unproven && matches!(verdict, Verdict::Refused(_) | Verdict::RefusedResend(_));
+                let refused = !unproven
+                    && matches!(
+                        verdict,
+                        Verdict::Refused(_) | Verdict::RefusedCause(_) | Verdict::RefusedResend(_)
+                    );
                 continue_after_item_refusal &= refused;
                 // The cancel landed, so the leg's words lead with what the user lost.
                 let gone = self
@@ -3985,6 +3988,13 @@ pub(crate) const BINANCE: CodeTable = CodeTable {
             verdict: Verdict::Refused(ErrorKind::Rejected),
             only: None,
         },
+        // -5022 GTX_ORDER_REJECT: post-only placement would take liquidity.
+        // https://developers.binance.com/docs/derivatives/usds-margined-futures/error-code
+        Row {
+            key: Key::Int(POST_ONLY_REJECTED),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::PostOnlyWouldTake),
+            only: Some(Intent::Place),
+        },
         // FOK_ORDER_REJECT and GTX_ORDER_REJECT (post-only): the book was against
         // the order this time, so a re-priced order may rest; a chaser retries them.
         Row {
@@ -5401,5 +5411,65 @@ mod notification_display_tests {
             assert_eq!(rendered.kind, refusal.kind);
             assert_eq!(rendered.venue_code, refusal.venue_code);
         }
+    }
+}
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn typed_refusals_keep_unknown_statuses_and_codes_untyped() {
+        use safe_cex_engine::classify::{self, Intent, Native, NativeCode, Released};
+        for (code, cause) in [(-5022, "POST_ONLY_WOULD_TAKE")] {
+            let native = Native {
+                code: NativeCode::Int(code),
+                message: "localized native text",
+            };
+            for status in [200, 400, 408, 429, 500, 503] {
+                let response = safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body: "",
+                };
+                let fact = classify::fact(
+                    &BINANCE,
+                    Intent::Place,
+                    Released::Response(&response),
+                    Some(&native),
+                    "unchanged text",
+                );
+                let wire = serde_json::to_value(fact.error()).unwrap();
+                if matches!(status, 200 | 400) {
+                    assert_eq!(wire["causeCode"], cause, "code {code}");
+                    assert_eq!(wire["kind"], "rejected");
+                    assert_eq!(wire["outcome"], "rejected");
+                } else {
+                    assert!(wire.get("causeCode").is_none());
+                    assert_eq!(wire["outcome"], "unknown");
+                }
+                assert_eq!(wire["message"], "unchanged text");
+            }
+        }
+        let native = Native {
+            code: NativeCode::Int(99999999),
+            message: "No position Post Only",
+        };
+        let response = safe_cex_engine::Response {
+            status: 200,
+            headers: "",
+            body: "",
+        };
+        assert!(
+            classify::fact(
+                &BINANCE,
+                Intent::Place,
+                Released::Response(&response),
+                Some(&native),
+                "native"
+            )
+            .error()
+            .cause_code
+            .is_none()
+        );
     }
 }

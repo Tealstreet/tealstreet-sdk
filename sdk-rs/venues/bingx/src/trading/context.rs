@@ -38,6 +38,27 @@ const fn place_refused(key: Key, kind: ErrorKind) -> Row {
 
 pub(super) const TABLE: CodeTable = CodeTable {
     rows: &[
+        // 101205: No position exists to close.
+        // https://github.com/BingX-API/api-ai-skills/blob/main/skills/references/error-codes.md
+        Row {
+            key: Key::Int(101205),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition),
+            only: None,
+        },
+        // 109420: No position exists for this symbol.
+        // https://github.com/BingX-API/api-ai-skills/blob/main/skills/references/error-codes.md
+        Row {
+            key: Key::Int(109420),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition),
+            only: None,
+        },
+        // 101215: Post Only cancelled because it would fill immediately.
+        // https://github.com/BingX-API/api-ai-skills/blob/main/skills/references/error-codes.md
+        Row {
+            key: Key::Int(101215),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::PostOnlyWouldTake),
+            only: None,
+        },
         // github.com/BingX-API/api-ai-skills: skills/references/error-codes.md, Futures.
         // Not here, so Unknown: 101481/109201 (duplicates), 102201 (canceled), busy, internal.
         place_refused(Key::Range(101201, 101202), ErrorKind::Rejected),
@@ -68,10 +89,8 @@ pub(super) const TABLE: CodeTable = CodeTable {
         place_refused(Key::Range(110426, 110428), ErrorKind::InvalidInput),
         place_refused(Key::Int(112414), ErrorKind::Rejected),
         // Trading-rule refusals: nothing was placed.
-        refused(101205, ErrorKind::Rejected),
         refused(101211, ErrorKind::InvalidInput),
         refused(101212, ErrorKind::InsufficientBalance),
-        refused(101215, ErrorKind::Rejected),
         refused(101253, ErrorKind::InsufficientBalance),
         refused(101290, ErrorKind::Rejected),
         refused(101400, ErrorKind::InvalidInput),
@@ -307,7 +326,7 @@ mod tests {
     #[test]
     fn documented_trading_rule_refusals_are_definite() {
         use super::TABLE;
-        use safe_cex_engine::classify::{Intent, Native, NativeCode, Verdict};
+        use safe_cex_engine::classify::{Intent, Native, NativeCode};
         for code in [
             101205, 101211, 101212, 101215, 101253, 101290, 101400, 109400, 109421, 110422, 110425,
         ] {
@@ -315,10 +334,7 @@ mod tests {
                 code: NativeCode::Int(code),
                 message: "",
             };
-            assert!(
-                matches!(TABLE.verdict(&native, Intent::Place), Verdict::Refused(_)),
-                "{code}"
-            );
+            assert!(TABLE.verdict(&native, Intent::Place).is_refusal(), "{code}");
         }
     }
 
@@ -352,5 +368,69 @@ mod key_refusal_tests {
                 "{code}: {verdict:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn typed_refusals_keep_unknown_statuses_and_codes_untyped() {
+        use safe_cex_engine::classify::{self, Intent, Native, NativeCode, Released};
+        for (code, cause) in [
+            (101205, "REDUCE_ONLY_NO_POSITION"),
+            (109420, "REDUCE_ONLY_NO_POSITION"),
+            (101215, "POST_ONLY_WOULD_TAKE"),
+        ] {
+            let native = Native {
+                code: NativeCode::Int(code),
+                message: "localized native text",
+            };
+            for status in [200, 400, 408, 429, 500, 503] {
+                let response = safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body: "",
+                };
+                let fact = classify::fact(
+                    &TABLE,
+                    Intent::Place,
+                    Released::Response(&response),
+                    Some(&native),
+                    "unchanged text",
+                );
+                let wire = serde_json::to_value(fact.error()).unwrap();
+                if matches!(status, 200 | 400) {
+                    assert_eq!(wire["causeCode"], cause, "code {code}");
+                    assert_eq!(wire["kind"], "rejected");
+                    assert_eq!(wire["outcome"], "rejected");
+                } else {
+                    assert!(wire.get("causeCode").is_none());
+                    assert_eq!(wire["outcome"], "unknown");
+                }
+                assert_eq!(wire["message"], "unchanged text");
+            }
+        }
+        let native = Native {
+            code: NativeCode::Int(99999999),
+            message: "No position Post Only",
+        };
+        let response = safe_cex_engine::Response {
+            status: 200,
+            headers: "",
+            body: "",
+        };
+        assert!(
+            classify::fact(
+                &TABLE,
+                Intent::Place,
+                Released::Response(&response),
+                Some(&native),
+                "native"
+            )
+            .error()
+            .cause_code
+            .is_none()
+        );
     }
 }
