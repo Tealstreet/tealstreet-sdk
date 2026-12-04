@@ -3253,6 +3253,11 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 
 Engine-sealed Unknown telemetry for okx, kucoin, blofin, weex and bitunix. At #3870 head `a3742ac5`, Rust SDK run 47292428004 measures the modules below over
 their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+Raised in commit `a7383c42`.
+
+Growth against master `07fe166d` (#3870's base; master run 47290141569 measures bitunix 2234762 B):
+bitunix +2225 B. Cause: #3870's Unknown-outcome telemetry in `sdk-rs/engine` and `sdk-rs/venues/bitunix`.
+Master already sat 1654 B under the cap, short of the 10 KiB reserve, so the growth crossed the byte ceiling.
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
