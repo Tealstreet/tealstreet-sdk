@@ -3295,3 +3295,13 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 | --- | ---: | ---: | ---: |
 | combined | 18765617 (job 144865025807) | 18760704 | 18776064 |
 | lighter | 2520948 (job 144865026588) | 2518016 | 2531328 |
+
+## 2026-12-04 — #4068 raises caps at c518193b
+
+Positions completeness. At #4068 head `c518193b`, Rust SDK run 47290361484 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| backpack | 2357845 (job 144897712638) | 2355200 | 2368512 |
+| bitunix | 2239082 (job 144897712875) | 2236416 | 2249728 |
