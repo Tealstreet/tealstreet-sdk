@@ -267,4 +267,5 @@ window, before `CANCELED`), is read again every 500 ms, up to eight more times
 alone is never success. Only the read repeats: the cancel is never resent. Any
 other read error, a foreign or triggered proof, or a target the store shows
 filled or rebound ends Unknown at once. Each read still needs 20 s left in the
-command's bound.
+command's bound. Every such Unknown emits one `order.outcome_unknown` event naming
+the acknowledged DELETE's request and status; a proven cancel emits none.
