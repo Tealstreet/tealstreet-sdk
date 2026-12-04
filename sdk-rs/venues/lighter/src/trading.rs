@@ -769,7 +769,7 @@ impl Lighter {
                         let (left, step) = unit(modify.base_amount as f64, meta.size_decimals);
                         placement::ModifyTarget {
                             observed: (old.price, old.amount),
-                            price: unit(f64::from(modify.price), meta.price_decimals).0,
+                            price: unit(f64::from(modify.price), meta.price_decimals),
                             size: (old.filled, left, step),
                             planned: self.unordered_writes(),
                         }

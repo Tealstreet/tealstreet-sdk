@@ -36,8 +36,8 @@ pub(super) struct Proof {
 pub(super) struct ModifyTarget {
     /// The (price, amount) the row read when the edit was planned.
     pub observed: (f64, f64),
-    /// The modify's native price in store units.
-    pub price: f64,
+    /// The modify's native price and its tick, in store units.
+    pub price: (f64, f64),
     /// The filled amount when planned, and the native size the modify leaves (every
     /// plain modify sends one, a price-only edit too) and its step, in store units.
     pub size: (f64, f64, f64),
@@ -606,13 +606,15 @@ impl Lighter {
         let Some(before) = cx.store.order(id).cloned() else {
             return;
         };
-        let (price, amount) = target.observed;
-        let as_planned = crate::account::near(before.price, price)
-            && crate::account::near(before.amount, amount);
         if before.status != OrderStatus::Open {
             return;
         }
         let (planned_filled, left, step) = target.size;
+        let (price, tick) = target.price;
+        // Within half a native unit: a one-tick edit elsewhere is never "as planned".
+        let on_unit = |got: f64, want: f64, unit: f64| (got - want).abs() < unit / 2.0;
+        let as_planned = on_unit(before.price, target.observed.0, tick)
+            && on_unit(before.amount, target.observed.1, step);
         let movable = match executed_at {
             Some(at) => {
                 let movable = self.modify_movable(id, at, target.planned);
@@ -629,15 +631,16 @@ impl Lighter {
         // executed against, which every write since planning predates (or, untimed, is
         // still planning's).
         let total = num::adjust(before.filled + left, step);
-        let now = cx.now;
+        // The move changes no fill, so `last_update` keeps the write that set it: a later
+        // amend's execution veto reads the boundary it would without the move, never the
+        // local clock, which may be skewed either way from the venue's.
         cx.store.update_order(id, |order| {
-            order.price = target.price;
+            order.price = price;
             order.amount = total;
             order.remaining = num::decimal_subtract(total, order.filled).max(0.0);
             let extra = order.extra.get_or_insert_with(OrderExtra::default);
             extra.remaining_native = Some(order.remaining);
             extra.remaining_notional = Some(order.remaining * order.price);
-            order.last_update = now;
         });
     }
 

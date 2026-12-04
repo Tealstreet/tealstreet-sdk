@@ -105,9 +105,6 @@ struct OrderBatch {
     markets: VecDeque<String>,
     orders: Vec<Order>,
 }
-pub(crate) fn near(got: f64, want: f64) -> bool {
-    (got - want).abs() <= want.abs() * 1e-9 + 1e-12
-}
 const STREAMED_POLL_MS: f64 = 5_000.0;
 /// The open-order census's read-cover scope: one census reads the whole account.
 const ORDERS_SCOPE: &str = "orders";

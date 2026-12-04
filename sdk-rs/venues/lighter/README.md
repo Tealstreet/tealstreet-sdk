@@ -126,7 +126,10 @@ at the ACK: a census answered before the tx read-back cannot be ordered against 
 and would block the move. The census asked after it is assumed to read the state
 the tx left; if Lighter's order read lagged its tx read, that census would show the
 pre-tx row until the next frame or census. A frame-fed page never moves the row
-itself: its rows come from its source, which streams the edit. A failed or
+itself: its rows come from its source, which streams the edit. The move leaves the row's
+`last_update` as the write that set it: the move changes no fill, and a later
+amend's execution veto compares an execution's venue time against it, so the local
+clock (skewed either way from the venue's) must not stand in for it. A failed or
 unproven modify leaves the
 row. The tx read-back carries the sequencer's `transaction_time` (µs), the clock
 an order frame's frame-level `transaction_time` (the tx that sent it) uses —
@@ -149,7 +152,8 @@ Only a frame-level `transaction_time` is compared: `updated_at` is whole seconds
 an untimed frame's receipt time is the local clock, and nothing shows that an
 order row's own `transaction_time` advances on every change, so none of those
 ever drops a frame or orders a write. Without a time on the read-back, only a row
-still reading the (price, amount) it read when the edit was planned moves and no
+still reading the (price, amount) it read when the edit was planned moves (to within
+half a native price tick and size step) and no
 frame is dropped; there an untimed frame back at the planned value can be
 overwritten until the next frame or census. A dropped older frame takes its fill
 progress with it; the edit's own frame or the next census carries the cumulative

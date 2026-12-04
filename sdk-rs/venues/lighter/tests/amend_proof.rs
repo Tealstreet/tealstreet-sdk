@@ -864,3 +864,191 @@ fn a_census_in_flight_at_the_proof_is_followed_by_the_proofs_own() {
         );
     }
 }
+
+/// Prove a price edit to 95 at venue `t0 + 4 ms` over a frame at `t0` (90, total 2,
+/// filled 0.5), then queue an edit to (96, 3) behind an in-flight leverage write.
+/// Returns the leverage write and the proven tx time (µs).
+fn queued_amend_after_proof(
+    e: &mut Engine<Lighter>,
+    socket: safe_cex_engine::SocketId,
+    timers: &mut Timers,
+    t0: u64,
+) -> (HttpRequest, u64) {
+    let t1 = t0 + 4_000;
+    message(e, socket, NOW, &order_frame_at("90", "2", "0.5", t0));
+    drain(e, timers);
+    let out = acknowledged_edit(e, timers, 8, Some(95.0), None, "0xfirst");
+    prove_at(e, timers, &out, "0xfirst", t1);
+    assert_eq!(row(e), (95.0, 2.0, 0.5, 1.5));
+    e.handle(
+        NOW,
+        Event::Command(Command::SetLeverage {
+            command: 20,
+            symbol: "BTC".into(),
+            leverage: 5.0,
+            side: None,
+        }),
+    );
+    let out = drain(e, timers);
+    let setting = find(&out, "sendTx").expect("hold an unrelated setting write");
+    e.handle(
+        NOW,
+        Event::Command(Command::AmendOrder {
+            command: 9,
+            id: "42".into(),
+            price: Some(96.0),
+            amount: Some(3.0),
+        }),
+    );
+    let out = drain(e, timers);
+    assert!(find(&out, "sendTx").is_none(), "amend waits behind setting");
+    (setting, t1)
+}
+/// An execution of order 42 at venue time `ms`, with no order frame.
+fn execution_at(trade_id: u32, ms: u64) -> String {
+    format!(
+        r#"{{"type":"update/account_all","channel":"account_all:718895","trades":{{"1":[{{"trade_id":{trade_id},"market_id":1,"price":"90","size":"0.5","timestamp":{ms},"bid_account_id":718895,"ask_account_id":2,"bid_id":"42"}}]}}}}"#
+    )
+}
+/// Release the queued edit and prove it executed, expecting it to complete.
+fn queued_amend_completes(
+    e: &mut Engine<Lighter>,
+    timers: &mut Timers,
+    setting: &HttpRequest,
+    t1: u64,
+) {
+    reply(e, setting, 200, r#"{"code":200,"tx_hash":"0xsetting"}"#);
+    let out = drain(e, timers);
+    assert!(
+        terminal(&out, 9).is_none(),
+        "an already-counted fill must not refuse a routine amend: {out:?}"
+    );
+    let modify = find(&out, "sendTx").expect("queued amend is sent");
+    reply(e, &modify, 200, r#"{"code":200,"tx_hash":"0xsecond"}"#);
+    let out = drain(e, timers);
+    let tx = find(&out, "/api/v1/tx?by=hash&value=0xsecond").expect("second proof read");
+    reply(
+        e,
+        &tx,
+        200,
+        &format!(
+            r#"{{"code":200,"hash":"0xsecond","status":2,"transaction_time":{}}}"#,
+            t1 + 4_000
+        ),
+    );
+    let out = drain(e, timers);
+    assert!(
+        matches!(terminal(&out, 9), Some(Ok(_))),
+        "routine amend completes: {out:?}"
+    );
+}
+/// Release the queued edit, expecting the new fill to refuse it unsent.
+fn queued_amend_refused(e: &mut Engine<Lighter>, timers: &mut Timers, setting: &HttpRequest) {
+    reply(e, setting, 200, r#"{"code":200,"tx_hash":"0xsetting"}"#);
+    let out = drain(e, timers);
+    assert!(find(&out, "sendTx").is_none(), "{out:?}");
+    let error = terminal(&out, 9)
+        .expect("the new fill refuses the amend")
+        .expect_err("refused");
+    assert!(
+        error.message.contains("changed during amendment"),
+        "{error:?}"
+    );
+}
+/// Local clock ten seconds behind the venue's, in µs.
+const BEHIND: u64 = (NOW as u64 + 10_000) * 1000;
+/// Local clock ten seconds ahead of the venue's, in µs.
+const AHEAD: u64 = (NOW as u64 - 10_000) * 1000;
+
+/// Codex review on #4024 at 500aadc5: the proof's move stamped the local clock, so
+/// with it behind the venue's a delayed execution the last frame already counted
+/// latched the queued amend's fill veto and refused it, where master sends it.
+#[test]
+fn an_older_execution_after_a_proof_does_not_refuse_a_queued_amend_with_the_clock_behind() {
+    let (mut e, socket, mut timers) = ready_live();
+    let (setting, t1) = queued_amend_after_proof(&mut e, socket, &mut timers, BEHIND);
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        &execution_at(991, BEHIND / 1000 - 1),
+    );
+    drain(&mut e, &mut timers);
+    queued_amend_completes(&mut e, &mut timers, &setting, t1);
+}
+
+#[test]
+fn an_older_execution_after_a_proof_does_not_refuse_a_queued_amend_with_the_clock_ahead() {
+    let (mut e, socket, mut timers) = ready_live();
+    let (setting, t1) = queued_amend_after_proof(&mut e, socket, &mut timers, AHEAD);
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        &execution_at(991, AHEAD / 1000 - 1),
+    );
+    drain(&mut e, &mut timers);
+    queued_amend_completes(&mut e, &mut timers, &setting, t1);
+}
+
+/// Claude review on #4024 at 500aadc5: with the local clock ahead of the venue's, a
+/// fill after the proof stamped inside the skew must still veto the queued amend.
+#[test]
+fn a_new_execution_after_a_proof_refuses_a_queued_amend_with_the_clock_ahead() {
+    let (mut e, socket, mut timers) = ready_live();
+    let (setting, t1) = queued_amend_after_proof(&mut e, socket, &mut timers, AHEAD);
+    message(&mut e, socket, NOW + 1.0, &execution_at(992, t1 / 1000 + 1));
+    drain(&mut e, &mut timers);
+    queued_amend_refused(&mut e, &mut timers, &setting);
+}
+
+#[test]
+fn a_new_execution_after_a_proof_refuses_a_queued_amend_with_the_clock_behind() {
+    let (mut e, socket, mut timers) = ready_live();
+    let (setting, t1) = queued_amend_after_proof(&mut e, socket, &mut timers, BEHIND);
+    message(&mut e, socket, NOW + 1.0, &execution_at(992, t1 / 1000 + 1));
+    drain(&mut e, &mut timers);
+    queued_amend_refused(&mut e, &mut timers, &setting);
+}
+
+/// Claude review on #4024 at 500aadc5: without a tx time, an edit made elsewhere one
+/// tick from the planned price is not "as planned", however large the price.
+#[test]
+fn an_untimed_proof_leaves_an_edit_one_tick_away_at_a_large_price() {
+    let (mut e, socket, mut timers) = ready_live();
+    message(&mut e, socket, NOW, &order_frame("10000000", "2", "0"));
+    drain(&mut e, &mut timers);
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(10_000_001.0), None, "0xmodify");
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        &order_frame("10000000.01", "2", "0"),
+    );
+    prove(&mut e, &mut timers, &out, "0xmodify", 2);
+    assert_eq!(row(&e).0, 10_000_000.01, "the edit made elsewhere stands");
+}
+
+/// Claude review on #4024 at 500aadc5: a resubscribe snapshot stamped at the proven
+/// tx lands, as does a later frame.
+#[test]
+fn a_resubscribe_snapshot_after_a_proven_modify_lands() {
+    let (mut e, socket, mut timers) = ready_live();
+    let out = acknowledged_edit(&mut e, &mut timers, 8, Some(95.0), None, "0xmodify");
+    prove_at(&mut e, &mut timers, &out, "0xmodify", T1);
+    assert_eq!(row(&e), (95.0, 2.0, 0.0, 2.0));
+    let snapshot = order_frame_at("95", "2", "0.5", T1).replacen(
+        '{',
+        r#"{"type":"subscribed/account_all_orders","#,
+        1,
+    );
+    message(&mut e, socket, NOW + 1.0, &snapshot);
+    assert_eq!(row(&e), (95.0, 2.0, 0.5, 1.5), "the snapshot lands");
+    message(
+        &mut e,
+        socket,
+        NOW + 2.0,
+        &order_frame_at("96", "2", "0.75", T2),
+    );
+    assert_eq!(row(&e), (96.0, 2.0, 0.75, 1.25), "a later frame lands");
+}
