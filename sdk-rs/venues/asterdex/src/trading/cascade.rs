@@ -107,11 +107,13 @@ struct Linked {
     state: State,
     /// Legs whose read or cancel is outstanding, with their native ID once read.
     owed: Vec<(OrderType, Option<String>)>,
+    /// Legs read again after their cancel found them already gone.
+    reread: Vec<OrderType>,
 }
 impl Linked {
     fn unconfirmed(&self, reason: &str) -> String {
         format!(
-            "Aster couldn’t confirm entry {} was cancelled unfilled ({reason}), so any stop-loss or take-profit placed with it may still be open. Cancel them if you no longer want them",
+            "Aster couldn’t confirm entry {} was cancelled unfilled ({reason}), so any stop-loss or take-profit placed with it may still be open. Check your open orders and cancel them if you no longer want them",
             self.id
         )
     }
@@ -217,6 +219,7 @@ pub(super) fn attach(cx: &Cx<'_, Pending>, placed: &HashMap<String, String>, job
             sent: false,
             state: State::Cancelling,
             owed: Vec::new(),
+            reread: Vec::new(),
         });
     }
     if !cascade.entries.is_empty() {
@@ -239,8 +242,7 @@ pub(super) struct Row {
 }
 impl Row {
     /// Through the account's order-row decoder, so the cascade adds no JSON
-    /// decoder of its own. A missing `status` reads as `NEW`, which never
-    /// proves an entry cancelled or a leg ended.
+    /// decoder of its own. A missing `status` proves no state at all.
     pub(super) fn read(body: &str) -> Option<Self> {
         let row: crate::account::OrderRow<'_> = serde_json::from_str(body).ok()?;
         let order = &row.row;
@@ -255,7 +257,7 @@ impl Row {
                 .unwrap_or("")
                 .to_owned(),
             kind: order.kind.to_string(),
-            status: row.status.to_string(),
+            status: row.status.as_deref().unwrap_or("unreported").to_owned(),
             executed_qty: order.executed_qty.parse().ok(),
             client_order_id: order.client_order_id.as_deref().unwrap_or("").to_owned(),
             reduce_only: order.reduce_only,
@@ -397,6 +399,23 @@ impl Cascade {
         }
     }
 
+    /// A leg cancel answered `-2011`: the leg ended, or another client's edit
+    /// replaced it under the same linked ID. One more read decides; a second
+    /// `-2011` names the leg.
+    pub(super) fn after_leg_gone(&mut self, index: usize, kind: OrderType) -> Vec<Planned> {
+        let entry = &mut self.entries[index];
+        if entry.reread.contains(&kind) {
+            let id = entry.owed_id(kind);
+            let note =
+                entry.leg_unknown(kind, id.as_deref(), "it was replaced while being cancelled");
+            entry.settle_leg(kind);
+            self.notes.push(note);
+            return Vec::new();
+        }
+        entry.reread.push(kind);
+        vec![read_step(entry, Link::Leg(index, kind))]
+    }
+
     /// A cascade read's reply: the entry's own row, or one leg's.
     pub(super) fn after_read(&mut self, link: Link, reply: ReadReply<'_>) -> Vec<Planned> {
         let mut steps = Vec::new();
@@ -434,7 +453,9 @@ impl Cascade {
                         if row.client_order_id != expected
                             || row.symbol != entry.symbol
                             || row.kind != native_type
-                            || entry.side.is_none_or(|side| row.side.is_empty() || row.side == side)
+                            || entry.side.is_none_or(|side| {
+                                row.side != if side == "BUY" { "SELL" } else { "BUY" }
+                            })
                             // Hedge mode closes through the entry's own position side instead.
                             || !(row.reduce_only || row.position_side == entry.hedge_side())
                         {
@@ -487,8 +508,9 @@ impl Cascade {
 
     /// The terminal detail: every unresolved leg, every cascade call left unsent
     /// or unproven (a call is marked sent when issued, so an engine-sealed one is
-    /// named too), and `missed`; compacted to the entries when it would overflow.
-    pub(super) fn detail(&self, missed: &[String]) -> Option<String> {
+    /// named too), and `missed`; compacted to the entries, `missed`'s included,
+    /// when it would overflow.
+    pub(super) fn detail(&self, missed: &[(String, String)]) -> Option<String> {
         let mut text = String::new();
         let mut add = |note: &str| {
             if !text.is_empty() {
@@ -509,7 +531,7 @@ impl Cascade {
                 add(&entry.leg_unknown(*kind, id.as_deref(), "not confirmed"));
             }
         }
-        for note in missed {
+        for (_, note) in missed {
             add(note);
         }
         if text.is_empty() {
@@ -522,40 +544,40 @@ impl Cascade {
             stop-loss and take-profit orders may still be open. Check your open orders, \
             including those of entries"
             .to_owned();
+        let ids: Vec<&str> = (self.entries.iter().map(|entry| entry.id.as_str()))
+            .chain(missed.iter().map(|(id, _)| id.as_str()))
+            .collect();
         let mut listed = 0;
-        for entry in &self.entries {
-            if text.len() + entry.id.len() + 24 > NOTE_BUDGET {
+        for id in &ids {
+            if text.len() + id.len() + 24 > NOTE_BUDGET {
                 break;
             }
             text.push_str(if listed == 0 { " " } else { ", " });
-            text.push_str(&entry.id);
+            text.push_str(id);
             listed += 1;
         }
-        if listed < self.entries.len() {
-            text.push_str(&format!(" and {} more", self.entries.len() - listed));
+        if listed < ids.len() {
+            text.push_str(&format!(" and {} more", ids.len() - listed));
         }
         Some(text)
     }
 }
 
-/// Aster's answer for an order it no longer knows (`-2011`): it is not open.
-fn unknown_order(body: &str) -> bool {
+/// Aster's answer for an order it no longer knows (`-2011`): that order is not open.
+pub(super) fn unknown_order(body: &str) -> bool {
     serde_json::from_str::<safe_cex_venue_binance::wire::ErrorBody<'_>>(body)
         .is_ok_and(|error| error.code == -2011)
 }
-/// A leg cancel's reply proves the leg ended: its own row in a terminal state,
-/// or Aster no longer knowing it. Anything else leaves it possibly open.
+/// A leg cancel's reply proves the leg ended only with its own row in a terminal
+/// state. Anything else leaves it possibly open; `-2011` is read again first.
 pub(super) fn leg_ended(id: &str, body: &str) -> bool {
-    match Row::read(body) {
-        Some(row) => {
-            row.order_id == id
-                && matches!(
-                    row.status.as_str(),
-                    "CANCELED" | "EXPIRED" | "FILLED" | "REJECTED"
-                )
-        }
-        None => unknown_order(body),
-    }
+    Row::read(body).is_some_and(|row| {
+        row.order_id == id
+            && matches!(
+                row.status.as_str(),
+                "CANCELED" | "EXPIRED" | "FILLED" | "REJECTED"
+            )
+    })
 }
 /// Unfilled entries whose client ID neither the store nor this client's memory
 /// knows, decided at admission: only their cancel reply can rule a link out.

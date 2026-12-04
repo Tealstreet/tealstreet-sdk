@@ -158,8 +158,9 @@ impl Request {
 pub(crate) struct OrderRow<'a> {
     #[serde(flatten, borrow)]
     pub row: OpenOrder<'a>,
-    #[serde(default = "new_status", borrow)]
-    pub status: Cow<'a, str>,
+    /// Absent from some rows; the store reads it as `NEW`, the cascade as no state.
+    #[serde(default, borrow)]
+    pub status: Option<Cow<'a, str>>,
     #[serde(default)]
     pub time: f64,
     #[serde(default, borrow)]
@@ -174,9 +175,6 @@ struct ProtectionFlags {
     reduce_only: Option<bool>,
     #[serde(alias = "cp")]
     close_position: Option<bool>,
-}
-fn new_status<'a>() -> Cow<'a, str> {
-    Cow::Borrowed("NEW")
 }
 
 #[derive(Deserialize)]
@@ -358,7 +356,7 @@ pub(crate) fn order_from_wire(row: &OrderRow<'_>) -> Option<Order> {
     Some(Order {
         id: o.order_id.to_string(),
         parent_id: None,
-        status: status(&row.status)?,
+        status: status(row.status.as_deref().unwrap_or("NEW"))?,
         symbol: o.symbol.to_string(),
         kind,
         side: order_side(&o.side),

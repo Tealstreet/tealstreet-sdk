@@ -143,8 +143,9 @@ each linked entry with no fill in the store the same command then:
 2. reads back an already-gone entry (`-2011`) or one whose reply has no row
    (`GET order?orderId`) and decides the same way;
 3. reads each leg the entry names by its linked `origClientOrderId` and cancels
-   it only if Aster reports it `NEW` or `PARTIALLY_FILLED`, with the exact
-   linked ID, the entry's symbol, the leg's order type, the opposite side, and
+   it only if Aster reports it `NEW` or `PARTIALLY_FILLED` (a row without a
+   status proves nothing), with the exact linked ID, the entry's symbol, the
+   leg's order type, the exact opposite side (`BUY` or `SELL`), and
    either `reduceOnly` or the entry's hedge position side. A leg this command
    still has to cancel as one of the caller's own cancels is left to that
    cancel, whose reply must then prove the leg ended. A leg Aster reports `FILLED`, `CANCELED`,
@@ -160,15 +161,17 @@ the account's read credential.
 Nothing is left open silently. Each of these ends the command naming the entry
 or leg that "may still be open":
 - a refused leg cancel, naming the leg's order ID and Aster's reply, or an
-  accepted one whose reply isn't that leg's own row in a terminal state (an
-  already-gone `-2011` counts as ended);
+  accepted one whose reply isn't that leg's own row in a terminal state. An
+  already-gone `-2011` reads the leg's link once more, since another client's
+  edit may have replaced it under the same ID: a live replacement is cancelled
+  too, and a second `-2011` names it;
 - an entry not proven cancelled unfilled, or a failed read-back;
 - a named leg Aster has no record of (`-2013`): the entry names it, so it was
   placed or its placement may still be in flight, and an absence never proves
   it gone;
 - a leg row that fails the checks above, or is in an unknown state;
-- a lost read, or a lost or engine-sealed cancel, which keeps its Unknown
-  outcome;
+- a lost read, or a lost, engine-sealed or natively Unknown (`-1007` and the
+  like) cancel, which keeps its Unknown outcome;
 - a cancel reply that reveals a link the store and this client never knew, or, for
   an unfilled entry whose client ID neither knew (including an order absent
   from the store that this client didn't place unlinked), a successful reply that
@@ -177,8 +180,8 @@ or leg that "may still be open":
   unaffected.
 
 Every terminal, including an engine-sealed one, also names earlier unresolved
-legs. Past about 3.5 KB of detail it lists the linked entries instead, ending in
-"and N more". The cascade's reads and leg cancels add no `elements` rows.
+legs. Past about 3.5 KB of detail it lists the linked entries instead,
+including those only their cancel reply linked, ending in "and N more". The cascade's reads and leg cancels add no `elements` rows.
 
 Entries placed before this change and split entries (above the lot maximum)
 have no link and keep today's behaviour.
@@ -192,7 +195,9 @@ the opposite side with the exact linked leg ID would have that order cancelled;
 this SDK never gives orders caller IDs on Aster. A leg replaced outside this
 SDK (the Aster UI, or a client from before this change) takes a fresh client ID,
 so a later entry cancel finds the original leg ended and leaves the replacement,
-in the same class as these residuals.
+in the same class as these residuals. So does an edit from another client whose
+cancel lands before the cascade's read of the leg and whose replacement lands
+after it: the read finds the original ended.
 
 **Live check** (team V3 key, 2026-12-02, XRPUSDT, this branch's WASM):
 - a full bracket (twice) and an SL-only bracket each lost every leg when only

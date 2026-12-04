@@ -666,7 +666,7 @@ fn a_leg_cancel_reply_that_does_not_prove_the_leg_ended_names_it() {
         );
     }
 
-    // Already gone at Aster: the leg is no longer open.
+    // Already gone at Aster: a second read by its link shows the leg ended.
     let mut h = Harness::linked('s', 0.0);
     h.cancel(&["100"]);
     let cancel = h.take(Method::Delete);
@@ -678,6 +678,10 @@ fn a_leg_cancel_reply_that_does_not_prove_the_leg_ended_names_it() {
     h.reply(read, &leg_row("101", 's', "NEW"));
     let leg = h.take(Method::Delete);
     h.reply(leg, UNKNOWN_ORDER);
+    let reread = h.expect_read();
+    assert_eq!(query(&reread, "origClientOrderId"), Some(leg_client('s')));
+    h.reply(reread, &leg_row("101", 's', "CANCELED"));
+    h.no_order_calls();
     assert!(h.result(2).is_ok(), "{:?}", h.result(2));
 }
 
@@ -823,4 +827,164 @@ fn cancel_all_by_symbol_needs_no_cascade_and_raises_no_false_warning() {
     h.sweep("BTCUSDT");
     h.no_order_calls();
     assert!(h.result(2).is_ok(), "{:?}", h.result(2));
+}
+
+#[test]
+fn a_leg_replaced_by_another_clients_edit_is_cancelled_too() {
+    let mut h = Harness::linked('s', 0.0);
+    h.cancel(&["100"]);
+    let cancel = h.take(Method::Delete);
+    h.reply(
+        cancel,
+        &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    let read = h.expect_read();
+    h.reply(read, &leg_row("101", 's', "NEW"));
+    // Another client's edit cancelled 101 and placed 103 under the same link.
+    let leg = h.take(Method::Delete);
+    h.reply(leg, UNKNOWN_ORDER);
+    h.cancels_leg('s', "103");
+    h.no_order_calls();
+    assert!(h.result(2).is_ok(), "{:?}", h.result(2));
+
+    // Replaced again before its cancel: never reported as cancelled.
+    let mut h = Harness::linked('s', 0.0);
+    h.cancel(&["100"]);
+    let cancel = h.take(Method::Delete);
+    h.reply(
+        cancel,
+        &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    let read = h.expect_read();
+    h.reply(read, &leg_row("101", 's', "NEW"));
+    let leg = h.take(Method::Delete);
+    h.reply(leg, UNKNOWN_ORDER);
+    let reread = h.expect_read();
+    h.reply(reread, &leg_row("103", 's', "NEW"));
+    let leg = h.take(Method::Delete);
+    assert_eq!(query(&leg, "orderId").as_deref(), Some("103"));
+    h.reply(leg, UNKNOWN_ORDER);
+    h.no_order_calls();
+    let message = h.failure(2);
+    assert!(
+        message.contains("stop-loss 103 of cancelled entry 100 may still be open"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_native_unknown_entry_cancel_names_its_legs() {
+    let mut h = Harness::linked('b', 0.0);
+    h.cancel(&["100"]);
+    let cancel = h.take(Method::Delete);
+    h.reply_status(
+        cancel,
+        400,
+        r#"{"code":-1007,"msg":"Timeout waiting for response from backend server. Send status unknown; execution status unknown."}"#,
+    );
+    h.no_order_calls();
+    let (_, error) = h.failures.last().expect("the command fails visibly");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(
+        error.message.contains("entry 100") && error.message.contains("may still be open"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
+fn a_leg_row_without_a_status_is_never_cancelled() {
+    let mut h = Harness::linked('s', 0.0);
+    h.cancel(&["100"]);
+    let cancel = h.take(Method::Delete);
+    h.reply(
+        cancel,
+        &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    let read = h.expect_read();
+    h.reply(
+        read,
+        &leg_row("101", 's', "NEW").replace(r#""status":"NEW","#, ""),
+    );
+    h.no_order_calls();
+    let message = h.failure(2);
+    assert!(message.contains("may still be open"), "{message}");
+}
+
+#[test]
+fn a_leg_row_of_an_unrecognised_side_is_never_cancelled() {
+    let mut h = Harness::linked('s', 0.0);
+    h.cancel(&["100"]);
+    let cancel = h.take(Method::Delete);
+    h.reply(
+        cancel,
+        &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    let read = h.expect_read();
+    h.reply(
+        read,
+        &row(
+            "101",
+            &leg_client('s'),
+            "STOP_MARKET",
+            "UNKNOWN",
+            "NEW",
+            "0",
+        ),
+    );
+    h.no_order_calls();
+    let message = h.failure(2);
+    assert!(message.contains("may still be open"), "{message}");
+}
+
+#[test]
+fn a_split_bracket_draws_no_link_stem() {
+    let mut h = Harness::new();
+    h.engine
+        .set_entropy(Box::new(|_| Err("no identity entropy".into())))
+        .unwrap();
+    let mut opts = limit();
+    opts["amount"] = json!(5.001);
+    opts["stopLoss"] = json!(9000.09);
+    h.place(opts);
+    for index in 0..4 {
+        let request = h.take(Method::Post);
+        assert_eq!(query(&request, "newClientOrderId"), None, "{}", request.url);
+        h.reply(request, &format!(r#"{{"orderId":{}}}"#, index + 1));
+    }
+    assert!(h.result(1).is_ok(), "{:?}", h.result(1));
+}
+
+#[test]
+fn a_compacted_detail_still_names_entries_only_the_reply_linked() {
+    let ids: Vec<String> = (0..30).map(|n| format!("{}", 1000 + n)).collect();
+    let mut h = Harness::new();
+    let mut orders = vec![entry("100", Some(entry_id('s')), 0.0)];
+    orders.extend(ids.iter().map(|id| entry(id, None, 0.0)));
+    h.engine.store_mut().set_orders(orders);
+    let mut cancels = vec!["100"];
+    cancels.extend(ids.iter().map(String::as_str));
+    h.cancel(&cancels);
+    let cancel = h.take(Method::Delete);
+    assert_eq!(query(&cancel, "orderId").as_deref(), Some("100"));
+    h.reply(
+        cancel,
+        &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    let read = h.expect_read();
+    h.reply(read, ORDER_GONE);
+    for id in &ids {
+        let cancel = h.take(Method::Delete);
+        assert_eq!(query(&cancel, "orderId").as_deref(), Some(id.as_str()));
+        let client = format!("tslk{:024x}eb", id.parse::<u64>().unwrap());
+        h.reply(cancel, &row(id, &client, "LIMIT", "BUY", "CANCELED", "0"));
+    }
+    // The message itself, not the legacy text's partial order IDs.
+    let (_, error) = h.failures.last().expect("the command fails visibly");
+    let message = &error.message;
+    assert!(message.contains("may still be open"), "{message}");
+    assert!(
+        message.contains("1000") && message.contains("1029"),
+        "{message}"
+    );
 }

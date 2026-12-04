@@ -371,8 +371,8 @@ struct Job {
     replacing_order: Option<String>,
     /// Linked unfilled entries whose legs follow their cancellation (TEAL-181).
     cascade: Option<cascade::Cascade>,
-    /// Cancelled entries whose link only the cancel reply revealed.
-    missed: Vec<String>,
+    /// Cancelled entries whose link only the cancel reply revealed, with their note.
+    missed: Vec<(String, String)>,
     /// Unfilled entries with no known client ID: their reply must rule a link out.
     unidentified: Vec<String>,
     /// Cancel-all by symbol: it cancels every order there, legs included.
@@ -384,7 +384,7 @@ impl Job {
     fn cascade_detail(&self) -> Option<String> {
         match &self.cascade {
             Some(cascade) => cascade.detail(&self.missed),
-            None => (!self.missed.is_empty()).then(|| self.missed.join(". ")),
+            None => cascade::Cascade::default().detail(&self.missed),
         }
     }
     fn failure(&self, error: VenueError) -> VenueError {
@@ -1634,10 +1634,17 @@ impl AsterDex {
         }
         // A linked entry's cancel queues its read-back or leg reads next; a leg's
         // cancel settles or names that leg.
+        // A delivered native Unknown (-1007 and the like) doesn't refuse the cancel either.
         let uncertain = unproven
             || transport_error
                 .as_ref()
-                .is_some_and(|e| e.outcome != Some(Outcome::NotSent));
+                .is_some_and(|e| e.outcome != Some(Outcome::NotSent))
+            || outcome.as_ref().err().is_some_and(|(code, message)| {
+                classified_error
+                    .as_ref()
+                    .map_or_else(|| failure(*code, message.clone()).outcome, |e| e.outcome)
+                    == Some(Outcome::Unknown)
+            });
         if let Some(job) = self.trading.jobs.get_mut(&command) {
             let mut follow = Vec::new();
             // A cascade leg's cancel, or the caller's own cancel of a leg the cascade found live.
@@ -1655,6 +1662,14 @@ impl AsterDex {
                     // An unproven cancel stays unconfirmed and is named at the end.
                     Err(_) => {}
                 },
+                // Already gone: an edited leg's replacement keeps its link, so read it again.
+                (_, Some(cascade))
+                    if let Some((index, kind)) = leg
+                        && outcome.is_ok()
+                        && reply_body.is_some_and(cascade::unknown_order) =>
+                {
+                    follow = cascade.after_leg_gone(index, kind);
+                }
                 (_, Some(cascade)) if let Some((index, kind)) = leg => {
                     let ended = cancel_id
                         .as_deref()
@@ -1683,7 +1698,7 @@ impl AsterDex {
                     ) && let Some(note) =
                         cascade::missed_link(id, body, job.unidentified.contains(id))
                     {
-                        job.missed.push(note);
+                        job.missed.push((id.clone(), note));
                     }
                 }
             }
@@ -2284,11 +2299,7 @@ impl AsterDex {
             // A single-lot bracket shares one client ID stem, so cancelling its
             // unfilled entry can find its legs from any client (TEAL-181).
             let legs: Vec<OrderType> = children[1..].iter().map(|child| child.kind).collect();
-            let stem = if split && replacing.is_none() {
-                Some(cascade::bracket_stem(cx)?)
-            } else {
-                None
-            };
+            let linkable = split && replacing.is_none();
             let mut linked = None;
             for (row, child) in children.into_iter().enumerate() {
                 let role = split.then(|| match row {
@@ -2302,14 +2313,16 @@ impl AsterDex {
                         let single = queries.len() == 1;
                         for mut query in queries {
                             let mut entry_link = None;
-                            match (row, &stem, &linked) {
-                                (0, Some(stem), _) if single => {
-                                    let client = cascade::entry_id(stem, &legs);
+                            match (row, &linked) {
+                                // Only an entry that formats into one query draws a stem.
+                                (0, _) if single && linkable => {
+                                    let stem = cascade::bracket_stem(cx)?;
+                                    let client = cascade::entry_id(&stem, &legs);
                                     query = query.str("newClientOrderId", &client);
                                     entry_link = Some(client);
-                                    linked = Some(stem.clone());
+                                    linked = Some(stem);
                                 }
-                                (1.., _, Some(stem)) => {
+                                (1.., Some(stem)) => {
                                     query = query.str(
                                         "newClientOrderId",
                                         &cascade::leg_id(stem, child.kind),

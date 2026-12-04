@@ -3176,7 +3176,9 @@ bytes`, and `combined consumers` (job 143968231214) with `combined wasm 18509508
 exceeds 18492416 bytes`. Master `00a46feb` alone measures asterdex 2469766 B (sealed
 `wasm-family-asterdex`, run 46900713205) and combined 18494919 B, so this PR's own
 growth is 20889 B in the family and 14589 B combined: TEAL-181's AsterDEX entry-cancel
-TP/SL cascade. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+TP/SL cascade. The job's combined ceiling was 18492416 B; merging master's bot #4014 restore
+(`9788c222`) then raised it to 18505728 B, the cap before this raise. Rule 17 gives
+ceil((measured + 10 KiB) / 1 KiB) KiB for each.
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
