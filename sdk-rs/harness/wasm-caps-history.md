@@ -3301,6 +3301,12 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 
 Hyperliquid burst batching. At #3809 head `97716d78`, Rust SDK run 47290438188 measures the modules below over
 their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+Raised in commit `71e24316`.
+
+Growth against master `07fe166d` (#3809's base; master run 47290141569 measures blofin 2325298 B and
+kucoinspot 2821334 B): blofin +6036 B, kucoinspot +10799 B. Cause: #3809's cross-command batching code
+in `sdk-rs/engine` (shared row execution), which every venue family links. Master already sat under the
+10 KiB reserve for both (5326 B and 10026 B left), so the growth crossed the byte ceiling.
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
