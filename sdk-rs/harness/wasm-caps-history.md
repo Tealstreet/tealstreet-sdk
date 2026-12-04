@@ -3635,3 +3635,16 @@ Cause: #4068's clean-census position completeness in shared position code and th
 | bitget | 3102935 (job 145110316927) | 3101696 | 3113984 |
 | bitrue | 2142405 (job 145110317179) | 2142208 | 2153472 |
 | kucoin | 2110699 (job 145110317147) | 2110464 | 2121728 |
+
+## 2026-12-04 — #4068 raises caps at e7e55437
+
+Positions completeness census (TEAL-294), after master 962715d6. At #4068 head `e7e55437`, Rust SDK run 47360656127 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `962715d6` (CI's merged master; master run 47360167352): combined +48580 B (master 18781166 B).
+Cause: #4068's clean-census position completeness in shared position code and the bitget, bitrue and kucoin venues.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18829746 (job 145139358533) | 18827264 | 18840576 |
