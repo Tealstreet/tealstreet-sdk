@@ -1655,3 +1655,160 @@ fn a_leg_known_only_from_its_acknowledgement_ties_the_callers_cancel_to_its_link
         rows[1].result
     );
 }
+
+#[test]
+fn a_proven_plain_cancel_frees_its_placement_route_at_once() {
+    let mut h = Harness::new();
+    h.engine
+        .store_mut()
+        .set_orders(vec![order("200", OrderType::StopLoss)]);
+    h.place(limit());
+    let placed = h.take(Method::Post);
+    h.reply(placed, r#"{"orderId":100}"#);
+    assert!(h.engine.store().order("100").is_none());
+    h.cancel(&["100", "200"]);
+    let cancel = h.take_cancel("100");
+    h.reply(
+        cancel,
+        &row(
+            "100",
+            "web_aB3dE5gH7jK9mN1pQ3",
+            "LIMIT",
+            "BUY",
+            "CANCELED",
+            "0",
+        ),
+    );
+    // 200's cancel is still in flight; nothing can reopen 100, so its route is free.
+    let value: PlaceOrderOpts = serde_json::from_value(limit()).unwrap();
+    h.command(Command::PlaceOrders {
+        command: 20,
+        orders: vec![value; 10_000],
+    });
+    assert!(
+        !h.done.iter().any(|(id, _)| *id == 20),
+        "{:?}",
+        h.result(20)
+    );
+}
+
+#[test]
+fn a_restored_leg_route_keeps_its_link() {
+    use safe_cex_engine::write_plan::ElementResult;
+    let mut h = Harness::new();
+    let mut opts = limit();
+    opts["stopLoss"] = json!(9000.09);
+    h.place(opts);
+    let placed = h.take(Method::Post);
+    let client = query(&placed, "newClientOrderId").unwrap();
+    let leg = format!("{}s", &client[..28]);
+    h.reply(placed, r#"{"orderId":100}"#);
+    let sl = h.take(Method::Post);
+    h.reply(sl, r#"{"orderId":101}"#);
+    // The store sees the entry, not yet its leg.
+    (h.engine.store_mut()).set_orders(vec![entry("100", Some(client.clone()), 0.0)]);
+    h.cancel(&["100", "101"]);
+    let cancel = h.take_cancel("100");
+    h.reply(
+        cancel,
+        &row("100", &client, "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    let own = h.take_cancel("101");
+    h.reply(own, "{}");
+    let read = h.expect_read();
+    // An unrelated command is admitted while the leg read is in flight.
+    h.command(Command::CancelOrdersWithSymbols {
+        command: 9,
+        orders: vec![CancelOrderRef {
+            id: "555".into(),
+            symbol: "BTCUSDT".into(),
+        }],
+        own_orders: false,
+    });
+    h.reply(read, &row("101", &leg, "STOP_MARKET", "SELL", "NEW", "0"));
+    let again = h.take_cancel("101");
+    h.reply_status(again, 502, "Bad Gateway");
+    assert!(h.failure(2).contains("may still be open"));
+    // Cancelling both again: the leg read fails, so the caller's cancel of the
+    // leg it still ties to the link is not reported applied.
+    h.cancel(&["100", "101"]);
+    let cancel = h.take_cancel("100");
+    h.reply_status(cancel, 400, UNKNOWN_ORDER);
+    let own = h.take_cancel("101");
+    h.reply(own, "{}");
+    let read = h.expect_read();
+    assert_eq!(query(&read, "orderId").as_deref(), Some("100"));
+    h.reply(read, &row("100", &client, "LIMIT", "BUY", "CANCELED", "0"));
+    let read = h.expect_read();
+    assert_eq!(query(&read, "origClientOrderId"), Some(leg));
+    h.reply_status(read, 502, "Bad Gateway");
+    let (_, error) = h.failures.last().expect("the command fails visibly");
+    assert!(
+        error.message.contains("may still be open"),
+        "{}",
+        error.message
+    );
+    let rows = error.elements.as_ref().expect("each cancel's result");
+    assert!(
+        matches!(rows[1].result, ElementResult::Unknown { .. }),
+        "{:?}",
+        rows[1].result
+    );
+}
+
+#[test]
+fn a_leg_cancel_reply_naming_another_order_leaves_the_leg_open() {
+    let mut h = Harness::linked('s', 0.0);
+    h.cancel(&["100"]);
+    let cancel = h.take(Method::Delete);
+    h.reply(
+        cancel,
+        &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    let read = h.expect_read();
+    h.reply(read, &leg_row("101", 's', "NEW"));
+    let leg = h.take(Method::Delete);
+    h.reply(
+        leg,
+        &row(
+            "999",
+            &leg_client('s'),
+            "STOP_MARKET",
+            "SELL",
+            "FILLED",
+            "1",
+        ),
+    );
+    let message = h.failure(2);
+    assert!(
+        message.contains("stop-loss 101 of cancelled entry 100 may still be open"),
+        "{message}"
+    );
+    let order = h.engine.store().order("101").expect("the leg stays");
+    assert_eq!((order.status, order.filled), (OrderStatus::Open, 0.0));
+
+    // Its own row still applies.
+    let mut h = Harness::linked('s', 0.0);
+    h.cancel(&["100"]);
+    let cancel = h.take(Method::Delete);
+    h.reply(
+        cancel,
+        &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    let read = h.expect_read();
+    h.reply(read, &leg_row("101", 's', "NEW"));
+    let leg = h.take(Method::Delete);
+    h.reply(
+        leg,
+        &row(
+            "101",
+            &leg_client('s'),
+            "STOP_MARKET",
+            "SELL",
+            "FILLED",
+            "1",
+        ),
+    );
+    let order = h.engine.store().order("101").expect("the leg's row");
+    assert_eq!((order.status, order.filled), (OrderStatus::Closed, 1.0));
+}

@@ -325,6 +325,13 @@ impl Cascade {
             .find(|own| own.id == id)
             .and_then(|own| own.write)
     }
+    /// The client ID a leg read's link names; every order it reopens carries it.
+    pub(super) fn leg_link(&self, link: Link) -> Option<String> {
+        match link {
+            Link::Leg(index, kind) => Some(leg_id(&self.entries[index].stem, kind)),
+            Link::Entry(_) => None,
+        }
+    }
     fn ended_here(&self, id: &str) -> bool {
         self.own.iter().any(|own| own.ended && own.id == id)
     }

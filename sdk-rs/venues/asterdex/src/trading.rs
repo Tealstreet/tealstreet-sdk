@@ -605,6 +605,7 @@ struct PlaceData {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CancelAck {
+    order_id: Option<Id>,
     executed_qty: Option<String>,
     status: Option<String>,
 }
@@ -1377,8 +1378,12 @@ impl AsterDex {
                 Ok(body),
             ) => {
                 // The cancel response can report a fill before its WebSocket
-                // event arrives. Its cumulative quantity is authoritative too.
-                if let Ok(ack) = serde_json::from_str::<CancelAck>(body) {
+                // event arrives. Its cumulative quantity is authoritative too. A
+                // cascade leg's reply counts only as the leg's own row.
+                if let Ok(ack) = serde_json::from_str::<CancelAck>(body)
+                    && (!matches!(cancel_link, Some(cascade::Link::Leg(..)))
+                        || ack.order_id.as_ref().is_some_and(|own| own.matches(&id)))
+                {
                     let filled = ack
                         .executed_qty
                         .as_deref()
@@ -1680,7 +1685,13 @@ impl AsterDex {
                 .or_else(|| self.trading.placed.get(id).cloned())
         });
         if let Some(job) = self.trading.jobs.get_mut(&command) {
-            job.unrouted.extend(unrouted);
+            // Only a leg's route can be reopened by a cascade read; any other frees now.
+            if job.cascade.is_some()
+                && (matches!(cancel_link, Some(cascade::Link::Leg(..)))
+                    || cascade::is_leg_link(cancel_client.as_deref()))
+            {
+                job.unrouted.extend(unrouted);
+            }
             if let (None, Some(id), true, Some(cascade)) = (
                 cancel_link,
                 &cancel_id,
@@ -1914,16 +1925,24 @@ impl AsterDex {
             }
         }
         job.queue_cascade(follow);
-        // A reopened order the store hasn't seen keeps the route its cancel removed.
+        // A reopened order the store hasn't seen keeps the route its cancel removed,
+        // and the leg link a prune may have dropped with it.
         let mut unrouted: Vec<_> = (reopened.iter())
             .filter_map(|id| job.unrouted.remove_entry(id))
             .collect();
+        let leg_link = job
+            .cascade
+            .as_ref()
+            .and_then(|cascade| cascade.leg_link(link));
         for id in &reopened {
             if self.revive_order(cx, id)
                 && cx.store.order(id).is_none()
                 && let Some(at) = unrouted.iter().position(|(own, _)| own == id)
             {
                 let (id, symbol) = unrouted.swap_remove(at);
+                if let Some(client) = &leg_link {
+                    self.trading.placed.insert(id.clone(), client.clone());
+                }
                 self.trading.acknowledged.insert(id, symbol);
             }
         }

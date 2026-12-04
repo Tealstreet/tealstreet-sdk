@@ -181,7 +181,7 @@ ends the command naming the entry or leg that "may still be open":
 - a refused leg cancel, naming the leg's order ID and Aster's reply, or an
   accepted one whose reply isn't that leg's own row in a terminal state. That
   one is Unknown, and the leg's row stays live for later stream frames and
-  snapshots. An already-gone `-2011` reads the leg's link once more, since
+  snapshots; a reply row naming another order changes nothing. An already-gone `-2011` reads the leg's link once more, since
   an edit may have replaced it under the same ID: a live replacement is
   cancelled too, and a second `-2011` names it;
 - a leg read `CANCELED` that this command's own cancel didn't prove ended,
