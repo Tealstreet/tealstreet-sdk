@@ -2027,6 +2027,10 @@ impl Grvt {
                 }
                 Effect::Cascade(link) => {
                     let link = *link;
+                    // Its executions, for any entry, reach the watch before any decision.
+                    for (client, native) in cascade::executions(cx, response.body) {
+                        self.account.observe_execution(&client, &native);
+                    }
                     let cascade = request
                         .plan
                         .cascade

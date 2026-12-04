@@ -148,11 +148,22 @@ impl Account {
             crate::trading::cascade::Watch::new(self.entry_fills.clone(), ids, open)
         });
     }
-    /// An execution GRVT reported, before any dedup or lifecycle gate drops it.
-    fn observe_execution(&mut self, client: &str, native: &str) {
+    /// The one way an execution GRVT reported reaches a running cascade: private
+    /// frames before any gate, account census rows and the cascade's own replies.
+    pub(crate) fn observe_execution(&mut self, client: &str, native: &str) {
         if let Some(watch) = &mut self.watch {
             watch.observe(client, native);
         }
+    }
+    /// The private stream lost, or may have lost, frames GRVT never replays.
+    fn blind(&mut self) {
+        if let Some(watch) = &mut self.watch {
+            watch.blind();
+        }
+    }
+    fn unauthenticate(&mut self) {
+        self.authenticated = false;
+        self.blind();
     }
     fn record_entry_fill(&mut self, store: &Store, client: &str, native: &str) {
         if self
@@ -1037,7 +1048,7 @@ impl Grvt {
         self.account.waiting.push(pending);
         self.cancel_pong_ping(cx);
         self.account.session = None;
-        self.account.authenticated = false;
+        self.account.unauthenticate();
         if let Some(socket) = self.account.socket.take() {
             cx.close(socket);
         }
@@ -1094,7 +1105,7 @@ impl Grvt {
         };
         self.account.socket = Some(socket);
         self.account.last_received = cx.now;
-        self.account.authenticated = false;
+        self.account.unauthenticate();
         self.account.supervisor.connecting(cx);
     }
     pub(crate) fn account_open(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId) -> bool {
@@ -1190,7 +1201,7 @@ impl Grvt {
     ) {
         self.cancel_pong_ping(cx);
         self.account.authentication_failed = true;
-        self.account.authenticated = false;
+        self.account.unauthenticate();
         self.account.session = None;
         if let Some(socket) = self.account.socket.take() {
             cx.close(socket);
@@ -1228,7 +1239,7 @@ impl Grvt {
         }
         self.account.refresh_attempts += 1;
         self.cancel_pong_ping(cx);
-        self.account.authenticated = false;
+        self.account.unauthenticate();
         self.account.session = None;
         if let Some(socket) = self.account.socket.take() {
             cx.close(socket);
@@ -1242,7 +1253,7 @@ impl Grvt {
         }
         self.cancel_pong_ping(cx);
         self.account.socket = None;
-        self.account.authenticated = false;
+        self.account.unauthenticate();
         self.account.orders_revision += 1;
         self.account.positions_revision += 1;
         self.account.sequences.clear();
@@ -1989,7 +2000,7 @@ impl Grvt {
             if changed {
                 self.cancel_pong_ping(cx);
                 self.account.generation += 1;
-                self.account.authenticated = false;
+                self.account.unauthenticate();
                 if let Some(socket) = self.account.socket.take() {
                     cx.close(socket);
                 }
@@ -2172,6 +2183,7 @@ impl Grvt {
             return true;
         }
         let Ok(message) = serde_json::from_str::<PrivateMessage<'_>>(text) else {
+            self.account.blind();
             cx.notice(
                 Level::Warn,
                 code::STREAM_MALFORMED,
@@ -2201,6 +2213,9 @@ impl Grvt {
                 format!("GRVT private stream rejected (code {code})"),
             );
             return true;
+        }
+        if let Some(feed) = message.feed {
+            self.observe_frame(cx, &message.stream, feed.get());
         }
         if !self.account.authenticated {
             return true;
@@ -2256,12 +2271,6 @@ impl Grvt {
                     Ok(mut decoded) => {
                         self.account.healthy_since.get_or_insert(cx.now);
                         self.account.orders_revision += 1;
-                        if decoded.order.filled > 0. {
-                            self.account.observe_execution(
-                                decoded.order.client_order_id.as_deref().unwrap_or_default(),
-                                decoded.native_id.as_deref().unwrap_or_default(),
-                            );
-                        }
                         self.preserve_local_order_fields(cx.store, &mut decoded);
                         if !self.accept_order(cx.store, &decoded) {
                             return true;
@@ -2367,8 +2376,6 @@ impl Grvt {
                     && let Some(market) = market(cx.store, &fill.instrument)
                 {
                     self.account.healthy_since.get_or_insert(cx.now);
-                    self.account
-                        .observe_execution(&fill.client_id, &fill.native_id);
                     let key = format!("{}:{}", market.id, fill.trade_id);
                     if self.account.fills.insert(key.clone()) {
                         self.account.execution_revision += 1;
@@ -2507,6 +2514,34 @@ impl Grvt {
                 );
                 self.account.first_sequence.entry(key).or_insert(number);
             }
+        }
+    }
+    /// A private frame's execution reaches a running cascade before the
+    /// authentication, sequence, dedup or lifecycle gates can drop it (TEAL-183).
+    fn observe_frame(&mut self, cx: &Cx<'_, Pending>, stream: &str, feed: &str) {
+        if self.account.watch.is_none() {
+            return;
+        }
+        match stream {
+            "v1.order" | "v1.state" | "v1.cancel" => {
+                if let Ok(decoded) = decode_order(feed, cx.store, cx.now)
+                    && decoded.order.filled > 0.
+                {
+                    self.account.observe_execution(
+                        decoded.order.client_order_id.as_deref().unwrap_or_default(),
+                        decoded.native_id.as_deref().unwrap_or_default(),
+                    );
+                }
+            }
+            "v1.fill" => {
+                if let Ok(fill) = serde_json::from_str::<FillWire<'_>>(feed)
+                    && fill.size.0 > 0.
+                {
+                    self.account
+                        .observe_execution(&fill.client_id, &fill.native_id);
+                }
+            }
+            _ => {}
         }
     }
     fn private_gap(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId) {

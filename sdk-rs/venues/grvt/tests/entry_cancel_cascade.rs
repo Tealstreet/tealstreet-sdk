@@ -1340,3 +1340,200 @@ fn a_compacted_bulk_cancel_keeps_the_unprotected_warning() {
     assert!(error.presents);
     assert_eq!(error.outcome, None);
 }
+
+/// The entry as one order row, at `updated_ns`, with `native` as its order ID.
+fn entry_order(co: &str, native: &str, status: &str, traded: &str, updated_ns: &str) -> String {
+    let row = entry_row(co, status, traded)
+        .replace(ENTRY_NATIVE, native)
+        .replace("1700000000002000000", updated_ns);
+    row[r#"{"r":"#.len()..row.len() - 1].to_owned()
+}
+
+/// Codex #3989 round 4, probe 1: the cascade's own open-orders reply reports the
+/// entry's execution. It reaches the watch before the legs are checked.
+#[test]
+fn an_entry_fill_in_the_cascades_own_leg_read_keeps_its_legs() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+    let filled = entry_order(ENTRY, ENTRY_NATIVE, "OPEN", "0.2", "1700000000003000000");
+    let actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        200,
+        &open_orders(&[leg(&sl_leg()), leg(&tp_leg()), filled]),
+    );
+    assert!(try_http(&actions, "cancel_order").is_none(), "{actions:?}");
+    assert!(matches!(finished(&actions), Some(Ok(_))), "{actions:?}");
+}
+
+/// Codex #3989 round 4, probe 2: a later entry's leg read reports an earlier
+/// entry's execution after that entry's legs were cancelled. It is named.
+#[test]
+fn an_earlier_entrys_fill_in_a_later_leg_read_is_named() {
+    const SECOND: &str = "7198765432109876513";
+    const SECOND_NATIVE: &str = "0x01010104037b0e3a0000000137dc9495";
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    seed_entry(&mut e, SECOND, Some(SECOND), 0.);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY, SECOND]);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        200,
+        &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+    );
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let own = http(&actions, "cancel_order");
+    assert_eq!(body(&own)["co"], SECOND);
+    let actions = reply(&mut e, &own, 200, ACK);
+    let row = format!(
+        r#"{{"r":{}}}"#,
+        entry_order(
+            SECOND,
+            SECOND_NATIVE,
+            "CANCELLED",
+            "0",
+            "1700000000002000000"
+        )
+    );
+    let actions = reply(&mut e, &http(&actions, "v1/order"), 200, &row);
+    let (second_sl, second_tp) = ("7198765432109876520", "7198765432109876530");
+    let legs = [
+        leg(&Leg {
+            co: second_sl,
+            oi: "0x0103010403f51eb200000000000438b1",
+            ..sl_leg()
+        }),
+        leg(&Leg {
+            co: second_tp,
+            oi: "0x0103010403e4073500000000000438b2",
+            ..tp_leg()
+        }),
+        entry_order(
+            ENTRY,
+            ENTRY_NATIVE,
+            "CANCELLED",
+            "0.2",
+            "1700000000003000000",
+        ),
+    ];
+    let mut actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        200,
+        &open_orders(&legs),
+    );
+    while let Some(leg_cancel) = try_http(&actions, "cancel_order") {
+        actions = reply(&mut e, &leg_cancel, 200, ACK);
+    }
+    assert_unprotected(&failure(&actions), "stop-loss and take-profit were");
+}
+
+/// Codex #3989 round 4, probe 3: a leg cancel answered without an
+/// acknowledgement is not known to have landed, so the command is Unknown.
+#[test]
+fn a_leg_cancel_without_an_acknowledgement_is_unknown() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        200,
+        &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+    );
+    let sl = http(&actions, "cancel_order");
+    assert_eq!(body(&sl)["oi"], SL_NATIVE);
+    let actions = reply(&mut e, &sl, 200, r#"{"r":{}}"#);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let error = failure(&actions);
+    assert!(
+        error.message.contains(&format!(
+            "stop-loss {SL} of cancelled entry {ENTRY} may still be open"
+        )),
+        "{}",
+        error.message
+    );
+    assert!(error.presents);
+    assert_eq!(error.outcome, Some(Outcome::Unknown), "{}", error.message);
+}
+
+fn sequenced_fill(co: &str, native: &str, trade: &str, sequence: u64) -> String {
+    format!(
+        r#"{{"s":"v1.fill","sn":"{sequence}","f":{{"i":"BTC_USDT_Perp","ti":"{trade}","co":"{co}","oi":"{native}","ib":true,"s":"0.2","p":"100"}}}}"#
+    )
+}
+
+/// Claude #3989 round 4: the entry's fill arrives one frame past a lost one
+/// during the final leg cancel. The sequence gate reconnects, but the cascade
+/// saw the execution first. Sequence 2 is the no-gap control.
+#[test]
+fn an_entry_fill_past_a_sequence_gap_is_named() {
+    for sequence in [2, 3] {
+        let (mut e, socket) = authenticated();
+        seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+        frame(&mut e, socket, &sequenced_fill("42", "0x0901", "61", 1));
+        let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+        let actions = reply(
+            &mut e,
+            &http(&actions, "open_orders"),
+            200,
+            &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+        );
+        let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+        let tp = http(&actions, "cancel_order");
+        assert_eq!(body(&tp)["oi"], TP_NATIVE);
+        frame(
+            &mut e,
+            socket,
+            &sequenced_fill(ENTRY, ENTRY_NATIVE, "77", sequence),
+        );
+        let actions = reply(&mut e, &tp, 200, ACK);
+        assert_unprotected(&failure(&actions), "stop-loss and take-profit were");
+    }
+}
+
+/// Claude #3989 round 4: the private stream gaps on an unrelated frame, or
+/// closes, during the final leg cancel, so the entry's fill never arrives. The
+/// cascade can't rule it out and names the cancelled legs.
+#[test]
+fn a_private_stream_break_during_the_cascade_names_the_cancelled_legs() {
+    for close in [false, true] {
+        let (mut e, socket) = authenticated();
+        seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+        frame(&mut e, socket, &sequenced_fill("42", "0x0901", "61", 1));
+        let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+        let actions = reply(
+            &mut e,
+            &http(&actions, "open_orders"),
+            200,
+            &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+        );
+        let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+        let tp = http(&actions, "cancel_order");
+        if close {
+            e.handle(NOW + 3., Event::WsClosed { socket, code: 1006 });
+            drain(&mut e);
+        } else {
+            frame(&mut e, socket, &sequenced_fill("42", "0x0901", "62", 3));
+            // Dropped: the gap retired this socket.
+            frame(
+                &mut e,
+                socket,
+                &sequenced_fill(ENTRY, ENTRY_NATIVE, "77", 4),
+            );
+        }
+        let error = failure(&reply(&mut e, &tp, 200, ACK));
+        assert!(
+            error.message.contains(&format!(
+                "Entry {ENTRY} may have filled (GRVT’s private stream dropped updates) during the cancel, but its stop-loss and take-profit were already cancelled, so if it filled that position may be unprotected"
+            )),
+            "close {close}: {}",
+            error.message
+        );
+        assert!(error.presents);
+        assert_eq!(error.outcome, None, "{}", error.message);
+    }
+}

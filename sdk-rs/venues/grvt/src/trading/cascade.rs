@@ -92,11 +92,12 @@ pub(crate) fn fill_held(store: &safe_cex_engine::store::Store, client: &str, nat
 
 /// Why a running cascade can't rule a fill out once its watch is full.
 const DOUBT: &str = "too many fills arrived during the cancel to rule one out";
+/// Why it can't once the private stream dropped frames GRVT never replays.
+const BLIND: &str = "GRVT’s private stream dropped updates";
 
 /// A running cascade's execution evidence: the retained entry fills at its
-/// start, then every fill or order frame that could be one of its entries',
-/// seen before any dedup or lifecycle gate. Nothing prunes it while the
-/// command runs; past its cap it keeps no more and `doubt` refuses leg cancels.
+/// start, then every reported fill that could be one of its entries'. Nothing
+/// prunes it; past its cap, or once the stream drops frames, `doubt` refuses leg cancels.
 pub(crate) struct Watch {
     records: Vec<(String, String)>,
     cap: usize,
@@ -104,7 +105,7 @@ pub(crate) struct Watch {
     ids: HashSet<String>,
     /// Some entry's native ID is still unknown, so any unattributed fill may be its.
     open: bool,
-    doubt: bool,
+    doubt: Option<&'static str>,
 }
 impl Watch {
     pub(crate) fn new(records: Vec<(String, String)>, ids: HashSet<String>, open: bool) -> Self {
@@ -114,7 +115,7 @@ impl Watch {
             cap,
             ids,
             open,
-            doubt: false,
+            doubt: None,
         }
     }
     /// A read-back named an entry's native ID.
@@ -131,10 +132,13 @@ impl Watch {
             return;
         }
         if self.records.len() >= self.cap {
-            self.doubt = true;
+            self.doubt.get_or_insert(DOUBT);
             return;
         }
         self.records.push((client.to_owned(), native.to_owned()));
+    }
+    pub(crate) fn blind(&mut self) {
+        self.doubt.get_or_insert(BLIND);
     }
     fn seen(&self, ids: &[&str]) -> bool {
         self.records.iter().any(|(client, native)| {
@@ -259,8 +263,25 @@ impl Linked {
     }
 }
 
-/// Any fill seen for the entry: its row or lost copy, an accepted order frame,
-/// or a fill frame. A known fill keeps its legs, whatever a read-back says.
+/// What the session knows of an entry's execution. Every decision reads this.
+enum Execution {
+    /// A fill was seen, so its legs are kept, whatever a read-back says.
+    Filled,
+    /// A fill can't be ruled out, for this reason.
+    Doubt(&'static str),
+    None,
+}
+fn execution(grvt: &Grvt, cx: &Cx<'_, Pending>, entry: &Linked) -> Execution {
+    if fill_seen(grvt, cx, entry) {
+        Execution::Filled
+    } else if let Some(reason) = grvt.account.watch.as_ref().and_then(|watch| watch.doubt) {
+        Execution::Doubt(reason)
+    } else {
+        Execution::None
+    }
+}
+/// Any fill seen for the entry: its row or lost copy, accepted progress, or
+/// the watch, which every execution source reaches.
 fn fill_seen(grvt: &Grvt, cx: &Cx<'_, Pending>, entry: &Linked) -> bool {
     let native = entry.native.as_deref();
     let mut ids: Vec<&str> = vec![&entry.id];
@@ -293,9 +314,24 @@ fn fill_seen(grvt: &Grvt, cx: &Cx<'_, Pending>, entry: &Linked) -> bool {
         .as_ref()
         .is_some_and(|watch| watch.seen(&ids))
 }
-/// The watch kept no more evidence, so no fill can be ruled out.
-fn doubt(grvt: &Grvt) -> bool {
-    grvt.account.watch.as_ref().is_some_and(|watch| watch.doubt)
+/// Every execution a cascade reply reports, decoded as the account census
+/// decodes it: the read-back's row or each open-orders row, for any entry.
+pub(super) fn executions(cx: &Cx<'_, Pending>, body: &str) -> Vec<(String, String)> {
+    let Ok(reply) = serde_json::from_str::<Reply<'_>>(body) else {
+        return Vec::new();
+    };
+    let rows = serde_json::from_str::<Vec<&RawValue>>(reply.result.get())
+        .unwrap_or_else(|_| vec![reply.result]);
+    rows.iter()
+        .filter_map(|row| decode_order(row.get(), cx.store, cx.now).ok())
+        .filter(|decoded| decoded.order.filled > 0.)
+        .map(|decoded| {
+            (
+                decoded.order.client_order_id.unwrap_or_default(),
+                decoded.native_id.unwrap_or_default(),
+            )
+        })
+        .collect()
 }
 
 #[derive(Default)]
@@ -413,11 +449,21 @@ impl Cascade {
                     hazard: Hazard::Open,
                     text,
                 });
-                if outcome == Outcome::Unknown {
-                    self.unknown = true;
-                }
+                self.unknown |= outcome == Outcome::Unknown;
             }
         }
+    }
+    /// A cascade leg cancel that didn't succeed: the leg is named as possibly
+    /// open, and a missing or ambiguous acknowledgement makes the command Unknown.
+    fn leg_open(&mut self, index: usize, kind: OrderType, reason: &str, outcome: Outcome) {
+        let entry = &mut self.entries[index];
+        let text = format!(
+            "The {} may still be open: {reason}",
+            entry.leg(kind, entry.owed_native(kind).is_some())
+        );
+        entry.settle_leg(kind);
+        self.note(index, Hazard::Open, text);
+        self.unknown |= outcome == Outcome::Unknown;
     }
     /// A leg covered by the user's cancel `own` is that cancel's to resolve.
     fn claim(&mut self, index: usize, kind: OrderType, own: String) {
@@ -445,20 +491,21 @@ impl Cascade {
         kind: OrderType,
     ) -> bool {
         let entry = &mut self.entries[index];
-        if fill_seen(grvt, cx, entry) {
-            entry.settle_leg(kind);
-            if !entry.cut.is_empty() {
-                let text = entry.cut_note(Some(kind), None);
-                self.note(index, Hazard::Unprotected, text);
+        let reason = match execution(grvt, cx, entry) {
+            Execution::None => return true,
+            Execution::Filled => {
+                entry.settle_leg(kind);
+                if !entry.cut.is_empty() {
+                    let text = entry.cut_note(Some(kind), None);
+                    self.note(index, Hazard::Unprotected, text);
+                }
+                return false;
             }
-            return false;
-        }
-        if !doubt(grvt) {
-            return true;
-        }
+            Execution::Doubt(reason) => reason,
+        };
         entry.settle_leg(kind);
-        let open = entry.leg_unknown(kind, true, DOUBT);
-        let cut = (!entry.cut.is_empty()).then(|| entry.cut_note(None, Some(DOUBT)));
+        let open = entry.leg_unknown(kind, true, reason);
+        let cut = (!entry.cut.is_empty()).then(|| entry.cut_note(None, Some(reason)));
         self.note(index, Hazard::Open, open);
         if let Some(text) = cut {
             self.note(index, Hazard::Unprotected, text);
@@ -472,12 +519,10 @@ impl Cascade {
             if self.entries[index].cut.is_empty() {
                 continue;
             }
-            let text = if fill_seen(grvt, cx, &self.entries[index]) {
-                self.entries[index].cut_note(None, None)
-            } else if doubt(grvt) {
-                self.entries[index].cut_note(None, Some(DOUBT))
-            } else {
-                continue;
+            let text = match execution(grvt, cx, &self.entries[index]) {
+                Execution::Filled => self.entries[index].cut_note(None, None),
+                Execution::Doubt(reason) => self.entries[index].cut_note(None, Some(reason)),
+                Execution::None => continue,
             };
             self.note(index, Hazard::Unprotected, text);
         }
@@ -580,7 +625,7 @@ impl Cascade {
         body: &str,
     ) -> Result<bool, String> {
         let entry = &mut self.entries[index];
-        if fill_seen(grvt, cx, entry) {
+        if let Execution::Filled = execution(grvt, cx, entry) {
             // A fill already seen outranks a read-back reporting none.
             return Ok(false);
         }
@@ -622,15 +667,16 @@ impl Cascade {
         if entry.native.is_none() {
             entry.native = decoded.native_id.clone();
         }
-        if order.filled > 0. || fill_seen(grvt, cx, entry) {
+        let execution = execution(grvt, cx, entry);
+        if order.filled > 0. || matches!(execution, Execution::Filled) {
             // A partly filled entry keeps its legs for the filled part.
             return Ok(false);
         }
         if state.state.status != "CANCELLED" {
             return Err(format!("its status is {}", state.state.status));
         }
-        if doubt(grvt) {
-            return Err(DOUBT.into());
+        if let Execution::Doubt(reason) = execution {
+            return Err(reason.into());
         }
         let (_, legs) = entry_link(entry.link.as_deref().unwrap_or_default())
             .ok_or("its client ID doesn’t match")?;
@@ -668,7 +714,8 @@ impl Cascade {
             return Vec::new();
         };
         let account = grvt.trade_account().ok();
-        let filled = fill_seen(grvt, cx, entry);
+        // The reply's own executions reached the watch first (`executions`).
+        let filled = matches!(execution(grvt, cx, entry), Execution::Filled);
         let mut steps = Vec::new();
         let owed: Vec<OrderType> = entry.owed.iter().map(|owed| owed.kind).collect();
         for kind in owed {
@@ -743,25 +790,18 @@ impl Cascade {
             self.note(index, Hazard::Open, text);
         }
     }
-    /// A leg's cancel was acknowledged.
+    /// A leg cancel's reply: only an acknowledgement cancels it; anything else is unknown.
     pub(super) fn after_leg_cancel(&mut self, index: usize, kind: OrderType, body: &str) {
-        let entry = &mut self.entries[index];
         match require_ack(body) {
             Ok(()) => {
+                let entry = &mut self.entries[index];
                 entry.settle_leg(kind);
                 entry.cut.push(kind);
             }
-            Err(reason) => {
-                let text = format!(
-                    "The {} may still be open: {reason}",
-                    entry.leg(kind, entry.owed_native(kind).is_some())
-                );
-                entry.settle_leg(kind);
-                self.note(index, Hazard::Open, text);
-            }
+            Err(reason) => self.leg_open(index, kind, &reason, Outcome::Unknown),
         }
     }
-    /// A cascade call failed. A refused leg cancel is named; an unknown one stays owed.
+    /// A cascade call failed. A leg cancel is named, and keeps an unknown outcome.
     pub(super) fn failed(&mut self, link: Link, error: &VenueError, outcome: Outcome) {
         match link {
             Link::Entry(index) => {
@@ -773,18 +813,7 @@ impl Cascade {
                 self.entries[index].state = State::Settled;
                 self.legs_unknown(index, &error.message);
             }
-            // Stays owed, so the terminal names it as not confirmed.
-            Link::Cancel(..) if outcome == Outcome::Unknown => self.unknown = true,
-            Link::Cancel(index, kind) => {
-                let entry = &mut self.entries[index];
-                let text = format!(
-                    "The {} may still be open: {}",
-                    entry.leg(kind, entry.owed_native(kind).is_some()),
-                    error.message
-                );
-                entry.settle_leg(kind);
-                self.note(index, Hazard::Open, text);
-            }
+            Link::Cancel(index, kind) => self.leg_open(index, kind, &error.message, outcome),
         }
     }
     /// Its cancel was acknowledged, so the store must not restore it as open.

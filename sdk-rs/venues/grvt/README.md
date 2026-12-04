@@ -123,17 +123,22 @@ already cancelled keeps any leg not yet sent and names each cancelled leg as
 possibly leaving the position unprotected, to be placed again. That command
 fails with outcome None, even when every cancel was acknowledged.
 
-**The command owns its evidence.** A cancel with a cascade starts from the
-retained entry fills below and then records every fill, order frame and
-census row reporting a fill that could be one of its entries' (a linked or
-unreadable client ID, and while any entry's native ID is unknown, any native
-ID). It records them before fill dedup and before the lifecycle tombstone, so
-a census that removes the entry mid-cascade can't hide its delayed fill. Nothing
-prunes this record while the command runs, and it ends with the command. It
-keeps at most 1,000 executions beyond those it started with; past that no fill
-can be ruled out, so the cascade cancels no further leg. The entry and each
-leg it kept are named as possibly still open, and any leg already cancelled
-is named as possibly leaving the position unprotected.
+**The command owns its evidence.** Every decision above reads one record per
+command, and every source that reports a fill feeds it first. A cancel with a
+cascade starts from the retained entry fills below and then records each fill
+that could be one of its entries' (a linked or unreadable client ID, and while
+any entry's native ID is unknown, any native ID) from: private order and fill
+frames, before the authentication, sequence, dedup and lifecycle gates; account
+census rows; and the cascade's own read-back and open-orders replies, for any
+entry in the command. So a census that removes the entry mid-cascade can't
+hide its delayed fill, and an earlier entry's fill in a later entry's leg read
+is still named. Nothing prunes this record while the command runs, and it ends
+with the command. No fill can be ruled out once it holds 1,000 executions
+beyond those it started with, or once the private stream gaps, closes, loses
+authentication or sends an unreadable message during the command, since GRVT
+never replays those frames. The cascade then cancels no further leg. The entry
+and each leg it kept are named as possibly still open, and any leg already
+cancelled is named as possibly leaving the position unprotected.
 
 Between commands, a `v1.fill` frame for an order whose client ID is a linked
 entry's or unreadable is retained apart from the 1,000-fill dedup queue. Past
@@ -171,7 +176,8 @@ what may still be open:
 - a leg row that fails a check;
 - a refused leg cancel, as `The stop-loss <id> of cancelled entry <id> may
   still be open: <reason>`;
-- a lost leg cancel, which also keeps its Unknown outcome.
+- a leg cancel that is lost or answered without an acknowledgement, which
+  also makes the outcome Unknown.
 
 A cascade call's failure never stops the command; its remaining cancels go
 on. In a command that covers a linked entry, a failed user cancel also lists
