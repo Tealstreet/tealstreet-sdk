@@ -43,6 +43,7 @@ fn drag_with_frame(h: &mut Harness, profile: Profile, frame: impl FnOnce(&mut Ha
         price: Some(105.0),
         amount: None,
     });
+    h.refuse_native_amend();
     h.respond(
         profile.cancel_path(),
         200,
