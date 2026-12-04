@@ -334,6 +334,8 @@ struct AmendCheck {
     /// A stop (true) or take-profit trigger now set on every source naming `key`,
     /// with the trigger the sources showed when the edit was planned.
     leg: Option<(bool, f64, f64)>,
+    /// `source_writes` when the edit was planned.
+    planned: u64,
 }
 /// A stored row as a proven native edit leaves it.
 struct ProvenRow {
@@ -1948,6 +1950,7 @@ impl Blofin {
                 texts,
                 rows,
                 leg: leg_edit,
+                planned: self.account.source_writes,
             })),
             delay: 0.0,
         };
@@ -1960,6 +1963,29 @@ impl Blofin {
         let changed = |before: f64, after: f64| {
             (!crate::account::near(before, after)).then_some((before, after))
         };
+        // An attached leg row sees no frame of its own: its entry's frame moves only the
+        // source. A source not reading this edit's trigger is newer than the proof if it
+        // reads otherwise than planned, or was written since (an edit back to it).
+        if let Some((sl, observed, trigger)) = check.leg {
+            let (key, id) = (check.key.0, check.key.1.as_str());
+            let account = &self.account;
+            if account.sources.iter().any(|(store_id, source)| {
+                let named = match key {
+                    "tpslId" => source.tpsl_id == id,
+                    _ => source.order_id == id,
+                };
+                let slot = if sl { source.sl } else { source.tp };
+                let written = account
+                    .source_written
+                    .get(store_id)
+                    .is_some_and(|&seq| seq > check.planned);
+                named
+                    && changed(slot, trigger).is_some()
+                    && (written || changed(slot, observed).is_some())
+            }) {
+                return;
+            }
+        }
         let now = cx.now;
         for row in &check.rows {
             let Some(before) = cx.store.order(&row.id).cloned() else {
@@ -2003,7 +2029,7 @@ impl Blofin {
             }
         }
         // The next edit reads its sibling trigger back from these sources.
-        if let Some((sl, observed, trigger)) = check.leg {
+        if let Some((sl, _, trigger)) = check.leg {
             let (key, id) = (check.key.0, check.key.1.as_str());
             for source in self
                 .account
@@ -2014,10 +2040,7 @@ impl Blofin {
                     _ => source.order_id == id,
                 })
             {
-                let slot = if sl { &mut source.sl } else { &mut source.tp };
-                if changed(*slot, observed).is_none() {
-                    *slot = trigger;
-                }
+                *if sl { &mut source.sl } else { &mut source.tp } = trigger;
             }
         }
         cx.store.invalidate_order_snapshots();

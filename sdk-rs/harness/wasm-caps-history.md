@@ -3178,6 +3178,10 @@ ceil((2818738 + 10 KiB) / 1 KiB) KiB = 2829312.
 | --- | ---: | ---: | ---: |
 | bybit | 2818738 | 2818048 | 2829312 |
 
+## 2026-12-04 — #4024 raises caps at 6fe4f287
+
+TEAL-219 (#4024) At #4024 head `6fe4f287`, Rust SDK run 47261925388 measures the modules below over
+
 ## 2026-12-01 — #3869 Binance, BingX and Bitget Unknown telemetry raises the combined cap
 
 #3869 wires the engine-sealed Unknown telemetry hook into Binance, BingX and Bitget.
@@ -3199,5 +3203,7 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
+| combined | 18709389 (job 144803745585) | 18703360 | 18719744 |
+
 | combined | 18710558 (job 144812967548) | 18703360 | 18721792 |
 | bitget | 3071119 (job 144812967612) | 3068928 | 3082240 |

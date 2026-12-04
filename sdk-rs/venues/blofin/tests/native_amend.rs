@@ -1331,6 +1331,98 @@ fn a_tpsl_frame_newer_than_the_read_back_keeps_its_stop() {
     assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
 }
 
+/// CodeRabbit on #4024: an attached leg row sees no frame of its own, so an
+/// external edit its entry's frame shows after the edit was planned must keep the
+/// proof off the leg; nothing else would move it back (TEAL-216).
+#[test]
+fn a_parent_frame_showing_a_newer_attached_stop_keeps_the_proof_off_the_leg() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    let sl =
+        h.e.store()
+            .orders()
+            .iter()
+            .find(|o| o.kind == OrderType::StopLoss)
+            .unwrap()
+            .id
+            .clone();
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"success","data":{"orderId":"12","code":"0","msg":null}}"#,
+    );
+    let read = h.take("order-detail");
+    // An edit made elsewhere to 57000 lands after the read-back saw this edit.
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"57000","slOrderPrice":"-1"}]}"#);
+    h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    // The venue is at 57000; the leg keeps what it read until the census re-derives it.
+    assert_eq!(
+        stored(&h, &sl).price,
+        55000.0,
+        "the proof stays off the leg"
+    );
+}
+
+/// Codex review on #4024 at f76e75d: an entry frame already showing this edit's
+/// own trigger is no newer edit, so the proof still moves the leg row.
+#[test]
+fn a_parent_frame_showing_this_edit_still_lets_the_proof_move_the_leg() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    let sl =
+        h.e.store()
+            .orders()
+            .iter()
+            .find(|o| o.kind == OrderType::StopLoss)
+            .unwrap()
+            .id
+            .clone();
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"success","data":{"orderId":"12","code":"0","msg":null}}"#,
+    );
+    let read = h.take("order-detail");
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"56000","slOrderPrice":"-1"}]}"#);
+    h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert_eq!(stored(&h, &sl).price, 56000.0);
+}
+
+/// Codex review on #4024 at cf173e6: an entry frame showing this edit, then a newer
+/// external edit back to the planned trigger, leaves the source at the planned value;
+/// a source written since planning that reads other than this edit is newer.
+#[test]
+fn a_newer_edit_back_to_the_planned_stop_keeps_the_proof_off_the_leg() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    let sl =
+        h.e.store()
+            .orders()
+            .iter()
+            .find(|o| o.kind == OrderType::StopLoss)
+            .unwrap()
+            .id
+            .clone();
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"success","data":{"orderId":"12","code":"0","msg":null}}"#,
+    );
+    let read = h.take("order-detail");
+    let entry = |sl: &str| {
+        format!(
+            r#"{{"arg":{{"channel":"orders"}},"data":[{{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"{sl}","slOrderPrice":"-1"}}]}}"#
+        )
+    };
+    h.ws(&entry("56000"));
+    h.ws(&entry("55000"));
+    h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert_eq!(stored(&h, &sl).price, 55000.0, "the venue is back at 55000");
+}
+
 /// A fill that lands while a resize is in flight counts against the new total: the
 /// stored remainder is the proven total less the fills seen when the proof lands,
 /// and a later stop edit re-places only that remainder (PR #4065 review).
