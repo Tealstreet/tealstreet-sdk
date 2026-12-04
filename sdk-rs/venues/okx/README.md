@@ -8,7 +8,8 @@ exist. ...` message (TEALSTREET-NEXT-E76, any channel) or the exact
 `<channel> subscribe for <instId> doesn't exist`. A retired topic is excluded
 from reconnect replay and reported once, as a warning; a repeat refusal of it
 (a reconnect race, the unsubscribe's own refusal) is not reported again.
-Retirement refreshes instruments at most once a minute. A complete refreshed
+Retirement refreshes instruments at most once a minute; a retirement inside that
+window refreshes them when it ends rather than not at all. A complete refreshed
 catalogue drops instruments OKX no longer lists unless the account holds a
 position or order in them; a partial one only adds and updates.
 

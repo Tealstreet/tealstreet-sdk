@@ -142,6 +142,8 @@ pub struct Okx {
     refused_public_topics: HashMap<String, String>,
     /// When a retired topic last asked for a catalogue refresh.
     retired_refresh_at: Option<f64>,
+    /// A retirement inside the refresh window reads the catalogue at its end.
+    retired_refresh_timer: Option<TimerId>,
     books: HashMap<String, BookState>,
     marks: HashSet<String>,
     indexes: HashSet<String>,
@@ -267,6 +269,7 @@ impl Okx {
             skipped_instruments: HashSet::new(),
             refused_public_topics: HashMap::new(),
             retired_refresh_at: None,
+            retired_refresh_timer: None,
             skipping_instruments: HashSet::new(),
             catalogue_partial: false,
         }
@@ -474,6 +477,24 @@ impl Okx {
                 invalid: false,
             },
         );
+    }
+
+    /// A newly retired topic reads the catalogue at most once a minute; one
+    /// inside the window reads it when the window ends, never not at all.
+    fn refresh_for_retired(&mut self, cx: &mut Cx<'_, Pending>) {
+        if self.retired_refresh_timer.is_some() {
+            return;
+        }
+        match self.retired_refresh_at {
+            Some(at) if cx.now - at < RETIRED_REFRESH_MS => {
+                let delay = at + RETIRED_REFRESH_MS - cx.now;
+                self.retired_refresh_timer = Some(cx.set_timer(delay));
+            }
+            _ => {
+                self.retired_refresh_at = Some(cx.now);
+                self.load_catalogue(cx);
+            }
+        }
     }
 
     fn load_catalogue(&mut self, cx: &mut Cx<'_, Pending>) {
@@ -1137,13 +1158,7 @@ impl Venue for Okx {
                 Some(MissingTopic::Repeat) => return,
                 Some(MissingTopic::Retired) => {
                     self.subscribe(cx, PUBLIC);
-                    if self
-                        .retired_refresh_at
-                        .is_none_or(|at| cx.now - at >= RETIRED_REFRESH_MS)
-                    {
-                        self.retired_refresh_at = Some(cx.now);
-                        self.load_catalogue(cx);
-                    }
+                    self.refresh_for_retired(cx);
                     Level::Warn
                 }
                 None => Level::Error,
@@ -1951,6 +1966,12 @@ impl Venue for Okx {
     }
 
     fn on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) {
+        if self.retired_refresh_timer == Some(timer) {
+            self.retired_refresh_timer = None;
+            self.retired_refresh_at = Some(cx.now);
+            self.load_catalogue(cx);
+            return;
+        }
         if let Some(read) = self.startup.on_timer(timer) {
             if read == DiscoveryRead::Markets && cx.store.loaded().markets {
                 self.load_catalogue(cx);

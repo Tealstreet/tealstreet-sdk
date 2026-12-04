@@ -121,7 +121,9 @@ market refresh drops the market, its retired topics go with it, so a later
 refresh that lists it again (a relisted perpetual) subscribes afresh. While it
 stays listed, its retired topics stay retired rather than being refused again on
 each refresh. The retired set is therefore bounded by the current catalogue's
-topics.
+topics. An open book, chart or trades view on a market the catalogue no longer
+lists is never subscribed: it waits, unsubscribed, until a refresh lists the
+market again, so a dropped contract is never refused once per refresh.
 
 ## Balance between wallet events
 

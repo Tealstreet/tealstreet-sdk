@@ -1419,16 +1419,19 @@ impl BybitLinear {
 
     /// The current category's public topics: live books, candles, trades, then
     /// tickers. Tickers are capped so the requested topics always fit the
-    /// engine's interest bound; the bool reports a cap.
+    /// engine's interest bound; the bool reports a cap. A view on a market the
+    /// catalogue no longer lists waits, unsubscribed, for its relisting.
     fn public_interests(&self, cx: &Cx<'_, Pending>) -> (Vec<Interest>, bool) {
         if self.variant.is_hyro() {
             return self.hyro_public_interests(cx);
         }
         let mut topics: Vec<String> = Vec::new();
         let spot = self.variant.is_spot();
+        let listed = |symbol: &str| cx.store.market(symbol).is_some();
         for (symbol, state) in &self.books {
             if (!spot && Category::for_symbol(symbol) != self.category)
                 || matches!(state.sync, Sync::Resubscribing(_))
+                || !listed(symbol)
             {
                 continue;
             }
@@ -1437,13 +1440,13 @@ impl BybitLinear {
         topics.extend(
             self.candles
                 .keys()
-                .filter(|(symbol, _)| self.owns_symbol(symbol))
+                .filter(|(symbol, _)| self.owns_symbol(symbol) && listed(symbol))
                 .filter_map(|(symbol, interval)| Self::kline_topic(symbol, *interval)),
         );
         topics.extend(
             self.trade_subscribers
                 .keys()
-                .filter(|symbol| self.owns_symbol(symbol))
+                .filter(|symbol| self.owns_symbol(symbol) && listed(symbol))
                 .map(|symbol| format!("publicTrade.{symbol}")),
         );
         let mut tickers = self.ticker_topics(cx);
@@ -1468,8 +1471,9 @@ impl BybitLinear {
     fn hyro_public_interests(&self, cx: &Cx<'_, Pending>) -> (Vec<Interest>, bool) {
         // (opened, topic, symbol whose ticker rides beside it, slot held empty)
         let mut streams: Vec<(u64, String, Option<&str>, bool)> = Vec::new();
+        let listed = |symbol: &str| cx.store.market(symbol).is_some();
         for (symbol, state) in &self.books {
-            if Category::for_symbol(symbol) == self.category {
+            if Category::for_symbol(symbol) == self.category && listed(symbol) {
                 streams.push((
                     state.opened,
                     Self::book_topic(self.paths.book_depth, symbol),
@@ -1482,6 +1486,7 @@ impl BybitLinear {
         for ((symbol, interval), (_, opened)) in &self.candles {
             if let Some(topic) = Self::kline_topic(symbol, *interval)
                 && self.owns_symbol(symbol)
+                && listed(symbol)
             {
                 streams.push((*opened, topic, Some(symbol), false));
             }

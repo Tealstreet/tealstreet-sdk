@@ -5,6 +5,7 @@
 mod support;
 
 use safe_cex_engine::log::code;
+use safe_cex_engine::model::Interval;
 use safe_cex_engine::{Command, Event, Level, Notice, VenueAction};
 use support::{Harness, INSTRUMENTS, Options, PRELAUNCH, TICKERS};
 
@@ -177,4 +178,48 @@ fn a_refresh_still_listing_a_refused_contract_keeps_it_retired() {
     assert!(!subscribes(&replay, &ticker), "{replay:?}");
     assert!(subscribes(&replay, "tickers.BTCUSDT"), "{replay:?}");
     assert!(rejections(&h, notices).is_empty());
+}
+
+/// Codex #4089: views left open on a dropped contract never ask for it again,
+/// across several refreshes, so Bybit never refuses it once per refresh.
+#[test]
+fn a_dropped_contracts_open_views_wait_unsubscribed_until_it_is_relisted() {
+    let book = format!("orderbook.1000.{DATED}");
+    let kline = format!("kline.60.{DATED}");
+    // The control's views were never refused; both must wait and recover alike.
+    for refused in [false, true] {
+        let mut h = subscribed();
+        h.command(Command::SubscribeOrderBook {
+            symbol: DATED.into(),
+        });
+        h.command(Command::SubscribeCandles {
+            symbol: DATED.into(),
+            interval: Interval::H1,
+        });
+        h.flush_subscriptions();
+        let opened = h.sent_on(PUBLIC);
+        assert!(subscribes(&opened, &book) && subscribes(&opened, &kline));
+        if refused {
+            h.message(PUBLIC, &refusal("subscribe", &book));
+            h.message(PUBLIC, &refusal("subscribe", &kline));
+            h.flush_subscriptions();
+        }
+        let notices = h.notices.len();
+        for command in 40..43 {
+            let sent = refresh(&mut h, command, false);
+            for topic in [&book, &kline] {
+                assert!(!subscribes(&sent, topic), "{refused} {command}: {sent:?}");
+            }
+        }
+        let replay = reconnect(&mut h);
+        assert!(!subscribes(&replay, &book) && !subscribes(&replay, &kline));
+        assert!(rejections(&h, notices).is_empty(), "{refused}");
+
+        let relisting = refresh(&mut h, 43, true);
+        for topic in [&book, &kline] {
+            assert!(subscribes(&relisting, topic), "{refused}: {relisting:?}");
+        }
+        let replay = reconnect(&mut h);
+        assert!(subscribes(&replay, &book) && subscribes(&replay, &kline));
+    }
 }

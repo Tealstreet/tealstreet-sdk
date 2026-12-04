@@ -359,3 +359,32 @@ fn a_relisted_instrument_subscribes_its_retired_channels_again() {
         ));
     }
 }
+
+/// Claude #4089: a refusal inside the one-minute window is not dropped; it
+/// reads the catalogue once the window ends.
+#[test]
+fn a_refusal_inside_the_refresh_window_refreshes_when_it_ends() {
+    let listed = format!("{MARKET},{}", MARKET.replace("BTC", "RVN"));
+    let (mut e, public, _) = subscribed();
+    refuse_and_refresh(&mut e, public, "open-interest", RVN, &listed, 4.0);
+    let (public, _) = reconnect_at(&mut e, public, 10_000.0);
+    let text = native_refusal("funding-rate").replace(RVN, "BTC-USDT-SWAP");
+    e.handle(
+        20_000.0,
+        Event::WsMessage {
+            socket: public,
+            text: &text,
+        },
+    );
+    let out = prepared(&mut e, 20_000.0);
+    assert!(!markets_refresh(&out), "{out:?}");
+    let (timer, at) = out
+        .iter()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == 60_004.0 => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .expect("a refresh at the window's end");
+    e.handle(at, Event::TimerFired { timer });
+    assert!(markets_refresh(&prepared(&mut e, at)));
+}
