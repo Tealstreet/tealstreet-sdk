@@ -293,6 +293,240 @@ fn an_unproven_empty_ack_keeps_a_dropped_whole_position_stop() {
     }
 }
 
+#[test]
+fn a_stale_page_nuke_also_cancels_a_row_only_its_ui_saw() {
+    let mut source = Harness::classic();
+    let visible = source.engine.store().order("1").unwrap().clone();
+    source.engine.store_mut().set_orders(vec![]);
+    let snapshot = source.engine.snapshot_frame(source.now).to_vec();
+    let mut h = page(Some(&snapshot));
+    assert!(h.engine.apply_frame(h.now, &[0], false).is_err());
+    assert!(h.engine.store().order("1").is_none());
+    assert!(h.engine.store().lost_order("1").is_none());
+    h.command(Command::CancelSymbolOrders {
+        command: 80,
+        symbol: "BTCUSDT".into(),
+    });
+    assert!(h.requests.is_empty());
+    assert!(
+        h.done
+            .iter()
+            .any(|(id, result)| *id == 80 && result.is_ok()),
+        "done={:?}, failures={:?}",
+        h.done,
+        h.failures
+    );
+    let input = serde_json::json!({"op": "cancelVisibleOrder", "command": 81, "order": visible});
+    h.command(safe_cex_engine::command::decode_command(&input.to_string()).unwrap());
+    let request = h.take("/batch-cancel-orders");
+    let body = request.body.as_deref().unwrap();
+    assert!(
+        body.contains(r#""orderId":"1""#) && body.contains("BTCUSDT"),
+        "{body}"
+    );
+    assert!(
+        h.engine.store().order("1").is_none(),
+        "cancel copy is not a live row"
+    );
+}
+
+#[test]
+fn visible_cancels_cannot_override_native_identity_or_terminal_evidence() {
+    for terminal in [false, true] {
+        let mut source = Harness::classic();
+        let mut visible = source.engine.store().order("1").unwrap().clone();
+        if terminal {
+            visible.status = OrderStatus::Canceled;
+            source.engine.store_mut().set_orders(vec![visible.clone()]);
+            visible.status = OrderStatus::Open;
+        } else {
+            visible.symbol = "ETHUSDT".into();
+        }
+        let snapshot = source.engine.snapshot_frame(source.now).to_vec();
+        let mut h = page(Some(&snapshot));
+        let input =
+            serde_json::json!({"op": "cancelVisibleOrder", "command": 82, "order": visible});
+        h.command(safe_cex_engine::command::decode_command(&input.to_string()).unwrap());
+        assert!(h.requests.is_empty());
+        assert_eq!(failure(&h).outcome, Some(Outcome::NotSent));
+        assert!(h.engine.store().lost_order("1").is_none());
+    }
+}
+
+#[test]
+fn a_non_page_engine_cannot_import_a_visible_cancel_row() {
+    let mut h = Harness::classic();
+    let mut visible = h.engine.store().order("1").unwrap().clone();
+    visible.id = "other".into();
+    h.requests.clear();
+    let input = serde_json::json!({"op": "cancelVisibleOrder", "command": 83, "order": visible});
+    h.command(safe_cex_engine::command::decode_command(&input.to_string()).unwrap());
+    assert!(h.requests.is_empty());
+    assert_eq!(failure(&h).outcome, Some(Outcome::NotSent));
+    assert!(h.engine.store().lost_order("other").is_none());
+}
+
+fn visible_cancel(h: &mut Harness, command: u32, order: &safe_cex_engine::model::Order) {
+    let input = serde_json::json!({"op": "cancelVisibleOrder", "command": command, "order": order});
+    h.command(safe_cex_engine::command::decode_command(&input.to_string()).unwrap());
+}
+
+#[test]
+fn another_nuke_preempts_an_unanswered_extra_cancel() {
+    let mut source = Harness::classic();
+    let visible = source.engine.store().order("1").unwrap().clone();
+    source.engine.store_mut().set_orders(vec![]);
+    let snapshot = source.engine.snapshot_frame(source.now).to_vec();
+    let mut h = page(Some(&snapshot));
+    visible_cancel(&mut h, 90, &visible);
+    let mut queued = visible.clone();
+    queued.id = "queued".into();
+    visible_cancel(&mut h, 92, &queued);
+    let extra = h.take("/batch-cancel-orders");
+    let mut current = visible.clone();
+    current.id = "2".into();
+    h.engine.store_mut().set_orders(vec![current]);
+    h.command(Command::CancelSymbolOrders {
+        command: 91,
+        symbol: "BTCUSDT".into(),
+    });
+    let main = h.take("/batch-cancel-orders");
+    assert!(main.body.unwrap().contains(r#""orderId":"2""#));
+    assert_eq!(
+        h.failures
+            .iter()
+            .map(|error| error.outcome)
+            .collect::<Vec<_>>(),
+        [Some(Outcome::Unknown), Some(Outcome::NotSent)]
+    );
+    assert!(
+        h.done
+            .iter()
+            .any(|(id, result)| *id == 90 && result.is_err())
+    );
+    h.reply(
+        extra.id,
+        200,
+        r#"{"code":"00000","data":{"successList":[{"orderId":"1"}],"failureList":[]}}"#,
+    );
+    assert!(
+        !h.done.iter().any(|(id, _)| *id == 91),
+        "late extra response cannot settle the new nuke"
+    );
+}
+
+#[test]
+fn queued_visible_rows_do_not_evict_each_other_or_real_lost_copies() {
+    let mut source = Harness::classic();
+    let template = source.engine.store().order("1").unwrap().clone();
+    let snapshot = source.engine.snapshot_frame(source.now).to_vec();
+    let mut h = page(Some(&snapshot));
+    let real = (0..64)
+        .map(|i| {
+            let mut row = template.clone();
+            row.id = format!("real-{i}");
+            row
+        })
+        .collect();
+    h.engine.store_mut().set_orders(real);
+    h.engine.store_mut().set_orders(vec![]);
+    for i in 0..60 {
+        let mut order = template.clone();
+        order.id = format!("ui-{i}");
+        visible_cancel(&mut h, 100 + i, &order);
+    }
+    assert!(
+        h.engine.store().lost_order("real-0").is_some(),
+        "real lost copy survives"
+    );
+    for i in 0..60 {
+        assert!(
+            h.engine.store().lost_order(&format!("ui-{i}")).is_some(),
+            "queued copy {i} survives"
+        );
+    }
+    for i in 0..60 {
+        let request = h.take("/batch-cancel-orders");
+        let id = format!("ui-{i}");
+        assert!(request.body.as_deref().unwrap().contains(&id));
+        let reply = serde_json::json!({"code":"00000","data":{"successList":[{"orderId": id}],"failureList":[]}});
+        h.reply(request.id, 200, &reply.to_string());
+        assert!(
+            h.engine.store().lost_order(&id).is_none(),
+            "settled copy is freed"
+        );
+    }
+    assert!(h.engine.store().lost_order("real-0").is_some());
+}
+
+#[test]
+fn a_ui_only_trigger_uses_proven_plan_metadata_and_refuses_to_guess() {
+    let mut source = Harness::classic();
+    source.private_message(PLAN);
+    let visible = source.engine.store().order("target").unwrap().clone();
+    source.engine.store_mut().set_orders(vec![]);
+    let routed = source.engine.snapshot_frame(source.now).to_vec();
+    let mut fresh = Harness::classic();
+    fresh.engine.store_mut().set_orders(vec![]);
+    let unrouted = fresh.engine.snapshot_frame(fresh.now).to_vec();
+    for (frame, has_route) in [(&routed, true), (&unrouted, false)] {
+        let mut h = page(Some(frame));
+        assert!(h.engine.apply_frame(h.now, &[0], false).is_err());
+        h.command(Command::CancelSymbolOrders {
+            command: 200,
+            symbol: "BTCUSDT".into(),
+        });
+        assert!(h.requests.is_empty());
+        visible_cancel(&mut h, 201, &visible);
+        if has_route {
+            let request = h.take("/cancel-plan-order");
+            let body = request.body.unwrap();
+            assert!(
+                body.contains("target") && body.contains("pos_loss") && body.contains("BTCUSDT"),
+                "{body}"
+            );
+        } else {
+            assert!(
+                h.requests.is_empty(),
+                "an unproven route must never send a cancel"
+            );
+            assert_eq!(failure(&h).outcome, Some(Outcome::NotSent));
+            assert!(
+                h.done
+                    .iter()
+                    .any(|(id, result)| *id == 200 && result.is_ok()),
+                "extra refusal must not fail the nuke"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_extra_still_cancels_when_a_snapshot_catches_up_after_the_main_nuke() {
+    let mut source = Harness::classic();
+    let visible = source.engine.store().order("1").unwrap().clone();
+    let caught_up = source.engine.snapshot_frame(source.now).to_vec();
+    source.engine.store_mut().set_orders(vec![]);
+    let before = source.engine.snapshot_frame(source.now).to_vec();
+    let mut h = page(Some(&before));
+    h.command(Command::CancelSymbolOrders {
+        command: 210,
+        symbol: "BTCUSDT".into(),
+    });
+    assert!(h.requests.is_empty());
+    h.engine.apply_frame(h.now, &caught_up, true).unwrap();
+    assert!(h.engine.store().order("1").is_some());
+    visible_cancel(&mut h, 211, &visible);
+    let request = h.take("/batch-cancel-orders");
+    assert!(
+        request
+            .body
+            .as_deref()
+            .unwrap()
+            .contains(r#""orderId":"1""#)
+    );
+}
+
 const PRESET_ENTRY: &str = r#"{"arg":{"channel":"orders"},"action":"snapshot","data":[{"orderId":"1","symbol":"BTCUSDT","size":"2","baseVolume":"0","price":"90","side":"buy","orderType":"limit","status":"live","presetStopLossPrice":"80","presetStopSurplusPrice":"120"}]}"#;
 const PRESET_TREE: [&str; 3] = ["1", "1__stop_loss", "1__take_profit"];
 const ACCEPTED: &str =
@@ -444,4 +678,31 @@ fn a_dropped_entrys_cancel_leaves_another_entrys_kept_legs() {
     for id in ["2", "2__stop_loss", "2__take_profit"] {
         assert!(h.engine.store().lost_order(id).is_some(), "{id}");
     }
+}
+
+/// A pin is UI evidence: a later native row of the order supersedes it for good, so
+/// a terminal snapshot followed by one that omits the order never revives the pin.
+#[test]
+fn a_native_terminal_row_retires_a_visible_cancel_pin() {
+    let mut source = Harness::classic();
+    let visible = source.engine.store().order("1").unwrap().clone();
+    source.engine.store_mut().set_orders(vec![]);
+    let snapshot = source.engine.snapshot_frame(source.now).to_vec();
+    let mut h = page(Some(&snapshot));
+    visible_cancel(&mut h, 93, &visible);
+    h.take("/batch-cancel-orders");
+    assert!(h.engine.store().lost_order("1").is_some(), "pinned");
+    let mut canceled = visible.clone();
+    canceled.status = OrderStatus::Canceled;
+    source.engine.store_mut().set_orders(vec![canceled]);
+    let terminal = source.engine.snapshot_frame(source.now).to_vec();
+    h.engine.apply_frame(h.now, &terminal, true).unwrap();
+    assert!(h.engine.store().lost_order("1").is_none());
+    source.engine.store_mut().set_orders(vec![]);
+    let empty = source.engine.snapshot_frame(source.now).to_vec();
+    h.engine.apply_frame(h.now, &empty, true).unwrap();
+    assert!(
+        h.engine.store().lost_order("1").is_none(),
+        "native terminal evidence wins permanently"
+    );
 }

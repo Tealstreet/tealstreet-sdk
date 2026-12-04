@@ -763,3 +763,25 @@ fn a_symbol_cancel_of_an_acknowledged_tpsl_ends_its_kept_leg() {
     assert!(answer(&h, 8).is_ok(), "{:?}", answer(&h, 8));
     assert_ended(&h, "92__take_profit");
 }
+
+/// TEAL-303: a UI cancel pin is not native evidence, so without its loaded source a
+/// trigger's route is refused unsent and the pin ends with the command.
+#[test]
+fn a_ui_only_trigger_without_its_source_is_refused_unsent() {
+    let visible = listed(&[TRIGGER]).e.store().order("81").unwrap().clone();
+    let mut source = listed(&[]);
+    let unrouted = source.e.snapshot_frame(source.now).to_vec();
+    let mut page = page(&[&unrouted]);
+    assert!(page.e.store().lost_order("81").is_none());
+    page.handle(
+        page.now + 1.0,
+        Event::Command(Command::CancelVisibleOrder {
+            command: 30,
+            order: Box::new(visible),
+        }),
+    );
+    page.collect();
+    assert_eq!(cancels(&page), 0, "{:?}", page.requests);
+    assert_eq!(failure(&page, 30).outcome, Some(Outcome::NotSent));
+    assert!(page.e.store().lost_order("81").is_none());
+}
