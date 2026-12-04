@@ -3192,3 +3192,12 @@ ceil((18292574 + 10 KiB) / 1 KiB) KiB = 18302976.
 
 Merged with master after #4071, whose 18703360-byte combined cap already
 exceeds this raise; the combined cap stays at master's value.
+
+## 2026-12-04 — #3870 raises caps at 47ab3a31
+
+unknown-outcome telemetry (#3870) At #3870 head `47ab3a31`, Rust SDK run 47267295700 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18714657 (job 144821658902) | 18703360 | 18725888 |
