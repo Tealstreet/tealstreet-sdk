@@ -11,7 +11,7 @@ use safe_cex_chaser::{ChaserBook, ChaserOptions, ClientIdMinter, cancels_lost_ro
 use safe_cex_engine::engine::Command;
 use safe_cex_engine::error::{Outcome, VenueError};
 use safe_cex_engine::model::{
-    CancelOrderRef, OrderSide as EngineSide, OrderStatus, PlaceOrderOpts,
+    CancelOrderRef, OrderSide as EngineSide, OrderStatus, OrderType, PlaceOrderOpts,
 };
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -818,12 +818,20 @@ impl TwapMarketView for CxView<'_> {
         Ok(())
     }
 
-    fn amount_rules(&self, symbol: &str) -> Option<(f64, f64)> {
+    fn amount_rules(&self, symbol: &str, kind: OrderKind) -> Option<(f64, f64)> {
         let store = self.cx.port.store();
-        store
-            .markets
-            .get(symbol)
-            .map(|market| (market.precision.amount, market.limits.amount.min))
+        let market = store.markets.get(symbol)?;
+        // The venue's own minimum, in order units: OKX, BloFin and MEXC count
+        // contracts, and Binance holds market orders to MARKET_LOT_SIZE.
+        let kind = match kind {
+            OrderKind::Limit => OrderType::Limit,
+            OrderKind::Market => OrderType::Market,
+        };
+        let minimum = store.order_minimums.get(symbol).map_or_else(
+            || safe_cex_engine::order_minimum::OrderMinimum::of_market(market),
+            |minimums| minimums.of_kind(kind),
+        );
+        Some((minimum.step, minimum.amount))
     }
 
     /// As the chaser's: only the account's markets, never an order the venue would split.
