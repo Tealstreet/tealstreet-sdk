@@ -1311,64 +1311,47 @@ fn malformed_row_cannot_reopen_a_locally_canceled_order() {
         OrderStatus::Canceled
     );
 }
-#[test]
-fn hedge_amend_right_after_placement_uses_the_acknowledged_leg() {
-    let mut h = H::pending_mode();
+/// A hedge long leg's market stop, from the REST row that proves its native flags.
+fn hedged_stop(position_side: Option<&str>) -> H {
+    let side = position_side.map_or(String::new(), |s| format!(r#","positionSide":"{s}""#));
+    let mut h = H::pending_mode_with_orders(&format!(
+        r#"[{{"orderId":992,"symbol":"BTCUSDT","type":"STOP_MARKET","side":"SELL","price":"0","stopPrice":"90","origQty":"1","executedQty":"0","reduceOnly":false,"closePosition":false,"workingType":"MARK_PRICE","priceProtect":false,"status":"NEW"{side}}}]"#
+    ));
     h.reply("/positionSide/dual", r#"{"dualSidePosition":true}"#);
-    place(
-        &mut h,
-        60,
-        json!({"symbol":"BTCUSDT","type":"limit","side":"buy","amount":1,"price":100}),
-    );
-    let placed = h.take("/order");
-    assert!(placed.url.contains("positionSide=LONG"));
-    h.respond(placed, r#"{"orderId":123}"#);
-    // The private NEW row carries no positionSide here.
-    h.ws(order(10.0, "NEW", "0", 1));
-    h.event(Event::Command(safe_cex_engine::Command::AmendOrder {
-        command: 61,
-        id: "123".into(),
-        price: Some(99.0),
-        amount: None,
-    }));
-    let cancel = h.take("/order");
-    h.respond(
-        cancel,
-        r#"{"orderId":123,"status":"CANCELED","executedQty":"0"}"#,
-    );
-    assert!(h.take("/order").url.contains("positionSide=LONG"));
+    h.engine.store_mut().update_ticker("BTCUSDT", |t| {
+        t.last = 100.0;
+        t.mark = 100.0;
+    });
+    h
 }
 #[test]
 fn hedge_amend_keeps_the_order_rows_position_side() {
-    let mut h = H::pending_mode();
-    h.reply("/positionSide/dual", r#"{"dualSidePosition":true}"#);
-    // A hedge close-long limit: SELL on the LONG leg, reported with reduceOnly=false.
-    let mut close_long = order(10.0, "NEW", "0", 1);
-    close_long["o"]["S"] = json!("SELL");
-    close_long["o"]["ps"] = json!("LONG");
-    h.ws(close_long);
+    // Hedge rows report reduceOnly=false: the replacement keeps the row's leg.
+    let mut h = hedged_stop(Some("LONG"));
     h.event(Event::Command(safe_cex_engine::Command::AmendOrder {
         command: 40,
-        id: "123".into(),
-        price: Some(105.0),
+        id: "992".into(),
+        price: Some(95.0),
         amount: None,
     }));
     let cancel = h.take("/order");
     h.respond(
         cancel,
-        r#"{"orderId":123,"status":"CANCELED","executedQty":"0"}"#,
+        r#"{"orderId":992,"status":"CANCELED","executedQty":"0"}"#,
     );
     let replacement = h.take("/order");
-    assert!(replacement.url.contains("side=SELL"));
-    assert!(replacement.url.contains("positionSide=LONG"));
+    assert!(replacement.url.contains("side=SELL"), "{}", replacement.url);
+    assert!(
+        replacement.url.contains("positionSide=LONG"),
+        "{}",
+        replacement.url
+    );
 
-    let mut unknown = order(11.0, "NEW", "0", 2);
-    unknown["o"]["i"] = json!(124);
-    h.ws(unknown);
+    let mut h = hedged_stop(None);
     h.event(Event::Command(safe_cex_engine::Command::AmendOrder {
         command: 41,
-        id: "124".into(),
-        price: Some(105.0),
+        id: "992".into(),
+        price: Some(95.0),
         amount: None,
     }));
     assert!(
@@ -1377,25 +1360,21 @@ fn hedge_amend_keeps_the_order_rows_position_side() {
             .unwrap_err()
             .contains("no known hedge position side")
     );
+    assert!(!h.requests.iter().any(|r| r.url.contains("/order?")));
 }
 
 #[test]
 fn an_amend_whose_cancel_answer_is_unreadable_posts_no_replacement() {
     for body in ["<html>ok</html>", "{}"] {
-        let mut h = H::new();
-        h.ws(order(10.0, "NEW", "0", 1));
-        h.event(Event::Command(safe_cex_engine::Command::AmendOrder {
-            command: 40,
-            id: "123".into(),
-            price: Some(105.0),
-            amount: None,
-        }));
+        let mut h = guarded_stop();
+        amend_guarded_stop(&mut h, 105.0);
         let cancel = h.take("/order");
         h.respond(cancel, body);
         assert!(
-            result(&h, 40).as_ref().unwrap_err().contains("unreadable"),
+            result(&h, 991).as_ref().unwrap_err().contains("unreadable"),
             "{body}"
         );
+        assert!(!h.requests.iter().any(|r| r.url.contains("/order?")));
     }
 }
 
@@ -2349,42 +2328,6 @@ fn the_replacement_keeps_the_originals_price_protection() {
     }
 }
 
-// An ordinary limit order's replacement is not a protective write: an undocumented code
-// stays the definitive refusal it is on master, with no unknown wording or protection.
-#[test]
-fn an_ordinary_replacement_refused_with_an_unlisted_code_stays_refused() {
-    let mut h = H::new();
-    h.ws(order(10.0, "NEW", "0", 1));
-    h.event(Event::Command(safe_cex_engine::Command::AmendOrder {
-        command: 40,
-        id: "123".into(),
-        price: Some(105.0),
-        amount: None,
-    }));
-    let cancel = h.take("/order");
-    h.respond(cancel, r#"{"orderId":123,"status":"CANCELED"}"#);
-    let replacement = h.take("/order");
-    h.respond(
-        replacement,
-        r#"{"code":-9999,"msg":"Internal processing issue."}"#,
-    );
-    // Exactly master's terminal: the order is gone and its replacement refused.
-    let error = h.failures.last().unwrap();
-    assert!(
-        error
-            .message
-            .contains("order was cancelled and its replacement was declined")
-            && error.message.contains("replacement was declined"),
-        "{error:?}"
-    );
-    assert_eq!(
-        error.protection,
-        Some(safe_cex_engine::error::Protection::Unprotected)
-    );
-    assert!(!error.message.contains("confirm"), "{error:?}");
-    assert!(!h.requests.iter().any(|r| r.url.contains("/order?")));
-}
-
 // -1015 TOO_MANY_ORDERS is a documented rate limit: on a stop's replacement it may have
 // placed the order, so it is unknown and never put back, whatever the HTTP status.
 #[test]
@@ -2491,6 +2434,39 @@ fn v3_limit_amend_modifies_in_place_and_never_cancels() {
     let order = h.engine.store().order("123").unwrap();
     assert_eq!(order.status, OrderStatus::Open);
     assert_eq!(order.price, 105.0);
+}
+
+/// Aster retired the V1 order routes (TEAL-245): only V3's native modify keeps a
+/// refused move resting, so a V1 limit amend sends nothing, never a cancel.
+#[test]
+fn v1_limit_amend_is_refused_before_any_write() {
+    let mut h = H::settled(
+        Options {
+            key: Some("documented-key".into()),
+            secret: Some("synthetic-secret".into()),
+            ..Default::default()
+        },
+        RESTING_LIMIT,
+    );
+    assert!(h.engine.store().order("123").is_some());
+    amend_resting(&mut h, Some(105.0), None);
+    assert!(
+        h.requests
+            .iter()
+            .all(|r| r.method == safe_cex_engine::Method::Get),
+        "{:?}",
+        h.requests
+    );
+    let error = h.failures.last().unwrap();
+    assert!(
+        error.message.contains("order was not changed") && error.message.contains("V3"),
+        "{error:?}"
+    );
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert_eq!(
+        h.engine.store().order("123").unwrap().status,
+        OrderStatus::Open
+    );
 }
 
 #[test]

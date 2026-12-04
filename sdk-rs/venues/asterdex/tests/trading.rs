@@ -447,26 +447,28 @@ fn amend_uses_cancel_then_post_preserving_trigger_basis_and_tif() {
 #[test]
 fn invalid_amend_does_not_cancel_live_order_and_failed_cancel_never_replaces() {
     let mut h = Harness::new();
-    h.engine
-        .store_mut()
-        .set_orders(vec![order("10", OrderType::Limit)]);
+    h.native_stop();
     h.command(Command::AmendOrder {
         command: 1,
-        id: "10".into(),
+        id: "283194212".into(),
         price: Some(-1.0),
         amount: None,
     });
-    assert!(h.requests.is_empty());
+    assert!(!h.requests.iter().any(|r| r.url.contains("/order?")));
     assert!(h.result(1).is_err());
     h.command(Command::AmendOrder {
         command: 2,
-        id: "10".into(),
+        id: "283194212".into(),
         price: Some(9200.0),
         amount: None,
     });
     let cancel = h.take(Method::Delete);
     h.reply(cancel, r#"{"code":-2015,"msg":"Invalid API-key"}"#);
-    assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+    assert!(
+        !h.requests
+            .iter()
+            .any(|r| r.method == Method::Post && r.url.contains("/order?"))
+    );
     assert!(h.result(2).is_err());
 }
 #[test]
@@ -707,23 +709,25 @@ fn amend_never_replaces_an_order_that_fills_during_cancel() {
         OrderStatus::Canceled,
     ] {
         let mut h = Harness::new();
-        h.engine
-            .store_mut()
-            .set_orders(vec![order("10", OrderType::Limit)]);
+        h.native_stop();
         h.command(Command::AmendOrder {
             command: 1,
-            id: "10".into(),
+            id: "283194212".into(),
             price: Some(9200.0),
             amount: None,
         });
         let cancel = h.take(Method::Delete);
-        h.engine.store_mut().update_order("10", |order| {
+        h.engine.store_mut().update_order("283194212", |order| {
             order.status = status;
             order.filled = 0.5;
             order.remaining = 0.5;
         });
-        h.reply(cancel, r#"{"orderId":10,"status":"CANCELED"}"#);
-        assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+        h.reply(cancel, r#"{"orderId":283194212,"status":"CANCELED"}"#);
+        assert!(
+            !h.requests
+                .iter()
+                .any(|r| r.method == Method::Post && r.url.contains("/order?"))
+        );
         assert!(h.result(1).is_err());
     }
     let mut h = Harness::new();
@@ -743,21 +747,23 @@ fn amend_never_replaces_an_order_that_fills_during_cancel() {
 #[test]
 fn cancel_rejected_with_other_2011_message_cannot_trigger_amend_replacement() {
     let mut h = Harness::new();
-    h.engine
-        .store_mut()
-        .set_orders(vec![order("10", OrderType::Limit)]);
+    h.native_stop();
     h.command(Command::AmendOrder {
         command: 1,
-        id: "10".into(),
+        id: "283194212".into(),
         price: Some(9200.0),
         amount: None,
     });
     let cancel = h.take(Method::Delete);
     h.reply(cancel, r#"{"code":-2011,"msg":"CANCEL_REJECTED"}"#);
-    assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+    assert!(
+        !h.requests
+            .iter()
+            .any(|r| r.method == Method::Post && r.url.contains("/order?"))
+    );
     assert!(h.result(1).is_err());
     assert_eq!(
-        h.engine.store().order("10").unwrap().status,
+        h.engine.store().order("283194212").unwrap().status,
         OrderStatus::Open
     );
 }
@@ -766,23 +772,25 @@ fn cancel_rejected_with_other_2011_message_cannot_trigger_amend_replacement() {
 fn native_cancel_ack_cumulative_fill_prevents_replacement_before_ws_delivery() {
     for status in ["CANCELED", "FILLED"] {
         let mut h = Harness::new();
-        h.engine
-            .store_mut()
-            .set_orders(vec![order("10", OrderType::Limit)]);
+        h.native_stop();
         h.command(Command::AmendOrder {
             command: 1,
-            id: "10".into(),
+            id: "283194212".into(),
             price: Some(9200.0),
             amount: None,
         });
         let cancel = h.take(Method::Delete);
         h.reply(
             cancel,
-            &format!(r#"{{"orderId":10,"status":"{status}","executedQty":"0.5"}}"#),
+            &format!(r#"{{"orderId":283194212,"status":"{status}","executedQty":"0.5"}}"#),
         );
-        assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+        assert!(
+            !h.requests
+                .iter()
+                .any(|r| r.method == Method::Post && r.url.contains("/order?"))
+        );
         assert!(h.result(1).is_err());
-        assert_eq!(h.engine.store().order("10").unwrap().filled, 0.5);
+        assert_eq!(h.engine.store().order("283194212").unwrap().filled, 0.5);
     }
 }
 
@@ -958,12 +966,10 @@ fn symbol_cancel_retires_ack_provenance_when_store_has_seen_the_order() {
 #[test]
 fn unknown_order_is_ambiguous_for_amend_and_never_authorizes_replacement() {
     let mut h = Harness::new();
-    h.engine
-        .store_mut()
-        .set_orders(vec![order("10", OrderType::Limit)]);
+    h.native_stop();
     h.command(Command::AmendOrder {
         command: 1,
-        id: "10".into(),
+        id: "283194212".into(),
         price: Some(9200.0),
         amount: None,
     });
@@ -971,10 +977,14 @@ fn unknown_order_is_ambiguous_for_amend_and_never_authorizes_replacement() {
     // Venue may already have filled the order while the private fill is delayed.
     h.reply(cancel, r#"{"code":-2011,"msg":"Unknown order sent."}"#);
     assert!(h.result(1).is_err());
-    assert!(!h.requests.iter().any(|r| r.method == Method::Post));
+    assert!(
+        !h.requests
+            .iter()
+            .any(|r| r.method == Method::Post && r.url.contains("/order?"))
+    );
     // Do not manufacture a cancellation from the ambiguous rejection.
     assert_eq!(
-        h.engine.store().order("10").unwrap().status,
+        h.engine.store().order("283194212").unwrap().status,
         OrderStatus::Open
     );
 }
@@ -1189,45 +1199,6 @@ fn capability_profile_v3_keeps_stp_advertised() {
     assert!(h.engine.capabilities().stp_controls);
 }
 
-// deaws2's live bodies follow.
-#[test]
-fn a_price_amend_of_a_partly_filled_order_sends_what_is_left() {
-    let mut h = Harness::new();
-    let mut partial = order("367384866", OrderType::Limit);
-    partial.amount = 1.0;
-    partial.filled = 0.4;
-    partial.remaining = 0.6;
-    h.engine.store_mut().set_orders(vec![partial]);
-    h.command(Command::AmendOrder {
-        command: 1,
-        id: "367384866".into(),
-        price: Some(9200.0),
-        amount: None,
-    });
-    let cancel = h.take(Method::Delete);
-    h.reply(cancel, r#"{"orderId":367384866,"status":"CANCELED"}"#);
-    let place = h.take(Method::Post);
-    assert!(place.url.contains("quantity=0.6"), "{}", place.url);
-}
-
-#[test]
-fn an_amend_size_at_or_below_the_filled_amount_is_refused_before_any_write() {
-    let mut h = Harness::new();
-    let mut partial = order("367384866", OrderType::Limit);
-    partial.amount = 590.0;
-    partial.filled = 268.0;
-    partial.remaining = 322.0;
-    h.engine.store_mut().set_orders(vec![partial]);
-    h.command(Command::AmendOrder {
-        command: 1,
-        id: "367384866".into(),
-        price: None,
-        amount: Some(268.0),
-    });
-    assert!(h.result(1).is_err());
-    assert!(!h.requests.iter().any(|r| r.method != Method::Get));
-}
-
 #[test]
 fn a_refused_stop_replacement_restores_or_says_the_stop_is_gone() {
     let mut h = Harness::new();
@@ -1273,76 +1244,6 @@ fn live_1000_refusals_are_not_an_uncertain_placement() {
             "{message} left a fence"
         );
     }
-}
-
-#[test]
-fn an_amend_below_the_value_minimum_is_refused_before_the_cancel() {
-    let mut h = Harness::new();
-    h.engine.start(1700000000000.0);
-    h.collect();
-    let index = h
-        .requests
-        .iter()
-        .position(|r| r.url.ends_with("/exchangeInfo"))
-        .unwrap();
-    let info = h.requests.remove(index);
-    h.reply(info, r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","pricePrecision":2,"quantityPrecision":3,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.10"},{"filterType":"LOT_SIZE","stepSize":"0.001","minQty":"0.001","maxQty":"2"},{"filterType":"MIN_NOTIONAL","notional":"5"}]}]}"#);
-    let index = h
-        .requests
-        .iter()
-        .position(|r| r.url.contains("/positionSide/dual"))
-        .unwrap();
-    let mode = h.requests.remove(index);
-    h.reply(mode, r#"{"dualSidePosition":false}"#);
-    let mut resting = order("283194212", OrderType::Limit);
-    resting.reduce_only = false;
-    h.engine.store_mut().set_orders(vec![resting]);
-    h.command(Command::AmendOrder {
-        command: 1,
-        id: "283194212".into(),
-        price: Some(0.1),
-        amount: None,
-    });
-    assert!(!h.requests.iter().any(|r| r.method == Method::Delete));
-    assert!(
-        format!("{:?}", h.done).contains("the order is unchanged"),
-        "{:?}",
-        h.done
-    );
-}
-
-#[test]
-fn a_refused_limit_replacement_says_the_order_is_gone() {
-    let mut h = Harness::new();
-    h.engine
-        .store_mut()
-        .set_orders(vec![order("283194212", OrderType::Limit)]);
-    h.command(Command::AmendOrder {
-        command: 1,
-        id: "283194212".into(),
-        price: Some(9200.04),
-        amount: None,
-    });
-    let cancel = h.take(Method::Delete);
-    h.reply(cancel, r#"{"orderId":283194212,"status":"CANCELED"}"#);
-    let place = h.take(Method::Post);
-    h.reply(
-        place,
-        r#"{"code":-2022,"msg":"ReduceOnly Order is rejected."}"#,
-    );
-    let message = h.result(1).as_ref().unwrap_err();
-    assert!(
-        message.contains("order was cancelled and its replacement was declined"),
-        "{message}"
-    );
-    // Sentry TEALSTREET-NEXT-ENF: the gone text was prefixed twice.
-    assert_eq!(
-        h.failures[0].1.message,
-        format!(
-            "Your BTCUSDT order was cancelled and its replacement was declined: {}",
-            safe_cex_engine::error::REDUCE_ONLY_REFUSED
-        )
-    );
 }
 
 /// The engine's one reduce-only refusal, keeping Aster's code and words.
@@ -1549,51 +1450,54 @@ fn the_amount_step_is_the_lot_step_not_quantity_precision() {
     assert_eq!(market.precision.amount, 1.0);
     assert_eq!(market.limits.amount.min, 1.0);
 }
-
-/// An amend whose size is off the lot step is rounded onto it before the cancel
-/// (or V3 modify); one that rounds to nothing is refused before anything is sent.
+/// An amend whose size is off the lot step is rounded onto it before the V3 modify;
+/// one that rounds to nothing is refused before anything is sent.
 #[test]
-fn an_off_step_amend_is_rounded_or_refused_before_the_cancel() {
-    for v3 in [false, true] {
-        let mut h = if v3 {
-            Harness::options(v3_options())
-        } else {
-            Harness::new()
-        };
-        h.load(CFX_INFO);
-        h.engine.store_mut().set_orders(vec![cfx_order()]);
+fn an_off_step_amend_is_rounded_or_refused_before_the_modify() {
+    let mut h = Harness::options(v3_options());
+    h.load(CFX_INFO);
+    h.engine.store_mut().set_orders(vec![cfx_order()]);
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: "5104447791".into(),
+        price: None,
+        amount: Some(0.4),
+    });
+    assert!(!h.requests.iter().any(|r| r.url.contains("/order?")));
+    assert!(h.result(1).is_err());
+    h.command(Command::AmendOrder {
+        command: 2,
+        id: "5104447791".into(),
+        price: None,
+        amount: Some(150.4),
+    });
+    // A V3 limit amend is one native modify; it never cancels.
+    let modify = h.take(Method::Put);
+    assert!(modify.url.contains("&quantity=150&"), "{}", modify.url);
+    assert!(!h.requests.iter().any(|r| r.method == Method::Delete));
+}
+
+/// Only limits (V3 modify) and market stops (cancel-replace) are edited; anything else
+/// is refused before a write rather than cancelled into a replacement.
+#[test]
+fn an_amend_of_another_order_kind_is_refused_before_any_write() {
+    for kind in [OrderType::Market, OrderType::TrailingStopLoss] {
+        let mut h = Harness::options(v3_options());
+        h.engine.store_mut().set_orders(vec![order("10", kind)]);
         h.command(Command::AmendOrder {
             command: 1,
-            id: "5104447791".into(),
-            price: None,
-            amount: Some(0.4),
+            id: "10".into(),
+            price: Some(9200.0),
+            amount: None,
         });
         assert!(
-            !h.requests.iter().any(|r| r.method == Method::Delete),
-            "{v3}: {:?}",
-            h.requests
+            !h.requests.iter().any(|r| r.url.contains("/order?")),
+            "{kind:?}"
         );
-        assert!(h.result(1).is_err());
-        h.command(Command::AmendOrder {
-            command: 2,
-            id: "5104447791".into(),
-            price: None,
-            amount: Some(150.4),
-        });
-        if v3 {
-            // A V3 limit amend is one native modify; it never cancels.
-            let modify = h.take(Method::Put);
-            assert!(modify.url.contains("&quantity=150&"), "{}", modify.url);
-            assert!(!h.requests.iter().any(|r| r.method == Method::Delete));
-            continue;
-        }
-        let cancel = h.take(Method::Delete);
-        h.reply(cancel, r#"{"orderId":5104447791,"status":"CANCELED"}"#);
-        let place = h.take(Method::Post);
+        let message = h.result(1).as_ref().unwrap_err();
         assert!(
-            place.url.contains("quantity=150&reduceOnly=true&"),
-            "{v3}: {}",
-            place.url
+            message.contains("order was not changed"),
+            "{kind:?}: {message}"
         );
     }
 }

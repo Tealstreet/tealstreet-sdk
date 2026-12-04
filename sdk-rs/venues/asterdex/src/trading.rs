@@ -1,6 +1,6 @@
 //! Aster order entry uses sequential individual requests. Conditional orders
-//! share the ordinary order endpoint. V3 limit amendments modify in place; every
-//! other amendment cancels before replacing.
+//! share the ordinary order endpoint. Limit amendments modify in place (V3 only);
+//! market-stop amendments cancel before replacing.
 use crate::account::{V1_ROUTE_RETIRED, venue_error};
 use crate::sign::{Query, Version};
 use crate::{AsterDex, Options, Pending};
@@ -367,8 +367,6 @@ struct Job {
     result: Option<String>,
     /// A refused replacement here leaves the position without its stop.
     replacing_stop: Option<(String, OrderSide, OrderType)>,
-    /// A refused replacement here leaves nothing resting of this symbol's order.
-    replacing_order: Option<String>,
     /// Linked unfilled entries whose legs follow their cancellation (TEAL-181).
     cascade: Option<cascade::Cascade>,
     /// Cancelled entries whose link only the cancel reply revealed, with their note.
@@ -395,15 +393,9 @@ impl Job {
     }
     /// What a failed replacement cost, once its cancel has landed.
     fn gone_text(&self, unknown: bool) -> Option<String> {
-        if let Some((symbol, side, kind)) = &self.replacing_stop {
-            return Some(safe_cex_engine::error::stop_gone_text(
-                symbol, *side, *kind, unknown,
-            ));
-        }
-        self.replacing_order
-            .as_deref()
-            .filter(|_| self.ids.is_empty())
-            .map(|symbol| safe_cex_engine::error::order_gone_text(symbol, unknown))
+        self.replacing_stop.as_ref().map(|(symbol, side, kind)| {
+            safe_cex_engine::error::stop_gone_text(symbol, *side, *kind, unknown)
+        })
     }
 }
 // Above the venue open-order limit; never evict cancellation routing for a live ACK.
@@ -1236,7 +1228,6 @@ impl AsterDex {
         let plan = request.plan.clone();
         let call = &request.call;
         let was_place = matches!(call, Call::Place { .. });
-        let was_cancel = matches!(call, Call::Cancel { .. });
         let was_sweep = matches!(call, Call::CancelSymbol(_));
         let modifying = match call {
             Call::Modify { symbol, .. } => Some(symbol.clone()),
@@ -1746,10 +1737,6 @@ impl AsterDex {
             }
             let mut element_error = None;
             match &outcome {
-                Ok(()) if was_cancel && job.replacing_order.is_some() => {
-                    // TS cancels first, then runs its continuing placement batch.
-                    job.continue_on_error = true;
-                }
                 Ok(()) => job.successes += 1,
                 Err((code, message)) => {
                     cx.command_error(command, message.clone());
@@ -1985,10 +1972,23 @@ impl AsterDex {
         if order.status != OrderStatus::Open {
             return Err(format!("Aster order {id} is no longer open"));
         }
-        if self.version == Version::V3 && order.kind == OrderType::Limit {
-            return self.plan_modify(cx, order, price, amount);
+        match (order.kind, self.version) {
+            (OrderType::Limit, Version::V3) => return self.plan_modify(cx, order, price, amount),
+            // Only V3's native modify keeps a refused move resting; V1 order routes are gone.
+            (OrderType::Limit, Version::V1) => {
+                return Err(format!(
+                    "Your {} order was not changed: {V1_ROUTE_RETIRED}",
+                    order.symbol
+                ));
+            }
+            (OrderType::StopLoss | OrderType::TakeProfit, _) => {}
+            _ => {
+                return Err(format!(
+                    "Your {} order was not changed: AsterDEX edits only limit orders and market stops",
+                    order.symbol
+                ));
+            }
         }
-        let conditional = matches!(order.kind, OrderType::StopLoss | OrderType::TakeProfit);
         // Hedge rows report reduceOnly=false, so re-deriving the leg could open the opposite side.
         let position_side = if cx.store.hedged() {
             Some(
@@ -2009,24 +2009,12 @@ impl AsterDex {
             Some(total) => total - order.filled,
             None => order.remaining,
         };
-        // A replacement below the value minimum would be refused after the old order is gone.
-        let value = size * price.unwrap_or(order.price);
-        let minimum = self
-            .market_rules
-            .get(&order.symbol)
-            .map_or(0.0, |r| r.min_notional);
-        if !conditional && !order.reduce_only && value > 0.0 && value < minimum {
-            return Err(format!(
-                "Aster replacement worth {value} is below the {minimum} minimum; the order is unchanged"
-            ));
-        }
         let replacement = PlaceOrderOpts {
             symbol: order.symbol.clone(),
             kind: order.kind,
             side: order.side,
             amount: size,
-            price: (!conditional).then_some(price.unwrap_or(order.price)),
-            trigger_price: conditional.then_some(price.unwrap_or(order.price)),
+            trigger_price: Some(price.unwrap_or(order.price)),
             reduce_only: Some(order.reduce_only),
             time_in_force: order.time_in_force,
             trigger_type: order.trigger_type,
@@ -2038,75 +2026,72 @@ impl AsterDex {
             return Err(error.message);
         }
         let mut job = self.plan_cancel(std::slice::from_ref(order), false);
-        if conditional {
-            let native = self.trading.protections.get(id)
-                .filter(|native| native.order == *order)
-                .ok_or_else(|| format!("Your {} stop was not changed: its exact native parameters must be refreshed before cancellation", order.symbol))?;
-            // STOP and TAKE_PROFIT rest a limit: the replacement places only market stops, and
-            // moving the trigger alone would leave a stale limit, so they are not edited at all.
-            if matches!(native.query.value("type"), Some("STOP" | "TAKE_PROFIT")) {
-                return Err(format!(
-                    "Your {} stop-limit was not changed: AsterDEX limit stops cannot be edited without losing their limit price; cancel it and place a new one",
-                    order.symbol
-                ));
-            }
-            if order.filled != 0.0 {
-                return Err(format!(
-                    "Your {} stop was not changed: it already has fills",
-                    order.symbol
-                ));
-            }
-            let step = place
-                .steps
-                .front()
-                .ok_or("Aster replacement has no native order")?;
-            let trigger = step
-                .query
-                .value("stopPrice")
-                .and_then(|p| p.parse::<f64>().ok())
-                .ok_or("Aster replacement has no trigger")?;
-            let guard = StopGuard {
-                order: order.clone(),
-                price: trigger,
-                reference: native.reference,
-            };
-            guard.validate(cx.store, cx.now).map_err(|e| e.message)?;
-            // The replacement keeps the original's price protection, as its put-back does,
-            // and a bracket leg's link: Aster reuses a client ID once its order is gone.
-            if let Some(step) = place.steps.front_mut() {
-                let mut query = std::mem::replace(&mut step.query, Query::new()).str(
-                    "priceProtect",
-                    if native.price_protect {
-                        "TRUE"
-                    } else {
-                        "FALSE"
-                    },
-                );
-                if let Some(client) = order
-                    .client_order_id
-                    .as_deref()
-                    .filter(|client| cascade::is_leg_link(Some(client)))
-                {
-                    query = query.str("newClientOrderId", client);
-                }
-                step.query = query;
-            }
-            job.guard = Some(guard);
-            job.restore = Some(Planned {
-                method: Method::Post,
-                endpoint: "order",
-                query: native.query.clone(),
-                call: Call::Place {
-                    symbol: order.symbol.clone(),
-                    position_side,
-                    entry_link: None,
-                },
-                role: None,
-            });
+        let native = self.trading.protections.get(id)
+            .filter(|native| native.order == *order)
+            .ok_or_else(|| format!("Your {} stop was not changed: its exact native parameters must be refreshed before cancellation", order.symbol))?;
+        // STOP and TAKE_PROFIT rest a limit: the replacement places only market stops, and
+        // moving the trigger alone would leave a stale limit, so they are not edited at all.
+        if matches!(native.query.value("type"), Some("STOP" | "TAKE_PROFIT")) {
+            return Err(format!(
+                "Your {} stop-limit was not changed: AsterDEX limit stops cannot be edited without losing their limit price; cancel it and place a new one",
+                order.symbol
+            ));
         }
+        if order.filled != 0.0 {
+            return Err(format!(
+                "Your {} stop was not changed: it already has fills",
+                order.symbol
+            ));
+        }
+        let step = place
+            .steps
+            .front()
+            .ok_or("Aster replacement has no native order")?;
+        let trigger = step
+            .query
+            .value("stopPrice")
+            .and_then(|p| p.parse::<f64>().ok())
+            .ok_or("Aster replacement has no trigger")?;
+        let guard = StopGuard {
+            order: order.clone(),
+            price: trigger,
+            reference: native.reference,
+        };
+        guard.validate(cx.store, cx.now).map_err(|e| e.message)?;
+        // The replacement keeps the original's price protection, as its put-back does,
+        // and a bracket leg's link: Aster reuses a client ID once its order is gone.
+        if let Some(step) = place.steps.front_mut() {
+            let mut query = std::mem::replace(&mut step.query, Query::new()).str(
+                "priceProtect",
+                if native.price_protect {
+                    "TRUE"
+                } else {
+                    "FALSE"
+                },
+            );
+            if let Some(client) = order
+                .client_order_id
+                .as_deref()
+                .filter(|client| cascade::is_leg_link(Some(client)))
+            {
+                query = query.str("newClientOrderId", client);
+            }
+            step.query = query;
+        }
+        job.guard = Some(guard);
+        job.restore = Some(Planned {
+            method: Method::Post,
+            endpoint: "order",
+            query: native.query.clone(),
+            call: Call::Place {
+                symbol: order.symbol.clone(),
+                position_side,
+                entry_link: None,
+            },
+            role: None,
+        });
         job.steps.extend(place.steps);
-        job.replacing_stop = conditional.then(|| (order.symbol.clone(), order.side, order.kind));
-        job.replacing_order = (!conditional).then(|| order.symbol.clone());
+        job.replacing_stop = Some((order.symbol.clone(), order.side, order.kind));
         Ok(job)
     }
     /// One native modify: Aster keeps the original when it refuses the new price or
