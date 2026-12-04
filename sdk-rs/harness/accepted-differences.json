@@ -11411,7 +11411,7 @@
     {
       "venue": "asterdex",
       "tape": "sdk-rs/harness/tapes/asterdex-private.jsonl",
-      "tapeSha256": "9941df213c594643872536d4633d7ed57a1d0b221df103420205a38f384731f3",
+      "tapeSha256": "95e896f61f9b3241aafbad544706d97ec8e2cd34e35f3c70acb3dc0474381d8c",
       "diagnostics": [
         {
           "failures": [

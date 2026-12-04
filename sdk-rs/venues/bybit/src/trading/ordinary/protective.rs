@@ -26,7 +26,9 @@ impl BybitLinear {
             .iter()
             .flat_map(|step| &step.requests)
             .find_map(|planned| match &planned.call {
-                Call::CancelPartialStop { guard, .. } => Some(guard.as_ref()),
+                Call::CancelPartialStop { guard, .. } | Call::NativePartialStop { guard } => {
+                    Some(guard.as_ref())
+                }
                 _ => None,
             });
         if entry.protection.is_none() {

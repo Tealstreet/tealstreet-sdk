@@ -73,8 +73,10 @@ will remain", so a refusal reports `Your <symbol> order was not changed: <venue
 text>` and the order stays resting; a cancel-replace there lost the order to the
 mark-price band (Sentry TEALSTREET-NEXT-ENF). A modify answer whose status is
 CANCELED/EXPIRED/REJECTED reports that the order ended instead of moving; an
-unreadable answer or a 408/5xx stays Unknown and is never resent. Every other
-amend (V1, and V3 stops) uses cancel, order proof and replacement placement.
+unreadable answer or a 408/5xx stays Unknown and is never resent. A V1 limit
+amend is refused `notSent` before any write: Aster retired the V1 order routes,
+and only V3's modify keeps a refused move resting (TEAL-245). Market stops use
+cancel, order proof and replacement placement; other kinds are refused unsent.
 V1 requests sign a
 fixed 20,000 ms receive window. Every authenticated V3 request signs the exact
 query as a network-specific EIP-712 `Message.msg`, with a microsecond nonce and
