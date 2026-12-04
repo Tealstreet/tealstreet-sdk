@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "reserveBytes": 10240,
-  "combined": 18892800,
+  "combined": 18954240,
   "families": {
     "apexomni": 2343936,
     "asterdex": 2506752,
@@ -15,7 +15,7 @@
     "bybit": 2874368,
     "coinbase": 2574336,
     "cryptocom": 2049024,
-    "grvt": 2291712,
+    "grvt": 2352128,
     "hyperliquid": 2588672,
     "kraken": 2525184,
     "kucoin": 2123776,
