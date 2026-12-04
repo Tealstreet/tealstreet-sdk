@@ -8,6 +8,9 @@ use safe_cex_engine::model::{
     Balance, CoinBalance, InstrumentClassification, Loaded, Market, Order, Position, Ticker,
 };
 
+use safe_cex_engine::model::OrderType;
+use safe_cex_engine::order_minimum::{OrderMinimum, OrderMinimums};
+
 use crate::{AlgoStore, Change};
 
 /// One read of the engine store, taken between engine turns.
@@ -20,10 +23,18 @@ pub struct Snapshot {
     pub loaded: Loaded,
     pub classifications: Option<Vec<InstrumentClassification>>,
     pub coins: Option<Vec<CoinBalance>>,
+    /// The venue's minimum per market, as the engine refuses commands below it.
+    pub order_minimums: Vec<OrderMinimums>,
 }
 
-pub fn project(store: &safe_cex_engine::Store) -> Snapshot {
+/// `minimum` is the venue's `order_minimum`, which can read venue state the
+/// Store does not hold, so the host passes it from the engine.
+pub fn project(
+    store: &safe_cex_engine::Store,
+    minimum: &dyn Fn(&Market, OrderType) -> OrderMinimum,
+) -> Snapshot {
     Snapshot {
+        order_minimums: OrderMinimums::of_store(store, minimum),
         orders: store.orders().to_vec(),
         positions: store.public_positions(),
         tickers: store.tickers().to_vec(),
@@ -79,6 +90,11 @@ pub fn apply(
         .map(|market| (market.symbol.clone(), market))
         .collect();
     store.coins = snapshot.coins;
+    store.order_minimums = snapshot
+        .order_minimums
+        .into_iter()
+        .map(|minimums| (minimums.symbol.clone(), minimums))
+        .collect();
     store.loaded = Some(snapshot.loaded);
     if snapshot.loaded.balance {
         store.balance = Some(snapshot.balance);
@@ -101,7 +117,7 @@ mod tests {
     use super::*;
     use safe_cex_engine::model::{Limits, MinMax, Precision};
 
-    fn market(symbol: &str) -> Market {
+    pub(super) fn market(symbol: &str) -> Market {
         Market {
             id: symbol.into(),
             symbol: symbol.into(),
@@ -147,6 +163,7 @@ mod tests {
                 positions: true,
             },
             coins: None,
+            order_minimums: Vec::new(),
             classifications: classified.then(|| {
                 vec![InstrumentClassification {
                     market: 1,
@@ -255,12 +272,33 @@ mod review_b {
             last_update: None,
         }]);
         let mut store = AlgoStore::default();
-        apply(&mut store, project(&engine), Vec::new(), false);
-        let change = apply(&mut store, project(&engine), Vec::new(), false);
+        let raw = |market: &Market, _| OrderMinimum::of_market(market);
+        apply(&mut store, project(&engine, &raw), Vec::new(), false);
+        let change = apply(&mut store, project(&engine, &raw), Vec::new(), false);
         assert!(
             !change.positions,
             "an unchanged read woke every algo subscriber"
         );
         assert_eq!(store.update_ids.positions, 1);
+    }
+
+    #[test]
+    fn the_venues_minimum_for_each_kind_reaches_the_algo_store() {
+        let mut engine = safe_cex_engine::Store::default();
+        engine.set_markets(vec![super::tests::market("BTCUSDT")]);
+        let venue = |market: &Market, kind| OrderMinimum {
+            amount: if kind == OrderType::Market {
+                0.01
+            } else {
+                0.002
+            },
+            ..OrderMinimum::of_market(market)
+        };
+        let mut store = AlgoStore::default();
+        apply(&mut store, project(&engine, &venue), Vec::new(), false);
+        let minimums = &store.order_minimums["BTCUSDT"];
+        assert_eq!(minimums.of_kind(OrderType::Market).amount, 0.01);
+        assert_eq!(minimums.of_kind(OrderType::Limit).amount, 0.002);
+        assert_eq!(minimums.of_kind(OrderType::StopLoss).amount, 0.002);
     }
 }
