@@ -3476,7 +3476,7 @@ Cause: #3870's Unknown-outcome telemetry in `sdk-rs/engine` and the okx, kucoin,
 Unknown telemetry for okx, kucoin, blofin, weex and bitunix, after the master merge of 36d445df. At #3870 head `265383af`, Rust SDK run 47339676264 measures the modules below over
 their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
 The raise is the commit that adds this entry.
-Growth against master `36d445df`: master run 47338901885 doesn't print its combined size, because it kept the full 10 KiB reserve under cap 18769920 (so master ≤ 18759680 B). Combined growth is therefore ≥ 13241 B.
+Growth against master `36d445df` (this PR's base; master run 47338901885, job 145062083287 measures combined 18759203 B): combined +13718 B.
 Cause: #3870's Unknown-outcome telemetry in `sdk-rs/engine` and five venue crates, in the combined package.
 
 | module | measured B | cap before | cap after |
