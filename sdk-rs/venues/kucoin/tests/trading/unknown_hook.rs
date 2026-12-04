@@ -374,3 +374,28 @@ fn exhausted_cancel_poll_reports_one_unknown_event() {
     assert_projection(events(&h)[0], last.unwrap().id, Some(200));
     assert!(writes(&h).is_empty());
 }
+
+/// Codex #3870: a native Unknown leg followed by a signer-refused 400005 resend
+/// is one Unknown command, so it reports one event, not one per source.
+#[test]
+fn native_unknown_then_refused_resend_reports_one_event() {
+    let mut h = Harness::new();
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: vec!["1".into(), "2".into()],
+    });
+    let first = h.take("/api/v1/orders/1");
+    h.response(&first, 200, BUSINESS_RATE_LIMITED);
+    h.pace();
+    let second = h.take("/api/v1/orders/2");
+    refuse_writes(&mut h);
+    h.response(
+        &second,
+        200,
+        r#"{"code":"400005","msg":"Invalid KC-API-SIGN"}"#,
+    );
+    h.pace();
+    assert_eq!(failure(&h).outcome, Some(Outcome::Unknown));
+    assert_eq!(events(&h).len(), 1, "{:?}", events(&h));
+    assert!(writes(&h).is_empty());
+}

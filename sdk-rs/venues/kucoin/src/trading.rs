@@ -8,7 +8,7 @@ use crate::{Kucoin, Pending, api_symbol, encode};
 use safe_cex_engine::json::ArrayAt;
 use safe_cex_engine::model::*;
 use safe_cex_engine::{
-    Command, CommandId, Cx, ErrorKind, Level, Method, Outcome, RequestId, TimerId, VenueError, num,
+    Command, CommandId, Cx, ErrorKind, Method, Outcome, RequestId, TimerId, VenueError, num,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -171,7 +171,8 @@ struct Job {
     /// A write took effect, so a later failure cannot mean nothing happened.
     effective: bool,
     request_id: Option<safe_cex_engine::RequestId>,
-    unknown_source: Option<crate::unknown_outcome::NativeSource>,
+    /// The first Unknown source; `drive_trading` reports it once at the terminal.
+    unknown_source: Option<crate::unknown_outcome::JobSource>,
     /// The latest signed write this job issued.
     sent: Option<RequestId>,
 }
@@ -1178,7 +1179,7 @@ impl Kucoin {
         request: Request,
         error: VenueError,
     ) {
-        let error = self.unsent_resend(cx, &request, error);
+        let error = self.unsent_resend(&request, error);
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
@@ -1204,7 +1205,7 @@ impl Kucoin {
             && self.account_order_filled(id) > *filled
         {
             let error = "KuCoin newer fills invalidated cancellation proof";
-            let error = self.unsent_resend(cx, &request, not_sent(error));
+            let error = self.unsent_resend(&request, not_sent(error));
             cx.command_error(request.command, &error.message);
             let job = self.trading.jobs.get_mut(&request.command).unwrap();
             job.error = Some(error);
@@ -1236,34 +1237,22 @@ impl Kucoin {
             job.sent = Some(sent);
         }
     }
-    /// KuCoin's docs never say 400005 precedes order acceptance, so a resend
-    /// that never leaves keeps the released write's outcome Unknown, as the
-    /// engine journal rules for a refused resend after a released write.
-    fn unsent_resend(
-        &self,
-        cx: &mut Cx<'_, Pending>,
-        request: &Request,
-        mut error: VenueError,
-    ) -> VenueError {
+    /// KuCoin's docs never say 400005 precedes order acceptance, so a resend that
+    /// never leaves keeps the released write Unknown, as the engine journal rules.
+    /// The job's terminal reports it unless an earlier Unknown owns that report.
+    fn unsent_resend(&mut self, request: &Request, mut error: VenueError) -> VenueError {
         let Some((released, status)) = request.resends else {
             return error;
         };
         error.message = safe_cex_engine::error::with_detail(UNCONFIRMED_WRITE, &error.message);
         error.outcome = Some(Outcome::Unknown);
-        let mut fields = vec![
-            ("command", request.command.into()),
-            ("outcome", "unknown".into()),
-        ];
-        if let Some(released) = released {
-            fields.push(("request", released.0.to_string().into()));
+        if let Some(job) = self.trading.jobs.get_mut(&request.command) {
+            job.unknown_source
+                .get_or_insert(crate::unknown_outcome::JobSource::UnsentResend {
+                    released,
+                    status,
+                });
         }
-        fields.push(("status", status.into()));
-        cx.event(
-            Level::Warn,
-            "order.outcome_unknown",
-            UNCONFIRMED_WRITE,
-            fields,
-        );
         error
     }
     pub(crate) fn trading_item(
@@ -1614,12 +1603,14 @@ impl Kucoin {
             }
             cx.command_error(request.command, &error.message);
             if error.outcome == Some(Outcome::Unknown) && job.unknown_source.is_none() {
-                job.unknown_source =
-                    job.request_id
-                        .map(|request| crate::unknown_outcome::NativeSource {
+                job.unknown_source = job.request_id.map(|request| {
+                    crate::unknown_outcome::JobSource::Native(
+                        crate::unknown_outcome::NativeSource {
                             request_id: request,
                             status: (100..=599).contains(&status).then_some(status),
-                        });
+                        },
+                    )
+                });
             }
             job.record(error);
             if !job.keep_going {

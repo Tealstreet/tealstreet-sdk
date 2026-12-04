@@ -62,3 +62,63 @@ pub(crate) fn project(facts: &EngineUnknownOutcome<'_>) -> LogEvent {
         fields,
     }
 }
+
+/// One job's Unknown report. The venue reports at its single terminal
+/// (`Job::failure`) unless the engine owns the seal of a call lost after release.
+#[derive(Default)]
+pub(crate) struct Report {
+    /// The job's latest issued call.
+    pub(crate) issued: Option<safe_cex_engine::RequestId>,
+    /// The first answered call that left the job Unknown.
+    source: Option<(safe_cex_engine::RequestId, u16)>,
+    engine_owned: bool,
+    reported: bool,
+}
+
+impl Report {
+    pub(crate) fn answered(&mut self, status: u16) {
+        if self.source.is_none() {
+            self.source = self.issued.map(|request| (request, status));
+        }
+    }
+
+    pub(crate) fn engine_owned(&mut self) {
+        self.engine_owned = true;
+    }
+
+    pub(crate) fn emit<P>(
+        &mut self,
+        cx: &mut safe_cex_engine::Cx<'_, P>,
+        command: safe_cex_engine::CommandId,
+        error: &safe_cex_engine::VenueError,
+        accepted: &[String],
+    ) {
+        if self.reported || self.engine_owned {
+            return;
+        }
+        let Some((request, status)) = self
+            .source
+            .map(|(request, status)| (request, Some(status)))
+            .or(self.issued.map(|request| (request, None)))
+        else {
+            return;
+        };
+        self.reported = true;
+        let mut ids = accepted.to_vec();
+        ids.extend(
+            error
+                .partial
+                .iter()
+                .flat_map(|partial| partial.order_ids.iter().cloned()),
+        );
+        let evidence = error.clone().partial_ids(&ids);
+        let event = project(&EngineUnknownOutcome {
+            now: cx.now,
+            command,
+            request,
+            status,
+            error: &evidence,
+        });
+        cx.event(event.level, event.code, event.message, event.fields);
+    }
+}

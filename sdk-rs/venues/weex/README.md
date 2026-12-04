@@ -22,8 +22,9 @@ journal entries. Native IDs must contain 1–32 ASCII digits; indices must fit
 `u16`. Missing journals produce empty lists. Cancellation targets and client IDs
 are excluded. Numeric `status` is included only for HTTP statuses 100–599.
 No raw diagnostic, URL, endpoint, query, body or signed payload is projected.
-Native bulk-cancellation telemetry waits for both independent families and yields
-to engine-owned Unknown publication, so the command emits once. Placed-ID lists
+Every Plan terminal, the fill-during-cancel replacement guard included, first
+reports a retained native Unknown; bulk cancellation waits for both families and
+yields to engine-owned Unknown publication, so the command emits once. Placed-ID lists
 also stop at a whole ID before the engine's 512-byte string cap.
 
 Orders without a caller client ID send one rounded native payload even above

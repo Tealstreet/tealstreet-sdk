@@ -78,6 +78,43 @@ fn project<'a>(
     }
 }
 
+/// The first Unknown a legacy job saw; its terminal reports only this one.
+#[derive(Clone, Copy)]
+pub(crate) enum JobSource {
+    Native(NativeSource),
+    /// A released write whose 400005 resend never left: its existing event shape.
+    UnsentResend {
+        released: Option<RequestId>,
+        status: u16,
+    },
+}
+
+impl JobSource {
+    pub fn emit<'a, P>(
+        self,
+        cx: &mut Cx<'_, P>,
+        command: CommandId,
+        error: &'a VenueError,
+        placed: impl Iterator<Item = &'a str>,
+    ) {
+        let (released, status) = match self {
+            Self::Native(source) => return source.emit(cx, command, error, placed),
+            Self::UnsentResend { released, status } => (released, status),
+        };
+        let mut fields = vec![("command", command.into()), ("outcome", "unknown".into())];
+        if let Some(released) = released {
+            fields.push(("request", released.0.to_string().into()));
+        }
+        fields.push(("status", status.into()));
+        cx.event(
+            Level::Warn,
+            "order.outcome_unknown",
+            crate::wire::UNCONFIRMED_WRITE,
+            fields,
+        );
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct NativeSource {
     pub request_id: RequestId,

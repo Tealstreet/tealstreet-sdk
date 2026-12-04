@@ -50,6 +50,17 @@ struct Job {
     engine_unknown: bool,
 }
 impl Job {
+    fn retain_native_unknown(&mut self, request: &Request, status: u16) {
+        self.native_unknown.get_or_insert((
+            request
+                .released_request
+                .expect("response follows signing release"),
+            status,
+        ));
+    }
+
+    /// Every Plan terminal calls this first: a retained native Unknown reports
+    /// once unless a released engine failure owns this Plan's report.
     fn emit_native_unknown(&mut self, cx: &mut Cx<'_, Pending>, command: CommandId) {
         if self.engine_unknown {
             return;
@@ -1281,6 +1292,7 @@ impl WeexFutures {
                         && order.filled == guard.filled
                 })
             {
+                job.emit_native_unknown(cx, command);
                 let _ = cx.fail_plan(&job.plan, "WEEX order changed while canceling; replacement not submitted; reconcile before retrying");
                 self.refresh_account(cx);
                 return;
@@ -1297,6 +1309,7 @@ impl WeexFutures {
             }) {
                 Ok(slot) => slot,
                 Err(error) => {
+                    job.emit_native_unknown(cx, command);
                     let _ = cx.fail_plan(&plan, error.venue_error());
                     return;
                 }
@@ -1313,6 +1326,7 @@ impl WeexFutures {
             let context = match leg {
                 Ok(context) => context,
                 Err(error) => {
+                    job.emit_native_unknown(cx, command);
                     let _ = cx.fail_plan(&plan, error.venue_error());
                     return;
                 }
@@ -1331,6 +1345,7 @@ impl WeexFutures {
                     _ => None,
                 };
                 if let Err(error) = cx.store.metadata_write_started(command, scope) {
+                    job.emit_native_unknown(cx, command);
                     let _ = cx.fail_plan(&plan, error);
                     return;
                 }
@@ -1484,11 +1499,13 @@ impl WeexFutures {
             self.refresh_account(cx);
             return;
         }
-        let error = self
-            .trading
-            .jobs
-            .get(&request.command)
-            .map_or_else(|| error.clone(), |job| job.journal.attach(error.clone()));
+        let error = match self.trading.jobs.get_mut(&request.command) {
+            Some(job) => {
+                job.emit_native_unknown(cx, request.command);
+                job.journal.attach(error.clone())
+            }
+            None => error.clone(),
+        };
         let gone = self
             .trading
             .jobs
@@ -1528,6 +1545,10 @@ impl WeexFutures {
         };
         let elements = context::element_results(&request.call, response, &assessment);
         let mut assessed = assessment.result;
+        let native_unknown = assessed.is_err()
+            && elements
+                .iter()
+                .any(|result| matches!(result, ElementResult::Unknown { .. }));
         let owned = request.revision == self.account.order_revision();
         // A fill frame can revoke ownership before the cumulative order frame
         // changes cached quantities. Never replace from that stale amount.
@@ -1564,6 +1585,13 @@ impl WeexFutures {
             }
         }
         if replacement_lost {
+            // The guard's terminal still reports a native Unknown answer, once.
+            if let Some(job) = self.trading.jobs.get_mut(&request.command) {
+                if native_unknown {
+                    job.retain_native_unknown(&request, response.status);
+                }
+                job.emit_native_unknown(cx, request.command);
+            }
             let _ = cx.fail_plan(&request.plan, "WEEX order changed while canceling; replacement not submitted; reconcile before retrying");
             return;
         }
@@ -1588,12 +1616,7 @@ impl WeexFutures {
             // `Unknown`.
             let _ = cx.override_plan_failure_message(&request.plan, &error.message);
             cx.command_error(request.command, &error.message);
-            job.native_unknown.get_or_insert((
-                request
-                    .released_request
-                    .expect("response follows signing release"),
-                response.status,
-            ));
+            job.retain_native_unknown(&request, response.status);
             // Bulk cancellation keeps both families; report once at its terminal.
             if !job.continue_on_error {
                 job.emit_native_unknown(cx, request.command);
@@ -1613,6 +1636,7 @@ impl WeexFutures {
             Err(_) => {}
         }
         if let Err(error) = cx.finish_plan_call(&request.plan, &request.slot, &request.context) {
+            job.emit_native_unknown(cx, request.command);
             let error = job.journal.attach(error.venue_error());
             let _ = cx.fail_plan(&request.plan, error);
             return;

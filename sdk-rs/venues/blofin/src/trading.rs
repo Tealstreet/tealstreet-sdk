@@ -172,7 +172,6 @@ struct Queued {
 struct Active {
     preflight: Preflight,
     plan: Option<Plan>,
-    telemetry_request: Option<safe_cex_engine::RequestId>,
     job: Job,
 }
 pub struct Request {
@@ -221,6 +220,7 @@ struct Job {
     restoring: bool,
     /// Re-reads of a cancelled original that did not yet read as cancelled.
     verify_reads: u8,
+    report: crate::unknown_telemetry::Report,
 }
 /// The amended order (and the entry it is attached to) as planned, and the
 /// replacement trigger's reference: the cancel goes only while all still hold.
@@ -821,6 +821,7 @@ impl Job {
             error = unknown_guidance(error.outcome(Outcome::Unknown));
             error.presents = true;
             unknown_event(cx, self.command, &error.message);
+            self.report.emit(cx, self.command, &error, &self.ids);
         }
         error
     }
@@ -847,6 +848,7 @@ impl Job {
             restore: VecDeque::new(),
             restoring: false,
             verify_reads: 0,
+            report: Default::default(),
         }
     }
 }
@@ -2655,7 +2657,6 @@ impl Blofin {
         let active = Active {
             preflight,
             plan: None,
-            telemetry_request: None,
             job,
         };
         self.drive(cx, active, At::Entry);
@@ -2877,7 +2878,7 @@ impl Blofin {
         match issued {
             Ok(request) => {
                 if let Some(active) = &mut self.trading.active {
-                    active.telemetry_request = Some(request);
+                    active.job.report.issued = Some(request);
                 }
             }
             Err((Pending::Trade(request), reason)) => {
@@ -3213,7 +3214,7 @@ impl Blofin {
         mut error: VenueError,
         released: bool,
     ) {
-        let Some(active) = self.trading.active.take() else {
+        let Some(mut active) = self.trading.active.take() else {
             return;
         };
         let Some(plan) = active
@@ -3229,6 +3230,8 @@ impl Blofin {
                 error.outcome = Some(Outcome::NotSent);
             }
             if released {
+                // The engine seals and reports this released call's loss.
+                active.job.report.engine_owned();
                 error.outcome = Some(Outcome::Unknown);
                 if request.step.is_place() {
                     cx.store.invalidate_order_snapshots();
@@ -3365,28 +3368,12 @@ impl Blofin {
                 active.job.restoring = true;
                 return self.drive(cx, active, At::Data(&request.slot, &request.context));
             }
-            if error.outcome == Some(Outcome::Unknown)
-                && let Some(request_id) = active.telemetry_request
-            {
-                let mut ids = active.job.ids.clone();
-                ids.extend(
-                    error
-                        .partial
-                        .iter()
-                        .flat_map(|partial| partial.order_ids.iter().cloned()),
-                );
-                let evidence = error.clone().partial_ids(&ids);
-                let event =
-                    crate::unknown_telemetry::project(&safe_cex_engine::EngineUnknownOutcome {
-                        now: cx.now,
-                        command: request.command,
-                        request: request_id,
-                        status: Some(response.status),
-                        error: &evidence,
-                    });
-                cx.event(event.level, event.code, event.message, event.fields);
-            }
+            active.job.report.answered(response.status);
             return self.end(cx, active, current, error);
+        }
+        if active.job.has_unknown() {
+            // An ignored native row: the journal's Unknown terminal reports this answer.
+            active.job.report.answered(response.status);
         }
         // Native facts are recorded before the TS dispatch policy permits
         // another call, including an ignored row refusal.

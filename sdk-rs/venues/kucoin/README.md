@@ -70,9 +70,10 @@ confirmation read emits its warning after adding the same uncertainty guidance.
 
 ## Unknown outcome telemetry
 
-Classic Futures opts into the engine's sealed-Unknown hook. Native-decoded
-Unknowns use the same projection once per completed job; engine-sealed replies
-use only the engine hook. The event does not change dispatch or retry behavior.
+Classic Futures opts into the engine's sealed-Unknown hook. A legacy job keeps
+its first Unknown source, native-decoded or a signer-refused 400005 resend, and
+its terminal emits that one event; engine-sealed replies use only the engine
+hook. The event does not change dispatch or retry behavior.
 
 `order.outcome_unknown` emits only `command` (`kucoinWrite.<command ID>`), literal
 `unknown` outcome, decimal `request`, `placedOrderIds`, `unknownIndices` and an

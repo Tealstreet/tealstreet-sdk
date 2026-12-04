@@ -569,3 +569,49 @@ fn cancellation_targets_and_unindexed_partial_ids_are_not_placements() {
     assert_schema(&event, None);
     assert_eq!(field(&event, "placedOrderIds").unwrap().as_str(), Some(""));
 }
+
+/// Codex #3870: a fill during the amend's cancel blocks the replacement before
+/// the native Unknown is reported; that early terminal still reports once.
+#[test]
+fn fill_during_cancel_native_unknown_emits_once() {
+    for unknown in [true, false] {
+        let mut e = engine_with_private_ws(true);
+        e.start(1000.0);
+        e.prepared_actions(1000.0).for_each(drop);
+        let socket=import_orders_with_socket(&mut e,json!([{"orderId":"1","symbol":"BTCUSDT","side":"SELL","type":"LIMIT","status":"PARTIALLY_FILLED","origQty":"0.2","executedQty":"0.1","price":"59000","updateTime":1773295700000u64}]),json!([])).unwrap();
+        e.handle(1002.0, Event::WsOpened { socket });
+        e.drain_actions().for_each(drop);
+        let actions = command(
+            &mut e,
+            Command::AmendOrder {
+                command: 1,
+                id: "1".into(),
+                price: Some(60000.0),
+                amount: None,
+            },
+        );
+        let cancel = writes(&actions).pop().unwrap();
+        e.handle(1003.0,Event::WsMessage {socket,text:r#"{"e":"fill","d":[{"id":"fill-2","orderId":"1","symbol":"BTCUSDT","orderSide":"SELL","fillSize":"0.05","fillValue":"3000"}]}"#});
+        e.drain_actions().for_each(drop);
+        let actions = if unknown {
+            raw_response(&mut e, &cancel, r#"{"code":"429","msg":"fixture"}"#)
+        } else {
+            response(&mut e, &cancel, json!([{"orderId":"1","success":true}]))
+        };
+        assert!(writes(&actions).is_empty(), "no replacement is sent");
+        let failure = failure(&actions);
+        let found = events(&actions);
+        if unknown {
+            assert_eq!(failure.outcome, Some(safe_cex_engine::Outcome::Unknown));
+            assert_eq!(found.len(), 1, "{actions:?}");
+            assert_schema(found[0], Some(200));
+            assert_eq!(
+                field(found[0], "request").and_then(|value| value.as_str()),
+                Some(cancel.id.0.to_string().as_str())
+            );
+        } else {
+            assert_ne!(failure.outcome, Some(safe_cex_engine::Outcome::Unknown));
+            assert!(found.is_empty(), "{found:?}");
+        }
+    }
+}

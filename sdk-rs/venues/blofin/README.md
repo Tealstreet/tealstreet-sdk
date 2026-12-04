@@ -2,8 +2,11 @@
 
 BloFin's static Unknown-outcome hook emits one `order.outcome_unknown` event for
 engine-sealed uncertainty, including frame-fed delivery and transport loss.
-Native-decoded Unknown replies use the same projection. These paths are separate;
-neither telemetry path changes classification, dispatch, retry or put-back.
+Native-decoded and journal-derived Unknowns, such as an ignored native row or a
+refused continuation, use the same projection once from the job's single failure
+terminal, for the first answer that left the job Unknown. A released call lost in
+transport belongs to the engine hook. Neither path changes classification,
+dispatch, retry or put-back.
 
 The projection matches NX #9262's closed fields: `command` is
 `blofin-<numeric command ID>`, `outcome` is `unknown`, and `request` is the internal

@@ -394,3 +394,25 @@ fn nx_projection_filters_invalid_ids_indices_and_status_bounds() {
     );
     assert_eq!(text(&event, "unknownIndices"), "");
 }
+
+/// Codex #3870: a native row the dispatch policy ignores still leaves the
+/// command Unknown through the journal, so it reports one outcome event.
+#[test]
+fn journal_derived_native_unknown_emits_once() {
+    for frame_fed in [false, true] {
+        let mut h = ready(frame_fed);
+        let request = place(&mut h);
+        let request_id = request.id;
+        h.respond(
+            request,
+            r#"{"code":"0","data":[{"orderId":"0","code":"0","msg":"success"}]}"#,
+        );
+        assert_eq!(h.failures.len(), 1);
+        assert_eq!(h.failures[0].outcome, Some(Outcome::Unknown));
+        let emitted = events(&h);
+        assert_eq!(emitted.len(), 1, "frame_fed={frame_fed}: {:?}", h.actions);
+        assert_projection(emitted[0]);
+        assert_eq!(text(emitted[0], "request"), request_id.0.to_string());
+        assert!(emitted[0].fields.contains(&("status", 200u16.into())));
+    }
+}
