@@ -242,7 +242,10 @@ fn order(id: &str, kind: OrderType) -> Order {
         remaining: 1.0,
         reduce_only: true,
         close: None,
-        client_order_id: None,
+        // Aster rows always carry a clientOrderId (22 venue-generated characters).
+        // Without one, a cancel whose reply omits it can't rule out a bracket link
+        // and names possible legs (TEAL-181, Codex FINDINGS at b27ba96e).
+        client_order_id: Some(format!("plain{id}")),
         time_in_force: Some(TimeInForce::PostOnly),
         last_update: 0.0,
         trigger_type: Some(StopTriggerType::LastPrice),
@@ -888,7 +891,12 @@ fn cancel_with_caller_symbol_works_before_reconciliation_and_for_external_orders
                 .url
                 .contains(&format!("symbol=BTCUSDT&orderId={id}&"))
         );
-        h.reply(cancel, r#"{"status":"CANCELED","executedQty":"0"}"#);
+        // Live Aster cancel replies carry the order's row with its clientOrderId; a reply
+        // that can't rule out a bracket link names possible legs (TEAL-181).
+        h.reply(
+            cancel,
+            &format!(r#"{{"orderId":{id},"symbol":"BTCUSDT","status":"CANCELED","clientOrderId":"nY8xKfiVBYYj8btuDRYRQj","price":"9300","origQty":"1.234","executedQty":"0","type":"LIMIT","side":"BUY"}}"#),
+        );
         assert!(h.result(command).is_ok());
         assert!(h.engine.store().order(id).is_none());
     }
@@ -1794,3 +1802,6 @@ fn v3_place_404_keeps_its_existing_classification() {
         error.message
     );
 }
+
+#[path = "trading/entry_cancel_cascade.rs"]
+mod entry_cancel_cascade;
