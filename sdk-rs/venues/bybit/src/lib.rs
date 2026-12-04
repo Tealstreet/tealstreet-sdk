@@ -1252,13 +1252,15 @@ impl BybitLinear {
         let Some(clock) = self.auth_clock.take() else {
             return;
         };
-        self.account.auth_clock_verified |= answered;
+        // The private socket's auth state lives on the primary category, whatever
+        // product's traffic selected another while the read was out.
+        self.select_category(self.primary_category);
+        self.account.auth_clock_verified = answered;
         let _ = cx.finish_http_context(&clock.context);
         if let Some(socket) = clock
             .waiting
             .filter(|socket| self.private.socket == Some(*socket) && self.private.open)
         {
-            self.select_category(self.primary_category);
             self.on_private_open(cx, socket);
         }
     }

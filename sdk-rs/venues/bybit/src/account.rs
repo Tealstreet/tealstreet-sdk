@@ -298,7 +298,7 @@ pub struct AccountState {
     pub authed: bool,
     /// Code-less private auth refusals since the last accepted auth.
     auth_refusals: u8,
-    /// A read of Bybit's time answered since the last accepted auth.
+    /// The clock read after the latest auth refusal answered with Bybit's time.
     pub(crate) auth_clock_verified: bool,
     pub session_version: u32,
     pub orders_snapshot_version: u32,
@@ -2642,6 +2642,8 @@ impl BybitLinear {
                 let message = frame.ret_msg.as_deref().unwrap_or_default();
                 let mut error = VenueError::new(format!("[WS]{op}:{message}"));
                 if op == "auth" {
+                    // Each refusal's own clock read decides the next one.
+                    let verified = std::mem::take(&mut self.account.auth_clock_verified);
                     match frame.venue_code() {
                         Some(code) => {
                             error = error.venue_code(code);
@@ -2653,8 +2655,7 @@ impl BybitLinear {
                         None => {
                             let refusals = &mut self.account.auth_refusals;
                             *refusals = refusals.saturating_add(1);
-                            if (*refusals > 1 && self.account.auth_clock_verified)
-                                || *refusals >= UNVERIFIED_AUTH_REFUSALS
+                            if (*refusals > 1 && verified) || *refusals >= UNVERIFIED_AUTH_REFUSALS
                             {
                                 cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
                             } else {
