@@ -575,7 +575,8 @@ When directly cancelling one side of a TP/SL pair (`cancelAlgoOrder`):
 
 Three paths based on order type:
 
-1. **Trailing stop**: Cancel and replace (no native update support)
+1. **Trailing stop**: Cancel and replace in this reference. The Rust engine edits it in place
+   (TEAL-249, `sdk-rs/venues/woo/README.md` "Trailing-stop amends")
 2. **Algo order** (TP/SL): PUT to `/v3/algo/order/{parentId}` with:
    - If order has amount (partial stop): Updates `triggerPrice` directly
    - If no amount (positional): Updates via `childOrders` array with `algoOrderId` and `triggerPrice`

@@ -209,7 +209,7 @@ fn a_cancel_is_the_local_request_and_nothing_follows() {
 }
 
 #[test]
-fn an_amend_cancels_then_replaces_exactly_as_local() {
+fn an_amend_modifies_exactly_as_local() {
     let mut source = local();
     let mut fed = fed_from(&mut source);
     same_writes(
@@ -221,7 +221,9 @@ fn an_amend_cancels_then_replaces_exactly_as_local() {
             price: Some(101.0),
             amount: None,
         },
-        &[&canceled(2), PLACED],
+        &[
+            r#"{"symbol":"BTCUSDT","orderId":12,"clientOrderId":"maker","price":"101","origQty":"7","executedQty":"2","status":"PARTIALLY_FILLED"}"#,
+        ],
     );
     assert!(matches!(fed.result(7), Some(Ok(_))), "{:?}", fed.done);
 }

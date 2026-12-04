@@ -12,6 +12,21 @@ fence remains authoritative. Unknown never triggers a retry or protective put-ba
 Definite refusals retain the TS behavior; an already-terminal perp cancellation
 can still proceed to replacement.
 
+A cancel-then-replace amend's replacement and its put-back are placements: their
+legs and journal rows classify as `Place`, so HL's documented place refusals
+(post-only would match, margin, minimum value, …) settle the replacement as
+declined, with HL's text, not Unknown. Its cancel leg stays `Amend`, as does a
+native modify (TEALSTREET-NEXT-EKA). The failure then has no top-level outcome:
+its journal holds the applied cancel and the `notSent` replacement, and nothing
+is fenced. A native modify's lost order reports Unknown instead.
+
+A cancel answered "Order was never placed, already canceled, or filled" still
+continues to the replacement unfenced (TEAL-58), but HL cannot say whether the
+order filled. The amend's cancel row is `notSent` (rejected, HL's text), never an
+applied cancel; a plain cancel's row stays `applied`, which TWAP and the chaser read
+as gone. A failed replacement says the original "was already closed (filled or
+cancelled)", not "was cancelled" (or, for a sized stop, "was removed").
+
 Protective put-back kept per Sam's decision, SPLIT_PLAN_INVARIANT.md exception 2
 (doc #3355). After a definite full-position replacement refusal, master's existing
 policy attempts the captured original protection once with a fresh identity.
@@ -101,10 +116,30 @@ so a later frame for the unchanged order never adopts the refused price or ALO.
 **Client IDs.** `orderStatus` by cloid answered with the *cancelled* original after an
 accepted modify, while the new oid held the cloid. So nothing after a modify is read
 by cloid. Every check is keyed by oid, and a client-ID lookup is answered from the
-held successor. HL also accepts a cloid already on a live order. A placement whose
-caller client ID is already on an open order is therefore refused `notSent` before
-any write. Only a modify carries a cloid forward; a cancel-then-replace replacement
-always mints a fresh one.
+held successor. HL also accepts a cloid already on a live order, which would leave
+two live orders sharing it. So a caller client ID is held, account-wide, by a stored
+order or by the record of a sent placement, and a placement carrying a held or
+queued cloid is refused `notSent` (TEAL-48). The check runs when the placement is
+admitted and again when its write is prepared, because an earlier placement or
+another session may take the cloid while it waits.
+
+A placement's record holds its cloid from the moment it is sent, so an order that
+may be live without a stored row still holds it: an Unknown outcome, or a
+full-position trigger HL acknowledges with no oid. The uncertain-placement fence
+alone would not cover these, because it is per symbol and lets enforced
+reduce-only closes through. A terminal frame releases the cloid (one for an order
+whose oid was suppressed before this placement was recorded does not, so a stale
+frame cannot free a newer placement that reused it; our own cancel ack does not
+count as earlier), and so does a proven refusal (a refused row, a top-level refusal, or a
+failure before release), so a rejected placement can be retried with the same
+cloid. The 500-record cap evicts expired, store-backed and acknowledged records
+before a pending one (no oid yet, or an oid-less trigger) that alone holds a cloid. Otherwise the record
+expires after 30 minutes (`RECORD_TTL_MS`); until then, an order that ended without
+a terminal frame still holds its cloid. Standalone spot reads no order frames, so
+there only a proven refusal or that expiry releases it.
+
+Only a modify carries a cloid forward; a cancel-then-replace replacement always
+mints a fresh one.
 
 Modify is used only where the new price cannot take liquidity. HL rests the new
 order as ALO, and an ALO that would cross fails after the cancel, losing the
@@ -132,8 +167,22 @@ a post-only one gets the post-only refusal.
 Compared with cancel-then-replace, this removes the second request and with it
 the gap between cancel and place. A tick-size refusal now leaves the order intact,
 and the client ID stays with the order. It does not protect against every
-placement refusal: margin or minimum-value failures still lose the order, and they
-are reported as such.
+placement refusal (TEAL-246):
+
+- **$10 minimum value.** Every amend (modify or cancel-then-replace) is refused
+  `notSent` when its remaining size at the new price is worth under $10. A limit is
+  valued at its wire price, after the five-significant-figure and decimal rounding,
+  because that is the price HL checks: on a market with five size decimals, 0.11 at
+  90.94 is $10.0034 but is sent as 90.9, $9.999. Live captures (`min_value_uses_limit_price`,
+  `refused_min_value_cancels_original`) show HL values an order at its limit price on
+  both sides of the mark, never at the mark.
+- **Margin** is not checked. HL publishes only the margin to open a position
+  (`size * mark / leverage`), not how a resting order is admitted (reservation price,
+  netting against other orders and the position, unified collateral), so any check
+  would be a guess. A modify refused for margin (live capture
+  `refused_margin_cancels_original`: "Error placing new order during modify:
+  Insufficient margin to place order.") is reported as the lost order it is: the
+  original was cancelled and its replacement declined, and nothing is resent.
 
 ## Confirmed fill reconciliation
 
@@ -173,6 +222,19 @@ the asset is proven. Any other caller's rowless id is refused NotSent before
 sending (TEAL-25): on perps "Order was never placed, already canceled, or filled"
 on a wrong asset is already-gone, so it would read as cancelled while the order
 rests on its real asset. A listed row's own asset routes its cancel.
+
+A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or a
+page engine's later source snapshot) is cancelled from that kept copy, by its own
+asset, in `CancelOrders` and `CancelOrdersWithSymbols` alike (AGT-394, TEAL-289).
+A cancel's success or already-gone answer ends the copy; an Unknown or refused
+answer keeps it, a size-0 whole-position stop included, and is never resent. A
+`Creating` or `Updating` copy cannot prove whether the order rested, filled, or
+was cancelled; an unconfirmed cancel stays Unknown and keeps that copy until
+venue evidence resolves it (TEAL-300). An id with no row or kept copy is refused
+NotSent unless `CancelOrdersWithSymbols` carries `own_orders`, and is otherwise
+never guessed onto an asset:
+"Open orders are still loading" while the store's orders are unloaded, otherwise
+"isn’t among your open orders".
 
 ## Protective-edit mark freshness
 

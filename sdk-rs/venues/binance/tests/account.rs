@@ -565,7 +565,7 @@ fn cancel_all_reports_a_partial_failure_and_only_marks_what_succeeded() {
 }
 
 #[test]
-fn amend_cancels_then_places_the_replacement() {
+fn a_limit_amend_modifies_the_order_in_place() {
     let mut h = ready();
     h.event(Event::Command(Command::AmendOrder {
         command: 12,
@@ -573,21 +573,16 @@ fn amend_cancels_then_places_the_replacement() {
         price: Some(91000.0),
         amount: None,
     }));
-    let cancel = h.take("/fapi/v1/order");
-    assert_eq!(cancel.method, Method::Delete);
-    h.reply(
-        cancel.id,
-        200,
-        "",
-        r#"{"symbol":"BTCUSDT","orderId":8389765519993909000,"status":"CANCELED","origQty":"0.004","executedQty":"0.001"}"#,
-    );
-    let replacement = h.take("/fapi/v1/order");
-    assert_eq!(replacement.method, Method::Post);
-    assert_eq!(param(&replacement.url, "price").as_deref(), Some("91000"));
+    let modify = h.take("/fapi/v1/order");
+    assert_eq!(modify.method, Method::Put);
     assert_eq!(
-        param(&replacement.url, "quantity").as_deref(),
-        Some("0.003")
+        param(&modify.url, "orderId").as_deref(),
+        Some("8389765519993909000")
     );
+    assert_eq!(param(&modify.url, "price").as_deref(), Some("91000"));
+    // The whole size, fills included.
+    assert_eq!(param(&modify.url, "quantity").as_deref(), Some("0.004"));
+    assert!(!h.has_request("/fapi/v1/order"));
 }
 
 /// The stop drag: the cancel lands, the replacement is refused, the stop is gone.
@@ -646,9 +641,9 @@ fn a_stop_whose_replacement_is_refused_says_the_stop_is_gone() {
     assert!(error.message.contains("Order would immediately trigger"));
 }
 
-/// The limit drag: the cancel lands, the replacement is refused, the order is gone.
+/// The limit drag: the venue refuses the move and the order stays where it was.
 #[test]
-fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
+fn a_limit_whose_modify_is_refused_says_the_order_was_not_changed() {
     let mut h = ready();
     let id = "8389765519993909000";
     h.event(Event::Command(Command::AmendOrder {
@@ -657,35 +652,26 @@ fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
         price: Some(91000.0),
         amount: None,
     }));
-    let cancel = h.take("/fapi/v1/order");
-    assert_eq!(cancel.method, Method::Delete);
+    let modify = h.take("/fapi/v1/order");
+    assert_eq!(modify.method, Method::Put);
     h.reply(
-        cancel.id,
-        200,
-        "",
-        r#"{"symbol":"BTCUSDT","orderId":8389765519993909000,"status":"CANCELED","origQty":"0.004","executedQty":"0.001"}"#,
-    );
-    let replacement = h.take("/fapi/v1/order");
-    assert_eq!(replacement.method, Method::Post);
-    h.reply(
-        replacement.id,
+        modify.id,
         400,
         "",
         r#"{"code":-2019,"msg":"Margin is insufficient."}"#,
     );
-    let (_, error) = h
-        .failures
-        .iter()
-        .find(|(id, _)| *id == 12)
-        .expect("a failure");
-    assert!(
-        error
-            .message
-            .contains("Your BTCUSDT order was cancelled and its replacement was declined"),
-        "{}",
-        error.message
+    assert!(!h.has_request("/fapi/v1/order"));
+    let [(12, error)] = h.failures.as_slice() else {
+        panic!("{:?}", h.failures);
+    };
+    assert_eq!(
+        error.message,
+        "Your BTCUSDT order was not changed: Margin is insufficient."
     );
-    assert!(error.message.contains("Margin is insufficient"));
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    let order = h.engine.store().order(id).unwrap();
+    assert_eq!(order.status, OrderStatus::Open);
+    assert_eq!(order.price, 90000.0);
 }
 
 #[test]
@@ -1419,6 +1405,18 @@ fn trading_failures_carry_the_binance_code_kind_and_outcome() {
             Some(&Err(error.message.clone())),
             "text is unchanged"
         );
+        // -5022 GTX_ORDER_REJECT keeps Binance's words and ends with the post-only reason.
+        assert_eq!(
+            error.message
+                == format!(
+                    "Due to the order could not be executed as maker, the Post Only order will be \
+                     rejected: {}",
+                    safe_cex_engine::error::POST_ONLY_REFUSED
+                ),
+            code == Some("-5022"),
+            "{}",
+            error.message
+        );
         // -2015 may be the key's IP whitelist, so the user is told what to check.
         assert_eq!(
             error
@@ -1452,39 +1450,6 @@ fn trading_failures_carry_the_binance_code_kind_and_outcome() {
         error: "connection reset",
     });
     assert_eq!(h.failures[0].1.outcome, Some(Outcome::Unknown));
-}
-
-#[test]
-fn a_rejected_replacement_after_a_confirmed_cancel_is_not_reported_as_rejected() {
-    let mut h = ready();
-    h.event(Event::Command(Command::AmendOrder {
-        command: 12,
-        id: "8389765519993909000".into(),
-        price: Some(91000.0),
-        amount: None,
-    }));
-    let cancel = h.take("/fapi/v1/order");
-    h.reply(
-        cancel.id,
-        200,
-        "",
-        r#"{"symbol":"BTCUSDT","orderId":8389765519993909000,"status":"CANCELED","origQty":"0.004","executedQty":"0.001"}"#,
-    );
-    let replacement = h.take("/fapi/v1/order");
-    h.reply(
-        replacement.id,
-        400,
-        "",
-        r#"{"code":-2019,"msg":"Margin is insufficient."}"#,
-    );
-    let [(12, error)] = h.failures.as_slice() else {
-        panic!("{:?}", h.failures);
-    };
-    assert_eq!(
-        error.message,
-        "Your BTCUSDT order was cancelled and its replacement was declined: Margin is insufficient."
-    );
-    assert_eq!(error.outcome, None, "the cancel already took effect");
 }
 
 // Keep unrelated balance polls responsive while the position/order fixture

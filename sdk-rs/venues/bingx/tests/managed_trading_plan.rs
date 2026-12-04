@@ -1047,7 +1047,10 @@ fn open_order(id: &str) -> safe_cex_engine::model::Order {
         remaining: 0.01,
         reduce_only: false,
         close: None,
-        client_order_id: None,
+        // TEAL-196: a plain client ID, as BingX rows carry. An ID-less entry's
+        // cancel now runs serially with an open-orders read, which would turn
+        // these independent-cancel pins into cascade tests.
+        client_order_id: Some(format!("plain-{id}")),
         time_in_force: None,
         last_update: 0.,
         trigger_type: None,

@@ -1676,6 +1676,29 @@ fn the_user_s_own_cancel_is_not_logged_as_a_rejection() {
 }
 
 #[test]
+fn a_post_only_cancel_keeps_its_notice_and_ends_with_the_typed_reason() {
+    let (mut h, socket) = loaded();
+    authenticate(&mut h, socket);
+    h.now += 5_000.;
+    h.actions.clear();
+    let row = ORDER
+        .replace(
+            "\"instruction\":\"GTC\"",
+            "\"instruction\":\"POST_ONLY\",\"cancel_reason\":\"POST_ONLY_WOULD_CROSS\"",
+        )
+        .replace("\"status\":\"OPEN\"", "\"status\":\"CLOSED\"")
+        .replace("1700000000000", "1700000005000");
+    order_update(&mut h, socket, &row);
+    let expected = format!(
+        "Paradex order rejected: POST_ONLY_WOULD_CROSS: {}",
+        safe_cex_engine::error::POST_ONLY_REFUSED
+    );
+    assert!(h.actions.iter().any(|a| matches!(a,
+        Action::Notice(safe_cex_engine::Notice::Event(event))
+            if event.message == expected)));
+}
+
+#[test]
 fn a_refused_key_fails_the_start_instead_of_waiting() {
     let (mut h, _) = seed();
     let auth = h.take("/auth/");

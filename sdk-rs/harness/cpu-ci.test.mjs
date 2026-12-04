@@ -208,15 +208,26 @@ test('run 40518541502: the physical producer is re-listed until GitHub records i
   }
   const unassigned = physical([row(0)]);
   await assert.rejects(currentPhysical(unassigned.context, name),
-    /missing unique original physical job; candidates \[\{"id":30,"name":"Rust \/ replay measurement \(bitget\)","run_attempt":1,"runner_id":0,"status":"in_progress"\}\]/);
+    /CPU certification: GitHub runner metadata lagged: job 30 still reports no runner_id after 5 minutes; a re-run cannot pass this step \(attempt-1 rule\); push a fresh commit\. missing unique original physical job; candidates \[\{"id":30,"name":"Rust \/ replay measurement \(bitget\)","run_attempt":1,"runner_id":0,"status":"in_progress"\}\]/);
   assert.equal(unassigned.sleeps.length, PHYSICAL_JOB_RELISTS);
   const absent = physical([]);
-  await assert.rejects(currentPhysical(absent.context, name), /candidates \[\]/);
+  await assert.rejects(currentPhysical(absent.context, name), /^Error: CPU certification: missing unique original physical job; candidates \[\]$/);
   assert.equal(absent.sleeps.length, PHYSICAL_JOB_RELISTS);
   for (const listing of [[row(40), row(41)], [{ ...row(40), run_attempt: 2 }]]) {
     const x = physical(listing);
-    await assert.rejects(currentPhysical(x.context, name), /missing unique original physical job/);
+    await assert.rejects(currentPhysical(x.context, name), /^Error: CPU certification: missing unique original physical job/);
     assert.equal(x.sleeps.length, 0);
+  }
+});
+
+test('TEAL-47: a re-run attempt is refused with the fresh-commit recovery', () => {
+  for (const attempt of ['2', '']) {
+    const child = spawnSync(process.execPath, ['sdk-rs/harness/cpu-ci.mjs', '--command', 'prepare', '--suite', 'bitget', '--out', 'unused'], {
+      encoding: 'utf8', env: { ...process.env, GITHUB_ACTIONS: 'true', GITHUB_RUN_ID: '46495966022', GITHUB_RUN_ATTEMPT: attempt },
+    });
+    assert.equal(child.status, 1);
+    assert.match(child.stderr, new RegExp(`CPU certification: requires original Actions attempt1, not attempt ${attempt || 'missing'}; ` +
+      'a re-run cannot pass this step \\(attempt-1 rule\\); push a fresh commit'));
   }
 });
 

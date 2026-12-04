@@ -12,6 +12,8 @@ use support::credentials::Options;
 
 #[path = "trading/allocation.rs"]
 mod allocation;
+#[path = "trading/limit_band.rs"]
+mod limit_band;
 
 struct Harness {
     engine: Engine<Kucoin>,
@@ -314,6 +316,29 @@ impl Harness {
             r#"{{"code":"200000","data":{{"id":"{id}","isActive":false,"cancelExist":true,"status":"done","size":{size},"filledSize":{filled}}}}}"#
         ));
         self.pace();
+    }
+    /// KuCoin's live band, read before a limit amend's cancel, admits its replacement.
+    fn in_band(&mut self) {
+        self.band(
+            200,
+            r#"{"code":"200000","data":{"symbol":"XBTUSDTM","buyLimit":1000000,"sellLimit":0.1}}"#,
+        );
+    }
+    fn band(&mut self, status: u16, body: &str) {
+        assert!(
+            !self.has("/api/v1/orders/"),
+            "nothing is cancelled before the band read"
+        );
+        let request = self.take("/api/v1/contracts/XBTUSDTM");
+        assert_eq!(request.method, Method::Get);
+        self.response(&request, status, body);
+        if self
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::SetTimer { at_ms, .. } if *at_ms == self.now + 20.0))
+        {
+            self.advance(20.0);
+        }
     }
 }
 fn order() -> PlaceOrderOpts {
@@ -626,6 +651,7 @@ fn first_write(h: &mut Harness, write: &str) -> HttpRequest {
                 amount: None,
             });
             h.metadata(false, "CROSS");
+            h.in_band();
             let cancel = h.take("/api/v1/orders/old");
             if write == "amend cancel" {
                 return cancel;
@@ -895,6 +921,7 @@ fn cancel_replace_uses_remaining_native_once_and_a_new_client_id() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     let cancel = h.take("/api/v1/orders/old");
     assert_eq!(cancel.method, Method::Delete);
     assert!(!h.has("/api/v1/orders"));
@@ -922,6 +949,7 @@ fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     let cancel = h.take("/api/v1/orders/old");
     h.response(
         &cancel,
@@ -969,6 +997,7 @@ fn ambiguous_cancel_prevents_replacement() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     let cancel = h.take("/api/v1/orders/old");
     h.event(Event::HttpFailed {
         request: cancel.id,
@@ -1001,6 +1030,7 @@ fn virtual_leg_amend_keeps_both_protections_and_uses_st_orders() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/api/v1/orders/parent",
         r#"{"code":"200000","data":{"cancelledOrderIds":["parent"]}}"#,
@@ -1313,6 +1343,7 @@ fn cancel_replace_waits_for_terminal_proof_and_subtracts_intervening_fills() {
             amount,
         });
         h.metadata(false, "CROSS");
+        h.in_band();
         h.reply(
             "/orders/old",
             r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1348,6 +1379,7 @@ fn fully_filled_order_during_cancel_is_not_replaced_by_price_only_amend() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1369,6 +1401,7 @@ fn failed_confirmation_reads_retry_without_sending_a_replacement() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1402,6 +1435,7 @@ fn active_cancellation_proof_has_a_bounded_poll_count() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1436,6 +1470,7 @@ fn explicit_active_flag_overrides_a_contradictory_canceled_status() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -1639,6 +1674,135 @@ fn write_failures_preserve_definitive_refusals_and_explain_ambiguity() {
     assert_eq!(h.failures[0].outcome, Some(Outcome::NotSent));
 }
 
+/// KuCoin's answer to a reduce-only order on a flat symbol, captured live (TEAL-42).
+fn reduce_only_capture() -> (u16, String) {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/reduce-only-refusal.json")).unwrap();
+    (
+        fixture["response"]["status"].as_u64().unwrap() as u16,
+        fixture["response"]["body"].as_str().unwrap().to_owned(),
+    )
+}
+fn reduce_only_failure(status: u16, body: &str) -> (safe_cex_engine::VenueError, Harness) {
+    let mut h = Harness::new();
+    let mut reducing = order();
+    reducing.reduce_only = Some(true);
+    place(&mut h, vec![reducing]);
+    h.metadata(false, "CROSS");
+    let request = h.take("/api/v1/orders");
+    assert!(
+        request
+            .body
+            .as_deref()
+            .unwrap()
+            .contains(r#""reduceOnly":true"#)
+    );
+    h.response(&request, status, body);
+    h.pace();
+    let [error] = std::mem::take(&mut h.failures).try_into().unwrap();
+    (error, h)
+}
+
+#[test]
+fn a_reduce_only_order_with_nothing_to_reduce_is_the_engine_refusal() {
+    use safe_cex_engine::{ErrorKind, Outcome, error::REDUCE_ONLY_REFUSED};
+    let (status, body) = reduce_only_capture();
+    let (error, h) = reduce_only_failure(status, &body);
+    assert_eq!(error.message, REDUCE_ONLY_REFUSED);
+    assert_eq!(error.kind, Some(ErrorKind::Rejected));
+    assert_eq!(error.outcome, Some(Outcome::Rejected));
+    assert_eq!(error.venue_code.as_deref(), Some("300009"));
+    assert_eq!(
+        error.venue_message.as_deref(),
+        Some("No open positions to close.")
+    );
+    // A proven refusal is never resent.
+    assert!(!h.has("/api/v1/orders"));
+    // Without the exact captured pair (HTTP 200, string code 300009, this message)
+    // the answer keeps master's verdict and text.
+    for (status, body, outcome) in [
+        (
+            200,
+            body.replace("No open positions to close.", "Some other 300009 refusal"),
+            Outcome::Rejected,
+        ),
+        (200, body.replace("300009", "300010"), Outcome::Rejected),
+        (200, body.replace("\"300009\"", "300009"), Outcome::Unknown),
+        (400, body.clone(), Outcome::Rejected),
+        (503, body.clone(), Outcome::Unknown),
+    ] {
+        let (error, _) = reduce_only_failure(status, &body);
+        assert_eq!(error.outcome, Some(outcome), "{status} {body}");
+        assert_ne!(error.message, REDUCE_ONLY_REFUSED, "{status} {body}");
+    }
+}
+
+/// Cancel-then-replace with the replacement refused by `body`; the cancel took effect.
+fn refused_amend_replacement(status: u16, body: &str) -> (String, safe_cex_engine::VenueError) {
+    let mut h = Harness::new();
+    h.set_order("old", OrderType::Limit, 6.0);
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: "old".into(),
+        price: Some(101.0),
+        amount: None,
+    });
+    h.metadata(false, "CROSS");
+    h.in_band();
+    let cancel = h.take("/api/v1/orders/old");
+    h.response(
+        &cancel,
+        200,
+        r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
+    );
+    h.pace();
+    h.confirm_cancel("old", 10.0, 4.0);
+    let create = h.take("/api/v1/orders");
+    h.response(&create, status, body);
+    h.pace();
+    assert!(!h.has("/api/v1/orders"));
+    let text = h.done(1).unwrap_err();
+    let [error] = std::mem::take(&mut h.failures).try_into().unwrap();
+    (text, error)
+}
+
+#[test]
+fn a_reduce_only_refusal_of_an_amend_replacement_says_the_order_is_gone() {
+    use safe_cex_engine::error::REDUCE_ONLY_REFUSED;
+    let (status, body) = reduce_only_capture();
+    let (text, error) = refused_amend_replacement(status, &body);
+    assert!(
+        text.contains("order was cancelled and its replacement was declined"),
+        "{text}"
+    );
+    assert!(text.contains(REDUCE_ONLY_REFUSED), "{text}");
+    assert_eq!(error.venue_code.as_deref(), Some("300009"));
+    // The outcome is whatever master gives any refused replacement after an
+    // effective cancel; only the reason text changes.
+    let (_, master) =
+        refused_amend_replacement(200, r#"{"code":"300003","msg":"Balance insufficient"}"#);
+    assert_eq!((error.kind, error.outcome), (master.kind, master.outcome));
+}
+
+#[test]
+fn the_reduce_only_body_on_a_cancel_keeps_the_ordinary_verdict() {
+    use safe_cex_engine::{Outcome, error::REDUCE_ONLY_REFUSED};
+    let (status, body) = reduce_only_capture();
+    let mut h = Harness::new();
+    h.set_order("old", OrderType::Limit, 6.0);
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: vec!["old".into()],
+    });
+    let cancel = h.take("/api/v1/orders/old");
+    assert_eq!(cancel.method, Method::Delete);
+    h.response(&cancel, status, &body);
+    h.pace();
+    let [error] = std::mem::take(&mut h.failures).try_into().unwrap();
+    assert_ne!(error.message, REDUCE_ONLY_REFUSED, "{error:?}");
+    assert_eq!(error.outcome, Some(Outcome::Rejected), "{error:?}");
+}
+
 #[test]
 fn a_refusal_after_an_accepted_placement_is_never_rejected() {
     let mut h = Harness::new();
@@ -1839,6 +2003,10 @@ fn writes(h: &Harness) -> Vec<String> {
 /// replacement is the next write.
 fn to_replacement(h: &mut Harness, id: &str, filled: f64) -> HttpRequest {
     h.metadata(false, "CROSS");
+    // A limit replacement's band read admits it; stops read none.
+    if h.has("/api/v1/contracts/") {
+        h.in_band();
+    }
     let cancel = h.take(&format!("/api/v1/orders/{id}"));
     assert_eq!(cancel.method, Method::Delete);
     h.response(
@@ -2500,6 +2668,7 @@ fn an_ordinary_limit_amend_keeps_the_original_close_order_wire_shape() {
         amount: None,
     });
     h.metadata(false, "CROSS");
+    h.in_band();
     h.reply(
         "/api/v1/orders/old",
         r#"{"code":"200000","data":{"cancelledOrderIds":["old"]}}"#,
@@ -3421,6 +3590,9 @@ fn dispatched_write_ambiguity_matrix() {
                         }
                     } else {
                         h.metadata(false, "CROSS");
+                        if operation == "amend_cancel" {
+                            h.in_band();
+                        }
                         h.take("/api/v1/orders/old")
                     }
                 }
@@ -3713,6 +3885,7 @@ fn postmerge_accepted_cancel_proof_warning_explains_uncertainty() {
     h.set_order("old", OrderType::Limit, 6.0);
     amend_stop(&mut h, "old", 120.0);
     h.metadata(false, "CROSS");
+    h.in_band();
     let cancel = h.take("/api/v1/orders/old");
     h.response(
         &cancel,

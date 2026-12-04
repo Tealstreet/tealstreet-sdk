@@ -40,6 +40,8 @@ export class TradeTunnelTimeoutError extends Error {
   readonly requestClass?: RequestClass;
   readonly budgetMs?: number;
   readonly elapsedMs?: number;
+  /** How long the page was frozen (expiry lateness, or a readiness dial's age), so the relay had no chance to answer. */
+  readonly frozenMs?: number;
   readonly config: any;
   readonly method: string;
   readonly tradeTunnelRoute: TradeTunnelRouteContext;
@@ -51,6 +53,7 @@ export class TradeTunnelTimeoutError extends Error {
       requestClass?: RequestClass;
       budgetMs?: number;
       elapsedMs?: number;
+      frozenMs?: number;
       config: any;
       method: string;
       route: TradeTunnelRouteContext;
@@ -62,6 +65,7 @@ export class TradeTunnelTimeoutError extends Error {
     this.requestClass = context.requestClass;
     this.budgetMs = context.budgetMs;
     this.elapsedMs = context.elapsedMs;
+    if (context.frozenMs !== undefined) this.frozenMs = context.frozenMs;
     this.config = context.config;
     this.method = context.method;
     this.tradeTunnelRoute = context.route;
@@ -85,6 +89,19 @@ const READINESS_WAITING_FOR: Record<TradeTunnelReadiness['stage'], string> = {
   authReply: 'the tunnel to accept the proxy token',
 };
 
+// The connect audit retires a dial older than 6 s whenever JS runs, and a throttled tab still wakes
+// about once a minute; a dial connecting longer than both means the page was frozen (TEAL-64).
+export const FROZEN_DIAL_PHASE_SECONDS = 90;
+
+const frozenDialMs = (readiness: TradeTunnelReadiness | undefined) =>
+  readiness?.stage === 'connect' &&
+  readiness.socketPhase === 'connecting' &&
+  !readiness.tunnelOutage &&
+  readiness.socketPhaseSeconds !== undefined &&
+  readiness.socketPhaseSeconds >= FROZEN_DIAL_PHASE_SECONDS
+    ? readiness.socketPhaseSeconds * 1000
+    : undefined;
+
 /** Readiness exhausted its cap; timeout callers retain their existing retry classification. */
 export class TradeTunnelReadinessError extends TradeTunnelTimeoutError {
   readonly readiness?: TradeTunnelReadiness;
@@ -99,6 +116,7 @@ export class TradeTunnelReadinessError extends TradeTunnelTimeoutError {
       requestClass?: RequestClass;
       budgetMs?: number;
       elapsedMs?: number;
+      frozenMs?: number;
     },
     readiness?: TradeTunnelReadiness,
   ) {
@@ -110,7 +128,7 @@ export class TradeTunnelReadinessError extends TradeTunnelTimeoutError {
       readiness
         ? `${message} (waiting for ${READINESS_WAITING_FOR[readiness.stage]}${socket}, lane ${readiness.lanePort}${readiness.tunnelOutage ? ', tunnel unreachable' : ''})`
         : message,
-      context,
+      { ...context, frozenMs: context.frozenMs ?? frozenDialMs(readiness) },
     );
     this.name = 'TradeTunnelReadinessError';
     if (readiness) this.readiness = readiness;
@@ -127,6 +145,10 @@ const proxyTokenMissingBeforeDeadline = (config: any, detail: string, facts: obj
 
 /** The most of a request's deadline spent waiting for the socket to open and authorize. */
 export const READINESS_CAP_MS = 30_000;
+
+// Intensive hidden-tab throttling can fire a timer about a minute late; twice that margin means the
+// page was frozen (a sleeping laptop, a discarded tab), never just throttled.
+export const FROZEN_EXPIRY_MS = 120_000;
 
 export class TradeTunnelDisposedError extends Error {
   constructor(
@@ -525,16 +547,23 @@ const createAxiosHttpOverWebsocketAdapter = (
       );
       const timeoutMs = requestBudgetMs(kind, config.timeout);
       const deadline = startedAt + timeoutMs;
-      const timeoutFacts = () => ({
-        requestClass: kind,
-        budgetMs: timeoutMs,
-        elapsedMs: Math.max(0, Date.now() - startedAt),
-      });
+      // Set once the deadlines exist below; how far past its own deadline an expiry ran.
+      let expiryLateness = () => 0;
+      const timeoutFacts = () => {
+        const late = expiryLateness();
+        return {
+          requestClass: kind,
+          budgetMs: timeoutMs,
+          elapsedMs: Math.max(0, Date.now() - startedAt),
+          ...(late >= FROZEN_EXPIRY_MS ? { frozenMs: Math.floor(late) } : {}),
+        };
+      };
       const timeoutDetail = () => budgetDiagnostic(kind, timeoutMs, Date.now() - startedAt);
       // Socket open, clock sync and authorization are bounded on their own, so a slow
       // reconnect cannot spend the request's time; a long read (discovery) keeps the rest.
       const readinessDeadline = Math.min(deadline, Date.now() + READINESS_CAP_MS);
       let readying = true;
+      expiryLateness = () => Date.now() - (readying ? readinessDeadline : deadline);
       const readinessState = (): TradeTunnelReadiness => {
         const loop = howWebSocket.ws?.loopState;
         return {

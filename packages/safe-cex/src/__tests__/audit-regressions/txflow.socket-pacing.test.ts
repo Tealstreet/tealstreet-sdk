@@ -117,6 +117,7 @@ it('uses automatic reconnect for the reconnecting wrapper rather than disabling 
   const frames: string[] = [];
   vi.spyOn(wrapper, 'send').mockImplementation((text) => {
     frames.push(String(text));
+    return true;
   });
   const close = vi.spyOn(wrapper, 'close').mockImplementation(() => {});
   const reconnect = vi.spyOn(wrapper, 'reconnect').mockImplementation(() => {

@@ -17,6 +17,21 @@ or evidence of live private parity.
 | `live-smoke.integration.mjs` capture source | `2518faa18862055e5039a31b654eb8a1e7aec6ad4934f8db01048c0b5d351727` |
 | Node WASM used to capture, 12,172,135 bytes | `51e335bd0acd407f75b51b26bf780d083ea49bd720b9533c2fc2cc9906c2d3c3` |
 
+**TEAL-30 edit (2026-12-01).** The file is no longer byte-for-byte the capture.
+Rust now amends this USD-M limit with one native modify, so the amend is split
+into implementation-tagged records, as #3912 did for AsterDEX V3. TS keeps the
+original cancel (`DELETE` 1001), replacement (`POST` 1002), their two order
+pushes, and the cancel of 1002. Rust gets a `PUT` modify of 1001, two identical
+`AMENDMENT` pushes and the cancel of 1001. The second push keeps both
+implementations' frame counts, and so their quarter checkpoints, aligned. Every
+untagged record is unchanged. The strict report now declares the deliberate
+cancel-replace versus modify differences in `known-gate-failures.json`, beside
+the existing client-ID gap.
+
+| Artifact after the TEAL-30 edit | SHA-256 |
+| --- | --- |
+| JSONL, 61 records | `1babd1a669a6a5c6215c8ce7164e52e374bfcb70c8ff1e5ee8c867189e42e4be` |
+
 The 56 records contain six lifecycle commands: place, amend, cancel,
 cancel-symbol, change leverage and restore leverage. They also retain the
 recorder's separate authoritative verification session and its successful
@@ -24,8 +39,9 @@ cleanup result. The scripted upstream confirms no order remains afterward.
 
 Two checks serve different purposes:
 
-- `rust:test-live-smoke` generates a fresh capture and replays it through actual
-  TS and Rust implementations. Both must complete all six commands, satisfy
+- `rust:test-live-smoke` generates a fresh capture and replays it through the
+  actual Rust implementation (TS until TEAL-30: a Rust capture holds only the
+  native modify, not the cancel-replace answers TS needs). It must complete all six commands, satisfy
   protocol and checkpoint coverage, deliver a book through production egress,
   and have no unmatched requests, missing writes or invalid signatures. Its
   fault cases still check cleanup, ambiguous placement, stale settings and a

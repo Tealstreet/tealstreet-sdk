@@ -125,6 +125,8 @@ pub enum Pending {
     ExchangeInfo {
         rows: Vec<Market>,
         rejected: bool,
+        /// Each accepted row's PERCENT_PRICE, applied only when the catalogue publishes.
+        bands: Vec<(String, Option<trading::PriceBand>)>,
     },
     Daily,
     BookTickers,
@@ -708,6 +710,7 @@ impl BinanceFutures {
         &mut self,
         cx: &mut Cx<'_, Pending>,
         markets: Vec<Market>,
+        bands: Vec<(String, Option<trading::PriceBand>)>,
         response: Response<'_>,
         rejected: bool,
     ) {
@@ -723,6 +726,13 @@ impl BinanceFutures {
             self.discovery
                 .failed_after(cx, 0, self.background_paused_until - cx.now);
             return;
+        }
+        // Bands follow the markets they belong to: a failed read leaves both as they were.
+        for (symbol, band) in bands {
+            match band {
+                Some(band) => self.trading.price_band.insert(symbol, band),
+                None => self.trading.price_band.remove(&symbol),
+            };
         }
         let was_loaded = cx.store.loaded().markets;
         let previous_len = cx.store.markets().len();
@@ -1663,6 +1673,7 @@ impl Venue for BinanceFutures {
             Pending::ExchangeInfo {
                 rows: Vec::new(),
                 rejected: false,
+                bands: Vec::new(),
             },
         );
     }
@@ -1764,6 +1775,8 @@ impl Venue for BinanceFutures {
                             state.book.clear();
                             state.sync = Sync::Idle;
                         }
+                        // A new socket may restart the venue's update-id sequence.
+                        self.quote_update_ids.clear();
                     }
                     Channel::Private => self.on_private_open(cx),
                     Channel::Market | Channel::SpotTicker(_) => {}
@@ -1892,9 +1905,11 @@ impl Venue for BinanceFutures {
             Pending::Identity(_) | Pending::Options(_) | Pending::OptionsProduct(_) => {
                 unreachable!()
             }
-            Pending::ExchangeInfo { rows, rejected } => {
-                self.on_markets(cx, rows, response, rejected)
-            }
+            Pending::ExchangeInfo {
+                rows,
+                rejected,
+                bands,
+            } => self.on_markets(cx, rows, bands, response, rejected),
             Pending::Daily => self.source_finished(cx, source::DAILY, Ok(response)),
             Pending::BookTickers => self.source_finished(cx, source::BOOK, Ok(response)),
             Pending::PremiumIndex => self.source_finished(cx, source::PREMIUM, Ok(response)),
@@ -1914,6 +1929,7 @@ impl Venue for BinanceFutures {
             Pending::ExchangeInfo {
                 rows: markets,
                 rejected,
+                bands,
             } => {
                 let Ok(m) = serde_json::from_str::<SymbolInfo>(item) else {
                     *rejected = true;
@@ -1956,6 +1972,10 @@ impl Venue for BinanceFutures {
                         Some(lot) => self.trading.lot_minimum.insert(market.symbol.clone(), lot),
                         None => self.trading.lot_minimum.remove(&market.symbol),
                     };
+                    bands.push((
+                        market.symbol.clone(),
+                        trading::PriceBand::from_filters(&m.filters, self.is_spot()),
+                    ));
                     markets.push(market);
                 }
             }
@@ -2129,6 +2149,7 @@ impl Venue for BinanceFutures {
                     Pending::ExchangeInfo {
                         rows: Vec::new(),
                         rejected: false,
+                        bands: Vec::new(),
                     },
                 ),
                 source::DAILY => {
@@ -2151,6 +2172,9 @@ impl Venue for BinanceFutures {
             return;
         }
 
+        if self.on_trading_timer(cx, timer) {
+            return;
+        }
         for state in self.books.values_mut() {
             if matches!(state.sync, Sync::Cooldown(t) if t == timer) {
                 state.sync = Sync::Idle;

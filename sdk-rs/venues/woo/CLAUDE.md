@@ -87,3 +87,22 @@ An auth-frame status is a vendor status, not a measured HTTP upgrade response.
 An exact `errorMsg: "signature error"` supplies the closed `invalid signature`
 reason only when no recognized numeric code supplies one. Other message values
 remain discarded; this diagnostic grants no retry or recovery authority.
+An exact `"timestamp invalid"` supplies the closed `timestamp rejected (check this
+device's clock)`.
+
+The auth frame's `timestamp` is a JSON integer. WOO refuses the f64 form
+(`1700000000000.0`) with `"timestamp invalid"`; until TEAL-192 every Rust-build
+private stream sent it, so no WOO account received live order updates. Tests
+compare the raw frame, because parsed `Value`s can't tell the two forms apart.
+
+# Trailing-stop amends
+
+A WOO trailing-stop amend is one native `PUT /v3/algo/order/{id}` (TEAL-249): a refused edit
+leaves the stop working. The edit keeps WOO's high-water mark, so the callback is measured from
+it, not from last. See `sdk-rs/venues/woo/README.md` "Trailing-stop amends".
+
+# Entry-cancel TP/SL cascade
+
+Cancelling an unfilled single-lot WOO bracket entry also cancels its linked positional
+TP/SL (TEAL-182), unless a position on that side is open; a partly filled entry keeps it.
+Link and failure rules: `sdk-rs/venues/woo/README.md` "Entry-cancel TP/SL cascade".

@@ -296,7 +296,7 @@ fn generated_metadata_is_current_including_ts_inheritance_and_prompt_presets() {
 #[test]
 fn every_registered_ts_command_has_a_native_route_or_an_explicit_hosted_refusal() {
     let catalog: Vec<Value> = serde_json::from_str(include_str!("../src/catalog.json")).unwrap();
-    assert_eq!(catalog.len(), 58);
+    assert_eq!(catalog.len(), 59);
     for row in catalog {
         let mut p = port();
         let name = row["name"].as_str().unwrap();

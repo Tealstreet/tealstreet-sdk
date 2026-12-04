@@ -14,6 +14,11 @@ the malformed fields without their values. Degraded rows do not authorize
 amendments or clear uncertainty fences; a clean snapshot restores metadata.
 Private execution frames retain their strict decoder.
 
+A placement with `close: true` reduces exactly as `reduceOnly` does: hedge mode
+names the held side (`SELL`/`LONG`, `BUY`/`SHORT`) and one-way mode sends
+`reduceOnly`. Sending it as opening would open a second position, and BingX
+refuses that for its margin (`101204`). Stops with `close` keep `closePosition`.
+
 Hosts connect directly to REST `open-api.bingx.com`, internal public WebSocket
 `ws-market-swap.qq-os.com`, and private WebSocket `open-api-swap.bingx.com`.
 Gzip/deflate frames are inflated by the browser/Worker/native transport before
@@ -22,9 +27,14 @@ permitted CORS egress or a transport on a server/Worker; API allowlists must
 include that host's direct egress IP. The internal public host is not BingX's
 documented public protocol and remains a deployment dependency for TS parity.
 
-REST non-POST requests use `application/json; charset=utf-8`; POST retains
-`application/json`. The same valid media type applies to Spot and API-key-only
-listen-key renewal; header normalization does not change signing or query/body bytes.
+Only a POST, the one request with a body, declares `Content-Type: application/json`.
+GET, PUT and DELETE (Spot and listen-key renewal included) send no Content-Type, as
+BingX's reference client and the legacy TS wire did. BingX binds a DELETE that declares
+JSON from its empty body and answers 109400 "does not meet the requirements", whatever
+the query holds: every single cancel, and from #3828 every guarded TP/SL edit, failed
+that way (TEALSTREET-NEXT-EK1/E3F, TEAL-34). The old invalid `application/json,
+charset=utf-8` escaped this only because BingX did not read it as JSON. Header
+selection does not change signing or query/body bytes.
 
 Time-range fields (`startTime`/`endTime`, `startTs`/`endTs`) go out through
 `Params::time`, which floors to integer milliseconds. BingX answers 109400 ("The
@@ -43,9 +53,40 @@ update both hedge sides sequentially, matching the engine's symbol-level API.
 Legacy TS formats all placement rows before sending them, but does not validate
 every lot or TP/SL child for notional, require a MARKET last-price reference,
 or impose a combined native-write count limit. Ordinary quantity amendment
-checks normalized quantity bounds; atomic price replacement leaves its new
-notional and quantity rules to the venue. These known partial-placement cases
+checks normalized quantity bounds. These known partial-placement cases
 retain the pre-existing behavior rather than adding a new validation gate.
+
+An unguarded LIMIT price move uses native `cancelReplace`. BingX documents only
+`STOP_ON_FAILURE` (stop if the cancel fails) and `ALLOW_FAILURE` (place even if
+it fails); no mode keeps the original when the new order is refused
+([Cancel and Replace Order](https://github.com/BingX-API/api-ai-skills/blob/main/skills/swap-trade/api-reference.md)).
+So, unlike legacy TS, the replacement's quantity bounds and `tradeMinUSDT` value
+are checked first and a breach is refused `notSent` (TEAL-32). A hedge-mode close
+carries no `reduceOnly`, so it also takes this path and its check: such a close
+below `tradeMinUSDT` cannot be price-moved, and the original stays open.
+
+Both LIMIT price-move paths (`cancelReplace` and the closing limit's cancel,
+confirm, place) also check the `tradingRules` limit-price band before anything is
+sent (TEAL-51), so a `101211` refusal cannot cost the original. BingX publishes
+the ratios (`buyMinPrice`, `buyMaxPrice`, `sellMinPrice`, `sellMaxPrice`) but not
+the reference they multiply. A keyed live test has not yet settled it, so the
+move is refused only when it falls outside `[min × reference, max × reference]`
+for mark, index and last alike. That refuses only moves BingX would refuse
+whichever of them it uses. It needs a band cached in the last ten minutes and
+receipts of all three references from the last 5 s. Any that is missing is read
+once (unsigned `tradingRules?symbol&timestamp`, `premiumIndex?symbol`,
+`ticker?symbol`) under the command's preflight. A failed or unusable read refuses
+the move `notSent`. The final Claim of the first destructive write (the
+`cancelReplace`, or the closing limit's cancel) judges the band again, including
+on any re-sign. It uses the release time and current receipts, with no I/O, so a
+reference that moved or aged after admission still refuses `notSent`.
+
+A reply with a successful `cancelResult` and no accepted replacement says the
+order was cancelled, and is Unknown. Every other non-gateway refusal of the whole
+request says the order may have been cancelled. It is also Unknown, so the orders
+are re-read, even when the code table lists the code as a definite refusal.
+Gateway codes (100xxx), stale timestamps and missing-order replies precede the
+cancel: they claim neither and keep their outcome. None is ever resent.
 Protective edits are cancel, confirm, place, with no automatic put-back (#3828).
 The cancel reply alone must prove the id, terminal status and zero fill. A local
 row that changed or filled contradicts it; a row an orders snapshot dropped after
@@ -67,6 +108,147 @@ Attached SL and TP each send once at the normalized entry amount, independently
 of the entry lots (`bingx.exchange.ts:1567-1595`). Failure text counts accepted
 entry lots from the journal: accepted children never confirm a refused entry,
 and an accepted subset is described as a partially placed entry.
+
+## Entry-cancel TP/SL cascade (TEAL-179)
+
+Attached SL and TP are standalone TRIGGER_MARKET orders, so cancelling only the
+entry used to leave them live. Under TEAL-19 option c, cancelling an entry that has
+not filled at all also cancels its legs; a partly filled entry keeps them
+unchanged. The design follows OKX's (`../okx/README.md`, "Entry-cancel TP/SL
+cascade").
+
+**The link.** A single-lot bracket shares one client ID stem: `tslk` and 32
+lowercase hex characters. The entry's `clientOrderId` adds `e` and a mark naming
+the legs it was placed with (`b` both, `s` stop-loss, `t` take-profit); each leg's
+adds `s` or `t`. Generated plain IDs are 24 characters, so none has this shape,
+and a caller client ID starting with `tslk` is refused before any write.
+
+BingX documents `clientOrderId` for LIMIT and MARKET orders only (Place Order),
+so a TRIGGER_MARKET leg never answers to its link. TEALSTREET-NEXT-ET2: reading
+legs by their link named both legs of every cascaded entry "BingX has no record
+of it". Legs are therefore found by order ID, never by their link.
+
+**The cascade.** Only `CancelOrders` cascades; cancel-all already cancels every
+order on the symbol, and price moves never do. When the command covers a linked
+entry with no fill in the store, it runs as one serial Plan instead of independent
+calls, and its preflight carries a read role. After each linked entry's cancel:
+
+1. The cancel reply proves it when its row has the entry's ID, `CANCELLED` (or
+   `EXPIRED`) and `executedQty` 0. A row with a fill above 0 ends the cascade:
+   the legs stay.
+2. An already-gone entry (80016, 109421) or a reply without that row is read back
+   (`GET /openApi/swap/v2/trade/order?orderId`) and decided the same way.
+3. Each leg the entry names that this client placed is read by the order ID
+   BingX gave it (`GET /openApi/swap/v2/trade/order?orderId`). It is cancelled
+   only if BingX reports it NEW, PENDING, WORKING or PARTIALLY_FILLED, with that
+   order ID, no client ID or the exact linked one, the entry's contract,
+   TRIGGER_MARKET (or STOP_MARKET/TAKE_PROFIT_MARKET, see below), the opposite
+   side, and either `reduceOnly` or the entry's hedge position side, and this
+   command does not already cancel it. A leg read open whose cancel then
+   answers "order not exist" is named, never settled.
+4. A leg whose placement this client still has queued, in flight or unconfirmed
+   is named "may still be open": an open-orders read can't see it yet.
+5. A leg this client has no order ID for (placed before a reload, from another
+   client, or refused at placement), or whose remembered order BingX reports
+   cancelled by something other than this command (moved in the BingX app, say),
+   is decided by the symbol's open orders, as for an entry with no client ID
+   below: no conditional order open (other than this command's cancels and the
+   legs step 3 reads) settles it quietly; any other conditional order open is
+   named as a candidate.
+
+Moving a leg here cancels it and places a replacement with no client ID, which
+takes over the link, so cancelling the entry cancels the moved leg. A move needs
+a position on the leg's side, so the replacement may be STOP_MARKET or
+TAKE_PROFIT_MARKET; step 3 accepts those types only for an order ID it holds.
+A leg read cancelled while this client's move of it is still landing (or once
+its link points elsewhere) is named. An open-orders read keeps its warning when
+any stop move on the symbol overlapped it: one unsettled when the read was
+queued or answered, or one admitted in between, since its replacement may have
+landed after the snapshot.
+
+The link is read from the entry's store row. A BingX client ID never changes,
+so an order update or snapshot row that omits the optional field keeps the
+known one, and this client also remembers the links it placed and the order
+IDs of their legs (the last 256 brackets), so a row that arrived without its
+client ID still cascades. A row that has never
+carried its ID can't be followed. When its cancel reply shows a linked entry
+cancelled unfilled, the command fails naming that entry's legs as "may still be
+open". The entry's own reply row with a plain client ID, or a proven fill, lets
+it succeed. Any other confirmed cancel (a bare acknowledgement, an unreadable row
+or a missing client ID, as for an order placed in the BingX app) is decided by
+ONE read of the symbol's open orders (`GET /openApi/swap/v2/trade/openOrders`,
+TEAL-196), queued after every cancel in the command and shared by every such
+entry on that symbol:
+- no conditional order open (every row `LIMIT` or `MARKET`, or one this command
+  cancels): no leg can be left, so the cancel succeeds with no warning;
+- any other order open, of any type: the warning stays, naming each candidate's
+  order ID, type and side;
+- a failed, lost or unreadable read, or any row without an order ID: the warning
+  stays.
+
+A command covering such an entry runs as the cascade's serial Plan, with the same
+not-attempted reporting. An already-gone reply (80016/109421) is ruling 5's
+residual below.
+
+Legs come from BingX, not the store, so a cancel from any client (web,
+mobile/hosted, CLI) finds them, including before the stream delivers their rows.
+Hosted bracket submits carry no caller ID (`trigger_refuses_caller_id`), so they
+link too.
+
+Nothing is left open silently. Each of these ends the command naming the entry
+or leg that "may still be open":
+- a refused leg cancel, naming the leg's order ID and BingX's reply;
+- an entry not proven cancelled unfilled, or a failed read-back;
+- a leg this client placed that BingX has no record of (80016, 109421) by its
+  order ID, at any entry age: BingX gave it that ID, so an absence never proves
+  it gone;
+- a leg decided by the symbol's open orders when any conditional order is open
+  there, or when that read fails, is lost or is unreadable;
+- a leg row that fails the checks above, or in an unknown state;
+- a lost read, or a lost or engine-sealed leg cancel, which keeps its Unknown
+  outcome.
+
+Running serially, a call that fails before it is sent (for example, signing) or
+ends Unknown stops the command. Every cancel it never attempted then reports not
+cancelled, with that cause, in its `elements` row and in the terminal text. An
+engine-sealed 408/5xx reports the same, through the sealed evidence and the
+plan's failure words.
+Every terminal also names earlier unresolved legs and every cascade call left
+unsent. Past about 3.5 KB of detail it lists the linked entries instead, ending
+in "and N more". The cascade's reads and leg cancels add no `elements` rows.
+
+Entries placed before this change, split entries (above the market's maximum
+quantity) and entries whose price was moved with `cancelReplace` (the replacement
+gets a new plain ID) have no link and keep today's behaviour.
+
+**Residual.** A plain order whose caller ID was crafted in the link shape before
+this change reads as linked. Its legs are not ones this client placed, so the
+symbol's open orders decide them: any conditional order open there is named,
+never cancelled.
+
+A second residual (accepted, maintainer ruling 5): an unfilled entry whose rows have
+never carried its client ID, which another client already cancelled at BingX
+without cascading (the BingX UI or a pre-change build). Cancelling the stale row
+gets 80016/109421 with no row to read the link from, so the command succeeds and
+does not name the legs. The other client's cancel left them open, as it would
+without this change. Warning on every already-gone ID-less cancel, or reading
+each one back serially, was tried and dropped: both change ordinary cancels.
+
+A third residual (TEAL-196): the open-orders read can't see a leg whose placement
+is still in flight from another client, so an ID-less entry, or a linked entry
+whose legs another client is placing, cancelled within that window can succeed
+while its leg is placed after the read. This client's own bracket placements
+still in progress are named (step 4), and so is any of its stop moves that
+overlaps the read; a replacement this client saw acknowledged just before the
+read was queued, but that BingX doesn't list yet, is the same read-after-write
+window.
+
+**Live check: not yet run.** No team BingX key is available (KYB pending), so this
+ships on fixture tests built from BingX's published Cancel Order and Query Order
+replies (`tests/trading/entry_cancel_cascade.rs`). A live rerun, with a control on
+the unchanged build first, is tracked on TEAL-179. Production found the
+client-ID gap first (ET2); a live rerun should also confirm that a leg row read
+by order ID carries no `clientOrderId`.
 
 Prepared native writes use the shared `WritePlan` journal. Failures expose an
 ordered `elements` array covering each placed, refused, unknown and unsent lot

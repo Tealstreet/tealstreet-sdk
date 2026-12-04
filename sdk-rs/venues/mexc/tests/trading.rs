@@ -2352,10 +2352,23 @@ fn protective_price_edit_uses_native_modify_without_cancel() {
     assert_eq!(body["triggerPrice"], "54000");
     assert_eq!(body["trend"], 2);
     reply(&mut e, &edit, 400., r#"{"success":true,"code":0}"#);
-    assert!(!drained(&mut e).iter().any(|a| matches!(
+    let actions = drained(&mut e);
+    assert!(!actions.iter().any(|a| matches!(
         a,
         Action::Http(_) | Action::Notice(Notice::CommandFailed { .. })
     )));
+    // TEAL-215: a DELEGATED receipt settles applied only on the edited order's id.
+    let results: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Notice(Notice::CommandDone {
+                command: 91,
+                result,
+            }) => Some(result.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(results, [r#"["guarded"]"#], "{actions:?}");
 }
 #[test]
 fn protective_quantity_edit_never_cancels_with_stale_reference() {

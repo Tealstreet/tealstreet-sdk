@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { ExchangeError } from '@tealstreet/safe-cex-wasm/host';
+import { EngineHost, ExchangeError } from '@tealstreet/safe-cex-wasm/host';
 import { BaseExchange } from '../../exchanges/base';
 import { PAGE_MARKETS_MISSING, RustEngineExchange, setWasmEngineLoader } from '../../exchanges/rust/rust.exchange';
 import { FrameStore } from '../../store/frameStore';
@@ -107,6 +107,62 @@ describe('RustEngineExchange command reports', () => {
   });
 });
 
+// Sentry TEALSTREET-NEXT-EQV/EQZ: the page engine's host rejects a read whose request was never
+// answered with its closed transport text. It must classify like the worker path, so a listed read
+// is tagged for the sink's EGZ policy while an order or cancel keeps its untagged error report.
+describe('RustEngineExchange page-engine transport failures', () => {
+  const pageEngine = (message: string) => {
+    const engine = {
+      // The engine's CommandFailed wire shape: legacy text plus an untyped VenueError detail.
+      command: (json: string) =>
+        JSON.stringify([{ op: 'done', command: JSON.parse(json).command, error: message, detail: { message } }]),
+    };
+    const host = new EngineHost(
+      engine as never,
+      { now: () => 0, setTimeout: () => 0, clearTimeout: () => {} } as never,
+      {},
+      { commandTimeoutMs: 1_000 },
+    );
+    setWasmEngineLoader(() => new Promise(() => {}));
+    const value = new RustEngineExchange('okx', { key: '', secret: '', publicDataOnly: true }, new FrameStore());
+    exchanges.push(value);
+    Object.assign(value as unknown as Record<string, unknown>, {
+      capabilityRecord: JSON.parse(engineCapabilities('okx')),
+      host: { command: (command: unknown) => host.command(command as never), dispose: () => {}, flush: () => {} },
+    });
+    return value as unknown as { command: (command: { op: string }) => Promise<unknown> };
+  };
+
+  it.each([
+    ['HTTP transport request failed (cause: disconnect)', 'network'],
+    ['HTTP transport request failed (cause: direct-fetch)', 'network'],
+    ['Request timed out', 'timeout'],
+  ])('tags a candle read failing with %s as a transient read', async (message, kind) => {
+    await expect(pageEngine(message).command({ op: 'fetchCandles' })).rejects.toMatchObject({ message, kind });
+    expect(reportedTags()).toMatchObject({ transient_read_op: 'fetchCandles', error_kind: kind });
+    expect(exchangeErrorLogged()).toBe(false);
+  });
+
+  it.each(['placeOrders', 'cancelOrders'])('reports a %s transport failure untagged, at error level', async (op) => {
+    const message = 'HTTP transport request failed (cause: disconnect)';
+    const error = await pageEngine(message)
+      .command({ op })
+      .catch((reason: unknown) => reason);
+    expect(error).toMatchObject({ message, command: op });
+    expect(error).not.toHaveProperty('kind');
+    expect(reportedTags()).not.toHaveProperty('transient_read_op');
+    expect(reportedTags()).not.toHaveProperty('error_kind');
+    expect(exchangeErrorLogged()).toBe(true);
+  });
+
+  it('reports an answered candle read failure untagged, at error level', async () => {
+    const message = 'HTTP transport request failed (cause: response-decode)';
+    await expect(pageEngine(message).command({ op: 'fetchCandles' })).rejects.toThrow(message);
+    expect(reportedTags()).not.toHaveProperty('transient_read_op');
+    expect(exchangeErrorLogged()).toBe(true);
+  });
+});
+
 // Sentry TEALSTREET-NEXT-ECD: a venue's kline rate limit is paced by the chart's shared history
 // backoff, which owns its visibility. The command boundary leaves a warning breadcrumb only.
 describe('RustEngineExchange rate-limited candle reads', () => {
@@ -150,6 +206,48 @@ describe('RustEngineExchange rate-limited candle reads', () => {
     const error = rateLimited(fields);
     const { exchange, errors } = rust(error);
     await expect(exchange.command({ op })).rejects.toBe(error);
+    expect(errors).toHaveBeenCalledOnce();
+    expect(captureException).toHaveBeenCalledOnce();
+  });
+});
+
+// Sentry TEALSTREET-NEXT-EM8: a symbol the venue does not list (another venue's id, a delisting)
+// has no klines. The chart that asked owns the visible no-data state; nothing is a Sentry event.
+describe('RustEngineExchange unsupported candle reads', () => {
+  const unlisted = (fields: Record<string, unknown> = {}) => {
+    const message = 'Bybit klines: ENA-PERP is not a listed Bybit market';
+    return new ExchangeError(message, { message, kind: 'unsupported', outcome: 'notSent', ...fields });
+  };
+  const rust = (reject: unknown) => {
+    setWasmEngineLoader(() => new Promise(() => {}));
+    const value = new RustEngineExchange('bybit', { key: '', secret: '', publicDataOnly: true }, new FrameStore());
+    exchanges.push(value);
+    Object.assign(value as unknown as Record<string, unknown>, {
+      capabilityRecord: JSON.parse(engineCapabilities('bybit')),
+      host: { command: () => Promise.reject(reject), dispose: () => {}, flush: () => {} },
+    });
+    const errors = vi.fn();
+    value.on('error', errors);
+    return { exchange: value as unknown as { command: (command: { op: string }) => Promise<unknown> }, errors };
+  };
+
+  it.each([
+    ['refused before sending', {}],
+    ['refused natively after a delisting', { outcome: undefined, venueCode: '10001' }],
+  ])('rejects to its caller with no error event or report when %s', async (_name, fields) => {
+    const error = unlisted(fields);
+    const { exchange, errors } = rust(error);
+    await expect(exchange.command({ op: 'fetchCandles' })).rejects.toBe(error);
+    expect(errors).not.toHaveBeenCalled();
+    expect(captureException).not.toHaveBeenCalled();
+    expect(exchangeErrorLogged()).toBe(false);
+    expect(vi.mocked(console.warn).mock.calls.flat().join(' ')).toContain('candle read unavailable');
+  });
+
+  it('still reports an unsupported failure of another op', async () => {
+    const error = unlisted();
+    const { exchange, errors } = rust(error);
+    await expect(exchange.command({ op: 'fetchOrderBook' })).rejects.toBe(error);
     expect(errors).toHaveBeenCalledOnce();
     expect(captureException).toHaveBeenCalledOnce();
   });

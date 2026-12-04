@@ -9,7 +9,7 @@ automatic resend. `KNOWN-ISSUE: TS sends above-max; venue refuses`.
 
 Reference: `packages/safe-cex/src/__tests__/reference/coinbase/coinbase.exchange.ts:1659`
 (normalization), `:1772` (single request) and `:1573` (native edit maximum).
-Native edit and INTX replacement checks retain their existing bounds.
+Native edits retain their existing bounds.
 Placement batches dispatch serially and stop on the first refusal or uncertain
 response, matching `packages/safe-cex/src/exchanges/base.ts:1111-1114` and the
 Coinbase reference's `placeOrder` at `:1612-1641`. A terminal failure preserves
@@ -242,10 +242,13 @@ closed classifier rather than a second local table. HTTP bearer tokens are excha
 before expiry, and attached only by the engine's session callbacks.
 
 Market and limit entry support IOC/FOK; limits also support GTC and post-only
-with `reject_post_only`, so the gateway cannot silently move a post-only price.
+with `reject_post_only`, so the gateway cannot silently move a post-only price;
+a proven `11054` post_only_reject's message ends with `POST_ONLY_REFUSED` (TEAL-209).
 `amount` is in base-coin units for these linear USDC perpetuals. Native
 `reduce_only` also implements explicit closes. Amend uses `private/edit`,
-preserving the native ID and cumulative fills. Cancel supports one or more IDs,
+preserving the native ID and cumulative fills. Every amend on an INTX account
+takes this path or is refused before I/O; the Advanced Trade cancel-then-replace
+amend was unreachable and was removed (TEAL-248). Cancel supports one or more IDs,
 all orders on an instrument, and `VenueAction::CancelAccountOrders` for the
 gateway account. Bulk cancellation acknowledgements prove a count; they do not
 invent per-order terminal states.
@@ -271,11 +274,14 @@ snapshot readmission independently of displayed exit prices. A queued amendment
 rechecks linked identity and instrument uncertainty after authentication.
 
 Client IDs map to `label` (at most 64 bytes). **The gateway does not guarantee
-label uniqueness or server-side idempotency.** This engine reserves each label
-once, including after a rejection or loss, and never repeats a released write.
-Reservations are bounded to 4096 labels per engine lifetime; reaching the bound
-requires an engine restart and fresh IDs. This does not deduplicate submissions
-made by another client or a previous engine instance.
+label uniqueness or server-side idempotency.** This engine refuses a label
+that is among its 4096 most recent placement labels (kept through rejection or
+loss), still awaiting read-back, or on any live order in the account store, and
+never repeats a released write. A full window evicts its oldest label rather
+than refusing new placements, so a long-running engine never runs out of IDs.
+An evicted label whose order is terminal may be reused. This does not
+deduplicate submissions by another client or a previous engine instance beyond
+the live orders it can see.
 
 Timeouts, transport loss, mismatched acknowledgements and unlisted RPC errors
 finish as Unknown. Reconciliation reads the primary account by label/native ID,
@@ -355,7 +361,7 @@ HTTP tokens bind the DRB auth URI; WebSocket tokens omit it. Both retain the
 existing `coinbase-jws` host format and the gateway's CDP issuer claims through
 the shared private-session and trading transport.
 Engine-owned signer slots select by request purpose: account/history reads can
-use the read key; catalogue, permission checks, amend proofs and private socket
+use the read key; catalogue, permission checks and private socket
 authentication use the primary key. A refused read key pins subsequent reads to
 the primary signer and egress through the same selection boundary.
 See `docs/plans/callers/coinbase-hosted-signing.md` at the repository root for

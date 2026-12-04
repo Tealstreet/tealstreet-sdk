@@ -672,6 +672,7 @@ impl Registry {
                 for reason in [
                     crate::envelope::ModeTransitionRefusal::Busy,
                     crate::envelope::ModeTransitionRefusal::Unavailable,
+                    crate::envelope::ModeTransitionRefusal::Changed,
                 ] {
                     if error == reason.reason() {
                         return ProbeRefusal {

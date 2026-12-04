@@ -203,27 +203,17 @@ fn a_refused_replacement_puts_back_the_native_rate_and_activation_price() {
     assert_eq!(param(&put_back.url, "reduceOnly").as_deref(), Some("true"));
 }
 
-/// Master's bytes for an ordinary limit amend: cancel, then the same order at the new price.
+/// An ordinary USD-M limit amend is one native modify of the same order.
 #[test]
 fn an_ordinary_limit_amend_is_unchanged() {
     let mut h = ready();
     amend(&mut h, 6, "77", 91.0);
-    let cancel = h.take("/fapi/v1/order");
+    let modify = h.take("/fapi/v1/order");
     assert_eq!(
-        format!("{} {}", cancel.method.as_str(), cancel.url),
-        "DELETE https://fapi.binance.com/fapi/v1/order?symbol=BTCUSDT&orderId=77&timestamp=1000&recvWindow=20000&signature=a396f38a4dd1e09374a8f86f2de6c0e4759c0d7a3b8624452724a408a838efaa"
+        format!("{} {}", modify.method.as_str(), modify.url),
+        "PUT https://fapi.binance.com/fapi/v1/order?symbol=BTCUSDT&orderId=77&side=BUY&quantity=0.1&price=91&timestamp=1000&recvWindow=20000&signature=96b630e9c78ebf287ebdef4c6a193ffff666d652ba439981feb5dbe50f7953d4"
     );
-    h.reply(
-        cancel.id,
-        200,
-        "",
-        r#"{"symbol":"BTCUSDT","orderId":77,"clientOrderId":"abc","origQty":"0.100","executedQty":"0","status":"CANCELED"}"#,
-    );
-    let replacement = h.take("/fapi/v1/order");
-    assert_eq!(
-        format!("{} {}", replacement.method.as_str(), replacement.url),
-        "POST https://fapi.binance.com/fapi/v1/order?symbol=BTCUSDT&positionSide=BOTH&side=BUY&type=LIMIT&quantity=0.1&price=91&timeInForce=GTC&newClientOrderId=x-s3vFFRQpknoku1vzPM4NJqegqfwzt&timestamp=1000&recvWindow=20000&signature=2497438551c31356f2a51abcb5fc2cf998e9001272ff0910b7c1cc65346aedc5"
-    );
+    assert!(!h.has_request("/fapi/v1/order"));
 }
 
 /// The native rate is captured when the amend is admitted: an open-orders refresh that

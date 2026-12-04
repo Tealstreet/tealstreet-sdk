@@ -462,7 +462,16 @@ fn created_cancel_ack_waits_for_private_finality_without_tombstone() {
 #[test]
 fn created_amend_ack_never_sends_replacement_without_private_finality() {
     let (mut e, socket) = authenticated("OneWay");
-    e.store_mut().upsert_order(order("old"));
+    // A bracketed limit still cancels and re-places; a plain one is replaced natively.
+    let mut parent = order("old");
+    parent.stop_loss = Some(68000.);
+    e.store_mut().upsert_order(parent);
+    let mut sl = order("old__stop_loss");
+    sl.parent_id = Some("old".into());
+    sl.kind = OrderType::StopLoss;
+    sl.trigger_type = Some(StopTriggerType::LastPrice);
+    sl.price = 68000.;
+    e.store_mut().upsert_order(sl);
     let actions = command(
         &mut e,
         Command::AmendOrder {
