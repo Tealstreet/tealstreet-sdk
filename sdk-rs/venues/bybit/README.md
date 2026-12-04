@@ -107,6 +107,16 @@ with `Variant::Hyrotrader` through the normal signing-provider setup.
   and REST snapshots. A timeout/transport failure is not proof of a rejected
   order; retain the existing identity-based reconciliation before retrying.
 
+## Unknown public topics
+
+A public `success:false` frame whose `ret_msg` reads `handler not found, topic:<topic>`
+(an expired dated contract's ticker still in the catalogue, TEALSTREET-NEXT-EW1)
+retires each named topic the feed currently wants: it is unsubscribed, never
+replayed on that category's reconnects, and reported once as a warning. A repeat
+refusal of a retired topic is not reported. A refusal naming no wanted topic stays
+an error. The market itself leaves on the next market refresh, which replaces the
+catalogue.
+
 ## Balance between wallet events
 
 Bybit's `wallet` and `position` topics push on fills, fees and transfers, never on

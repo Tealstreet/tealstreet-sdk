@@ -3,12 +3,16 @@
 ## Missing public subscriptions
 
 Native public WS `60018` refusals retire only an exact currently desired topic,
-bound by returned `arg` or the native `<channel> subscribe for <instId> doesn't
-exist` message. The adapter refreshes instruments once for each newly retired
-topic and excludes that topic from reconnect replay for this engine's lifetime.
-Cached market identities remain available to financial state; a refreshed
-catalogue can omit the refused instrument without deleting those cached rows.
-Private/business errors, unbound refusals and other public topics are unchanged.
+bound by returned `arg`, OKX's `...channel:<channel>,instId:<instId> doesn't
+exist. ...` message (TEALSTREET-NEXT-E76, any channel) or the exact
+`<channel> subscribe for <instId> doesn't exist`. A retired topic is excluded
+from reconnect replay for this engine's lifetime and reported once, as a
+warning; a repeat refusal of it (a reconnect race, the unsubscribe's own
+refusal) is not reported again. Retirement refreshes instruments at most once a
+minute. A complete refreshed catalogue drops instruments OKX no longer lists
+unless the account holds a position or order in them; a partial one only adds
+and updates. Private/business errors, unbound refusals and other public topics
+are unchanged, and stay errors.
 
 ## Historical fill fees
 

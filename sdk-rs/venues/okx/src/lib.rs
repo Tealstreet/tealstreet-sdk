@@ -27,10 +27,13 @@ use safe_cex_engine::{
     Command, CommandId, CredentialSlot, Cx, Method, PublicFeedPolicy, Response, SocketId, TimerId,
     Venue, num,
 };
+use socket_codec::MissingTopic;
 use std::collections::{HashMap, HashSet};
 
 const PUBLIC: usize = 0;
 const BUSINESS: usize = 2;
+/// A burst of refusals for one delisted instrument asks for one catalogue read.
+const RETIRED_REFRESH_MS: f64 = 60_000.;
 
 #[derive(Clone, Default, Debug)]
 pub struct Options {
@@ -136,6 +139,8 @@ pub struct Okx {
     connections: [Connection; 3],
     /// Exact missing public topics stay retired across socket reconnections.
     refused_public_topics: HashSet<String>,
+    /// When a retired topic last asked for a catalogue refresh.
+    retired_refresh_at: Option<f64>,
     books: HashMap<String, BookState>,
     marks: HashSet<String>,
     indexes: HashSet<String>,
@@ -260,6 +265,7 @@ impl Okx {
             live_tickers: Default::default(),
             skipped_instruments: HashSet::new(),
             refused_public_topics: HashSet::new(),
+            retired_refresh_at: None,
             skipping_instruments: HashSet::new(),
             catalogue_partial: false,
         }
@@ -1120,12 +1126,29 @@ impl Venue for Okx {
             return;
         };
         if message.event == "error" {
-            if channel == PUBLIC && self.retire_missing_public_topic(cx, &message) {
-                self.subscribe(cx, PUBLIC);
-                self.load_catalogue(cx);
-            }
+            let missing = if channel == PUBLIC {
+                self.retire_missing_public_topic(cx, &message)
+            } else {
+                None
+            };
+            let level = match missing {
+                // Already reported: a reconnect race or the unsubscribe's own refusal.
+                Some(MissingTopic::Repeat) => return,
+                Some(MissingTopic::Retired) => {
+                    self.subscribe(cx, PUBLIC);
+                    if self
+                        .retired_refresh_at
+                        .is_none_or(|at| cx.now - at >= RETIRED_REFRESH_MS)
+                    {
+                        self.retired_refresh_at = Some(cx.now);
+                        self.load_catalogue(cx);
+                    }
+                    Level::Warn
+                }
+                None => Level::Error,
+            };
             cx.notice(
-                Level::Error,
+                level,
                 code::SUBSCRIPTION_REJECTED,
                 format!("OKX {}: {}", message.code, message.msg),
             );
@@ -1627,7 +1650,21 @@ impl Venue for Okx {
                     break 'settle;
                 }
                 let was_loaded = cx.store.loaded().markets;
+                // A complete catalogue drops what OKX no longer lists (a delisting);
+                // an instrument the account still holds a position or order in stays.
+                let listed: Option<HashSet<String>> = (!incomplete && !self.catalogue_partial)
+                    .then(|| rows.iter().map(|row| row.id.clone()).collect());
                 let mut merged = cx.store.markets().to_vec();
+                let before = merged.len();
+                if let Some(listed) = &listed {
+                    let store = &*cx.store;
+                    merged.retain(|market| {
+                        listed.contains(&market.id)
+                            || store.positions().iter().any(|p| p.symbol == market.symbol)
+                            || store.orders().iter().any(|o| o.symbol == market.symbol)
+                    });
+                }
+                let removed = merged.len() != before;
                 let mut added = false;
                 for row in rows {
                     if let Some(old) = merged.iter_mut().find(|old| old.id == row.id) {
@@ -1666,8 +1703,10 @@ impl Venue for Okx {
                     if !authenticated {
                         self.account_start(cx);
                     }
-                } else if added {
-                    self.ticker_seed(cx, true);
+                } else if added || removed {
+                    if added {
+                        self.ticker_seed(cx, true);
+                    }
                     if self.connections[PUBLIC]
                         .feed
                         .and_then(|f| cx.socket_epoch(f))

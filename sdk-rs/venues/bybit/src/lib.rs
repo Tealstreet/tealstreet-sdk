@@ -235,6 +235,9 @@ struct Connection {
     tickers_capped: bool,
     /// Reference values established by this socket's ticker snapshot lineage.
     ticker_references: HashMap<String, [Option<f64>; 3]>,
+    /// Topics Bybit refused as unknown ("handler not found", e.g. an expired
+    /// dated contract): never replayed on this feed's reconnects.
+    refused_topics: HashSet<String>,
 }
 
 impl Connection {
@@ -245,6 +248,7 @@ impl Connection {
             feed: None,
             tickers_capped: false,
             ticker_references: HashMap::new(),
+            refused_topics: HashSet::new(),
         }
     }
 }
@@ -1441,7 +1445,9 @@ impl BybitLinear {
                 .filter(|symbol| self.owns_symbol(symbol))
                 .map(|symbol| format!("publicTrade.{symbol}")),
         );
-        let tickers = self.ticker_topics(cx);
+        let mut tickers = self.ticker_topics(cx);
+        topics.retain(|topic| !self.public.refused_topics.contains(topic));
+        tickers.retain(|topic| !self.public.refused_topics.contains(topic));
         let room = MAX_INTERESTS.saturating_sub(topics.len());
         let capped = tickers.len() > room;
         topics.extend(tickers.into_iter().take(room));
@@ -1500,8 +1506,9 @@ impl BybitLinear {
             }
             topics.extend(ticker);
         }
+        topics.retain(|topic| !self.public.refused_topics.contains(topic));
         for ticker in self.ticker_topics(cx) {
-            if topics.contains(&ticker) {
+            if topics.contains(&ticker) || self.public.refused_topics.contains(&ticker) {
                 continue;
             }
             if topics.len() + held == HYRO_TOPICS_PER_CONNECTION {
@@ -2090,6 +2097,45 @@ impl BybitLinear {
         }
     }
 
+    /// Bybit's `handler not found, topic:<topic>` refuses a topic it does not
+    /// know, such as an expired dated contract's ticker. Each desired topic it
+    /// names is retired for this feed; `Some(true)` when one is newly retired,
+    /// `Some(false)` when all were already, `None` when it names none we want.
+    fn retire_unknown_topics(&mut self, cx: &Cx<'_, Pending>, message: &str) -> Option<bool> {
+        if !message.contains("handler not found") {
+            return None;
+        }
+        let named: Vec<&str> = message
+            .split("topic:")
+            .skip(1)
+            .filter_map(|rest| {
+                let topic = rest.split([',', ' ']).next()?.trim();
+                (!topic.is_empty()).then_some(topic)
+            })
+            .collect();
+        if named.is_empty() {
+            return None;
+        }
+        if named
+            .iter()
+            .all(|topic| self.public.refused_topics.contains(*topic))
+        {
+            return Some(false);
+        }
+        // Bind the refusal to a real desired interest, never arbitrary wire input.
+        let desired = self.public_interests(cx).0;
+        let mut retired = false;
+        for topic in named {
+            if desired
+                .iter()
+                .any(|interest| interest.key.as_ref() == topic)
+            {
+                retired |= self.public.refused_topics.insert(topic.to_owned());
+            }
+        }
+        retired.then_some(true)
+    }
+
     fn on_public_frame(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
         let Some(topic) = topic(text) else {
             if let Ok(frame) = serde_json::from_str::<OpFrame>(text)
@@ -2097,8 +2143,17 @@ impl BybitLinear {
             {
                 let op = frame.op.as_deref().unwrap_or_default();
                 let message = frame.ret_msg.as_deref().unwrap_or_default();
+                let level = match self.retire_unknown_topics(cx, message) {
+                    // Already reported: a reconnect race or the unsubscribe's own refusal.
+                    Some(false) => return,
+                    Some(true) => {
+                        self.sync_public_interests(cx);
+                        Level::Warn
+                    }
+                    None => Level::Error,
+                };
                 cx.notice(
-                    Level::Error,
+                    level,
                     code::SUBSCRIPTION_REJECTED,
                     format!("[WS]{op}:{message}"),
                 );
