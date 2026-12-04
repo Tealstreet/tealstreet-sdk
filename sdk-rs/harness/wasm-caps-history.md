@@ -3672,3 +3672,16 @@ Cause: #3989's GRVT entry-cancel cascade in `sdk-rs/venues/grvt`.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18842610 (job 145140376867) | 18839552 | 18852864 |
+
+## 2026-12-04 — #3989 raises caps at e695e106
+
+GRVT entry-cancel cascade (TEAL-183), after master 57636bd4. At #3989 head `e695e106`, Rust SDK run 47374956847 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `57636bd4` (CI's merged master; master run 47374568588): combined +61303 B (master 18881754 B).
+Cause: #3989's GRVT entry-cancel cascade in `sdk-rs/venues/grvt`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18943057 (job 145188454226) | 18892800 | 18954240 |
