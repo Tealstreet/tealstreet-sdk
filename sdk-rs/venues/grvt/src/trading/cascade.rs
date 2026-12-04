@@ -71,7 +71,14 @@ fn entry_link(id: &str) -> Option<(&str, &'static [OrderType])> {
 /// A client ID that rules a bracket out: a canonical GRVT client ID outside the
 /// link namespace, or a leg's own ID. Blank or malformed IDs prove nothing.
 fn rules_out(id: &str) -> bool {
-    (valid_client(id) && !reserved(id)) || leg_link(id)
+    (venue_client(id) && !reserved(id)) || leg_link(id)
+}
+/// Any canonical client ID GRVT accepts (unsigned 64-bit), including ones
+/// outside the range this SDK places, as an order placed elsewhere may carry.
+fn venue_client(id: &str) -> bool {
+    !id.starts_with('0')
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && id.parse::<u64>().is_ok_and(|n| n > 0)
 }
 /// A leg's own client ID: it is no entry, so it names no legs.
 fn leg_link(id: &str) -> bool {
@@ -342,6 +349,14 @@ impl Linked {
             self.leg(kind, read)
         )
     }
+    /// A leg kept because the entry may have filled: removing it may leave a
+    /// position unprotected, so the user checks the entry before changing it.
+    fn leg_kept(&self, kind: OrderType, reason: &str) -> String {
+        format!(
+            "The {} wasn’t cancelled, so it may still be open: the entry may have filled ({reason}). Check the entry’s fills and your position before changing it",
+            self.leg(kind, true)
+        )
+    }
     fn settle_leg(&mut self, kind: OrderType) {
         self.owed.retain(|owed| owed.kind != kind);
     }
@@ -593,7 +608,7 @@ impl Cascade {
             Execution::Doubt(reason) => reason,
         };
         entry.settle_leg(kind);
-        let open = entry.leg_unknown(kind, true, reason);
+        let open = entry.leg_kept(kind, reason);
         let cut = (!entry.cut.is_empty()).then(|| entry.cut_note(None, Some(reason)));
         self.note(index, Hazard::Open, open);
         if let Some(text) = cut {
@@ -729,6 +744,12 @@ impl Cascade {
         let decoded = decode_order(raw.result.get(), cx.store, cx.now)?;
         let state: CancelState<'_> =
             serde_json::from_str(raw.result.get()).map_err(|_| "its status is missing")?;
+        // GRVT client IDs are scoped to a subaccount: another's row proves nothing.
+        let owner: Owner<'_> =
+            serde_json::from_str(raw.result.get()).map_err(|_| "its details couldn’t be read")?;
+        if !owner.account.is_empty() && Some(&*owner.account) != grvt.trade_account().ok() {
+            return Err("GRVT answered for another subaccount".into());
+        }
         let order = &decoded.order;
         if let Some(native) = &entry.native
             && decoded.native_id.as_deref() != Some(native.as_str())
@@ -986,13 +1007,13 @@ impl Cascade {
         let mut parts = Vec::new();
         if !unprotected.is_empty() {
             parts.push(format!(
-                "{UNCONFIRMED_ORDER} Entries {} filled or may have filled during the cancel after their stop-loss or take-profit was cancelled, so those positions may be unprotected. Place them again if you still want them",
+                "{UNCONFIRMED_ORDER} Entries {} filled or may have filled during the cancel after their stop-loss or take-profit was cancelled, or may have been, so those positions may be unprotected. Check which of their stop-loss and take-profit orders remain, and place again only those that are gone",
                 listed(&unprotected, budget)
             ));
         }
         if !open.is_empty() {
             parts.push(format!(
-                "Stop-loss and take-profit orders placed with {} may still be open. Check your open orders and cancel any you no longer want",
+                "Stop-loss and take-profit orders placed with {} may still be open. Check those entries’ fills and your open orders before cancelling any",
                 listed(&open, budget)
             ));
         }
@@ -1000,6 +1021,12 @@ impl Cascade {
     }
 }
 
+/// The subaccount an order row names; blank when it names none.
+#[derive(Deserialize)]
+struct Owner<'a> {
+    #[serde(borrow, rename = "sa", alias = "sub_account_id", default)]
+    account: Text<'a>,
+}
 /// `ids` joined within `budget` bytes, ending in "and N more" past it (ruling 3).
 fn listed(ids: &[&str], budget: usize) -> String {
     let mut text = String::new();

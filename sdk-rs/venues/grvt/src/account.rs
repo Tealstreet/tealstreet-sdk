@@ -1182,9 +1182,22 @@ struct Traded<'a> {
     time: Text<'a>,
 }
 impl Traded<'_> {
-    fn executed(&self) -> bool {
-        self.traded.iter().any(|traded| traded.0 > 0.)
+    /// Unknown unless every traded size is a valid quantity: a malformed one
+    /// is no proof of zero.
+    fn executed(&self) -> Option<bool> {
+        if self.traded.is_empty() {
+            return None;
+        }
+        self.traded
+            .iter()
+            .map(|traded| executed(traded.0))
+            .try_fold(false, |any, one| Some(any || one?))
     }
+}
+/// Whether a reported quantity is an execution; `None` for one that is no
+/// valid quantity (negative or not finite).
+fn executed(quantity: f64) -> Option<bool> {
+    (quantity.is_finite() && quantity >= 0.).then_some(quantity > 0.)
 }
 /// A row's account, native and client IDs, whether it reports an execution,
 /// and its GRVT time (0 when unreadable).
@@ -1199,11 +1212,11 @@ fn report(row: &str, kind: Row) -> Option<Report<'_>> {
     match kind {
         Row::Order => serde_json::from_str::<SightedOrder<'_>>(row).ok().map(|r| {
             let client = r.metadata.map(|m| m.client_id).unwrap_or_default();
-            let executed = r.state.as_ref().map(Traded::executed);
+            let executed = r.state.as_ref().and_then(Traded::executed);
             (r.account, r.native, client, executed, time(&r.state))
         }),
         Row::State => serde_json::from_str::<SightedState<'_>>(row).ok().map(|r| {
-            let executed = r.state.as_ref().map(Traded::executed);
+            let executed = r.state.as_ref().and_then(Traded::executed);
             (
                 Text::default(),
                 r.native,
@@ -1217,7 +1230,7 @@ fn report(row: &str, kind: Row) -> Option<Report<'_>> {
                 r.account,
                 r.native,
                 r.client,
-                r.size.map(|size| size.0 > 0.),
+                r.size.and_then(|size| executed(size.0)),
                 r.time.parse().unwrap_or(0),
             )
         }),

@@ -104,8 +104,10 @@ never splits an order, so every bracket links.
 entry's cancel is acknowledged, the same command:
 
 1. reads the entry back (`lite/v1/order`). A fill above 0 ends the cascade
-   there. The row must carry the entry's exact linked client ID (and its
-   native ID, when known), symbol and side, and say `CANCELLED`;
+   there. The row must carry the entry's exact linked client ID and a native
+   ID (the one already known, if any), this subaccount when it names one
+   (GRVT scopes client IDs to a subaccount), symbol and side, and say
+   `CANCELLED`. A malformed traded size is no proof of zero;
 2. reads `lite/v1/open_orders`. GRVT lists pending trigger orders there, and
    `lite/v1/order` answers 404 for them (live check), so the legs come from
    this snapshot, not the store;
@@ -247,8 +249,10 @@ on. In a command that covers a linked entry, a failed user cancel also lists
 the cancels it left unattempted; other cancels keep today's text. Past about
 3.5 KB of detail, each hazard keeps its own warning and lists its entries,
 ending in "and N more" (ruling 3): legs cancelled for an entry that filled or
-may have ("may be unprotected. Place them again"), and legs that may still be
-open. The opening clause says not every leg was cancelled only when one may
+may have, or whose cancel's outcome is unknown ("check which remain, and
+place again only those that are gone"), and legs that may still be open
+("check those entries' fills and your open orders before cancelling any"). A
+leg kept because its entry may have filled is never called safe to cancel. The opening clause says not every leg was cancelled only when one may
 still be open; otherwise it says a fill may have left the position unprotected.
 NX keeps a warning on screen only by an exact phrase (`unmanagedOrderRisk.ts`):
 every possibly-open note says `may still be open`, and every unprotected note

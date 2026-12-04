@@ -1344,7 +1344,7 @@ fn a_compacted_bulk_cancel_keeps_the_unprotected_warning() {
     let text = &error.message;
     assert!(text.contains(&format!("Entries {}", entries[0])), "{text}");
     assert!(
-        text.contains("so those positions may be unprotected. Place them again"),
+        text.contains("so those positions may be unprotected. Check which of their stop-loss and take-profit orders remain, and place again only those that are gone"),
         "{text}"
     );
     assert!(!text.contains("may still be open"), "{text}");
@@ -1930,7 +1930,7 @@ fn only_this_accounts_report_of_this_entry_counts_as_its_fill() {
             let error = failure(&actions);
             assert!(
                 error.message.contains(&format!(
-                    "stop-loss {SL} of cancelled entry {ENTRY} may still be open (GRVT reported a fill that couldn’t be matched to it for certain)"
+                    "stop-loss {SL} of cancelled entry {ENTRY} wasn’t cancelled, so it may still be open: the entry may have filled (GRVT reported a fill that couldn’t be matched to it for certain)"
                 )),
                 "{report}: {}",
                 error.message
@@ -2118,7 +2118,7 @@ fn a_report_contradicting_the_entrys_identity_raises_doubt() {
     let error = failure(&actions);
     assert!(
         error.message.contains(&format!(
-            "stop-loss {SL} of cancelled entry {ENTRY} may still be open ({ambiguous})"
+            "stop-loss {SL} of cancelled entry {ENTRY} wasn’t cancelled, so it may still be open: the entry may have filled ({ambiguous})"
         )),
         "{}",
         error.message
@@ -3037,4 +3037,104 @@ fn a_filled_entrys_missing_leg_is_not_called_open() {
     let actions = reply(&mut e, &legs, 200, &open_orders(&[leg(&tp_leg())]));
     assert!(try_http(&actions, "cancel_order").is_none());
     assert!(matches!(finished(&actions), Some(Ok(_))), "{actions:?}");
+}
+
+/// CodeRabbit #3989: an order report whose traded size is no valid quantity
+/// (`ts:["-0.2"]`) is no proof of zero, so the entry's stale zero-fill
+/// read-back cancels neither leg.
+#[test]
+fn a_malformed_traded_size_is_no_proof_of_zero() {
+    let (mut e, socket) = authenticated();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    frame(
+        &mut e,
+        socket,
+        &entry_frame("OPEN", "-0.2", "1700000000003000000"),
+    );
+    let actions = cancel(&mut e, &[ENTRY]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "v1/order"),
+        200,
+        &entry_row(ENTRY, "CANCELLED", "0"),
+    );
+    assert!(try_http(&actions, "cancel_order").is_none());
+    assert_nx_keeps(&failure(&actions).message);
+}
+
+/// CodeRabbit #3989: a read-back naming another subaccount is no proof that
+/// this account's entry was cancelled unfilled, so its legs are never read.
+#[test]
+fn a_read_back_from_another_subaccount_keeps_the_legs() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel(&mut e, &[ENTRY]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let row = entry_row(ENTRY, "CANCELLED", "0").replace(ACCOUNT, "9007199254740995");
+    let actions = reply(&mut e, &http(&actions, "v1/order"), 200, &row);
+    assert!(try_http(&actions, "cancel_order").is_none());
+    let error = failure(&actions);
+    assert!(
+        error.message.contains(&format!(
+            "GRVT couldn’t confirm entry {ENTRY} was cancelled unfilled (GRVT answered for another subaccount)"
+        )),
+        "{}",
+        error.message
+    );
+}
+
+/// CodeRabbit #3989: a client ID GRVT accepts but this SDK never places (above
+/// `i64::MAX`) can't be a link, so cancelling that order needs no read-back.
+#[test]
+fn a_large_unlinked_client_id_cancels_alone() {
+    const LARGE: &str = "9223372036854775808";
+    let (mut e, _) = authenticated();
+    census(
+        &mut e,
+        &[linked_row(
+            LARGE,
+            "0x01010104037b0e3a0000000137dc0003",
+            "BTC_USDT_Perp",
+            "OPEN",
+            "0",
+        )],
+    );
+    assert!(e.store().order(LARGE).is_some());
+    let actions = cancel(&mut e, &[LARGE]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    assert!(try_http(&actions, "v1/order").is_none());
+    assert!(matches!(finished(&actions), Some(Ok(_))), "{actions:?}");
+}
+
+/// CodeRabbit #3989: the private stream closes before the legs are read, so
+/// the entry may have filled. Each leg is kept, and the command says to check
+/// the entry before changing it, never to cancel it.
+#[test]
+fn a_leg_kept_for_a_possible_fill_is_never_called_safe_to_cancel() {
+    let (mut e, socket) = authenticated();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+    let legs = http(&actions, "open_orders");
+    e.handle(NOW + 3., Event::WsClosed { socket, code: 1006 });
+    drain(&mut e);
+    let actions = reply(
+        &mut e,
+        &legs,
+        200,
+        &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+    );
+    assert!(try_http(&actions, "cancel_order").is_none());
+    let error = failure(&actions);
+    for id in [SL, TP] {
+        assert!(error.message.contains(id), "{}", error.message);
+    }
+    assert!(
+        error.message.contains(
+            "wasn’t cancelled, so it may still be open: the entry may have filled (GRVT’s private stream dropped updates). Check the entry’s fills and your position before changing it"
+        ),
+        "{}",
+        error.message
+    );
+    assert!(!error.message.contains("cancel it if"), "{}", error.message);
 }
