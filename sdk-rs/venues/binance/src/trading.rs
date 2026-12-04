@@ -30,7 +30,7 @@ use safe_cex_engine::{
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 const BROKER_PREFIX: &str = "x-s3vFFRQp";
@@ -383,7 +383,8 @@ pub(crate) struct ExecutionReport<'a> {
     status: Option<&'a RawValue>,
     #[serde(rename = "executedQty", alias = "z", borrow)]
     executed_qty: Option<&'a RawValue>,
-    #[serde(rename = "l", borrow)]
+    /// A trade's own fill: the stream's `l`, a fill-history row's `qty`.
+    #[serde(rename = "l", alias = "qty", borrow)]
     last_qty: Option<&'a RawValue>,
 }
 
@@ -398,6 +399,12 @@ impl ExecutionReport<'_> {
             .ok()
             .or_else(|| serde_json::from_str::<String>(raw).ok()?.parse().ok())
             .filter(|native| *native > 0)
+    }
+
+    /// The symbol a report that names no order still shows, where readable.
+    pub(crate) fn symbol(text: &str) -> Option<String> {
+        let report = serde_json::from_str::<ExecutionReport>(text).ok()?;
+        Self::text(report.symbol).filter(|symbol| !symbol.is_empty())
     }
 
     /// Its symbol, Binance ID and client ID, when it names an order at all.
@@ -441,40 +448,59 @@ struct Reported {
 }
 
 /// Binance IDs sort before client IDs, so a full record lets the lowest Binance ID go first.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum ReportKey {
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ReportKey {
     Native(u64),
     /// A report naming only a client ID.
     Client(String),
 }
 
+/// Whether a held row or running cascade still names an order: its symbol,
+/// retained key and client ID.
+pub(crate) type Held = Box<dyn Fn(&str, &ReportKey, Option<&str>) -> bool>;
+
 /// Every fill or doubt a source reported for an order that may be a linked
 /// entry, before that source's own checks, kept across commands (TEAL-178). It
-/// is bounded; what it lets go turns into doubt, never into proof of no fill.
+/// is bounded; a report it lets go for an order still held turns into doubt for
+/// that order alone, never into proof of no fill.
 #[derive(Default)]
 pub(crate) struct ReportedFills {
     symbols: HashMap<String, BTreeMap<ReportKey, Reported>>,
     len: usize,
-    /// Per symbol, the highest Binance ID let go: an order at or below it may
-    /// have had a report. `u64::MAX` once a client-keyed one went.
-    forgotten: HashMap<String, u64>,
-    /// More symbols let reports go than are tracked: every order is in doubt.
-    forgot_all: bool,
+    /// Per symbol, orders a held row or running cascade named when their
+    /// report was let go, with their client ID. Each stays until a report names
+    /// it again or nothing holds it; pruned once past `REPORTED_FILLS` and twice
+    /// its size after the last prune.
+    forgotten: HashMap<String, BTreeMap<ReportKey, Option<String>>>,
+    forgotten_len: usize,
+    forgotten_bound: usize,
 }
 
 impl ReportedFills {
+    /// Retains one report. Past the bound it first lets go of reports for orders
+    /// nothing `held` names any more, since no cascade can act on those.
     fn record(
         &mut self,
         symbol: &str,
         native: Option<u64>,
         client: Option<&str>,
         report: Result<f64, Doubt>,
+        held: impl FnOnce() -> Held,
     ) {
         let key = match (native, client) {
             (Some(native), _) => ReportKey::Native(native),
             (None, Some(client)) => ReportKey::Client(client.to_owned()),
             (None, None) => return,
         };
+        // A retained report speaks for its order again.
+        if let Some(orders) = self.forgotten.get_mut(symbol)
+            && orders.remove(&key).is_some()
+        {
+            self.forgotten_len -= 1;
+            if orders.is_empty() {
+                self.forgotten.remove(symbol);
+            }
+        }
         let orders = self.symbols.entry(symbol.to_owned()).or_default();
         let reported = match orders.entry(key) {
             std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -492,42 +518,56 @@ impl ReportedFills {
         if reported.client.is_none() {
             reported.client = client.map(str::to_owned);
         }
-        while self.len > REPORTED_FILLS {
-            self.forget_one();
+        if self.len > REPORTED_FILLS {
+            self.shed(&held());
         }
     }
 
-    /// Lets the lowest Binance ID of the fullest symbol go, raising its floor, so
-    /// newer orders stay known and older ones count as doubt.
-    fn forget_one(&mut self) {
-        let Some(symbol) = self
-            .symbols
-            .iter()
-            .max_by_key(|(_, orders)| orders.len())
-            .map(|(symbol, _)| symbol.clone())
-        else {
-            return;
-        };
-        let Some(orders) = self.symbols.get_mut(&symbol) else {
-            return;
-        };
-        let Some((key, _)) = orders.pop_first() else {
-            return;
-        };
-        if orders.is_empty() {
-            self.symbols.remove(&symbol);
+    /// Drops reports for orders nothing holds, then, while still full, lets the
+    /// lowest Binance ID of the fullest symbol go as doubt for that order.
+    fn shed(&mut self, held: &impl Fn(&str, &ReportKey, Option<&str>) -> bool) {
+        for (symbol, orders) in &mut self.symbols {
+            orders.retain(|key, reported| held(symbol, key, reported.client.as_deref()));
         }
-        self.len -= 1;
-        let floor = match key {
-            ReportKey::Native(native) => native,
-            ReportKey::Client(_) => u64::MAX,
-        };
-        if !self.forgotten.contains_key(&symbol) && self.forgotten.len() >= REPORTED_FILLS {
-            self.forgot_all = true;
-            return;
+        self.symbols.retain(|_, orders| !orders.is_empty());
+        self.len = self.symbols.values().map(BTreeMap::len).sum();
+        while self.len > REPORTED_FILLS {
+            let Some(symbol) = self
+                .symbols
+                .iter()
+                .max_by_key(|(_, orders)| orders.len())
+                .map(|(symbol, _)| symbol.clone())
+            else {
+                break;
+            };
+            let Some(orders) = self.symbols.get_mut(&symbol) else {
+                break;
+            };
+            let Some((key, reported)) = orders.pop_first() else {
+                break;
+            };
+            if orders.is_empty() {
+                self.symbols.remove(&symbol);
+            }
+            self.len -= 1;
+            if self
+                .forgotten
+                .entry(symbol)
+                .or_default()
+                .insert(key, reported.client)
+                .is_none()
+            {
+                self.forgotten_len += 1;
+            }
         }
-        let mark = self.forgotten.entry(symbol).or_default();
-        *mark = (*mark).max(floor);
+        if self.forgotten_len > self.forgotten_bound.max(REPORTED_FILLS) {
+            for (symbol, orders) in &mut self.forgotten {
+                orders.retain(|key, client| held(symbol, key, client.as_deref()));
+            }
+            self.forgotten.retain(|_, orders| !orders.is_empty());
+            self.forgotten_len = self.forgotten.values().map(BTreeMap::len).sum();
+            self.forgotten_bound = 2 * self.forgotten_len;
+        }
     }
 
     /// What retained reports say about an entry, by its Binance ID where known.
@@ -538,24 +578,31 @@ impl ReportedFills {
         client: Option<&str>,
     ) -> Option<FillEvidence> {
         let orders = self.symbols.get(symbol);
+        let forgotten = self.forgotten.get(symbol);
         let get = |key: &ReportKey| orders.and_then(|orders| orders.get(key));
-        let mut doubt = client
-            .and_then(|client| get(&ReportKey::Client(client.to_owned())))
+        let client_key = client.map(|client| ReportKey::Client(client.to_owned()));
+        let mut doubt = client_key
+            .as_ref()
+            .and_then(get)
             .and_then(|reported| reported.doubt);
+        if client_key
+            .as_ref()
+            .is_some_and(|key| forgotten.is_some_and(|orders| orders.contains_key(key)))
+        {
+            doubt = doubt.or(Some(Doubt::Forgotten));
+        }
         match native {
-            Some(native) => match get(&ReportKey::Native(native)) {
-                Some(reported) if reported.filled > 0.0 => return Some(FillEvidence::Fill),
-                Some(reported) => doubt = doubt.or(reported.doubt),
-                None if self.forgot_all
-                    || self
-                        .forgotten
-                        .get(symbol)
-                        .is_some_and(|floor| native <= *floor) =>
-                {
-                    doubt = doubt.or(Some(Doubt::Forgotten));
+            Some(native) => {
+                let key = ReportKey::Native(native);
+                match get(&key) {
+                    Some(reported) if reported.filled > 0.0 => return Some(FillEvidence::Fill),
+                    Some(reported) => doubt = doubt.or(reported.doubt),
+                    None if forgotten.is_some_and(|orders| orders.contains_key(&key)) => {
+                        doubt = doubt.or(Some(Doubt::Forgotten));
+                    }
+                    None => {}
                 }
-                None => {}
-            },
+            }
             None => {
                 // Without its Binance ID, a report under its client ID can't be tied to it.
                 let unmatched = client.is_some()
@@ -568,7 +615,14 @@ impl ReportedFills {
                 if unmatched {
                     doubt = doubt.or(Some(Doubt::Unmatched));
                 }
-                if self.forgot_all || self.forgotten.contains_key(symbol) {
+                // Nor can a Binance ID let go whose client ID is the entry's or unknown.
+                let forgot = forgotten.is_some_and(|orders| {
+                    orders.iter().any(|(key, forgotten)| {
+                        matches!(key, ReportKey::Native(_))
+                            && (forgotten.is_none() || forgotten.as_deref() == client)
+                    })
+                });
+                if forgot {
                     doubt = doubt.or(Some(Doubt::Forgotten));
                 }
             }
@@ -3132,7 +3186,7 @@ impl BinanceFutures {
         let mut follow = Vec::new();
         if let (Call::CascadeEntry(_), Ok(body)) = (&request.call, &body) {
             // Its execution, before any check below may refuse the row.
-            let _ = self.report_undecoded(body, false);
+            let _ = self.report_undecoded(cx.store, body, false);
         }
         match request.call {
             Call::CascadeEntry(index) => {
@@ -3438,7 +3492,7 @@ impl BinanceFutures {
         ack: &CancelAck,
     ) {
         let (amount, filled) = cancel_quantities(ack).expect("validated read-back quantities");
-        self.report_answer(ack);
+        self.report_answer(cx.store, ack);
         let now = cx.now;
         let inverse = self.is_inverse();
         if self.cancel_target_is_current(cx, target, false) {
@@ -3515,7 +3569,7 @@ impl BinanceFutures {
     }
 
     /// An order answer's execution, reported before any check may refuse the answer.
-    fn report_answer(&mut self, ack: &CancelAck) {
+    fn report_answer(&mut self, store: &Store, ack: &CancelAck) {
         if ack.order_id == 0 {
             return;
         }
@@ -3526,6 +3580,7 @@ impl BinanceFutures {
             Some(&ack.orig_qty),
         );
         self.report_execution(
+            store,
             &ack.symbol,
             Some(ack.order_id),
             Self::answer_client(ack),
@@ -3561,6 +3616,7 @@ impl BinanceFutures {
     /// cascade counts a fill only when its Binance ID proves it the entry's.
     pub(crate) fn report_execution(
         &mut self,
+        store: &Store,
         symbol: &str,
         native: Option<u64>,
         client: Option<&str>,
@@ -3575,11 +3631,12 @@ impl BinanceFutures {
         let Some(link) = self.link() else {
             return;
         };
-        // A plain order's client ID shows it has no legs; no client ID could be an entry's.
-        if client.is_none_or(|client| link.entry(Some(client)).is_some()) {
-            self.trading
-                .reported_fills
-                .record(symbol, native, client, report);
+        if let Some(client) = self.retained_client(store, link, symbol, native, client, report) {
+            let mut fills = std::mem::take(&mut self.trading.reported_fills);
+            fills.record(symbol, native, client.as_deref(), report, || {
+                self.holders(store)
+            });
+            self.trading.reported_fills = fills;
         }
         for (command, index, matched) in self.watching(symbol, native, client) {
             if let Some(job) = self.trading.jobs.get_mut(&command) {
@@ -3599,10 +3656,149 @@ impl BinanceFutures {
         }
     }
 
+    /// Whether a report is retained, and under which client ID: only an order
+    /// that may be a linked entry's. A report's own client ID decides. Without
+    /// one (every fill-history row), the order's held row or a running cascade
+    /// must show it may be an entry, so other orders' fills never fill the
+    /// record; doubt is kept unless a held row shows the order plain.
+    fn retained_client(
+        &self,
+        store: &Store,
+        link: Layout,
+        symbol: &str,
+        native: Option<u64>,
+        client: Option<&str>,
+        report: Result<f64, Doubt>,
+    ) -> Option<Option<String>> {
+        let linked = |client: &str| link.entry(Some(client)).is_some();
+        if let Some(client) = client {
+            return linked(client).then(|| Some(client.to_owned()));
+        }
+        let native = native?;
+        let cascade = self.running_cascades().find_map(|(entry, own, client)| {
+            (entry == symbol && own == Some(native)).then(|| client.map(str::to_owned))
+        });
+        if let Some(client) = cascade {
+            return Some(client);
+        }
+        match self
+            .held_rows(store, symbol)
+            .find(|(own, _)| *own == Some(native))
+        {
+            Some((_, Some(client))) => linked(client).then(|| Some(client.to_owned())),
+            Some((_, None)) => Some(None),
+            None => report.is_err().then_some(None),
+        }
+    }
+
+    /// Each running cascade's symbol, Binance ID where known, and client ID.
+    fn running_cascades(&self) -> impl Iterator<Item = (&str, Option<u64>, Option<&str>)> {
+        self.trading.jobs.values().flat_map(move |job| {
+            job.cascade.iter().map(move |cascade| {
+                (
+                    cascade.symbol.as_str(),
+                    self.entry_native(cascade),
+                    cascade.client.as_deref(),
+                )
+            })
+        })
+    }
+
+    /// The Binance ID and client ID of each order row or lost copy the store
+    /// holds on `symbol`, algo rows aside.
+    fn held_rows<'s>(
+        &'s self,
+        store: &'s Store,
+        symbol: &'s str,
+    ) -> impl Iterator<Item = (Option<u64>, Option<&'s str>)> + 's {
+        store
+            .orders()
+            .iter()
+            .chain(store.lost_orders())
+            .filter(move |order| order.symbol == symbol && !native_algo(order))
+            .map(|order| self.row_identity(order))
+    }
+
+    /// A held order row's Binance ID, where known, and client ID.
+    fn row_identity<'o>(&self, order: &'o Order) -> (Option<u64>, Option<&'o str>) {
+        let pm = self.options.portfolio_margin;
+        let native = if pm {
+            match self.pm_order_source(&order.symbol, &order.id) {
+                Some(PmOrderSource::Regular(native)) => Some(native),
+                _ => self.spot_native_order_id(&order.symbol, &order.id),
+            }
+        } else {
+            order.id.parse().ok()
+        };
+        let client = order
+            .client_order_id
+            .as_deref()
+            .or(pm.then_some(order.id.as_str()));
+        (native, client)
+    }
+
+    /// Every order a held row or running cascade names, indexed once per shed.
+    fn holders(&self, store: &Store) -> Held {
+        let mut natives = HashSet::new();
+        let mut clients = HashSet::new();
+        let mut hold = |symbol: &str, native: Option<u64>, client: Option<&str>| {
+            if let Some(native) = native {
+                natives.insert((symbol.to_owned(), native));
+            }
+            if let Some(client) = client {
+                clients.insert((symbol.to_owned(), client.to_owned()));
+            }
+        };
+        for (symbol, native, client) in self.running_cascades() {
+            hold(symbol, native, client);
+        }
+        for order in store.orders().iter().chain(store.lost_orders()) {
+            if !native_algo(order) {
+                let (native, client) = self.row_identity(order);
+                hold(&order.symbol, native, client);
+            }
+        }
+        Box::new(move |symbol, key, client| {
+            let named = |id: &str| clients.contains(&(symbol.to_owned(), id.to_owned()));
+            match key {
+                ReportKey::Native(native) => {
+                    natives.contains(&(symbol.to_owned(), *native)) || client.is_some_and(named)
+                }
+                ReportKey::Client(own) => named(own),
+            }
+        })
+    }
+
+    /// A report naming only its symbol could not be read: every running cascade
+    /// may have missed its fill, and so may every order held on that symbol that
+    /// may be a linked entry, past this command too.
+    pub(crate) fn doubt_symbol(&mut self, store: &Store, symbol: &str, doubt: Doubt) {
+        for job in self.trading.jobs.values_mut() {
+            for cascade in job
+                .cascade
+                .iter_mut()
+                .filter(|cascade| cascade.symbol == symbol)
+            {
+                cascade.doubt.get_or_insert(doubt);
+            }
+        }
+        let Some(link) = self.link() else {
+            return;
+        };
+        let held: Vec<(Option<u64>, Option<String>)> = self
+            .held_rows(store, symbol)
+            .filter(|(_, client)| client.is_none_or(|client| link.entry(Some(client)).is_some()))
+            .map(|(native, client)| (native, client.map(str::to_owned)))
+            .collect();
+        for (native, client) in held {
+            self.report_execution(store, symbol, native, client.as_deref(), Err(doubt));
+        }
+    }
+
     /// A report read for its execution alone, as when it fails its full decode:
     /// what it says about its order, unreadable with no Binance ID. False when it
     /// names no order. `trade`: it reports one trade's fill, not the order's total.
-    pub(crate) fn report_undecoded(&mut self, text: &str, trade: bool) -> bool {
+    pub(crate) fn report_undecoded(&mut self, store: &Store, text: &str, trade: bool) -> bool {
         let report = serde_json::from_str::<ExecutionReport>(text).unwrap_or_default();
         let Some((symbol, native, client)) = report.identity() else {
             return false;
@@ -3612,7 +3808,7 @@ impl BinanceFutures {
             Some(_) if trade => report.trade(),
             Some(_) => report.execution(),
         };
-        self.report_execution(&symbol, native, client.as_deref(), execution);
+        self.report_execution(store, &symbol, native, client.as_deref(), execution);
         true
     }
 
@@ -3832,7 +4028,7 @@ impl BinanceFutures {
             orig_client_order_id: None,
         };
         // Its execution is its own order's, whether or not it is the target's answer.
-        self.report_answer(&ack);
+        self.report_answer(cx.store, &ack);
         if ack.order_id == 0 || target.native != Some(ack.order_id) || ack.symbol != target.symbol {
             return None;
         }
@@ -6048,7 +6244,7 @@ impl BinanceFutures {
         ack: &CancelAck,
     ) -> bool {
         let (amount, filled) = cancel_quantities(ack).expect("validated cancellation quantities");
-        self.report_answer(ack);
+        self.report_answer(cx.store, ack);
         let now = cx.now;
         let inverse = self.is_inverse();
         let mut final_filled = filled.max(self.known_native_filled(&ack.symbol, ack.order_id));
@@ -6101,10 +6297,10 @@ impl BinanceFutures {
         match proof {
             CancelProof::One(target) => {
                 let Ok(ack) = serde_json::from_str::<CancelAck>(body) else {
-                    let _ = self.report_undecoded(body, false);
+                    let _ = self.report_undecoded(cx.store, body, false);
                     return invalid();
                 };
-                self.report_answer(&ack);
+                self.report_answer(cx.store, &ack);
                 if !self.valid_cancel_ack(&target, &ack) {
                     return invalid();
                 }
@@ -6149,7 +6345,7 @@ impl BinanceFutures {
             CancelProof::Batch(targets) => {
                 let Ok(rows) = serde_json::from_str::<Vec<CancelRow>>(body) else {
                     for row in serde_json::from_str::<Vec<&RawValue>>(body).unwrap_or_default() {
-                        let _ = self.report_undecoded(row.get(), false);
+                        let _ = self.report_undecoded(cx.store, row.get(), false);
                     }
                     return invalid();
                 };
@@ -6167,7 +6363,7 @@ impl BinanceFutures {
                 for row in rows {
                     match row {
                         CancelRow::Order(ack) => {
-                            self.report_answer(&ack);
+                            self.report_answer(cx.store, &ack);
                             let Some(target) = targets
                                 .iter()
                                 .find(|target| target.native == Some(ack.order_id))
@@ -6962,13 +7158,24 @@ mod notification_display_tests {
 
 #[cfg(test)]
 mod reported_fills_tests {
-    use super::{Doubt, FillEvidence, REPORTED_FILLS, ReportedFills, execution};
+    use super::{Doubt, FillEvidence, Held, REPORTED_FILLS, ReportKey, ReportedFills, execution};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    /// Every order is still held by a row or a running cascade.
+    fn held() -> Held {
+        Box::new(|_, _, _| true)
+    }
+
+    fn forgotten() -> Option<FillEvidence> {
+        Some(FillEvidence::Doubt(Doubt::Forgotten))
+    }
 
     #[test]
     fn the_retained_fills_stay_bounded_and_keep_the_largest_report() {
         let mut fills = ReportedFills::default();
-        fills.record("BTCUSDT", Some(77), Some("linked"), Ok(0.004));
-        fills.record("BTCUSDT", Some(77), None, Ok(0.002));
+        fills.record("BTCUSDT", Some(77), Some("linked"), Ok(0.004), held);
+        fills.record("BTCUSDT", Some(77), None, Ok(0.002), held);
         assert!(fills.evidence("BTCUSDT", Some(77), None) == Some(FillEvidence::Fill));
         // Its Binance ID unknown, a report under its client ID is not proof.
         assert!(
@@ -6977,44 +7184,94 @@ mod reported_fills_tests {
         );
         assert!(fills.evidence("ETHUSDT", None, Some("linked")).is_none());
         for native in 1_000..1_000 + REPORTED_FILLS as u64 {
-            fills.record("ETHUSDT", Some(native), None, Ok(1.0));
+            fills.record("ETHUSDT", Some(native), None, Ok(1.0), held);
         }
         assert_eq!(fills.len, REPORTED_FILLS);
-        let held: usize = fills.symbols.values().map(|orders| orders.len()).sum();
-        assert_eq!(held, REPORTED_FILLS);
-        assert_eq!(fills.forgotten.len(), 1);
+        let kept: usize = fills.symbols.values().map(|orders| orders.len()).sum();
+        assert_eq!(kept, REPORTED_FILLS);
+        // The fullest symbol's lowest Binance ID went, as doubt for that order alone.
+        assert_eq!(fills.forgotten_len, 1);
+        assert!(fills.evidence("ETHUSDT", Some(1_000), None) == forgotten());
+        assert!(fills.evidence("BTCUSDT", Some(77), None) == Some(FillEvidence::Fill));
     }
 
     #[test]
-    fn a_report_let_go_leaves_doubt_for_older_orders_only() {
+    fn a_report_let_go_leaves_doubt_for_its_own_order_only() {
         let mut fills = ReportedFills::default();
-        fills.record("BTCUSDT", Some(77), Some("linked"), Ok(0.004));
+        fills.record("BTCUSDT", Some(77), Some("linked"), Ok(0.004), held);
         for native in 1_000..1_000 + REPORTED_FILLS as u64 {
-            fills.record("BTCUSDT", Some(native), None, Ok(1.0));
+            fills.record("BTCUSDT", Some(native), None, Ok(1.0), held);
         }
-        // 77's fill went first; it and every older order are doubt, never proof of none.
-        for native in [1, 77] {
+        // 77's fill went first: it is doubt, never proof of none, under either ID.
+        assert!(fills.evidence("BTCUSDT", Some(77), None) == forgotten());
+        assert!(fills.evidence("BTCUSDT", None, Some("linked")) == forgotten());
+        // No floor: an older or newer order nothing reported about stays clear.
+        for native in [1, 76, 78, 900_000] {
             assert!(
-                fills.evidence("BTCUSDT", Some(native), None)
-                    == Some(FillEvidence::Doubt(Doubt::Forgotten)),
+                fills.evidence("BTCUSDT", Some(native), None).is_none(),
                 "{native}"
             );
         }
         assert!(fills.evidence("BTCUSDT", Some(1_000), None) == Some(FillEvidence::Fill));
-        assert!(fills.evidence("BTCUSDT", Some(900_000), None).is_none());
         assert!(fills.evidence("ETHUSDT", Some(77), None).is_none());
-        // A report naming only a client ID, let go, leaves its whole symbol in doubt.
+        // A report naming it again speaks for it; the others are no longer held.
+        let only_77 = || -> Held { Box::new(|_, key, _| *key == ReportKey::Native(77)) };
+        fills.record("BTCUSDT", Some(77), None, Ok(0.004), only_77);
+        assert!(fills.evidence("BTCUSDT", Some(77), None) == Some(FillEvidence::Fill));
+        assert_eq!(fills.len, 1);
+        // A report naming only a client ID, let go, leaves that client ID in doubt.
         let mut fills = ReportedFills::default();
         for client in 0..=REPORTED_FILLS {
             let client = format!("linked-{client}");
-            fills.record("BTCUSDT", None, Some(&client), Err(Doubt::Unreadable));
+            fills.record("BTCUSDT", None, Some(&client), Err(Doubt::Unreadable), held);
         }
         assert_eq!(fills.len, REPORTED_FILLS);
+        assert!(fills.evidence("BTCUSDT", Some(5), Some("linked-0")) == forgotten());
+        assert!(fills.evidence("BTCUSDT", None, Some("linked-0")) == forgotten());
+        assert!(fills.evidence("BTCUSDT", Some(900_000), None).is_none());
         assert!(
-            fills.evidence("BTCUSDT", Some(900_000), None)
-                == Some(FillEvidence::Doubt(Doubt::Forgotten))
+            fills
+                .evidence("BTCUSDT", Some(900_000), Some("plain-9"))
+                .is_none()
         );
-        assert!(fills.evidence("ETHUSDT", Some(900_000), None).is_none());
+    }
+
+    #[test]
+    fn reports_for_orders_nothing_holds_go_without_doubt() {
+        let mut fills = ReportedFills::default();
+        let only_77 = || -> Held { Box::new(|_, key, _| *key == ReportKey::Native(77)) };
+        fills.record("BTCUSDT", Some(77), Some("linked"), Ok(0.004), only_77);
+        for native in 1_000..1_000 + 3 * REPORTED_FILLS as u64 {
+            fills.record("BTCUSDT", Some(native), None, Ok(1.0), only_77);
+            assert!(fills.len <= REPORTED_FILLS);
+        }
+        assert!(fills.evidence("BTCUSDT", Some(77), None) == Some(FillEvidence::Fill));
+        assert_eq!(fills.forgotten_len, 0);
+        assert!(fills.evidence("BTCUSDT", Some(1_000), None).is_none());
+    }
+
+    #[test]
+    fn doubt_for_orders_let_go_is_pruned_to_those_still_held() {
+        let mut fills = ReportedFills::default();
+        // A store that holds 6,000 orders at most, as Binance's open-order limits bound it.
+        let window = Rc::new(Cell::new(0_u64));
+        let held = || -> Held {
+            let window = Rc::clone(&window);
+            Box::new(move |_, key, _| match key {
+                ReportKey::Native(native) => *native + 6_000 > window.get(),
+                ReportKey::Client(_) => false,
+            })
+        };
+        for native in 0..20 * REPORTED_FILLS as u64 {
+            window.set(native);
+            fills.record("BTCUSDT", Some(native), None, Ok(1.0), held);
+            assert!(fills.len <= REPORTED_FILLS);
+            assert!(
+                fills.forgotten_len <= 2 * 6_000 + REPORTED_FILLS,
+                "{native}"
+            );
+        }
+        assert!(fills.evidence("BTCUSDT", Some(0), None).is_none());
     }
 
     #[test]

@@ -167,14 +167,32 @@ refused because the cancel already ended the entry, still counts.
   `PARTIALLY_FILLED` status with no fill, or a trade that fills nothing.
 - A report that fails its full decode is read again for its order and fill
   figures alone, so a readable fill in it still counts. One that names no order
-  (or a private message that is not JSON, or a history or open-orders page that
-  can't be read) is doubt for every running cascade.
+  (or a private message that is not JSON, or an open-orders page that can't be
+  read) is doubt for every running cascade.
+- History pages decode row by row, so a row that can't be read never hides the
+  rows after it; the page still fails. Such a row is read for its order and fill
+  figures alone. One naming no order is doubt for its symbol (the page's, when
+  even that can't be read): for each running cascade there, and, kept past the
+  command, for each held order there that may be a linked entry. A page that
+  is not an array at all is doubt for every running cascade too.
 - The intake keeps every fill or doubt reported for an order that may be a
-  linked entry (a linked client ID, or none), by symbol and Binance ID, across
-  commands, for up to 4,096 orders. When it is full it lets the lowest Binance ID
-  of its fullest symbol go and remembers that ID as the symbol's floor: any
-  order at or below it is doubt from then on, never proof of no fill. A report
-  naming only a client ID that is let go leaves its whole symbol in doubt.
+  linked entry, by symbol and Binance ID, across commands. A report's own
+  client ID decides: linked is kept, plain is not. Fill-history rows carry no
+  client ID, so such a fill is kept only when the order's held row (open or
+  lost copy) carries a linked client ID or none, or a running cascade's entry
+  has its Binance ID. NX's historical fill ingestion therefore never fills the
+  record with other orders. Doubt with no client ID is kept unless a held row
+  shows the order plain.
+- The record holds up to 4,096 orders. When it is full, it first lets go of
+  orders no held row or running cascade names any more, since no cascade can
+  act on them. If it is still full, it lets the lowest Binance ID of its fullest
+  symbol go, and that order alone (by its Binance and client IDs) is doubt from
+  then on, never proof of no fill. Nothing else is. That doubt ends when a
+  report names the order again, or once nothing holds it: the doubt set is
+  pruned to held orders once past 4,096 and twice its size after each prune, so
+  it is bounded by the orders the store holds. There is no per-symbol floor.
+- Residual: a report for an order the store does not yet hold, and no cascade
+  names, is kept only until the record next fills.
 - While a command runs, each cascading entry also has its own fill record. It is
   dropped when the command ends.
 - A report counts as the entry's fill only when its symbol and Binance ID are the

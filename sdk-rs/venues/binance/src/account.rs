@@ -1343,7 +1343,13 @@ impl BinanceFutures {
                 // that could not be read is doubt for the order it names, or for every
                 // running cascade when it names none.
                 for (symbol, native, client, report) in reported {
-                    self.report_execution(&symbol, Some(native), client.as_deref(), report);
+                    self.report_execution(
+                        cx.store,
+                        &symbol,
+                        Some(native),
+                        client.as_deref(),
+                        report,
+                    );
                 }
                 for (id, symbol, _) in &undecodable {
                     let native = id.parse().ok();
@@ -1351,7 +1357,13 @@ impl BinanceFutures {
                     if symbol.is_empty() || id.is_empty() {
                         self.doubt_cascades(Doubt::Unreadable);
                     } else {
-                        self.report_execution(symbol, native, client, Err(Doubt::Unreadable));
+                        self.report_execution(
+                            cx.store,
+                            symbol,
+                            native,
+                            client,
+                            Err(Doubt::Unreadable),
+                        );
                     }
                 }
                 if parsed.is_err() {
@@ -2304,7 +2316,7 @@ impl BinanceFutures {
                 // What it says about its order's execution still counts (TEAL-178).
                 Err(_) => {
                     let named = serde_json::from_str::<OrderReportEvent>(text)
-                        .is_ok_and(|event| self.report_undecoded(event.o.get(), false));
+                        .is_ok_and(|event| self.report_undecoded(cx.store, event.o.get(), false));
                     if !named {
                         self.doubt_cascades(Doubt::Unreadable);
                     }
@@ -2312,7 +2324,7 @@ impl BinanceFutures {
             },
             // A trade's fill by Binance order ID; its ORDER_TRADE_UPDATE carries the rest.
             Some("TRADE_LITE") => {
-                if !self.report_undecoded(text, true) {
+                if !self.report_undecoded(cx.store, text, true) {
                     self.doubt_cascades(Doubt::Unreadable);
                 }
             }
@@ -2417,7 +2429,7 @@ impl BinanceFutures {
         let status = o.status.as_ref();
         // Before any check below may discard the frame (TEAL-178).
         let report = execution(Some(status), &o.z, o.l.as_deref(), None);
-        self.report_execution(&o.s, Some(o.i), o.c.as_deref(), report);
+        self.report_execution(cx.store, &o.s, Some(o.i), o.c.as_deref(), report);
         let kind = o.ot.as_deref().or(o.o.as_deref()).and_then(order_type);
         if let Some(native) = o.ot.as_deref().or(o.o.as_deref()) {
             self.note_limit_stops([(id.clone(), executes_at_limit(native, false))]);

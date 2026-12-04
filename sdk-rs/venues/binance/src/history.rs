@@ -2,7 +2,7 @@
 //! as JSON in the command's completion and never enter the flush frame.
 use crate::account::{order_side, order_type, venue_error};
 use crate::sign::Query;
-use crate::trading::{Doubt, execution};
+use crate::trading::{Doubt, ExecutionReport, execution};
 use crate::wire::{HistoricalOrderRow, IncomeRow, PublicTrade, UserTrade};
 use crate::{BinanceFutures, Pending};
 use safe_cex_engine::credential_selection::PrimaryReason;
@@ -14,7 +14,7 @@ use safe_cex_engine::selected_read::{
     LocalRefusal, ReadLeg, ReadLegPolicy, ReadRequest, ReadRole, ReadRoot, SelectedRead,
 };
 use safe_cex_engine::{CommandId, CommandWait, Cx, Method, Outcome, Query as Read, Response};
-use safe_cex_engine::{TimerId, VenueError, json, num};
+use safe_cex_engine::{Store, TimerId, VenueError, json, num};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -174,19 +174,38 @@ fn income_incomplete(chunks: u32) -> String {
 }
 
 /// Native rows of one page, parsed before the delivery is admitted, with the
-/// native row count before any mapping drops a row.
+/// native row count before any mapping drops a row. Each row decodes alone, so
+/// one that can't be read neither hides the rows after it nor passes unseen:
+/// `unreadable` gets each, or `None` when the page itself can't be read, and
+/// the page then fails.
 fn rows<'a, W: Deserialize<'a>, T>(
     body: &'a str,
     mut row: impl FnMut(W) -> Option<T>,
+    mut unreadable: impl FnMut(Option<&'a str>),
 ) -> Result<(Vec<T>, usize), VenueError> {
     let mut rows = Vec::new();
     let mut native = 0;
-    json::each::<W>(body, |item| {
+    let mut failure = None;
+    json::each::<&'a RawValue>(body, |item| {
         native += 1;
-        rows.extend(row(item));
+        match serde_json::from_str::<W>(item.get()) {
+            Ok(item) => rows.extend(row(item)),
+            Err(error) => {
+                unreadable(Some(item.get()));
+                failure.get_or_insert(format!("row {native}: {error}"));
+            }
+        }
     })
-    .map_err(|error| VenueError::new(format!("Malformed Binance history: {error}")))?;
-    Ok((rows, native))
+    .map_err(|error| {
+        unreadable(None);
+        VenueError::new(format!("Malformed Binance history: {error}"))
+    })?;
+    match failure {
+        Some(error) => Err(VenueError::new(format!(
+            "Malformed Binance history: {error}"
+        ))),
+        None => Ok((rows, native)),
+    }
 }
 /// One page per window cannot prove the rest of a window empty once the venue
 /// filled the page.
@@ -299,6 +318,15 @@ impl InFlight {
 
 /// One history row's symbol, Binance ID, client ID and execution (TEAL-178).
 type ExecutionRow = (String, u64, Option<String>, Result<f64, Doubt>);
+
+/// What one history page reported about its orders' executions (TEAL-178).
+struct HistoryReports<'a> {
+    rows: Vec<ExecutionRow>,
+    /// Rows that failed to decode, as Binance sent them.
+    unreadable: Vec<&'a str>,
+    /// Each row is one trade's fill, not its order's total.
+    trades: bool,
+}
 
 #[derive(Default)]
 pub struct HistoryState {
@@ -711,19 +739,39 @@ impl BinanceFutures {
         }
     }
 
-    /// A history page's executions, each before the page's own checks; a page
-    /// that could not be read is doubt for every running cascade (TEAL-178).
-    fn report_history_page(&mut self, reports: Vec<ExecutionRow>, unreadable: bool) {
-        for (symbol, native, client, report) in reports {
-            self.report_execution(&symbol, Some(native), client.as_deref(), report);
+    /// A history page's executions, each before the page's own checks (TEAL-178).
+    /// A row that failed to decode is read for its execution alone; one naming no
+    /// order is doubt for its symbol, or the page's. A page that could not be
+    /// read at all is doubt for every running cascade too.
+    fn report_history_page(
+        &mut self,
+        store: &Store,
+        symbol: &str,
+        page: HistoryReports<'_>,
+        unreadable: bool,
+    ) {
+        for (row_symbol, native, client, report) in page.rows {
+            self.report_execution(store, &row_symbol, Some(native), client.as_deref(), report);
+        }
+        for row in page.unreadable {
+            if !self.report_undecoded(store, row, page.trades) {
+                let row_symbol = ExecutionReport::symbol(row);
+                self.doubt_symbol(
+                    store,
+                    row_symbol.as_deref().unwrap_or(symbol),
+                    Doubt::Unreadable,
+                );
+            }
         }
         if unreadable {
             self.doubt_cascades(Doubt::Unreadable);
+            self.doubt_symbol(store, symbol, Doubt::Unreadable);
         }
     }
 
     fn lookup_response(
         &mut self,
+        store: &Store,
         symbol: String,
         client_order_id: String,
         response: Response<'_>,
@@ -747,7 +795,7 @@ impl BinanceFutures {
             Ok(native) => native,
             Err(error) => {
                 // What it says about its order's execution still counts (TEAL-178).
-                let _ = self.report_undecoded(response.body, false);
+                let _ = self.report_undecoded(store, response.body, false);
                 return Err(format!("Malformed Binance lookup: {error}"));
             }
         };
@@ -760,6 +808,7 @@ impl BinanceFutures {
             Some(&row.orig_qty),
         );
         self.report_execution(
+            store,
             &row.symbol,
             Some(row.order_id).filter(|native| *native > 0),
             Some(&native.client_order_id),
@@ -1232,7 +1281,7 @@ impl BinanceFutures {
         {
             let _ = cx.finish_http_context(leg);
             let result = self
-                .lookup_response(symbol, client_order_id, response)
+                .lookup_response(cx.store, symbol, client_order_id, response)
                 .map_err(VenueError::new);
             let _ = completion.finish(cx, result);
             return;
@@ -1245,35 +1294,49 @@ impl BinanceFutures {
             Ok(match &mut read {
                 InFlight::Lookup { .. } => unreachable!(),
                 InFlight::Fills {
+                    symbol,
                     history,
                     limit,
                     windows,
                     ..
                 } => {
                     let mut reports = Vec::new();
-                    let page = rows::<UserTrade, _>(body, |t| {
-                        // One trade's fill: a trade that fills nothing contradicts itself.
-                        let report = match execution(None, &t.qty, None, None) {
-                            Ok(0.0) => Err(Doubt::Contradictory),
-                            report => report,
-                        };
-                        reports.push((t.symbol.to_string(), t.order_id, None, report));
-                        Some(Execution {
-                            id: t.id.to_string(),
-                            timestamp: t.time / 1000.0,
-                            symbol: t.symbol.into_owned(),
-                            order_id: t.order_id.to_string(),
-                            price: num::parse(&t.price),
-                            qty: num::parse(&t.qty),
-                            side: side_name(&t.side),
-                            commission: t.commission.as_deref().map_or(0.0, num::parse),
-                            commission_asset: t.commission_asset.map(|a| a.into_owned()),
-                            position_side: hedge_side(t.position_side.as_deref()),
-                            realized_pnl: t.realized_pnl.as_deref().map(num::parse),
-                            maker: t.maker,
-                        })
-                    });
-                    self.report_history_page(reports, page.is_err());
+                    let (mut unreadable, mut whole) = (Vec::new(), false);
+                    let page = rows::<UserTrade, _>(
+                        body,
+                        |t| {
+                            // One trade's fill: a trade that fills nothing contradicts itself.
+                            let report = match execution(None, &t.qty, None, None) {
+                                Ok(0.0) => Err(Doubt::Contradictory),
+                                report => report,
+                            };
+                            reports.push((t.symbol.to_string(), t.order_id, None, report));
+                            Some(Execution {
+                                id: t.id.to_string(),
+                                timestamp: t.time / 1000.0,
+                                symbol: t.symbol.into_owned(),
+                                order_id: t.order_id.to_string(),
+                                price: num::parse(&t.price),
+                                qty: num::parse(&t.qty),
+                                side: side_name(&t.side),
+                                commission: t.commission.as_deref().map_or(0.0, num::parse),
+                                commission_asset: t.commission_asset.map(|a| a.into_owned()),
+                                position_side: hedge_side(t.position_side.as_deref()),
+                                realized_pnl: t.realized_pnl.as_deref().map(num::parse),
+                                maker: t.maker,
+                            })
+                        },
+                        |row| match row {
+                            Some(row) => unreadable.push(row),
+                            None => whole = true,
+                        },
+                    );
+                    let reports = HistoryReports {
+                        rows: reports,
+                        unreadable,
+                        trades: true,
+                    };
+                    self.report_history_page(cx.store, symbol, reports, whole);
                     let (mut rows, native) = page?;
                     let gap = windows.gap(native, *limit, "fill");
                     rows.retain(|row| !windows.seen.contains(&row.id));
@@ -1282,49 +1345,66 @@ impl BinanceFutures {
                 }
                 InFlight::Orders {
                     history,
+                    symbol,
                     limit,
                     windows,
-                    ..
                 } => {
                     let mut reports = Vec::new();
-                    let page = rows::<HistoricalOrderRow, _>(body, |o| {
-                        let report =
-                            execution(Some(&o.status), &o.executed_qty, None, Some(&o.orig_qty));
-                        let client = o.client_order_id.as_deref().map(str::to_owned);
-                        reports.push((o.symbol.to_string(), o.order_id, client, report));
-                        if o.time == 0.0 || !matches!(o.side.as_ref(), "BUY" | "SELL") {
-                            return None;
-                        }
-                        let kind = o
-                            .orig_type
-                            .as_deref()
-                            .and_then(order_type)
-                            .or_else(|| order_type(&o.kind))
-                            .unwrap_or(safe_cex_engine::model::OrderType::Limit);
-                        let status = match o.status.as_ref() {
-                            "NEW" | "PARTIALLY_FILLED" => OrderStatus::Open,
-                            "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH" | "REJECTED" => {
-                                OrderStatus::Canceled
+                    let (mut unreadable, mut whole) = (Vec::new(), false);
+                    let page = rows::<HistoricalOrderRow, _>(
+                        body,
+                        |o| {
+                            let report = execution(
+                                Some(&o.status),
+                                &o.executed_qty,
+                                None,
+                                Some(&o.orig_qty),
+                            );
+                            let client = o.client_order_id.as_deref().map(str::to_owned);
+                            reports.push((o.symbol.to_string(), o.order_id, client, report));
+                            if o.time == 0.0 || !matches!(o.side.as_ref(), "BUY" | "SELL") {
+                                return None;
                             }
-                            _ => OrderStatus::Closed,
-                        };
-                        Some(HistoricalOrder {
-                            id: o.order_id.to_string(),
-                            symbol: o.symbol.into_owned(),
-                            side: side_name(&o.side),
-                            kind,
-                            status,
-                            price: nonzero(&o.price),
-                            average_price: o.avg_price.as_deref().and_then(nonzero),
-                            amount: num::parse(&o.orig_qty),
-                            filled: num::parse(&o.executed_qty),
-                            reduce_only: o.reduce_only,
-                            position_side: hedge_side(o.position_side.as_deref()),
-                            created_time: o.time,
-                            updated_time: (o.update_time > 0.0).then_some(o.update_time),
-                        })
-                    });
-                    self.report_history_page(reports, page.is_err());
+                            let kind = o
+                                .orig_type
+                                .as_deref()
+                                .and_then(order_type)
+                                .or_else(|| order_type(&o.kind))
+                                .unwrap_or(safe_cex_engine::model::OrderType::Limit);
+                            let status = match o.status.as_ref() {
+                                "NEW" | "PARTIALLY_FILLED" => OrderStatus::Open,
+                                "CANCELED" | "EXPIRED" | "EXPIRED_IN_MATCH" | "REJECTED" => {
+                                    OrderStatus::Canceled
+                                }
+                                _ => OrderStatus::Closed,
+                            };
+                            Some(HistoricalOrder {
+                                id: o.order_id.to_string(),
+                                symbol: o.symbol.into_owned(),
+                                side: side_name(&o.side),
+                                kind,
+                                status,
+                                price: nonzero(&o.price),
+                                average_price: o.avg_price.as_deref().and_then(nonzero),
+                                amount: num::parse(&o.orig_qty),
+                                filled: num::parse(&o.executed_qty),
+                                reduce_only: o.reduce_only,
+                                position_side: hedge_side(o.position_side.as_deref()),
+                                created_time: o.time,
+                                updated_time: (o.update_time > 0.0).then_some(o.update_time),
+                            })
+                        },
+                        |row| match row {
+                            Some(row) => unreadable.push(row),
+                            None => whole = true,
+                        },
+                    );
+                    let reports = HistoryReports {
+                        rows: reports,
+                        unreadable,
+                        trades: false,
+                    };
+                    self.report_history_page(cx.store, symbol, reports, whole);
                     let (mut rows, native) = page?;
                     let gap = windows.gap(native, *limit, "order");
                     rows.retain(|row| !windows.seen.contains(&row.id));
@@ -1332,33 +1412,44 @@ impl BinanceFutures {
                     accept(history, cx, leg, rows, gap)
                 }
                 InFlight::Income { history, .. } => {
-                    let (rows, _) = rows::<IncomeRow, _>(body, |r| {
-                        Some(Income {
-                            symbol: r.symbol.into_owned(),
-                            category: income_category(&r.income_type),
-                            income_type: r.income_type.into_owned(),
-                            income: num::parse(&r.income),
-                            asset: r.asset.into_owned(),
-                            timestamp: r.time,
-                            tran_id: r.tran_id.to_string(),
-                            trade_id: r.trade_id.map(|t| t.into_owned()).filter(|t| !t.is_empty()),
-                        })
-                    })?;
+                    let (rows, _) = rows::<IncomeRow, _>(
+                        body,
+                        |r| {
+                            Some(Income {
+                                symbol: r.symbol.into_owned(),
+                                category: income_category(&r.income_type),
+                                income_type: r.income_type.into_owned(),
+                                income: num::parse(&r.income),
+                                asset: r.asset.into_owned(),
+                                timestamp: r.time,
+                                tran_id: r.tran_id.to_string(),
+                                trade_id: r
+                                    .trade_id
+                                    .map(|t| t.into_owned())
+                                    .filter(|t| !t.is_empty()),
+                            })
+                        },
+                        |_| {},
+                    )?;
                     history.accept(cx, leg, rows)
                 }
                 InFlight::Trades { symbol, history } => {
-                    let (rows, _) = rows::<PublicTrade, _>(body, |t| {
-                        Some(Trade {
-                            id: t.id.to_string(),
-                            symbol: symbol.clone(),
-                            price: num::parse(&t.price),
-                            qty: num::parse(&t.qty),
-                            quote_qty: num::parse(&t.quote_qty),
-                            timestamp: t.time,
-                            // A buyer-maker trade was an aggressive sell.
-                            side: if t.is_buyer_maker { "sell" } else { "buy" },
-                        })
-                    })?;
+                    let (rows, _) = rows::<PublicTrade, _>(
+                        body,
+                        |t| {
+                            Some(Trade {
+                                id: t.id.to_string(),
+                                symbol: symbol.clone(),
+                                price: num::parse(&t.price),
+                                qty: num::parse(&t.qty),
+                                quote_qty: num::parse(&t.quote_qty),
+                                timestamp: t.time,
+                                // A buyer-maker trade was an aggressive sell.
+                                side: if t.is_buyer_maker { "sell" } else { "buy" },
+                            })
+                        },
+                        |_| {},
+                    )?;
                     accept(history, cx, leg, rows, None)
                 }
             })

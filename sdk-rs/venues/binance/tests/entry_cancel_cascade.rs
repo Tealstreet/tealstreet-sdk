@@ -674,9 +674,14 @@ fn pm_links_a_bracket_within_its_32_character_ids() {
 
 #[test]
 fn pm_cancels_an_unfilled_entrys_leg_and_proves_it_by_its_own_read() {
-    let entry = format!("{PM_LINK}S");
     // A recent entry: its private stream stays live through the settle wait.
     let mut h = pm_ready();
+    pm_cancel_cascades_its_leg(&mut h);
+}
+
+/// Cancels PM entry 77, whose stop-loss leg the cascade cancels and proves.
+fn pm_cancel_cascades_its_leg(h: &mut Harness) {
+    let entry = format!("{PM_LINK}S");
     h.event(Event::Command(Command::CancelOrders {
         command: 9,
         ids: vec![entry.clone()],
@@ -1858,26 +1863,33 @@ fn a_rest_only_engine_cascades_on_the_read_back() {
 
 /// Fill-history pages for `count` other orders on the entry's symbol, Binance IDs from 1,000.
 fn other_orders_fill_history(h: &mut Harness, count: u64) {
-    let (mut first, end) = (1_000, 1_000 + count);
+    fill_history(h, "/fapi/v1/userTrades", "BTCUSDT", 1_000..1_000 + count);
+}
+
+/// Fill-history pages, as NX's historical ingestion reads them, with one
+/// filled order per Binance ID in `natives` on `symbol`. These rows carry no
+/// client ID.
+fn fill_history(h: &mut Harness, path: &str, symbol: &str, natives: std::ops::Range<u64>) {
+    let (mut first, end) = (natives.start, natives.end);
     let mut command = 100;
     while first < end {
         let last = (first + 900).min(end);
         let rows: Vec<String> = (first..last)
             .map(|native| {
-                format!(r#"{{"id":{native},"symbol":"BTCUSDT","orderId":{native},"price":"90","qty":"0.001","side":"SELL","time":2}}"#)
+                format!(r#"{{"id":{native},"symbol":"{symbol}","orderId":{native},"price":"90","qty":"0.001","side":"SELL","time":2}}"#)
             })
             .collect();
         h.event(Event::Command(Command::Query {
             command,
             query: safe_cex_engine::Query::Fills {
-                symbol: Some("BTCUSDT".into()),
+                symbol: Some(symbol.into()),
                 order_id: None,
                 from_ms: None,
                 to_ms: None,
                 limit: Some(1000),
             },
         }));
-        h.respond("/fapi/v1/userTrades", 200, &format!("[{}]", rows.join(",")));
+        h.respond(path, 200, &format!("[{}]", rows.join(",")));
         assert!(
             h.result(command).is_some_and(Result::is_ok),
             "{:?}",
@@ -1900,14 +1912,60 @@ fn kept_both_legs(h: &Harness, command: u32) -> String {
 }
 
 #[test]
-fn a_fill_the_bounded_record_let_go_is_doubt_not_absence() {
+fn a_retained_fill_outlives_heavy_fill_history_for_other_orders() {
     let mut h = ready(&format!("{LINK}B"));
     // The census that reports the fill is refused, so only the record holds it.
     h.message("/private/ws", &entry_frame("CANCELED", "CANCELED", "0"));
     snapshot_shows_entry_filled(&mut h);
     assert_eq!(h.engine.store().order("77").map_or(0.0, |o| o.filled), 0.0);
-    // Far more other orders than the record keeps: entry 77's report goes first.
+    // Far more other orders than the record keeps: none of them may be an entry.
     other_orders_fill_history(&mut h, 5_000);
+    h.now += SETTLED_MS;
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    let text = kept_both_legs(&h, 9);
+    assert!(
+        text.contains("Binance reports a fill for entry 77"),
+        "{text}"
+    );
+}
+
+/// An open linked entry with Binance ID `native`, its own stem, filled `filled`.
+fn linked_row(native: u64, filled: &str) -> String {
+    let status = if filled == "0" {
+        "NEW"
+    } else {
+        "PARTIALLY_FILLED"
+    };
+    entry_row(
+        &format!("x-s3vFFRQpAbCdEfGhIjKlMnOp{native:05}LK02B"),
+        filled,
+    )
+    .replace(r#""orderId":77,"#, &format!(r#""orderId":{native},"#))
+    .replace(r#""status":"NEW""#, &format!(r#""status":"{status}""#))
+}
+
+#[test]
+fn a_fill_the_bounded_record_let_go_is_doubt_not_absence() {
+    // More held linked entries than the record keeps, each reporting a fill.
+    let others = 1_000..1_000 + 4_200;
+    let rows = |filled: &str| -> String {
+        let rows: Vec<String> = std::iter::once(entry_row(&format!("{LINK}B"), "0"))
+            .chain(others.clone().map(|native| linked_row(native, filled)))
+            .collect();
+        format!("[{}]", rows.join(","))
+    };
+    let mut h = ready_with_rows(false, &rows("0"), "[]");
+    // Entry 77's fill reaches only the record, from a history row with no client ID.
+    fill_history(&mut h, "/fapi/v1/userTrades", "BTCUSDT", 77..78);
+    h.event(Event::Command(Command::Venue {
+        command: 31,
+        action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+    }));
+    h.respond("/fapi/v1/openOrders", 200, &rows("0.001"));
+    if h.has_request("/fapi/v1/openAlgoOrders") {
+        h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
+    }
+    assert_eq!(h.engine.store().order("77").map_or(0.0, |o| o.filled), 0.0);
     h.now += SETTLED_MS;
     cancel_and_read(&mut h, 9, "CANCELED", "0");
     let text = kept_both_legs(&h, 9);
@@ -2052,4 +2110,199 @@ fn realistic_updates_for_the_entry_and_other_orders_leave_a_routine_cascade_as_i
         );
     }
     assert_eq!(h.result(9), Some(&Ok("[]".to_owned())), "{:?}", h.failures);
+}
+
+/// Both legs read `NEW` and are cancelled, and the command succeeds.
+fn cascades_both_legs(h: &mut Harness, command: u32) {
+    for (mark, algo, kind) in [('s', 201, "STOP_MARKET"), ('t', 202, "TAKE_PROFIT_MARKET")] {
+        let read = take_leg_read(h, mark);
+        h.reply(read.id, 200, "", &algo_row(algo, mark, kind, true, "BOTH"));
+        let cancel = take_leg_cancel(h, algo);
+        h.reply(
+            cancel.id,
+            200,
+            "",
+            &format!(r#"{{"algoId":{algo},"code":"200","msg":"success"}}"#),
+        );
+    }
+    assert_eq!(
+        h.result(command),
+        Some(&Ok("[]".to_owned())),
+        "{:?}",
+        h.failures
+    );
+}
+
+#[test]
+fn a_history_row_after_an_unreadable_one_still_reports_its_fill() {
+    let fill = r#"{"id":2,"symbol":"BTCUSDT","orderId":77,"price":"90","qty":"0.004","side":"BUY","time":2}"#;
+    let partly = read_back("PARTIALLY_FILLED", "0.004", "BOTH");
+    for (path, bad, good) in [
+        // Another order's quantity as a number, then its side missing.
+        (
+            "/fapi/v1/userTrades",
+            r#"{"id":1,"symbol":"BTCUSDT","orderId":78,"price":"90","qty":0.001,"side":"SELL","time":2}"#,
+            fill,
+        ),
+        (
+            "/fapi/v1/userTrades",
+            r#"{"id":1,"symbol":"BTCUSDT","orderId":78,"price":"90","qty":"0.001","time":2}"#,
+            fill,
+        ),
+        (
+            "/fapi/v1/allOrders",
+            r#"{"orderId":78,"symbol":"BTCUSDT","executedQty":"0","origQty":"0.010"}"#,
+            partly.as_str(),
+        ),
+    ] {
+        let mut h = ready(&format!("{LINK}B"));
+        let query = if path.ends_with("allOrders") {
+            safe_cex_engine::Query::OrderHistory {
+                symbol: Some("BTCUSDT".into()),
+                from_ms: None,
+                to_ms: None,
+                limit: Some(10),
+            }
+        } else {
+            safe_cex_engine::Query::Fills {
+                symbol: Some("BTCUSDT".into()),
+                order_id: None,
+                from_ms: None,
+                to_ms: None,
+                limit: Some(10),
+            }
+        };
+        h.event(Event::Command(Command::Query { command: 41, query }));
+        h.respond(path, 200, &format!("[{bad},{good}]"));
+        // The page itself still fails.
+        assert!(
+            h.result(41).is_some_and(Result::is_err),
+            "{bad}: {:?}",
+            h.result(41)
+        );
+        h.now += SETTLED_MS;
+        cancel_and_read(&mut h, 9, "CANCELED", "0");
+        let text = kept_both_legs(&h, 9);
+        assert!(
+            text.contains("Binance reports a fill for entry 77"),
+            "{bad}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_history_row_naming_no_order_is_doubt_for_its_symbols_entries() {
+    // Its own symbol, or the page's when even that can't be read.
+    for bad in [
+        r#"{"id":1,"symbol":"BTCUSDT","price":"90","qty":"0.004","time":2}"#,
+        r#"{"id":1}"#,
+        "7",
+    ] {
+        let mut h = ready(&format!("{LINK}B"));
+        h.event(Event::Command(Command::Query {
+            command: 41,
+            query: safe_cex_engine::Query::Fills {
+                symbol: Some("BTCUSDT".into()),
+                order_id: None,
+                from_ms: None,
+                to_ms: None,
+                limit: Some(10),
+            },
+        }));
+        h.respond("/fapi/v1/userTrades", 200, &format!("[{bad}]"));
+        assert!(h.result(41).is_some_and(Result::is_err), "{bad}");
+        h.now += SETTLED_MS;
+        cancel_and_read(&mut h, 9, "CANCELED", "0");
+        let text = kept_both_legs(&h, 9);
+        assert!(
+            text.contains("couldn’t be read") && nx_keeps_on_screen(&text),
+            "{bad}: {text}"
+        );
+    }
+    // The control: one naming another symbol leaves this entry's cascade as it was.
+    let mut h = ready(&format!("{LINK}B"));
+    h.event(Event::Command(Command::Query {
+        command: 41,
+        query: safe_cex_engine::Query::Fills {
+            symbol: Some("ETHUSDT".into()),
+            order_id: None,
+            from_ms: None,
+            to_ms: None,
+            limit: Some(10),
+        },
+    }));
+    h.respond(
+        "/fapi/v1/userTrades",
+        200,
+        r#"[{"id":1,"symbol":"ETHUSDT","price":"90"}]"#,
+    );
+    h.now += SETTLED_MS;
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    cascades_both_legs(&mut h, 9);
+}
+
+/// NX's historical ingestion on a busy account: `per_symbol` filled orders on
+/// each of `symbols` traded symbols, every one newer than entry 77, then
+/// `newer_on_entry` more on the entry's own symbol.
+fn busy_account(h: &mut Harness, path: &str, symbols: u64, per_symbol: u64, newer_on_entry: u64) {
+    let mut next = 1_000;
+    for index in 0..symbols {
+        let symbol = if index == 0 {
+            "BTCUSDT".to_owned()
+        } else {
+            format!("COIN{index}USDT")
+        };
+        fill_history(h, path, &symbol, next..next + per_symbol);
+        next += per_symbol;
+    }
+    fill_history(h, path, "BTCUSDT", next..next + newer_on_entry);
+}
+
+#[test]
+fn an_old_unfilled_entry_cascades_after_heavy_history_on_ten_symbols() {
+    let mut h = ready(&format!("{LINK}B"));
+    busy_account(&mut h, "/fapi/v1/userTrades", 10, 500, 0);
+    h.now += SETTLED_MS;
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    cascades_both_legs(&mut h, 9);
+}
+
+#[test]
+fn an_old_unfilled_entry_cascades_after_heavy_history_on_forty_symbols() {
+    let mut h = ready(&format!("{LINK}B"));
+    busy_account(&mut h, "/fapi/v1/userTrades", 40, 150, 120);
+    h.now += SETTLED_MS;
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    cascades_both_legs(&mut h, 9);
+}
+
+#[test]
+fn a_fresh_entry_cascades_after_heavy_history() {
+    const FRESH: u64 = 9_000_000;
+    let fresh = |text: String| text.replace(r#""orderId":77,"#, &format!(r#""orderId":{FRESH},"#));
+    let mut h = ready_with_rows(
+        false,
+        &format!("[{}]", fresh(entry_row(&format!("{LINK}B"), "0"))),
+        "[]",
+    );
+    busy_account(&mut h, "/fapi/v1/userTrades", 30, 700, 0);
+    h.now += SETTLED_MS;
+    h.event(Event::Command(Command::CancelOrders {
+        command: 9,
+        ids: vec![FRESH.to_string()],
+    }));
+    let entry = h.take("/fapi/v1/order");
+    assert_eq!(entry.method, Method::Delete);
+    h.reply(entry.id, 200, "", &fresh(cancel_ack("0")));
+    let read = h.take("/fapi/v1/order");
+    assert_eq!(read.method, Method::Get, "{}", read.url);
+    h.reply(read.id, 200, "", &fresh(read_back("CANCELED", "0", "BOTH")));
+    cascades_both_legs(&mut h, 9);
+}
+
+#[test]
+fn a_pm_entry_cascades_after_heavy_history() {
+    let mut h = pm_ready();
+    busy_account(&mut h, "/papi/v1/um/userTrades", 1, 5_000, 0);
+    pm_cancel_cascades_its_leg(&mut h);
 }

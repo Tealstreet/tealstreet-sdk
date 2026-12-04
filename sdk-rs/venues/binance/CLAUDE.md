@@ -10,7 +10,9 @@ the band check and the modify-count limit: `sdk-rs/venues/binance/README.md` "Li
 Cancelling an unfilled single-lot Binance USD-M, COIN-M or PM bracket entry also cancels
 its linked algo TP/SL (TEAL-178); a partly filled entry keeps them. Every fill source
 feeds one bounded intake before its own checks, kept across commands by Binance ID;
-a report it lets go leaves doubt below a per-symbol floor. Only a report with the
+history pages decode row by row. A client-ID-less fill is kept only for an order a held
+row or running cascade shows may be a linked entry, and a report let go leaves doubt
+for that held order alone, never a floor. Only a report with the
 entry's Binance ID is its fill; a client-ID-only match, an unreadable or contradictory
 figure or a dropped stream is doubt. Either outranks a zero-fill read.
 REST-only engines have no stream to drop.
