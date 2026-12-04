@@ -755,6 +755,15 @@ fn assert_dispatched_ambiguity_for<'a>(
                 "{operation} {failure:?}: {error:?}"
             );
             assert!(!error.message.contains("has no stop"), "{error:?}");
+            let unknown_events = h
+                .actions
+                .iter()
+                .filter(|action| {
+                    matches!(action, Action::Notice(Notice::Event(event))
+                        if event.code == "order.outcome_unknown")
+                })
+                .count();
+            assert_eq!(unknown_events, 1, "exactly once: {operation} {failure:?}");
             for action in &h.actions {
                 if let Action::Notice(Notice::CommandError {
                     command: 7,
@@ -1590,6 +1599,36 @@ fn already_gone_amend_aborts_without_a_replacement() {
     h.reply("cancel-batch-orders", r#"{"code":"0","data":[{"orderId":"12","code":"1000","msg":"filled, triggered, canceled or does not exist"}]}"#);
     assert!(done(&h));
     only_reconcile_pending(&h);
+}
+#[test]
+fn already_gone_amend_reports_one_unknown_event() {
+    for (code, gone) in [("1000", true), ("102068", true), ("102014", false)] {
+        let mut h = Harness::new();
+        h.open_private();
+        seed_replaceable(&mut h);
+        amend_normal(&mut h);
+        h.reply(
+            "cancel-batch-orders",
+            &format!(
+                r#"{{"code":"0","data":[{{"orderId":"12","code":"{code}","msg":"filled, triggered, canceled or does not exist"}}]}}"#
+            ),
+        );
+        let failed = h.actions.iter().find_map(|a| match a {
+            Action::Notice(Notice::CommandFailed { command: 7, error }) => Some(error),
+            _ => None,
+        });
+        let unknown =
+            failed.is_some_and(|error| error.outcome == Some(safe_cex_engine::Outcome::Unknown));
+        assert_eq!(unknown, gone, "{code}: {failed:?}");
+        let events = h
+            .actions
+            .iter()
+            .filter(|a| {
+                matches!(a, Action::Notice(Notice::Event(e)) if e.code == "order.outcome_unknown")
+            })
+            .count();
+        assert_eq!(events, usize::from(unknown), "{code}");
+    }
 }
 #[test]
 fn replacement_requires_exact_canceled_detail_with_unchanged_fill_quantity() {
