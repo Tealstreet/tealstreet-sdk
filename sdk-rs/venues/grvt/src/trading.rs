@@ -1506,7 +1506,7 @@ impl Grvt {
                 self.trading.busy = true;
                 self.account.orders_revision += 1;
                 self.account
-                    .pin_cascade(plan.cascade.as_ref().map(|c| c.pins()).unwrap_or_default());
+                    .watch_cascade(plan.cascade.as_ref().map(|c| c.scope()));
                 self.trade_step(cx, plan);
             }
             Err(error) => {
@@ -1641,18 +1641,24 @@ impl Grvt {
         if let Some(cascade) = &mut plan.cascade {
             cascade.finish(self, cx);
         }
-        self.account.pin_cascade(HashSet::new());
+        self.account.watch_cascade(None);
         let mut error = error;
         if let Some(cascade) = &plan.cascade {
             let skipped = error
                 .as_ref()
                 .and_then(|error| cascade::skipped_note(&plan.steps, &error.message));
-            let notes: Vec<String> = cascade.detail().into_iter().chain(skipped).collect();
+            let detail = cascade.detail();
+            let headline = detail.as_ref().map(|(headline, _)| *headline);
+            let notes: Vec<String> = detail
+                .map(|(_, text)| text)
+                .into_iter()
+                .chain(skipped)
+                .collect();
             if !notes.is_empty() {
                 let mut terminal = error.take().unwrap_or_else(|| {
-                    VenueError::new(
+                    VenueError::new(headline.unwrap_or(
                         "GRVT cancelled the entry, but not every stop-loss or take-profit placed with it",
-                    )
+                    ))
                     .kind(ErrorKind::Rejected)
                     .outcome(Outcome::Rejected)
                 });
@@ -2045,7 +2051,10 @@ impl Grvt {
                         }
                     }
                     // A read-back can name an entry's native ID.
-                    self.account.pin_cascade(cascade.pins());
+                    let (ids, open) = cascade.scope();
+                    if let Some(watch) = &mut self.account.watch {
+                        watch.rescope(ids, open);
+                    }
                 }
                 Effect::CancelSymbol(_) => {
                     require_ack(response.body)?;

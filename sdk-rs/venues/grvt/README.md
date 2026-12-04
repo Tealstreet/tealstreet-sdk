@@ -115,20 +115,35 @@ entry's cancel is acknowledged, the same command:
    already cancel it.
 
 **A known fill always wins.** Any fill this session has seen for the entry
-(its store row or lost copy, an accepted order frame, or a `v1.fill` frame,
-by client or native ID) keeps its legs, even when a later read-back reports
-none. It is rechecked at the read-back, at the open-orders read, before
-each leg cancel is sent, and once more as the command ends. A fill seen after
-a leg was already cancelled keeps any leg not yet sent and names each
-cancelled leg as possibly leaving the position unprotected, to be placed
-again. That command fails with outcome None, even when every cancel was
-acknowledged.
+(its store row or lost copy, an order frame, or a `v1.fill` frame, by client
+or native ID) keeps its legs, even when a later read-back reports none. It is
+rechecked at the read-back, at the open-orders read, before each leg cancel
+is sent, and once more as the command ends. A fill seen after a leg was
+already cancelled keeps any leg not yet sent and names each cancelled leg as
+possibly leaving the position unprotected, to be placed again. That command
+fails with outcome None, even when every cancel was acknowledged.
 
-A `v1.fill` frame is kept as evidence apart from the 1,000-fill dedup queue,
-for orders whose client ID is a linked entry's or unreadable. Past 1,000
-records, or twice its size after the last prune, it drops only fills whose
-order, named legs and running cascade are all gone, so its size follows the
-live orders.
+**The command owns its evidence.** A cancel with a cascade starts from the
+retained entry fills below and then records every fill, order frame and
+census row reporting a fill that could be one of its entries' (a linked or
+unreadable client ID, and while any entry's native ID is unknown, any native
+ID). It records them before fill dedup and before the lifecycle tombstone, so
+a census that removes the entry mid-cascade can't hide its delayed fill. Nothing
+prunes this record while the command runs, and it ends with the command. It
+keeps at most 1,000 executions beyond those it started with; past that no fill
+can be ruled out, so the cascade cancels no further leg. The entry and each
+leg it kept are named as possibly still open, and any leg already cancelled
+is named as possibly leaving the position unprotected.
+
+Between commands, a `v1.fill` frame for an order whose client ID is a linked
+entry's or unreadable is retained apart from the 1,000-fill dedup queue. Past
+1,000 records, or twice its size after the last prune, a fill is dropped once
+the session can no longer name its order: its client ID names no stored or
+lost order and no leg, and its native ID maps to no stored order. A fill
+arriving before the cancel with client ID `0`, for an entry whose native ID
+the session has evicted (after 1,000 newer order identities), can therefore
+be dropped; that cancel's read-back then decides. Its size follows the live
+orders.
 
 **After the command.** A fill GRVT reports only after the command ended
 cannot change its result. The last check runs as the final leg cancel's
@@ -160,8 +175,12 @@ what may still be open:
 
 A cascade call's failure never stops the command; its remaining cancels go
 on. In a command that covers a linked entry, a failed user cancel also lists
-the cancels it left unattempted; other cancels keep today's text. Past about 3.5 KB of detail it lists the entries instead,
-ending in "and N more" (ruling 3).
+the cancels it left unattempted; other cancels keep today's text. Past about
+3.5 KB of detail, each hazard keeps its own warning and lists its entries,
+ending in "and N more" (ruling 3): legs cancelled for an entry that filled or
+may have ("may be unprotected. Place them again"), and legs that may still be
+open. The opening clause says not every leg was cancelled only when one may
+still be open; otherwise it says a fill may have left the position unprotected.
 
 **No link, no change.** Entries placed before this change, and an entry
 moved by amendment (whose replacement gets a plain ID), keep today's

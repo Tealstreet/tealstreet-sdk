@@ -79,22 +79,85 @@ fn leg_link(id: &str) -> bool {
 pub(crate) fn entry_fill(client: &str) -> bool {
     !rules_out(client)
 }
-/// A recorded entry fill is kept while its order, a leg it names, or the running
-/// cascade still holds its IDs, so that the cascade can still act on it.
-pub(crate) fn fill_held(
-    store: &safe_cex_engine::store::Store,
-    pins: &HashSet<String>,
-    client: &str,
-    native: &str,
-) -> bool {
-    let held = |id: &str| {
-        !id.is_empty()
-            && (pins.contains(id) || store.order(id).is_some() || store.lost_order(id).is_some())
-    };
+/// A recorded entry fill is kept while its order or a leg it names is still
+/// known. A running cascade keeps its own copy (`Watch`).
+pub(crate) fn fill_held(store: &safe_cex_engine::store::Store, client: &str, native: &str) -> bool {
+    let held =
+        |id: &str| !id.is_empty() && (store.order(id).is_some() || store.lost_order(id).is_some());
     held(client)
         || held(native)
         || entry_link(client)
             .is_some_and(|(stem, legs)| legs.iter().any(|&kind| held(&leg_id(stem, kind))))
+}
+
+/// Why a running cascade can't rule a fill out once its watch is full.
+const DOUBT: &str = "too many fills arrived during the cancel to rule one out";
+
+/// A running cascade's execution evidence: the retained entry fills at its
+/// start, then every fill or order frame that could be one of its entries',
+/// seen before any dedup or lifecycle gate. Nothing prunes it while the
+/// command runs; past its cap it keeps no more and `doubt` refuses leg cancels.
+pub(crate) struct Watch {
+    records: Vec<(String, String)>,
+    cap: usize,
+    /// Every ID of its entries.
+    ids: HashSet<String>,
+    /// Some entry's native ID is still unknown, so any unattributed fill may be its.
+    open: bool,
+    doubt: bool,
+}
+impl Watch {
+    pub(crate) fn new(records: Vec<(String, String)>, ids: HashSet<String>, open: bool) -> Self {
+        let cap = records.len() + RECENT_EXECUTIONS;
+        Self {
+            records,
+            cap,
+            ids,
+            open,
+            doubt: false,
+        }
+    }
+    /// A read-back named an entry's native ID.
+    pub(crate) fn rescope(&mut self, ids: HashSet<String>, open: bool) {
+        self.ids = ids;
+        self.open = open;
+    }
+    pub(crate) fn observe(&mut self, client: &str, native: &str) {
+        let named = |id: &str| !id.is_empty() && self.ids.contains(id);
+        if !entry_fill(client) || !(self.open || named(client) || named(native)) {
+            return;
+        }
+        if self.records.iter().any(|(c, n)| c == client && n == native) {
+            return;
+        }
+        if self.records.len() >= self.cap {
+            self.doubt = true;
+            return;
+        }
+        self.records.push((client.to_owned(), native.to_owned()));
+    }
+    fn seen(&self, ids: &[&str]) -> bool {
+        self.records.iter().any(|(client, native)| {
+            ids.iter()
+                .any(|id| !id.is_empty() && (*id == client || *id == native))
+        })
+    }
+}
+/// Distinct executions a cascade keeps beyond those retained at its start.
+const RECENT_EXECUTIONS: usize = 1_000;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Hazard {
+    /// A leg may still be open.
+    Open,
+    /// A leg was cancelled, but its entry filled or may have.
+    Unprotected,
+}
+#[derive(Clone)]
+struct Note {
+    entry: usize,
+    hazard: Hazard,
+    text: String,
 }
 
 #[derive(PartialEq)]
@@ -146,8 +209,9 @@ impl Linked {
             self.id
         )
     }
-    /// The entry filled after the cascade cancelled `cut`; `kept` is the leg it then kept.
-    fn cut_note(&mut self, kept: Option<OrderType>) -> String {
+    /// The entry filled after the cascade cancelled `cut`, or may have when
+    /// `doubt` names why it can't be ruled out; `kept` is the leg it then kept.
+    fn cut_note(&mut self, kept: Option<OrderType>, doubt: Option<&str>) -> String {
         let cut: Vec<&str> = self.cut.drain(..).map(leg_name).collect();
         let (were, them) = if cut.len() > 1 {
             ("were", "them")
@@ -157,8 +221,12 @@ impl Linked {
         let kept = kept.map_or(String::new(), |kind| {
             format!(", so its {} was kept", leg_name(kind))
         });
+        let (filled, so) = match doubt {
+            None => ("filled".to_owned(), "so"),
+            Some(reason) => (format!("may have filled ({reason})"), "so if it filled"),
+        };
         format!(
-            "Entry {} filled during the cancel{kept}, but its {} {were} already cancelled, so that position may be unprotected. Place {them} again if you still want {them}",
+            "Entry {} {filled} during the cancel{kept}, but its {} {were} already cancelled, {so} that position may be unprotected. Place {them} again if you still want {them}",
             self.id,
             cut.join(" and ")
         )
@@ -219,7 +287,15 @@ fn fill_seen(grvt: &Grvt, cx: &Cx<'_, Pending>, entry: &Linked) -> bool {
                         || progress.native_id.is_none()
                         || progress.native_id.as_deref() == native)
             })
-    }) || grvt.account.entry_fill_seen(&ids)
+    }) || grvt
+        .account
+        .watch
+        .as_ref()
+        .is_some_and(|watch| watch.seen(&ids))
+}
+/// The watch kept no more evidence, so no fill can be ruled out.
+fn doubt(grvt: &Grvt) -> bool {
+    grvt.account.watch.as_ref().is_some_and(|watch| watch.doubt)
 }
 
 #[derive(Default)]
@@ -230,7 +306,7 @@ pub(super) struct Cascade {
     own: HashMap<String, String>,
     /// The user's cancels GRVT acknowledged.
     own_acked: HashSet<String>,
-    notes: Vec<String>,
+    notes: Vec<Note>,
     /// A leg cancel's outcome is unknown, so the command's is too.
     pub(super) unknown: bool,
 }
@@ -322,7 +398,7 @@ impl Cascade {
     }
     /// The user's cancel of `id` failed: any leg it covers is named.
     pub(super) fn own_cancel_failed(&mut self, id: &str, reason: &str, outcome: Outcome) {
-        for entry in &mut self.entries {
+        for (index, entry) in self.entries.iter_mut().enumerate() {
             let failed: Vec<OrderType> = entry
                 .owed
                 .iter()
@@ -330,9 +406,13 @@ impl Cascade {
                 .map(|owed| owed.kind)
                 .collect();
             for kind in failed {
-                let note = entry.leg_unknown(kind, true, reason);
+                let text = entry.leg_unknown(kind, true, reason);
                 entry.settle_leg(kind);
-                self.notes.push(note);
+                self.notes.push(Note {
+                    entry: index,
+                    hazard: Hazard::Open,
+                    text,
+                });
                 if outcome == Outcome::Unknown {
                     self.unknown = true;
                 }
@@ -348,7 +428,15 @@ impl Cascade {
             owed.own = Some(own);
         }
     }
-    /// A leg cancel is about to be sent: a fill seen since the read-back keeps the leg.
+    fn note(&mut self, entry: usize, hazard: Hazard, text: String) {
+        self.notes.push(Note {
+            entry,
+            hazard,
+            text,
+        });
+    }
+    /// A leg cancel is about to be sent: a fill seen since the read-back keeps the
+    /// leg, and so does a fill the watch can no longer rule out (named NotSent).
     pub(super) fn leg_cancel_allowed(
         &mut self,
         grvt: &Grvt,
@@ -357,31 +445,57 @@ impl Cascade {
         kind: OrderType,
     ) -> bool {
         let entry = &mut self.entries[index];
-        if !fill_seen(grvt, cx, entry) {
+        if fill_seen(grvt, cx, entry) {
+            entry.settle_leg(kind);
+            if !entry.cut.is_empty() {
+                let text = entry.cut_note(Some(kind), None);
+                self.note(index, Hazard::Unprotected, text);
+            }
+            return false;
+        }
+        if !doubt(grvt) {
             return true;
         }
         entry.settle_leg(kind);
-        let note = (!entry.cut.is_empty()).then(|| entry.cut_note(Some(kind)));
-        self.notes.extend(note);
+        let open = entry.leg_unknown(kind, true, DOUBT);
+        let cut = (!entry.cut.is_empty()).then(|| entry.cut_note(None, Some(DOUBT)));
+        self.note(index, Hazard::Open, open);
+        if let Some(text) = cut {
+            self.note(index, Hazard::Unprotected, text);
+        }
         false
     }
-    /// The command is ending: a fill seen for an entry after the cascade cancelled
-    /// its legs is named, even when no leg cancel followed it.
+    /// The command is ending: a fill seen, or not ruled out, for an entry after
+    /// the cascade cancelled its legs is named, even when no leg cancel followed it.
     pub(super) fn finish(&mut self, grvt: &Grvt, cx: &Cx<'_, Pending>) {
         for index in 0..self.entries.len() {
-            if !self.entries[index].cut.is_empty() && fill_seen(grvt, cx, &self.entries[index]) {
-                let note = self.entries[index].cut_note(None);
-                self.notes.push(note);
+            if self.entries[index].cut.is_empty() {
+                continue;
             }
+            let text = if fill_seen(grvt, cx, &self.entries[index]) {
+                self.entries[index].cut_note(None, None)
+            } else if doubt(grvt) {
+                self.entries[index].cut_note(None, Some(DOUBT))
+            } else {
+                continue;
+            };
+            self.note(index, Hazard::Unprotected, text);
         }
     }
-    /// Every ID of its entries, whose fill evidence must outlive fill-dedup eviction.
-    pub(super) fn pins(&self) -> HashSet<String> {
-        self.entries
+    /// Every ID of its entries, and whether one's native ID is still unknown, so
+    /// that any unattributed fill may be its.
+    pub(super) fn scope(&self) -> (HashSet<String>, bool) {
+        let ids = self
+            .entries
             .iter()
             .flat_map(|e| std::iter::once(&e.id).chain(&e.link).chain(&e.native))
             .cloned()
-            .collect()
+            .collect();
+        let open = self.entries.iter().any(|e| {
+            e.native.is_none()
+                && (e.state != State::Settled || !e.owed.is_empty() || !e.cut.is_empty())
+        });
+        (ids, open)
     }
     /// The entry's cancel was acknowledged: read it back.
     pub(super) fn after_entry_cancel(&mut self, grvt: &Grvt, id: &str) -> Option<Step> {
@@ -401,9 +515,9 @@ impl Cascade {
         let body = match serde_json::to_string(&identity) {
             Ok(body) => body,
             Err(error) => {
-                let note = entry.unconfirmed(&error.to_string());
+                let text = entry.unconfirmed(&error.to_string());
                 entry.state = State::Settled;
-                self.notes.push(note);
+                self.note(index, Hazard::Open, text);
                 return None;
             }
         };
@@ -450,9 +564,9 @@ impl Cascade {
                 None
             }
             Err(reason) => {
-                let note = entry.unconfirmed(&reason);
+                let text = entry.unconfirmed(&reason);
                 entry.state = State::Settled;
-                self.notes.push(note);
+                self.note(index, Hazard::Open, text);
                 None
             }
         }
@@ -514,6 +628,9 @@ impl Cascade {
         }
         if state.state.status != "CANCELLED" {
             return Err(format!("its status is {}", state.state.status));
+        }
+        if doubt(grvt) {
+            return Err(DOUBT.into());
         }
         let (_, legs) = entry_link(entry.link.as_deref().unwrap_or_default())
             .ok_or("its client ID doesn’t match")?;
@@ -603,28 +720,27 @@ impl Cascade {
                             effect: Effect::Cascade(Link::Cancel(index, kind)),
                         }),
                         Err(error) => {
-                            let note = entry.leg_unknown(kind, true, &error.to_string());
+                            let text = entry.leg_unknown(kind, true, &error.to_string());
                             entry.settle_leg(kind);
-                            self.notes.push(note);
+                            self.note(index, Hazard::Open, text);
                         }
                     }
                 }
                 // Already terminal.
                 Ok(None) => entry.settle_leg(kind),
                 Err(reason) => {
-                    let note = entry.leg_unknown(kind, false, &reason);
+                    let text = entry.leg_unknown(kind, false, &reason);
                     entry.settle_leg(kind);
-                    self.notes.push(note);
+                    self.note(index, Hazard::Open, text);
                 }
             }
         }
         steps
     }
     fn legs_unknown(&mut self, index: usize, reason: &str) {
-        let entry = &mut self.entries[index];
-        for owed in std::mem::take(&mut entry.owed) {
-            let note = entry.leg_unknown(owed.kind, owed.native.is_some(), reason);
-            self.notes.push(note);
+        for owed in std::mem::take(&mut self.entries[index].owed) {
+            let text = self.entries[index].leg_unknown(owed.kind, owed.native.is_some(), reason);
+            self.note(index, Hazard::Open, text);
         }
     }
     /// A leg's cancel was acknowledged.
@@ -636,12 +752,12 @@ impl Cascade {
                 entry.cut.push(kind);
             }
             Err(reason) => {
-                let note = format!(
+                let text = format!(
                     "The {} may still be open: {reason}",
                     entry.leg(kind, entry.owed_native(kind).is_some())
                 );
                 entry.settle_leg(kind);
-                self.notes.push(note);
+                self.note(index, Hazard::Open, text);
             }
         }
     }
@@ -649,9 +765,9 @@ impl Cascade {
     pub(super) fn failed(&mut self, link: Link, error: &VenueError, outcome: Outcome) {
         match link {
             Link::Entry(index) => {
-                let note = self.entries[index].unconfirmed(&error.message);
+                let text = self.entries[index].unconfirmed(&error.message);
                 self.entries[index].state = State::Settled;
-                self.notes.push(note);
+                self.note(index, Hazard::Open, text);
             }
             Link::Legs(index) => {
                 self.entries[index].state = State::Settled;
@@ -661,13 +777,13 @@ impl Cascade {
             Link::Cancel(..) if outcome == Outcome::Unknown => self.unknown = true,
             Link::Cancel(index, kind) => {
                 let entry = &mut self.entries[index];
-                let note = format!(
+                let text = format!(
                     "The {} may still be open: {}",
                     entry.leg(kind, entry.owed_native(kind).is_some()),
                     error.message
                 );
                 entry.settle_leg(kind);
-                self.notes.push(note);
+                self.note(index, Hazard::Open, text);
             }
         }
     }
@@ -676,16 +792,23 @@ impl Cascade {
         self.entries.iter().any(|e| e.id == id && e.acked)
     }
     /// Every unresolved leg, and every cascade call left unsent or unproven, by name.
-    fn pending(&self) -> Vec<String> {
+    fn pending(&self) -> Vec<Note> {
         let mut notes = self.notes.clone();
-        for entry in &self.entries {
+        for (index, entry) in self.entries.iter().enumerate() {
+            let mut open = |text| {
+                notes.push(Note {
+                    entry: index,
+                    hazard: Hazard::Open,
+                    text,
+                })
+            };
             match entry.state {
-                State::Cancelling if entry.sent => notes.push(entry.unconfirmed("not confirmed")),
-                State::Reading | State::Legs => notes.push(entry.unconfirmed("not checked")),
+                State::Cancelling if entry.sent => open(entry.unconfirmed("not confirmed")),
+                State::Reading | State::Legs => open(entry.unconfirmed("not checked")),
                 _ => {}
             }
             for owed in &entry.owed {
-                notes.push(entry.leg_unknown(
+                open(entry.leg_unknown(
                     owed.kind,
                     owed.native.is_some() || owed.own.is_some(),
                     "not confirmed",
@@ -694,34 +817,70 @@ impl Cascade {
         }
         notes
     }
-    /// The terminal detail, compacted to the entries when it would overflow.
-    pub(super) fn detail(&self) -> Option<String> {
+    /// The terminal's opening clause and detail. Past the budget each hazard
+    /// keeps its own warning and the entries it covers are listed.
+    pub(super) fn detail(&self) -> Option<(&'static str, String)> {
         let notes = self.pending();
         if notes.is_empty() {
             return None;
         }
-        let detailed = notes.join(". ");
-        if detailed.len() <= NOTE_BUDGET {
-            return Some(detailed);
-        }
-        let mut text = "GRVT couldn’t confirm every order this cancel covered was cancelled; \
-            stop-loss and take-profit orders may still be open. Check your open orders, \
-            including those of entries"
-            .to_owned();
-        let mut listed = 0;
-        for entry in &self.entries {
-            if text.len() + entry.id.len() + 24 > NOTE_BUDGET {
-                break;
+        let entries = |hazard| {
+            let mut ids: Vec<&str> = Vec::new();
+            for note in notes.iter().filter(|note| note.hazard == hazard) {
+                let id = self.entries[note.entry].id.as_str();
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
             }
-            text.push_str(if listed == 0 { " " } else { ", " });
-            text.push_str(&entry.id);
-            listed += 1;
+            ids
+        };
+        let (open, unprotected) = (entries(Hazard::Open), entries(Hazard::Unprotected));
+        let headline = if open.is_empty() {
+            "GRVT cancelled the entry, but a fill during the cancel may have left its position unprotected"
+        } else {
+            "GRVT cancelled the entry, but not every stop-loss or take-profit placed with it"
+        };
+        let texts: Vec<&str> = notes.iter().map(|note| note.text.as_str()).collect();
+        let detailed = texts.join(". ");
+        if detailed.len() <= NOTE_BUDGET {
+            return Some((headline, detailed));
         }
-        if listed < self.entries.len() {
-            text.push_str(&format!(" and {} more", self.entries.len() - listed));
+        let budget = NOTE_BUDGET / 2 - 300;
+        let mut parts = Vec::new();
+        if !unprotected.is_empty() {
+            parts.push(format!(
+                "Entries {} filled or may have filled during the cancel after their stop-loss or take-profit was cancelled, so those positions may be unprotected. Place them again if you still want them",
+                listed(&unprotected, budget)
+            ));
         }
-        Some(text)
+        if !open.is_empty() {
+            parts.push(format!(
+                "Stop-loss and take-profit orders placed with {} may still be open. Check your open orders and cancel any you no longer want",
+                listed(&open, budget)
+            ));
+        }
+        Some((headline, parts.join(". ")))
     }
+}
+
+/// `ids` joined within `budget` bytes, ending in "and N more" past it (ruling 3).
+fn listed(ids: &[&str], budget: usize) -> String {
+    let mut text = String::new();
+    let mut count = 0;
+    for id in ids {
+        if text.len() + id.len() + 24 > budget {
+            break;
+        }
+        if count > 0 {
+            text.push_str(", ");
+        }
+        text.push_str(id);
+        count += 1;
+    }
+    if count < ids.len() {
+        text.push_str(&format!(" and {} more", ids.len() - count));
+    }
+    text
 }
 
 /// One leg row: `Ok(Some(native))` when it passes every check and is open,
@@ -770,18 +929,7 @@ pub(super) fn skipped_note(steps: &VecDeque<Step>, cause: &str) -> Option<String
     if ids.is_empty() {
         return None;
     }
-    let mut text = format!("Not cancelled, because an earlier cancel failed ({cause}):");
-    let mut listed = 0;
-    for id in &ids {
-        if text.len() + id.len() + 24 > NOTE_BUDGET {
-            break;
-        }
-        text.push_str(if listed == 0 { " " } else { ", " });
-        text.push_str(id);
-        listed += 1;
-    }
-    if listed < ids.len() {
-        text.push_str(&format!(" and {} more", ids.len() - listed));
-    }
-    Some(text)
+    let text = format!("Not cancelled, because an earlier cancel failed ({cause}):");
+    let budget = NOTE_BUDGET - text.len();
+    Some(format!("{text} {}", listed(&ids, budget)))
 }

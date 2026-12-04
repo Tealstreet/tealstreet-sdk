@@ -97,13 +97,13 @@ pub(crate) struct Account {
     fills: HashSet<String>,
     fill_queue: VecDeque<String>,
     /// Client and native IDs of fill frames an entry-cancel cascade may act on
-    /// (TEAL-183). Kept while their order, its legs or the running cascade name
-    /// them, so fill-dedup eviction never erases an entry's execution.
+    /// (TEAL-183). Kept while the session can still name their order or its legs,
+    /// so fill-dedup eviction never erases an entry's execution.
     entry_fills: Vec<(String, String)>,
     /// `entry_fills`' length after its last prune; it is pruned again past twice that.
     entry_fills_kept: usize,
-    /// IDs of the running cascade's entries.
-    cascade_pins: HashSet<String>,
+    /// The running cascade's own evidence, which no prune or gate touches.
+    pub(crate) watch: Option<crate::trading::cascade::Watch>,
     terminal: HashMap<String, (u64, Option<String>)>,
     terminal_queue: VecDeque<String>,
     identity_queue: VecDeque<String>,
@@ -142,15 +142,17 @@ impl Account {
             })
             .collect()
     }
-    /// A retained fill frame for an order with any of `ids`.
-    pub(crate) fn entry_fill_seen(&self, ids: &[&str]) -> bool {
-        self.entry_fills.iter().any(|(client, native)| {
-            ids.iter()
-                .any(|id| !id.is_empty() && (*id == client || *id == native))
-        })
+    /// A cascade starts with every retained entry fill; a command without one ends any watch.
+    pub(crate) fn watch_cascade(&mut self, scope: Option<(HashSet<String>, bool)>) {
+        self.watch = scope.map(|(ids, open)| {
+            crate::trading::cascade::Watch::new(self.entry_fills.clone(), ids, open)
+        });
     }
-    pub(crate) fn pin_cascade(&mut self, ids: HashSet<String>) {
-        self.cascade_pins = ids;
+    /// An execution GRVT reported, before any dedup or lifecycle gate drops it.
+    fn observe_execution(&mut self, client: &str, native: &str) {
+        if let Some(watch) = &mut self.watch {
+            watch.observe(client, native);
+        }
     }
     fn record_entry_fill(&mut self, store: &Store, client: &str, native: &str) {
         if self
@@ -163,9 +165,9 @@ impl Account {
         self.entry_fills
             .push((client.to_owned(), native.to_owned()));
         if self.entry_fills.len() > RECENT_LIMIT.max(2 * self.entry_fills_kept) {
-            let (pins, native_ids) = (&self.cascade_pins, &self.native_ids);
+            let native_ids = &self.native_ids;
             self.entry_fills.retain(|(client, native)| {
-                crate::trading::cascade::fill_held(store, pins, client, native)
+                crate::trading::cascade::fill_held(store, client, native)
                     || native_ids.iter().any(|(id, known)| {
                         !native.is_empty() && known == native && store.order(id).is_some()
                     })
@@ -1822,6 +1824,12 @@ impl Grvt {
                 if std::mem::take(&mut self.account.orders_again) {
                     self.refresh_orders(cx);
                 }
+                for decoded in rows.iter().filter(|d| d.order.filled > 0.) {
+                    self.account.observe_execution(
+                        decoded.order.client_order_id.as_deref().unwrap_or_default(),
+                        decoded.native_id.as_deref().unwrap_or_default(),
+                    );
+                }
                 if revision == self.account.orders_revision {
                     rearm_skips(
                         &mut self.account.skip_logged,
@@ -2248,6 +2256,12 @@ impl Grvt {
                     Ok(mut decoded) => {
                         self.account.healthy_since.get_or_insert(cx.now);
                         self.account.orders_revision += 1;
+                        if decoded.order.filled > 0. {
+                            self.account.observe_execution(
+                                decoded.order.client_order_id.as_deref().unwrap_or_default(),
+                                decoded.native_id.as_deref().unwrap_or_default(),
+                            );
+                        }
                         self.preserve_local_order_fields(cx.store, &mut decoded);
                         if !self.accept_order(cx.store, &decoded) {
                             return true;
@@ -2353,6 +2367,8 @@ impl Grvt {
                     && let Some(market) = market(cx.store, &fill.instrument)
                 {
                     self.account.healthy_since.get_or_insert(cx.now);
+                    self.account
+                        .observe_execution(&fill.client_id, &fill.native_id);
                     let key = format!("{}:{}", market.id, fill.trade_id);
                     if self.account.fills.insert(key.clone()) {
                         self.account.execution_revision += 1;

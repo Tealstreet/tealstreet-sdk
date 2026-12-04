@@ -3,7 +3,8 @@
 //! on TEAL-183), so cancelling an unfilled linked entry cancels its legs too.
 use safe_cex_engine::model::*;
 use safe_cex_engine::{
-    Action, Command, Engine, Event, HttpRequest, Notice, Outcome, Response, SocketChannel, SocketId,
+    Action, Command, Engine, Event, HttpRequest, Notice, Outcome, Response, SocketChannel,
+    SocketId, TimerId,
 };
 use safe_cex_venue_grvt::{Grvt, Options};
 use serde_json::Value;
@@ -970,6 +971,14 @@ fn assert_unprotected(error: &safe_cex_engine::VenueError, cut: &str) {
         error.message
     );
     assert!(error.presents);
+    // Both legs were cancelled, so the opening clause never says otherwise.
+    assert!(
+        error.message.starts_with(
+            "GRVT cancelled the entry, but a fill during the cancel may have left its position unprotected"
+        ),
+        "{}",
+        error.message
+    );
     // The entry and its legs were cancelled.
     assert_eq!(error.outcome, None, "{}", error.message);
 }
@@ -1158,4 +1167,176 @@ fn a_lost_cancel_by_native_id_never_calls_the_order_an_entry() {
         )),
         "{text}"
     );
+}
+
+/// Codex #3989 probe 1, and Claude's evicted-native case: an entry fill carrying
+/// only its native ID arrives before the read-back names that ID, then a flood
+/// of unattributed fills. The running cascade keeps it whatever is pruned.
+#[test]
+fn a_native_only_entry_fill_outlives_a_flood_during_the_read_back() {
+    for stored in [false, true] {
+        let (mut e, socket) = authenticated();
+        if stored {
+            // Its native ID is unknown to the session, as after identity eviction.
+            seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+        }
+        let actions = cancel(&mut e, &[ENTRY]);
+        let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+        let read = http(&actions, "v1/order");
+        entry_fill(&mut e, socket, "0");
+        unrelated_fills(&mut e, socket, "0");
+        assert_legs_kept(&mut e, &read, &format!("stored {stored}"));
+    }
+}
+
+/// Past its cap the cascade can no longer rule a fill out, so it cancels no leg
+/// and names them instead.
+#[test]
+fn a_fill_the_cascade_cannot_rule_out_keeps_and_names_the_legs() {
+    let (mut e, socket) = authenticated();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel(&mut e, &[ENTRY]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let read = http(&actions, "v1/order");
+    unrelated_fills(&mut e, socket, "0");
+    let actions = reply(&mut e, &read, 200, &entry_row(ENTRY, "CANCELLED", "0"));
+    assert!(try_http(&actions, "cancel_order").is_none());
+    let error = failure(&actions);
+    assert!(
+        error.message.contains(&format!(
+            "GRVT couldn’t confirm entry {ENTRY} was cancelled unfilled (too many fills arrived during the cancel to rule one out), so any stop-loss or take-profit placed with it may still be open"
+        )),
+        "{}",
+        error.message
+    );
+}
+
+/// Codex #3989 probe 2: a census removes the cancelled entry while its final leg
+/// cancel is in flight, so its tombstone drops the delayed fill frame. The
+/// cascade saw that execution before the gate, so the command can't succeed.
+#[test]
+fn a_census_during_the_cascade_never_hides_the_entrys_delayed_fill() {
+    let (mut e, socket) = authenticated();
+    e.handle(
+        NOW + 3.,
+        Event::WsMessage {
+            socket,
+            text: &entry_frame("OPEN", "0", "1700000000001000000"),
+        },
+    );
+    let timers: Vec<TimerId> = drain(&mut e)
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, .. } => Some(timer),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(e.store().order(ENTRY).unwrap().status, OrderStatus::Open);
+    let actions = cancel(&mut e, &[ENTRY]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "v1/order"),
+        200,
+        &entry_row(ENTRY, "CANCELLED", "0"),
+    );
+    let actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        200,
+        &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+    );
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let tp = http(&actions, "cancel_order");
+    assert_eq!(body(&tp)["oi"], TP_NATIVE);
+    let mut census = Vec::new();
+    for timer in timers {
+        e.handle(NOW + 1005., Event::TimerFired { timer });
+        census.extend(drain(&mut e));
+    }
+    reply(&mut e, &http(&census, "open_orders"), 200, r#"{"r":[]}"#);
+    assert!(
+        e.store().order(ENTRY).is_none(),
+        "the census removed the entry"
+    );
+    frame(
+        &mut e,
+        socket,
+        &entry_frame("CANCELLED", "0.2", "1700000000004000000"),
+    );
+    let actions = reply(&mut e, &tp, 200, ACK);
+    assert_unprotected(&failure(&actions), "stop-loss and take-profit were");
+}
+
+/// Codex #3989 probe 3: twenty entries each fill during their final leg cancel.
+/// Their detail overflows the budget, and the compact form still warns that
+/// those positions may be unprotected, without claiming a leg is still open.
+#[test]
+fn a_compacted_bulk_cancel_keeps_the_unprotected_warning() {
+    let (mut e, socket) = authenticated();
+    let entries: Vec<String> = (0..20u64)
+        .map(|n| format!("71{:015}13", 100_000_000_000_000 + n))
+        .collect();
+    for id in &entries {
+        seed_entry(&mut e, id, Some(id), 0.);
+    }
+    let ids: Vec<&str> = entries.iter().map(String::as_str).collect();
+    let mut actions = cancel(&mut e, &ids);
+    for (n, id) in entries.iter().enumerate() {
+        let stem = &id[..17];
+        let native = format!("0x01010104037b0e3a00000001{n:08x}");
+        let (sl, tp) = (format!("{stem}20"), format!("{stem}30"));
+        let sl_native = format!("0x0103010403f51eb20000000{:09x}", 2 * n);
+        let tp_native = format!("0x0103010403f51eb20000000{:09x}", 2 * n + 1);
+        let own = http(&actions, "cancel_order");
+        assert_eq!(body(&own)["co"], id.as_str());
+        let step = reply(&mut e, &own, 200, ACK);
+        let row = entry_row(id, "CANCELLED", "0").replace(ENTRY_NATIVE, &native);
+        let step = reply(&mut e, &http(&step, "v1/order"), 200, &row);
+        let legs = [
+            leg(&Leg {
+                co: &sl,
+                oi: &sl_native,
+                ..sl_leg()
+            }),
+            leg(&Leg {
+                co: &tp,
+                oi: &tp_native,
+                ..tp_leg()
+            }),
+        ];
+        let step = reply(
+            &mut e,
+            &http(&step, "open_orders"),
+            200,
+            &open_orders(&legs),
+        );
+        let step = reply(&mut e, &http(&step, "cancel_order"), 200, ACK);
+        let last = http(&step, "cancel_order");
+        assert_eq!(body(&last)["oi"], tp_native.as_str());
+        frame(
+            &mut e,
+            socket,
+            &format!(
+                r#"{{"s":"v1.fill","f":{{"i":"BTC_USDT_Perp","ti":"8{n}","co":"{id}","oi":"{native}","ib":true,"s":"0.2","p":"100"}}}}"#
+            ),
+        );
+        actions = reply(&mut e, &last, 200, ACK);
+    }
+    let error = failure(&actions);
+    let text = &error.message;
+    assert!(text.contains(&format!("Entries {}", entries[0])), "{text}");
+    assert!(
+        text.contains("so those positions may be unprotected. Place them again"),
+        "{text}"
+    );
+    assert!(!text.contains("may still be open"), "{text}");
+    assert!(
+        text.starts_with(
+            "GRVT cancelled the entry, but a fill during the cancel may have left its position unprotected"
+        ),
+        "{text}"
+    );
+    assert!(error.presents);
+    assert_eq!(error.outcome, None);
 }
