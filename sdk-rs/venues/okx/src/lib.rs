@@ -61,7 +61,8 @@ impl InstrumentType {
         }
     }
 }
-struct Product {
+/// A catalogue row's routing metadata, staged with its chain until it settles.
+pub struct Product {
     kind: InstrumentType,
     underlying: String,
     settle_ccy: String,
@@ -97,6 +98,7 @@ pub enum Pending {
         context: Option<Context>,
         kind: InstrumentType,
         rows: Vec<Market>,
+        products: HashMap<String, Product>,
         scope_start: usize,
         incomplete: bool,
         /// An earlier product page of this chain skipped a malformed row.
@@ -466,11 +468,13 @@ impl Okx {
     }
 
     /// Product chains carry earlier products' rows so a later failure republishes nothing.
+    #[allow(clippy::too_many_arguments)]
     fn load_markets(
         &mut self,
         cx: &mut Cx<'_, Pending>,
         kind: InstrumentType,
         rows: Vec<Market>,
+        products: HashMap<String, Product>,
         incomplete: bool,
         partial: bool,
         generation: u64,
@@ -489,6 +493,7 @@ impl Okx {
                 partial,
                 generation,
                 rows,
+                products,
                 invalid: false,
             },
         );
@@ -527,6 +532,7 @@ impl Okx {
             cx,
             InstrumentType::Swap,
             Vec::new(),
+            HashMap::new(),
             false,
             false,
             generation,
@@ -1271,6 +1277,7 @@ impl Venue for Okx {
             Pending::Markets {
                 kind,
                 rows,
+                products,
                 invalid,
                 ..
             } => match serde_json::from_str::<wire::Instrument<'_>>(item) {
@@ -1390,7 +1397,7 @@ impl Venue for Okx {
                         self.skipping_instruments.insert(m.inst_id.into());
                         return;
                     }
-                    self.products.insert(
+                    products.insert(
                         m.inst_id.into(),
                         Product {
                             kind: *kind,
@@ -1677,6 +1684,7 @@ impl Venue for Okx {
             Pending::Markets {
                 kind,
                 rows,
+                products,
                 invalid,
                 scope_start,
                 incomplete,
@@ -1692,10 +1700,11 @@ impl Venue for Okx {
                     if let Some(context) = &discovery {
                         let _ = cx.finish_http_context(context);
                     }
-                    self.load_markets(cx, next, rows, incomplete, partial, generation);
+                    self.load_markets(cx, next, rows, products, incomplete, partial, generation);
                     break 'settle;
                 }
                 self.catalogue_incomplete = incomplete;
+                let newest = generation == self.catalogue_generation;
                 if rows.is_empty() && !cx.store.loaded().markets {
                     if let Some(context) = &discovery {
                         let _ = cx.finish_http_context(context);
@@ -1716,7 +1725,8 @@ impl Venue for Okx {
                         safe_cex_engine::VenueError::new("Incomplete OKX catalogue")
                             .kind(safe_cex_engine::ErrorKind::VenueUnavailable),
                     );
-                } else {
+                } else if newest {
+                    // A superseded chain must not cancel a newer chain's re-read.
                     self.startup.succeeded(cx, DiscoveryRead::Markets);
                 }
                 if rows.is_empty() && incomplete {
@@ -1727,7 +1737,6 @@ impl Venue for Okx {
                 // delisting); a superseded chain only adds and updates. An instrument
                 // the account still holds a position or order in stays.
                 let rows_listed: HashSet<String> = rows.iter().map(|row| row.id.clone()).collect();
-                let newest = generation == self.catalogue_generation;
                 let listed = (newest && !incomplete && !partial).then_some(&rows_listed);
                 let mut merged = cx.store.markets().to_vec();
                 let mut dropped: HashSet<String> = HashSet::new();
@@ -1774,6 +1783,7 @@ impl Venue for Okx {
                 let mut skipped = std::mem::take(&mut self.skipping_instruments);
                 skipped.retain(|id| cx.store.market_by_id(id).is_none());
                 self.skipped_instruments = skipped;
+                self.products.extend(products);
                 self.products
                     .retain(|id, _| cx.store.market_by_id(id).is_some());
                 self.price_tickers = price_ticker_indexes(cx.store);
@@ -1788,12 +1798,16 @@ impl Venue for Okx {
                 }
                 // A held instrument OKX omits keeps streaming; only what OKX refuses
                 // retires. Its relisting, or its leaving the store, releases those.
+                // A superseded chain's listing is stale and relists nothing.
                 let refused_before = self.refused_public_topics.len();
-                let relisted: HashSet<String> = self
-                    .unlisted_instruments
-                    .intersection(&rows_listed)
-                    .cloned()
-                    .collect();
+                let relisted: HashSet<String> = if newest {
+                    self.unlisted_instruments
+                        .intersection(&rows_listed)
+                        .cloned()
+                        .collect()
+                } else {
+                    HashSet::new()
+                };
                 if let Some(listed) = listed {
                     self.unlisted_instruments = cx
                         .store

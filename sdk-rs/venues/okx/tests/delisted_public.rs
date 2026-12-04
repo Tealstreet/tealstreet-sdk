@@ -2,7 +2,7 @@
 mod support;
 use safe_cex_engine::log::code;
 use safe_cex_engine::model::{Order, OrderSide, OrderStatus, OrderType};
-use safe_cex_engine::{Action, Engine, Event, Level, Notice, SocketId};
+use safe_cex_engine::{Action, Engine, Event, Level, Notice, SocketId, TimerId};
 use safe_cex_venue_okx::Okx;
 use support::*;
 
@@ -689,4 +689,167 @@ fn a_superseded_complete_catalogue_chain_never_prunes_what_a_newer_one_listed() 
         "{:?}",
         e.store().tickers()
     );
+}
+
+/// An EEA engine whose first catalogue is partial: a malformed ETH row beside
+/// BTC and RVN. Returns its open public socket and the catalogue's re-read.
+fn eea_after_partial_catalogue() -> (Engine<Okx>, SocketId, TimerId, f64) {
+    let mut e = engine(FixtureOptions {
+        eea: true,
+        ..FixtureOptions::default()
+    });
+    e.start(0.0);
+    let listed = format!("{MARKET},{}", MARKET.replace("BTC", "RVN"));
+    let malformed = MARKET
+        .replace("BTC", "ETH")
+        .replace(r#""ctType":"linear""#, r#""ctType":"""#);
+    let request = take_http(&mut prepared(&mut e, 0.0));
+    reply(
+        &mut e,
+        &request,
+        &envelope(&format!("{listed},{malformed}")),
+        1.0,
+    );
+    let request = take_http(&mut prepared(&mut e, 1.0));
+    reply(&mut e, &request, &envelope(""), 1.5);
+    let mut out = prepared(&mut e, 1.5);
+    let (retry, at) = out
+        .iter()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .expect("the partial catalogue's retry");
+    let tickers = format!("{TICKER},{}", TICKER.replace("BTC", "RVN"));
+    let request = take_http(&mut out);
+    reply(&mut e, &request, &envelope(&tickers), 2.0);
+    let request = take_http(&mut prepared(&mut e, 2.0));
+    reply(&mut e, &request, &envelope(""), 2.5);
+    let sockets = prepared(&mut e, 2.5);
+    let public = sockets
+        .iter()
+        .find_map(|a| match a {
+            Action::WsConnect { socket, url, .. } if url.ends_with("/public") => Some(*socket),
+            _ => None,
+        })
+        .unwrap();
+    e.handle(3.0, Event::WsOpened { socket: public });
+    prepared(&mut e, 3.0);
+    assert!(e.store().market_by_id(RVN).is_some());
+    (e, public, retry, at)
+}
+
+/// The older chain: the re-read's SWAP page lists BTC and RVN. Returns its
+/// FUTURES read, still unanswered.
+fn older_chain_listing_rvn(e: &mut Engine<Okx>, retry: TimerId, at: f64) -> Action {
+    e.handle(at, Event::TimerFired { timer: retry });
+    let mut out = prepared(e, at);
+    let swap = take_http(&mut out);
+    assert!(is_get(&swap, "instType=SWAP"), "{swap:?}");
+    let listed = format!("{MARKET},{}", MARKET.replace("BTC", "RVN"));
+    reply(e, &swap, &envelope(&listed), at + 1.0);
+    let futures = take_http(&mut prepared(e, at + 1.0));
+    assert!(is_get(&futures, "instType=FUTURES"));
+    futures
+}
+
+/// The newer chain: refusing `channel` for `inst_id` reads the catalogue,
+/// answered with `swap`.
+fn newer_chain(
+    e: &mut Engine<Okx>,
+    public: SocketId,
+    (channel, inst_id): (&str, &str),
+    swap: &str,
+    at: f64,
+) -> Vec<Action> {
+    let refusal = format!(
+        r#"{{"event":"error","code":"60018","msg":"Wrong URL or channel doesn't exist.","arg":{{"channel":"{channel}","instId":"{inst_id}"}}}}"#
+    );
+    ws(e, public, &refusal);
+    let mut out = prepared(e, at + 2.0);
+    let request = take_http(&mut out);
+    assert!(is_get(&request, "instType=SWAP"), "{request:?}");
+    reply(e, &request, &envelope(swap), at + 3.0);
+    let request = take_http(&mut prepared(e, at + 3.0));
+    reply(e, &request, &envelope(""), at + 4.0);
+    prepared(e, at + 4.0)
+}
+
+/// CodeRabbit #4089: an older complete chain settling after a newer partial
+/// one must not cancel the newer chain's re-read.
+#[test]
+fn a_superseded_complete_catalogue_never_cancels_a_newer_partial_ones_reread() {
+    let (mut e, public, retry, at) = eea_after_partial_catalogue();
+    let older_futures = older_chain_listing_rvn(&mut e, retry, at);
+    let malformed = MARKET
+        .replace("BTC", "ETH")
+        .replace(r#""ctType":"linear""#, r#""ctType":"""#);
+    let listed = format!("{MARKET},{},{malformed}", MARKET.replace("BTC", "RVN"));
+    let out = newer_chain(
+        &mut e,
+        public,
+        ("funding-rate", "BTC-USDT-SWAP"),
+        &listed,
+        at,
+    );
+    let timers: Vec<(TimerId, f64)> = out
+        .iter()
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !timers.is_empty(),
+        "the partial catalogue's re-read: {out:?}"
+    );
+
+    reply(&mut e, &older_futures, &envelope(""), at + 5.0);
+    prepared(&mut e, at + 5.0);
+    let mut reread = false;
+    for (timer, due) in timers {
+        e.handle(due, Event::TimerFired { timer });
+        reread |= markets_refresh(&prepared(&mut e, due));
+    }
+    assert!(reread, "the newer partial catalogue was never re-read");
+}
+
+/// CodeRabbit #4089: product metadata stays with its chain's rows, so a
+/// superseded chain re-adding a market a newer one pruned keeps its routing.
+#[test]
+fn a_superseded_catalogue_re_adds_a_market_with_its_product() {
+    let (mut e, public, retry, at) = eea_after_partial_catalogue();
+    let older_futures = older_chain_listing_rvn(&mut e, retry, at);
+    newer_chain(&mut e, public, ("open-interest", RVN), MARKET, at);
+    reply(&mut e, &older_futures, &envelope(""), at + 5.0);
+    prepared(&mut e, at + 5.0);
+    let (_, replay) = reconnect_at(&mut e, public, at + 10.0);
+    assert!(e.store().market_by_id(RVN).is_some());
+    assert!(
+        has_topic(&replay, "subscribe", "index-tickers", "RVN-USDT"),
+        "{replay:?}"
+    );
+    assert!(!has_topic(&replay, "subscribe", "index-tickers", RVN));
+}
+
+/// CodeRabbit #4089: an older chain listing a held instrument a newer complete
+/// chain omitted is stale; it relists nothing, so the refusal stays retired.
+#[test]
+fn a_superseded_catalogue_never_relists_what_a_newer_one_omits() {
+    let (mut e, public, retry, at) = eea_after_partial_catalogue();
+    hold_rvn(&mut e);
+    let older_futures = older_chain_listing_rvn(&mut e, retry, at);
+    newer_chain(&mut e, public, ("tickers", RVN), MARKET, at);
+    assert!(e.store().market_by_id(RVN).is_some());
+
+    reply(&mut e, &older_futures, &envelope(""), at + 5.0);
+    let settled = prepared(&mut e, at + 5.0);
+    let out = release_paced(&mut e, at + 5.0, settled);
+    assert!(!has_topic(&out, "subscribe", "tickers", RVN), "{out:?}");
+    let (_, replay) = reconnect_at(&mut e, public, at + 10.0);
+    assert!(
+        !has_topic(&replay, "subscribe", "tickers", RVN),
+        "{replay:?}"
+    );
+    assert!(has_topic(&replay, "subscribe", "mark-price", RVN));
 }
