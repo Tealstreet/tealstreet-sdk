@@ -727,6 +727,13 @@ impl KrakenSpot {
                 if signature_refused && request.signature_retries < 1 {
                     let mut r = request;
                     r.signature_retries += 1;
+                    // The retry is a new send: compare against the row as resent.
+                    if let Kind::Trade(super::trading::Step::Amend { id, observed, .. }) =
+                        &mut r.kind
+                        && let Some(row) = cx.store.order(id)
+                    {
+                        *observed = (row.price, row.amount);
+                    }
                     self.send_private(cx, r);
                     return;
                 }
@@ -1224,6 +1231,38 @@ impl KrakenSpot {
             self.account.orders_throttle = Some(cx.set_timer(1_000.));
         }
         true
+    }
+    /// A proven amend moves its stored row at once: with the private socket down no
+    /// frame follows, and the next census is up to 10 s away (TEAL-219). A row that
+    /// no longer reads as planned was changed by a newer frame and keeps it.
+    pub(super) fn apply_proven_amend(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: &str,
+        observed: (f64, f64),
+        (price, amount): (Option<f64>, Option<f64>),
+    ) {
+        let Some(row) = cx.store.order(id) else {
+            return;
+        };
+        let (price, amount) = (price.unwrap_or(row.price), amount.unwrap_or(row.amount));
+        if row.status != OrderStatus::Open
+            || self.account.terminal.contains(id)
+            // Exact: Kraken's decimals are copied, never computed, so a hair is a change.
+            || row.price != observed.0
+            || row.amount != observed.1
+            // Kraken cancels the remainder of a size cut to the filled part or below.
+            || amount <= row.filled
+        {
+            return;
+        }
+        let now = cx.now;
+        cx.store.update_order(id, |o| {
+            o.price = price;
+            o.amount = amount;
+            o.remaining = (amount - o.filled).max(0.);
+            o.last_update = now;
+        });
     }
     /// Logs a skipped execution row once per order and records its id in `orders`.
     fn execution_rejected(

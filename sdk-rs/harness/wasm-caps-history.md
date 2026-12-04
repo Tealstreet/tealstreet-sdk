@@ -3178,6 +3178,10 @@ ceil((2818738 + 10 KiB) / 1 KiB) KiB = 2829312.
 | --- | ---: | ---: | ---: |
 | bybit | 2818738 | 2818048 | 2829312 |
 
+## 2026-12-04 — #4024 raises caps at 6fe4f287
+
+TEAL-219 (#4024) At #4024 head `6fe4f287`, Rust SDK run 47261925388 measures the modules below over
+
 ## 2026-12-03 — #4068 raises the combined cap for positions completeness
 
 At #4068 head `81903765` (merged with master `3890c746`), `combined consumers` measures
@@ -3242,5 +3246,7 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
+| combined | 18709389 (job 144803745585) | 18703360 | 18719744 |
+
 | combined | 18749518 (job 144783070008) | 18703360 | 18760704 |
 | bitget | 3075084 (job 144783070518) | 3068928 | 3086336 |
