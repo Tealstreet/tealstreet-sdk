@@ -1334,6 +1334,10 @@ impl BinanceFutures {
                     });
                 });
                 rejected.extend(undecodable);
+                // Each decoded row, before the census decides whether it may replace any.
+                for (symbol, id, native, filled) in &native_orders {
+                    self.observe_entry_fill(symbol, Some(*native), Some(id), *filled);
+                }
                 if parsed.is_ok() {
                     self.account.regular_trailing = trailing;
                 }
@@ -2356,6 +2360,7 @@ impl BinanceFutures {
             }
             // The listen key is the stream's credential; the reconnect fetches a fresh one.
             Some("listenKeyExpired") => {
+                self.lapse_cascades();
                 self.retire(cx, Channel::Private, RetireReason::Authentication)
             }
             _ => {}
@@ -2400,6 +2405,8 @@ impl BinanceFutures {
         {
             return;
         }
+        // Before any check below may discard the frame (TEAL-178).
+        self.observe_entry_fill(&o.s, Some(o.i), Some(&id), filled);
         let inverse = self.is_inverse();
         let key = (o.s.to_string(), o.i);
         let (previous, native_terminal) = self

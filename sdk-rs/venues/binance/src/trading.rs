@@ -291,8 +291,23 @@ struct Cascade {
     settled: bool,
     /// Legs the cascade cancelled.
     cut: Vec<OrderType>,
-    /// A fill was seen for the entry: it cancels no more legs, and says so once.
-    fenced: bool,
+    /// The largest cumulative fill any source reported for the entry since this
+    /// command planned it, whether or not that source's row was accepted.
+    seen_fill: f64,
+    /// The private stream dropped while this command ran: a fill it would have
+    /// carried may be lost, so the entry may have filled.
+    lapsed: bool,
+    /// Evidence the entry may have filled: it cancels no more legs, and says so once.
+    fenced: Option<FillEvidence>,
+}
+
+/// Why a cascade treats its entry as possibly filled (TEAL-178).
+#[derive(Clone, Copy, PartialEq)]
+enum FillEvidence {
+    /// A source reported a fill.
+    Fill,
+    /// The private stream dropped, so a fill may have gone unreported.
+    Lapse,
 }
 
 impl Cascade {
@@ -317,9 +332,9 @@ impl Cascade {
         )
     }
 
-    /// What a fill seen for the entry means for its legs: those not yet cancelled
+    /// What a possible fill means for the entry's legs: those not yet cancelled
     /// stay; any the cascade already cancelled leave the filled part unprotected.
-    fn fence_note(&self) -> Note {
+    fn fence_note(&self, evidence: FillEvidence) -> Note {
         let names = |kinds: Vec<OrderType>| -> String {
             kinds
                 .into_iter()
@@ -333,13 +348,21 @@ impl Cascade {
             .copied()
             .filter(|kind| !self.cut.contains(kind))
             .collect();
+        let lapse = "Binance’s order stream dropped during the cancel, so entry";
         if self.cut.is_empty() {
             let stay = if kept.len() > 1 { "stay" } else { "stays" };
-            return Note::Open(format!(
-                "Binance reports a fill for entry {}, so its {} {stay} open for the filled part",
-                self.entry,
-                names(kept)
-            ));
+            return Note::Open(match evidence {
+                FillEvidence::Fill => format!(
+                    "Binance reports a fill for entry {}, so its {} {stay} open for the filled part",
+                    self.entry,
+                    names(kept)
+                ),
+                FillEvidence::Lapse => format!(
+                    "{lapse} {} may have filled, so its {} {stay} open. Check your position and open orders",
+                    self.entry,
+                    names(kept)
+                ),
+            });
         }
         let (were, them) = if self.cut.len() > 1 {
             ("were", "them")
@@ -351,11 +374,15 @@ impl Cascade {
         } else {
             format!(", so its {} was kept", names(kept))
         };
+        let filled = match evidence {
+            FillEvidence::Fill => format!("Entry {} filled during the cancel", self.entry),
+            FillEvidence::Lapse => format!("{lapse} {} may have filled", self.entry),
+        };
         Note::Unprotected {
             entry: self.entry.clone(),
             text: format!(
-                "Entry {} filled during the cancel{kept}, but its {} {were} already cancelled, so that position may be unprotected. Place {them} again if you still want {them}",
-                self.entry,
+                "{} {filled}{kept}, but its {} {were} already cancelled, so that position may be unprotected. Place {them} again if you still want {them}",
+                bracket_link::UNCONFIRMED_ORDER,
                 names(self.cut.clone())
             ),
         }
@@ -470,6 +497,8 @@ impl Job {
         if notes.is_empty() {
             return None;
         }
+        // The gravest warning leads, ahead of any run of notes about open orders.
+        notes.sort_by_key(|note| !matches!(note, Note::Unprotected { .. }));
         let entries: Vec<&str> = self.cascade.iter().map(|c| c.entry.as_str()).collect();
         Some(bracket_link::bounded_notes("Binance", &entries, notes))
     }
@@ -479,7 +508,7 @@ impl Job {
         match call {
             Call::CascadeEntry(index) => Some(self.cascade[*index].unconfirmed("not checked")),
             // A fenced entry's legs stay by design: its note already says so.
-            Call::CascadeLeg(index, _) if self.cascade[*index].fenced => None,
+            Call::CascadeLeg(index, _) if self.cascade[*index].fenced.is_some() => None,
             Call::CascadeLeg(index, kind) => {
                 Some(self.cascade[*index].leg_unknown(*kind, "not checked"))
             }
@@ -512,12 +541,12 @@ impl Job {
         }
     }
 
-    /// A fill was seen for entry `index`: it cancels no more legs, and says so once.
-    fn fence(&mut self, index: usize) {
+    /// Entry `index` may have filled: it cancels no more legs, and says so once.
+    fn fence(&mut self, index: usize, evidence: FillEvidence) {
         let cascade = &mut self.cascade[index];
-        if !cascade.fenced {
-            cascade.fenced = true;
-            let note = cascade.fence_note();
+        if cascade.fenced.is_none() {
+            cascade.fenced = Some(evidence);
+            let note = cascade.fence_note(evidence);
             self.cascade_notes.push(note);
         }
     }
@@ -977,6 +1006,8 @@ impl BinanceFutures {
             );
             return;
         }
+        // Frame-fed engines own no stream: their frames reach the store directly.
+        let lapsed = !cx.frame_fed() && !self.connection_ref(crate::Channel::Private).open;
         let (id, plan) = match command {
             Command::PlaceOrders { command, orders } => (command, self.plan_place(cx, &orders)),
             Command::CancelOrders { command, ids } => {
@@ -993,8 +1024,9 @@ impl BinanceFutures {
                             })
                     })
                     .collect::<Result<Vec<Order>, String>>();
-                let plan =
-                    orders.map(|orders| self.with_cascade(self.plan_cancel(&orders), &orders, &[]));
+                let plan = orders.map(|orders| {
+                    self.with_cascade(self.plan_cancel(&orders), &orders, &[], lapsed)
+                });
                 (command, plan)
             }
             Command::CancelOrdersWithSymbols {
@@ -1026,7 +1058,7 @@ impl BinanceFutures {
                     })
                     .collect::<Result<Vec<Order>, String>>();
                 let plan = orders.map(|orders| {
-                    self.with_cascade(self.plan_cancel(&orders), &orders, &stand_ins)
+                    self.with_cascade(self.plan_cancel(&orders), &orders, &stand_ins, lapsed)
                 });
                 (command, plan)
             }
@@ -1573,12 +1605,15 @@ impl BinanceFutures {
                 .map(|name| Note::Open(unconfirmed_leg(&name, None)))
                 .into_iter()
                 .collect();
-            // No store here: the retained native fill evidence alone decides.
+            // No store here: the command's record and native fill evidence decide.
             first.extend(
                 job.cascade
                     .iter()
-                    .filter(|c| !c.fenced && !c.cut.is_empty() && self.entry_fill_seen(None, c))
-                    .map(Cascade::fence_note),
+                    .filter(|c| c.fenced.is_none() && !c.cut.is_empty())
+                    .filter_map(|c| {
+                        self.entry_fill_evidence(None, c)
+                            .map(|evidence| c.fence_note(evidence))
+                    }),
             );
             if let Some(detail) = job.cascade_detail(first) {
                 evidence.note(&detail);
@@ -2882,9 +2917,11 @@ impl BinanceFutures {
                         cascade.side = side;
                         cascade.position_side = position_side;
                         cascade.settled = settled;
-                        if self.entry_fill_seen(Some(cx.store), &job.cascade[index]) {
+                        if let Some(evidence) =
+                            self.entry_fill_evidence(Some(cx.store), &job.cascade[index])
+                        {
                             // A fill already seen outranks a read-back reporting none.
-                            job.fence(index);
+                            job.fence(index, evidence);
                         } else {
                             let cascade = &job.cascade[index];
                             for &kind in legs {
@@ -2924,7 +2961,7 @@ impl BinanceFutures {
                         )));
                         let cascade = &mut job.cascade[index];
                         cascade.legs = legs;
-                        cascade.fenced = true;
+                        cascade.fenced = Some(FillEvidence::Fill);
                         fill = Some((
                             CancelTarget {
                                 native: Some(ack.order_id),
@@ -2948,7 +2985,7 @@ impl BinanceFutures {
                         )));
                         let cascade = &mut job.cascade[index];
                         cascade.legs = legs;
-                        cascade.fenced = true;
+                        cascade.fenced = Some(FillEvidence::Fill);
                         open_fill = Some((
                             CancelTarget {
                                 native: Some(ack.order_id),
@@ -2964,11 +3001,12 @@ impl BinanceFutures {
                 }
             }
             // A fenced entry's legs stay by design: its note already says so.
-            Call::CascadeLeg(index, _) if job.cascade[index].fenced => {}
+            Call::CascadeLeg(index, _) if job.cascade[index].fenced.is_some() => {}
             Call::CascadeLeg(index, _)
-                if self.entry_fill_seen(Some(cx.store), &job.cascade[index]) =>
+                if let Some(evidence) =
+                    self.entry_fill_evidence(Some(cx.store), &job.cascade[index]) =>
             {
-                job.fence(index);
+                job.fence(index, evidence);
             }
             Call::CascadeLeg(index, kind) => {
                 let cascade = &job.cascade[index];
@@ -3096,6 +3134,7 @@ impl BinanceFutures {
         ack: &CancelAck,
     ) {
         let (amount, filled) = cancel_quantities(ack).expect("validated read-back quantities");
+        self.observe_entry_fill(&ack.symbol, Some(ack.order_id), Some(&target.id), filled);
         let now = cx.now;
         let inverse = self.is_inverse();
         if self.cancel_target_is_current(cx, target, false) {
@@ -3129,10 +3168,14 @@ impl BinanceFutures {
         })
     }
 
-    /// Any fill seen for a cascade's entry: its row or lost copy, or Binance's
-    /// cumulative fill by its order ID from cancel answers, read-backs, order
-    /// frames and snapshots, which this session never evicts (TEAL-19).
-    fn entry_fill_seen(&self, store: Option<&Store>, cascade: &Cascade) -> bool {
+    /// The one place a cascade decides whether its entry may have filled: its
+    /// row or lost copy, the fills every source fed this command's record, the
+    /// session's native fill evidence, or a private stream that dropped (TEAL-178).
+    fn entry_fill_evidence(
+        &self,
+        store: Option<&Store>,
+        cascade: &Cascade,
+    ) -> Option<FillEvidence> {
         let stored = store.is_some_and(|store| {
             store
                 .order(&cascade.entry)
@@ -3140,47 +3183,104 @@ impl BinanceFutures {
                 .chain(store.lost_order(&cascade.entry))
                 .any(|order| order.filled != 0.0)
         });
-        stored
+        let filled = stored
+            || cascade.seen_fill > 0.0
             || self
                 .entry_native(cascade)
-                .is_some_and(|native| self.known_native_filled(&cascade.symbol, native) > 0.0)
+                .is_some_and(|native| self.known_native_filled(&cascade.symbol, native) > 0.0);
+        if filled {
+            Some(FillEvidence::Fill)
+        } else {
+            cascade.lapsed.then_some(FillEvidence::Lapse)
+        }
     }
 
-    /// Whether the cascade of `command`'s entry `index` is fenced by a fill, fencing
-    /// it now when a fill has been seen since its last check.
+    /// The one way a reported fill reaches the cascades in flight. Every source
+    /// that can show an order's cumulative fill (order frames, open-orders rows,
+    /// cancel and modify answers, read-backs, history reads) calls this before its
+    /// own acceptance checks, which may discard the row. Only an entry a running
+    /// command watches keeps anything, and only until that command ends.
+    pub(crate) fn observe_entry_fill(
+        &mut self,
+        symbol: &str,
+        native: Option<u64>,
+        id: Option<&str>,
+        filled: f64,
+    ) {
+        if !(filled.is_finite() && filled > 0.0) {
+            return;
+        }
+        let watching: Vec<(CommandId, usize)> = self
+            .trading
+            .jobs
+            .iter()
+            .flat_map(|(command, job)| {
+                job.cascade
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, cascade)| {
+                        cascade.symbol == symbol
+                            && (id == Some(cascade.entry.as_str())
+                                || native.is_some_and(|n| self.entry_native(cascade) == Some(n)))
+                    })
+                    .map(|(index, _)| (*command, index))
+            })
+            .collect();
+        for (command, index) in watching {
+            if let Some(job) = self.trading.jobs.get_mut(&command) {
+                let cascade = &mut job.cascade[index];
+                cascade.seen_fill = cascade.seen_fill.max(filled);
+            }
+        }
+    }
+
+    /// The private stream dropped or its listen key expired: every running
+    /// cascade may have missed a fill frame, so its entry may have filled.
+    pub(crate) fn lapse_cascades(&mut self) {
+        for job in self.trading.jobs.values_mut() {
+            for cascade in &mut job.cascade {
+                cascade.lapsed = true;
+            }
+        }
+    }
+
+    /// Whether the cascade of `command`'s entry `index` is fenced, fencing it now
+    /// when its entry may have filled since its last check.
     fn cascade_fenced(&mut self, store: &Store, command: CommandId, index: usize) -> bool {
         let Some(job) = self.trading.jobs.get(&command) else {
             return false;
         };
-        if job.cascade[index].fenced {
+        if job.cascade[index].fenced.is_some() {
             return true;
         }
-        if !self.entry_fill_seen(Some(store), &job.cascade[index]) {
+        let Some(evidence) = self.entry_fill_evidence(Some(store), &job.cascade[index]) else {
             return false;
-        }
+        };
         if let Some(job) = self.trading.jobs.get_mut(&command) {
-            job.fence(index);
+            job.fence(index, evidence);
         }
         true
     }
 
-    /// The command is ending: an entry seen filled after the cascade cancelled its
-    /// legs is named, even when no later cascade call noticed it.
+    /// The command is ending: an entry that may have filled after the cascade
+    /// cancelled its legs is named, even when no later cascade call noticed it.
     fn finish_cascade(&mut self, store: &Store, command: CommandId) {
         let Some(job) = self.trading.jobs.get(&command) else {
             return;
         };
-        let late: Vec<usize> = (0..job.cascade.len())
-            .filter(|&index| {
-                let cascade = &job.cascade[index];
-                !cascade.fenced
-                    && !cascade.cut.is_empty()
-                    && self.entry_fill_seen(Some(store), cascade)
+        let late: Vec<(usize, FillEvidence)> = job
+            .cascade
+            .iter()
+            .enumerate()
+            .filter(|(_, cascade)| cascade.fenced.is_none() && !cascade.cut.is_empty())
+            .filter_map(|(index, cascade)| {
+                self.entry_fill_evidence(Some(store), cascade)
+                    .map(|evidence| (index, evidence))
             })
             .collect();
         if let Some(job) = self.trading.jobs.get_mut(&command) {
-            for index in late {
-                job.fence(index);
+            for (index, evidence) in late {
+                job.fence(index, evidence);
             }
         }
     }
@@ -3188,7 +3288,14 @@ impl BinanceFutures {
     /// Plans the read-back of each linked entry a cancel covers with no fill
     /// known, after every cancel, and of each rowless stand-in, whose link only
     /// Binance knows (TEAL-19). Spot and Options place no linked legs.
-    fn with_cascade(&self, mut job: Job, orders: &[Order], stand_ins: &[String]) -> Job {
+    /// `lapsed`: the private stream is down as it plans, so a fill frame may be missed.
+    fn with_cascade(
+        &self,
+        mut job: Job,
+        orders: &[Order],
+        stand_ins: &[String],
+        lapsed: bool,
+    ) -> Job {
         let Some(link) = self.link() else {
             return job;
         };
@@ -3234,7 +3341,9 @@ impl BinanceFutures {
                 position_side: String::new(),
                 settled: false,
                 cut: Vec::new(),
-                fenced: false,
+                seen_fill: 0.0,
+                lapsed,
+                fenced: None,
             });
         }
         // The user's own algo cancels in such a command are named if they fail, as
@@ -3318,6 +3427,7 @@ impl BinanceFutures {
             orig_client_order_id: None,
         };
         let (amount, filled) = cancel_quantities(&ack)?;
+        self.observe_entry_fill(&ack.symbol, Some(ack.order_id), Some(&target.id), filled);
         let ended = match ack.status.as_str() {
             "NEW" | "PARTIALLY_FILLED" | "FILLED" => None,
             "CANCELED" => Some("was cancelled"),
@@ -5529,6 +5639,7 @@ impl BinanceFutures {
         ack: &CancelAck,
     ) -> bool {
         let (amount, filled) = cancel_quantities(ack).expect("validated cancellation quantities");
+        self.observe_entry_fill(&ack.symbol, Some(ack.order_id), Some(&target.id), filled);
         let now = cx.now;
         let inverse = self.is_inverse();
         let mut final_filled = filled.max(self.known_native_filled(&ack.symbol, ack.order_id));

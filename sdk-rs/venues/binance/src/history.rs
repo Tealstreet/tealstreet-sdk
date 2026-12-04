@@ -708,7 +708,7 @@ impl BinanceFutures {
     }
 
     fn lookup_response(
-        &self,
+        &mut self,
         symbol: String,
         client_order_id: String,
         response: Response<'_>,
@@ -766,6 +766,12 @@ impl BinanceFutures {
         {
             return Err("Invalid Binance lookup order".into());
         }
+        let key = if self.options.portfolio_margin {
+            client_order_id.clone()
+        } else {
+            row.order_id.to_string()
+        };
+        self.observe_entry_fill(&symbol, Some(row.order_id), Some(&key), filled);
         let kind = row
             .orig_type
             .as_deref()
@@ -1232,6 +1238,10 @@ impl BinanceFutures {
                             maker: t.maker,
                         })
                     })?;
+                    for row in &rows {
+                        let native = row.order_id.parse().ok();
+                        self.observe_entry_fill(&row.symbol, native, Some(&row.order_id), row.qty);
+                    }
                     let gap = windows.gap(native, *limit, "fill");
                     rows.retain(|row| !windows.seen.contains(&row.id));
                     windows.seen.extend(rows.iter().map(|row| row.id.clone()));
@@ -1276,6 +1286,10 @@ impl BinanceFutures {
                             updated_time: (o.update_time > 0.0).then_some(o.update_time),
                         })
                     })?;
+                    for row in &rows {
+                        let native = row.id.parse().ok();
+                        self.observe_entry_fill(&row.symbol, native, Some(&row.id), row.filled);
+                    }
                     let gap = windows.gap(native, *limit, "order");
                     rows.retain(|row| !windows.seen.contains(&row.id));
                     windows.seen.extend(rows.iter().map(|row| row.id.clone()));

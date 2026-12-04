@@ -599,6 +599,7 @@ impl BinanceFutures {
         if channel == Channel::Private {
             self.reset_spot_subscription(cx);
             self.account.resync_orders_on_open = true;
+            self.lapse_cascades();
         }
         let message = match (reason, close_code) {
             (RetireReason::Closed, Some(code)) => {

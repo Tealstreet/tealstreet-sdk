@@ -666,8 +666,8 @@ fn pm_links_a_bracket_within_its_32_character_ids() {
 #[test]
 fn pm_cancels_an_unfilled_entrys_leg_and_proves_it_by_its_own_read() {
     let entry = format!("{PM_LINK}S");
+    // A recent entry: its private stream stays live through the settle wait.
     let mut h = pm_ready();
-    h.now += SETTLED_MS;
     h.event(Event::Command(Command::CancelOrders {
         command: 9,
         ids: vec![entry.clone()],
@@ -902,6 +902,17 @@ fn entry_fill_frame(h: &mut Harness, filled: &str) {
     );
 }
 
+/// NX keeps a notice on screen only when it carries one of its listed phrases
+/// (`UNMANAGED_ORDER_PHRASES` in tealstreet-next's `unmanagedOrderRisk.ts`).
+fn nx_keeps_on_screen(text: &str) -> bool {
+    [
+        "may still be open",
+        "We couldn’t confirm this order. Check Open Orders and Positions before trying again.",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
+}
+
 fn failure_text(h: &Harness, command: u32) -> (String, Option<Outcome>) {
     let (_, error) = h
         .failures
@@ -991,6 +1002,7 @@ fn a_fill_after_one_leg_was_cancelled_keeps_the_other_and_names_the_cut_one() {
             && text.contains("Place it again"),
         "{text}"
     );
+    assert!(nx_keeps_on_screen(&text), "{text}");
 }
 
 #[test]
@@ -1020,6 +1032,9 @@ fn a_fill_during_the_last_leg_cancel_fails_the_command_unprotected() {
             && text.contains("Place them again"),
         "{text}"
     );
+    // Its only warning is the unprotected one, and no leg may still be open.
+    assert!(!text.contains("may still be open"), "{text}");
+    assert!(nx_keeps_on_screen(&text), "{text}");
 }
 
 #[test]
@@ -1252,5 +1267,262 @@ fn a_compacted_bulk_cancel_keeps_the_unprotected_warning() {
             "{count}: {text}"
         );
         assert!(text.contains("may still be open"), "{count}: {text}");
+        // The unprotected warning leads, detailed or compacted, with its own kept phrase.
+        assert!(
+            text.starts_with(
+                "We couldn’t confirm this order. Check Open Orders and Positions before trying again."
+            ),
+            "{count}: {text}"
+        );
     }
+}
+
+/// A separate open-orders refresh lists entry 77 partly filled after its
+/// cancel already ended it, so the census itself may not replace its row.
+fn snapshot_shows_entry_filled(h: &mut Harness) {
+    h.event(Event::Command(Command::Venue {
+        command: 31,
+        action: safe_cex_engine::VenueAction::RefreshOrders { symbols: None },
+    }));
+    let row = entry_row(&format!("{LINK}B"), "0.004")
+        .replace(r#""status":"NEW""#, r#""status":"PARTIALLY_FILLED""#);
+    h.respond("/fapi/v1/openOrders", 200, &format!("[{row}]"));
+    if h.has_request("/fapi/v1/openAlgoOrders") {
+        h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
+    }
+}
+
+fn no_leg_cancel(h: &Harness) -> bool {
+    !h.requests
+        .iter()
+        .any(|r| r.method == Method::Delete && r.url.contains("/fapi/v1/algoOrder"))
+}
+
+#[test]
+fn a_snapshot_fill_before_the_first_leg_cancel_keeps_both_legs() {
+    let mut h = ready(&format!("{LINK}B"));
+    h.now += SETTLED_MS;
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    let sl = take_leg_read(&mut h, 's');
+    snapshot_shows_entry_filled(&mut h);
+    h.reply(
+        sl.id,
+        200,
+        "",
+        &algo_row(201, 's', "STOP_MARKET", true, "BOTH"),
+    );
+    assert!(no_leg_cancel(&h), "{:?}", h.paths());
+    let (text, _) = failure_text(&h, 9);
+    assert!(
+        text.contains("entry 77") && text.contains("stop-loss and take-profit stay open"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_snapshot_fill_after_one_leg_was_cancelled_keeps_the_other_and_names_the_cut_one() {
+    let mut h = ready(&format!("{LINK}B"));
+    h.now += SETTLED_MS;
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    let sl = take_leg_read(&mut h, 's');
+    h.reply(
+        sl.id,
+        200,
+        "",
+        &algo_row(201, 's', "STOP_MARKET", true, "BOTH"),
+    );
+    let cancel = take_leg_cancel(&mut h, 201);
+    h.reply(
+        cancel.id,
+        200,
+        "",
+        r#"{"algoId":201,"code":"200","msg":"success"}"#,
+    );
+    let tp = take_leg_read(&mut h, 't');
+    snapshot_shows_entry_filled(&mut h);
+    h.reply(
+        tp.id,
+        200,
+        "",
+        &algo_row(202, 't', "TAKE_PROFIT_MARKET", true, "BOTH"),
+    );
+    assert!(no_leg_cancel(&h), "{:?}", h.paths());
+    assert_ne!(h.result(9), Some(&Ok("[]".to_owned())));
+    let (text, outcome) = failure_text(&h, 9);
+    assert_eq!(outcome, None, "{text}");
+    assert!(
+        text.contains("its take-profit was kept")
+            && text.contains("its stop-loss was already cancelled")
+            && text.contains("unprotected")
+            && text.contains("Place it again"),
+        "{text}"
+    );
+    assert!(nx_keeps_on_screen(&text), "{text}");
+}
+
+/// The private stream drops or its listen key expires: fills it would have
+/// carried may be lost, so the entry is treated as possibly filled.
+fn lapse(h: &mut Harness, expiry: bool) {
+    if expiry {
+        h.message(
+            "/private/ws",
+            r#"{"e":"listenKeyExpired","E":3,"listenKey":"pqia91ma19a5s61cv6a81va65sdf19v8a65a1a5s61cv6a81va65sdf19v8a65a1"}"#,
+        );
+    } else {
+        let socket = h.socket("/private/ws").unwrap();
+        h.event(Event::WsClosed { socket, code: 1006 });
+    }
+}
+
+#[test]
+fn a_private_stream_lapse_before_the_first_leg_cancel_keeps_both_legs() {
+    for expiry in [false, true] {
+        let mut h = ready(&format!("{LINK}B"));
+        h.now += SETTLED_MS;
+        cancel_and_read(&mut h, 9, "CANCELED", "0");
+        let sl = take_leg_read(&mut h, 's');
+        lapse(&mut h, expiry);
+        h.reply(
+            sl.id,
+            200,
+            "",
+            &algo_row(201, 's', "STOP_MARKET", true, "BOTH"),
+        );
+        assert!(no_leg_cancel(&h), "{expiry}: {:?}", h.paths());
+        let (text, _) = failure_text(&h, 9);
+        assert!(
+            text.contains("entry 77")
+                && text.contains("may have filled")
+                && text.contains("stop-loss and take-profit stay open"),
+            "{expiry}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_private_stream_lapse_after_a_leg_was_cancelled_names_it_unprotected() {
+    for expiry in [false, true] {
+        let mut h = ready(&format!("{LINK}B"));
+        h.now += SETTLED_MS;
+        cancel_and_read(&mut h, 9, "CANCELED", "0");
+        let sl = take_leg_read(&mut h, 's');
+        h.reply(
+            sl.id,
+            200,
+            "",
+            &algo_row(201, 's', "STOP_MARKET", true, "BOTH"),
+        );
+        let cancel = take_leg_cancel(&mut h, 201);
+        h.reply(
+            cancel.id,
+            200,
+            "",
+            r#"{"algoId":201,"code":"200","msg":"success"}"#,
+        );
+        let tp = take_leg_read(&mut h, 't');
+        lapse(&mut h, expiry);
+        h.reply(
+            tp.id,
+            200,
+            "",
+            &algo_row(202, 't', "TAKE_PROFIT_MARKET", true, "BOTH"),
+        );
+        assert!(no_leg_cancel(&h), "{expiry}: {:?}", h.paths());
+        let (text, outcome) = failure_text(&h, 9);
+        assert_eq!(outcome, None, "{expiry}: {text}");
+        assert!(
+            text.contains("may have filled")
+                && text.contains("its take-profit was kept")
+                && text.contains("its stop-loss was already cancelled")
+                && text.contains("unprotected"),
+            "{expiry}: {text}"
+        );
+        assert!(nx_keeps_on_screen(&text), "{expiry}: {text}");
+    }
+}
+
+#[test]
+fn a_private_stream_lapse_during_the_last_leg_cancel_fails_the_command_unprotected() {
+    let mut h = ready(&format!("{LINK}B"));
+    h.now += SETTLED_MS;
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    for (mark, algo, kind) in [('s', 201, "STOP_MARKET"), ('t', 202, "TAKE_PROFIT_MARKET")] {
+        let read = take_leg_read(&mut h, mark);
+        h.reply(read.id, 200, "", &algo_row(algo, mark, kind, true, "BOTH"));
+        let cancel = take_leg_cancel(&mut h, algo);
+        if mark == 't' {
+            lapse(&mut h, false);
+        }
+        h.reply(
+            cancel.id,
+            200,
+            "",
+            &format!(r#"{{"algoId":{algo},"code":"200","msg":"success"}}"#),
+        );
+    }
+    let (text, outcome) = failure_text(&h, 9);
+    assert_eq!(outcome, None, "{text}");
+    assert!(
+        text.contains("its stop-loss and take-profit were already cancelled")
+            && text.contains("unprotected"),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_ambiguous_leg_cancel_answer_is_unknown_and_names_the_leg() {
+    for answer in [
+        "{}",
+        r#"{"algoId":999,"code":"200","msg":"success"}"#,
+        r#"{"algoId":201,"msg":"success"}"#,
+        r#"{"algoId":201,"code":"oops","msg":"success"}"#,
+    ] {
+        let mut h = ready(&format!("{LINK}S"));
+        h.now += SETTLED_MS;
+        cancel(&mut h, 9);
+        let entry = h.take("/fapi/v1/order");
+        h.reply(
+            entry.id,
+            200,
+            "",
+            &cancel_ack("0").replace("LK02B", "LK02S"),
+        );
+        let read = h.take("/fapi/v1/order");
+        h.reply(
+            read.id,
+            200,
+            "",
+            &read_back("CANCELED", "0", "BOTH").replace("LK02B", "LK02S"),
+        );
+        let sl = take_leg_read(&mut h, 's');
+        h.reply(
+            sl.id,
+            200,
+            "",
+            &algo_row(201, 's', "STOP_MARKET", true, "BOTH"),
+        );
+        let leg = take_leg_cancel(&mut h, 201);
+        h.reply(leg.id, 200, "", answer);
+        let (text, outcome) = failure_text(&h, 9);
+        assert_eq!(outcome, Some(Outcome::Unknown), "{answer}: {text}");
+        assert!(
+            text.contains("stop-loss leg 201 of cancelled entry 77")
+                && text.contains("may still be open"),
+            "{answer}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_cancel_while_the_private_stream_is_down_keeps_the_legs() {
+    let mut h = ready(&format!("{LINK}B"));
+    h.now += SETTLED_MS;
+    lapse(&mut h, false);
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    assert!(!h.has_request("algoOrder"), "{:?}", h.paths());
+    let (text, _) = failure_text(&h, 9);
+    assert!(
+        text.contains("may have filled") && text.contains("stop-loss and take-profit stay open"),
+        "{text}"
+    );
 }

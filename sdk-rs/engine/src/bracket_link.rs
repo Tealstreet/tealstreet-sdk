@@ -15,6 +15,11 @@ const TAG: &str = "LK";
 const COUNT_DIGITS: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 /// Terminal text is budgeted at about 4 KB; notes past this are listed compactly.
 const NOTE_BUDGET: usize = 3_500;
+/// Opens every unprotected note: an entry whose cancel was read back unfilled
+/// but which may have filled has no confirmed outcome. NX keeps this exact text on
+/// screen (`UNKNOWN_ORDER_OUTCOME_MESSAGE`), as it does "may still be open".
+pub const UNCONFIRMED_ORDER: &str =
+    "We couldn’t confirm this order. Check Open Orders and Positions before trying again.";
 
 /// Where a venue's link sits in its client IDs.
 #[derive(Clone, Copy)]
@@ -141,8 +146,8 @@ pub fn in_flight_ms(writes: usize, write_bound_ms: f64, clock_tolerance_ms: f64)
 pub enum Note {
     /// An order, such as a leg, may still be open.
     Open(String),
-    /// The cascade cancelled a leg of `entry`, which then filled: that
-    /// position may be unprotected.
+    /// The cascade cancelled a leg of `entry`, which then may have filled: that
+    /// position may be unprotected. Its text opens with [`UNCONFIRMED_ORDER`].
     Unprotected { entry: String, text: String },
 }
 
@@ -178,8 +183,9 @@ pub fn bounded_notes(venue: &str, entries: &[&str], notes: Vec<Note>) -> String 
     let mut parts = Vec::new();
     if !unprotected.is_empty() {
         parts.push(format!(
-            "{venue} cancelled the stop-loss or take-profit of entries {}, but they filled during \
-            the cancel, so those positions may be unprotected. Place them again if you still want them",
+            "{UNCONFIRMED_ORDER} {venue} cancelled the stop-loss or take-profit of entries {}, but \
+            they may have filled during the cancel, so those positions may be unprotected. Place \
+            them again if you still want them",
             listed(&unprotected, budget)
         ));
     }
@@ -281,8 +287,16 @@ mod tests {
         notes.push(unprotected(0));
         let text = bounded_notes("Binance", &refs, notes.clone());
         assert!(text.len() <= NOTE_BUDGET, "{}", text.len());
+        // The only warning is the unprotected one: NX keeps it on screen by this exact
+        // phrase (`UNKNOWN_ORDER_OUTCOME_MESSAGE` in tealstreet-next's unmanagedOrderRisk.ts).
+        assert_eq!(
+            UNCONFIRMED_ORDER,
+            "We couldn’t confirm this order. Check Open Orders and Positions before trying again."
+        );
         assert!(
-            text.starts_with("Binance cancelled the stop-loss"),
+            text.starts_with(&format!(
+                "{UNCONFIRMED_ORDER} Binance cancelled the stop-loss"
+            )),
             "{text}"
         );
         assert!(text.contains("unprotected. Place them again"), "{text}");
@@ -292,10 +306,7 @@ mod tests {
         notes.push(Note::Open("o".repeat(1_000)));
         let text = bounded_notes("Binance", &refs, notes);
         assert!(text.len() <= NOTE_BUDGET, "{}", text.len());
-        assert!(
-            text.starts_with("Binance cancelled the stop-loss"),
-            "{text}"
-        );
+        assert!(text.starts_with(UNCONFIRMED_ORDER), "{text}");
         assert!(text.contains("unprotected. Place them again"), "{text}");
         assert!(text.contains("may still be open"), "{text}");
         assert!(text.ends_with("more"), "{text}");
