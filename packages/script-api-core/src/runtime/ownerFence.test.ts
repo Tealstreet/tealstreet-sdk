@@ -6,6 +6,8 @@ import type { Market, PlaceOrderOpts, Position } from '@tealstreet/safe-cex/src/
 import { createCoreAdapter } from '../adapter/createCoreAdapter';
 import type { CoreAdapter } from '../adapter/AdapterContext';
 import type { HostBindings, HostExchange, HostWriteEvent } from '../adapter/HostBindings';
+import { ScriptBatchOrderError } from '../adapter/ScriptBatchOrderError';
+import { ScriptOwnerChangedError } from '../adapter/ScriptOwnerChangedError';
 import { CORE_API_VERSION } from '../version';
 import { runScript, type ScriptRecord } from './runScript';
 
@@ -126,17 +128,62 @@ describe('script account-owner continuity', () => {
     if (replace) f.replace();
     first.resolve(['a-first']);
     if (replace) {
-      await expect(pending).rejects.toThrow(/owner changed/);
+      const error = await pending.catch((thrown: unknown) => thrown);
+      expect(error).toBeInstanceOf(ScriptOwnerChangedError);
+      expect(error).toMatchObject({ orderIds: ['a-first'], message: expect.stringMatching(/after 1 leg/) });
       expect(f.aWrite).toHaveBeenCalledTimes(1);
       expect(f.bWrite).not.toHaveBeenCalled();
-      expect(f.writes).toEqual([]);
+      expect(f.writes).toMatchObject([
+        { method: 'closePosition', ok: false, orderIds: ['a-first'], ownerChanged: true },
+      ]);
       await adapter.closePosition({ symbol: 'BTCUSDT' }, 'main');
       expect(f.bWrite.mock.calls.map(([sent]) => sent.amount)).toEqual([20, 10]);
     } else {
       expect(await pending).toEqual({ orderIds: ['a-first', 'a-id'] });
       expect(f.aWrite.mock.calls.map(([sent]) => sent.amount)).toEqual([2, 1]);
       expect(f.writes).toMatchObject([{ method: 'closePosition', ok: true, orderIds: ['a-first', 'a-id'] }]);
+      expect(f.writes[0]).not.toHaveProperty('ownerChanged');
     }
+  });
+
+  it('returns every leg when the owner changes during the last one', async () => {
+    const f = fixture();
+    const last = deferred<string[]>();
+    const entered = deferred<void>();
+    f.aWrite.mockResolvedValueOnce(['a-first']).mockImplementationOnce(() => {
+      entered.resolve();
+      return last.promise;
+    });
+    const pending = createCoreAdapter(f.host).closePosition({ symbol: 'BTCUSDT' }, 'main');
+    await entered.promise;
+    f.replace();
+    last.resolve(['a-last']);
+    expect(await pending).toEqual({ orderIds: ['a-first', 'a-last'] });
+    expect(f.bWrite).not.toHaveBeenCalled();
+    expect(f.writes).toMatchObject([
+      { method: 'closePosition', ok: true, orderIds: ['a-first', 'a-last'], ownerChanged: true },
+    ]);
+  });
+
+  it('refuses a write to a disconnected account as not connected', async () => {
+    const f = fixture();
+    const result = await runScript(
+      {
+        ...record,
+        capabilities: { ...record.capabilities, accounts: ['main', 'ghost'] },
+        fn: async (_args, api) => {
+          await api.exchange.placeOrder({ ...order, account: 'ghost' });
+        },
+      },
+      '',
+      {
+        adapter: createCoreAdapter({ ...f.host, getExchange: (account) => (account === 'main' ? f.a : undefined) }),
+        transpile: async (source) => source,
+        runtime: { mountedTargets: ['core'], coreApiVersion: CORE_API_VERSION },
+        invokedFrom: 'cli',
+      },
+    );
+    expect(result).toMatchObject({ ok: false, error: "exchange not connected for account 'ghost'" });
   });
 });
 
@@ -180,18 +227,93 @@ describe('ordinary write publication ownership', () => {
         const result = await pending;
         expect(native).toHaveBeenCalledTimes(1);
         expect(f.bWrite).not.toHaveBeenCalled();
-        if (replace) {
-          expect(f.writes).toEqual([]);
-          expect(result.error?.message).toMatch(/owner changed/);
-          expect(result.value).toBeUndefined();
-        } else {
-          expect(result.error?.message).toBe(failed ? 'original venue failure' : undefined);
-          expect(f.writes).toHaveLength(method === 'runCommand' ? 0 : 1);
-          if (method !== 'runCommand') expect(f.writes[0]).toMatchObject({ method, ok: !failed });
+        // The venue outcome survives a replacement; only the record is marked.
+        expect(result.error?.message).toBe(failed ? 'original venue failure' : undefined);
+        if (!failed && ['placeOrder', 'placeOrders', 'cancelOrders', 'runCommand'].includes(method)) {
+          expect(result.value).toBeDefined();
+        }
+        expect(f.writes).toHaveLength(method === 'runCommand' ? 0 : 1);
+        if (method !== 'runCommand') {
+          expect(f.writes[0]).toMatchObject({ method, ok: !failed });
+          if (replace) expect(f.writes[0]).toMatchObject({ ownerChanged: true });
+          else expect(f.writes[0]).not.toHaveProperty('ownerChanged');
         }
       });
     }
   }
+});
+
+describe('accepted writes across an owner change', () => {
+  it('placeOrder returns and records the ids accepted before the change', async () => {
+    const f = fixture();
+    const reply = deferred<string[]>();
+    f.aWrite.mockImplementationOnce(() => reply.promise);
+    const pending = createCoreAdapter(f.host).placeOrder(order, 'main');
+    f.replace();
+    reply.resolve(['a-accepted']);
+    expect(await pending).toEqual({ orderIds: ['a-accepted'] });
+    expect(f.bWrite).not.toHaveBeenCalled();
+    expect(f.writes).toMatchObject([{ method: 'placeOrder', ok: true, orderIds: ['a-accepted'], ownerChanged: true }]);
+  });
+
+  it('placeOrders keeps its typed partial failure', async () => {
+    const f = fixture();
+    const reply = deferred<string[]>();
+    Object.assign(f.a, { placeOrders: vi.fn(() => reply.promise) });
+    const pending = createCoreAdapter(f.host)
+      .placeOrders([order, order], 'main')
+      .catch((thrown: unknown) => thrown);
+    f.replace();
+    reply.reject(
+      Object.assign(new Error('second order rejected'), {
+        partialOrderIds: ['a-partial'],
+        partialOrderCount: 1,
+        totalOrderCount: 2,
+      }),
+    );
+    const error = await pending;
+    expect(error).toBeInstanceOf(ScriptBatchOrderError);
+    expect(error).toMatchObject({ partialOrderIds: ['a-partial'], partialOrderCount: 1, totalOrderCount: 2 });
+    expect(f.writes).toMatchObject([
+      { method: 'placeOrders', ok: false, partialOrderIds: ['a-partial'], ownerChanged: true },
+    ]);
+  });
+
+  it('a script sees the accepted ids, then a pre-send refusal for its next write', async () => {
+    const f = fixture();
+    const reply = deferred<string[]>();
+    const entered = deferred<void>();
+    f.aWrite.mockImplementationOnce(() => {
+      entered.resolve();
+      return reply.promise;
+    });
+    const seen: unknown[] = [];
+    const pending = runScript(
+      {
+        ...record,
+        fn: async (_args, api) => {
+          seen.push(await api.exchange.placeOrder(order));
+          seen.push(await api.exchange.placeOrder(order).catch((error: Error) => error.message));
+        },
+      },
+      '',
+      {
+        adapter: createCoreAdapter(f.host),
+        transpile: async (source) => source,
+        runtime: { mountedTargets: ['core'], coreApiVersion: CORE_API_VERSION },
+        invokedFrom: 'cli',
+      },
+    );
+    await entered.promise;
+    f.replace();
+    reply.resolve(['a-accepted']);
+    const result = await pending;
+    expect(seen).toEqual([{ orderIds: ['a-accepted'] }, "account 'main' owner changed; start a new operation"]);
+    expect(f.aWrite).toHaveBeenCalledTimes(1);
+    expect(f.bWrite).not.toHaveBeenCalled();
+    expect(f.writes).toMatchObject([{ method: 'placeOrder', orderIds: ['a-accepted'], ownerChanged: true }]);
+    expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/owner changed during the run/) });
+  });
 });
 
 describe('script result publication ownership', () => {
@@ -237,9 +359,13 @@ describe('script result publication ownership', () => {
       expect(f.aWrite).toHaveBeenCalledTimes(1);
       expect(f.bWrite).not.toHaveBeenCalled();
       if (replace) {
-        if (phase === 'placement reply') expect(f.writes).toEqual([]);
+        expect(f.writes).toMatchObject([{ method: 'placeOrder', ok: true, orderIds: ['a-completed'] }]);
         expect(print).not.toHaveBeenCalled();
-        expect(result).toMatchObject({ ok: false, output: [], error: expect.stringMatching(/owner changed/) });
+        expect(result).toMatchObject({
+          ok: false,
+          output: [],
+          error: expect.stringMatching(/owner changed during the run; writes already sent were kept/),
+        });
         expect(result.returnValue).toBeUndefined();
       } else {
         expect(print).toHaveBeenCalledWith('a-completed', 'print');

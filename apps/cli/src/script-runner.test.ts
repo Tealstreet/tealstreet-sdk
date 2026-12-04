@@ -138,7 +138,7 @@ it.each([
   { replace: true, late: false },
   { replace: false, late: true },
   { replace: true, late: true },
-])('does not capture a placement completed by a retired owner (%j)', async ({ replace, late }) => {
+])('records but does not capture a placement completed by a retired owner (%j)', async ({ replace, late }) => {
   let entered!: () => void;
   const started = new Promise<void>((done) => {
     entered = done;
@@ -217,8 +217,11 @@ it.each([
   if (replace) {
     expect(store.vars.has('owner_result')).toBe(false);
     expect(store.setVar).not.toHaveBeenCalled();
-    if (!late) expect(writes).not.toHaveBeenCalled();
-    expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/owner changed/) });
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect(writes).toHaveBeenCalledWith(
+      expect.objectContaining({ ok: true, orderIds: ['a-completed'], ...(!late && { ownerChanged: true }) }),
+    );
+    expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/owner changed during the run/) });
   } else {
     expect(store.vars.get('owner_result')).toBe('a-completed');
     expect(result.ok).toBe(true);

@@ -28,6 +28,7 @@ import type {
 } from '../api/CoreApi.types';
 import type { CoreAdapter } from './AdapterContext';
 import type { HostBindings, HostExchange, HostWriteEvent } from './HostBindings';
+import { ownerChangedBeforeSend, ScriptOwnerChangedError } from './ScriptOwnerChangedError';
 
 import { OrderStatus } from '@tealstreet/safe-cex/src/types';
 
@@ -80,12 +81,6 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     const exchange = host.getExchange(account);
     if (!exchange) throw new Error(`exchange not connected for account '${account}'`);
     return exchange;
-  };
-
-  const assertOwner = (account: string, owner: HostExchange | undefined): void => {
-    if (host.getExchange(account) !== owner) {
-      throw new Error(`account '${account}' owner changed; start a new operation`);
-    }
   };
 
   const requireMethod = <K extends keyof HostExchange>(
@@ -161,7 +156,8 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
 
   /** Fires the host's write observer, success or failure, from inside the
    *  body — a wrapper outside it could not see a partial `orderIds` on a
-   *  thrown `closePosition`. */
+   *  thrown `closePosition`. A reply that lands after the owner was replaced
+   *  is still recorded: the venue acted on it, and later fills need the ids. */
   const observe = (
     owner: HostExchange,
     method: string,
@@ -170,8 +166,8 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     ok: boolean,
     extra: Omit<HostWriteEvent, 'method' | 'account' | 'summary' | 'ok'> = {},
   ): void => {
-    assertOwner(account, owner);
-    host.onWrite?.({ method, account, summary, ok, ...extra });
+    const ownerChanged = host.getExchange(account) !== owner;
+    host.onWrite?.({ method, account, summary, ok, ...extra, ...(ownerChanged && { ownerChanged }) });
   };
 
   const summarizeBalance = (accounts: readonly string[] | undefined): CombinedBalance => {
@@ -219,10 +215,12 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       ]);
       const owners = new Map([...names].map((account) => [account, host.getExchange(account)]));
       return (account) => {
-        if (!owners.has(account)) {
-          throw new Error(`account '${account}' owner changed; start a new operation`);
+        const owner = owners.get(account);
+        const current = host.getExchange(account);
+        if (owner === undefined && current === undefined) {
+          throw new Error(`exchange not connected for account '${account}'`);
         }
-        assertOwner(account, owners.get(account));
+        if (current !== owner) throw ownerChangedBeforeSend(account);
       };
     },
 
@@ -455,8 +453,13 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         );
         if (candidates.length === 0) return { orderIds: Object.freeze([]) };
         const market = requireMarket(opts.symbol, account);
+        let sentLegs = 0;
         for (const position of candidates) {
-          assertOwner(account, exchange);
+          if (host.getExchange(account) !== exchange) {
+            throw sentLegs === 0
+              ? ownerChangedBeforeSend(account)
+              : new ScriptOwnerChangedError('closePosition', account, sentLegs, orderIds);
+          }
           // `position.contracts` is BASE and `placeOrder.amount` is NATIVE —
           // they differ by `contractSize`, so the old fallback asked a
           // thousandfold on OKX's `DOGE-USDT-SWAP` and a fraction of the
@@ -487,16 +490,14 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
               reduceOnly: true,
             } as PlaceOrderOpts),
           );
+          sentLegs += 1;
           for (const id of ids ?? []) orderIds.push(id);
         }
-        assertOwner(account, exchange);
         observe(exchange, 'closePosition', account, summary, true, { orderIds });
         return { orderIds: Object.freeze(orderIds) };
       } catch (error) {
         // Partial ids matter here: some legs may already be live.
-        if (host.getExchange(account) === exchange) {
-          observe(exchange, 'closePosition', account, summary, false, { orderIds, error: messageOf(error) });
-        }
+        observe(exchange, 'closePosition', account, summary, false, { orderIds, error: messageOf(error) });
         throw error;
       }
     },
@@ -563,12 +564,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       if (!host.runCommand) {
         throw new Error('runCommand is not available on this host');
       }
-      const owner = host.getExchange(opts.account);
-      try {
-        return await host.runCommand(command, opts);
-      } finally {
-        assertOwner(opts.account, owner);
-      }
+      return host.runCommand(command, opts);
     },
     print: (text: string, kind: PrintKind) => host.print?.(text, kind),
 

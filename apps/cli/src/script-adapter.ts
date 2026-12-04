@@ -138,9 +138,9 @@ export const createStandaloneHostBindings = (
     /** The audit log. It fires from inside the body's own catch, so a
      *  `closePosition` that throws between legs still records the ids that DID
      *  go live — `rememberOrderLineage` needs them. */
-    onWrite: ({ account, summary, ok, orderIds, error }) => {
+    onWrite: ({ account, summary, ok, orderIds, error, ownerChanged }) => {
       checkSession();
-      recordScriptWrite(account, summary, {
+      recordScriptWrite(account, ownerChanged ? `${summary} (owner changed in flight)` : summary, {
         ok,
         ...(orderIds ? { orderIds: [...orderIds] } : {}),
         ...(error ? { error } : {}),

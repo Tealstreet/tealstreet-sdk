@@ -1,5 +1,5 @@
 import type { PlaceOrderOpts } from '../../../safe-cex/src/types';
-import type { HostBindings } from './HostBindings';
+import type { HostBindings, HostExchange } from './HostBindings';
 
 import { expect, it, vi } from 'vitest';
 
@@ -29,7 +29,7 @@ function fixture() {
     await Promise.resolve();
     return ['native-' + orders.length];
   });
-  const exchange = { name: 'binance', store, placeOrder };
+  const exchange: HostExchange = { name: 'binance', store, placeOrder };
   const host: HostBindings = {
     getExchange: () => exchange, getStore: () => store,
     readActiveAccount: () => 'main', readActiveSymbol: () => symbol,

@@ -87,13 +87,19 @@ venue.
 A replacement under the same account name is a new owner. `runScript` captures
 all known account owners before its first await and checks the selected owner
 before every write; a newly connected or replaced account requires a new run.
-`closePosition` captures its exchange at entry and checks it between legs and
-before publication. Replacement stops the remaining legs instead of transferring
-old positions to the replacement exchange. `runtime/ownerFence.test.ts` pins
-switches during account lookup, transpilation, script bodies and hedge closes.
-Ordinary write completions check the same captured owner before notifying the
-host. A run checks its selected write owners again before printing or returning;
-the CLI repeats that check after awaiting the run and before capture-writeback.
+`closePosition` captures its exchange at entry and checks it between legs.
+Replacement stops the remaining legs instead of transferring old positions to
+the replacement exchange; after a sent leg it throws `ScriptOwnerChangedError`
+carrying the accepted `orderIds`. `runtime/ownerFence.test.ts` pins switches
+during account lookup, transpilation, script bodies and hedge closes.
+
+The fence is pre-send only. A reply that lands after a replacement is still the
+venue's outcome: the adapter returns it (ids, venue error, or
+`ScriptBatchOrderError`) and reports it to `onWrite` with `ownerChanged: true`,
+so the audit row and fill lineage survive. The run then fails with
+`ownerChangedDuringRun` (distinct from the pre-send "start a new operation")
+before printing or returning; the CLI repeats that check after awaiting the run
+and before capture-writeback.
 
 ### Web amend ownership is a host binding
 

@@ -34,6 +34,7 @@ import type { Capabilities, TargetName } from '../api/capabilities.types';
 import type { CoreApi, CoreMeta, InvokedFrom, PrintKind } from '../api/CoreApi.types';
 import type { ScriptArgs } from '../api/args.types';
 import type { CoreAdapter } from '../adapter/AdapterContext';
+import { ownerChangedDuringRun } from '../adapter/ScriptOwnerChangedError';
 import { InProcessProxy } from '../proxy/InProcessProxy';
 import type { ApiProxy } from '../proxy/ApiProxy';
 import { parseScriptArgs } from './argParser';
@@ -185,11 +186,17 @@ export const runScript = async (record: ScriptRecord, rawArgs: string, ctx: RunC
     const checkAccountOwner = ctx.adapter.captureAccountOwners();
     const selectedAccounts = new Set<string>();
     const assertAccountOwner = (account: string): void => {
-      selectedAccounts.add(account);
       checkAccountOwner(account);
+      selectedAccounts.add(account);
     };
     const assertSelectedOwners = (): void => {
-      for (const account of selectedAccounts) checkAccountOwner(account);
+      for (const account of selectedAccounts) {
+        try {
+          checkAccountOwner(account);
+        } catch {
+          throw ownerChangedDuringRun(account);
+        }
+      }
     };
 
     // 3. Build the api object the IIFE receives.
@@ -229,18 +236,16 @@ export const runScript = async (record: ScriptRecord, rawArgs: string, ctx: RunC
     //        (CLI file loader per SPEC §5.1). Skip transpile + new Function.
     //    (b) `record.code` set → transpile via host primitive, wrap in IIFE,
     //        eval via `new Function`. Legacy / web / worker path.
-    try {
-      if (record.fn) {
-        await record.fn(args, api);
-      } else if (record.code !== undefined) {
-        const wrappedBody = await compileScript(record.code, ctx.transpile);
-        await evalScript(wrappedBody, args, api);
-      } else {
-        throw new Error(`script '${record.name}': neither code nor fn is set`);
-      }
-    } finally {
-      assertSelectedOwners();
+    if (record.fn) {
+      await record.fn(args, api);
+    } else if (record.code !== undefined) {
+      const wrappedBody = await compileScript(record.code, ctx.transpile);
+      await evalScript(wrappedBody, args, api);
+    } else {
+      throw new Error(`script '${record.name}': neither code nor fn is set`);
     }
+    // A body error already fails the run and says more than this would.
+    assertSelectedOwners();
 
     return {
       ok: true,

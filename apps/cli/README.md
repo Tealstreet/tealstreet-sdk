@@ -79,9 +79,9 @@ require re-entry instead of silently completing migration.
 
 [`CLAUDE.md`](./CLAUDE.md) has the full source map, the listener subsystem, the
 remote-signing model, the logging taxonomy, and the script-types pipeline.
-Script writes retain their account connection owner through completion. A
-replacement stops stale output and capture-writeback without retrying or
-canceling an already-issued order.
+Script writes are fenced to the account connection the run started on. A
+replacement refuses later writes and stops stale output and capture-writeback;
+a write already sent is still audited and its ids are still linked to fills.
 
 High-level entry points:
 

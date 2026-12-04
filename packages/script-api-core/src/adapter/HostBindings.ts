@@ -92,6 +92,9 @@ export interface HostWriteEvent {
   readonly outcome?: CommandOutcome;
   readonly partialOrderCount?: number;
   readonly totalOrderCount?: number;
+  /** The account's connection was replaced while this write was in flight.
+   *  The outcome is the original connection's; nothing was sent on the new one. */
+  readonly ownerChanged?: true;
 }
 
 export interface HostBindings {
