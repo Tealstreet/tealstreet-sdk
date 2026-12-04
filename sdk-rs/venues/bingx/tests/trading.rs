@@ -52,6 +52,9 @@ struct TestVenue {
 }
 impl Venue for TestVenue {
     type Pending = Pending;
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(trading::engine_unknown_telemetry)
+    }
     // As `Bingx`: its native trigger kind decides and it checks the trigger itself.
     fn judges_protective_amend(
         &self,

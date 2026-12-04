@@ -243,6 +243,11 @@ struct Job {
     retry: Option<Request>,
     /// The write call in flight, kept for an engine-sealed retirement.
     live: Option<Planned>,
+    /// Released transport uncertainty is reported by the engine's seal hook.
+    engine_unknown_event: bool,
+    telemetry_request: Option<safe_cex_engine::RequestId>,
+    /// An answered plan cancel whose plan the confirming read must prove gone.
+    plan_cancel_ack: Option<(safe_cex_engine::RequestId, u16)>,
     /// The current cancel-plan answer is exactly empty success and failure lists.
     empty_plan_ack: bool,
     /// '; <note>' appended to the projected failure (a failed protection rollback).
@@ -794,6 +799,9 @@ impl BitgetFutures {
             parked: None,
             retry: None,
             live: None,
+            engine_unknown_event: false,
+            telemetry_request: None,
+            plan_cancel_ack: None,
             empty_plan_ack: false,
             note: None,
             original: if let Command::AmendOrder { id, .. } = &intent {
@@ -1087,6 +1095,7 @@ impl BitgetFutures {
             request.body.clone(),
         );
         let plan = job.plan.clone().expect("live Plan");
+        let command = job.id;
         self.trading.active = Some(job);
         if self
             .trading
@@ -1097,7 +1106,7 @@ impl BitgetFutures {
             let _ = cx.present_plan_failure(&plan,
                 "The Bitget replacement stop was declined, and restoring the original wasn’t confirmed. Check your open orders before adding another stop.");
         }
-        if let Err((pending, reason)) = cx.request_signed_managed(
+        match cx.request_signed_managed(
             context,
             None,
             method,
@@ -1105,9 +1114,19 @@ impl BitgetFutures {
             body,
             Box::new(recipe),
             Pending::Trade(Box::new(request)),
-        ) && let Pending::Trade(request) = pending
-        {
-            self.trade_call_failed(cx, *request, reason.venue_error(), false);
+        ) {
+            Ok(request) => {
+                if let Some(job) = self.trading.active.as_mut()
+                    && job.id == command
+                {
+                    job.telemetry_request = Some(request);
+                }
+            }
+            Err((pending, reason)) => {
+                if let Pending::Trade(request) = pending {
+                    self.trade_call_failed(cx, *request, reason.venue_error(), false);
+                }
+            }
         }
     }
 
@@ -1141,16 +1160,16 @@ impl BitgetFutures {
                 Some(note) => format!("{note}; {unknown}"),
                 None => unknown,
             });
-            cx.event(
-                Level::Warn,
-                "order.outcome_unknown",
-                UNKNOWN_TEXT,
-                vec![
-                    ("command", job.id.into()),
-                    ("placedCount", (job.ids.len() as f64).into()),
-                    ("unknownRequest", request.into()),
-                ],
-            );
+        }
+        // A refused call seal is the engine's identity budget: it seals Unknown.
+        let seal_refused = match (&job.plan, current) {
+            (Some(plan), Some((slot, context))) => {
+                cx.finish_plan_call(plan, slot, context).is_err()
+            }
+            _ => false,
+        };
+        if error.outcome == Some(Outcome::Unknown) || seal_refused {
+            Self::report_unknown(cx, &job, error.elements.as_deref());
         }
         // The cancel landed and nothing replaced it: lead with what the user must act on.
         if job.effective
@@ -1207,10 +1226,6 @@ impl BitgetFutures {
                 debug_assert!(failed.is_ok(), "Preflight terminal stranded");
             }
             (Some(plan), note) => {
-                if let Some((slot, context)) = current {
-                    let finished = cx.finish_plan_call(plan, slot, context);
-                    debug_assert!(finished.is_ok(), "Plan call seal stranded");
-                }
                 // The rollback note is safety text: a protection order may remain.
                 let failed = match note {
                     Some(note) => cx.fail_plan_noted(plan, error, &note),
@@ -1239,18 +1254,53 @@ impl BitgetFutures {
                 debug_assert!(ended.is_ok(), "empty Plan terminal stranded");
             }
             Some(plan) => {
-                if let Some((slot, context)) = current {
-                    let finished = cx.finish_plan_call(plan, slot, context);
-                    debug_assert!(finished.is_ok(), "Plan call seal stranded");
-                }
+                // A refused call seal is the engine's identity budget: it seals Unknown.
+                let seal_refused = current.is_some_and(|(slot, context)| {
+                    cx.finish_plan_call(plan, slot, context).is_err()
+                });
                 if cx.done_plan(plan, ids).is_err() {
                     let failed =
                         cx.fail_plan(plan, VenueError::new("Bitget job ended without its call"));
                     debug_assert!(failed.is_ok(), "Plan terminal stranded");
+                    if seal_refused && failed.is_ok() {
+                        Self::report_unknown(cx, &job, None);
+                    }
                 }
             }
         }
         self.next_job(cx);
+    }
+
+    /// One `order.outcome_unknown` for the job unless the engine's seal hook owns
+    /// it. Scrubbing drops an unreportable ID; it never drops the event.
+    fn report_unknown(
+        cx: &mut Cx<'_, Pending>,
+        job: &Job,
+        elements: Option<&safe_cex_engine::write_plan::ElementOutcomes>,
+    ) {
+        // A confirming read that cannot prove its plan gone reports the answered cancel.
+        let source = match job.live.as_ref() {
+            Some(call) if !call.read() => Some((job.telemetry_request, None)),
+            Some(Planned {
+                effect: Effect::ConfirmPlanGone { .. },
+                ..
+            }) => job
+                .plan_cancel_ack
+                .map(|(sent, answered)| (Some(sent), Some(answered))),
+            _ => None,
+        };
+        if !job.engine_unknown_event
+            && let Some((sent, answered)) = source
+        {
+            cx.event(
+                Level::Warn,
+                "order.outcome_unknown",
+                UNKNOWN_TEXT,
+                crate::telemetry::unknown_outcome_fields(
+                    job.id, sent, answered, &job.ids, elements,
+                ),
+            );
+        }
     }
 
     /// The active job ended: wake the oldest queued Preflight (FIFO).
@@ -3201,6 +3251,7 @@ impl BitgetFutures {
             let (order, plan_type, unproven) = (order.clone(), *plan_type, unproven.clone());
             if listed == Some(false) {
                 self.plan_cancel_proven_gone(cx, &order, plan_type);
+                job.plan_cancel_ack = None;
                 return self.drive(cx, job, At::Data(&request.slot, &request.context));
             }
             return self.plan_cancel_unproven(cx, job, current, &order, unproven);
@@ -3651,6 +3702,7 @@ impl BitgetFutures {
         }
         let confirming = confirm_plan.is_some();
         if let Some((plan_type, order)) = confirm_plan {
+            job.plan_cancel_ack = job.telemetry_request.map(|sent| (sent, status));
             // The request was answered; whether the plan is gone is the read's to prove.
             let unproven_text = error.take().unwrap_or_default();
             unproven = false;
@@ -4449,6 +4501,23 @@ impl BitgetFutures {
                 s.sell_leverage = Some(leverage);
             }
         });
+    }
+
+    pub(crate) fn trade_http_failed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        error: VenueError,
+    ) {
+        // Every managed write failure here passes through engine HttpFailed,
+        // including the collector's integrity refusal for malformed bodies.
+        if !request.call.read()
+            && let Some(job) = self.trading.active.as_mut()
+            && job.id == request.command
+        {
+            job.engine_unknown_event = true;
+        }
+        self.trade_call_failed(cx, request, error, true);
     }
 
     /// A call that failed before or after release. A released read may retry

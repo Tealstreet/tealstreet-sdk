@@ -24,7 +24,8 @@ use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::text::JoinWith;
 use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, LegRole, WritePlan};
 use safe_cex_engine::{
-    Command, CommandId, Cx, ErrorKind, Method, Outcome, Response, TimerId, VenueError, num,
+    Command, CommandId, Cx, ErrorKind, Method, Outcome, RequestId, Response, TimerId, VenueError,
+    num,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -87,6 +88,13 @@ pub struct Request {
     context: Context,
     call: Call,
     resend: Resend,
+    pub(super) telemetry_request: Option<RequestId>,
+}
+
+#[derive(Clone, Copy)]
+struct NativeUnknown {
+    request_id: RequestId,
+    status: u16,
 }
 
 /// What a signature-rejected write needs to be re-signed and sent once more.
@@ -215,6 +223,10 @@ struct Job {
     /// Putting it back is under way; the replacement's refusal.
     restoring: Option<String>,
     report: Option<PlacementReport>,
+    native_unknown: Option<NativeUnknown>,
+    /// A PM algo cancel's acknowledgement while its readback is pending.
+    pm_cancel_ack: Option<NativeUnknown>,
+    engine_unknown: bool,
     /// A PM algo cancel is still settling: the next step waits for this timer.
     waiting: Option<TimerId>,
 }
@@ -306,6 +318,28 @@ impl Job {
             .as_deref()
             .filter(|_| self.ids.is_empty())
             .map(|symbol| safe_cex_engine::error::order_gone_text(symbol, unknown))
+    }
+
+    /// Raise the root to Unknown. Neither the PM cancel ack nor its readback
+    /// failed natively, so the ack becomes the native telemetry source.
+    fn inherit_pm_cancel_uncertainty(&mut self, cx: &mut Cx<'_, Pending>) {
+        if let Some(root) = &self.context
+            && cx.inherit_http_uncertainty(root).is_ok()
+            && let Some(ack) = self.pm_cancel_ack.take()
+        {
+            self.native_unknown.get_or_insert(ack);
+        }
+    }
+
+    /// The native companion for an Unknown seal the engine holds no source for.
+    fn native_unknown_event(&self, command: CommandId) -> Option<safe_cex_engine::LogEvent> {
+        let source = self.native_unknown.filter(|_| !self.engine_unknown)?;
+        Some(crate::unknown_outcome::native(
+            command,
+            source.request_id,
+            Some(source.status),
+            &self.ids,
+        ))
     }
 }
 
@@ -1073,26 +1107,32 @@ impl BinanceFutures {
         }
         let Some(step) = step.filter(|step| !step.is_empty()) else {
             let job = self.trading.jobs.remove(&command).expect("present");
+            let unknown_event = job.native_unknown_event(command);
             let context = job.context.expect("managed job has an authority");
             let error = job.planning_error.or_else(|| {
                 job.report
                     .as_ref()
                     .and_then(|report| report.failure.clone())
             });
-            match error {
+            let completed = match error {
                 Some(error) => {
                     let error = job.report.as_ref().map_or_else(
                         || error.clone(),
                         |report| report.journal.attach(error.clone()),
                     );
-                    let _ = cx.fail_context(&context, error);
+                    cx.fail_context(&context, error)
                 }
-                None => {
-                    let _ = cx.done_context(
-                        &context,
-                        serde_json::to_string(&job.ids).unwrap_or_default(),
-                    );
-                }
+                None => cx.done_context(
+                    &context,
+                    serde_json::to_string(&job.ids).unwrap_or_default(),
+                ),
+            };
+            // Wait for all siblings: engine-owned uncertainty seals through the
+            // hook, while native-only uncertainty publishes its companion here.
+            if completed.is_ok()
+                && let Some(event) = unknown_event
+            {
+                cx.event(event.level, event.code, event.message, event.fields);
             }
             return;
         };
@@ -1112,9 +1152,8 @@ impl BinanceFutures {
             }
             let verifying_pm_cancel = matches!(planned.call, Call::VerifyPmAlgo { .. });
             if verifying_pm_cancel && root.deadline() <= cx.now + 20_000.0 {
-                let _ = cx.inherit_http_uncertainty(&root);
-                let error = self.take_trade_failure(command, VenueError::new("Binance PM algo cancellation could not be confirmed within the command bound; check Open Orders before re-placing"), None);
-                let _ = cx.fail_context(&root, error);
+                self.inherit_pm_cancel_uncertainty(cx, command);
+                self.fail_job(cx, command, &root, VenueError::new("Binance PM algo cancellation could not be confirmed within the command bound; check Open Orders before re-placing"), None);
                 return;
             }
             let (selection, credentials) = self
@@ -1149,14 +1188,15 @@ impl BinanceFutures {
             });
             let Ok(context) = context else {
                 if verifying_pm_cancel {
-                    let _ = cx.inherit_http_uncertainty(&root);
+                    self.inherit_pm_cancel_uncertainty(cx, command);
                 }
-                let error = self.take_trade_failure(
+                self.fail_job(
+                    cx,
                     command,
+                    &root,
                     VenueError::new("Binance HTTP lifecycle refused the next leg"),
                     None,
                 );
-                let _ = cx.fail_context(&root, error);
                 return;
             };
             cx.command_progress(command, planned.receipts);
@@ -1175,16 +1215,45 @@ impl BinanceFutures {
             let elements = resend.elements.clone();
             if !self.send_trade(cx, command, context, planned.call, resend, credentials) {
                 if verifying_pm_cancel {
-                    let _ = cx.inherit_http_uncertainty(&root);
+                    self.inherit_pm_cancel_uncertainty(cx, command);
                 }
-                let error = self.take_trade_failure(
+                self.fail_job(
+                    cx,
                     command,
+                    &root,
                     not_sent("Binance HTTP lifecycle refused the next leg"),
                     Some(elements),
                 );
-                let _ = cx.fail_context(&root, error);
                 return;
             }
+        }
+    }
+
+    fn inherit_pm_cancel_uncertainty(&mut self, cx: &mut Cx<'_, Pending>, command: CommandId) {
+        if let Some(job) = self.trading.jobs.get_mut(&command) {
+            job.inherit_pm_cancel_uncertainty(cx);
+        }
+    }
+
+    /// End a job early: seal its root and publish any native Unknown companion.
+    fn fail_job(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        root: &Context,
+        error: VenueError,
+        unsent: Option<Range<usize>>,
+    ) {
+        let event = self
+            .trading
+            .jobs
+            .get(&command)
+            .and_then(|job| job.native_unknown_event(command));
+        let error = self.take_trade_failure(command, error, unsent);
+        if cx.fail_context(root, error).is_ok()
+            && let Some(event) = event
+        {
+            cx.event(event.level, event.code, event.message, event.fields);
         }
     }
 
@@ -1236,6 +1305,7 @@ impl BinanceFutures {
                 context,
                 call,
                 resend,
+                telemetry_request: None,
             }),
         )
         .is_ok()
@@ -1389,11 +1459,13 @@ impl BinanceFutures {
             context,
             call,
             resend,
+            telemetry_request,
         } = request;
         let native_response = response.is_ok();
         let batch_http_success = response
             .as_ref()
             .is_ok_and(|response| (200..300).contains(&response.status));
+        let telemetry_status = response.as_ref().ok().map(|response| response.status);
         let resend_call = call.clone();
         let reporting_call = call.clone();
         let stopped = self.trading.jobs.get(&command).is_some_and(|job| job.stop);
@@ -1861,6 +1933,16 @@ impl BinanceFutures {
                 },
             };
             let metadata = RejectionReports::new(reports).unwrap_or_default();
+            let unknown = matches!(&fact, WriteFact::Failed { fact, .. }
+                if fact.error().outcome == Some(Outcome::Unknown));
+            let pm_cancel_acked = matches!(fact, WriteFact::Accepted { .. })
+                && matches!(
+                    reporting_call,
+                    Call::Cancel {
+                        proof: Some(CancelProof::Strategy(_)),
+                        ..
+                    }
+                );
             let recorded = cx.http_write_fact(&context, fact.clone(), Some(metadata));
             let recorded = if matches!(
                 recorded,
@@ -1888,10 +1970,45 @@ impl BinanceFutures {
                 }
                 Ok(_) => {}
             }
+            if unknown
+                && let (Some(request), Some(status)) = (telemetry_request, telemetry_status)
+                && let Some(job) = self.trading.jobs.get_mut(&command).filter(|job| {
+                    job.context
+                        .as_ref()
+                        .is_some_and(|root| root.owner() == context.owner())
+                })
+            {
+                job.native_unknown.get_or_insert(NativeUnknown {
+                    request_id: request,
+                    status,
+                });
+            }
+            if pm_cancel_acked
+                && let (Some(request), Some(status)) = (telemetry_request, telemetry_status)
+                && let Some(job) = self.trading.jobs.get_mut(&command).filter(|job| {
+                    job.context
+                        .as_ref()
+                        .is_some_and(|root| root.owner() == context.owner())
+                })
+            {
+                job.pm_cancel_ack = Some(NativeUnknown {
+                    request_id: request,
+                    status,
+                });
+            }
         }
         let Some(job) = self.trading.jobs.get_mut(&command) else {
             return;
         };
+        if !native_response
+            && telemetry_request.is_some()
+            && job
+                .context
+                .as_ref()
+                .is_some_and(|root| root.owner() == context.owner())
+        {
+            job.engine_unknown = true;
+        }
         if !ids.is_empty()
             && let Some(refusal) = job.restoring.take()
         {
@@ -2029,6 +2146,7 @@ impl BinanceFutures {
                     query: Query::new(),
                     elements: 0..0,
                 },
+                telemetry_request: None,
             })
         };
         let sent = context.and_then(|context| {
@@ -2329,10 +2447,10 @@ impl BinanceFutures {
         let Some(job) = self.trading.jobs.get_mut(&request.command) else {
             return;
         };
-        if !valid {
-            if let Some(root) = &job.context {
-                let _ = cx.inherit_http_uncertainty(root);
-            }
+        if valid {
+            job.pm_cancel_ack = None;
+        } else {
+            job.inherit_pm_cancel_uncertainty(cx);
             job.stop = true;
             job.planning_error = Some(VenueError {
                 outcome: Some(Outcome::Unknown),
@@ -2546,12 +2664,13 @@ impl BinanceFutures {
                 .get(&command)
                 .and_then(|job| job.context.clone())
         {
-            let error = self.take_trade_failure(
+            self.fail_job(
+                cx,
                 command,
+                &root,
                 not_sent("Binance HTTP lifecycle refused the signature resend"),
                 Some(elements),
             );
-            let _ = cx.fail_context(&root, error);
         }
     }
 
