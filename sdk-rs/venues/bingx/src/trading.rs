@@ -259,6 +259,9 @@ pub struct Trading {
     price_bands: HashMap<String, (PriceBand, f64)>,
     /// Bracket entries this client placed, by native id (TEAL-179).
     links: cascade::Links,
+    /// Stop moves admitted, by market: a cascade's open-orders read checks
+    /// none overlapped it.
+    moves: HashMap<String, u64>,
 }
 
 #[derive(Deserialize)]
@@ -707,6 +710,14 @@ impl Trading {
         };
         if let Some((plan, next)) = admitted {
             on_entry(cx);
+            if job.replaces_cancelled.is_some()
+                && let Some(guard) = &job.guard
+            {
+                *self
+                    .moves
+                    .entry(cascade::move_key(&guard.order.symbol))
+                    .or_default() += 1;
+            }
             self.retain_open_orders(cx.store);
             self.jobs.insert(
                 id,
@@ -1397,6 +1408,8 @@ impl Trading {
             }
             on_effects(cx, &request);
         }
+        let facts =
+            cascade::LegFacts::gather(request.command, &self.jobs, &self.links, &self.moves);
         let Some(run) = self
             .jobs
             .get_mut(&request.command)
@@ -1438,7 +1451,7 @@ impl Trading {
                 cascade::Missed::Revealed(note) => run.job.missed.push(note),
                 // Its symbol's one open-orders read follows every cancel.
                 cascade::Missed::Unidentified => match run.job.cascade.as_mut() {
-                    Some(cascade) => run.job.steps.extend(cascade.probe(&ids[0])),
+                    Some(cascade) => run.job.steps.extend(cascade.probe(&ids[0], &facts)),
                     None => run.job.missed.push(cascade::unreported(&ids[0])),
                 },
             }
@@ -1453,10 +1466,11 @@ impl Trading {
         {
             match *link {
                 cascade::Link::Entry(index) => {
-                    let follow = cascade.after_entry_cancel(index, response.body, &result);
+                    let follow = cascade.after_entry_cancel(index, response.body, &result, &facts);
                     for (offset, step) in follow.into_iter().enumerate() {
                         run.job.steps.insert(offset, step);
                     }
+                    run.job.steps.extend(cascade.deferred());
                 }
                 cascade::Link::Leg(index, kind) => {
                     cascade.after_leg_cancel(index, kind, &result);
@@ -1470,6 +1484,11 @@ impl Trading {
         if let (Call::Place, Ok([id])) = (&request.call, result.as_deref()) {
             self.links
                 .remember(id, request.params.text_value("clientOrderId"));
+            if run.job.replaces_cancelled.is_some()
+                && let Some(guard) = &run.job.guard
+            {
+                self.links.rekey(&guard.order.id, id);
+            }
         }
         match result {
             Ok(ids) => run.native_ids.extend(ids),
@@ -1533,6 +1552,8 @@ impl Trading {
         link: cascade::Link,
         response: Response<'_>,
     ) {
+        let facts =
+            cascade::LegFacts::gather(request.command, &self.jobs, &self.links, &self.moves);
         let Some(run) = self
             .jobs
             .get_mut(&request.command)
@@ -1542,10 +1563,11 @@ impl Trading {
             return;
         };
         if let Some(cascade) = run.job.cascade.as_mut() {
-            let follow = cascade.after_read(link, response.status, response.body);
+            let follow = cascade.after_read(link, response.status, response.body, &facts);
             for (offset, step) in follow.into_iter().enumerate() {
                 run.job.steps.insert(offset, step);
             }
+            run.job.steps.extend(cascade.deferred());
         }
         if Self::settle_call(cx, run, &request).is_err() {
             let cause = VenueError::new("BingX follow-up settlement refused");
