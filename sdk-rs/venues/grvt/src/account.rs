@@ -121,6 +121,10 @@ pub(crate) struct Account {
     /// mapping or a new lifecycle removes it.
     unmapped: HashMap<String, String>,
     unmapped_bound: usize,
+    /// Client and native IDs of the rows the census in flight has listed so far.
+    /// GRVT holds those orders before the census commits them to the store, so
+    /// no prune meanwhile may forget them. Cleared as each census ends.
+    censused: HashSet<String>,
     /// The running cascade's own evidence, which no prune or gate touches.
     pub(crate) watch: Option<crate::trading::cascade::Watch>,
     /// Why execution reports may be missing that no order census has read since;
@@ -257,7 +261,7 @@ impl Account {
             }
         }
         if self.entry_fills.len() > self.entry_fills_bound.max(PRUNE_FLOOR) {
-            let held = holder(&self.native_ids, &self.unmapped, store);
+            let held = holder(&self.native_ids, &self.unmapped, &self.censused, store);
             self.entry_fills.retain(
                 |crate::trading::cascade::Evidence { client, native, .. }| {
                     crate::trading::cascade::names_held(client, &held)
@@ -274,7 +278,7 @@ impl Account {
     fn doubt_dropped(&mut self, store: &Store, dropped: crate::trading::cascade::Evidence) {
         let kept = &self.entry_fills;
         let unnamed = |id: &str| !kept.iter().any(|k| k.client == id || k.native == id);
-        let held = holder(&self.native_ids, &self.unmapped, store);
+        let held = holder(&self.native_ids, &self.unmapped, &self.censused, store);
         if unnamed(&dropped.client) && crate::trading::cascade::names_held(&dropped.client, &held) {
             self.doubted.insert(dropped.client);
         }
@@ -298,7 +302,7 @@ impl Account {
     /// Drops doubt over IDs nothing holds any more (`holder`): no cascade can act
     /// on that lifecycle.
     fn prune_doubted(&mut self, store: &Store) {
-        let held = holder(&self.native_ids, &self.unmapped, store);
+        let held = holder(&self.native_ids, &self.unmapped, &self.censused, store);
         self.doubted
             .retain(|id| crate::trading::cascade::names_held(id, &held));
         self.doubted_bound = 2 * self.doubted.len();
@@ -342,7 +346,7 @@ impl Account {
             return;
         }
         let none = HashMap::new();
-        let held = holder(&self.native_ids, &none, store);
+        let held = holder(&self.native_ids, &none, &self.censused, store);
         self.unmapped
             .retain(|client, _| crate::trading::cascade::names_held(client, &held));
         drop(held);
@@ -1102,19 +1106,21 @@ fn report(row: &str, kind: Row) -> Option<Report<'_>> {
     }
 }
 /// Whether an entry-cancel cascade may still act on an ID: a stored order's, a
-/// lost copy's, either side of an identity the native map keeps, or an unmapped
-/// entry's native ID while its client ID is held. The store tracks open orders,
-/// and lost copies (64) and identities (1,000) are capped; `names_held` adds an
-/// entry's legs.
+/// lost copy's, a row's the census in flight listed, either side of an identity
+/// the native map keeps, or an unmapped entry's native ID while its client ID is
+/// held. The store and census track open orders, and lost copies (64) and
+/// identities (1,000) are capped; `names_held` adds an entry's legs.
 fn holder<'a>(
     native_ids: &'a HashMap<String, String>,
     unmapped: &'a HashMap<String, String>,
+    censused: &'a HashSet<String>,
     store: &'a Store,
 ) -> impl Fn(&str) -> bool + 'a {
     let stored: HashSet<&str> = store.orders().iter().map(|o| o.id.as_str()).collect();
     let natives: HashSet<&str> = native_ids.values().map(String::as_str).collect();
     let mapped = move |id: &str| {
         stored.contains(id)
+            || censused.contains(id)
             || native_ids.contains_key(id)
             || natives.contains(id)
             || store.lost_order(id).is_some()
@@ -1693,6 +1699,8 @@ impl Grvt {
             },
             Request::Orders { rows, orders, .. } => match decode_order(item, cx.store, cx.now) {
                 Ok(o) => {
+                    self.account.censused.insert(o.order.id.clone());
+                    self.account.censused.extend(o.native_id.clone());
                     if o.order.filled > 0. {
                         let sighting = self.sight(item, Row::Order, || true, None, true);
                         self.account.sighted(cx.store, sighting);
@@ -2167,6 +2175,7 @@ impl Grvt {
                         self.account.orders_timer = Some(cx.set_timer(1_000.));
                     }
                 }
+                self.account.censused.clear();
             }
             Request::Leverage {
                 revision,
@@ -2420,6 +2429,7 @@ impl Grvt {
             Request::Orders { .. } => {
                 self.account.orders_pending = false;
                 self.account.census_covers = None;
+                self.account.censused.clear();
                 if std::mem::take(&mut self.account.orders_again) {
                     self.refresh_orders(cx);
                 }

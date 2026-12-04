@@ -163,9 +163,11 @@ leaving the position unprotected.
 
 Between commands, reports are retained apart from the 1,000-fill dedup queue,
 one record per client and native ID pair. An ID stays held while a cascade may
-still act on it: a stored order or its lost copy (at most 64), either side of
-an identity the native-ID map keeps (at most 1,000), or an entry whose stored
-or lost leg is held. A report is pruned once neither of its IDs is held, past
+still act on it: a stored order or its lost copy (at most 64), a row the
+census in flight has listed (GRVT holds it before the census commits it, so a
+census large enough to forget its own early rows' mappings never prunes them),
+either side of an identity the native-ID map keeps (at most 1,000), or an
+entry whose stored or lost leg is held. A report is pruned once neither of its IDs is held, past
 1,024 records and twice their size after the last prune; held records are
 never dropped for being many. An ID's own report and one blank on the other
 side agree, so a third naming the same ID has a different counterpart and

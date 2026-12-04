@@ -2601,3 +2601,40 @@ fn a_native_only_fill_after_its_entrys_mapping_is_evicted_keeps_its_legs() {
         }
     }
 }
+
+/// Codex #3989 round 11 (first-census probe): the census that first learns the
+/// entry and both legs also lists 2,100 other unfilled linked entries, so it
+/// forgets the entry's native-ID mapping before committing any row. Its fill
+/// then arrives under client ID `0`, followed by unattributed fills. The rows
+/// that census listed stay held while it commits, so that fill keeps both legs
+/// against a stale zero-fill read-back. Controls: the entry learned by an
+/// earlier census, no flood, or the fill under the entry's client ID.
+#[test]
+fn a_first_census_never_forgets_the_entry_it_learns() {
+    for (case, learned_earlier, co, flood) in [
+        ("learned earlier", true, "0", true),
+        ("no flood", false, "0", false),
+        ("fill under client ID", false, ENTRY, true),
+        ("first census", false, "0", true),
+    ] {
+        let (mut e, socket) = authenticated_on(&busy_catalog());
+        if learned_earlier {
+            census(&mut e, &entry_and_legs());
+        }
+        let mut rows = entry_and_legs().to_vec();
+        rows.extend(
+            linked_entries(2_100)
+                .iter()
+                .map(|(co, oi, instrument)| linked_row(co, oi, instrument, "OPEN", "0")),
+        );
+        census(&mut e, &rows);
+        assert_eq!(e.store().order(ENTRY).map(|o| o.filled), Some(0.), "{case}");
+        entry_fill(&mut e, socket, co);
+        if flood {
+            unrelated_fills(&mut e, socket, "0");
+        }
+        let actions = cancel(&mut e, &[ENTRY]);
+        let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+        assert_legs_kept(&mut e, &http(&actions, "v1/order"), case);
+    }
+}
