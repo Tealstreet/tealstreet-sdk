@@ -550,15 +550,8 @@ struct Failure {
     error_code: Number,
 }
 impl Failure {
-    /// Bitget's per-order "does not exist": the order already ended, by any means.
     fn absent(&self) -> bool {
-        self.error_code
-            .0
-            .is_some_and(|code| [24056.0, 25204.0, 40768.0].contains(&code))
-            || matches!(
-                self.error_msg.as_str(),
-                "notExistend" | "not existed" | "Order does not exist"
-            )
+        absent(self.error_code.0, &self.error_msg)
     }
 
     /// The order this row names by native or client id; an unnamed row names none.
@@ -575,6 +568,11 @@ impl Failure {
                 || client.is_some_and(|id| o.client_order_id.as_deref() == Some(id))
         })
     }
+}
+/// Bitget's "does not exist" for an order: it already ended, by any means.
+fn absent(code: Option<f64>, msg: &str) -> bool {
+    code.is_some_and(|code| [24056.0, 25204.0, 40768.0].contains(&code))
+        || matches!(msg, "notExistend" | "not existed" | "Order does not exist")
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -1479,14 +1477,19 @@ impl BitgetFutures {
                         })
                 });
             }
-            if !(is_algo(order.kind) && (order.parent_id.is_none() || self.account.uta)) {
+            if !is_algo(order.kind) || is_preset_child(order) {
                 return true;
             }
-            // UTA routes by the entry itself; Classic needs a plan type it can name.
-            self.account
-                .plans
-                .get(&order.id)
-                .is_some_and(|plan| self.account.uta || plan_type(plan).is_some())
+            let plan = self.account.plans.get(&order.id).map(String::as_str);
+            match (self.account.uta, order.parent_id.is_some()) {
+                // A strategy's TP/SL leg reaches the strategy endpoint only under `uta_tpsl`.
+                (true, true) => plan == Some("uta_tpsl"),
+                (true, false) => plan.is_some(),
+                // A `normal_plan` trigger's leg would go to the regular batch, where
+                // "does not exist" proves nothing; no cancel-plan type names it.
+                (false, true) => false,
+                (false, false) => plan.is_some_and(|plan| plan_type(plan).is_some()),
+            }
         })
     }
 
@@ -3490,11 +3493,21 @@ impl BitgetFutures {
                 .as_ref()
                 .is_ok_and(|reply| reply.code.0 == Some(25204.0))
             && request.call.is_cancel();
+        // A sweep's unnamed kept copies, on their proven route: any "does not exist" ends them.
+        let unnamed_kept = match &request.call.effect {
+            Effect::Cancel { orders, .. } => {
+                !orders.is_empty()
+                    && orders
+                        .iter()
+                        .all(|o| job.settled_if_absent.contains(&native_id(o)))
+            }
+            _ => false,
+        };
         let gone = !is_replacing
             && matches!(request.call.effect, Effect::Cancel { .. })
-            && parsed
-                .as_ref()
-                .is_ok_and(|reply| reply.code.0 == Some(25204.0));
+            && parsed.as_ref().is_ok_and(|reply| {
+                reply.code.0 == Some(25204.0) || unnamed_kept && absent(reply.code.0, &reply.msg)
+            });
         if gone {
             error = None;
             if let Effect::Cancel { orders, .. } = &request.call.effect {

@@ -1025,3 +1025,131 @@ fn a_listed_rows_does_not_exist_still_fails_the_symbol_cancel() {
         Some(OrderStatus::Open)
     );
 }
+
+const TRIGGER_LEGS: [&str; 2] = ["trig__stop_loss", "trig__take_profit"];
+
+/// A Classic `normal_plan` trigger with both TP and SL is kept as two legs naming the
+/// plan id. No cancel-plan type proves their route, and the regular batch's "does not
+/// exist" for a plan id proves nothing: the legs stay unsent and kept, named or swept.
+#[test]
+fn a_dropped_normal_plan_triggers_legs_stay_unsent_and_kept() {
+    let mut h = Harness::classic();
+    h.private_message(r#"{"arg":{"channel":"orders-algo"},"data":[{"orderId":"trig","symbol":"BTCUSDT","size":"1","price":"100","triggerPrice":"105","side":"buy","orderType":"limit","planType":"normal_plan","presetStopSurplusPrice":"120","presetStopLossPrice":"80","status":"live"}]}"#);
+    let listed = h.engine.store().order("1").unwrap().clone();
+    h.engine.store_mut().set_orders(vec![listed]);
+    for leg in TRIGGER_LEGS {
+        let kept = h.engine.store().lost_order(leg).expect(leg);
+        assert_eq!(kept.parent_id.as_deref(), Some("trig"), "{leg}");
+    }
+    h.requests.clear();
+    h.command(Command::CancelSymbolOrders {
+        command: 91,
+        symbol: "BTCUSDT".into(),
+    });
+    let request = h.take("/batch-cancel-orders");
+    let body = request.body.as_deref().unwrap();
+    assert!(
+        body.contains(r#""orderIdList":[{"orderId":"1"}]"#),
+        "{body}"
+    );
+    assert!(!h.requests.iter().any(|r| r.url.contains("cancel")));
+    h.reply(
+        request.id,
+        200,
+        r#"{"code":"00000","data":{"successList":[{"orderId":"1"}],"failureList":[]}}"#,
+    );
+    assert!(
+        h.done.iter().any(|(id, r)| *id == 91 && r.is_ok()),
+        "{:?}",
+        h.done
+    );
+    for leg in TRIGGER_LEGS {
+        assert!(h.engine.store().lost_order(leg).is_some(), "{leg}");
+    }
+    cancel(&mut h, 92, "trig__stop_loss");
+    assert!(!h.requests.iter().any(|r| r.url.contains("cancel")));
+    assert_eq!(failure(&h).outcome, Some(Outcome::NotSent));
+    assert!(h.engine.store().lost_order("trig__stop_loss").is_some());
+}
+
+/// UTA: a kept TP/SL leg reaches the strategy endpoint under `uta_tpsl`; one whose plan
+/// entry names another type would go to the regular cancel, whose 25204 proves nothing.
+#[test]
+fn uta_dropped_trigger_legs_need_the_strategy_route() {
+    let mut h = uta();
+    h.private_message(r#"{"arg":{"topic":"strategy-order"},"data":[{"category":"usdt-futures","orderId":"strat","symbol":"BTCUSDT","qty":"1","side":"sell","posSide":"long","stopLoss":"80","takeProfit":"120","slTriggerBy":"market","tpTriggerBy":"market","slOrderType":"market","tpOrderType":"market","status":"pending"}]}"#);
+    h.private_message(r#"{"arg":{"topic":"order"},"data":[{"category":"usdt-futures","orderId":"trig","symbol":"BTCUSDT","qty":"1","price":"100","triggerPrice":"105","side":"buy","orderType":"limit","planType":"normal_plan","stopLoss":"80","takeProfit":"120","status":"live"}]}"#);
+    h.engine.store_mut().set_orders(vec![]);
+    for leg in ["strat__stop_loss", "strat__take_profit"]
+        .into_iter()
+        .chain(TRIGGER_LEGS)
+    {
+        assert!(h.engine.store().lost_order(leg).is_some(), "{leg}");
+    }
+    h.requests.clear();
+    h.command(Command::CancelSymbolOrders {
+        command: 93,
+        symbol: "BTCUSDT".into(),
+    });
+    let strategy = h.take("/api/v3/trade/cancel-strategy-order");
+    assert!(strategy.body.unwrap().contains(r#""orderId":"strat""#));
+    assert!(
+        !h.requests
+            .iter()
+            .any(|r| r.url.contains("/api/v3/trade/cancel-order")),
+        "{:?}",
+        h.requests
+    );
+    h.reply(strategy.id, 200, r#"{"code":"00000","data":null}"#);
+    let symbol = h.take("/api/v3/trade/cancel-symbol-order");
+    h.reply(symbol.id, 200, r#"{"code":"00000","data":{"list":[]}}"#);
+    assert!(
+        h.done.iter().any(|(id, r)| *id == 93 && r.is_ok()),
+        "{:?}",
+        h.done
+    );
+    for leg in TRIGGER_LEGS {
+        assert!(h.engine.store().lost_order(leg).is_some(), "{leg}");
+    }
+}
+
+/// UTA sweeps an unnamed kept regular copy by its own cancel; any top-level "does not
+/// exist" ends it, as the symbol cancel alone would have passed. Named, it still fails.
+#[test]
+fn uta_a_stale_dropped_row_ends_quietly_in_a_symbol_cancel() {
+    const ABSENT: &str = r#"{"code":"40768","msg":"Order does not exist"}"#;
+    for named in [false, true] {
+        let mut h = uta();
+        h.private_message(r#"{"arg":{"topic":"order"},"data":[{"category":"usdt-futures","orderId":"2","symbol":"BTCUSDT","qty":"1","price":"90","side":"buy","orderType":"limit","status":"live"}]}"#);
+        h.engine.store_mut().set_orders(vec![]);
+        h.requests.clear();
+        if named {
+            cancel(&mut h, 95, "2");
+        } else {
+            h.command(Command::CancelSymbolOrders {
+                command: 95,
+                symbol: "BTCUSDT".into(),
+            });
+        }
+        let request = h.take("/api/v3/trade/cancel-order");
+        assert!(request.body.unwrap().contains(r#""orderId":"2""#));
+        h.reply(request.id, 200, ABSENT);
+        if named {
+            assert!(
+                h.done.iter().any(|(id, r)| *id == 95 && r.is_err()),
+                "{:?}",
+                h.done
+            );
+            assert!(h.engine.store().lost_order("2").is_some());
+            continue;
+        }
+        let symbol = h.take("/api/v3/trade/cancel-symbol-order");
+        h.reply(symbol.id, 200, r#"{"code":"00000","data":{"list":[]}}"#);
+        assert!(
+            h.done.iter().any(|(id, r)| *id == 95 && r.is_ok()),
+            "{:?}",
+            h.done
+        );
+        assert!(h.engine.store().lost_order("2").is_none());
+    }
+}
