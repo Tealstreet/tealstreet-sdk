@@ -3224,3 +3224,13 @@ pass. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
 | --- | ---: | ---: | ---: |
 | backpack | 2332103 | 2329600 | 2342912 |
 | combined | 18682407 | 18678784 | 18693120 |
+
+## 2026-12-04 — #4068 raises caps at def532b3
+
+After merging master `73a091de` (#4071 raised every family), TEAL-294's positions-completeness growth stacks on top. At #4068 head `def532b3`, Rust SDK run 47255747925 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18749518 (job 144783070008) | 18703360 | 18760704 |
+| bitget | 3075084 (job 144783070518) | 3068928 | 3086336 |
