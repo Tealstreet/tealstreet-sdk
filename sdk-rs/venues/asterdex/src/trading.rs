@@ -301,8 +301,8 @@ enum Call {
     Place {
         symbol: String,
         position_side: Option<PositionSide>,
-        /// A bracket entry's linked client ID, remembered at its ACK (TEAL-181).
-        entry_link: Option<String>,
+        /// A bracket entry's or leg's linked client ID, remembered at its ACK (TEAL-181).
+        link: Option<String>,
     },
     Cancel {
         id: String,
@@ -432,7 +432,7 @@ pub struct TradingState {
     acknowledged: HashMap<String, String>,
     pub(crate) protections: HashMap<String, NativeProtection>,
     /// Acknowledged placements by native ID, until the store sees them: a bracket
-    /// entry's linked client ID, or empty for an unlinked placement (TEAL-181).
+    /// entry's or leg's linked client ID, or empty for an unlinked placement (TEAL-181).
     placed: HashMap<String, String>,
 }
 
@@ -1303,7 +1303,7 @@ impl AsterDex {
                 Call::Place {
                     symbol,
                     position_side,
-                    entry_link,
+                    link,
                 },
                 Ok(body),
             ) => {
@@ -1323,7 +1323,7 @@ impl AsterDex {
                         self.trading.acknowledged.insert(id.clone(), symbol);
                         self.trading
                             .placed
-                            .insert(id.clone(), entry_link.unwrap_or_default());
+                            .insert(id.clone(), link.unwrap_or_default());
                     }
                     let acknowledged = &self.trading.acknowledged;
                     self.trading
@@ -2126,6 +2126,9 @@ impl AsterDex {
                 .filter(|client| cascade::is_leg_link(Some(client)))
             {
                 query = query.str("newClientOrderId", client);
+                if let Call::Place { link, .. } = &mut step.call {
+                    *link = Some(client.to_owned());
+                }
             }
             step.query = query;
         }
@@ -2137,7 +2140,7 @@ impl AsterDex {
             call: Call::Place {
                 symbol: order.symbol.clone(),
                 position_side,
-                entry_link: None,
+                link: None,
             },
             role: None,
         });
@@ -2348,21 +2351,20 @@ impl AsterDex {
                         // A split entry is out of scope: none of its rows is linked.
                         let single = queries.len() == 1;
                         for mut query in queries {
-                            let mut entry_link = None;
+                            let mut link = None;
                             match (row, &linked) {
                                 // Only an entry that formats into one query draws a stem.
                                 (0, _) if single && linkable => {
                                     let stem = cascade::bracket_stem(cx)?;
                                     let client = cascade::entry_id(&stem, &legs);
                                     query = query.str("newClientOrderId", &client);
-                                    entry_link = Some(client);
+                                    link = Some(client);
                                     linked = Some(stem);
                                 }
                                 (1.., Some(stem)) => {
-                                    query = query.str(
-                                        "newClientOrderId",
-                                        &cascade::leg_id(stem, child.kind),
-                                    );
+                                    let client = cascade::leg_id(stem, child.kind);
+                                    query = query.str("newClientOrderId", &client);
+                                    link = Some(client);
                                 }
                                 _ => {}
                             }
@@ -2373,7 +2375,7 @@ impl AsterDex {
                                 call: Call::Place {
                                     symbol: child.symbol.clone(),
                                     position_side,
-                                    entry_link,
+                                    link,
                                 },
                                 role,
                             });

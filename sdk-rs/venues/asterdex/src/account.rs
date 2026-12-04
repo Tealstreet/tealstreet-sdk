@@ -700,6 +700,10 @@ impl AsterDex {
         );
     }
     pub(crate) fn mark_order_canceled(&mut self, cx: &mut Cx<'_, Pending>, id: &str) {
+        // Aster already reported it ended: nothing provisional for a revive to undo.
+        if self.account.terminal.contains_key(id) && !self.account.canceled_ids.contains_key(id) {
+            return;
+        }
         self.account.order_revision += 1;
         self.account.canceled_ids.insert(id.into(), cx.now);
         if cx
@@ -1710,6 +1714,8 @@ impl AsterDex {
             cx.store.upsert_order(order.clone());
         }
         if status != OrderStatus::Open {
+            // Aster's own terminal frame supersedes this client's provisional cancel.
+            self.account.canceled_ids.remove(&id);
             self.account.terminal.insert(id.clone(), (cx.now, order));
         }
         if let Some(t) = self.account.orders_timer.take() {

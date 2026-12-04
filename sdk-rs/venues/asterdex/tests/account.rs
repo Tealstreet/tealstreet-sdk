@@ -2811,3 +2811,63 @@ fn a_leg_the_caller_cancelled_unproven_stays_reachable_when_aster_has_no_record(
         r#"{"code":-2013,"msg":"Order does not exist."}"#,
     );
 }
+
+/// The caller's own cancel of leg 101 answers without its row and Aster's stream
+/// then reports 101 cancelled, before or after that reply: a cascade read that
+/// proves nothing doesn't show the venue-cancelled leg open again.
+fn a_venue_cancelled_leg_stays_cancelled_after_an_unreadable_leg(
+    frame_first: bool,
+    status: u16,
+    body: &str,
+) {
+    const STEM: &str = "tslk0123456789abcdef01234567";
+    let mut h = H::new();
+    h.ws(json!({"e":"ORDER_TRADE_UPDATE","E":10,"o":{"i":100,"s":"BTCUSDT","S":"BUY","o":"LIMIT","ot":"LIMIT","X":"NEW","p":"100","q":"1","z":"0","f":"GTC","c":format!("{STEM}es")}}));
+    let leg = |time: u64, state: &str| json!({"e":"ORDER_TRADE_UPDATE","E":time,"o":{"i":101,"s":"BTCUSDT","S":"SELL","o":"STOP_MARKET","ot":"STOP_MARKET","X":state,"p":"0","sp":"90","q":"1","z":"0","R":true,"wt":"MARK_PRICE","c":format!("{STEM}s")}});
+    h.ws(leg(11, "NEW"));
+    h.event(Event::Command(safe_cex_engine::Command::CancelOrders {
+        command: 40,
+        ids: vec!["100".into(), "101".into()],
+    }));
+    h.reply(
+        "/order",
+        &json!({"orderId":100,"symbol":"BTCUSDT","status":"CANCELED","clientOrderId":format!("{STEM}es"),"price":"100","origQty":"1","executedQty":"0","type":"LIMIT","side":"BUY","reduceOnly":false,"positionSide":"BOTH"}).to_string(),
+    );
+    if frame_first {
+        h.ws(leg(12, "CANCELED"));
+        h.reply("/order", "{}");
+    } else {
+        h.reply("/order", "{}");
+        h.ws(leg(12, "CANCELED"));
+    }
+    let status_of = |h: &H| h.engine.store().order("101").map(|o| o.status);
+    assert_eq!(status_of(&h), Some(OrderStatus::Canceled));
+    let read = h.take("/order");
+    h.respond_status(read, status, body);
+    let (_, result) = h.done.iter().find(|(id, _)| *id == 40).unwrap();
+    let message = result.as_ref().unwrap_err();
+    assert!(message.contains("may still be open"), "{message}");
+    assert_eq!(status_of(&h), Some(OrderStatus::Canceled));
+}
+
+#[test]
+fn a_venue_cancelled_leg_stays_cancelled_when_its_read_is_lost() {
+    for frame_first in [false, true] {
+        a_venue_cancelled_leg_stays_cancelled_after_an_unreadable_leg(
+            frame_first,
+            502,
+            "Bad Gateway",
+        );
+    }
+}
+
+#[test]
+fn a_venue_cancelled_leg_stays_cancelled_when_aster_has_no_record() {
+    for frame_first in [false, true] {
+        a_venue_cancelled_leg_stays_cancelled_after_an_unreadable_leg(
+            frame_first,
+            400,
+            r#"{"code":-2013,"msg":"Order does not exist."}"#,
+        );
+    }
+}

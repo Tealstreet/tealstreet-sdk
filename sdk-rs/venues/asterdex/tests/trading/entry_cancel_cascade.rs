@@ -1407,3 +1407,45 @@ fn an_unsent_entry_cancel_is_not_reported_as_unconfirmed() {
         error.message
     );
 }
+
+#[test]
+fn a_leg_known_only_from_its_acknowledgement_ties_the_callers_cancel_to_its_link() {
+    use safe_cex_engine::write_plan::ElementResult;
+    let mut h = Harness::new();
+    let mut opts = limit();
+    opts["stopLoss"] = json!(9000.09);
+    h.place(opts);
+    let placed = h.take(Method::Post);
+    let client = query(&placed, "newClientOrderId").unwrap();
+    let stem = client[..28].to_owned();
+    h.reply(placed, r#"{"orderId":100}"#);
+    let sl = h.take(Method::Post);
+    h.reply(sl, r#"{"orderId":101}"#);
+    assert!(h.engine.store().order("101").is_none());
+    h.cancel(&["100", "101"]);
+    let cancel = h.take_cancel("100");
+    h.reply(
+        cancel,
+        &row("100", &client, "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    // The caller's own cancel of the leg answers without its row.
+    let own = h.take_cancel("101");
+    h.reply(own, "{}");
+    let read = h.expect_read();
+    assert_eq!(query(&read, "origClientOrderId"), Some(format!("{stem}s")));
+    h.reply_status(read, 400, ORDER_GONE);
+    h.no_order_calls();
+    let (_, error) = h.failures.last().expect("the command fails visibly");
+    assert!(
+        error.message.contains("may still be open"),
+        "{}",
+        error.message
+    );
+    // The leg wasn't proven ended, so the caller's cancel of it is no longer applied.
+    let rows = error.elements.as_ref().expect("each cancel's result");
+    assert!(
+        matches!(rows[1].result, ElementResult::Unknown { .. }),
+        "{:?}",
+        rows[1].result
+    );
+}

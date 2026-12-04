@@ -164,7 +164,10 @@ frames and snapshots reach it. If that earlier cancel was the caller's own in
 this command, its `elements` row becomes Unknown instead of Applied. The same
 holds when the leg read doesn't prove that order ended (a failed read, `-2013`,
 or any other unconfirmed answer), matched by the leg's client ID; a read that
-proves it ended leaves it settled.
+proves it ended leaves it settled. A leg Aster's own stream reported ended is
+never shown open again: its frame replaces this client's provisional cancel. A
+leg's link is remembered from its placement acknowledgement too, so a caller's
+cancel before the store sees the leg is still matched.
 
 The link comes from the entry's store row, or, until the store sees the order,
 from its placement acknowledgement, so an entry known only from its
