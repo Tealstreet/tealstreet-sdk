@@ -1,15 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, MockInstance, vi } from 'vitest';
 
-import { stableHash } from '@tealstreet/utils/src/stableHash';
 // Import after mocks
 import { createDebugLogger, DebugLevel, LogLevel } from './debugLogger';
 import { grafanaLog } from './log';
 
 // Mock dependencies before importing the module
-vi.mock('@tealstreet/utils/src/stableHash', () => ({
-  stableHash: vi.fn((args: any[]) => JSON.stringify(args)),
-}));
-
 vi.mock('./LogSeverity', () => ({
   LogSeverity: {
     Info: 'info',
@@ -24,7 +19,6 @@ vi.mock('./log', () => ({
 }));
 
 const mockGrafanaLog = vi.mocked(grafanaLog);
-const mockStableHash = vi.mocked(stableHash);
 
 describe('debugLogger.ts', () => {
   let mockConsoleLog: MockInstance;
@@ -338,7 +332,6 @@ describe('debugLogger.ts', () => {
 
         // Generate more than 100 unique messages
         for (let i = 0; i < 105; i++) {
-          mockStableHash.mockReturnValueOnce(String(i));
           debug(DebugLevel.Info, `Message ${i}`);
         }
 
@@ -349,10 +342,47 @@ describe('debugLogger.ts', () => {
         vi.advanceTimersByTime(2000);
 
         // Next message should trigger cleanup
-        mockStableHash.mockReturnValueOnce('cleanup-trigger');
         debug(DebugLevel.Info, 'Cleanup trigger');
 
         expect(mockConsoleLog).toHaveBeenCalledTimes(106);
+      });
+    });
+
+    describe('lazy argument sanitization', () => {
+      it('sanitizes once before console and external formatting', () => {
+        const sanitizeArgs = vi.fn(() => [{ apiKey: '[REDACTED]' }]);
+        const debug = createDebugLogger({ prefix: 'Test', enableConsoleLog: true, sanitizeArgs });
+        debug(DebugLevel.Info, { apiKey: 'raw-secret' });
+        debug(DebugLevel.Info, { apiKey: 'raw-secret' });
+        expect(sanitizeArgs).toHaveBeenCalledTimes(1);
+        expect(mockConsoleLog).toHaveBeenCalledWith('[Test]', { apiKey: '[REDACTED]' });
+        expect(JSON.stringify(mockGrafanaLog.mock.calls)).not.toContain('raw-secret');
+      });
+
+      it('emits nothing if sanitization refuses by throwing', () => {
+        const debug = createDebugLogger({ prefix: 'Test', sanitizeArgs: () => { throw new Error('refused'); } });
+        expect(() => debug(DebugLevel.Error, 'raw-secret')).toThrow('refused');
+        expect(mockConsoleError).not.toHaveBeenCalled();
+        expect(mockGrafanaLog).not.toHaveBeenCalled();
+      });
+
+      it('fingerprints current contents rather than caching mutable inputs', () => {
+        const debug = createDebugLogger({ prefix: 'Test', enableConsoleLog: true });
+        const value = { count: 1 };
+        debug(DebugLevel.Info, value);
+        value.count = 2;
+        debug(DebugLevel.Info, value);
+        expect(mockConsoleLog).toHaveBeenCalledTimes(2);
+      });
+
+      it('throttles circular inputs without retaining their serialization', () => {
+        const sanitizeArgs = vi.fn(() => ['safe']);
+        const debug = createDebugLogger({ prefix: 'Test', sanitizeArgs });
+        const value: { self?: unknown } = {};
+        value.self = value;
+        debug(DebugLevel.Info, value);
+        debug(DebugLevel.Info, value);
+        expect(sanitizeArgs).toHaveBeenCalledTimes(1);
       });
     });
 
@@ -399,7 +429,6 @@ describe('debugLogger.ts', () => {
 
       it('should handle circular references in objects when throttling is disabled', () => {
         process.env.NODE_ENV = 'production';
-        // Disable throttling because stableHash (used for throttle key) may not handle circular refs
         const debug = createDebugLogger({ prefix: 'Test', throttleDuplicates: false });
 
         const circularObj: any = { name: 'test' };
@@ -448,7 +477,6 @@ describe('debugLogger.ts', () => {
 
       it('should handle objects that fail JSON.stringify when throttling is disabled', () => {
         process.env.NODE_ENV = 'production';
-        // Disable throttling because stableHash (used for throttle key) may fail with problematic objects
         const debug = createDebugLogger({ prefix: 'Test', throttleDuplicates: false });
 
         // Create an object with a getter that throws

@@ -1,4 +1,5 @@
-import { stableHash } from '@tealstreet/utils/src/stableHash';
+import createHash from 'create-hash';
+
 import { grafanaLog } from './log';
 import { LogSeverity } from './LogSeverity';
 
@@ -33,6 +34,28 @@ interface DebugLoggerOptions {
   throttleDuplicates?: boolean;
   /** Throttle interval in milliseconds (default: 15000) */
   throttleIntervalMs?: number;
+  /** Sanitize the complete argument vector once, after gating and before every sink. */
+  sanitizeArgs?: (args: any[]) => any[];
+}
+
+// Keep only a digest in the throttle map; stableHash caches reversible raw values.
+function messageFingerprint(args: any[]): string | undefined {
+  try {
+    const seen = new WeakSet<object>();
+    const serialized = JSON.stringify(args, (_key, value) => {
+      if (typeof value === 'bigint') return `${value}n`;
+      if (value && typeof value === 'object') {
+        if (seen.has(value)) return '[Circular]';
+        seen.add(value);
+        if (value instanceof Error) return { ...value, name: value.name, message: value.message, stack: value.stack };
+      }
+      return value;
+    });
+    return createHash('sha256').update(serialized).digest('hex');
+  } catch {
+    // Uninspectable inputs still cross the sanitizer, without caching raw data.
+    return undefined;
+  }
 }
 
 /**
@@ -66,19 +89,34 @@ export function createDebugLogger(options: DebugLoggerOptions) {
     forceExternalLogging,
     throttleDuplicates = true,
     throttleIntervalMs = 15000,
+    sanitizeArgs,
   } = options;
 
   // Map to track throttled messages
   const throttledMessages = new Map<string, number>();
 
   return (level: DebugLevel, ...args: any[]) => {
+    const logToConsole = level === DebugLevel.Error || enableConsoleLog || Boolean(shouldLogToConsole?.(level));
+    let isDevelopment: boolean;
+    let shouldForceExternal: boolean;
+    if (typeof process !== 'undefined' && process.env) {
+      isDevelopment = process.env.NODE_ENV !== 'production';
+      shouldForceExternal = forceExternalLogging || process.env.NEXT_PUBLIC_FORCE_EXTERNAL_LOGGING === '1';
+    } else {
+      isDevelopment = isProduction === false;
+      shouldForceExternal = forceExternalLogging || false;
+    }
+    const logExternally = level !== DebugLevel.Local && (!isDevelopment || shouldForceExternal);
+    if (!logToConsole && !logExternally) return;
+
     // Create a unique key for the message
-    if (throttleDuplicates) {
-      const messageKey = `${level}:${stableHash(args)}`;
+    const fingerprint = throttleDuplicates ? messageFingerprint(args) : undefined;
+    if (fingerprint !== undefined) {
+      const messageKey = `${level}:${fingerprint}`;
       const now = Date.now();
       const lastLogged = throttledMessages.get(messageKey);
 
-      if (lastLogged && now - lastLogged < throttleIntervalMs) {
+      if (lastLogged !== undefined && now - lastLogged < throttleIntervalMs) {
         // Skip this message as it was recently logged
         return;
       }
@@ -96,8 +134,9 @@ export function createDebugLogger(options: DebugLoggerOptions) {
         }
       }
     }
-    // Console logging
-    if (level === DebugLevel.Error || enableConsoleLog || (shouldLogToConsole && shouldLogToConsole(level))) {
+    // All sinks below consume the same detached diagnostic copy.
+    args = sanitizeArgs ? sanitizeArgs(args) : args;
+    if (logToConsole) {
       switch (level) {
         case DebugLevel.Warning:
           console.warn(`[${prefix}]`, ...args);
@@ -105,39 +144,16 @@ export function createDebugLogger(options: DebugLoggerOptions) {
         case DebugLevel.Error:
           console.error(`[${prefix}]`, ...args);
           break;
-        case DebugLevel.Info:
-        case DebugLevel.Local:
         default:
           console.log(`[${prefix}]`, ...args);
           break;
       }
     }
-
-    // Skip external logging in development unless explicitly enabled
-    // In Web Workers, use the passed isProduction flag
-    // In main thread, check process.env
-    let isDevelopment: boolean;
-    let shouldForceExternal: boolean;
-
-    if (typeof process !== 'undefined' && process.env) {
-      // Main thread
-      isDevelopment = process.env.NODE_ENV !== 'production';
-      shouldForceExternal = forceExternalLogging || process.env.NEXT_PUBLIC_FORCE_EXTERNAL_LOGGING === '1';
-    } else {
-      // Web Worker
-      isDevelopment = isProduction === false;
-      shouldForceExternal = forceExternalLogging || false;
-    }
-
-    if (isDevelopment && !shouldForceExternal) {
-      return; // Don't send to external services in development
-    }
+    if (!logExternally) return;
 
     // Determine log severity
     let logSeverity: LogSeverity = LogSeverity.Info;
-    if (level === DebugLevel.Local) {
-      return; // Don't send to Grafana
-    } else if (level === DebugLevel.Warning) {
+    if (level === DebugLevel.Warning) {
       logSeverity = LogSeverity.Warning;
     } else if (level === DebugLevel.Error) {
       logSeverity = LogSeverity.Error;
