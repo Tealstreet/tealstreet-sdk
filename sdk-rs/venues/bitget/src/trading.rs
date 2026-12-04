@@ -218,6 +218,8 @@ struct Job {
     /// Released transport uncertainty is reported by the engine's seal hook.
     engine_unknown_event: bool,
     telemetry_request: Option<safe_cex_engine::RequestId>,
+    /// An answered plan cancel whose plan the confirming read must prove gone.
+    plan_cancel_ack: Option<(safe_cex_engine::RequestId, u16)>,
     /// The current cancel-plan answer is exactly empty success and failure lists.
     empty_plan_ack: bool,
     /// '; <note>' appended to the projected failure (a failed protection rollback).
@@ -771,6 +773,7 @@ impl BitgetFutures {
             live: None,
             engine_unknown_event: false,
             telemetry_request: None,
+            plan_cancel_ack: None,
             empty_plan_ack: false,
             note: None,
             original: if let Command::AmendOrder { id, .. } = &intent {
@@ -1129,20 +1132,34 @@ impl BitgetFutures {
                 Some(note) => format!("{note}; {unknown}"),
                 None => unknown,
             });
-            if !job.engine_unknown_event {
-                cx.event(
-                    Level::Warn,
-                    "order.outcome_unknown",
-                    UNKNOWN_TEXT,
-                    crate::telemetry::unknown_outcome_fields(
-                        job.id,
-                        job.telemetry_request,
-                        None,
-                        &job.ids,
-                        error.elements.as_deref(),
-                    ),
-                );
-            }
+        }
+        // A confirming read that cannot prove its plan gone reports the answered cancel.
+        let source = match job.live.as_ref() {
+            Some(call) if !call.read() => Some((job.telemetry_request, None)),
+            Some(Planned {
+                effect: Effect::ConfirmPlanGone { .. },
+                ..
+            }) => job
+                .plan_cancel_ack
+                .map(|(sent, answered)| (Some(sent), Some(answered))),
+            _ => None,
+        };
+        if error.outcome == Some(Outcome::Unknown)
+            && !job.engine_unknown_event
+            && let Some((sent, answered)) = source
+        {
+            cx.event(
+                Level::Warn,
+                "order.outcome_unknown",
+                UNKNOWN_TEXT,
+                crate::telemetry::unknown_outcome_fields(
+                    job.id,
+                    sent,
+                    answered,
+                    &job.ids,
+                    error.elements.as_deref(),
+                ),
+            );
         }
         // The cancel landed and nothing replaced it: lead with what the user must act on.
         if job.effective
@@ -3193,6 +3210,7 @@ impl BitgetFutures {
             let (order, plan_type, unproven) = (order.clone(), *plan_type, unproven.clone());
             if listed == Some(false) {
                 self.plan_cancel_proven_gone(cx, &order, plan_type);
+                job.plan_cancel_ack = None;
                 return self.drive(cx, job, At::Data(&request.slot, &request.context));
             }
             return self.plan_cancel_unproven(cx, job, current, &order, unproven);
@@ -3643,6 +3661,7 @@ impl BitgetFutures {
         }
         let confirming = confirm_plan.is_some();
         if let Some((plan_type, order)) = confirm_plan {
+            job.plan_cancel_ack = job.telemetry_request.map(|sent| (sent, status));
             // The request was answered; whether the plan is gone is the read's to prove.
             let unproven_text = error.take().unwrap_or_default();
             unproven = false;

@@ -325,3 +325,54 @@ fn nx_schema_pins_status_bounds_list_caps_and_no_extra_fields() {
     });
     assert_eq!(field(&event, "command"), &Value::from("command-4294967295"));
 }
+
+/// An acknowledged amend whose replacement identity stays unresolved seals once.
+#[test]
+fn an_unresolved_amend_reports_each_unknown_seal_once() {
+    let mut seen = Vec::new();
+    for lost in [false, true] {
+        let mut h = Harness::classic();
+        h.command(Command::AmendOrder {
+            command: 1,
+            id: "1".into(),
+            price: Some(95.0),
+            amount: Some(3.0),
+        });
+        let modify = h.take("/modify-order");
+        h.reply(modify.id, 200, r#"{"code":"00000","data":{"orderId":"1"}}"#);
+        while !h.done.iter().any(|(id, _)| *id == 1) {
+            if let Some(i) = h
+                .requests
+                .iter()
+                .position(|r| r.url.contains("/order/detail"))
+            {
+                let read = h.requests.remove(i);
+                if lost {
+                    h.event(Event::HttpFailed {
+                        request: read.id,
+                        error: "connection reset",
+                    });
+                } else {
+                    h.reply(read.id, 200, r#"{"code":"00000","data":{"orderId":"1"}}"#);
+                }
+            } else {
+                let (timer, at) = h
+                    .timers
+                    .iter()
+                    .copied()
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .expect("a pending timer");
+                h.timers.retain(|(t, _)| *t != timer);
+                h.now = h.now.max(at);
+                h.event(Event::TimerFired { timer });
+            }
+        }
+        let outcome = h.failures.last().and_then(|error| error.outcome);
+        seen.push((lost, outcome, unknowns(&h).len()));
+    }
+    assert!(
+        seen.iter()
+            .all(|(_, outcome, count)| *count == usize::from(*outcome == Some(Outcome::Unknown))),
+        "{seen:?}"
+    );
+}

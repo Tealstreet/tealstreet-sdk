@@ -99,7 +99,9 @@ decimal request ID, and optional numeric `status` is limited to 100–599.
 `placedOrderIds` admits 1–32 decimal digits per ID; `unknownIndices` admits
 indices 0–65535. Both comma-separated lists retain at most 16 entries, with
 placed IDs also stopping at the engine's 512-byte field limit without splitting
-an ID. No URL, query, body or signed payload enters these fields. Engine-sealed
+an ID. A plan cancel whose confirming read cannot prove the plan gone reports the
+answered cancel's request and status. No URL, query, body or signed payload enters
+these fields. Engine-sealed
 failures retain the engine's canonical text. History reads page executions, orders, income and public trades
 into the engine query shapes and reject incomplete financial results.
 

@@ -1663,3 +1663,68 @@ fn engine_ambiguity_429_signature_body_cannot_resend() {
         r#"{"code":100001,"msg":"Signature verification failed"}"#,
     );
 }
+
+/// A follow-up read after an accepted entry cancel reports Unknown only when its
+/// command seals Unknown, and then exactly once.
+#[test]
+fn unknown_hook_follow_up_read_after_an_accepted_cancel_matches_its_outcome() {
+    const ENTRY: &str = "9223372036854775806";
+    let entry = format!(
+        r#"{{"code":0,"msg":"","data":{{"order":{{"symbol":"BTC-USDT","orderId":{ENTRY},"side":"BUY","positionSide":"BOTH","type":"LIMIT","origQty":"0.0100","price":"69000.0","executedQty":"0.0000","avgPrice":"0.0","status":"CANCELLED","time":1000,"updateTime":900000,"workingType":"MARK_PRICE"}}}}}}"#
+    );
+    let mut seen = Vec::new();
+    for case in ["lost", "coded", "not-json", "conditional-open"] {
+        let mut e = engine();
+        e.store_mut()
+            .set_orders(vec![safe_cex_engine::model::Order {
+                client_order_id: None,
+                ..open_order(ENTRY)
+            }]);
+        e.handle(
+            START,
+            Event::Command(Command::CancelOrders {
+                command: COMMAND,
+                ids: vec![ENTRY.into()],
+            }),
+        );
+        let cancel = cancel_packet(&collect(&mut e, START));
+        let read = order_reads(&respond(&mut e, &cancel, START + 1., 200, &entry));
+        assert_eq!(read.len(), 1, "{case}");
+        let actions = match case {
+            "lost" => {
+                e.handle(
+                    START + 2.,
+                    Event::HttpFailed {
+                        request: read[0].id,
+                        error: "connection lost",
+                    },
+                );
+                collect(&mut e, START + 2.)
+            }
+            "coded" => respond(
+                &mut e,
+                &read[0],
+                START + 2.,
+                200,
+                r#"{"code":100500,"msg":"internal error"}"#,
+            ),
+            "not-json" => respond(&mut e, &read[0], START + 2., 200, "not json"),
+            "conditional-open" => respond(
+                &mut e,
+                &read[0],
+                START + 2.,
+                200,
+                r#"{"code":0,"msg":"","data":{"orders":[{"symbol":"BTC-USDT","orderId":701,"side":"SELL","positionSide":"BOTH","type":"TRIGGER_MARKET","origQty":"0.0100","price":"0.0","executedQty":"0.0000","stopPrice":"60000.0","status":"NEW","time":1100,"updateTime":1100,"clientOrderId":"","workingType":"MARK_PRICE"}]}}"#,
+            ),
+            _ => unreachable!(),
+        };
+        let outcome = failures(&actions).first().and_then(|error| error.outcome);
+        assert!(!failures(&actions).is_empty(), "{case}: visible failure");
+        seen.push((case, outcome, unknown_events(&actions).len()));
+    }
+    assert!(
+        seen.iter()
+            .all(|(_, outcome, count)| *count == usize::from(*outcome == Some(Outcome::Unknown))),
+        "{seen:?}"
+    );
+}
