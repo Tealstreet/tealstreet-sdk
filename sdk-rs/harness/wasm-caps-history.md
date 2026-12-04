@@ -3240,3 +3240,13 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 | combined | 18722532 (job 144783345538) | 18703360 | 18733056 |
 | bitget | 3075109 (job 144783346404) | 3068928 | 3086336 |
 | hyperliquid | 2578347 (job 144783346462) | 2567168 | 2588672 |
+
+## 2026-12-04 — #3809 raises caps at abbafffc
+
+AGT-145 (#3809) At #3809 head `abbafffc`, Rust SDK run 47280389332 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18738601 (job 144864967538) | 18733056 | 18749440 |
+| lighter | 2520712 (job 144864968340) | 2518016 | 2531328 |
