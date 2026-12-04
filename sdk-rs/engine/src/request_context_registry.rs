@@ -236,6 +236,14 @@ pub(super) enum Seal {
     Failure(VenueError, Vec<String>),
 }
 
+pub(super) enum CancelAuthority {
+    Context(Context),
+    #[cfg(feature = "http-plans")]
+    Preflight(Preflight),
+    #[cfg(feature = "http-plans")]
+    Plan(Plan),
+}
+
 #[derive(Default)]
 pub(super) struct ContextRegistry {
     issuer: std::sync::Arc<()>,
@@ -1576,6 +1584,23 @@ impl ContextRegistry {
         };
         assert!(issued == root && root.operation() == Operation::Read);
         *tracked = true;
+    }
+
+    /// Engine-owned interruption of an extra cancel, outside any venue callback.
+    pub(super) fn cancel_authority(&self, command: CommandId) -> Option<CancelAuthority> {
+        let owner = self.commands.get(&command)?;
+        match &owner.phase {
+            CommandPhase::Context { root, .. } => Some(CancelAuthority::Context(root.clone())),
+            #[cfg(feature = "http-plans")]
+            CommandPhase::Preflight(_) => Some(CancelAuthority::Preflight(Preflight::new(
+                &self.issuer,
+                command,
+                owner.generation,
+            ))),
+            #[cfg(feature = "http-plans")]
+            CommandPhase::Planned(state) => Some(CancelAuthority::Plan(state.handle())),
+            _ => None,
+        }
     }
 
     /// Mark this exact tracked root expired; `false` when it is already gone.

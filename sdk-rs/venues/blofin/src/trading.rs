@@ -1456,6 +1456,17 @@ impl Blofin {
                     }
                     return Err(unreconciled_cancel(cx.store, id));
                 };
+                // A UI cancel pin is not native evidence: a protective or conditional
+                // route needs its loaded source (TEAL-303).
+                if family != 0
+                    && !cx.store.lost_orders().any(|kept| kept.id == *id)
+                    && !self.account.sources.contains_key(id)
+                {
+                    return Err(
+                        "The BloFin protective order’s details need to load before it can be cancelled"
+                            .into(),
+                    );
+                }
                 let m = cx
                     .store
                     .market(&order.symbol)

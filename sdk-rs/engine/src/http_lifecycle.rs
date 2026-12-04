@@ -1440,6 +1440,42 @@ impl crate::engine::CoreIo<'_> {
         }
     }
 
+    /// An engine-owned retirement of a write Preflight before its first send:
+    /// discard its in-flight reads only when every attempt it holds is one and
+    /// the failure seal will then hold, so no venue read is dropped unanswered.
+    #[cfg(feature = "http-plans")]
+    pub(super) fn discard_unsent_preflight_reads(
+        &mut self,
+        preflight: &crate::request_context::Preflight,
+    ) {
+        let Owner::Command { id: command, .. } = preflight.owner() else {
+            return;
+        };
+        let owned = |managed: &Managed| matches!(managed.lifecycle.context().owner(), Owner::Command { id, .. } if id == command);
+        if self.core.managed_http.values().any(|managed| {
+            owned(managed) && managed.lifecycle.context().operation() != Operation::Read
+        }) {
+            return;
+        }
+        let requests = self
+            .core
+            .managed_http
+            .iter()
+            .filter_map(|(request, managed)| owned(managed).then_some(*request))
+            .collect::<Vec<_>>();
+        if requests.is_empty()
+            || !self
+                .core
+                .request_contexts
+                .unsent_preflight_sealable(preflight, requests.len())
+        {
+            return;
+        }
+        for request in requests {
+            self.discard_managed(request);
+        }
+    }
+
     #[cfg(feature = "http-plans")]
     /// A sealed physical Plan owner: clear its timer and the requests listed
     /// before the seal (one already settled since then is simply skipped).

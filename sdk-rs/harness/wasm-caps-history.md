@@ -3082,6 +3082,12 @@ venue family passes. Rule 17 gives ceil((18589192 + 10 KiB) / 1 KiB) KiB = 18599
 After merging master `7c304680` (#4070 and #4078), #4082 head `05effdae` measures the Bitget
 family at 3031209 (`wasm family (bitget)` job 144535016870; bitgetusdc shares the module) and
 `replay combined consumers` at 18608536 (job 144535016787). Rule 17 gives
+
+## 2026-12-03 — #4071 raises every family cap and combined at 3b22f97c
+
+TEAL-303 adds per-command pinned rows for UI-only cancels to the shared engine store, so every
+venue module grows. At #4071 head `3b22f97c` (master `b43a67b4` merged in), Rust SDK run
+47194092118 measures each `wasm family` job and `replay combined consumers` below. Rule 17 gives
 ceil((measured + 10 KiB) / 1 KiB) KiB for each.
 
 | module | measured B | cap before | cap after |
@@ -3121,6 +3127,46 @@ ceil((18626113 + 10 KiB) / 1 KiB) KiB = 18636800.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18626113 | 18624512 | 18636800 |
+
+| combined | 18664597 (job 144568594989) | 18608128 | 18675712 |
+| apexomni | 2332787 (job 144568595538) | 2318336 | 2343936 |
+| asterdex | 2496332 (job 144568595487) | 2480128 | 2506752 |
+| backpack | 2344442 (job 144568595662) | 2329600 | 2355200 |
+| binance | 2553260 (job 144568595484) | 2532352 | 2564096 |
+| bingx | 2470476 (job 144568595471) | 2446336 | 2481152 |
+| bitget | 3058568 (job 144568595929) | 3024896 | 3068928 |
+| bitrue | 2131627 (job 144568595820) | 2115584 | 2142208 |
+| bitunix | 2225444 (job 144568595519) | 2210816 | 2236416 |
+| blofin | 2319542 (job 144568595544) | 2297856 | 2330624 |
+| bybit | 2850939 (job 144568595610) | 2818048 | 2862080 |
+| coinbase | 2563835 (job 144568595566) | 2557952 | 2574336 |
+| cryptocom | 2038143 (job 144568595507) | 2021376 | 2049024 |
+| grvt | 2281449 (job 144568595560) | 2265088 | 2291712 |
+| hyperliquid | 2556364 (job 144568595569) | 2541568 | 2567168 |
+| kraken | 2514290 (job 144568595558) | 2498560 | 2525184 |
+| kucoin | 2099442 (job 144568595576) | 2082816 | 2110464 |
+| kucoinspot | 2820167 (job 144568595552) | 2792448 | 2831360 |
+| lighter | 2507405 (job 144568595782) | 2490368 | 2518016 |
+| mexc | 2188326 (job 144568595608) | 2173952 | 2199552 |
+| okx | 2337147 (job 144568595871) | 2319360 | 2348032 |
+| orderly | 1995165 (job 144568595813) | 1979392 | 2006016 |
+| paradex | 2544265 (job 144568595808) | 2527232 | 2554880 |
+| phemex | 2359775 (job 144568596058) | 2343936 | 2370560 |
+| polymarket | 1868864 (job 144568595953) | 1848320 | 1880064 |
+| txflow | 2375347 (job 144568595884) | 2359296 | 2385920 |
+| weex | 2259558 (job 144568595726) | 2241536 | 2270208 |
+| woo | 3082927 (job 144568595874) | 3056640 | 3093504 |
+
+## 2026-12-03 — #4071 raises the Phemex and combined caps at 8ea2f4ba
+
+After the preempt, pin-retirement and Lighter cancel-id fixes and the master merge of `9a328ade` (#4042, #4072),
+#4071 head `8ea2f4ba` measures the Phemex family at 2375731 (job 144614934557) and `replay combined consumers`
+at 18692625 (job 144614932893); the other 26 families pass. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| phemex | 2375731 | 2370560 | 2386944 |
+| combined | 18692625 | 18675712 | 18703360 |
 
 ## 2026-12-03 — #3809 raises the Hyperliquid family cap
 
