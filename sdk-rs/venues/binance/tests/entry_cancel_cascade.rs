@@ -408,6 +408,144 @@ fn only_a_finished_leg_status_counts_as_resolved() {
     }
 }
 
+/// An SL-only entry 77 whose held SL leg 201 Binance reads back with `leg`.
+fn cancel_sl_only_entry_with_held_leg(leg: &str) -> Harness {
+    let held = algo_row(201, 's', "STOP_MARKET", true, "BOTH");
+    let mut h = ready_with_algos(false, &format!("{LINK}S"), "0", &format!("[{held}]"));
+    assert_eq!(
+        h.engine.store().order("201").map(|order| order.status),
+        Some(OrderStatus::Open)
+    );
+    h.now += SETTLED_MS;
+    cancel(&mut h, 9);
+    let entry = h.take("/fapi/v1/order");
+    h.reply(
+        entry.id,
+        200,
+        "",
+        &cancel_ack("0").replace("LK02B", "LK02S"),
+    );
+    let read = h.take("/fapi/v1/order");
+    h.reply(
+        read.id,
+        200,
+        "",
+        &read_back("CANCELED", "0", "BOTH").replace("LK02B", "LK02S"),
+    );
+    let sl = take_leg_read(&mut h, 's');
+    if leg.contains("algoId") {
+        h.reply(sl.id, 200, "", leg);
+    } else {
+        h.reply(sl.id, 400, "", leg);
+    }
+    assert!(no_writes(&h), "{:?}", h.paths());
+    assert!(
+        matches!(h.result(9), Some(Ok(_))),
+        "{:?} {:?}",
+        h.result(9),
+        h.failures
+    );
+    h
+}
+
+#[test]
+fn a_terminal_leg_read_ends_its_held_row_as_the_private_stream_would() {
+    for (status, ended) in [
+        ("CANCELED", OrderStatus::Canceled),
+        ("EXPIRED", OrderStatus::Canceled),
+        ("REJECTED", OrderStatus::Canceled),
+        ("FINISHED", OrderStatus::Closed),
+    ] {
+        let leg = algo_row(201, 's', "STOP_MARKET", true, "BOTH").replace("NEW", status);
+        let h = cancel_sl_only_entry_with_held_leg(&leg);
+        assert_eq!(
+            h.engine.store().order("201").map(|order| order.status),
+            Some(ended),
+            "{status}"
+        );
+    }
+}
+
+#[test]
+fn a_settled_missing_leg_leaves_its_held_row_to_the_orders_snapshot() {
+    let mut h =
+        cancel_sl_only_entry_with_held_leg(r#"{"code":-2013,"msg":"Order does not exist."}"#);
+    // No native identity came back, so nothing is ended by the read itself.
+    assert_eq!(
+        h.engine.store().order("201").map(|order| order.status),
+        Some(OrderStatus::Open)
+    );
+    // The next periodic snapshot, not one fenced by the cascade, settles it.
+    h.advance(30_000.0);
+    while h.has_request("/fapi/v1/openAlgoOrders") {
+        h.respond("/fapi/v1/openOrders", 200, "[]");
+        h.respond("/fapi/v1/openAlgoOrders", 200, "[]");
+    }
+    assert!(
+        h.engine
+            .store()
+            .order("201")
+            .is_none_or(|order| order.status != OrderStatus::Open),
+        "{:?}",
+        h.engine.store().order("201").map(|order| order.status)
+    );
+}
+
+#[test]
+fn a_pm_terminal_leg_read_ends_its_held_row_by_its_client_algo_id() {
+    let leg = format!("{PM_LINK}s");
+    // A read naming another algo under the leg's client ID ends only that algo:
+    // the held row bound to 301 is left for the open-orders snapshot to decide.
+    for (algo, status, ended) in [
+        (301, "CANCELED", OrderStatus::Canceled),
+        (301, "FINISHED", OrderStatus::Closed),
+        (399, "CANCELED", OrderStatus::Open),
+    ] {
+        let held = algo_row(301, 's', "STOP_MARKET", true, "BOTH").replace(LINK, PM_LINK);
+        let mut h = pm_ready_with_algos(&format!("[{held}]"));
+        assert_eq!(
+            h.engine.store().order(&leg).map(|order| order.status),
+            Some(OrderStatus::Open)
+        );
+        h.now += SETTLED_MS;
+        let entry = format!("{PM_LINK}S");
+        h.event(Event::Command(Command::CancelOrders {
+            command: 9,
+            ids: vec![entry.clone()],
+        }));
+        let cancel = h.take("/papi/v1/um/order");
+        h.reply(
+            cancel.id,
+            200,
+            "",
+            &format!(r#"{{"symbol":"BTCUSDT","orderId":77,"clientOrderId":"{entry}","origQty":"0.010","executedQty":"0","status":"CANCELED"}}"#),
+        );
+        let read = h.take("/papi/v1/um/order");
+        h.reply(
+            read.id,
+            200,
+            "",
+            &read_back("CANCELED", "0", "BOTH").replace(&format!("{LINK}B"), &entry),
+        );
+        let read = h.take("/papi/v1/um/algo/algoOrder");
+        let answer = held
+            .replace("NEW", status)
+            .replace(r#""algoId":301"#, &format!(r#""algoId":{algo}"#));
+        h.reply(read.id, 200, "", &answer);
+        assert!(no_writes(&h), "{status}: {:?}", h.paths());
+        assert!(
+            matches!(h.result(9), Some(Ok(_))),
+            "{status}: {:?}",
+            h.failures
+        );
+        assert_eq!(
+            h.engine.store().order(&leg).map(|order| order.status),
+            Some(ended),
+            "{algo} {status}"
+        );
+    }
+}
+
 #[test]
 fn a_triggering_or_triggered_leg_is_named_not_resolved() {
     for status in ["TRIGGERING", "TRIGGERED", "PAUSED"] {
@@ -609,6 +747,10 @@ fn an_engine_sealed_leg_cancel_still_names_every_leg() {
 const PM_LINK: &str = "x-s3vFFRQpAbCdEfGhIjKlMnOpQLK02";
 
 fn pm_ready() -> Harness {
+    pm_ready_with_algos("[]")
+}
+
+fn pm_ready_with_algos(algos: &str) -> Harness {
     let mut h = Harness::started(Options {
         key: Some("api-key".into()),
         secret: Some("secret".into()),
@@ -635,7 +777,7 @@ fn pm_ready() -> Harness {
     h.respond("/papi/v1/balance", 200, r#"[{"asset":"USDT","totalWalletBalance":"1000.0","crossMarginAsset":"0","crossMarginBorrowed":"0","crossMarginFree":"1000.0","crossMarginInterest":"0","crossMarginLocked":"0","umWalletBalance":"1000.0","umUnrealizedPNL":"0","cmWalletBalance":"0","cmUnrealizedPNL":"0","updateTime":0,"negativeBalance":"0"}]"#);
     let row = entry_row(&format!("{PM_LINK}S"), "0");
     h.respond("/papi/v1/um/openOrders", 200, &format!("[{row}]"));
-    h.respond("/papi/v1/um/algo/openAlgoOrders", 200, "[]");
+    h.respond("/papi/v1/um/algo/openAlgoOrders", 200, algos);
     for path in ["/public/ws", "/market/ws", "/pm/ws"] {
         let socket = h.socket(path).unwrap();
         h.event(Event::WsOpened { socket });

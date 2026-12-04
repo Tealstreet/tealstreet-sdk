@@ -151,7 +151,10 @@ same `CancelOrders`/`CancelOrdersWithSymbols` command:
    on the entry's opposite side, and is reduce-only or on the entry's hedge
    position side. A leg this command already cancels is skipped. A matching leg
    that is `CANCELED`, `EXPIRED`, `REJECTED` or `FINISHED` has nothing left to
-   cancel; `TRIGGERING`, `TRIGGERED` or any other status may have a live child
+   cancel. Its held row ends as a confirmed cancel would end it, only when bound to
+   that leg's Binance ID: `FINISHED` as closed, the others as cancelled. A leg
+   Binance no longer finds carries no ID, so its held row is left to the orders
+   snapshot. `TRIGGERING`, `TRIGGERED` or any other status may have a live child
    order, so it is named, never counted as resolved. A cascaded PM
    leg's cancel is proven like any PM algo cancel (see PM algo cancel read-back).
 

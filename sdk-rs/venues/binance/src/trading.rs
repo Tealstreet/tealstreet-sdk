@@ -3280,6 +3280,12 @@ impl BinanceFutures {
             reduce_only: bool,
             algo_status: String,
         }
+        enum LegRead {
+            Live(String, u64),
+            /// Binance's own row reports the leg ended; its store row ends with it.
+            Ended(CancelTarget, OrderStatus),
+            Resolved,
+        }
         let protocol_now = cx.protocol_now();
         let pm = self.options.portfolio_margin;
         let link_layout = self.link().expect("only linked profiles cascade");
@@ -3289,6 +3295,7 @@ impl BinanceFutures {
             (self.paths.conditional_order, self.paths.conditional_order)
         };
         let mut bind = None;
+        let mut ended = None;
         let mut fill = None;
         let mut open_fill = None;
         // Held apart while its answer is decided, so the retained fill evidence can be read.
@@ -3491,7 +3498,10 @@ impl BinanceFutures {
                 let live = match body {
                     // The entry names this leg, so absence on a recent entry may be a
                     // placement still in flight; on an older one it was never placed.
-                    Err((UNKNOWN_ORDER | NO_SUCH_ORDER, _)) if cascade.settled => Ok(None),
+                    // Without Binance's ID no held row is ended; the orders snapshot decides it.
+                    Err((UNKNOWN_ORDER | NO_SUCH_ORDER, _)) if cascade.settled => {
+                        Ok(LegRead::Resolved)
+                    }
                     Err((UNKNOWN_ORDER | NO_SUCH_ORDER, _)) => {
                         Err("Binance has no record of it yet".to_owned())
                     }
@@ -3515,11 +3525,20 @@ impl BinanceFutures {
                             } else {
                                 row.algo_id.to_string()
                             };
+                            let target = |id| CancelTarget {
+                                id,
+                                symbol: row.symbol.clone(),
+                                native: Some(row.algo_id),
+                            };
                             match row.algo_status.as_str() {
-                                "NEW" => Ok((!cascade.cancelling.contains(&id))
-                                    .then_some((id, row.algo_id))),
-                                // Ended with no live child: a FINISHED leg's order has completed.
-                                "CANCELED" | "EXPIRED" | "REJECTED" | "FINISHED" => Ok(None),
+                                "NEW" if cascade.cancelling.contains(&id) => Ok(LegRead::Resolved),
+                                "NEW" => Ok(LegRead::Live(id, row.algo_id)),
+                                // Ended with no live child, mapped as the private stream maps
+                                // it: a FINISHED leg's order has completed.
+                                "CANCELED" | "EXPIRED" | "REJECTED" => {
+                                    Ok(LegRead::Ended(target(id), OrderStatus::Canceled))
+                                }
+                                "FINISHED" => Ok(LegRead::Ended(target(id), OrderStatus::Closed)),
                                 // A triggering or triggered leg may have a live child.
                                 status => Err(format!("its status is {status}")),
                             }
@@ -3529,7 +3548,7 @@ impl BinanceFutures {
                     },
                 };
                 match live {
-                    Ok(Some((id, native))) => {
+                    Ok(LegRead::Live(id, native)) => {
                         job.leg_names.insert(
                             id.clone(),
                             format!(
@@ -3573,7 +3592,8 @@ impl BinanceFutures {
                             });
                         }
                     }
-                    Ok(None) => {}
+                    Ok(LegRead::Ended(target, status)) => ended = Some((target, status)),
+                    Ok(LegRead::Resolved) => {}
                     Err(reason) => {
                         let note = Note::Open(cascade.leg_unknown(kind, &reason));
                         job.cascade_notes.push(note);
@@ -3590,6 +3610,10 @@ impl BinanceFutures {
         self.trading.jobs.insert(request.command, job);
         if let Some((symbol, client, native)) = bind {
             self.bind_strategy_native(&symbol, &client, native);
+        }
+        // Reconciled as a confirmed cancel would be: only a held row bound to this native ends.
+        if let Some((target, status)) = ended {
+            self.mark_captured_ended(cx, &[target], true, status);
         }
         if let Some((target, ack)) = fill {
             self.apply_cancel_ack(cx, &target, &ack);
@@ -6178,10 +6202,14 @@ fn canceled_status(status: &str) -> bool {
 }
 
 fn mark_canceled_preserving_closed(cx: &mut Cx<'_, Pending>, ids: &[String]) {
+    mark_ended_preserving_closed(cx, ids, OrderStatus::Canceled);
+}
+
+fn mark_ended_preserving_closed(cx: &mut Cx<'_, Pending>, ids: &[String], status: OrderStatus) {
     for id in ids {
         match cx.store.order(id) {
             Some(order) if order.status != OrderStatus::Closed => {
-                cx.store.set_order_status(id, OrderStatus::Canceled);
+                cx.store.set_order_status(id, status);
             }
             Some(_) => {}
             // A lost row has no row to end: the venue's answer ends its kept copy.
@@ -6326,6 +6354,16 @@ impl BinanceFutures {
         targets: &[CancelTarget],
         strategy: bool,
     ) {
+        self.mark_captured_ended(cx, targets, strategy, OrderStatus::Canceled);
+    }
+
+    fn mark_captured_ended(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        targets: &[CancelTarget],
+        strategy: bool,
+        status: OrderStatus,
+    ) {
         let mut unchanged = Vec::new();
         for target in targets {
             let current = self.cancel_target_is_current(cx, target, strategy);
@@ -6334,7 +6372,7 @@ impl BinanceFutures {
                 unchanged.push(target.id.clone());
             }
         }
-        mark_canceled_preserving_closed(cx, &unchanged);
+        mark_ended_preserving_closed(cx, &unchanged, status);
         self.fence_order_snapshots(cx);
     }
 
