@@ -167,12 +167,16 @@ export interface BuilderAuthorizationDetail {
 }
 export function builderAuthorizationOf(value: unknown): BuilderAuthorizationDetail | undefined;
 
+/** Closed warning causes emitted only from native refusal evidence. */
+export type OrderRefusalCause = 'REDUCE_ONLY_NO_POSITION' | 'POST_ONLY_WOULD_TAKE';
+
 /** Structured engine failure (`engine/src/error.rs`); `message` is the user-facing text. */
 export interface VenueErrorDetail {
   message: string;
   kind?: 'rejected' | 'invalidInput' | 'insufficientBalance' | 'authInvalid' | 'authExpired' | 'authPermission'
     | 'rateLimited' | 'network' | 'timeout' | 'venueUnavailable' | 'unsupported' | 'internal';
   outcome?: 'notSent' | 'rejected' | 'unknown';
+  /** Expected refusals: REDUCE_ONLY_NO_POSITION or POST_ONLY_WOULD_TAKE; absent without native proof. */
   causeCode?: string;
   historyDecode?: HistoryDecodeDetail;
   bingxWriteShape?: BingxWriteShapeDetail;

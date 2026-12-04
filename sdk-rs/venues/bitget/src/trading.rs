@@ -53,6 +53,34 @@ fn unproven_cancel_text(message: String) -> String {
 /// a pre-execution refusal.
 pub(crate) const CODES: CodeTable = CodeTable {
     rows: &[
+        // 22002: Classic: no position to close.
+        // https://www.bitget.com/legacy-docs/classic/affiliate/error-code/restapi
+        Row {
+            key: Key::Int(22002),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition),
+            only: None,
+        },
+        // 31008: Classic: no position for TP/SL.
+        // https://www.bitget.com/legacy-docs/classic/affiliate/error-code/restapi
+        Row {
+            key: Key::Int(31008),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition),
+            only: None,
+        },
+        // 25227: UTA: no position available to close.
+        // https://www.bitget.com/docs/uta/error-code/restapi
+        Row {
+            key: Key::Int(25227),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition),
+            only: None,
+        },
+        // 25601: UTA: no position for TP/SL.
+        // https://www.bitget.com/docs/uta/error-code/restapi
+        Row {
+            key: Key::Int(25601),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition),
+            only: None,
+        },
         Row {
             key: Key::Int(429),
             verdict: Verdict::Unknown(Some(ErrorKind::RateLimited)),
@@ -5431,5 +5459,70 @@ mod cancel_display_tests {
         let text = unproven_cancel_text("BTCUSDT target (confirmed [kept])".into());
         assert!(text.contains("target (confirmed [kept])"));
         assert_eq!(text.matches("Check your open orders").count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn typed_refusals_keep_unknown_statuses_and_codes_untyped() {
+        use safe_cex_engine::classify::{self, Intent, Native, NativeCode, Released};
+        for (code, cause) in [
+            (22002, "REDUCE_ONLY_NO_POSITION"),
+            (25227, "REDUCE_ONLY_NO_POSITION"),
+            (31008, "REDUCE_ONLY_NO_POSITION"),
+            (25601, "REDUCE_ONLY_NO_POSITION"),
+        ] {
+            let native = Native {
+                code: NativeCode::Int(code),
+                message: "localized native text",
+            };
+            for status in [200, 400, 408, 429, 500, 503] {
+                let response = safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body: "",
+                };
+                let fact = classify::fact(
+                    &CODES,
+                    Intent::Place,
+                    Released::Response(&response),
+                    Some(&native),
+                    "unchanged text",
+                );
+                let wire = serde_json::to_value(fact.error()).unwrap();
+                if matches!(status, 200 | 400) {
+                    assert_eq!(wire["causeCode"], cause, "code {code}");
+                    assert_eq!(wire["kind"], "rejected");
+                    assert_eq!(wire["outcome"], "rejected");
+                } else {
+                    assert!(wire.get("causeCode").is_none());
+                    assert_eq!(wire["outcome"], "unknown");
+                }
+                assert_eq!(wire["message"], "unchanged text");
+            }
+        }
+        let native = Native {
+            code: NativeCode::Int(99999999),
+            message: "No position Post Only",
+        };
+        let response = safe_cex_engine::Response {
+            status: 200,
+            headers: "",
+            body: "",
+        };
+        assert!(
+            classify::fact(
+                &CODES,
+                Intent::Place,
+                Released::Response(&response),
+                Some(&native),
+                "native"
+            )
+            .error()
+            .cause_code
+            .is_none()
+        );
     }
 }

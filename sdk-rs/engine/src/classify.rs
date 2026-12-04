@@ -36,6 +36,8 @@ impl SatisfiedIntent {
 pub enum Verdict {
     /// Proven pre-execution refusal: a write is `rejected`.
     Refused(ErrorKind),
+    /// A proven order refusal with a closed cause; grants no retry authority.
+    RefusedCause(crate::ErrorCause),
     /// Proven refusal that permits one re-signed resend.
     RefusedResend(ErrorKind),
     /// The answer does not prove the outcome: a write is `unknown`.
@@ -52,6 +54,7 @@ impl Verdict {
     pub fn kind(self) -> Option<ErrorKind> {
         match self {
             Self::Refused(kind) | Self::RefusedResend(kind) => Some(kind),
+            Self::RefusedCause(_) => Some(ErrorKind::Rejected),
             Self::Unknown(kind) => kind,
             Self::Satisfied(_) => None,
             Self::NonceRefused => Some(ErrorKind::InvalidInput),
@@ -62,7 +65,11 @@ impl Verdict {
     pub fn is_refusal(self) -> bool {
         matches!(
             self,
-            Self::Refused(_) | Self::RefusedResend(_) | Self::NonceRefused | Self::RateLimitRefused
+            Self::Refused(_)
+                | Self::RefusedCause(_)
+                | Self::RefusedResend(_)
+                | Self::NonceRefused
+                | Self::RateLimitRefused
         )
     }
 }
@@ -333,13 +340,17 @@ pub fn error(
     error.kind = verdict.kind();
     if intent != Intent::Read {
         error.outcome = match verdict {
-            Verdict::Refused(_) | Verdict::RefusedResend(_) | Verdict::RateLimitRefused => {
-                Some(Outcome::Rejected)
-            }
+            Verdict::Refused(_)
+            | Verdict::RefusedCause(_)
+            | Verdict::RefusedResend(_)
+            | Verdict::RateLimitRefused => Some(Outcome::Rejected),
             Verdict::Unknown(_) => Some(Outcome::Unknown),
             Verdict::Satisfied(_) => None,
             Verdict::NonceRefused => Some(Outcome::NotSent),
         };
+        if let Verdict::RefusedCause(cause) = verdict {
+            error.cause_code = Some(cause);
+        }
     }
     if let Some(native) = native {
         match native.code {
@@ -412,9 +423,7 @@ impl Fact {
     pub fn unproven(mut self) -> Self {
         self.verdict = Verdict::Unknown(self.verdict.kind());
         self.error.outcome = Some(Outcome::Unknown);
-        if self.error.cause_code == Some(crate::error::ErrorCause::OrderGone) {
-            self.error.cause_code = None;
-        }
+        self.error.cause_code = None;
         self
     }
 }
@@ -661,6 +670,7 @@ pub fn read(
         (Verdict::Unknown(_), _) => Some(header.map_or(ReadRetry::ReadFailure, ReadRetry::After)),
         (
             Verdict::Refused(_)
+            | Verdict::RefusedCause(_)
             | Verdict::Satisfied(_)
             | Verdict::NonceRefused
             | Verdict::RateLimitRefused,
@@ -679,6 +689,16 @@ pub fn assert_table(table: &CodeTable) {
         _ => true,
     };
     for (index, row) in table.rows.iter().enumerate() {
+        if let Verdict::RefusedCause(cause) = row.verdict {
+            assert!(
+                cause.order_refusal_str().is_some(),
+                "row {index}: not an order refusal cause"
+            );
+            assert!(
+                matches!(row.key, Key::Int(_) | Key::Text(_) | Key::Message(_)),
+                "row {index}: refusal causes require one exact native code"
+            );
+        }
         assert!(
             satisfied_ok(row),
             "row {index}: Satisfied needs a matching `only`"
@@ -746,7 +766,8 @@ pub fn assert_table(table: &CodeTable) {
     assert!(
         !matches!(
             table.unlisted,
-            Verdict::Satisfied(_)
+            Verdict::RefusedCause(_)
+                | Verdict::Satisfied(_)
                 | Verdict::RefusedResend(_)
                 | Verdict::NonceRefused
                 | Verdict::RateLimitRefused

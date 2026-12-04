@@ -1357,7 +1357,7 @@ impl Trading {
                             },
                             Intent::Place,
                         ),
-                        Verdict::Refused(_) | Verdict::RefusedResend(_)
+                        Verdict::Refused(_) | Verdict::RefusedCause(_) | Verdict::RefusedResend(_)
                     )
             });
             let partial_note = self
@@ -1455,7 +1455,7 @@ impl Trading {
             let replace_refused = matches!(call, Call::Replace { .. })
                 && matches!(
                     fact.verdict(),
-                    Verdict::Refused(_) | Verdict::RefusedResend(_)
+                    Verdict::Refused(_) | Verdict::RefusedCause(_) | Verdict::RefusedResend(_)
                 );
             let fact = if envelope.as_ref().is_ok_and(|e| e.code == 0) {
                 // A code-0 reply that still failed did not prove its change (EM6, DZG).

@@ -2534,12 +2534,15 @@ impl CommandWrites {
             // existing partial contract; do not invent execution uncertainty.
             None
         };
-        // An already-gone target is an expected refusal only when nothing else happened.
-        if error.cause_code.is_none() && fallback_cause == Some(crate::error::ErrorCause::OrderGone)
+        // Expected-refusal presentation is safe only when nothing else happened.
+        if error.cause_code.is_none()
+            && fallback_cause.is_some_and(crate::ErrorCause::expected_refusal)
         {
             error.cause_code = fallback_cause;
         }
-        if error.cause_code == Some(crate::error::ErrorCause::OrderGone)
+        if error
+            .cause_code
+            .is_some_and(crate::ErrorCause::expected_refusal)
             && error.outcome != Some(Outcome::Rejected)
         {
             error.cause_code = None;
