@@ -3365,3 +3365,16 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 | --- | ---: | ---: | ---: |
 | combined | 18817049 (job 144866772574) | 18719744 | 18828288 |
 | binance | 2648411 (job 144866773026) | 2564096 | 2659328 |
+
+## 2026-12-04 — #3962 raises caps at 744e2174
+
+Binance entry-cancel cascade, after the master merge of e2979bc4. At #3962 head `744e2174`, Rust SDK run 47303674327 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `e2979bc4` (this PR's base; master run 47303447397): combined +100185 B (master 18745975 B).
+Cause: #3962's entry-cancel TP/SL cascade in `sdk-rs/venues/binance` (and the asterdex `OpenOrder` initializer), in the combined package.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18846160 (job 144942074152) | 18828288 | 18856960 |
