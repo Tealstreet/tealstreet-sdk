@@ -101,6 +101,8 @@ pub enum Pending {
         incomplete: bool,
         /// An earlier product page of this chain skipped a malformed row.
         partial: bool,
+        /// The `load_catalogue` that started this chain.
+        generation: u64,
         invalid: bool,
     },
     Tickers {
@@ -162,6 +164,8 @@ pub struct Okx {
     /// Discovery retries wait out a rate-limit window the venue announced.
     discovery_paused_until: f64,
     catalogue_incomplete: bool,
+    /// Only the newest catalogue chain may prune what it does not list.
+    catalogue_generation: u64,
     ticker_reading: bool,
     ticker_refresh_pending: bool,
     live_tickers: safe_cex_engine::startup::LiveTickers,
@@ -269,6 +273,7 @@ impl Okx {
             startup: Default::default(),
             discovery_paused_until: 0.0,
             catalogue_incomplete: false,
+            catalogue_generation: 0,
             ticker_reading: false,
             ticker_refresh_pending: false,
             live_tickers: Default::default(),
@@ -468,6 +473,7 @@ impl Okx {
         rows: Vec<Market>,
         incomplete: bool,
         partial: bool,
+        generation: u64,
     ) {
         let private = self.options.eea && self.credentials.is_some();
         let scope = if private { "account" } else { "public" };
@@ -481,6 +487,7 @@ impl Okx {
                 scope_start: rows.len(),
                 incomplete,
                 partial,
+                generation,
                 rows,
                 invalid: false,
             },
@@ -514,7 +521,16 @@ impl Okx {
             return;
         }
         self.skipping_instruments.clear();
-        self.load_markets(cx, InstrumentType::Swap, Vec::new(), false, false);
+        self.catalogue_generation += 1;
+        let generation = self.catalogue_generation;
+        self.load_markets(
+            cx,
+            InstrumentType::Swap,
+            Vec::new(),
+            false,
+            false,
+            generation,
+        );
     }
 
     fn load_tickers(
@@ -1638,6 +1654,7 @@ impl Venue for Okx {
                 scope_start,
                 incomplete,
                 partial,
+                generation,
                 ..
             } => 'settle: {
                 let incomplete = incomplete || (invalid && rows.len() == scope_start);
@@ -1648,7 +1665,7 @@ impl Venue for Okx {
                     if let Some(context) = &discovery {
                         let _ = cx.finish_http_context(context);
                     }
-                    self.load_markets(cx, next, rows, incomplete, partial);
+                    self.load_markets(cx, next, rows, incomplete, partial, generation);
                     break 'settle;
                 }
                 self.catalogue_incomplete = incomplete;
@@ -1679,10 +1696,12 @@ impl Venue for Okx {
                     break 'settle;
                 }
                 let was_loaded = cx.store.loaded().markets;
-                // A complete catalogue drops what OKX no longer lists (a delisting);
-                // an instrument the account still holds a position or order in stays.
+                // The newest complete catalogue drops what OKX no longer lists (a
+                // delisting); a superseded chain only adds and updates. An instrument
+                // the account still holds a position or order in stays.
                 let rows_listed: HashSet<String> = rows.iter().map(|row| row.id.clone()).collect();
-                let listed = (!incomplete && !partial).then_some(&rows_listed);
+                let newest = generation == self.catalogue_generation;
+                let listed = (newest && !incomplete && !partial).then_some(&rows_listed);
                 let mut merged = cx.store.markets().to_vec();
                 let mut dropped: HashSet<String> = HashSet::new();
                 if let Some(listed) = &listed {

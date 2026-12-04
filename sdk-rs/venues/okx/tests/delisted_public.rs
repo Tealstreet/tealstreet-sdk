@@ -602,3 +602,91 @@ fn a_superseded_catalogue_chain_never_prunes_what_it_rejected() {
         e.store().markets()
     );
 }
+
+/// Codex #4089: an older complete catalogue chain settling after a newer
+/// complete one must not prune a market only the newer chain listed.
+#[test]
+fn a_superseded_complete_catalogue_chain_never_prunes_what_a_newer_one_listed() {
+    let mut e = engine(FixtureOptions {
+        eea: true,
+        ..FixtureOptions::default()
+    });
+    e.start(0.0);
+    let listed = format!("{MARKET},{}", MARKET.replace("BTC", "RVN"));
+    // A malformed ETH row makes the first catalogue partial, so it is re-read.
+    let malformed = MARKET
+        .replace("BTC", "ETH")
+        .replace(r#""ctType":"linear""#, r#""ctType":"""#);
+    let request = take_http(&mut prepared(&mut e, 0.0));
+    reply(
+        &mut e,
+        &request,
+        &envelope(&format!("{listed},{malformed}")),
+        1.0,
+    );
+    let request = take_http(&mut prepared(&mut e, 1.0));
+    reply(&mut e, &request, &envelope(""), 1.5);
+    let mut out = prepared(&mut e, 1.5);
+    let retry = out
+        .iter()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .expect("the partial catalogue's retry");
+    let tickers = format!("{TICKER},{}", TICKER.replace("BTC", "RVN"));
+    let request = take_http(&mut out);
+    reply(&mut e, &request, &envelope(&tickers), 2.0);
+    let request = take_http(&mut prepared(&mut e, 2.0));
+    reply(&mut e, &request, &envelope(""), 2.5);
+    let sockets = prepared(&mut e, 2.5);
+    let public = sockets
+        .iter()
+        .find_map(|a| match a {
+            Action::WsConnect { socket, url, .. } if url.ends_with("/public") => Some(*socket),
+            _ => None,
+        })
+        .unwrap();
+    e.handle(3.0, Event::WsOpened { socket: public });
+    prepared(&mut e, 3.0);
+    let symbol = e.store().market_by_id(RVN).unwrap().symbol.clone();
+    assert!(e.store().ticker(&symbol).is_some());
+
+    // The older chain: the retry's complete SWAP page lists only BTC.
+    let (timer, at) = retry;
+    e.handle(at, Event::TimerFired { timer });
+    let mut out = prepared(&mut e, at);
+    let older_swap = take_http(&mut out);
+    assert!(is_get(&older_swap, "instType=SWAP"), "{older_swap:?}");
+    reply(&mut e, &older_swap, &envelope(MARKET), at + 1.0);
+    let older_futures = take_http(&mut prepared(&mut e, at + 1.0));
+    assert!(is_get(&older_futures, "instType=FUTURES"));
+
+    // The newer chain: a refusal reads the catalogue, which lists BTC and RVN.
+    ws(
+        &mut e,
+        public,
+        &native_refusal("funding-rate").replace(RVN, "BTC-USDT-SWAP"),
+    );
+    let mut out = prepared(&mut e, at + 2.0);
+    let newer_swap = take_http(&mut out);
+    assert!(is_get(&newer_swap, "instType=SWAP"), "{newer_swap:?}");
+    reply(&mut e, &newer_swap, &envelope(&listed), at + 3.0);
+    let newer_futures = take_http(&mut prepared(&mut e, at + 3.0));
+    reply(&mut e, &newer_futures, &envelope(""), at + 4.0);
+    prepared(&mut e, at + 4.0);
+    assert!(e.store().market_by_id(RVN).is_some());
+
+    reply(&mut e, &older_futures, &envelope(""), at + 5.0);
+    prepared(&mut e, at + 5.0);
+    assert!(
+        e.store().market_by_id(RVN).is_some(),
+        "{:?}",
+        e.store().markets()
+    );
+    assert!(
+        e.store().ticker(&symbol).is_some(),
+        "{:?}",
+        e.store().tickers()
+    );
+}
