@@ -3342,3 +3342,17 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18726137 (job 144865108748) | 18721792 | 18737152 |
+
+## 2026-12-04 — #3869 raises caps at 662786f9
+
+Unknown telemetry for binance, bingx and bitget, after the master merge of e2979bc4. At #3869 head `662786f9`, Rust SDK run 47303703716 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `e2979bc4` (this PR's base; master run 47303447397): bingx +3518 B (master 2480622 B), combined +9571 B (master 18745975 B).
+Cause: #3869's Unknown-outcome telemetry in `sdk-rs/venues/binance`, `bingx` and `bitget`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18755546 (job 144942017180) | 18749440 | 18765824 |
+| bingx | 2484140 (job 144942017396) | 2481152 | 2494464 |
