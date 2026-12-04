@@ -28,6 +28,21 @@ pub(super) struct Proof {
     pub outcome: Option<Result<(), VenueError>>,
     /// A ModifyOrder: only its `tx` can prove it, and its receipt names the order.
     modify: bool,
+    target: Option<ModifyTarget>,
+    /// The modify tx's venue `transaction_time` in ms (µs precision), once read back executed.
+    executed_at: Option<f64>,
+}
+/// The stored row a proven plain limit modify leaves (TEAL-219).
+pub(super) struct ModifyTarget {
+    /// The (price, amount) the row read when the edit was planned.
+    pub observed: (f64, f64),
+    /// The modify's native price and its tick, in store units.
+    pub price: (f64, f64),
+    /// The filled amount when planned, and the native size the modify leaves (every
+    /// plain modify sends one, a price-only edit too) and its step, in store units.
+    pub size: (f64, f64, f64),
+    /// The account's unordered-write count when the edit was planned.
+    pub planned: u64,
 }
 /// What a row's status can prove depends on how the order executes.
 #[derive(Clone, Copy)]
@@ -84,12 +99,15 @@ impl Proof {
             verdicts: HashMap::new(),
             outcome: None,
             modify: false,
+            target: None,
+            executed_at: None,
         }
     }
     pub(super) fn modify(
         receipt: PendingPlacement,
         id: String,
         hash: String,
+        target: Option<ModifyTarget>,
         deadline: f64,
         token: u64,
     ) -> Self {
@@ -105,7 +123,14 @@ impl Proof {
             verdicts: HashMap::new(),
             outcome: None,
             modify: true,
+            target,
+            executed_at: None,
         }
+    }
+    /// A plain limit modify reads its census once proven, not at the ACK: one answered
+    /// before the tx read-back cannot be ordered against it and would block the move.
+    pub(super) fn defers_census(&self) -> bool {
+        self.modify && self.target.is_some()
     }
     /// Orders already proven live, kept as evidence when the batch ends Unknown.
     pub(super) fn live(&self) -> Vec<String> {
@@ -140,6 +165,23 @@ struct OrderRow {
     #[serde(default)]
     filled_base_amount: Option<Amount>,
 }
+/// A tx time as a number or numeric text; anything else is ignored, not an error.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TxTime {
+    Number(f64),
+    Text(String),
+    Other(serde::de::IgnoredAny),
+}
+impl TxTime {
+    fn value(&self) -> Option<f64> {
+        match self {
+            Self::Number(n) => Some(*n),
+            Self::Text(text) => text.parse().ok(),
+            Self::Other(_) => None,
+        }
+    }
+}
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Amount {
@@ -164,6 +206,10 @@ struct TxReply {
     event_info: String,
     #[serde(default)]
     message: String,
+    /// The sequencer's time for the tx (µs; units detected as for frames), the clock
+    /// order frames are stamped with. Read leniently: it must never fail the proof.
+    #[serde(default)]
+    transaction_time: Option<TxTime>,
 }
 
 /// Refused through the engine's one reduce-only reason, not the words below.
@@ -482,6 +528,11 @@ impl Lighter {
                     }
                     // A placement's executed tx can still cancel its order; a modify's cannot.
                     Some(status) if proof.modify && executed(status) => {
+                        proof.executed_at = reply
+                            .as_ref()
+                            .and_then(|r| r.transaction_time.as_ref()?.value())
+                            .filter(|time| time.is_finite() && *time > 0.0)
+                            .map(crate::account::venue_millis);
                         proof.verdicts.insert(id, Verdict::Live);
                     }
                     _ => {}
@@ -536,6 +587,63 @@ impl Lighter {
         self.proof_schedule(cx);
     }
 
+    /// A proven modify moves its stored row when the proof concludes: with the
+    /// private socket down no frame follows (TEAL-219).
+    /// With the tx's venue time, the row moves only if every write since planning
+    /// is stamped before the tx. Without it, only a row still reading as planned moves.
+    fn apply_proven_modify(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        id: &str,
+        target: &ModifyTarget,
+        executed_at: Option<f64>,
+    ) {
+        // A frame-fed page's rows come from its source, which records no write to
+        // order against the proof; the source streams the edit instead.
+        if cx.frame_fed() {
+            return;
+        }
+        let Some(before) = cx.store.order(id).cloned() else {
+            return;
+        };
+        if before.status != OrderStatus::Open {
+            return;
+        }
+        let (planned_filled, left, step) = target.size;
+        let (price, tick) = target.price;
+        // Within half a native unit: a one-tick edit elsewhere is never "as planned".
+        let on_unit = |got: f64, want: f64, unit: f64| (got - want).abs() < unit / 2.0;
+        let as_planned = on_unit(before.price, target.observed.0, tick)
+            && on_unit(before.amount, target.observed.1, step);
+        let movable = match executed_at {
+            Some(at) => {
+                let movable = self.modify_movable(id, at, target.planned);
+                self.record_modify_executed(id, at);
+                movable
+            }
+            // Without a tx time a changed fill may or may not predate the modify.
+            None => as_planned && before.filled == planned_filled,
+        };
+        if !movable {
+            return;
+        }
+        // The modify left `left` unfilled: the total is that plus the filled amount it
+        // executed against, which every write since planning predates (or, untimed, is
+        // still planning's).
+        let total = num::adjust(before.filled + left, step);
+        // The move changes no fill, so `last_update` keeps the write that set it: a later
+        // amend's execution veto reads the boundary it would without the move, never the
+        // local clock, which may be skewed either way from the venue's.
+        cx.store.update_order(id, |order| {
+            order.price = price;
+            order.amount = total;
+            order.remaining = num::decimal_subtract(total, order.filled).max(0.0);
+            let extra = order.extra.get_or_insert_with(OrderExtra::default);
+            extra.remaining_native = Some(order.remaining);
+            extra.remaining_notional = Some(order.remaining * order.price);
+        });
+    }
+
     /// Every placement proven: resolve or refuse the receipt and release the
     /// Plan. A mix of live and refused orders stays pending, hence Unknown.
     fn proof_conclude(&mut self, cx: &mut Cx<'_, Pending>, token: u64) -> bool {
@@ -556,6 +664,9 @@ impl Lighter {
         let ids = proof.ids.clone();
         let receipt = proof.receipt.take();
         let modify = proof.modify;
+        let deferred_census = proof.defers_census();
+        let target = proof.target.take();
+        let executed_at = proof.executed_at;
         let outcome = if let (true, Some((_, native))) = (modify, refused.first()) {
             let error = VenueError::new(format!("Lighter order not changed: {native}"))
                 .kind(ErrorKind::Rejected)
@@ -602,6 +713,9 @@ impl Lighter {
             )))
         };
         if outcome.is_ok() {
+            if let (true, Some(target)) = (modify, &target) {
+                self.apply_proven_modify(cx, &ids[0], target, executed_at);
+            }
             let job = self.trading.active.as_mut().unwrap();
             job.ids.extend(ids);
             job.effective = true;
@@ -615,7 +729,9 @@ impl Lighter {
         if let Some(timer) = self.trading.proof_timer.take() {
             cx.clear_timer(timer);
         }
-        if outcome.is_err() {
+        if deferred_census {
+            self.refresh_orders_after_write(cx);
+        } else if outcome.is_err() {
             self.refresh_orders(cx);
         }
         let job = self.trading.active.as_mut().unwrap();
