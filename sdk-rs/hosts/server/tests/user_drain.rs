@@ -306,9 +306,10 @@ async fn self_fence_parks_and_same_box_reconnect_gets_the_retained_notice() {
         let app = support::app(config, Verifier::unsigned());
         let init: InitPayload = serde_json::from_value(json!({"accountName":"acct","exchangeName":"bybit","key":"k"})).unwrap();
         let now = now_ms();
-        let beat = |sequence, issued| router_lease::Heartbeat { r#box:"exchange-01".into(), issued_at:issued,
-            users:vec![router_lease::Assertion { user_id:"target".into(), owner_epoch:1, sequence, not_after:issued+1500 }] };
-        app.registry.router_leases.accept(&beat(1, now)).unwrap();
+        let beat = |sequence, issued, lasts| router_lease::Heartbeat { r#box:"exchange-01".into(), issued_at:issued,
+            users:vec![router_lease::Assertion { user_id:"target".into(), owner_epoch:1, sequence, not_after:issued+lasts }] };
+        // Setup and init run under a long lease, so a slow start cannot fence them first.
+        app.registry.router_leases.accept(&beat(1, now, 45_000)).unwrap();
         let account = testing::trading_account(&app.registry, "target", &init);
         let address = support::serve(app.clone()).await;
         let mut page = Page::open(&address, &token("target"), None).await;
@@ -318,15 +319,14 @@ async fn self_fence_parks_and_same_box_reconnect_gets_the_retained_notice() {
         page.until("native-frame", |d| d["data"]["activeChasers"].as_array().is_some_and(|rows| rows.len() == 1)).await;
         // Parked accounts count too: no live socket is needed to expire a lease.
         page.close().await;
-        tokio::time::sleep(Duration::from_millis(1600)).await;
+        app.registry.router_leases.accept(&beat(2, now_ms(), 100)).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
         app.registry.park_expired_router_leases();
         assert!(app.registry.user_lease_fenced("target"));
         tokio::time::timeout(Duration::from_secs(2), async {
             while account.running.any() { tokio::time::sleep(Duration::from_millis(1)).await; }
         }).await.unwrap();
-        let mut renewed = beat(2, now_ms());
-        renewed.users[0].not_after = renewed.issued_at + 45_000;
-        app.registry.router_leases.accept(&renewed).unwrap();
+        app.registry.router_leases.accept(&beat(3, now_ms(), 45_000)).unwrap();
         let _fresh = testing::trading_account(&app.registry, "target", &init);
         let holdings = testing::holdings(&app.registry);
         assert_eq!(holdings.len(), 1);
