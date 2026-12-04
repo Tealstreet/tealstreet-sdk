@@ -3186,3 +3186,12 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18709389 (job 144803745585) | 18703360 | 18719744 |
+
+## 2026-12-04 — #4087 raises caps at 94f2bfb7
+
+TEAL-292 (#4087) At #4087 head `94f2bfb7`, Rust SDK run 47287678253 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitget | 3069296 (job 144889117168) | 3068928 | 3080192 |
