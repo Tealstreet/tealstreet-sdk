@@ -21,6 +21,8 @@ const deferred = <T>() => {
   return { promise, resolve, reject };
 };
 
+class UnboundAccountError extends Error {}
+
 const fixture = () => {
   const market = {
     symbol: 'BTCUSDT',
@@ -44,13 +46,21 @@ const fixture = () => {
   const b: HostExchange = { name: 'binance', store: store(20), placeOrder: bWrite };
   let current = a;
   const writes: HostWriteEvent[] = [];
+  // Like the web host, an account with no live connection throws rather than returning undefined.
+  const bound = (account: string) => {
+    if (account !== 'main') throw new UnboundAccountError(`Cancelled: account changed (${account})`);
+    return current;
+  };
   const host: HostBindings = {
-    getExchange: () => current,
-    getStore: () => current.store,
+    getExchange: bound,
+    getStore: (account) => bound(account).store,
     readActiveAccount: () => 'main',
     readActiveSymbol: () => 'BTCUSDT',
     readStreamingAccounts: () => ['main'],
-    readAllAccounts: () => [{ name: 'main', exchange: 'binance' }],
+    readAllAccounts: () => [
+      { name: 'main', exchange: 'binance' },
+      { name: 'spare', exchange: 'binance' },
+    ],
     readOrderbook: () => undefined,
     onWrite: (event) => writes.push(event),
   };
@@ -193,6 +203,59 @@ const ordinaryWrites = {
   setMarginType: (a: CoreAdapter) => a.setMarginType('BTCUSDT', 'cross', 'main'),
   runCommand: (a: CoreAdapter) => a.runCommand('buy 1', { account: 'main', depth: 1 }),
 };
+
+describe('accounts without a live connection at run start', () => {
+  const run = (host: HostBindings, fn: ScriptRecord['fn']) =>
+    runScript(
+      {
+        ...record,
+        capabilities: { ...record.capabilities, accounts: ['main', 'spare'], writes: ['placeOrder', 'placeOrders'] },
+        fn,
+      },
+      '',
+      {
+        adapter: createCoreAdapter(host),
+        transpile: async (source) => source,
+        runtime: { mountedTargets: ['core'], coreApiVersion: CORE_API_VERSION },
+        invokedFrom: 'cli',
+      },
+    );
+
+  it.each(['main', ''])(
+    'a disconnected account does not block a write to a connected one (active=%j)',
+    async (active) => {
+      const f = fixture();
+      const result = await run({ ...f.host, readActiveAccount: () => active }, async (_args, api) => {
+        const placed = await api.exchange.placeOrder({ ...order, account: 'main' });
+        api.io.return(placed.orderIds[0]);
+      });
+      expect(result).toMatchObject({ ok: true, returnValue: 'a-id' });
+      expect(f.aWrite).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('a write to the disconnected account gets the host refusal and nothing else is affected', async () => {
+    const f = fixture();
+    const seen: unknown[] = [];
+    const result = await run(f.host, async (_args, api) => {
+      seen.push(await api.exchange.placeOrder({ ...order, account: 'spare' }).catch((error: Error) => error));
+      seen.push(await api.exchange.placeOrder({ ...order, account: 'main' }));
+    });
+    expect(seen[0]).toBeInstanceOf(UnboundAccountError);
+    expect(seen[1]).toEqual({ orderIds: ['a-id'] });
+    expect(result.ok).toBe(true);
+  });
+
+  it('an empty batch on a disconnected active account stays a no-op', async () => {
+    const f = fixture();
+    let placed: unknown;
+    const result = await run({ ...f.host, readActiveAccount: () => 'spare' }, async (_args, api) => {
+      placed = await api.exchange.placeOrders([]);
+    });
+    expect(result.ok).toBe(true);
+    expect(placed).toEqual({ orderIds: [] });
+  });
+});
 
 describe('ordinary write publication ownership', () => {
   for (const [method, invoke] of Object.entries(ordinaryWrites)) {

@@ -172,14 +172,14 @@ const buildExchange = (
   inheritedRunCommandDepth: number,
   assertAccountOwner: (account: string) => void,
 ): CoreExchange => {
-  const gateAccount = (account: string): string => {
+  const gateAccount = (account: string, sends = true): string => {
     const exch = accountToExchange[account];
     if (exch) {
       // Cast is safe — the dispatcher pre-built the map from canonical
       // ExchangeName values via `getAccounts()`.
       validateExchangeCapability(exch as Parameters<typeof validateExchangeCapability>[0], capabilities);
     }
-    assertAccountOwner(account);
+    if (sends) assertAccountOwner(account);
     return account;
   };
 
@@ -194,7 +194,8 @@ const buildExchange = (
       // Resolve once — placeOrders is a batch against one account by
       // design. If callers pass mixed `opts.account`s, only the first
       // is honored; the rest are coerced.
-      const account = gateAccount(resolve(list[0]));
+      // An empty batch is the proxy's no-op, so it needs no owner.
+      const account = gateAccount(resolve(list[0]), list.length > 0);
       const rewritten = list.map((o: PlaceOrderOptions) => ({ ...o, account }));
       return proxy.callWrite('placeOrders', [rewritten]);
     },

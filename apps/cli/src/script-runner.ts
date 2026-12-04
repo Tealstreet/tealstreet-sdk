@@ -159,7 +159,8 @@ export const runScriptFromHostWithAdapter = async (
 
   const result = await runScript(record, rawArgs, ctx);
   ownerSession.assertCurrent();
-  for (const [account, checkOwner] of selectedOwners) {
+  // A failed run already skips capture-writeback and keeps its own error.
+  for (const [account, checkOwner] of result.ok ? selectedOwners : []) {
     try {
       checkOwner();
     } catch {

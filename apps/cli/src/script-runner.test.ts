@@ -226,6 +226,32 @@ it.each([
   }
 });
 
+it('keeps a failed body error when the owner also changed', async () => {
+  let replaced = false;
+  const adapter: CoreAdapter = {
+    ...buildStubAdapter(),
+    captureAccountOwners: () => () => {
+      if (replaced) throw new Error('owner check');
+    },
+  };
+  const result = await runScriptFromHostWithAdapter(
+    { adapter, transpile: identityTranspile },
+    {
+      record: buildRecord({
+        capabilities: baseCaps({ accounts: ['mybybit'], writes: ['placeOrder'] }),
+        fn: async (_args, api) => {
+          await api.exchange.placeOrder({ symbol: 'BTCUSDT', side: OrderSide.Buy, type: OrderType.Market, amount: 1 });
+          replaced = true;
+          throw new Error('script body failed');
+        },
+      }),
+      rawArgs: '',
+      invokedFrom: 'cli',
+    },
+  );
+  expect(result).toMatchObject({ ok: false, error: 'script body failed' });
+});
+
 // ───────────────────────────────────────────────────────────────────────────
 // Tests
 // ───────────────────────────────────────────────────────────────────────────

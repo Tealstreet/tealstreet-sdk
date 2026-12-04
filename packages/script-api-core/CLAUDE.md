@@ -87,6 +87,9 @@ venue.
 A replacement under the same account name is a new owner. `runScript` captures
 all known account owners before its first await and checks the selected owner
 before every write; a newly connected or replaced account requires a new run.
+Capture tolerates a host that throws for an account with no live connection
+(the web does): that account is unbound for the run, its own writes get the
+host's refusal as on master, and writes to other accounts are unaffected.
 `closePosition` captures its exchange at entry and checks it between legs.
 Replacement stops the remaining legs instead of transferring old positions to
 the replacement exchange. A host may refuse that next leg itself (the web throws

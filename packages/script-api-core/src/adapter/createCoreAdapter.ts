@@ -212,9 +212,19 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         ...host.readStreamingAccounts(),
         host.readActiveAccount(),
       ]);
-      const owners = new Map([...names].map((account) => [account, host.getExchange(account)]));
+      // A host may throw for an account with no live connection (the web
+      // does); that account is unbound for this run and refuses only its own writes.
+      const owners = new Map<string, HostExchange | undefined>();
+      for (const account of names) {
+        try {
+          owners.set(account, host.getExchange(account));
+        } catch {
+          owners.set(account, undefined);
+        }
+      }
       return (account) => {
         const owner = owners.get(account);
+        // Pre-send: a host refusal here propagates, as master's lookup did.
         const current = host.getExchange(account);
         if (owner === undefined && current === undefined) {
           throw new Error(`exchange not connected for account '${account}'`);
