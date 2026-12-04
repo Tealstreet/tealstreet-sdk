@@ -3770,3 +3770,16 @@ Cause: #3983's AsterDEX entry-cancel TP/SL cascade in `sdk-rs/venues/asterdex`.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18799879 (job 145138118291) | 18788352 | 18810880 |
+
+## 2026-12-04 — #3983 raises caps at f89d3c2c
+
+AsterDEX entry-cancel cascade (TEAL-181) final, after master aeb9a994. At #3983 head `f89d3c2c`, Rust SDK run 47390982435 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `aeb9a994` (CI's merged master; master run 47390681594): combined +21343 B (master 18943057 B).
+Cause: #3983's AsterDEX entry-cancel TP/SL cascade in `sdk-rs/venues/asterdex`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18964400 (job 145245513307) | 18954240 | 18974720 |
