@@ -8,3 +8,7 @@ post-only move onto the live best quote. See `sdk-rs/venues/grvt/README.md` "Lim
 An amend that aborts after GRVT acknowledged its cancel leaves the row Canceling, and that
 lifecycle's frames pass a census tombstone until a terminal frame, which keeps the known
 native id when it omits one (TEAL-278). See `README.md` "Acknowledged amend cancels".
+
+Cancelling an unfilled GRVT bracket entry also cancels its linked TP/SL legs
+(TEAL-183), as on OKX; a partly filled entry keeps them. Link and failure rules:
+`sdk-rs/venues/grvt/README.md` "Entry-cancel TP/SL cascade".

@@ -259,7 +259,7 @@ impl Grvt {
             },
         );
     }
-    fn send_request(&mut self, cx: &mut Cx<'_, Pending>, mut pending: Pending) {
+    fn send_request(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending) {
         if let Job::BookQuery(request) = pending.job {
             self.book_query_send(cx, *request);
             return;
@@ -268,6 +268,9 @@ impl Grvt {
             self.candle_send(cx, *request);
             return;
         }
+        let Some(mut pending) = self.trade_send_gate(cx, pending) else {
+            return;
+        };
         if let Job::Trade(request) = &pending.job
             && let Err(error) = self.trade_pending_guard(cx, request)
         {
