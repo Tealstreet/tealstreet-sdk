@@ -49,8 +49,31 @@ reports these decisions without making them.
 | Trading-stop, partial-stop replacement | Native category, symbol and position index |
 | Leverage, margin mode, position mode | Native symbol/coin scope or setting endpoint |
 
-Partial TP/SL edits cancel then replace. Replacement payloads use native default
-Market execution and omit conditional Limit fields for Full and Partial modes.
+Linear Market Partial TP/SL trigger moves that retain the same kind and quantity
+first use `/v5/order/amend` with the existing `orderId` and `triggerPrice` (TEAL-312).
+The native trigger is rounded to the market tick and validated again at release;
+the fallback retains its existing raw-trigger payload and validation.
+The ack retains the existing row and requests the normal amend census; it never
+cancels or synthesizes a replacement. Price/input refusals, gone orders, auth
+errors and uncertain replies end the edit without cancellation. Only a definite,
+uncontradicted `110060` unsupported-TP/SL-modification reply enables the guarded
+cancel/replace fallback. Echoing only its own `orderId` does not contradict it;
+any other ID or field does. Its cancellation repeats the original order, position
+and reference checks at release. Limit stops, inverse, HyroTrader, quantity changes
+and conversion between SL and TP retain their existing replacement semantics.
+Trigger-only native amendments would leave a Limit stop's execution price unchanged,
+and inverse native amendments have not been verified live.
+
+The live probe on 2026-12-03 used minimum-notional DOGEUSDT positions through the
+shared Tealstreet transport. Both Partial and Full LastPrice market SLs kept their
+IDs on accepted trigger edits. An immediately triggering price returned `10001`
+and left the same untriggered stop at its previous price. After natural execution,
+amend returned `110001` (`order not exists or too late to replace`); history kept
+the filled stop and the position was flat. This verifies trigger edits, not native
+quantity editing or SL/TP conversion. Full stops keep their position-update path.
+
+Replacement payloads use native default Market execution and omit conditional
+Limit fields for Full and Partial modes.
 
 **Exactly one stop (AGT-34).** Once the cancel has landed, the plan ends with
 exactly one live stop (the replacement or the old stop put back) or says plainly
