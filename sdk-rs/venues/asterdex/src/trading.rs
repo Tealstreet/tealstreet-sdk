@@ -669,6 +669,19 @@ impl AsterDex {
             .retain(|_, job| !job.plan.as_ref().is_some_and(|plan| plan.owner() == owner));
     }
 
+    /// An engine-sealed Plan never reaches `advance_trade`'s terminal: drop its job,
+    /// and with it the placement and route reservations admission still counts.
+    pub(crate) fn retire_trade_owner(
+        &mut self,
+        owner: &safe_cex_engine::request_context::HttpOwnerRetirement,
+    ) {
+        self.trading.jobs.retain(|_, job| {
+            !job.plan
+                .as_ref()
+                .is_some_and(|plan| owner.matches_plan(plan))
+        });
+    }
+
     pub(crate) fn on_trade_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
         let prune_on_refusal = matches!(&command, Command::CancelSymbolOrders { .. });
         let (id, job) = match command {

@@ -944,6 +944,55 @@ fn a_reopened_leg_this_client_never_routed_takes_no_placement_capacity() {
 }
 
 #[test]
+fn an_engine_sealed_cascade_cancel_releases_its_placement_capacity() {
+    let mut h = Harness::new();
+    let mut opts = limit();
+    opts["takeProfit"] = json!(9500.09);
+    h.place(opts);
+    let placed = h.take(Method::Post);
+    let client = query(&placed, "newClientOrderId").unwrap();
+    let leg = format!("{}t", &client[..28]);
+    h.reply(placed, r#"{"orderId":100}"#);
+    let tp = h.take(Method::Post);
+    h.reply(tp, r#"{"orderId":102}"#);
+    h.cancel(&["100", "102"]);
+    let cancel = h.take_cancel("100");
+    h.reply(
+        cancel,
+        &row("100", &client, "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    let own = h.take_cancel("102");
+    h.reply(own, "{}");
+    let read = h.expect_read();
+    h.reply(
+        read,
+        &row("102", &leg, "TAKE_PROFIT_MARKET", "SELL", "NEW", "0"),
+    );
+    // The engine seals this 502 itself, so the command's own terminal never runs.
+    let again = h.take_cancel("102");
+    h.reply_status(again, 502, "Bad Gateway");
+    assert!(h.failure(2).contains("may still be open"));
+    // Only 102's route is live: the cancelled entry holds no slot afterwards.
+    let value: PlaceOrderOpts = serde_json::from_value(limit()).unwrap();
+    h.command(Command::PlaceOrders {
+        command: 20,
+        orders: vec![value; 9_999],
+    });
+    assert!(
+        !h.done.iter().any(|(id, _)| *id == 20),
+        "{:?}",
+        h.result(20)
+    );
+    h.take(Method::Post);
+    h.command(Command::CancelOrders {
+        command: 3,
+        ids: vec!["102".into()],
+    });
+    let retry = h.take_cancel("102");
+    assert_eq!(query(&retry, "symbol").as_deref(), Some("BTCUSDT"));
+}
+
+#[test]
 fn a_v3_cascade_reads_and_cancels_on_the_v3_routes() {
     let mut h = Harness::options(v3_options());
     h.engine.store_mut().set_orders(vec![

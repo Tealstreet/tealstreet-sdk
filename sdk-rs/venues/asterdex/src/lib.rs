@@ -1480,6 +1480,13 @@ impl Venue for AsterDex {
         self.discard_trade_owner(owner);
     }
 
+    fn on_http_owner_retired(
+        &mut self,
+        owner: &safe_cex_engine::request_context::HttpOwnerRetirement,
+    ) {
+        self.retire_trade_owner(owner);
+    }
+
     fn on_sign_error(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: VenueError) {
         cx.with_startup_request_failure(pending, error, |cx, pending, error| match pending {
             Pending::Signed(request) if request.plan_write() => {
