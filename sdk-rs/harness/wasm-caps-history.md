@@ -3218,3 +3218,16 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 | --- | ---: | ---: | ---: |
 | combined | 18720252 (job 144864258546) | 18719744 | 18731008 |
 | lighter | 2519299 (job 144864259192) | 2518016 | 2530304 |
+
+## 2026-12-04 — #4089 raises caps at ad61fdaf
+
+OKX/Bybit retire refused public topics (round 4). At #4089 head `ad61fdaf`, Rust SDK run 47354503818 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `07fe166d` (this PR's base; master run 47290141569): combined +52660 B (master 18720414 B).
+Cause: #4089's topic-retirement code in `sdk-rs/venues/okx` and `sdk-rs/venues/bybit`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18773074 (job 145116882228) | 18731008 | 18784256 |
