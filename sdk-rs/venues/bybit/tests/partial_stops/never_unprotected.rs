@@ -35,6 +35,10 @@ fn edit_to(h: &mut Harness, command: u32, id: &str, price: Option<f64>, amount: 
         price,
         amount,
     });
+    if price.is_some() && amount.is_none() {
+        h.await_request("/v5/order/amend");
+    }
+    h.refuse_native_amend();
     h.respond(
         "/v5/order/cancel-batch",
         200,
