@@ -1535,3 +1535,11 @@ fn order_gone_marks_only_a_proven_refusal() {
     assert!(matches!(uncertain.verdict(), Verdict::Unknown(_)));
     assert_eq!(uncertain.order_gone().error().cause_code, None);
 }
+#[test]
+fn post_only_refusal_has_a_typed_cause_without_changing_legacy_text() {
+    let error = crate::VenueError::post_only_refused("native refusal", "native refusal");
+    assert_eq!(
+        serde_json::to_value(error).unwrap()["causeCode"],
+        "POST_ONLY_WOULD_TAKE"
+    );
+}

@@ -1030,7 +1030,12 @@ impl Coinbase {
                                     |c| {
                                         let message = format!("drb RPC refusal/error {c}");
                                         // A proven 11054 post_only_reject ends with the engine reason.
-                                        if c == 11054 && matches!(f.verdict, Verdict::Refused(_)) {
+                                        if c == 11054
+                                            && matches!(
+                                                f.verdict,
+                                                Verdict::Refused(_) | Verdict::RefusedCause(_)
+                                            )
+                                        {
                                             safe_cex_engine::error::post_only_refused_text(&message)
                                         } else {
                                             message
@@ -1051,7 +1056,10 @@ impl Coinbase {
                                     );
                                 }
                                 unknown &= matches!(f.verdict, Verdict::Unknown(_));
-                                if matches!(f.verdict, Verdict::Refused(_)) {
+                                if matches!(
+                                    f.verdict,
+                                    Verdict::Refused(_) | Verdict::RefusedCause(_)
+                                ) {
                                     self.trading_drb.recovery.remove(&call.key());
                                 } else if let Some(recovery) =
                                     self.trading_drb.recovery.get_mut(&call.key())

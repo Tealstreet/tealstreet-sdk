@@ -570,6 +570,8 @@ fn rejection_error(raw: &RawValue, order: &Order) -> Option<VenueError> {
     };
     // Translate only the native post-only and reduce-only rejections, retaining
     // their typed diagnostics.
+    // canceled-post-only: the native status proves a post-only crossing.
+    // https://apidocs.lighter.xyz/docs/websocket-reference
     Some(if reject_reason == Some(RejectReason::PostOnly) {
         VenueError::post_only_refused(
             "Post-only order would execute immediately as taker; not placed.",

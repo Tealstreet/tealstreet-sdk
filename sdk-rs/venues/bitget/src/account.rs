@@ -2682,6 +2682,23 @@ impl BitgetFutures {
                     let Some(order) = orders.first() else {
                         continue;
                     };
+                    // post_only_cancel: native cancelReason on the private order channel.
+                    // https://www.bitget.com/api-doc/contract/websocket/private/Orders-Channel
+                    if raw.cancel_reason == "post_only_cancel"
+                        && order.status == OrderStatus::Canceled
+                        && !self
+                            .account
+                            .terminal
+                            .get(&order.id)
+                            .is_some_and(|until| *until > cx.now)
+                    {
+                        let error = VenueError::post_only_refused(
+                            "Bitget post-only order cancelled",
+                            raw.cancel_reason.as_ref(),
+                        )
+                        .venue_code("post_only_cancel");
+                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                    }
                     useful = true;
                     let status = raw_status(&raw);
                     let explicit_fill = matches!(

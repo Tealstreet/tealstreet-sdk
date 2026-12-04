@@ -100,11 +100,11 @@ const CODES: CodeTable = CodeTable {
         // Price band: min/max buy, min/max sell ("Order maximum sell price is
         // 302,471 USDT"), each with order ID 0 (live capture 2026-12-01).
         refused(Key::Range(102122, 102125), ErrorKind::Rejected),
-        // "Post-only amend rejected, order would immediately match": the order
-        // stayed resting, unchanged (live capture 2026-12-01).
+        // 102060: post-only amend would match; the order stayed unchanged (capture 2026-12-01).
+        // https://docs.blofin.com/index.html#amend-order
         Row {
             key: Key::Int(102060),
-            verdict: Verdict::Refused(ErrorKind::Rejected),
+            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::PostOnlyWouldTake),
             only: Some(Intent::Amend),
         },
         // Internal error: proves nothing.
@@ -4551,5 +4551,65 @@ mod notification_guard_tests {
         assert_eq!(shown.message.matches("Check your open orders").count(), 1);
         let original = VenueError::new("declined").outcome(Outcome::Rejected);
         assert_eq!(unknown_guidance(original.clone()).message, original.message);
+    }
+}
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn typed_refusals_keep_unknown_statuses_and_codes_untyped() {
+        use safe_cex_engine::classify::{self, Intent, Native, NativeCode, Released};
+        for (code, cause) in [(102060, "POST_ONLY_WOULD_TAKE")] {
+            let native = Native {
+                code: NativeCode::Int(code),
+                message: "localized native text",
+            };
+            for status in [200, 400, 408, 429, 500, 503] {
+                let response = safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body: "",
+                };
+                let fact = classify::fact(
+                    &CODES,
+                    Intent::Amend,
+                    Released::Response(&response),
+                    Some(&native),
+                    "unchanged text",
+                );
+                let wire = serde_json::to_value(fact.error()).unwrap();
+                if matches!(status, 200 | 400) {
+                    assert_eq!(wire["causeCode"], cause, "code {code}");
+                    assert_eq!(wire["kind"], "rejected");
+                    assert_eq!(wire["outcome"], "rejected");
+                } else {
+                    assert!(wire.get("causeCode").is_none());
+                    assert_eq!(wire["outcome"], "unknown");
+                }
+                assert_eq!(wire["message"], "unchanged text");
+            }
+        }
+        let native = Native {
+            code: NativeCode::Int(99999999),
+            message: "No position Post Only",
+        };
+        let response = safe_cex_engine::Response {
+            status: 200,
+            headers: "",
+            body: "",
+        };
+        assert!(
+            classify::fact(
+                &CODES,
+                Intent::Amend,
+                Released::Response(&response),
+                Some(&native),
+                "native"
+            )
+            .error()
+            .cause_code
+            .is_none()
+        );
     }
 }

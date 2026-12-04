@@ -435,6 +435,10 @@ fn order_and_execution_frames_drive_the_lifecycle_and_report_each_execution() {
             safe_cex_engine::error::POST_ONLY_REFUSED
         )));
 
+    assert!(h.notices.iter().any(|notice| matches!(notice,
+        safe_cex_engine::Notice::Event(event) if event.code == "order.rejected"
+            && event.fields.contains(&("causeCode", "POST_ONLY_WOULD_TAKE".into())))));
+
     // The shared private socket carries other categories; this connection ignores them.
     h.message(
         "/v5/private",

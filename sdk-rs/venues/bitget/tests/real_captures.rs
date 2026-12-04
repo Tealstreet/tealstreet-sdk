@@ -346,6 +346,12 @@ fn a_post_only_cancel_reason_is_read() {
         order.extra.as_ref().and_then(|extra| extra.reject_reason),
         Some(RejectReason::PostOnly)
     );
+    assert!(h.events.iter().any(|event| {
+        event.code == "order.rejected"
+            && event
+                .fields
+                .contains(&("causeCode", "POST_ONLY_WOULD_TAKE".into()))
+    }));
 }
 
 fn edit_bracket_of_limit_filled(filled: f64, uta_mode: bool) -> String {

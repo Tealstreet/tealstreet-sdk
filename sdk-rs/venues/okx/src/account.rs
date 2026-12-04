@@ -2314,6 +2314,19 @@ impl Okx {
                     if terminal {
                         self.trading.forget_link(native_id);
                     }
+                    // cancelSource 31: the post-only order would take liquidity.
+                    // https://www.okx.com/docs-v5/en/#order-book-trading-trade-ws-order-channel
+                    if row.state == "canceled"
+                        && row.cancel_source == "31"
+                        && !self.account.order_final(native_id)
+                    {
+                        let error = safe_cex_engine::VenueError::post_only_refused(
+                            "OKX post-only order cancelled",
+                            "The post-only order will take liquidity in taker orders",
+                        )
+                        .venue_code("31");
+                        cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                    }
                     if failed && !self.account.order_final(native_id) {
                         cx.notice(
                             Level::Error,

@@ -2916,3 +2916,11 @@ without transport/runtime jargon; unconfirmed orders still say to check open
 orders before trying again. Locale summary fragments retain check-before-retry guidance for consumers
 that show them directly. Presenters with a shared footer avoid repeating it. Cross Trade holds recognize both the previous and current wording
 while server, WASM and retained notices move through the rollout.
+
+
+Expected native order refusals retain `causeCode` through worker serialization
+and public error-event classification: `REDUCE_ONLY_NO_POSITION` or
+`POST_ONLY_WOULD_TAKE`. Background `order.rejected` events expose the same field.
+The mapping and conservative untyped cases are in `sdk-rs/README.md` under
+"Expected order refusal causes". Unknown cause values never enter the closed
+public classification.

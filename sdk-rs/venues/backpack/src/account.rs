@@ -18,6 +18,26 @@ use safe_cex_engine::selected_read::{
 use safe_cex_engine::{Cx, Fill, Method, OrderSnapshotToken, Response, SocketId, TimerId};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+fn expiry_refusal(reason: &str) -> Option<safe_cex_engine::VenueError> {
+    use safe_cex_engine::{ErrorCause, VenueError};
+    Some(
+        match reason {
+            // StopWithoutPosition: a trigger cannot close an absent position.
+            // https://docs.backpack.exchange/#tag/Streams/Order-update
+            "StopWithoutPosition" => {
+                VenueError::reduce_only_refused(reason).cause_code(ErrorCause::ReduceOnlyNoPosition)
+            }
+            // PostOnlyTaker: the post-only order would remove liquidity.
+            // https://docs.backpack.exchange/#tag/Streams/Order-update
+            "PostOnlyTaker" => {
+                VenueError::post_only_refused("Backpack post-only order cancelled", reason)
+            }
+            _ => return None,
+        }
+        .venue_code(reason),
+    )
+}
+
 const STALE_SNAPSHOT_LIMIT: u8 = 2;
 const SKIP_LOG_LIMIT: usize = 4_096;
 
@@ -1004,9 +1024,21 @@ impl Backpack {
                 .get(d.i.as_ref())
                 .is_none_or(|t| *t <= d.event_time)
             {
+                let new_event = self
+                    .account
+                    .order_times
+                    .get(d.i.as_ref())
+                    .is_none_or(|time| *time < d.event_time);
                 self.account
                     .order_times
                     .insert(d.i.to_string(), d.event_time);
+                if new_event
+                    && matches!(d.e.as_ref(), "orderExpired" | "triggerFailed")
+                    && matches!(d.status.as_ref(), "Expired" | "TriggerFailed")
+                    && let Some(error) = expiry_refusal(&d.expiry_reason)
+                {
+                    cx.notice_error(Level::Error, code::ORDER_REJECTED, &error);
+                }
                 let order_kind = kind(cx.store, &d.s, side, &d.o, trigger);
                 if matches!(order_kind, OrderType::StopLoss | OrderType::TakeProfit)
                     && unpriced(cx.store, &d.s)
@@ -1234,3 +1266,27 @@ mod tests {
 #[cfg(test)]
 #[path = "../tests/support/repair_readiness.rs"]
 mod repair_readiness_tests;
+
+#[cfg(test)]
+mod typed_refusal_tests {
+    use super::*;
+    #[test]
+    fn only_documented_expiry_reasons_are_typed() {
+        for (reason, cause) in [
+            ("StopWithoutPosition", "REDUCE_ONLY_NO_POSITION"),
+            ("PostOnlyTaker", "POST_ONLY_WOULD_TAKE"),
+        ] {
+            let wire = serde_json::to_value(expiry_refusal(reason).unwrap()).unwrap();
+            assert_eq!(wire["causeCode"], cause);
+            assert_eq!(wire["venueCode"], reason);
+        }
+        for reason in [
+            "ReduceOnlyNotReduced",
+            "PostOnlyMode",
+            "Unknown",
+            "new-code",
+        ] {
+            assert!(expiry_refusal(reason).is_none());
+        }
+    }
+}
