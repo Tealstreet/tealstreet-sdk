@@ -1672,6 +1672,7 @@ impl AsterDex {
                 stop_price: o.sp.clone(),
                 orig_qty: o.q.clone(),
                 executed_qty: o.z.clone(),
+                status: None,
                 reduce_only: o.reduce_only,
                 close_position: o.close_position,
                 working_type: o.wt.clone(),

@@ -3505,3 +3505,95 @@ Cause: #3870's Unknown-outcome telemetry in `sdk-rs/engine` and five venue crate
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18772921 (job 145064978646) | 18769920 | 18783232 |
+
+## 2026-12-03 — #3962 raises the Binance family cap
+
+At #3962 head `0e968d43`, Rust SDK run 47023385496 fails `wasm family (binance)`
+(job 143971078044) and the five Binance `replay measurement` rows with
+`venue wasm 2547226 exceeds 2532352 bytes`. The growth is the TEAL-178
+entry-cancel TP/SL cascade: bracket links, the entry and leg read-backs, the leg
+cancels and their diagnostics. Rule 17 gives ceil((2547226 + 10 KiB) / 1 KiB)
+KiB = 2557952; every other family keeps its cap.
+
+The same run's `replay combined consumers` (job 143971077674) measured 18520390
+bytes against 18492416. The combined cap is not raised here; it is handed to the
+SDK shepherd. Against master's 18505728 it needs ceil((18520390 + 10 KiB) / 1 KiB)
+KiB = 18531328.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| binance | 2547226 | 2532352 | 2557952 |
+
+## 2026-12-03 — #3962 raises the combined cap
+
+At #3962 merge head `8158a739` (master `779fdafb`, after #3981 and #4026), Rust SDK
+run 47036384713 fails `combined consumers` (job 144014438421) and `replay combined
+consumers` (job 144014438491) with `combined wasm 18553747 exceeds 18541568 bytes`.
+The growth over master is #3962's TEAL-178 Binance entry-cancel cascade. Rule 17
+gives ceil((18553747 + 10 KiB) / 1 KiB) KiB = 18564096; every family keeps its cap.
+#4028 landed after that run, and this commit's CI run re-measures with it.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18553747 | 18541568 | 18564096 |
+
+## 2026-12-03 — #3962 raises the combined cap again after its BLOCK fix
+
+At #3962 head `c47bdfaa` (the TEAL-178 BLOCK fix `3b91df7d` plus master `dc565d7b`
+merged in, carrying #4028 and #4035), Rust SDK run 47045436668 fails `replay
+combined consumers` (job 144044714927) with `combined wasm 18573973 exceeds 18564096
+bytes`. `wasm family (binance)` stays within 2557952. Rule 17 gives
+ceil((18573973 + 10 KiB) / 1 KiB) KiB = 18584576; every family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18573973 | 18564096 | 18584576 |
+
+## 2026-12-04 — #3962 raises caps at ea287a44
+
+TEAL-178 (#3962) At #3962 head `ea287a44`, Rust SDK run 47280916873 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18817049 (job 144866772574) | 18719744 | 18828288 |
+| binance | 2648411 (job 144866773026) | 2564096 | 2659328 |
+
+## 2026-12-04 — #3962 raises caps at 744e2174
+
+Binance entry-cancel cascade, after the master merge of e2979bc4. At #3962 head `744e2174`, Rust SDK run 47303674327 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `e2979bc4` (this PR's base; master run 47303447397): combined +100185 B (master 18745975 B).
+Cause: #3962's entry-cancel TP/SL cascade in `sdk-rs/venues/binance` (and the asterdex `OpenOrder` initializer), in the combined package.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18846160 (job 144942074152) | 18828288 | 18856960 |
+
+## 2026-12-04 — #3962 raises caps at bea0d616
+
+Binance entry-cancel cascade (TEAL-178). At #3962 head `bea0d616`, Rust SDK run 47352814947 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `90443ddf` (CI's merged master; master run 47352744421): combined +100048 B (master 18767474 B).
+Cause: #3962's Binance entry-cancel TP/SL cascade in `sdk-rs/venues/binance`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18867522 (job 145110375844) | 18856960 | 18878464 |
+
+## 2026-12-04 — #3962 raises caps at 18028f64
+
+Binance entry-cancel cascade (TEAL-178), after master 962715d6. At #3962 head `18028f64`, Rust SDK run 47361385745 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `962715d6` (CI's merged master; master run 47360167352): combined +100588 B (master 18781166 B).
+Cause: #3962's Binance entry-cancel TP/SL cascade in `sdk-rs/venues/binance`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18881754 (job 145142034224) | 18878464 | 18892800 |

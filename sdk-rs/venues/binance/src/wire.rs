@@ -357,6 +357,8 @@ pub struct OpenOrder<'a> {
     pub orig_qty: Str<'a>,
     #[serde(borrow)]
     pub executed_qty: Str<'a>,
+    #[serde(borrow, default)]
+    pub status: Option<Str<'a>>,
     #[serde(default)]
     pub reduce_only: bool,
     #[serde(default)]
@@ -437,6 +439,13 @@ pub struct BatchItem<'a> {
 pub struct OrderUpdateEvent<'a> {
     #[serde(borrow)]
     pub o: OrderUpdate<'a>,
+}
+
+/// An `ORDER_TRADE_UPDATE` that fails to decode whole: its order, read for its execution alone.
+#[derive(Deserialize)]
+pub struct OrderReportEvent<'a> {
+    #[serde(borrow)]
+    pub o: &'a serde_json::value::RawValue,
 }
 
 /// `ORDER_TRADE_UPDATE.o`.
@@ -620,6 +629,9 @@ pub struct HistoricalOrderRow<'a> {
     pub order_id: Id,
     #[serde(borrow)]
     pub symbol: Str<'a>,
+    /// A lookup reads it beside this row instead.
+    #[serde(borrow, default)]
+    pub client_order_id: Option<Str<'a>>,
     #[serde(borrow)]
     pub status: Str<'a>,
     #[serde(borrow)]
