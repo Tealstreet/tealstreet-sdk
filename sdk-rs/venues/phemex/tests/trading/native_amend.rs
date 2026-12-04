@@ -246,21 +246,170 @@ fn an_unknown_replace_rereads_its_open_orders() {
     );
 }
 
-/// Review on #3954: a REST read keeps a stored row as it is, so the proven replace
-/// ack itself must move the stored price, not a later socket frame.
+/// The amended order as `/g-orders/activeList` lists it.
+fn listed(price: &str) -> String {
+    rows(vec![json!({
+        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+        "orderType":"Limit","ordStatus":"New","orderQtyRq":"0.1","cumQtyRq":"0",
+        "leavesQtyRq":"0.1","priceRp":price,"timeInForce":"GoodTillCancel",
+        "transactTimeNs":1_950_000_100_u64
+    })])
+}
+
+/// The census and confirming census an ack answered at `acked` schedules.
+fn census_timers(
+    actions: &[Action],
+    acked: f64,
+) -> (safe_cex_engine::TimerId, safe_cex_engine::TimerId) {
+    let timer = |due: f64| {
+        actions
+            .iter()
+            .find_map(|a| match a {
+                Action::SetTimer { timer, at_ms } if *at_ms == due => Some(*timer),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no census timer at {due}: {actions:?}"))
+    };
+    (timer(acked + 250.), timer(acked + 2_000.))
+}
+
+/// The live ack is `PendingReplace`: accepted, not applied. Taken as proof, an edit
+/// the venue then refused would show a price it never had (TEAL-226).
 #[test]
-fn an_accepted_replace_moves_the_stored_price() {
+fn an_accepted_replace_moves_no_row_until_its_census() {
     let mut e = engine();
     plain(&mut e);
-    let old = e.store().order("old").unwrap().price;
-    assert_ne!(old, 67900.);
     let a = amend(&mut e, Some(67900.), None);
     let w = writes(&a);
     let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
-    assert!(done(&a).is_ok(), "{:?}", done(&a));
+    assert_eq!(done(&a).as_deref(), Ok(r#"["old"]"#));
+    assert_eq!(e.store().order("old").unwrap().price, 69000.);
+    assert!(
+        open_order_reads(&a).is_empty(),
+        "the census waits out replica lag"
+    );
+    let (census, _) = census_timers(&a, 1001.);
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    assert_eq!(read.len(), 1);
+    assert_eq!(p(&read[0], "symbol").as_deref(), Some("BTCUSDT"));
+    reply(&mut e, 1300., &read[0], 200, &listed("67900"));
     let stored = e.store().order("old").unwrap();
     assert_eq!(stored.price, 67900.);
     assert_eq!(stored.status, OrderStatus::Open);
+}
+
+/// A replica that lagged past the first census still shows the old price; the
+/// confirming census at 2 s moves the row.
+#[test]
+fn the_confirming_census_moves_a_row_the_first_found_unchanged() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, confirm) = census_timers(&a, 1001.);
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    reply(&mut e, 1300., &read[0], 200, &listed("69000"));
+    assert_eq!(e.store().order("old").unwrap().price, 69000.);
+    // The lagging row left the amend owed, so its re-read's backoff may hold this one.
+    let seen = at(&mut e, 3001., Event::TimerFired { timer: confirm });
+    let (read, _) = next_read(&mut e, seen);
+    assert_eq!(read.len(), 1);
+    reply(&mut e, 4000., &read[0], 200, &listed("67900"));
+    assert_eq!(e.store().order("old").unwrap().price, 67900.);
+}
+
+/// TEAL-212: the census only moves a listed row. An amended order it does not list
+/// stays in view; frames and the resting-order checks decide whether it is gone.
+#[test]
+fn a_census_that_misses_the_amended_order_never_hides_it() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, _) = census_timers(&a, 1001.);
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    reply(
+        &mut e,
+        1300.,
+        &read[0],
+        200,
+        r#"{"code":10002,"msg":"OM_ORDER_NOT_FOUND","data":null}"#,
+    );
+    let stored = e
+        .store()
+        .order("old")
+        .expect("the amended order stays in view");
+    assert_eq!(stored.status, OrderStatus::Open);
+    assert_eq!(stored.price, 69000.);
+}
+
+/// A frame that lands after the census went out is newer than its rows: the stale
+/// listed price never overwrites it.
+#[test]
+fn a_frame_after_the_census_went_out_outranks_it() {
+    let (mut e, socket) = authenticated("Merged");
+    resting(&mut e, socket);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    assert_open_at(&e, 69000.);
+    let (census, _) = census_timers(&a, 1001.);
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    let text = json!({
+        "type":"incremental","timestamp":2_000_000_000_u64,
+        "orders_p":replace_rows("69000", "67900")
+    })
+    .to_string();
+    at(
+        &mut e,
+        1260.,
+        Event::WsMessage {
+            socket,
+            text: &text,
+        },
+    );
+    assert_open_at(&e, 67900.);
+    reply(&mut e, 1300., &read[0], 200, &listed("69000"));
+    assert_open_at(&e, 67900.);
+}
+
+/// A burst of acks on one symbol shares one census and one confirming census.
+#[test]
+fn a_burst_of_replaces_shares_its_censuses() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let first = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, confirm) = census_timers(&first, 1001.);
+    let a = at(
+        &mut e,
+        1100.,
+        Event::Command(Command::AmendOrder {
+            command: 2,
+            id: "old".into(),
+            price: Some(67800.),
+            amount: None,
+        }),
+    );
+    let a = reply(
+        &mut e,
+        1150.,
+        &writes(&a)[0],
+        200,
+        &replaced("67800", "0.1").to_string(),
+    );
+    assert_eq!(done(&a).as_deref(), Ok(r#"["old"]"#));
+    for timer in [census, confirm] {
+        assert!(
+            a.iter()
+                .any(|action| matches!(action, Action::ClearTimer { timer: t } if *t == timer)),
+            "the later ack pushes the burst's censuses out: {a:?}"
+        );
+    }
+    let (census, _) = census_timers(&a, 1150.);
+    let read = open_order_reads(&at(&mut e, 1400., Event::TimerFired { timer: census }));
+    assert_eq!(read.len(), 1);
+    reply(&mut e, 1450., &read[0], 200, &listed("67800"));
+    assert_eq!(e.store().order("old").unwrap().price, 67800.);
 }
 
 /// Review on #3954 at 0ec65ff4: PendingReplace is accepted, not applied, so an order
@@ -380,4 +529,990 @@ fn a_snapshot_after_a_replace_keeps_the_order() {
     );
     e.drain_actions().for_each(drop);
     assert_open_at(&e, 67900.);
+}
+
+/// Review on #4042 at f1b98ee4: a whole private snapshot that lands while the census
+/// is out is newer than its rows, so the stale listed price never overwrites it.
+#[test]
+fn a_snapshot_after_the_census_went_out_outranks_it() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, _) = census_timers(&a, 1001.);
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    let mut amended = e.store().order("old").unwrap().clone();
+    amended.price = 67900.;
+    e.store_mut().set_orders(vec![amended]);
+    let mut seen = reply(&mut e, 1300., &read[0], 200, &listed("69000"));
+    assert_eq!(e.store().order("old").unwrap().price, 67900.);
+    // The outrun census settled nothing, so the order is asked again.
+    for _ in 0..4 {
+        if !open_order_reads(&seen).is_empty() {
+            break;
+        }
+        let Some((timer, at_ms)) = latest_timer(&seen) else {
+            break;
+        };
+        e.handle(at_ms, Event::TimerFired { timer });
+        seen = e.drain_actions().collect();
+    }
+    let again = open_order_reads(&seen);
+    assert_eq!(again.len(), 1, "{seen:?}");
+    reply(&mut e, 1500., &again[0], 200, &listed("67900"));
+    assert_eq!(e.store().order("old").unwrap().price, 67900.);
+}
+
+/// Review on #4042 at f1b98ee4: the confirming census that comes due while the first
+/// read is out still owes the amended order, so the read after it can correct it.
+#[test]
+fn a_confirming_census_due_during_the_first_read_still_moves_the_row() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, confirm) = census_timers(&a, 1001.);
+    let first = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    assert!(
+        open_order_reads(&at(&mut e, 3001., Event::TimerFired { timer: confirm })).is_empty(),
+        "one read at a time"
+    );
+    let a = reply(&mut e, 3050., &first[0], 200, &listed("69000"));
+    assert_eq!(e.store().order("old").unwrap().price, 69000.);
+    let mut seen = a;
+    for _ in 0..4 {
+        if !open_order_reads(&seen).is_empty() {
+            break;
+        }
+        let Some((timer, at_ms)) = latest_timer(&seen) else {
+            break;
+        };
+        e.handle(at_ms, Event::TimerFired { timer });
+        seen = e.drain_actions().collect();
+    }
+    let follow = open_order_reads(&seen);
+    assert_eq!(follow.len(), 1, "{seen:?}");
+    reply(&mut e, 3200., &follow[0], 200, &listed("67900"));
+    assert_eq!(e.store().order("old").unwrap().price, 67900.);
+}
+
+/// Drives the symbol's reconcile timers until an open-order read goes out.
+fn next_read(
+    e: &mut Engine<PhemexPerpetuals>,
+    mut seen: Vec<Action>,
+) -> (Vec<HttpRequest>, Vec<Action>) {
+    for _ in 0..6 {
+        let reads = open_order_reads(&seen);
+        if !reads.is_empty() {
+            return (reads, seen);
+        }
+        let Some((timer, at_ms)) = latest_timer(&seen) else {
+            break;
+        };
+        e.handle(at_ms, Event::TimerFired { timer });
+        seen = e.drain_actions().collect();
+    }
+    (open_order_reads(&seen), seen)
+}
+
+/// Review on #4042 at be52daf6: a read with another symbol's rows can't prove the
+/// amended order's price, so it stays owed and a later read corrects it.
+#[test]
+fn a_census_with_foreign_rows_still_owes_the_amended_order() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, confirm) = census_timers(&a, 1001.);
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    reply(&mut e, 1300., &read[0], 200, &listed("69000"));
+    let seen = at(&mut e, 3001., Event::TimerFired { timer: confirm });
+    let (read, _) = next_read(&mut e, seen);
+    let foreign = rows(vec![json!({
+        "orderID":"eth","clOrdID":"eth","symbol":"ETHUSDT","side":"Buy","posSide":"Merged",
+        "orderType":"Limit","ordStatus":"New","orderQtyRq":"1","cumQtyRq":"0",
+        "leavesQtyRq":"1","priceRp":"3000","timeInForce":"GoodTillCancel",
+        "transactTimeNs":1_950_000_100_u64
+    })]);
+    let a = reply(&mut e, 4000., &read[0], 200, &foreign);
+    assert_eq!(e.store().order("old").unwrap().price, 69000.);
+    let (again, _) = next_read(&mut e, a);
+    assert_eq!(again.len(), 1, "the amended order is still owed a read");
+    reply(&mut e, 9000., &again[0], 200, &listed("67900"));
+    assert_eq!(e.store().order("old").unwrap().price, 67900.);
+}
+
+/// Review on #4042 at be52daf6: a symbol whose open orders can't be read never
+/// runs a census, so the amended order is reported unconfirmed instead of waiting.
+#[test]
+fn an_amend_on_an_unreadable_symbol_is_reported_unconfirmed() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, _) = census_timers(&a, 1001.);
+    let mut seen = at(&mut e, 1251., Event::TimerFired { timer: census });
+    let mut reported = false;
+    for round in 0..6 {
+        let (reads, _) = next_read(&mut e, seen);
+        let Some(read) = reads.first() else { break };
+        seen = reply(
+            &mut e,
+            1300. + f64::from(round) * 10_000.,
+            read,
+            200,
+            r#"{"code":0,"msg":"","data":{"rows":[{"orderID":7}]}}"#,
+        );
+        reported |= seen.iter().any(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.message.contains("order old was amended")));
+        if reported {
+            break;
+        }
+    }
+    assert!(
+        reported,
+        "the owed census is surfaced once the symbol is abandoned"
+    );
+    assert_eq!(e.store().order("old").unwrap().status, OrderStatus::Open);
+}
+
+/// Twenty other BTCUSDT rows: a list at the 20-row cut that never names `old`.
+fn cut_list() -> String {
+    rows(
+        (0..20)
+            .map(|n| {
+                json!({
+                    "orderID":format!("o{n}"),"clOrdID":format!("o{n}"),"symbol":"BTCUSDT",
+                    "side":"Buy","posSide":"Merged","orderType":"Limit","ordStatus":"New",
+                    "orderQtyRq":"0.1","cumQtyRq":"0","leavesQtyRq":"0.1","priceRp":"60000",
+                    "timeInForce":"GoodTillCancel","transactTimeNs":1_950_000_100_u64
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Fires timers in order until `until`, answering each open-order read with `body`.
+/// Returns when each read went out, and every action seen.
+fn drive(
+    e: &mut Engine<PhemexPerpetuals>,
+    seen: Vec<Action>,
+    now: f64,
+    body: &str,
+    until: f64,
+) -> (Vec<f64>, Vec<Action>) {
+    drive_answering(e, seen, now, until, |e, now, read| {
+        reply(e, now, read, 200, body)
+    })
+}
+
+/// `drive`, with each open-order read answered by `answer`.
+fn drive_answering(
+    e: &mut Engine<PhemexPerpetuals>,
+    seen: Vec<Action>,
+    mut now: f64,
+    until: f64,
+    mut answer: impl FnMut(&mut Engine<PhemexPerpetuals>, f64, &HttpRequest) -> Vec<Action>,
+) -> (Vec<f64>, Vec<Action>) {
+    let mut timers: Vec<(safe_cex_engine::TimerId, f64)> = Vec::new();
+    let mut reads = Vec::new();
+    let mut all = Vec::new();
+    let mut queue = seen;
+    loop {
+        for action in &queue {
+            match action {
+                Action::SetTimer { timer, at_ms } => timers.push((*timer, *at_ms)),
+                Action::ClearTimer { timer } => timers.retain(|(t, _)| t != timer),
+                _ => {}
+            }
+        }
+        let sent = open_order_reads(&queue);
+        all.append(&mut queue);
+        if !sent.is_empty() {
+            for read in sent {
+                reads.push(now);
+                now += 1.;
+                queue.extend(answer(e, now, &read));
+            }
+            continue;
+        }
+        let Some(next) = timers
+            .iter()
+            .enumerate()
+            .min_by(|a, b| a.1.1.total_cmp(&b.1.1))
+            .map(|(index, _)| index)
+        else {
+            break;
+        };
+        let (timer, at_ms) = timers.remove(next);
+        if at_ms > until {
+            break;
+        }
+        now = now.max(at_ms);
+        queue = at(e, now, Event::TimerFired { timer });
+    }
+    (reads, all)
+}
+
+fn amend_unconfirmed(actions: &[Action]) -> bool {
+    actions.iter().any(|a| {
+        matches!(a, Action::Notice(Notice::Event(event)) if event.message.contains("order old was amended"))
+    })
+}
+
+/// Review on #4042 at d2fea077: a symbol at the 20-row cut never lists the amended
+/// order, so no read can prove its price. It reads a bounded number of times on a
+/// growing backoff, then reports the amend unconfirmed instead of polling forever.
+#[test]
+fn an_amend_no_read_can_prove_is_read_a_bounded_number_of_times() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (reads, seen) = drive(&mut e, a, 1001., &cut_list(), 50_000.);
+    assert!(
+        (2..=5).contains(&reads.len()),
+        "the census and confirming census, then a bounded few: {reads:?}"
+    );
+    let gaps: Vec<f64> = reads.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    assert!(
+        gaps.last() > gaps.first(),
+        "the re-reads back off: {reads:?}"
+    );
+    assert!(amend_unconfirmed(&seen), "the unproven amend is reported");
+    let stored = e
+        .store()
+        .order("old")
+        .expect("an unlisted order stays in view");
+    assert_eq!(stored.status, OrderStatus::Open);
+    assert_eq!(stored.price, 69000.);
+}
+
+/// Review on #4042 at d2fea077: an amended order that filled on the replace has no
+/// price left to prove. The fill outran the census already out, so the symbol reads
+/// once more, as after any outrun read; the amend owes nothing, so that read is the last.
+#[test]
+fn an_amended_order_that_filled_during_its_census_is_read_no_more() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, confirm) = census_timers(&a, 1001.);
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    assert_eq!(read.len(), 1);
+    e.store_mut().remove_orders(&["old"]);
+    let mut seen = reply(&mut e, 1300., &read[0], 200, &cut_list());
+    seen.extend(at(&mut e, 3001., Event::TimerFired { timer: confirm }));
+    let (reads, seen) = drive(&mut e, seen, 3001., &cut_list(), 50_000.);
+    assert_eq!(
+        reads.len(),
+        1,
+        "only the outrun read's own re-read: {reads:?}"
+    );
+    assert!(!amend_unconfirmed(&seen));
+}
+
+/// An amended order a fill ended before its census runs no census at all, whether
+/// the fill removed it or left it closed.
+#[test]
+fn an_amended_order_that_ended_before_its_census_runs_none() {
+    let ends: [fn(&mut Engine<PhemexPerpetuals>); 2] = [
+        |e| e.store_mut().remove_orders(&["old"]),
+        |e| {
+            e.store_mut().update_order("old", |order| {
+                order.status = OrderStatus::Closed;
+                order.filled = order.amount;
+                order.remaining = 0.0;
+            });
+        },
+    ];
+    for end in ends {
+        let mut e = engine();
+        plain(&mut e);
+        let w = writes(&amend(&mut e, Some(67900.), None));
+        let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+        end(&mut e);
+        let (reads, seen) = drive(&mut e, a, 1001., &cut_list(), 50_000.);
+        assert!(reads.is_empty(), "no census is owed: {reads:?}");
+        assert!(!amend_unconfirmed(&seen));
+    }
+}
+
+/// Sends a cancel of the amended order at `now`.
+fn cancel_old(e: &mut Engine<PhemexPerpetuals>, now: f64) -> HttpRequest {
+    let a = at(
+        e,
+        now,
+        Event::Command(Command::CancelOrders {
+            command: 2,
+            ids: vec!["old".into()],
+        }),
+    );
+    let w = writes(&a);
+    assert_eq!(w.len(), 1, "{a:?}");
+    assert!(w[0].url.contains("/g-orders/cancel?"), "{}", w[0].url);
+    assert_eq!(
+        e.store().order("old").unwrap().status,
+        OrderStatus::Canceling
+    );
+    w[0].clone()
+}
+
+const CANCEL_REFUSED: &str = r#"{"code":0,"data":{"orderID":"old","bizError":11001}}"#;
+
+/// Fires one census timer, answering its read (if any) with the amended price.
+fn census_at(
+    e: &mut Engine<PhemexPerpetuals>,
+    now: f64,
+    timer: safe_cex_engine::TimerId,
+) -> Vec<Action> {
+    let mut seen = at(e, now, Event::TimerFired { timer });
+    for read in open_order_reads(&seen) {
+        seen.extend(reply(e, now + 49., &read, 200, &listed("67900")));
+    }
+    seen
+}
+
+/// Timers and notices only: their reads are already answered.
+fn unanswered(actions: Vec<Action>) -> Vec<Action> {
+    actions
+        .into_iter()
+        .filter(|a| !matches!(a, Action::Http(_)))
+        .collect()
+}
+
+/// Review on #4042 at 6b4e0c79: a pending cancel marks the amended row Canceling, and
+/// a refused cancel reopens it. Both censuses that came due meanwhile still owe its
+/// price, so it ends proven, or reported unconfirmed, never silently stale.
+#[test]
+fn an_amend_survives_a_cancel_pending_across_both_censuses() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, confirm) = census_timers(&a, 1001.);
+    let cancel = cancel_old(&mut e, 1100.);
+    let mut seen = census_at(&mut e, 1251., census);
+    seen.extend(census_at(&mut e, 3001., confirm));
+    let refused = reply(&mut e, 3100., &cancel, 200, CANCEL_REFUSED);
+    assert!(done(&refused).is_err());
+    assert_eq!(e.store().order("old").unwrap().status, OrderStatus::Open);
+    seen.extend(refused);
+    let (reads, after) = drive(&mut e, unanswered(seen), 3100., &listed("67900"), 60_000.);
+    assert_eq!(reads.len(), 1, "one bounded re-read proves it: {reads:?}");
+    assert!(writes(&after).is_empty(), "no write is resent: {after:?}");
+    let stored = e.store().order("old").unwrap();
+    assert_eq!(stored.status, OrderStatus::Open);
+    assert_eq!(stored.price, 67900., "never silently stale");
+    assert!(!amend_unconfirmed(&after));
+}
+
+/// The control: a cancel refused before either census leaves the censuses to move it.
+#[test]
+fn an_amend_whose_cancel_was_refused_before_its_census_is_moved() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let mut seen = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let cancel = cancel_old(&mut e, 1100.);
+    seen.extend(reply(&mut e, 1200., &cancel, 200, CANCEL_REFUSED));
+    assert_eq!(e.store().order("old").unwrap().status, OrderStatus::Open);
+    let (reads, after) = drive(&mut e, seen, 1200., &listed("67900"), 60_000.);
+    assert!(!reads.is_empty());
+    assert!(writes(&after).is_empty(), "no write is resent: {after:?}");
+    let stored = e.store().order("old").unwrap();
+    assert_eq!(stored.status, OrderStatus::Open);
+    assert_eq!(stored.price, 67900.);
+    assert!(!amend_unconfirmed(&after));
+}
+
+/// A cancel accepted while the amend is owed ends it: no price is left to prove.
+#[test]
+fn an_accepted_cancel_ends_the_amend_census() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, confirm) = census_timers(&a, 1001.);
+    let cancel = cancel_old(&mut e, 1100.);
+    let mut seen = census_at(&mut e, 1251., census);
+    let accepted = reply(
+        &mut e,
+        2000.,
+        &cancel,
+        200,
+        r#"{"code":0,"data":{"orderID":"old","ordStatus":"Canceled","bizError":0}}"#,
+    );
+    assert!(done(&accepted).is_ok(), "{accepted:?}");
+    seen.extend(accepted);
+    seen.extend(census_at(&mut e, 3001., confirm));
+    let (reads, after) = drive(&mut e, unanswered(seen), 3001., &listed("67900"), 60_000.);
+    assert!(
+        reads.len() <= 1,
+        "nothing is owed after the cancel: {reads:?}"
+    );
+    assert!(!amend_unconfirmed(&after));
+    assert!(writes(&after).is_empty());
+    assert!(
+        e.store()
+            .order("old")
+            .is_none_or(|order| order.status == OrderStatus::Canceled)
+    );
+}
+
+/// Review on #4042 at 6b4e0c79: the `ReAdded` frame lands before the census goes
+/// out, so the read is not outrun, yet a lagging replica lists the older row. Its
+/// version is older than the frame's, so it never puts back the pre-replace price.
+#[test]
+fn a_census_listing_a_row_older_than_its_frame_keeps_the_frame_price() {
+    let (mut e, socket) = authenticated("Merged");
+    resting(&mut e, socket);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, confirm) = census_timers(&a, 1001.);
+    let text = json!({
+        "type":"incremental","timestamp":2_000_000_000_u64,
+        "orders_p":replace_rows("69000", "67900")
+    })
+    .to_string();
+    at(
+        &mut e,
+        1100.,
+        Event::WsMessage {
+            socket,
+            text: &text,
+        },
+    );
+    assert_open_at(&e, 67900.);
+    let lagging = rows(vec![json!({
+        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+        "orderType":"Limit","ordStatus":"New","orderQtyRq":"0.1","cumQtyRq":"0",
+        "leavesQtyRq":"0.1","priceRp":"69000","timeInForce":"GoodTillCancel",
+        "transactTimeNs":1_900_000_000_u64
+    })]);
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    assert_eq!(read.len(), 1);
+    reply(&mut e, 1300., &read[0], 200, &lagging);
+    assert_open_at(&e, 67900.);
+    for read in open_order_reads(&at(&mut e, 3001., Event::TimerFired { timer: confirm })) {
+        reply(&mut e, 3050., &read, 200, &lagging);
+    }
+    assert_open_at(&e, 67900.);
+}
+
+/// Review on #4042 at 7dea5d31: a census that moves the row holds the listed row's
+/// version, so a delayed frame from an earlier replace never puts its price back.
+#[test]
+fn a_frame_older_than_the_census_row_keeps_the_census_price() {
+    let (mut e, socket) = authenticated("Merged");
+    resting(&mut e, socket);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, _) = census_timers(&a, 1001.);
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    reply(&mut e, 1300., &read[0], 200, &listed("67900"));
+    assert_open_at(&e, 67900.);
+    let mut earlier = replace_rows("69000", "68500")[1].clone();
+    earlier["transactTimeNs"] = json!(1_920_000_000_u64);
+    let text = json!({
+        "type":"incremental","timestamp":1_920_000_000_u64,"orders_p":[earlier]
+    })
+    .to_string();
+    at(
+        &mut e,
+        1400.,
+        Event::WsMessage {
+            socket,
+            text: &text,
+        },
+    );
+    assert_open_at(&e, 67900.);
+}
+
+fn resize(e: &mut Engine<PhemexPerpetuals>, now: f64) -> Vec<Action> {
+    at(
+        e,
+        now,
+        Event::Command(Command::AmendOrder {
+            command: 2,
+            id: "old".into(),
+            price: None,
+            amount: Some(0.2),
+        }),
+    )
+}
+
+/// Review on #4042 at 7dea5d31: a resize re-places the order at its stored price, and
+/// until a census shows the accepted replace that is still the old one. It waits
+/// rather than silently reverse the price move; once the census lands it proceeds.
+#[test]
+fn a_resize_waits_for_the_census_of_an_accepted_price_move() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, _) = census_timers(&a, 1001.);
+    let early = resize(&mut e, 1100.);
+    assert!(writes(&early).is_empty(), "{early:?}");
+    assert!(
+        failure(&early).message.contains("still confirming"),
+        "{early:?}"
+    );
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    reply(&mut e, 1300., &read[0], 200, &listed("67900"));
+    let cancel = writes(&resize(&mut e, 1400.));
+    assert_eq!(cancel.len(), 1, "the proven price lifts the wait");
+    assert!(
+        cancel[0].url.contains("/g-orders/cancel?"),
+        "{}",
+        cancel[0].url
+    );
+    let a = reply(
+        &mut e,
+        1450.,
+        &cancel[0],
+        200,
+        r#"{"code":0,"data":{"orderID":"old","ordStatus":"Canceled"}}"#,
+    );
+    let place = writes(&a);
+    assert_eq!(place.len(), 1, "{a:?}");
+    assert_eq!(p(&place[0], "priceRp").as_deref(), Some("67900"));
+    assert_eq!(p(&place[0], "orderQtyRq").as_deref(), Some("0.2"));
+}
+
+/// Review on #4042 at 7dea5d31: on a symbol already abandoned, the census reports the
+/// amend once and ends its burst; the confirming census reports nothing more.
+#[test]
+fn an_amend_on_an_abandoned_symbol_is_reported_once() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, _) = census_timers(&a, 1001.);
+    let mut seen = at(&mut e, 1251., Event::TimerFired { timer: census });
+    let mut abandoned = false;
+    for round in 0..6 {
+        let (reads, _) = next_read(&mut e, seen);
+        let Some(read) = reads.first() else { break };
+        seen = reply(
+            &mut e,
+            1300. + f64::from(round) * 10_000.,
+            read,
+            200,
+            r#"{"code":0,"msg":"","data":{"rows":[{"orderID":7}]}}"#,
+        );
+        abandoned |= amend_unconfirmed(&seen);
+        if abandoned {
+            break;
+        }
+    }
+    assert!(abandoned, "the symbol is abandoned first");
+    let a = at(
+        &mut e,
+        100_000.,
+        Event::Command(Command::AmendOrder {
+            command: 2,
+            id: "old".into(),
+            price: Some(67800.),
+            amount: None,
+        }),
+    );
+    let a = reply(
+        &mut e,
+        100_050.,
+        &writes(&a)[0],
+        200,
+        &replaced("67800", "0.1").to_string(),
+    );
+    let (census, confirm) = census_timers(&a, 100_050.);
+    let first = at(&mut e, 100_300., Event::TimerFired { timer: census });
+    assert!(amend_unconfirmed(&first), "{first:?}");
+    assert!(
+        first
+            .iter()
+            .any(|a| matches!(a, Action::ClearTimer { timer } if *timer == confirm)),
+        "the reported burst ends: {first:?}"
+    );
+    let second = at(&mut e, 102_050., Event::TimerFired { timer: confirm });
+    assert!(!amend_unconfirmed(&second), "reported once: {second:?}");
+}
+
+/// The replace frame's census row once 0.04 of the order filled before the replace.
+fn listed_after_fill() -> String {
+    rows(vec![json!({
+        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+        "orderType":"Limit","ordStatus":"PartiallyFilled","orderQtyRq":"0.1","cumQtyRq":"0.04",
+        "leavesQtyRq":"0.06","priceRp":"67900","timeInForce":"GoodTillCancel",
+        "transactTimeNs":1_950_000_300_u64
+    })])
+}
+
+/// Review on #4042 at b255b2b4: a census that moves the row holds the listed row's
+/// version, so it moves that row's fill quantities too. With only its price copied, the
+/// delayed frame of a fill before the replace was fenced out and its fill never stored.
+#[test]
+fn a_census_holding_the_row_version_moves_its_fill_quantities() {
+    let (mut e, socket) = authenticated("Merged");
+    resting(&mut e, socket);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, _) = census_timers(&a, 1001.);
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    reply(&mut e, 1300., &read[0], 200, &listed_after_fill());
+    let fill = json!({
+        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+        "ordType":"Limit","ordStatus":"PartiallyFilled","execStatus":"MakerFill",
+        "action":"New","tradeType":"Trade","execID":"fill-1","execQty":"0.04",
+        "execPriceRp":"69000","orderQty":"0.1","cumQty":"0.04","leavesQty":"0.06",
+        "priceRp":"69000","timeInForce":"GoodTillCancel","transactTimeNs":1_950_000_200_u64
+    });
+    ws_orders(&mut e, socket, vec![fill]);
+    let stored = e.store().order("old").unwrap();
+    assert_eq!(stored.status, OrderStatus::Open);
+    assert_eq!(
+        stored.price, 67900.,
+        "the older frame's price stays fenced out"
+    );
+    assert_eq!(stored.filled, 0.04, "{stored:?}");
+    assert_eq!(stored.remaining, 0.06, "{stored:?}");
+}
+
+fn amend_reports(actions: &[Action]) -> usize {
+    actions
+        .iter()
+        .filter(|a| {
+            matches!(a, Action::Notice(Notice::Event(event)) if event.message.contains("order old was amended"))
+        })
+        .count()
+}
+
+/// The accepted amend's deadline, set by the ack answered at 1001.
+const AMEND_DEADLINE: f64 = 1001. + 30_000.;
+
+/// Asserts the amend was reported once, its reads stopped at its deadline, and a
+/// resize after it no longer waits on the accepted price.
+fn assert_amend_retired(e: &mut Engine<PhemexPerpetuals>, reads: &[f64], seen: &[Action]) {
+    assert_eq!(
+        amend_reports(seen),
+        1,
+        "reported unconfirmed once: {reads:?}"
+    );
+    assert!(
+        reads.iter().all(|at| *at <= AMEND_DEADLINE),
+        "no read is owed past the deadline: {reads:?}"
+    );
+    let cancel = writes(&resize(e, 600_001.));
+    assert_eq!(
+        cancel.len(),
+        1,
+        "the retired amend no longer holds the resize"
+    );
+    assert!(
+        cancel[0].url.contains("/g-orders/cancel?"),
+        "{}",
+        cancel[0].url
+    );
+}
+
+/// Review on #4042 at b255b2b4: a failed census read proves nothing and owes another,
+/// without spending the clean-read budget. The amend's deadline bounds it: reported
+/// unconfirmed once, its reads end and the resize it held proceeds.
+#[test]
+fn an_amend_whose_census_reads_keep_failing_retires_at_its_deadline() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (reads, seen) = drive_answering(&mut e, a, 1001., 600_000., |e, now, read| {
+        at(
+            e,
+            now,
+            Event::HttpFailed {
+                request: read.id,
+                error: "connection reset",
+            },
+        )
+    });
+    assert!(reads.len() >= 3, "the failures were read again: {reads:?}");
+    assert_amend_retired(&mut e, &reads, &seen);
+}
+
+/// Review on #4042 at b255b2b4: a census another BTCUSDT order's change outran proves
+/// nothing, and each outrun asked again without spending the clean-read budget, though
+/// every read listed a valid row. The deadline bounds it as it bounds failures.
+#[test]
+fn an_amend_whose_censuses_keep_being_outrun_retires_at_its_deadline() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let mut change = 0.;
+    let (reads, seen) = drive_answering(&mut e, a, 1001., 600_000., |e, now, read| {
+        change += 1.;
+        let mut other = order("other");
+        other.client_order_id = Some("other".into());
+        other.price = 60_000. + change;
+        e.store_mut().upsert_order(other);
+        reply(e, now, read, 200, &listed("67900"))
+    });
+    assert!(
+        reads.len() >= 3,
+        "the outrun reads were asked again: {reads:?}"
+    );
+    assert_eq!(
+        e.store().order("old").unwrap().price,
+        69000.,
+        "an outrun read moves nothing"
+    );
+    assert_amend_retired(&mut e, &reads, &seen);
+}
+
+/// Review on #4042 at 3c2bba5c: a census listing a lagging price writes the row but
+/// does not prove the accepted one. With both censuses lagging, a resize at 3100 ms
+/// still waits instead of re-placing the order at the old price.
+#[test]
+fn a_resize_waits_while_both_censuses_list_the_old_price() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (reads, _) = drive(&mut e, a, 1001., &listed("69000"), 3099.);
+    assert!(!reads.is_empty(), "the census lagged: {reads:?}");
+    assert_open_at(&e, 69000.);
+    let early = resize(&mut e, 3100.);
+    assert!(writes(&early).is_empty(), "{early:?}");
+    assert!(
+        failure(&early).message.contains("still confirming"),
+        "{early:?}"
+    );
+}
+
+/// Review on #4042 at 3c2bba5c: when no census ever shows the accepted price, the
+/// amend is read a bounded number of times and reported unconfirmed exactly once.
+#[test]
+fn an_amend_every_census_lists_at_the_old_price_is_reported_unconfirmed() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (reads, seen) = drive(&mut e, a, 1001., &listed("69000"), 600_000.);
+    assert_open_at(&e, 69000.);
+    assert_amend_retired(&mut e, &reads, &seen);
+}
+
+/// Control for the above: a later census that shows the accepted price settles the
+/// amend. The resize proceeds at that price and nothing is reported.
+#[test]
+fn a_census_showing_the_accepted_price_after_a_lagging_one_settles_it() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let mut answered = 0;
+    let (reads, seen) = drive_answering(&mut e, a, 1001., 600_000., |e, now, read| {
+        answered += 1;
+        let price = if answered == 1 { "69000" } else { "67900" };
+        reply(e, now, read, 200, &listed(price))
+    });
+    assert_eq!(reads.len(), 2, "the second census settles it: {reads:?}");
+    assert_eq!(amend_reports(&seen), 0, "{seen:?}");
+    assert_open_at(&e, 67900.);
+    let cancel = writes(&resize(&mut e, 600_001.));
+    assert_eq!(cancel.len(), 1, "the proven price lifts the wait");
+    let a = reply(
+        &mut e,
+        600_050.,
+        &cancel[0],
+        200,
+        r#"{"code":0,"data":{"orderID":"old","ordStatus":"Canceled"}}"#,
+    );
+    let place = writes(&a);
+    assert_eq!(place.len(), 1, "{a:?}");
+    assert_eq!(p(&place[0], "priceRp").as_deref(), Some("67900"));
+}
+
+/// Review on #4042 at 78965fc5: the replica can omit an amended order between its
+/// `ReplaceToCanceled` and `ReAdded` rows, so a read that omits it proves no price
+/// while the stored row stays open. Two empty censuses leave the resize waiting;
+/// the amend is then reported unconfirmed once and read no more after its deadline.
+#[test]
+fn a_resize_waits_while_both_censuses_omit_the_amended_order() {
+    let mut e = engine();
+    plain(&mut e);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let mut early = None;
+    let (reads, seen) = drive_answering(&mut e, a, 1001., 600_000., |e, now, read| {
+        let mut seen = reply(e, now, read, 200, &rows(vec![]));
+        if now > 3001. && early.is_none() {
+            let attempt = resize(e, now);
+            early = Some(attempt.clone());
+            seen.extend(attempt);
+        }
+        seen
+    });
+    let early = early.expect("a read after the confirming census");
+    assert!(writes(&early).is_empty(), "{early:?}");
+    assert!(
+        failure(&early).message.contains("still confirming"),
+        "{early:?}"
+    );
+    assert_open_at(&e, 69000.);
+    assert_amend_retired(&mut e, &reads, &seen);
+}
+
+/// Control for the above: a frame that cancels the amended order ends it, which
+/// settles the amend. Its reads stop and nothing is reported.
+#[test]
+fn an_omitted_amend_whose_order_a_frame_ends_is_settled() {
+    let (mut e, socket) = authenticated("Merged");
+    resting(&mut e, socket);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let mut answered = 0;
+    let (reads, seen) = drive_answering(&mut e, a, 1001., 600_000., |e, now, read| {
+        answered += 1;
+        let seen = reply(e, now, read, 200, &rows(vec![]));
+        if answered == 1 {
+            ws_orders(
+                e,
+                socket,
+                vec![json!({
+                    "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy",
+                    "posSide":"Merged","ordType":"Limit","ordStatus":"Canceled",
+                    "execStatus":"Canceled","action":"Cancel","orderQty":"0.1","cumQty":"0",
+                    "leavesQty":"0","priceRp":"69000","timeInForce":"GoodTillCancel",
+                    "transactTimeNs":1_960_000_000_u64
+                })],
+            );
+        }
+        seen
+    });
+    assert!(
+        e.store()
+            .order("old")
+            .is_none_or(|order| order.status == OrderStatus::Canceled),
+        "the frame ended the order"
+    );
+    assert!(reads.len() <= 3, "the ended amend owes no reads: {reads:?}");
+    assert_eq!(amend_reports(&seen), 0, "{seen:?}");
+}
+
+fn private_snapshot(e: &mut Engine<PhemexPerpetuals>, socket: SocketId, now: f64, rows: Value) {
+    let text = json!({"type":"snapshot","orders_p":rows}).to_string();
+    at(
+        e,
+        now,
+        Event::WsMessage {
+            socket,
+            text: &text,
+        },
+    );
+}
+
+/// Accepts a replace to 67900, reconnects the private socket, then answers the census
+/// with `census` and delivers the fresh socket's snapshot of the pre-replace row.
+fn census_before_reconnect_snapshot(census: &str) -> Engine<PhemexPerpetuals> {
+    let (mut e, socket) = authenticated("Merged");
+    let pre_replace = json!({
+        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+        "ordType":"Limit","ordStatus":"New","execStatus":"New","orderQty":"0.1","cumQty":"0",
+        "leavesQty":"0.1","priceRp":"69000","timeInForce":"GoodTillCancel",
+        "transactTimeNs":1_900_000_000_u64
+    });
+    private_snapshot(&mut e, socket, 1000., json!([pre_replace]));
+    assert_open_at(&e, 69000.);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census_timer, _) = census_timers(&a, 1001.);
+    let closed = at(&mut e, 1010., Event::WsClosed { socket, code: 1006 });
+    let (retry, retry_at) = latest_timer(&closed).expect("reconnect timer");
+    let fresh = at(&mut e, retry_at, Event::TimerFired { timer: retry })
+        .into_iter()
+        .find_map(|a| match a {
+            Action::WsConnect {
+                socket,
+                channel: Some(safe_cex_engine::SocketChannel::Private),
+                ..
+            } => Some(socket),
+            _ => None,
+        })
+        .expect("private reconnect");
+    let now = retry_at.max(1251.);
+    e.handle(now, Event::WsOpened { socket: fresh });
+    e.handle(
+        now,
+        Event::WsMessage {
+            socket: fresh,
+            text: r#"{"id":999,"result":{"status":"success"}}"#,
+        },
+    );
+    e.drain_actions().for_each(drop);
+    let seen = at(
+        &mut e,
+        now + 1.,
+        Event::TimerFired {
+            timer: census_timer,
+        },
+    );
+    let (read, _) = next_read(&mut e, seen);
+    assert_eq!(read.len(), 1);
+    reply(&mut e, now + 2., &read[0], 200, census);
+    private_snapshot(&mut e, fresh, now + 3., json!([pre_replace]));
+    e
+}
+
+/// Review on #4042 at ad9f4993: a census that moves the row after the private socket
+/// reconnected leaves that socket's snapshot older than the row, so the snapshot
+/// never drops the order still resting on Phemex.
+#[test]
+fn a_snapshot_older_than_the_census_row_keeps_the_amended_order() {
+    let e = census_before_reconnect_snapshot(&listed("67900"));
+    assert_open_at(&e, 67900.);
+}
+
+/// Control: a census listing the snapshot's own row moves no version, and the
+/// snapshot keeps the order at its listed price.
+#[test]
+fn a_snapshot_matching_the_census_row_keeps_the_order() {
+    let lagging = rows(vec![json!({
+        "orderID":"old","clOrdID":"old","symbol":"BTCUSDT","side":"Buy","posSide":"Merged",
+        "orderType":"Limit","ordStatus":"New","orderQtyRq":"0.1","cumQtyRq":"0",
+        "leavesQtyRq":"0.1","priceRp":"69000","timeInForce":"GoodTillCancel",
+        "transactTimeNs":1_900_000_000_u64
+    })]);
+    let e = census_before_reconnect_snapshot(&lagging);
+    assert_open_at(&e, 69000.);
+}
+
+/// Review on #4042 at ad9f4993: the census that shows the accepted price settles the
+/// amend, so a later price from another source neither re-owes it to the confirming
+/// census nor holds a resize.
+#[test]
+fn a_census_showing_the_accepted_price_settles_the_amend() {
+    let (mut e, socket) = authenticated("OneWay");
+    resting(&mut e, socket);
+    let w = writes(&amend(&mut e, Some(67900.), None));
+    let a = respond(&mut e, &w[0], replaced("67900", "0.1"));
+    let (census, confirm) = census_timers(&a, 1001.);
+    let read = open_order_reads(&at(&mut e, 1251., Event::TimerFired { timer: census }));
+    reply(&mut e, 1300., &read[0], 200, &listed("67900"));
+    assert_open_at(&e, 67900.);
+    let mut moved = replace_rows("67900", "68500")[1].clone();
+    moved["transactTimeNs"] = json!(1_990_000_000_u64);
+    ws_orders(&mut e, socket, vec![moved]);
+    assert_open_at(&e, 68500.);
+    let seen = at(&mut e, 3001., Event::TimerFired { timer: confirm });
+    assert!(open_order_reads(&seen).is_empty(), "{seen:?}");
+    let held = resize(&mut e, 3100.);
+    let cancel = writes(&held);
+    assert_eq!(
+        cancel.len(),
+        1,
+        "the settled amend holds no resize: {held:?}"
+    );
+    assert!(
+        cancel[0].url.contains("/g-orders/cancel?"),
+        "{}",
+        cancel[0].url
+    );
 }

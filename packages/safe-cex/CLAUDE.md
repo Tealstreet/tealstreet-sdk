@@ -944,7 +944,13 @@ A write refused for the page engine's own MARKETS uses the static
 first such refusal opens a watch: markets arriving later log one Info line and
 the next write sends normally; the refused write is never resent. Markets still
 missing `PAGE_MARKETS_GIVE_UP_MS` (2 min) after that refusal report once as
-`PAGE_MARKETS_MISSING`, an error. Keep both texts static. The host feeds it
+`PAGE_MARKETS_MISSING`, an error. Keep both texts static. An order cancel or
+amend also waits up to `PAGE_ORDERS_WAIT_MS` (10 s) while the page engine's own frames
+say its orders are unloaded, or from a refused or skipped orders delta (or one too malformed to read) until its
+next snapshot;
+then a cancel sends anyway and an amend is refused `notSent` with the static
+`PAGE_ORDERS_LOADING` (TEAL-290); a symbol cancel, which a
+nuke sends per symbol, never waits. The host feeds it
 the data source's SCXF frames with `ingestSourceFrame(bytes, snapshot)` (a
 delta before the first snapshot is dropped, so it asks the source for one) and
 the engine's own frames fill the UI store. Books, candles and fills still come
@@ -1940,6 +1946,25 @@ in the worker, main thread and exchange-server) and `ExchangeWorker.logError`
 tag typed engine errors with `error_kind`, `error_category`, `error_outcome`
 and `venue_code` (`exchangeErrorTags`, closed set only), so filters can key on
 the kind rather than venue text.
+
+Page-path exceptions also carry `context.engine.instanceId`, a random opaque ID
+minted once per exchange instance and exposed as `exchange.engineInstanceId`.
+The getter is always present on `BaseExchange`; the `Exchange` interface makes
+it optional so external implementations such as NX's DELEGATED proxy remain
+compatible. Only install a page-engine cleanup mark when the ID is present.
+When the refusing error has a valid host `commandId`, `context.engine.commandId`
+identifies the native command, but the caller learns it after capture. To mark a
+cleanup before calling it, mint a fresh `createCancelTelemetry()` object, record
+its `requestId` with `exchange.engineInstanceId`, then pass it as the second
+argument to `exchange.cancelOrders(orders, telemetry)`. The page exception carries
+that ID as `context.engine.requestId`, including across page-readiness waits.
+Match both instance and request IDs against the live cleanup mark, never account,
+order, or another batch's held state. Use a fresh object for each cancel call.
+Only SDK-minted objects are read, via weak identity lookup; caller properties,
+getters and functions are never invoked. The passive object is omitted from
+worker/source RPCs, and absent request identity is not evidence of cleanup.
+These are correlation fields, not grouping tags. Redaction, worker reports,
+existing tags/extra and native command dispatch are unchanged.
 
 **A transient read is still reported, tagged `transient_read_op: <op>`**, and logged
 at warning level. Only the caller can say it was a read: `RustEngineExchange.command`

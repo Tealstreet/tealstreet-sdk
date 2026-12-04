@@ -28,6 +28,7 @@ vi.mock('../../exchanges/rust/betaVenues', async (importOriginal) => {
 
 const align8 = (value: number) => Math.ceil(value / 8) * 8;
 type FixtureOptions = {
+  time?: number;
   invalidStats?: boolean;
   orderPrice?: number;
   positionEntry?: number;
@@ -54,6 +55,7 @@ type FixtureOptions = {
 
 // Independent binary sections exercise the real readers and caller recovery.
 const fixture = ({
+  time = 0,
   invalidStats = false,
   orderPrice = 100,
   positionEntry = 100,
@@ -149,6 +151,7 @@ const fixture = ({
   view.setUint32(0, 0x46584353, true);
   view.setUint16(4, 1, true);
   view.setUint16(6, sections.length, true);
+  view.setFloat64(8, time, true);
   let offset = 16;
   for (const section of sections) {
     view.setUint16(offset, section.kind, true);
@@ -306,6 +309,38 @@ describe('Rust frame recovery callers', () => {
     expect(store.balance.total).toBe(100);
     expect(fills).toHaveBeenCalledTimes(4);
     exchange.dispose();
+  });
+
+  it('re-requests a stale recovery snapshot without rolling newer UI orders back', async () => {
+    vi.useFakeTimers();
+    const store = new FrameStore();
+    const exchange = new BaseExchange('binance', { key: '', secret: '' }, store);
+    let resolve!: (snapshot: EngineSnapshot) => void;
+    const pending = new Promise<EngineSnapshot>((done) => {
+      resolve = done;
+    });
+    const rpc = vi
+      .spyOn(exchange, 'callMethodInWorker')
+      .mockReturnValueOnce(pending as never)
+      .mockResolvedValue(bundle(fixture({ time: 20, fills: 0, orderPrice: 300 })) as never);
+    try {
+      exchange.applyWorkerFrame(fixture({ time: 10, brokenBook: true, fills: 0 }));
+      await settle();
+      exchange.applyWorkerFrame(fixture({ time: 20, book: false, fills: 0, orderPrice: 200 }));
+      const orders = store.orders;
+      resolve(bundle(fixture({ time: 10, fills: 0 })));
+      await settle();
+      expect(store.orders).toBe(orders);
+      expect(store.orders[0].price).toBe(200);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(rpc).toHaveBeenCalledTimes(2);
+      expect(store.orders[0].price).toBe(300);
+      // The replacement snapshot repairs the missing book baseline as well as orders.
+      expect(exchange.applyWorkerFrame(fixture({ time: 31, bookDelta: true, fills: 0 }))).toBe(true);
+    } finally {
+      exchange.dispose();
+      vi.useRealTimers();
+    }
   });
 
   it('drops retired A recovery errors after the realm switches to B during the worker read', async () => {

@@ -512,13 +512,17 @@ impl Hyperliquid {
                 }
                 (command, self.place_steps(orders))
             }
+            // A row a snapshot dropped may still rest: its kept copy names its market
+            // (AGT-394, TEAL-289).
             Command::CancelOrders { command, ids } => {
                 let orders = ids
                     .iter()
                     .map(|id| {
-                        cx.store.order(id).cloned().ok_or_else(|| {
-                            format!("Order {id} not found; cancellation requires its market")
-                        })
+                        cx.store
+                            .order(id)
+                            .or_else(|| cx.store.lost_order(id))
+                            .cloned()
+                            .ok_or_else(|| unreconciled_cancel(cx.store, id))
                     })
                     .collect::<Result<Vec<_>, String>>();
                 let orders = match orders {
@@ -531,8 +535,8 @@ impl Hyperliquid {
                 (command, VecDeque::from([Step::Cancel(orders)]))
             }
             // An algo's own lost order is still cancelled by its id and symbol. Any other
-            // caller's rowless id needs its row: "never placed" on the wrong asset would
-            // read as cancelled while the order rests on its real one (TEAL-25).
+            // caller's rowless id needs its row or kept copy: "never placed" on the wrong
+            // asset would read as cancelled while the order rests on its real one (TEAL-25).
             Command::CancelOrdersWithSymbols {
                 command,
                 orders,
@@ -540,13 +544,16 @@ impl Hyperliquid {
             } => {
                 let orders = orders
                     .iter()
-                    .map(|named| match cx.store.order(&named.id) {
-                        Some(order) => Ok(order.clone()),
-                        None if own_orders => Ok(named.limit_stand_in()),
-                        None => Err(format!(
-                            "Order {} not found; cancellation requires its row",
-                            named.id
-                        )),
+                    .map(|named| {
+                        match cx
+                            .store
+                            .order(&named.id)
+                            .or_else(|| cx.store.lost_order(&named.id))
+                        {
+                            Some(order) => Ok(order.clone()),
+                            None if own_orders => Ok(named.limit_stand_in()),
+                            None => Err(unreconciled_cancel(cx.store, &named.id)),
+                        }
                     })
                     .collect::<Result<Vec<_>, String>>();
                 let orders = match orders {
@@ -1767,11 +1774,7 @@ impl Hyperliquid {
                     if let Status::Error { error } = &status
                         && !(idempotent_cancel && only_terminal_cancel(error))
                     {
-                        cx.store.update_order(&o.id, |live| {
-                            if live.status == OrderStatus::Canceling {
-                                live.status = o.status;
-                            }
-                        });
+                        restore_cancel_status(cx, &o);
                         continue;
                     }
                     if matches!(status, Status::Error { .. })
@@ -1915,11 +1918,7 @@ impl Hyperliquid {
         }
         if let Effect::Cancel(orders) = effect {
             for o in orders {
-                cx.store.update_order(&o.id, |live| {
-                    if live.status == OrderStatus::Canceling {
-                        live.status = o.status;
-                    }
-                });
+                restore_cancel_status(cx, o);
             }
         }
     }
@@ -2301,6 +2300,30 @@ fn parse_reply(raw: &str) -> Result<(String, Vec<Status>), ReplyError> {
         data.r#type,
         data.data.map_or_else(Vec::new, |data| data.statuses),
     ))
+}
+/// Only listed rows were marked Canceling. A kept Creating/Updating copy is not
+/// terminal evidence; restoring it through Store::update_order would discard it.
+fn restore_cancel_status(cx: &mut Cx<'_, Pending>, order: &Order) {
+    if cx.store.order(&order.id).is_some() {
+        cx.store.update_order(&order.id, |live| {
+            if live.status == OrderStatus::Canceling {
+                live.status = order.status;
+            }
+        });
+    }
+}
+
+/// Why a cancel of `id` with no row or kept copy is refused unsent.
+fn unreconciled_cancel(store: &safe_cex_engine::Store, id: &str) -> String {
+    if store.loaded().orders {
+        format!(
+            "Order {id} isn’t among your open orders, so it wasn’t cancelled. Check Open Orders."
+        )
+    } else {
+        format!(
+            "Open orders are still loading, so order {id} wasn’t cancelled. Try again in a moment."
+        )
+    }
 }
 fn only_terminal_cancel(error: &str) -> bool {
     let prefix = "Order was never placed, already canceled, or filled";

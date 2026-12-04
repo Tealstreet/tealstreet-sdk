@@ -11,7 +11,8 @@ reasons and passive per-order reporting; neither grants retry or continuation au
 
 OKX keeps one entire-position TP/SL algo per position. A lone full leg beside a
 held one-leg full algo joins it through amend-algos (OKX makes it an `oco`), and
-cancelling one leg of a two-leg algo deletes only that leg. See
+cancelling one leg of a two-leg algo deletes only that leg. Like an edit's, those
+acks move no row and ask for the census (TEAL-231). See
 `sdk-rs/venues/okx/README.md` "Entire-position TP/SL" (AGT-68, AGT-98).
 
 OKX ordinary historical orders retain native gross close PnL and signed aggregate

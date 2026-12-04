@@ -332,6 +332,19 @@ pub(crate) fn dispatched_write_failure(
     error
 }
 
+/// A KuCoin common error refusing the key itself, from the codes [`write_failure`] classifies:
+/// the key does not exist (400003), its passphrase is wrong (400004) or it lacks the permission
+/// (400007). 400001 (a header missing) and 400005 (signature) can be our own request, 400002
+/// resyncs the clock first, and 400006 takes the IP whitelist's own path.
+pub(crate) fn key_refusal_kind(code: &str) -> Option<safe_cex_engine::ErrorKind> {
+    use safe_cex_engine::ErrorKind;
+    match code {
+        "400003" | "400004" => Some(ErrorKind::AuthInvalid),
+        "400007" => Some(ErrorKind::AuthPermission),
+        _ => None,
+    }
+}
+
 /// A failed private write answer. 408/5xx, transport loss (status 0) and
 /// malformed 2xx answers do not prove a refusal; documented codes are
 /// classified and others stay unset.

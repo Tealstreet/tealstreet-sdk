@@ -71,6 +71,11 @@ pub struct Symbol<'a> {
     pub max_leverage: Option<f64>,
     #[serde(default, deserialize_with = "public_optional_number")]
     pub contract_val: Option<f64>,
+    /// Limit-price band ratios; WEEX does not name their reference price (TEAL-244).
+    #[serde(default, deserialize_with = "public_optional_number")]
+    pub buy_limit_price_ratio: Option<f64>,
+    #[serde(default, deserialize_with = "public_optional_number")]
+    pub sell_limit_price_ratio: Option<f64>,
     #[serde(default, deserialize_with = "public_number")]
     pub maker_fee_rate: f64,
     #[serde(default, deserialize_with = "public_number")]

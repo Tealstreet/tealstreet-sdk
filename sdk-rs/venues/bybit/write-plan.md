@@ -82,9 +82,15 @@ the put-back. After the landed cancel the guards no longer require a fresh
 reference: a quiet price outlived the 5 s window during the proof and both were
 refused, leaving an inverse BTCUSD long with no stop (TEALSTREET-NEXT-EGG,
 2026-11-27). Bybit judges the trigger, so only a last known price that would fire
-the stop at once refuses. If both guards refuse (the price is through both stops,
-or the position or order changed), the outcome is explicitly Unprotected without
-a venue call. Lineage and the peer census only
+the replacement at once refuses it. The put-back has no local price guard: it is the
+stop Bybit already held, so it is tried on a best-effort basis and Bybit judges its
+trigger. Refusing both on the local price left a live BTCUSDT long with no stop in a
+fast market (TEALSTREET-NEXT-EVZ, 2026-12-03). It is not equivalent to the old stop
+never having been cancelled: one accepted after a crossing that recovered triggers on
+its own later crossing, a put-back Bybit refuses ends explicitly Unprotected, and one
+of unknown outcome is never resent and claims no protection. Without a venue call,
+the edit ends Unprotected only on a changed position or order, on proof reads lost
+for the whole backoff, or when the plan cannot continue. Lineage and the peer census only
 word the put-back (standalone when unproven). An already-gone cancel still never
 puts back, and an Unknown cancel, replacement or put-back still never resends. The
 post-cancel order check vetoes only on positive evidence that the old stop changed:
