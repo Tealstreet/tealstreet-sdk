@@ -12,7 +12,7 @@ fn initial_store_is_complete_and_nullable_latency_is_required() {
     assert_eq!(value["updateIds"], json!({"orders":0.0,"positions":0.0}));
     assert_eq!(
         value["loaded"],
-        json!({"balance":false,"orders":false,"markets":false,"tickers":false,"positions":false,"positionsComplete":false})
+        json!({"balance":false,"orders":false,"markets":false,"tickers":false,"positions":false})
     );
     assert!(value.get("userData").is_none());
     assert_eq!(

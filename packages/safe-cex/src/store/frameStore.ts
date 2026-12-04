@@ -411,7 +411,11 @@ export class FrameStore {
       this.needsSnapshot = true;
       this.invalidateMarketIdentity();
       // Dropped deltas may have changed positions: absence is unproven until a snapshot.
-      if (this.loaded.positionsComplete) this.publish({ loaded: { ...this.loaded, positionsComplete: false } });
+      if (this.loaded.positionsComplete) {
+        const loaded = { ...this.loaded };
+        delete loaded.positionsComplete;
+        this.publish({ loaded });
+      }
       throw new FrameApplyError('Frame sequence gap requires snapshot');
     }
     if (snapshot) {
@@ -734,8 +738,10 @@ export class FrameStore {
       balance: this.statusLoaded.balance && this.hasAccountState,
       orders: this.statusLoaded.orders && this.hasAccountState,
       positions: this.statusLoaded.positions && this.hasAccountState,
-      positionsComplete:
-        this.statusLoaded.positions && this.statusLoaded.positionsComplete === true && this.hasAccountState,
+      // Omit absent proof to preserve the loaded-category shape for older callers.
+      ...(this.statusLoaded.positions && this.statusLoaded.positionsComplete === true && this.hasAccountState
+        ? { positionsComplete: true }
+        : {}),
     };
 
     let changed = false;

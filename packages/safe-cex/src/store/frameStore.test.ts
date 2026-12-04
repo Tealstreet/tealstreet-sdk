@@ -10,6 +10,24 @@ import { FrameApplyError, FrameStore } from './frameStore';
 
 const frame = (bytes: number[]) => new Frame(Uint8Array.from(bytes).buffer);
 
+it('preserves legacy loaded categories while absent completeness never proves flat', () => {
+  const loaded = { markets: true, tickers: true, balance: true, orders: true, positions: true };
+  const store = new FrameStore();
+  expect(store.loaded).toEqual(Object.fromEntries(Object.keys(loaded).map((key) => [key, false])));
+  store.ingest(frame(fixtures.ready), { snapshot: true });
+  store.apply(nativeFixture({ loaded }));
+  expect(store.loaded).toEqual(loaded);
+  expect(store.loaded.positionsComplete).toBeUndefined();
+  store.apply(nativeFixture({ loaded: { ...loaded, positionsComplete: true } }));
+  expect(store.loaded.positionsComplete).toBe(true);
+  store.apply(nativeFixture({ loaded }));
+  expect(store.loaded).toEqual(loaded);
+  expect(store.loaded.positionsComplete).toBeUndefined();
+  store.reset();
+  expect(Object.values(store.loaded).some(Boolean)).toBe(false);
+  expect(store.loaded).not.toHaveProperty('positionsComplete');
+});
+
 describe('native position notional', () => {
   const positionFrame = (notional: number | null) =>
     nativeFixture({
@@ -197,7 +215,6 @@ it('refuses readiness from the exact 40-byte STATUS-only snapshot, including aft
       balance: false,
       orders: false,
       positions: false,
-      positionsComplete: false,
     });
   }
 });
@@ -206,13 +223,13 @@ it('positions loaded without a completeness bit cannot prove flat, and status re
   const store = new FrameStore();
   store.apply(frame(fixtures.ready));
   expect(store.loaded.positions).toBe(true);
-  expect(store.loaded.positionsComplete).toBe(false);
+  expect(store.loaded.positionsComplete).toBeUndefined();
   const loaded = { ...store.loaded, positionsComplete: true };
   store.apply(nativeFixture({ loaded }));
   expect(store.loaded.positionsComplete).toBe(true);
   store.apply(nativeFixture({ loaded: { ...loaded, positionsComplete: false } }));
   expect(store.loaded.positions).toBe(true);
-  expect(store.loaded.positionsComplete).toBe(false);
+  expect(store.loaded.positionsComplete).toBeUndefined();
 });
 
 it('a sequence gap revokes published completeness until a recovery snapshot', () => {
@@ -221,7 +238,7 @@ it('a sequence gap revokes published completeness until a recovery snapshot', ()
   store.ingest(nativeFixture({ loaded: { ...store.loaded, positionsComplete: true } }), { seq: 2 });
   expect(store.loaded.positionsComplete).toBe(true);
   expect(() => store.ingest(frame(fixtures.empty), { seq: 4 })).toThrow('sequence gap');
-  expect(store.loaded.positionsComplete).toBe(false);
+  expect(store.loaded.positionsComplete).toBeUndefined();
   expect(store.loaded.positions).toBe(true);
 });
 

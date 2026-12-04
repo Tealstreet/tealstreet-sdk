@@ -4,7 +4,9 @@
 position population reconciled cleanly. `loaded.positions` still means a table
 arrived. An empty loaded table alone does not prove that an account is flat.
 
-The signal starts false. `set_positions`, account reset, rejected position
+The engine signal starts false. The initial Store DTO and FrameStore omit the
+optional field when proof is absent; absence still means incomplete and preserves
+legacy loaded-category objects for existing callers. `set_positions`, account reset, rejected position
 evidence and failed fresh reads clear it. `upsert_position` and
 `update_positions` cannot establish it. A venue calls `reconcile_positions`
 only after its complete census has committed, with no rejected, unlisted or

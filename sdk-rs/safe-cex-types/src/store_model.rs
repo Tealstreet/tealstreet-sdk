@@ -418,7 +418,7 @@ pub fn initial_store_data() -> StoreData {
             markets: false,
             tickers: false,
             positions: false,
-            positions_complete: Some(false),
+            positions_complete: None,
         },
         options: StoreOptions { is_hedged: false },
         update_ids: StoreUpdateIds {
