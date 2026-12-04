@@ -295,11 +295,14 @@ do not change requests, deadlines, retry policy, pacing or writes.
 Bybit refuses a private-WS `auth` whose `expires` has lapsed with
 `success:false` and no code (`ret_msg` "Params Error"). An auth signed before a
 frozen page or a stalled relay arrives that way (TEALSTREET-NEXT-ERM: an iOS
-freeze held it ~20 s against a 10 s expiry). The first code-less refusal since
-the last accepted auth is therefore `stream.unavailable` at warn; the existing
-clock read and reconnect re-auth it on Bybit's clock, and only a refusal of that
-re-auth is `auth.rejected`. A refusal carrying a code stays `auth.rejected` at
-once, with its `venueCode`. HyroTrader keeps its own handshake rules below.
+freeze held it ~20 s against a 10 s expiry). A code-less refusal is therefore
+`stream.unavailable` at warn while the existing clock read and reconnect re-auth.
+It becomes `auth.rejected` only when it refuses a re-auth signed after a read of
+Bybit's time answered, or on the third code-less refusal in a row whatever the
+reads did: a failed read re-auths on the same clock, which is no evidence against
+the key, but a private stream must never go silent. An accepted auth resets both.
+A refusal carrying a code stays `auth.rejected` at once, with its `venueCode`.
+HyroTrader keeps its own handshake rules below.
 
 ## HyroTrader auth refusal during admission
 

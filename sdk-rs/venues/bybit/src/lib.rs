@@ -1182,16 +1182,19 @@ impl BybitLinear {
 
     /// Calibrate from an answer's own `time` only past network delay, so
     /// ordinary jitter never moves the clock or restales pending signatures.
-    fn observe_answer_time(cx: &mut Cx<'_, Pending>, body: &str) {
+    /// Whether the answer carried Bybit's time, so the clock now agrees with it.
+    fn observe_answer_time(cx: &mut Cx<'_, Pending>, body: &str) -> bool {
         let Some(server) = serde_json::from_str::<ServerStamp>(body)
             .ok()
             .and_then(|stamp| stamp.time)
+            .filter(|server| *server > 0.0)
         else {
-            return;
+            return false;
         };
-        if server > 0.0 && (server - cx.protocol_now()).abs() >= CLOCK_DRIFT_MS {
+        if (server - cx.protocol_now()).abs() >= CLOCK_DRIFT_MS {
             cx.observe_protocol_time(server);
         }
+        true
     }
 
     /// One unsigned read of Bybit's public clock per private auth refusal.
@@ -1245,10 +1248,11 @@ impl BybitLinear {
 
     /// Settle the one clock read, then send any auth that waited for it;
     /// a failed read re-auths on the existing clock.
-    fn settle_auth_clock(&mut self, cx: &mut Cx<'_, Pending>) {
+    fn settle_auth_clock(&mut self, cx: &mut Cx<'_, Pending>, answered: bool) {
         let Some(clock) = self.auth_clock.take() else {
             return;
         };
+        self.account.auth_clock_verified |= answered;
         let _ = cx.finish_http_context(&clock.context);
         if let Some(socket) = clock
             .waiting
@@ -3426,9 +3430,9 @@ impl Venue for BybitLinear {
 
     fn on_response(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, response: Response<'_>) {
         // Every answer, the auth clock read's included, calibrates here.
-        Self::observe_answer_time(cx, response.body);
+        let answered = Self::observe_answer_time(cx, response.body);
         if let Then::AuthClock = pending.then {
-            return self.settle_auth_clock(cx);
+            return self.settle_auth_clock(cx, answered);
         }
         if matches!(&pending.then, Then::RefreshMarkets(_)) {
             self.select_category(pending.category);
@@ -3640,7 +3644,7 @@ impl Venue for BybitLinear {
     fn on_sign_error(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: VenueError) {
         cx.with_startup_request_failure(pending, error, |cx, pending, error| {
             if let Then::AuthClock = pending.then {
-                return self.settle_auth_clock(cx);
+                return self.settle_auth_clock(cx, false);
             }
             // The engine seals an ordinary preflight or plan unless an
             // independent-order leg retires alone.
@@ -3689,7 +3693,7 @@ impl Venue for BybitLinear {
 
     fn on_request_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
         if let Then::AuthClock = pending.then {
-            return self.settle_auth_clock(cx);
+            return self.settle_auth_clock(cx, false);
         }
         if let Then::Ordinary(request) = pending.then {
             // Transport loss arrives typed through on_http_failed; this is a

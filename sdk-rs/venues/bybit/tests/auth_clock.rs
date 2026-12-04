@@ -137,6 +137,47 @@ fn a_refused_reauth_on_bybit_clock_is_the_key_refusal() {
     );
 }
 
+/// A re-auth after a failed time read is signed on the same clock, so its
+/// refusal is no evidence against the key; only the third refusal in a row is.
+#[test]
+fn a_refused_reauth_after_a_failed_time_read_is_not_yet_the_key_refusal() {
+    for failure in ["status", "transport"] {
+        let mut h = startup(Variant::Linear, None);
+        let mut refused = refuse_first_auth(&mut h);
+        for attempt in 2..=3 {
+            let read = h.take("/v5/market/time");
+            if failure == "status" {
+                h.reply(
+                    read.id,
+                    403,
+                    "<html>blocked access from your country</html>",
+                );
+            } else {
+                h.event(Event::HttpFailed {
+                    request: read.id,
+                    error: "network",
+                });
+            }
+            for _ in 0..60 {
+                if h.socket("/v5/private") != Some(refused) {
+                    break;
+                }
+                h.advance(1_000.0);
+            }
+            refused = open_private(&mut h);
+            h.message("/v5/private", REFUSED);
+            let rejected = notices(&h, code::AUTH_REJECTED);
+            if attempt < 3 {
+                assert!(rejected.is_empty(), "{failure}: unverified clock");
+                assert_eq!(notices(&h, code::STREAM_UNAVAILABLE).len(), attempt);
+            } else {
+                assert_eq!(rejected.len(), 1, "{failure}: a stream never silent");
+                assert_eq!(rejected[0].level, Level::Error);
+            }
+        }
+    }
+}
+
 fn stamped(body: &str, time: f64) -> String {
     let body = untimed(body);
     format!("{},\"time\":{time}}}", &body[..body.len() - 1])
