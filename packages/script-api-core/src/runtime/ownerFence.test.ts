@@ -331,7 +331,11 @@ describe('accepted writes across an owner change', () => {
     expect(f.writes).toMatchObject([{ method: 'placeOrders', ok: false, partialOrderIds: ['a-partial'] }]);
   });
 
-  it('a script sees the accepted ids, then a pre-send refusal for its next write', async () => {
+  const DURING_RUN =
+    "account 'main' owner changed during the run; writes already sent were kept and recorded, " +
+    'and a later placeOrder was refused before sending. Check the account before running again';
+
+  const acceptThenReplace = (second: (api: Parameters<NonNullable<ScriptRecord['fn']>>[1]) => Promise<unknown>) => {
     const f = fixture();
     const reply = deferred<string[]>();
     const entered = deferred<void>();
@@ -343,9 +347,10 @@ describe('accepted writes across an owner change', () => {
     const pending = runScript(
       {
         ...record,
+        capabilities: { ...record.capabilities, accounts: ['main', 'spare'] },
         fn: async (_args, api) => {
           seen.push(await api.exchange.placeOrder(order));
-          seen.push(await api.exchange.placeOrder(order).catch((error: Error) => error.message));
+          seen.push(await second(api));
         },
       },
       '',
@@ -356,15 +361,35 @@ describe('accepted writes across an owner change', () => {
         invokedFrom: 'cli',
       },
     );
-    await entered.promise;
-    f.replace();
-    reply.resolve(['a-accepted']);
-    const result = await pending;
-    expect(seen).toEqual([{ orderIds: ['a-accepted'] }, "account 'main' owner changed; start a new operation"]);
-    expect(f.aWrite).toHaveBeenCalledTimes(1);
-    expect(f.bWrite).not.toHaveBeenCalled();
-    expect(f.writes).toMatchObject([{ method: 'placeOrder', orderIds: ['a-accepted'] }]);
+    return (async () => {
+      await entered.promise;
+      f.replace();
+      reply.resolve(['a-accepted']);
+      const result = await pending;
+      expect(f.aWrite).toHaveBeenCalledTimes(1);
+      expect(f.bWrite).not.toHaveBeenCalled();
+      expect(f.writes).toMatchObject([{ method: 'placeOrder', orderIds: ['a-accepted'] }]);
+      return { result, seen };
+    })();
+  };
+
+  it('a caught refusal after an accepted write says the write was kept', async () => {
+    const { result, seen } = await acceptThenReplace((api) =>
+      api.exchange.placeOrder(order).catch((error: Error) => error.message),
+    );
+    expect(seen).toEqual([{ orderIds: ['a-accepted'] }, DURING_RUN]);
     expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/owner changed during the run/) });
+  });
+
+  it('an uncaught refusal after an accepted write fails the run with the kept-and-refused message', async () => {
+    const { result, seen } = await acceptThenReplace((api) => api.exchange.placeOrder(order));
+    expect(seen).toEqual([{ orderIds: ['a-accepted'] }]);
+    expect(result).toEqual({ ok: false, output: [], error: DURING_RUN });
+  });
+
+  it('a host refusal for an unbound account after an accepted write keeps its own error', async () => {
+    const { result } = await acceptThenReplace((api) => api.exchange.placeOrder({ ...order, account: 'spare' }));
+    expect(result).toEqual({ ok: false, output: [], error: 'Cancelled: account changed (spare)' });
   });
 });
 

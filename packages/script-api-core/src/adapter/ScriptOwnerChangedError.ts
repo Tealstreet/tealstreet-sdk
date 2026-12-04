@@ -1,14 +1,22 @@
 /** Refusal before anything is sent: the account's connection is not the one the
  *  operation started on. Nothing reached the venue, so starting over is safe. */
-export const ownerChangedBeforeSend = (account: string): Error =>
-  new Error(`account '${account}' owner changed; start a new operation`);
+export class ScriptOwnerRefusedError extends Error {
+  constructor(readonly account: string) {
+    super(`account '${account}' owner changed; start a new operation`);
+    this.name = 'ScriptOwnerRefusedError';
+  }
+}
+
+export const ownerChangedBeforeSend = (account: string): Error => new ScriptOwnerRefusedError(account);
 
 /** The account's connection was replaced while a script run was in progress.
- *  Writes it already sent were kept and recorded; it may not be safe to rerun. */
-export const ownerChangedDuringRun = (account: string): Error =>
+ *  Writes it already sent were kept and recorded; it may not be safe to rerun.
+ *  `refused` names the later write the fence stopped, when there was one. */
+export const ownerChangedDuringRun = (account: string, refused?: string): Error =>
   new Error(
-    `account '${account}' owner changed during the run; writes already sent were kept and recorded. ` +
-      'Check the account before running again',
+    `account '${account}' owner changed during the run; writes already sent were kept and recorded` +
+      (refused ? `, and a later ${refused} was refused before sending` : '') +
+      '. Check the account before running again',
   );
 
 /**

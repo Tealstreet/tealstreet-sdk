@@ -103,7 +103,10 @@ web's throws once retired. It returns the venue's outcome (ids, venue error, or
 `ScriptBatchOrderError`) and reports it to `onWrite`, so the CLI audit row, fill
 lineage and web receipts survive; a host decides itself whether a retired owner
 may publish it. The run then fails with
-`ownerChangedDuringRun` (distinct from the pre-send "start a new operation")
+`ownerChangedDuringRun` (distinct from the pre-send "start a new operation").
+A pre-send refusal after a write in the same run was dispatched becomes that
+error too, naming the refused method, because rerunning would resend the kept
+write; a host's own refusal keeps its message. The run-level check runs
 before printing or returning; the CLI repeats that check after awaiting the run
 and before capture-writeback.
 

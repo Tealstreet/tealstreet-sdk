@@ -34,7 +34,7 @@ import type { Capabilities, TargetName } from '../api/capabilities.types';
 import type { CoreApi, CoreMeta, InvokedFrom, PrintKind } from '../api/CoreApi.types';
 import type { ScriptArgs } from '../api/args.types';
 import type { CoreAdapter } from '../adapter/AdapterContext';
-import { ownerChangedDuringRun } from '../adapter/ScriptOwnerChangedError';
+import { ownerChangedDuringRun, ScriptOwnerRefusedError } from '../adapter/ScriptOwnerChangedError';
 import { InProcessProxy } from '../proxy/InProcessProxy';
 import type { ApiProxy } from '../proxy/ApiProxy';
 import { parseScriptArgs } from './argParser';
@@ -185,8 +185,17 @@ export const runScript = async (record: ScriptRecord, rawArgs: string, ctx: RunC
     const args = parseScriptArgs(rawArgs);
     const checkAccountOwner = ctx.adapter.captureAccountOwners();
     const selectedAccounts = new Set<string>();
-    const assertAccountOwner = (account: string): void => {
-      checkAccountOwner(account);
+    const assertAccountOwner = (account: string, method: string): void => {
+      try {
+        checkAccountOwner(account);
+      } catch (error) {
+        // After a dispatched write, "start a new operation" would invite a rerun
+        // that places it again; say what was kept and what was refused instead.
+        if (selectedAccounts.size > 0 && error instanceof ScriptOwnerRefusedError) {
+          throw ownerChangedDuringRun(account, method);
+        }
+        throw error;
+      }
       selectedAccounts.add(account);
     };
     const assertSelectedOwners = (): void => {

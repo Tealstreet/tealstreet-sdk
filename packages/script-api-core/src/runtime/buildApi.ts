@@ -75,7 +75,8 @@ export const createScriptIoSink = (): ScriptIoSink => ({
  * computes these once per invocation and hands them off.
  */
 export interface BuildApiInputs {
-  readonly assertAccountOwner: (account: string) => void;
+  /** Pre-send owner check for one write; `method` names it if refused. */
+  readonly assertAccountOwner: (account: string, method: string) => void;
   readonly proxy: ApiProxy;
   readonly capabilities: Capabilities;
   /** Host's current active account at invocation time. Used as the
@@ -170,23 +171,23 @@ const buildExchange = (
   resolve: (opts: AccountOpts | undefined) => string,
   accountToExchange: Readonly<Record<string, string>>,
   inheritedRunCommandDepth: number,
-  assertAccountOwner: (account: string) => void,
+  assertAccountOwner: (account: string, method: string) => void,
 ): CoreExchange => {
-  const gateAccount = (account: string, sends = true): string => {
+  const gateAccount = (method: string, account: string, sends = true): string => {
     const exch = accountToExchange[account];
     if (exch) {
       // Cast is safe — the dispatcher pre-built the map from canonical
       // ExchangeName values via `getAccounts()`.
       validateExchangeCapability(exch as Parameters<typeof validateExchangeCapability>[0], capabilities);
     }
-    if (sends) assertAccountOwner(account);
+    if (sends) assertAccountOwner(account, method);
     return account;
   };
 
   return {
     placeOrder: async (opts) => {
       validateWriteCapability('placeOrder', capabilities);
-      const account = gateAccount(resolve(opts));
+      const account = gateAccount('placeOrder', resolve(opts));
       return proxy.callWrite('placeOrder', [{ ...opts, account }]);
     },
     placeOrders: async (list) => {
@@ -195,23 +196,23 @@ const buildExchange = (
       // design. If callers pass mixed `opts.account`s, only the first
       // is honored; the rest are coerced.
       // An empty batch is the proxy's no-op, so it needs no owner.
-      const account = gateAccount(resolve(list[0]), list.length > 0);
+      const account = gateAccount('placeOrders', resolve(list[0]), list.length > 0);
       const rewritten = list.map((o: PlaceOrderOptions) => ({ ...o, account }));
       return proxy.callWrite('placeOrders', [rewritten]);
     },
     cancelOrder: async (orderId, opts) => {
       validateWriteCapability('cancelOrder', capabilities);
-      const account = gateAccount(resolve(opts));
+      const account = gateAccount('cancelOrder', resolve(opts));
       return proxy.callWrite('cancelOrder', [orderId, { account, symbol: opts?.symbol }]);
     },
     cancelOrders: async (filter, opts) => {
       validateWriteCapability('cancelOrders', capabilities);
-      const account = gateAccount(resolve(opts));
+      const account = gateAccount('cancelOrders', resolve(opts));
       return proxy.callWrite('cancelOrders', [filter, { account }]);
     },
     updateOrder: async (orderId, patch, opts) => {
       validateWriteCapability('updateOrder', capabilities);
-      const account = gateAccount(resolve(opts));
+      const account = gateAccount('updateOrder', resolve(opts));
       return proxy.callWrite('updateOrder', [orderId, patch, { account }]);
     },
     closePosition: async (opts) => {
@@ -223,24 +224,24 @@ const buildExchange = (
       // could still emit `placeOrder` calls through the synthesizer.
       validateWriteCapability('closePosition', capabilities);
       validateWriteCapability('placeOrder', capabilities);
-      const account = gateAccount(resolve(opts));
+      const account = gateAccount('closePosition', resolve(opts));
       return proxy.callWrite('closePosition', [{ ...opts, account }]);
     },
     setLeverage: async (symbol, leverage, opts) => {
       validateWriteCapability('setLeverage', capabilities);
-      const account = gateAccount(resolve(opts));
+      const account = gateAccount('setLeverage', resolve(opts));
       // `side` rides the same opts bag it arrived in, so a hedge-mode leg is
       // not silently dropped between the public API and the adapter.
       return proxy.callWrite('setLeverage', [symbol, leverage, { account, side: opts?.side }]);
     },
     setPositionMode: async (mode, opts) => {
       validateWriteCapability('setPositionMode', capabilities);
-      const account = gateAccount(resolve(opts));
+      const account = gateAccount('setPositionMode', resolve(opts));
       return proxy.callWrite('setPositionMode', [mode, { account }]);
     },
     setMarginType: async (symbol, marginType, opts) => {
       validateWriteCapability('setMarginType', capabilities);
-      const account = gateAccount(resolve(opts));
+      const account = gateAccount('setMarginType', resolve(opts));
       return proxy.callWrite('setMarginType', [symbol, marginType, { account }]);
     },
     runCommand: async (command, opts) => {
@@ -249,7 +250,7 @@ const buildExchange = (
       validateWriteCapability('runCommand', capabilities);
       const depth = inheritedRunCommandDepth + 1;
       validateRunCommandCapability(command, capabilities, depth);
-      const account = gateAccount(resolve(opts));
+      const account = gateAccount('runCommand', resolve(opts));
       return proxy.callWrite('runCommand', [command, { account, symbol: opts?.symbol, depth }]);
     },
   };
