@@ -65,6 +65,15 @@ fn stale_join_cannot_unfence_lost_placement_but_fresh_complete_read_can() {
         command: 34,
         symbol: "BTCUSDT".into(),
     });
+    // The fresh empty census dropped the fixture's open row; symbol cancel now
+    // reaches that kept copy, and Bitget's "does not exist" for it ends the copy.
+    let cancel = h.take("/batch-cancel-orders");
+    h.reply(
+        cancel.id,
+        200,
+        r#"{"code":"00000","data":{"successList":[],"failureList":[{"orderId":"1","errorCode":"40768","errorMsg":"Order does not exist"}]}}"#,
+    );
+    assert!(h.engine.store().lost_order("1").is_none());
     assert!(
         h.done
             .iter()
