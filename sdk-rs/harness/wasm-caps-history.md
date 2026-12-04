@@ -3213,3 +3213,14 @@ families pass. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
 | bitunix | 2213146 (job 144772257865) | 2210816 | 2224128 |
 | bybit | 2824258 (job 144772257811) | 2818048 | 2835456 |
 | kucoinspot | 2792522 (job 144772257962) | 2792448 | 2803712 |
+
+## 2026-12-04 — #3809 raises caps at c7b58dcc
+
+After merging master `73a091de` (#4071 raised every family), TEAL-238's Hyperliquid batching growth stacks on top. At #3809 head `c7b58dcc`, Rust SDK run 47255732366 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18722532 (job 144783345538) | 18703360 | 18733056 |
+| bitget | 3075109 (job 144783346404) | 3068928 | 3086336 |
+| hyperliquid | 2578347 (job 144783346462) | 2567168 | 2588672 |
