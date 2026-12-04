@@ -218,9 +218,7 @@ it.each([
     expect(store.vars.has('owner_result')).toBe(false);
     expect(store.setVar).not.toHaveBeenCalled();
     expect(writes).toHaveBeenCalledTimes(1);
-    expect(writes).toHaveBeenCalledWith(
-      expect.objectContaining({ ok: true, orderIds: ['a-completed'], ...(!late && { ownerChanged: true }) }),
-    );
+    expect(writes).toHaveBeenCalledWith(expect.objectContaining({ ok: true, orderIds: ['a-completed'] }));
     expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/owner changed during the run/) });
   } else {
     expect(store.vars.get('owner_result')).toBe('a-completed');

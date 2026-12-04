@@ -13,11 +13,11 @@ export const ownerChangedDuringRun = (account: string): Error =>
 
 /**
  * A multi-leg write stopped because the account's connection was replaced after
- * some legs were sent. `orderIds` are what the venue accepted for those legs;
- * the remaining legs were never sent.
+ * some legs were sent. `partialOrderIds` are what the venue accepted for those
+ * legs, named as on `ScriptBatchOrderError`; the remaining legs were never sent.
  */
 export class ScriptOwnerChangedError extends Error {
-  readonly orderIds: readonly string[];
+  readonly partialOrderIds: readonly string[];
 
   constructor(method: string, account: string, sentLegs: number, orderIds: readonly string[]) {
     super(
@@ -25,6 +25,6 @@ export class ScriptOwnerChangedError extends Error {
         ` (order ids: ${orderIds.join(', ') || 'none'}); the remaining legs were not sent`,
     );
     this.name = 'ScriptOwnerChangedError';
-    this.orderIds = Object.freeze([...orderIds]);
+    this.partialOrderIds = Object.freeze([...orderIds]);
   }
 }

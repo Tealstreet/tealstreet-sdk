@@ -130,19 +130,16 @@ describe('script account-owner continuity', () => {
     if (replace) {
       const error = await pending.catch((thrown: unknown) => thrown);
       expect(error).toBeInstanceOf(ScriptOwnerChangedError);
-      expect(error).toMatchObject({ orderIds: ['a-first'], message: expect.stringMatching(/after 1 leg/) });
+      expect(error).toMatchObject({ partialOrderIds: ['a-first'], message: expect.stringMatching(/after 1 leg/) });
       expect(f.aWrite).toHaveBeenCalledTimes(1);
       expect(f.bWrite).not.toHaveBeenCalled();
-      expect(f.writes).toMatchObject([
-        { method: 'closePosition', ok: false, orderIds: ['a-first'], ownerChanged: true },
-      ]);
+      expect(f.writes).toMatchObject([{ method: 'closePosition', ok: false, orderIds: ['a-first'] }]);
       await adapter.closePosition({ symbol: 'BTCUSDT' }, 'main');
       expect(f.bWrite.mock.calls.map(([sent]) => sent.amount)).toEqual([20, 10]);
     } else {
       expect(await pending).toEqual({ orderIds: ['a-first', 'a-id'] });
       expect(f.aWrite.mock.calls.map(([sent]) => sent.amount)).toEqual([2, 1]);
       expect(f.writes).toMatchObject([{ method: 'closePosition', ok: true, orderIds: ['a-first', 'a-id'] }]);
-      expect(f.writes[0]).not.toHaveProperty('ownerChanged');
     }
   });
 
@@ -160,9 +157,7 @@ describe('script account-owner continuity', () => {
     last.resolve(['a-last']);
     expect(await pending).toEqual({ orderIds: ['a-first', 'a-last'] });
     expect(f.bWrite).not.toHaveBeenCalled();
-    expect(f.writes).toMatchObject([
-      { method: 'closePosition', ok: true, orderIds: ['a-first', 'a-last'], ownerChanged: true },
-    ]);
+    expect(f.writes).toMatchObject([{ method: 'closePosition', ok: true, orderIds: ['a-first', 'a-last'] }]);
   });
 
   it('refuses a write to a disconnected account as not connected', async () => {
@@ -233,11 +228,7 @@ describe('ordinary write publication ownership', () => {
           expect(result.value).toBeDefined();
         }
         expect(f.writes).toHaveLength(method === 'runCommand' ? 0 : 1);
-        if (method !== 'runCommand') {
-          expect(f.writes[0]).toMatchObject({ method, ok: !failed });
-          if (replace) expect(f.writes[0]).toMatchObject({ ownerChanged: true });
-          else expect(f.writes[0]).not.toHaveProperty('ownerChanged');
-        }
+        if (method !== 'runCommand') expect(f.writes[0]).toMatchObject({ method, ok: !failed });
       });
     }
   }
@@ -253,7 +244,7 @@ describe('accepted writes across an owner change', () => {
     reply.resolve(['a-accepted']);
     expect(await pending).toEqual({ orderIds: ['a-accepted'] });
     expect(f.bWrite).not.toHaveBeenCalled();
-    expect(f.writes).toMatchObject([{ method: 'placeOrder', ok: true, orderIds: ['a-accepted'], ownerChanged: true }]);
+    expect(f.writes).toMatchObject([{ method: 'placeOrder', ok: true, orderIds: ['a-accepted'] }]);
   });
 
   it('placeOrders keeps its typed partial failure', async () => {
@@ -274,9 +265,7 @@ describe('accepted writes across an owner change', () => {
     const error = await pending;
     expect(error).toBeInstanceOf(ScriptBatchOrderError);
     expect(error).toMatchObject({ partialOrderIds: ['a-partial'], partialOrderCount: 1, totalOrderCount: 2 });
-    expect(f.writes).toMatchObject([
-      { method: 'placeOrders', ok: false, partialOrderIds: ['a-partial'], ownerChanged: true },
-    ]);
+    expect(f.writes).toMatchObject([{ method: 'placeOrders', ok: false, partialOrderIds: ['a-partial'] }]);
   });
 
   it('a script sees the accepted ids, then a pre-send refusal for its next write', async () => {
@@ -311,8 +300,86 @@ describe('accepted writes across an owner change', () => {
     expect(seen).toEqual([{ orderIds: ['a-accepted'] }, "account 'main' owner changed; start a new operation"]);
     expect(f.aWrite).toHaveBeenCalledTimes(1);
     expect(f.bWrite).not.toHaveBeenCalled();
-    expect(f.writes).toMatchObject([{ method: 'placeOrder', orderIds: ['a-accepted'], ownerChanged: true }]);
+    expect(f.writes).toMatchObject([{ method: 'placeOrder', orderIds: ['a-accepted'] }]);
     expect(result).toMatchObject({ ok: false, error: expect.stringMatching(/owner changed during the run/) });
+  });
+});
+
+// Mirrors the web host: a retired binding makes every host read throw.
+class RetiredBindingError extends Error {}
+const retiringFixture = () => {
+  const f = fixture();
+  let retired = false;
+  const host: HostBindings = {
+    ...f.host,
+    getExchange: (account) => {
+      if (retired) throw new RetiredBindingError('Cancelled: account changed');
+      return f.host.getExchange(account);
+    },
+    getStore: (account) => {
+      if (retired) throw new RetiredBindingError('Cancelled: account changed');
+      return f.host.getStore(account);
+    },
+  };
+  return { ...f, adapter: createCoreAdapter(host), retire: () => (retired = true) };
+};
+
+describe('a host that throws once its binding is retired', () => {
+  for (const completion of ['success', 'rejection'] as const) {
+    it(`placeOrder keeps its deferred ${completion} and receipt`, async () => {
+      const f = retiringFixture();
+      const reply = deferred<string[]>();
+      const failure = new Error('Synthetic placement refusal');
+      f.aWrite.mockImplementationOnce(() => reply.promise);
+      const pending = f.adapter.placeOrder(order, 'main').then(
+        (value) => ({ value }),
+        (error: unknown) => ({ error }),
+      );
+      f.retire();
+      if (completion === 'success') reply.resolve(['a-completed']);
+      else reply.reject(failure);
+      expect(await pending).toEqual(
+        completion === 'success' ? { value: { orderIds: ['a-completed'] } } : { error: failure },
+      );
+      expect(f.writes).toMatchObject([{ method: 'placeOrder', ok: completion === 'success' }]);
+    });
+  }
+
+  it('placeOrders keeps its ids and its typed partial failure', async () => {
+    const f = retiringFixture();
+    const replies = [deferred<string[]>(), deferred<string[]>()];
+    const native = vi.fn().mockReturnValueOnce(replies[0]!.promise).mockReturnValueOnce(replies[1]!.promise);
+    Object.assign(f.a, { placeOrders: native });
+    const accepted = f.adapter.placeOrders([order], 'main');
+    const partial = f.adapter.placeOrders([order, order], 'main').catch((thrown: unknown) => thrown);
+    f.retire();
+    replies[0]!.resolve(['a-batch']);
+    replies[1]!.reject(Object.assign(new Error('second order rejected'), { partialOrderIds: ['a-partial'] }));
+    expect(await accepted).toEqual({ orderIds: ['a-batch'] });
+    expect(await partial).toBeInstanceOf(ScriptBatchOrderError);
+    expect(await partial).toMatchObject({ partialOrderIds: ['a-partial'], message: 'second order rejected' });
+    expect(f.writes).toMatchObject([
+      { method: 'placeOrders', ok: true, orderIds: ['a-batch'] },
+      { method: 'placeOrders', ok: false, partialOrderIds: ['a-partial'] },
+    ]);
+  });
+
+  it.each([[['a-first']], [[]]])('closePosition stops before the next leg with receipt ids %j', async (firstIds) => {
+    const f = retiringFixture();
+    const first = deferred<string[]>();
+    const entered = deferred<void>();
+    f.aWrite.mockImplementationOnce(() => {
+      entered.resolve();
+      return first.promise;
+    });
+    const pending = f.adapter.closePosition({ symbol: 'BTCUSDT' }, 'main').catch((thrown: unknown) => thrown);
+    await entered.promise;
+    f.retire();
+    first.resolve(firstIds);
+    expect(await pending).toBeInstanceOf(RetiredBindingError);
+    expect(f.aWrite).toHaveBeenCalledTimes(1);
+    expect(f.bWrite).not.toHaveBeenCalled();
+    expect(f.writes).toMatchObject([{ method: 'closePosition', ok: false, orderIds: firstIds }]);
   });
 });
 

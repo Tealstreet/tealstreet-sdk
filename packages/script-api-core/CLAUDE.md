@@ -89,14 +89,17 @@ all known account owners before its first await and checks the selected owner
 before every write; a newly connected or replaced account requires a new run.
 `closePosition` captures its exchange at entry and checks it between legs.
 Replacement stops the remaining legs instead of transferring old positions to
-the replacement exchange; after a sent leg it throws `ScriptOwnerChangedError`
-carrying the accepted `orderIds`. `runtime/ownerFence.test.ts` pins switches
-during account lookup, transpilation, script bodies and hedge closes.
+the replacement exchange. A host may refuse that next leg itself (the web throws
+on a retired binding); otherwise `ScriptOwnerChangedError` carries the accepted
+`partialOrderIds`. `runtime/ownerFence.test.ts` pins switches during account
+lookup, transpilation, script bodies and hedge closes.
 
-The fence is pre-send only. A reply that lands after a replacement is still the
-venue's outcome: the adapter returns it (ids, venue error, or
-`ScriptBatchOrderError`) and reports it to `onWrite` with `ownerChanged: true`,
-so the audit row and fill lineage survive. The run then fails with
+The fence is pre-send only. After a write is sent, the adapter never calls
+`getExchange` (or any host read that may assert a binding is current): the
+web's throws once retired. It returns the venue's outcome (ids, venue error, or
+`ScriptBatchOrderError`) and reports it to `onWrite`, so the CLI audit row, fill
+lineage and web receipts survive; a host decides itself whether a retired owner
+may publish it. The run then fails with
 `ownerChangedDuringRun` (distinct from the pre-send "start a new operation")
 before printing or returning; the CLI repeats that check after awaiting the run
 and before capture-writeback.

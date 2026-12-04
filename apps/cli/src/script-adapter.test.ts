@@ -6,12 +6,9 @@ import type { OrderBook } from '@tealstreet/safe-cex/src/types';
 
 import { OEMS_READ_METHODS, OEMS_WRITE_METHODS } from '@tealstreet/oems-core';
 
-import { recordScriptWrite } from './audit-log';
 import type { ExchangeManager } from './exchange-manager';
-import { createStandaloneCoreAdapter, createStandaloneHostBindings } from './script-adapter';
+import { createStandaloneCoreAdapter } from './script-adapter';
 import { ScriptOrderbookCache } from './script-orderbook-cache';
-
-vi.mock('./audit-log', () => ({ recordScriptWrite: vi.fn() }));
 
 const buildPlatformAdapter = (): CLIPlatformAdapter =>
   ({
@@ -74,28 +71,6 @@ describe('the OEMS slice is servable here', () => {
     for (const method of OEMS_READ_METHODS) {
       expect(typeof adapter[method]).toBe('function');
     }
-  });
-});
-
-describe('createStandaloneHostBindings', () => {
-  it('audits a write whose reply landed after an owner change, with its ids', () => {
-    const host = createStandaloneHostBindings({ getExchange: () => null } as unknown as ExchangeManager, {
-      currentExchange: null,
-      currentAccountName: 'acct',
-      currentSymbol: 'BTCUSDT',
-    });
-    host.onWrite?.({
-      method: 'placeOrder',
-      account: 'acct',
-      summary: 'placeOrder BTCUSDT buy 1',
-      ok: true,
-      orderIds: ['o1'],
-      ownerChanged: true,
-    });
-    expect(recordScriptWrite).toHaveBeenCalledWith('acct', 'placeOrder BTCUSDT buy 1 (owner changed in flight)', {
-      ok: true,
-      orderIds: ['o1'],
-    });
   });
 });
 

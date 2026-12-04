@@ -156,18 +156,17 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
 
   /** Fires the host's write observer, success or failure, from inside the
    *  body — a wrapper outside it could not see a partial `orderIds` on a
-   *  thrown `closePosition`. A reply that lands after the owner was replaced
-   *  is still recorded: the venue acted on it, and later fills need the ids. */
+   *  thrown `closePosition`. It never consults the host's owner: a reply that
+   *  lands after a replacement is still the venue's outcome, and a host that
+   *  retires a binding decides itself what to publish. */
   const observe = (
-    owner: HostExchange,
     method: string,
     account: string,
     summary: string,
     ok: boolean,
     extra: Omit<HostWriteEvent, 'method' | 'account' | 'summary' | 'ok'> = {},
   ): void => {
-    const ownerChanged = host.getExchange(account) !== owner;
-    host.onWrite?.({ method, account, summary, ok, ...extra, ...(ownerChanged && { ownerChanged }) });
+    host.onWrite?.({ method, account, summary, ok, ...extra });
   };
 
   const summarizeBalance = (accounts: readonly string[] | undefined): CombinedBalance => {
@@ -306,10 +305,10 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         const order = toSafeCexPlaceOrder(opts, account);
         const ids = await placeOrder(clampReduceOnly(order, account, requireMarket(opts.symbol, account)));
         const orderIds = Object.freeze((ids ?? []).slice());
-        observe(exchange, 'placeOrder', account, summary, true, { orderIds });
+        observe('placeOrder', account, summary, true, { orderIds });
         return { orderIds };
       } catch (error) {
-        observe(exchange, 'placeOrder', account, summary, false, { error: messageOf(error) });
+        observe('placeOrder', account, summary, false, { error: messageOf(error) });
         throw error;
       }
     },
@@ -329,11 +328,11 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         );
         const ids = await placeOrders(payload);
         const orderIds = Object.freeze((ids ?? []).slice());
-        observe(exchange, 'placeOrders', account, summary, true, { orderIds });
+        observe('placeOrders', account, summary, true, { orderIds });
         return { orderIds };
       } catch (error) {
         const partial = ScriptBatchOrderError.from(error);
-        observe(exchange, 'placeOrders', account, summary, false, {
+        observe('placeOrders', account, summary, false, {
           error: messageOf(error),
           ...(partial && {
             partialOrderIds: partial.partialOrderIds,
@@ -359,9 +358,9 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         );
         if (!order) throw new Error(`cancelOrder: no order with id '${orderId}' on account '${account}'`);
         await cancelOrders([order]);
-        observe(exchange, 'cancelOrder', account, summary, true);
+        observe('cancelOrder', account, summary, true);
       } catch (error) {
-        observe(exchange, 'cancelOrder', account, summary, false, { error: messageOf(error) });
+        observe('cancelOrder', account, summary, false, { error: messageOf(error) });
         throw error;
       }
     },
@@ -388,10 +387,10 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       if (candidates.length === 0) return { canceled: 0 };
       try {
         await cancelOrders(candidates);
-        observe(exchange, 'cancelOrders', account, summary, true);
+        observe('cancelOrders', account, summary, true);
         return { canceled: candidates.length };
       } catch (error) {
-        observe(exchange, 'cancelOrders', account, summary, false, { error: messageOf(error) });
+        observe('cancelOrders', account, summary, false, { error: messageOf(error) });
         throw error;
       }
     },
@@ -432,9 +431,9 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         const options = { ...patch, update: rounded, order } as UpdateOrderOpts;
         if (host.submitOrderAmend) await host.submitOrderAmend(account, options);
         else await updateOrder(options);
-        observe(exchange, 'updateOrder', account, summary, true);
+        observe('updateOrder', account, summary, true);
       } catch (error) {
-        observe(exchange, 'updateOrder', account, summary, false, { error: messageOf(error) });
+        observe('updateOrder', account, summary, false, { error: messageOf(error) });
         throw error;
       }
     },
@@ -455,10 +454,11 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         const market = requireMarket(opts.symbol, account);
         let sentLegs = 0;
         for (const position of candidates) {
-          if (host.getExchange(account) !== exchange) {
-            throw sentLegs === 0
-              ? ownerChangedBeforeSend(account)
-              : new ScriptOwnerChangedError('closePosition', account, sentLegs, orderIds);
+          // The next leg's pre-send fence. A host may refuse here itself (the
+          // web throws on a retired binding); either way the catch records the
+          // legs already sent without consulting the host again.
+          if (sentLegs > 0 && host.getExchange(account) !== exchange) {
+            throw new ScriptOwnerChangedError('closePosition', account, sentLegs, orderIds);
           }
           // `position.contracts` is BASE and `placeOrder.amount` is NATIVE —
           // they differ by `contractSize`, so the old fallback asked a
@@ -493,11 +493,11 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
           sentLegs += 1;
           for (const id of ids ?? []) orderIds.push(id);
         }
-        observe(exchange, 'closePosition', account, summary, true, { orderIds });
+        observe('closePosition', account, summary, true, { orderIds });
         return { orderIds: Object.freeze(orderIds) };
       } catch (error) {
         // Partial ids matter here: some legs may already be live.
-        observe(exchange, 'closePosition', account, summary, false, { orderIds, error: messageOf(error) });
+        observe('closePosition', account, summary, false, { orderIds, error: messageOf(error) });
         throw error;
       }
     },
@@ -508,9 +508,9 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       const summary = `setLeverage ${symbol} ${leverage}${side ? ` ${side}` : ''}`;
       try {
         await setLeverage(symbol, leverage, side);
-        observe(exchange, 'setLeverage', account, summary, true);
+        observe('setLeverage', account, summary, true);
       } catch (error) {
-        observe(exchange, 'setLeverage', account, summary, false, { error: messageOf(error) });
+        observe('setLeverage', account, summary, false, { error: messageOf(error) });
         throw error;
       }
     },
@@ -521,9 +521,9 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
       const summary = `setPositionMode ${String(mode)}`;
       try {
         await change(String(mode) === 'hedged');
-        observe(exchange, 'setPositionMode', account, summary, true);
+        observe('setPositionMode', account, summary, true);
       } catch (error) {
-        observe(exchange, 'setPositionMode', account, summary, false, { error: messageOf(error) });
+        observe('setPositionMode', account, summary, false, { error: messageOf(error) });
         throw error;
       }
     },
@@ -537,9 +537,9 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         // where the boolean is read coerces truthy and sets isolated on every
         // call — which is what this did until the seam stopped using `unknown`.
         await change(String(marginType) === 'isolated', symbol);
-        observe(exchange, 'setMarginType', account, summary, true);
+        observe('setMarginType', account, summary, true);
       } catch (error) {
-        observe(exchange, 'setMarginType', account, summary, false, { error: messageOf(error) });
+        observe('setMarginType', account, summary, false, { error: messageOf(error) });
         throw error;
       }
     },
