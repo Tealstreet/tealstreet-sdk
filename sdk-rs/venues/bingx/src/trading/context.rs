@@ -45,13 +45,6 @@ pub(super) const TABLE: CodeTable = CodeTable {
             verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition),
             only: None,
         },
-        // 109420: No position exists for this symbol.
-        // https://github.com/BingX-API/api-ai-skills/blob/main/skills/references/error-codes.md
-        Row {
-            key: Key::Int(109420),
-            verdict: Verdict::RefusedCause(safe_cex_engine::ErrorCause::ReduceOnlyNoPosition),
-            only: None,
-        },
         // 101215: Post Only cancelled because it would fill immediately.
         // https://github.com/BingX-API/api-ai-skills/blob/main/skills/references/error-codes.md
         Row {
@@ -152,6 +145,8 @@ pub(super) const TABLE: CodeTable = CodeTable {
         },
     ],
     success: &[Key::Int(0)],
+    // 109420 reports absent position state, not pre-execution refusal: keep Unknown.
+    // https://github.com/BingX-API/api-ai-skills/blob/main/skills/references/error-codes.md
     unlisted: Verdict::Unknown(None),
     status: &[],
 };
@@ -375,11 +370,44 @@ mod key_refusal_tests {
 mod typed_refusal_tests {
     use super::*;
     #[test]
+    fn absent_position_state_preserves_unknown_for_every_write_intent() {
+        use safe_cex_engine::classify::{self, Native, NativeCode, Released};
+        let native = Native {
+            code: NativeCode::Int(109420),
+            message: "No position exists for the specified symbol",
+        };
+        for intent in [
+            Intent::Place,
+            Intent::Cancel,
+            Intent::Amend,
+            Intent::Setting,
+        ] {
+            assert_eq!(TABLE.verdict(&native, intent), Verdict::Unknown(None));
+            for status in [200, 400, 408, 429, 500, 503] {
+                let response = safe_cex_engine::Response {
+                    status,
+                    headers: "",
+                    body: "",
+                };
+                let fact = classify::fact(
+                    &TABLE,
+                    intent,
+                    Released::Response(&response),
+                    Some(&native),
+                    "native",
+                );
+                let error = fact.error();
+                assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+                assert!(error.cause_code.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn typed_refusals_keep_unknown_statuses_and_codes_untyped() {
         use safe_cex_engine::classify::{self, Intent, Native, NativeCode, Released};
         for (code, cause) in [
             (101205, "REDUCE_ONLY_NO_POSITION"),
-            (109420, "REDUCE_ONLY_NO_POSITION"),
             (101215, "POST_ONLY_WOULD_TAKE"),
         ] {
             let native = Native {

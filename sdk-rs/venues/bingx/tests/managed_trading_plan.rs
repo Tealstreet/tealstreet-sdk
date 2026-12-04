@@ -995,6 +995,62 @@ fn compatibility_accepted_prefix_is_known_partial_after_a_proven_refusal() {
         Some(vec!["9000".into()])
     );
 }
+
+#[test]
+fn absent_position_state_halts_serial_placements_without_losing_accepted_prefix() {
+    use safe_cex_engine::write_plan::ElementResult;
+    for status in [200, 400] {
+        for frame_fed in [false, true] {
+            for accepted_prefix in [false, true] {
+                let mut engine = telemetry_engine(frame_fed);
+                place(&mut engine, 3);
+                let first = packet(&collect(&mut engine, START));
+                let request = if accepted_prefix {
+                    packet(&acknowledge(&mut engine, &first, START + 1., 9_000))
+                } else {
+                    first
+                };
+                let actions = respond(
+                    &mut engine,
+                    &request,
+                    START + 2.,
+                    status,
+                    r#"{"code":109420,"msg":"No position exists for the specified symbol"}"#,
+                );
+                assert!(
+                    writes(&actions).is_empty(),
+                    "Unknown must stop later orders"
+                );
+                let errors = failures(&actions);
+                assert_eq!(errors.len(), 1);
+                let error = errors[0];
+                assert_eq!(error.outcome, Some(Outcome::Unknown));
+                assert!(error.cause_code.is_none());
+                let rows = error.elements.as_ref().expect("complete placement report");
+                assert_eq!(rows.len(), 3);
+                let failed = usize::from(accepted_prefix);
+                assert!(
+                    matches!(&rows[failed].result, ElementResult::Unknown { error }
+                    if error.cause_code.is_none())
+                );
+                for row in &rows[failed + 1..] {
+                    assert!(matches!(
+                        &row.result,
+                        ElementResult::NotSent { error: None }
+                    ));
+                }
+                if accepted_prefix {
+                    assert_eq!(
+                        error.partial.as_ref().unwrap().order_ids,
+                        vec!["9000".to_string()]
+                    );
+                }
+                assert!(writes(&collect(&mut engine, START + 3.)).is_empty());
+            }
+        }
+    }
+}
+
 #[test]
 fn compatibility_invalid_later_order_refuses_before_the_first_write() {
     let mut engine = engine();

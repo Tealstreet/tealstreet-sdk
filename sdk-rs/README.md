@@ -407,7 +407,7 @@ values. Unknown codes remain untyped, even if their messages contain those words
 The UI chooses warning colour; SDK error levels and write authority stay unchanged.
 
 No-position command mappings cover OKX 51169, Bitget Classic 22002/31008 and UTA
-25227/25601, BingX 101205/109420, Bitunix 30004/30018, GRVT's captured 2400,
+25227/25601, BingX 101205, Bitunix 30004/30018, GRVT's captured 2400,
 KuCoin's captured 300009, and Paradex REDUCE_ONLY_NO_POSITION. The existing exact
 captured text/status guards on GRVT and KuCoin remain in force. Post-only mappings
 cover Binance -5022 placements, BingX 101215, BloFin 102060 amends, Crypto.com
@@ -416,6 +416,9 @@ postWouldExecute sends. Native post-only cancellations also carry the cause for
 Bybit EC_PostOnlyWillTakeLiquidity, Bitget post_only_cancel, OKX cancelSource 31,
 Lighter canceled-post-only, Paradex POST_ONLY_WOULD_CROSS and Backpack PostOnlyTaker.
 Backpack StopWithoutPosition carries the no-position cause.
+
+BingX 109420 reports absent position state without proving pre-execution refusal;
+it retains its Unknown outcome, stops later serial writes and stays untyped.
 
 Broader reduce-only refusals (including Binance/Aster -2022, Bybit 110017,
 Phemex 11011, Hyperliquid ReduceOnly, Lighter canceled-reduce-only and WOO's
