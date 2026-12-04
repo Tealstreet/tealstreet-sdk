@@ -1500,7 +1500,7 @@ impl Venue for Polymarket {
                     ids: orders.into_iter().map(|o| o.id).collect(),
                 },
             ),
-            Command::AmendOrderWithSymbol { .. } => {
+            Command::AmendOrderWithSymbol { .. } | Command::CancelVisibleOrder { .. } => {
                 public_read::local(
                     cx,
                     safe_cex_engine::request_context::Operation::Mutation,
