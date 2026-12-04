@@ -183,18 +183,17 @@ impl Account {
     /// A cascade starts with every retained entry execution, in doubt unless the
     /// private stream is live and missed nothing since a census; a command
     /// without one ends any watch.
-    pub(crate) fn watch_cascade(&mut self, scope: Option<(HashSet<String>, bool)>) {
+    pub(crate) fn watch_cascade(&mut self, scope: Option<crate::trading::cascade::Scope>) {
         let doubt = if self.authenticated {
             self.missed
         } else {
             Some(crate::trading::cascade::OFFLINE)
         };
-        self.watch = scope.map(|(ids, open)| {
+        self.watch = scope.map(|scope| {
             crate::trading::cascade::Watch::new(
                 self.entry_fills.clone(),
-                self.doubted.keys().cloned().collect(),
-                ids,
-                open,
+                self.doubted.keys().cloned(),
+                scope,
                 doubt,
             )
         });
@@ -310,7 +309,7 @@ impl Account {
     fn doubt_ids(&mut self, ids: impl IntoIterator<Item = String>, at: u64) {
         for id in ids {
             if let Some(watch) = &mut self.watch {
-                watch.doubt_id(id.clone());
+                watch.doubt_id(&id);
             }
             self.doubted.insert(id, at);
         }

@@ -131,71 +131,98 @@ impl PartialEq for Evidence {
     }
 }
 
+/// The IDs a cascade's entries are known by, and those of entries whose
+/// native ID is still unknown, so that any unattributed fill may be theirs.
+pub(crate) struct Scope {
+    pub(crate) ids: HashSet<String>,
+    pub(crate) unknown: HashSet<String>,
+}
+
 /// A running cascade's execution evidence: the retained entry executions and
-/// doubted IDs at its start, every ID doubted since, then every reported one
-/// that could be one of its entries'. Nothing prunes it; past its cap, or once
-/// the stream drops frames, `doubt` refuses leg cancels.
+/// doubted IDs at its start, every ID of its entries doubted since, then every
+/// reported one that could be one of its entries'. Nothing prunes it. Past its
+/// cap, a report it drops doubts only the entries that report may name; once
+/// the stream drops frames, `doubt` refuses every leg cancel.
 pub(crate) struct Watch {
     records: Vec<Evidence>,
-    /// IDs whose fill can't be ruled out: doubted at its start, or while it
-    /// runs (`doubt_id`), which no prune undoes.
-    doubted: HashSet<String>,
+    /// IDs whose fill can't be ruled out, and why: doubted at its start, or,
+    /// within its scope, while it runs. No prune undoes them.
+    doubted: HashMap<String, &'static str>,
     cap: usize,
-    /// Every ID of its entries.
-    ids: HashSet<String>,
-    /// Some entry's native ID is still unknown, so any unattributed fill may be its.
-    open: bool,
+    scope: Scope,
     doubt: Option<&'static str>,
 }
 impl Watch {
     pub(crate) fn new(
         records: Vec<Evidence>,
-        doubted: HashSet<String>,
-        ids: HashSet<String>,
-        open: bool,
+        doubted: impl IntoIterator<Item = String>,
+        scope: Scope,
         doubt: Option<&'static str>,
     ) -> Self {
         let cap = records.len() + RECENT_EXECUTIONS;
         Self {
             records,
-            doubted,
+            doubted: doubted.into_iter().map(|id| (id, AMBIGUOUS)).collect(),
             cap,
-            ids,
-            open,
+            scope,
             doubt,
         }
     }
     /// A read-back named an entry's native ID.
-    pub(crate) fn rescope(&mut self, ids: HashSet<String>, open: bool) {
-        self.ids = ids;
-        self.open = open;
+    pub(crate) fn rescope(&mut self, scope: Scope) {
+        self.scope = scope;
+    }
+    fn in_scope(&self, id: &str) -> bool {
+        !id.is_empty() && self.scope.ids.contains(id)
+    }
+    fn open(&self) -> bool {
+        !self.scope.unknown.is_empty()
     }
     pub(crate) fn observe(&mut self, evidence: &Evidence) {
-        let named = |id: &str| !id.is_empty() && self.ids.contains(id);
-        if !(self.open || named(&evidence.client) || named(&evidence.native)) {
+        if !(self.open() || self.in_scope(&evidence.client) || self.in_scope(&evidence.native)) {
             return;
         }
         if self.records.contains(evidence) {
             return;
         }
-        if self.records.len() >= self.cap {
-            self.doubt.get_or_insert(DOUBT);
+        if self.records.len() < self.cap {
+            self.records.push(evidence.clone());
             return;
         }
-        self.records.push(evidence.clone());
+        // Dropped: only the entries it may name can no longer rule it out. One
+        // whose native ID no entry is known by may be an unknown entry's.
+        let mut doubted: Vec<String> = [&evidence.client, &evidence.native]
+            .into_iter()
+            .filter(|id| self.in_scope(id))
+            .cloned()
+            .collect();
+        if !self.in_scope(&evidence.native) {
+            doubted.extend(self.scope.unknown.iter().cloned());
+        }
+        for id in doubted {
+            self.doubted.entry(id).or_insert(DOUBT);
+        }
     }
     /// A report whose client ID rules a bracket out counts only where its
     /// native ID may be an entry's.
     pub(crate) fn observe_native(&mut self, evidence: &Evidence) {
-        if self.open || self.ids.contains(&evidence.native) {
+        if self.open() || self.in_scope(&evidence.native) {
             self.observe(evidence);
         }
     }
     pub(crate) fn doubt(&mut self, reason: &'static str) {
         self.doubt.get_or_insert(reason);
     }
-    pub(crate) fn doubt_id(&mut self, id: String) {
-        self.doubted.insert(id);
+    #[cfg(test)]
+    pub(crate) fn doubted(&self) -> &HashMap<String, &'static str> {
+        &self.doubted
+    }
+    /// Doubt raised while it runs counts for its own entries only, so the
+    /// record stays bounded by its scope.
+    pub(crate) fn doubt_id(&mut self, id: &str) {
+        if self.in_scope(id) {
+            self.doubted.entry(id.to_owned()).or_insert(AMBIGUOUS);
+        }
     }
     /// What the evidence says of `entry`. Only a proven report whose IDs agree
     /// with every ID the entry is known by is its fill: GRVT client IDs recur
@@ -218,9 +245,14 @@ impl Watch {
             }
             doubt = true;
         }
-        let doubted = |id: Option<&str>| id.is_some_and(|id| self.doubted.contains(id));
-        (doubt || doubted(Some(&entry.id)) || doubted(link) || doubted(native))
-            .then_some(Execution::Doubt(AMBIGUOUS))
+        if doubt {
+            return Some(Execution::Doubt(AMBIGUOUS));
+        }
+        [Some(entry.id.as_str()), link, native]
+            .into_iter()
+            .flatten()
+            .find_map(|id| self.doubted.get(id).copied())
+            .map(Execution::Doubt)
     }
 }
 /// Distinct executions a cascade keeps beyond those retained at its start.
@@ -639,18 +671,24 @@ impl Cascade {
     }
     /// Every ID of its entries, and whether one's native ID is still unknown, so
     /// that any unattributed fill may be its.
-    pub(super) fn scope(&self) -> (HashSet<String>, bool) {
+    pub(super) fn scope(&self) -> Scope {
         let ids = self
             .entries
             .iter()
             .flat_map(|e| std::iter::once(&e.id).chain(&e.link).chain(&e.native))
             .cloned()
             .collect();
-        let open = self.entries.iter().any(|e| {
-            e.native.is_none()
-                && (e.state != State::Settled || !e.owed.is_empty() || !e.cut.is_empty())
-        });
-        (ids, open)
+        let unknown = self
+            .entries
+            .iter()
+            .filter(|e| {
+                e.native.is_none()
+                    && (e.state != State::Settled || !e.owed.is_empty() || !e.cut.is_empty())
+            })
+            .flat_map(|e| std::iter::once(&e.id).chain(&e.link))
+            .cloned()
+            .collect();
+        Scope { ids, unknown }
     }
     /// The entry's cancel was acknowledged: read it back.
     pub(super) fn after_entry_cancel(&mut self, grvt: &Grvt, id: &str) -> Option<Step> {

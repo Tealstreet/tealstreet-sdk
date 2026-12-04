@@ -2071,9 +2071,9 @@ impl Grvt {
                         }
                     }
                     // A read-back can name an entry's native ID.
-                    let (ids, open) = cascade.scope();
+                    let scope = cascade.scope();
                     if let Some(watch) = &mut self.account.watch {
-                        watch.rescope(ids, open);
+                        watch.rescope(scope);
                     }
                 }
                 Effect::CancelSymbol(_) => {

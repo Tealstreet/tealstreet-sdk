@@ -3138,3 +3138,98 @@ fn a_leg_kept_for_a_possible_fill_is_never_called_safe_to_cancel() {
     );
     assert!(!error.message.contains("cancel it if"), "{}", error.message);
 }
+
+/// Codex #3989 round 15, finding 1: cancelling [ENTRY, SECOND], each known with
+/// its own native ID, while ENTRY's read-back is pending, reports naming ENTRY
+/// under contradicting native IDs fill the cascade's record past its cap. The
+/// dropped report names only ENTRY, so ENTRY keeps its legs and SECOND's
+/// cancelled-unfilled read-back still cancels both of SECOND's, as with 1,000
+/// reports (control).
+#[test]
+fn an_overflowing_record_doubts_only_the_entries_its_dropped_report_names() {
+    const SECOND: &str = "7112345678901234613";
+    const SECOND_NATIVE: &str = "0x01010104037b0e3a0000000137dc0002";
+    const SECOND_SL: &str = "7112345678901234620";
+    const SECOND_TP: &str = "7112345678901234630";
+    const SECOND_SL_NATIVE: &str = "0x0103010403f51eb200000000000438b1";
+    const SECOND_TP_NATIVE: &str = "0x0103010403e4073500000000000438b2";
+    let second_legs = || {
+        [
+            leg(&Leg {
+                co: SECOND_SL,
+                oi: SECOND_SL_NATIVE,
+                ..sl_leg()
+            }),
+            leg(&Leg {
+                co: SECOND_TP,
+                oi: SECOND_TP_NATIVE,
+                ..tp_leg()
+            }),
+        ]
+    };
+    for count in [1_000, 1_001] {
+        let (mut e, socket) = authenticated();
+        let mut rows = entry_and_legs().to_vec();
+        rows.push(linked_row(
+            SECOND,
+            SECOND_NATIVE,
+            "BTC_USDT_Perp",
+            "OPEN",
+            "0",
+        ));
+        rows.extend(second_legs());
+        census(&mut e, &rows);
+        let actions = cancel(&mut e, &[ENTRY, SECOND]);
+        let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+        let read = http(&actions, "v1/order");
+        for n in 0..count {
+            frame(
+                &mut e,
+                socket,
+                &contradicting_fill(ENTRY, &format!("0x0c{n:030}"))
+                    .replace("7878", &format!("6{n}")),
+            );
+        }
+        let actions = reply(&mut e, &read, 200, &entry_row(ENTRY, "CANCELLED", "0"));
+        let second = http(&actions, "cancel_order");
+        let named = body(&second);
+        assert!(
+            named["oi"] == SECOND_NATIVE || named["co"] == SECOND,
+            "{count}: {named}"
+        );
+        let actions = reply(&mut e, &second, 200, ACK);
+        let row = linked_row(SECOND, SECOND_NATIVE, "BTC_USDT_Perp", "CANCELLED", "0");
+        let actions = reply(
+            &mut e,
+            &http(&actions, "v1/order"),
+            200,
+            &format!(r#"{{"r":{row}}}"#),
+        );
+        let mut listed = second_legs().to_vec();
+        listed.extend([leg(&sl_leg()), leg(&tp_leg())]);
+        let actions = reply(
+            &mut e,
+            &http(&actions, "open_orders"),
+            200,
+            &open_orders(&listed),
+        );
+        let sl = http(&actions, "cancel_order");
+        assert_eq!(body(&sl)["oi"], SECOND_SL_NATIVE, "{count}");
+        let actions = reply(&mut e, &sl, 200, ACK);
+        let tp = http(&actions, "cancel_order");
+        assert_eq!(body(&tp)["oi"], SECOND_TP_NATIVE, "{count}");
+        let error = failure(&reply(&mut e, &tp, 200, ACK));
+        assert!(
+            error.message.contains(&format!(
+                "GRVT couldn’t confirm entry {ENTRY} was cancelled unfilled"
+            )),
+            "{count}: {}",
+            error.message
+        );
+        assert!(
+            !error.message.contains(SECOND),
+            "{count}: {}",
+            error.message
+        );
+    }
+}

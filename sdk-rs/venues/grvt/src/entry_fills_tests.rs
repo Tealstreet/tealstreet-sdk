@@ -299,3 +299,35 @@ fn lost_evidence_doubts_only_an_entry_associated_after_it() {
         assert!(account.doubted.is_empty(), "{case}");
     }
 }
+
+/// Codex #3989 round 15, finding 2: once evidence was lost, every identity the
+/// session learns afterwards is doubted in the account. A running cascade keeps
+/// only its own entries' doubt, so unrelated identities churning through the
+/// account never grow its record. Control: one of its entries associated
+/// during the command is doubted in the cascade at once.
+#[test]
+fn a_running_cascade_keeps_only_its_own_entries_doubt() {
+    const SECOND: &str = "7112345678901234613";
+    let (mut account, store) = live();
+    for n in 0..PRUNE_FLOOR + 1 {
+        account.sighted(&store, report(String::new(), format!("0x09{n:030}")));
+    }
+    assert!(account.drops > 0);
+    let ids: HashSet<String> = [ENTRY, NATIVE, SECOND].map(str::to_owned).into();
+    let unknown: HashSet<String> = [SECOND.to_owned()].into();
+    account.watch_cascade(Some(crate::trading::cascade::Scope { ids, unknown }));
+    for n in 0..6_000 {
+        let client = format!("71{:015}13", 300_000_000_000_000_u64 + n);
+        account.record_identity(&store, &client, Some(&format!("0x0d{n:030}")), 0.);
+    }
+    let watch = account.watch.as_ref().expect("running");
+    assert!(watch.doubted().is_empty(), "{}", watch.doubted().len());
+    account.record_identity(
+        &store,
+        SECOND,
+        Some("0x0e000000000000000000000000000001"),
+        0.,
+    );
+    let watch = account.watch.as_ref().expect("running");
+    assert_eq!(watch.doubted().keys().collect::<Vec<_>>(), [SECOND]);
+}

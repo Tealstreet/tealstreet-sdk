@@ -157,9 +157,12 @@ command. No fill can be ruled out when the cascade starts without a live
 private stream, or after a miss no census has read since: the stream gapped,
 closed, lost authentication, or sent an unreadable message or execution, since
 GRVT never replays those frames. Only an order census issued on a live stream
-after the last miss clears it. Likewise once the record holds 1,000 reports
-beyond those it started with, or after a miss during the command. The cascade
-then cancels no further leg. The entry and each leg it kept are named as
+after the last miss clears it. Likewise after a miss during the command: the
+cascade then cancels no further leg. The record holds at most 1,000 reports
+beyond those it started with; a report it drops past that doubts only the
+command's entries it names (by client or native ID), or, when its native ID
+names none, those whose native ID is still unknown, so an entry it can't be
+leaves the record eligible. The entry and each leg it kept are named as
 possibly still open, and any leg already cancelled is named as possibly
 leaving the position unprotected.
 
@@ -192,9 +195,10 @@ past 1,024 and twice their size after the last prune, so they stay
 proportional to the orders the session holds and never doubt one by count: a
 busy account still cancels an unfilled entry's legs. A doubted ID clears only
 when a retained report names it again, or once nothing holds it. A running
-cascade keeps its own copy of the reports and doubt, and every ID doubted
-while it runs joins that copy at once, so its decisions never rest on doubt
-as it stood when the command began.
+cascade keeps its own copy of the reports and doubt, and every ID of its own
+entries doubted while it runs joins that copy at once, so its decisions never
+rest on doubt as it stood when the command began. Doubt over other orders
+stays with the account, so the copy stays bounded by the command's entries.
 
 **Lost, never forgotten.** A report or doubt pruned because nothing held its
 order then is evidence lost, not proof of none: the session keeps the latest
