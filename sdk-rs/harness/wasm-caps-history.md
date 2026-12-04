@@ -3312,3 +3312,25 @@ in `sdk-rs/engine` (shared row execution), which every venue family links. Maste
 | --- | ---: | ---: | ---: |
 | blofin | 2331334 (job 144898295293) | 2330624 | 2341888 |
 | kucoinspot | 2832133 (job 144898295271) | 2831360 | 2842624 |
+
+## 2026-12-04 — #4090 typed expected-refusal causes
+
+At #4090 head `e00e1ae90dc2d61d72deea271dad8f2628f52cbc`, Rust SDK run
+[47311875437](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47311875437)
+builds GitHub merge ref `6909be6a404ec4dbc96dcb46715abb2545ff3512` over master
+`e2979bc4aeda6503a91aa0fdc3828a1b712b2b84`. Typed refusal classification,
+structured notices and propagation add 583 B to BingX, 1329 B to OKX and 3679 B
+to combined versus that master's run 47303447397. The old caps had 530 B, 482 B
+and 3465 B left, so each crosses its ceiling.
+
+The family artifacts were downloaded and their seals, source/run, module hashes
+and current input fingerprints validated by `update-wasm-caps.mjs`. Combined
+consumers passed 52 tests before the byte-cap gate reported the matching web and
+Node measurement below (SHA-256 `b64c688989d2e4c8354ac2775bcc3361974fe90fa18b4d4ed56217abb833e5a5`).
+Rule 17 restores the 10 KiB reserve, rounded up to KiB; no code/profile changes.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bingx | 2481205 (job 144969977488) | 2481152 | 2492416 |
+| okx | 2348879 (job 144969977854) | 2348032 | 2359296 |
+| combined | 18749654 (job 144969976725) | 18749440 | 18760704 |
