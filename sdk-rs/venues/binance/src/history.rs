@@ -2,6 +2,7 @@
 //! as JSON in the command's completion and never enter the flush frame.
 use crate::account::{order_side, order_type, venue_error};
 use crate::sign::Query;
+use crate::trading::{Doubt, execution};
 use crate::wire::{HistoricalOrderRow, IncomeRow, PublicTrade, UserTrade};
 use crate::{BinanceFutures, Pending};
 use safe_cex_engine::credential_selection::PrimaryReason;
@@ -295,6 +296,9 @@ impl InFlight {
         };
     }
 }
+
+/// One history row's symbol, Binance ID, client ID and execution (TEAL-178).
+type ExecutionRow = (String, u64, Option<String>, Result<f64, Doubt>);
 
 #[derive(Default)]
 pub struct HistoryState {
@@ -707,6 +711,17 @@ impl BinanceFutures {
         }
     }
 
+    /// A history page's executions, each before the page's own checks; a page
+    /// that could not be read is doubt for every running cascade (TEAL-178).
+    fn report_history_page(&mut self, reports: Vec<ExecutionRow>, unreadable: bool) {
+        for (symbol, native, client, report) in reports {
+            self.report_execution(&symbol, Some(native), client.as_deref(), report);
+        }
+        if unreadable {
+            self.doubt_cascades(Doubt::Unreadable);
+        }
+    }
+
     fn lookup_response(
         &mut self,
         symbol: String,
@@ -728,9 +743,28 @@ impl BinanceFutures {
         if !(200..300).contains(&response.status) {
             return Err(format!("Binance HTTP {}", response.status));
         }
-        let native: LookupRow<'_> = serde_json::from_str(response.body)
-            .map_err(|e| format!("Malformed Binance lookup: {e}"))?;
+        let native: LookupRow<'_> = match serde_json::from_str(response.body) {
+            Ok(native) => native,
+            Err(error) => {
+                // What it says about its order's execution still counts (TEAL-178).
+                let _ = self.report_undecoded(response.body, false);
+                return Err(format!("Malformed Binance lookup: {error}"));
+            }
+        };
         let row = native.order;
+        // Its own order's execution, before any check below may refuse the row.
+        let report = execution(
+            Some(&row.status),
+            &row.executed_qty,
+            None,
+            Some(&row.orig_qty),
+        );
+        self.report_execution(
+            &row.symbol,
+            Some(row.order_id).filter(|native| *native > 0),
+            Some(&native.client_order_id),
+            report,
+        );
         if row.symbol != symbol || native.client_order_id.as_ref() != client_order_id {
             return Err("Binance lookup identity mismatch".into());
         }
@@ -766,7 +800,6 @@ impl BinanceFutures {
         {
             return Err("Invalid Binance lookup order".into());
         }
-        self.observe_entry_fill(&symbol, row.order_id, Some(&client_order_id), filled);
         let kind = row
             .orig_type
             .as_deref()
@@ -1217,7 +1250,14 @@ impl BinanceFutures {
                     windows,
                     ..
                 } => {
-                    let (mut rows, native) = rows::<UserTrade, _>(body, |t| {
+                    let mut reports = Vec::new();
+                    let page = rows::<UserTrade, _>(body, |t| {
+                        // One trade's fill: a trade that fills nothing contradicts itself.
+                        let report = match execution(None, &t.qty, None, None) {
+                            Ok(0.0) => Err(Doubt::Contradictory),
+                            report => report,
+                        };
+                        reports.push((t.symbol.to_string(), t.order_id, None, report));
                         Some(Execution {
                             id: t.id.to_string(),
                             timestamp: t.time / 1000.0,
@@ -1232,12 +1272,9 @@ impl BinanceFutures {
                             realized_pnl: t.realized_pnl.as_deref().map(num::parse),
                             maker: t.maker,
                         })
-                    })?;
-                    for row in &rows {
-                        if let Ok(native) = row.order_id.parse() {
-                            self.observe_entry_fill(&row.symbol, native, None, row.qty);
-                        }
-                    }
+                    });
+                    self.report_history_page(reports, page.is_err());
+                    let (mut rows, native) = page?;
                     let gap = windows.gap(native, *limit, "fill");
                     rows.retain(|row| !windows.seen.contains(&row.id));
                     windows.seen.extend(rows.iter().map(|row| row.id.clone()));
@@ -1249,7 +1286,12 @@ impl BinanceFutures {
                     windows,
                     ..
                 } => {
-                    let (mut rows, native) = rows::<HistoricalOrderRow, _>(body, |o| {
+                    let mut reports = Vec::new();
+                    let page = rows::<HistoricalOrderRow, _>(body, |o| {
+                        let report =
+                            execution(Some(&o.status), &o.executed_qty, None, Some(&o.orig_qty));
+                        let client = o.client_order_id.as_deref().map(str::to_owned);
+                        reports.push((o.symbol.to_string(), o.order_id, client, report));
                         if o.time == 0.0 || !matches!(o.side.as_ref(), "BUY" | "SELL") {
                             return None;
                         }
@@ -1281,12 +1323,9 @@ impl BinanceFutures {
                             created_time: o.time,
                             updated_time: (o.update_time > 0.0).then_some(o.update_time),
                         })
-                    })?;
-                    for row in &rows {
-                        if let Ok(native) = row.id.parse() {
-                            self.observe_entry_fill(&row.symbol, native, None, row.filled);
-                        }
-                    }
+                    });
+                    self.report_history_page(reports, page.is_err());
+                    let (mut rows, native) = page?;
                     let gap = windows.gap(native, *limit, "order");
                     rows.retain(|row| !windows.seen.contains(&row.id));
                     windows.seen.extend(rows.iter().map(|row| row.id.clone()));

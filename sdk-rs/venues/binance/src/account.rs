@@ -1,7 +1,7 @@
 //! The private side: listenKey and user data stream, the account snapshot
 //! reads and the reconciliation that keeps them honest.
 use crate::sign::Query;
-use crate::trading::Doubt;
+use crate::trading::{Doubt, execution};
 use crate::wire::*;
 use crate::{BinanceFutures, Channel, Pending};
 use safe_cex_engine::ControlFrame;
@@ -1251,6 +1251,10 @@ impl BinanceFutures {
                 let spot = self.is_spot();
                 let mut trailing = HashMap::new();
                 let (parsed, undecodable) = each_decodable::<OpenOrder>(body, |o| {
+                    // Before any check below may refuse the row (TEAL-178).
+                    let report = execution(o.status.as_deref(), &o.executed_qty, None, None);
+                    let client = o.client_order_id.as_deref().map(str::to_owned);
+                    reported.push((o.symbol.to_string(), o.order_id, client, report));
                     let id = match (&o.client_order_id, client_keyed) {
                         (Some(client), true) => client.to_string(),
                         _ => o.order_id.to_string(),
@@ -1295,10 +1299,6 @@ impl BinanceFutures {
                     let amount = num::parse(&o.orig_qty);
                     let filled = num::parse(&o.executed_qty);
                     native_orders.push((o.symbol.to_string(), id.clone(), o.order_id, filled));
-                    // Unreadable is not zero: the cascade check counts it as doubt.
-                    let executed = o.executed_qty.parse::<f64>().unwrap_or(f64::NAN);
-                    let client = o.client_order_id.as_deref().map(str::to_owned);
-                    reported.push((o.symbol.to_string(), o.order_id, client, executed));
                     limit_stops.push((
                         o.symbol.to_string(),
                         id.clone(),
@@ -1339,17 +1339,25 @@ impl BinanceFutures {
                         extra: None,
                     });
                 });
-                rejected.extend(undecodable);
-                // Each decoded row, before the census decides whether it may replace any;
-                // a row naming a cascading entry that could not be read is doubt.
-                for (symbol, native, client, filled) in &reported {
-                    self.observe_entry_fill(symbol, *native, client.as_deref(), *filled);
+                // Each row, before the census decides whether it may replace any. A row
+                // that could not be read is doubt for the order it names, or for every
+                // running cascade when it names none.
+                for (symbol, native, client, report) in reported {
+                    self.report_execution(&symbol, Some(native), client.as_deref(), report);
                 }
-                for (id, symbol, _) in &rejected {
+                for (id, symbol, _) in &undecodable {
                     let native = id.parse().ok();
                     let client = native.is_none().then_some(id.as_str());
-                    self.doubt_entry(symbol, native, client, Doubt::Unreadable);
+                    if symbol.is_empty() || id.is_empty() {
+                        self.doubt_cascades(Doubt::Unreadable);
+                    } else {
+                        self.report_execution(symbol, native, client, Err(Doubt::Unreadable));
+                    }
                 }
+                if parsed.is_err() {
+                    self.doubt_cascades(Doubt::Unreadable);
+                }
+                rejected.extend(undecodable);
                 if parsed.is_ok() {
                     self.account.regular_trailing = trailing;
                 }
@@ -2293,17 +2301,21 @@ impl BinanceFutures {
                     self.on_order_update(cx, event.o);
                     self.schedule_orders_refresh(cx);
                 }
-                // It may carry a running cascade's fill: doubt for the order it names.
-                Err(_) => match serde_json::from_str::<OrderIdentityEvent>(text) {
-                    Ok(event) => self.doubt_entry(
-                        &event.o.s,
-                        Some(event.o.i),
-                        event.o.c.as_deref(),
-                        Doubt::Unreadable,
-                    ),
-                    Err(_) => self.doubt_cascades(Doubt::Unreadable),
-                },
+                // What it says about its order's execution still counts (TEAL-178).
+                Err(_) => {
+                    let named = serde_json::from_str::<OrderReportEvent>(text)
+                        .is_ok_and(|event| self.report_undecoded(event.o.get(), false));
+                    if !named {
+                        self.doubt_cascades(Doubt::Unreadable);
+                    }
+                }
             },
+            // A trade's fill by Binance order ID; its ORDER_TRADE_UPDATE carries the rest.
+            Some("TRADE_LITE") => {
+                if !self.report_undecoded(text, true) {
+                    self.doubt_cascades(Doubt::Unreadable);
+                }
+            }
             Some("CONDITIONAL_ORDER_TRADE_UPDATE") => {
                 if let Ok(event) = serde_json::from_str::<ConditionalUpdateEvent>(text) {
                     self.on_conditional_update(cx, event.so);
@@ -2403,6 +2415,9 @@ impl BinanceFutures {
             _ => o.i.to_string(),
         };
         let status = o.status.as_ref();
+        // Before any check below may discard the frame (TEAL-178).
+        let report = execution(Some(status), &o.z, o.l.as_deref(), None);
+        self.report_execution(&o.s, Some(o.i), o.c.as_deref(), report);
         let kind = o.ot.as_deref().or(o.o.as_deref()).and_then(order_type);
         if let Some(native) = o.ot.as_deref().or(o.o.as_deref()) {
             self.note_limit_stops([(id.clone(), executes_at_limit(native, false))]);
@@ -2417,8 +2432,6 @@ impl BinanceFutures {
                 .filter(|value| value.is_finite() && *value >= 0.0)
         };
         let (Some(amount), Some(filled)) = (quantity(&o.q), quantity(&o.z)) else {
-            // An execution it may carry is unreadable, not absent (TEAL-178).
-            self.doubt_entry(&o.s, Some(o.i), o.c.as_deref(), Doubt::Unreadable);
             return;
         };
         if status == "NEW"
@@ -2427,13 +2440,8 @@ impl BinanceFutures {
                 || !nonnegative_number(&o.p)
                 || o.sp.as_deref().is_some_and(|p| !nonnegative_number(p)))
         {
-            if filled > 0.0 {
-                self.doubt_entry(&o.s, Some(o.i), o.c.as_deref(), Doubt::Unreadable);
-            }
             return;
         }
-        // Before any check below may discard the frame (TEAL-178).
-        self.observe_entry_fill(&o.s, o.i, o.c.as_deref(), filled);
         let inverse = self.is_inverse();
         let key = (o.s.to_string(), o.i);
         let (previous, native_terminal) = self

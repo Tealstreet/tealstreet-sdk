@@ -1684,9 +1684,23 @@ fn last_leg_cancel_with_frame(frame: &str) -> Harness {
 #[test]
 fn an_unreadable_order_update_during_the_cascade_is_doubt_not_absence() {
     let fill = entry_frame("PARTIALLY_FILLED", "TRADE", "0.004");
-    let broken = [
+    // Its order and fill figures read, so its fill counts though the update failed to decode.
+    for (case, frame) in [
         ("no price", fill.replace(r#""p":"90","#, "")),
         ("no quantity", fill.replace(r#""q":"0.010","#, "")),
+    ] {
+        let h = last_leg_cancel_with_frame(&frame);
+        let (text, outcome) = failure_text(&h, 9);
+        assert_eq!(outcome, None, "{case}: {text}");
+        assert!(
+            text.contains("Entry 77 filled during the cancel")
+                && text.contains("its stop-loss and take-profit were already cancelled")
+                && text.contains("unprotected"),
+            "{case}: {text}"
+        );
+        assert!(nx_keeps_on_screen(&text), "{case}: {text}");
+    }
+    let broken = [
         (
             "unreadable cumulative fill",
             fill.replace(r#""z":"0.004""#, r#""z":"x""#),
@@ -1826,6 +1840,204 @@ fn rest_only_ready() -> Harness {
 fn a_rest_only_engine_cascades_on_the_read_back() {
     let mut h = rest_only_ready();
     assert!(h.socket("/private/ws").is_none());
+    h.now += SETTLED_MS;
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    for (mark, algo, kind) in [('s', 201, "STOP_MARKET"), ('t', 202, "TAKE_PROFIT_MARKET")] {
+        let read = take_leg_read(&mut h, mark);
+        h.reply(read.id, 200, "", &algo_row(algo, mark, kind, true, "BOTH"));
+        let cancel = take_leg_cancel(&mut h, algo);
+        h.reply(
+            cancel.id,
+            200,
+            "",
+            &format!(r#"{{"algoId":{algo},"code":"200","msg":"success"}}"#),
+        );
+    }
+    assert_eq!(h.result(9), Some(&Ok("[]".to_owned())), "{:?}", h.failures);
+}
+
+/// Fill-history pages for `count` other orders on the entry's symbol, Binance IDs from 1,000.
+fn other_orders_fill_history(h: &mut Harness, count: u64) {
+    let (mut first, end) = (1_000, 1_000 + count);
+    let mut command = 100;
+    while first < end {
+        let last = (first + 900).min(end);
+        let rows: Vec<String> = (first..last)
+            .map(|native| {
+                format!(r#"{{"id":{native},"symbol":"BTCUSDT","orderId":{native},"price":"90","qty":"0.001","side":"SELL","time":2}}"#)
+            })
+            .collect();
+        h.event(Event::Command(Command::Query {
+            command,
+            query: safe_cex_engine::Query::Fills {
+                symbol: Some("BTCUSDT".into()),
+                order_id: None,
+                from_ms: None,
+                to_ms: None,
+                limit: Some(1000),
+            },
+        }));
+        h.respond("/fapi/v1/userTrades", 200, &format!("[{}]", rows.join(",")));
+        assert!(
+            h.result(command).is_some_and(Result::is_ok),
+            "{:?}",
+            h.result(command)
+        );
+        first = last;
+        command += 1;
+    }
+}
+
+/// Both legs stayed and the command failed with NX's persistent wording.
+fn kept_both_legs(h: &Harness, command: u32) -> String {
+    assert!(no_leg_cancel(h), "{:?}", h.paths());
+    let (text, _) = failure_text(h, command);
+    assert!(
+        text.contains("stop-loss and take-profit stay open"),
+        "{text}"
+    );
+    text
+}
+
+#[test]
+fn a_fill_the_bounded_record_let_go_is_doubt_not_absence() {
+    let mut h = ready(&format!("{LINK}B"));
+    // The census that reports the fill is refused, so only the record holds it.
+    h.message("/private/ws", &entry_frame("CANCELED", "CANCELED", "0"));
+    snapshot_shows_entry_filled(&mut h);
+    assert_eq!(h.engine.store().order("77").map_or(0.0, |o| o.filled), 0.0);
+    // Far more other orders than the record keeps: entry 77's report goes first.
+    other_orders_fill_history(&mut h, 5_000);
+    h.now += SETTLED_MS;
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    let text = kept_both_legs(&h, 9);
+    assert!(
+        text.contains("no longer holds every report") && nx_keeps_on_screen(&text),
+        "{text}"
+    );
+}
+
+#[test]
+fn an_unreadable_history_fill_for_the_entry_is_doubt() {
+    for source in ["orders", "fills"] {
+        let mut h = ready(&format!("{LINK}B"));
+        h.now += SETTLED_MS;
+        cancel_and_read(&mut h, 9, "CANCELED", "0");
+        let sl = take_leg_read(&mut h, 's');
+        let query = match source {
+            "orders" => safe_cex_engine::Query::OrderHistory {
+                symbol: Some("BTCUSDT".into()),
+                from_ms: None,
+                to_ms: None,
+                limit: Some(10),
+            },
+            _ => safe_cex_engine::Query::Fills {
+                symbol: Some("BTCUSDT".into()),
+                order_id: None,
+                from_ms: None,
+                to_ms: None,
+                limit: Some(10),
+            },
+        };
+        h.event(Event::Command(Command::Query { command: 41, query }));
+        match source {
+            "orders" => h.respond(
+                "/fapi/v1/allOrders",
+                200,
+                &format!("[{}]", read_back("FILLED", "x", "BOTH")),
+            ),
+            _ => h.respond(
+                "/fapi/v1/userTrades",
+                200,
+                r#"[{"id":1,"symbol":"BTCUSDT","orderId":77,"price":"90","qty":"x","quoteQty":"0.36","side":"BUY","time":2}]"#,
+            ),
+        }
+        h.reply(
+            sl.id,
+            200,
+            "",
+            &algo_row(201, 's', "STOP_MARKET", true, "BOTH"),
+        );
+        let text = kept_both_legs(&h, 9);
+        assert!(
+            text.contains("couldn’t be read") && nx_keeps_on_screen(&text),
+            "{source}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_readable_fill_in_an_update_that_failed_to_decode_outlives_its_command() {
+    let mut h = ready(&format!("{LINK}B"));
+    // Its price is missing, but its order and fill figures read.
+    let frame = entry_frame("PARTIALLY_FILLED", "TRADE", "0.004").replace(r#""p":"90","#, "");
+    h.message("/private/ws", &frame);
+    h.now += SETTLED_MS;
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    let text = kept_both_legs(&h, 9);
+    assert!(
+        text.contains("Binance reports a fill for entry 77"),
+        "{text}"
+    );
+    // A later zero-fill read does not erase it.
+    cancel_and_read(&mut h, 10, "CANCELED", "0");
+    let text = kept_both_legs(&h, 10);
+    assert!(
+        text.contains("Binance reports a fill for entry 77"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_last_fill_its_cumulative_fill_contradicts_is_doubt() {
+    let frame =
+        entry_frame("PARTIALLY_FILLED", "TRADE", "0.004").replace(r#""z":"0.004""#, r#""z":"0""#);
+    let h = last_leg_cancel_with_frame(&frame);
+    let (text, outcome) = failure_text(&h, 9);
+    assert_eq!(outcome, None, "{text}");
+    assert!(
+        text.contains("contradict")
+            && text.contains("its stop-loss and take-profit were already cancelled")
+            && text.contains("unprotected"),
+        "{text}"
+    );
+    assert!(nx_keeps_on_screen(&text), "{text}");
+}
+
+/// Binance's `TRADE_LITE` for one trade of order `native`, client ID `client`.
+fn trade_lite(native: u64, client: &str, last: &str) -> String {
+    format!(
+        r#"{{"e":"TRADE_LITE","E":3,"T":3,"s":"BTCUSDT","q":"0.010","p":"90","m":false,"c":"{client}","S":"BUY","L":"90","l":"{last}","t":5,"i":{native}}}"#
+    )
+}
+
+#[test]
+fn a_trade_lite_fill_before_the_cancel_keeps_the_legs() {
+    let mut h = ready(&format!("{LINK}B"));
+    h.message("/private/ws", &trade_lite(77, &format!("{LINK}B"), "0.004"));
+    h.now += SETTLED_MS;
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    let text = kept_both_legs(&h, 9);
+    assert!(
+        text.contains("Binance reports a fill for entry 77"),
+        "{text}"
+    );
+}
+
+#[test]
+fn realistic_updates_for_the_entry_and_other_orders_leave_a_routine_cascade_as_it_was() {
+    let mut h = ready(&format!("{LINK}B"));
+    h.message("/private/ws", &entry_frame("NEW", "NEW", "0"));
+    // Another order's full fill, under its own Binance ID.
+    h.message("/private/ws", &trade_lite(78, "plain-78", "0.004"));
+    h.message(
+        "/private/ws",
+        &entry_frame("PARTIALLY_FILLED", "TRADE", "0.004")
+            .replace(r#""i":77"#, r#""i":78"#)
+            .replace(&format!("{LINK}B"), "plain-78"),
+    );
+    other_orders_fill_history(&mut h, 900);
+    h.message("/private/ws", &entry_frame("CANCELED", "CANCELED", "0"));
     h.now += SETTLED_MS;
     cancel_and_read(&mut h, 9, "CANCELED", "0");
     for (mark, algo, kind) in [('s', 201, "STOP_MARKET"), ('t', 202, "TAKE_PROFIT_MARKET")] {

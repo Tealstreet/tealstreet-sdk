@@ -30,7 +30,7 @@ use safe_cex_engine::{
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ops::Range;
 
 const BROKER_PREFIX: &str = "x-s3vFFRQp";
@@ -261,6 +261,7 @@ enum EntryReadBack {
     /// side, and whether it is past the window in which a leg could still be in flight.
     Unfilled {
         native: u64,
+        client: String,
         stem: String,
         legs: &'static [OrderType],
         sides: (String, String),
@@ -274,6 +275,8 @@ enum EntryReadBack {
 
 struct Cascade {
     entry: String,
+    /// Its client ID, where known: PM names the entry by it, the others by Binance's ID.
+    client: Option<String>,
     symbol: String,
     /// Binance's order ID, keying its fill evidence; PM learns it from the read-back.
     native: Option<u64>,
@@ -291,8 +294,8 @@ struct Cascade {
     settled: bool,
     /// Legs the cascade cancelled.
     cut: Vec<OrderType>,
-    /// The largest cumulative fill any source reported for the entry, from the
-    /// retained record as the command planned it and every report since.
+    /// The largest cumulative fill a source proven to be about the entry reported
+    /// while this command ran; earlier reports are in the retained record.
     seen_fill: f64,
     /// Why the entry may have filled without a proven report of it.
     doubt: Option<Doubt>,
@@ -309,7 +312,7 @@ enum FillEvidence {
 }
 
 /// A fill this entry may have had that no proven report shows.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub(crate) enum Doubt {
     /// The private stream was down as the command planned.
     Down,
@@ -317,8 +320,12 @@ pub(crate) enum Doubt {
     Lapse,
     /// A private order update, or a row naming the entry, could not be read.
     Unreadable,
+    /// A report's fill figures contradict each other or its status.
+    Contradictory,
     /// A fill was reported under the entry's client ID but not its Binance ID.
     Unmatched,
+    /// The retained record let a report about this order go to stay bounded.
+    Forgotten,
 }
 
 /// How a fill report's identity relates to a cascade's entry.
@@ -330,48 +337,243 @@ enum EntryMatch {
     Ambiguous,
 }
 
-/// Distinct orders whose reported fill is retained past their command.
-const REPORTED_FILLS: usize = 1_024;
+/// What one report says about an order's execution: its cumulative fill, as
+/// `Ok`, or why it proves nothing (TEAL-178). `status` is the order status the
+/// report names, `last` its last fill and `size` the order's size, where it has them.
+pub(crate) fn execution(
+    status: Option<&str>,
+    cumulative: &str,
+    last: Option<&str>,
+    size: Option<&str>,
+) -> Result<f64, Doubt> {
+    let quantity = |text: &str| {
+        text.parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite() && *value >= 0.0)
+    };
+    let filled = quantity(cumulative).ok_or(Doubt::Unreadable)?;
+    if let Some(last) = last
+        && quantity(last).ok_or(Doubt::Unreadable)? > filled
+    {
+        return Err(Doubt::Contradictory);
+    }
+    let over = size.and_then(quantity).is_some_and(|size| filled > size);
+    let filled_without_fill =
+        filled == 0.0 && matches!(status, Some("PARTIALLY_FILLED" | "FILLED"));
+    if over || filled_without_fill {
+        return Err(Doubt::Contradictory);
+    }
+    Ok(filled)
+}
 
-/// Every fill a source reported for a linked order, before that source's own
-/// checks, by symbol and Binance ID with its client ID. Kept across commands so
-/// a row a census refused still fences a later cascade; the oldest goes first.
+/// An order report read only for its identity and what it says about the
+/// order's execution, so a report that fails its full decode still counts
+/// (TEAL-178). REST names, with the private stream's short names as aliases;
+/// any value type reads.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+pub(crate) struct ExecutionReport<'a> {
+    #[serde(rename = "orderId", alias = "i", borrow)]
+    order_id: Option<&'a RawValue>,
+    #[serde(alias = "s", borrow)]
+    symbol: Option<&'a RawValue>,
+    #[serde(rename = "clientOrderId", alias = "c", borrow)]
+    client_order_id: Option<&'a RawValue>,
+    #[serde(alias = "X", borrow)]
+    status: Option<&'a RawValue>,
+    #[serde(rename = "executedQty", alias = "z", borrow)]
+    executed_qty: Option<&'a RawValue>,
+    #[serde(rename = "l", borrow)]
+    last_qty: Option<&'a RawValue>,
+}
+
+impl ExecutionReport<'_> {
+    fn text(raw: Option<&RawValue>) -> Option<String> {
+        serde_json::from_str::<String>(raw?.get()).ok()
+    }
+
+    fn native(&self) -> Option<u64> {
+        let raw = self.order_id?.get();
+        raw.parse()
+            .ok()
+            .or_else(|| serde_json::from_str::<String>(raw).ok()?.parse().ok())
+            .filter(|native| *native > 0)
+    }
+
+    /// Its symbol, Binance ID and client ID, when it names an order at all.
+    fn identity(&self) -> Option<(String, Option<u64>, Option<String>)> {
+        let symbol = Self::text(self.symbol).filter(|symbol| !symbol.is_empty())?;
+        let native = self.native();
+        let client = Self::text(self.client_order_id).filter(|client| !client.is_empty());
+        (native.is_some() || client.is_some()).then_some((symbol, native, client))
+    }
+
+    /// Its cumulative fill; a figure that is missing or not text is unreadable.
+    fn execution(&self) -> Result<f64, Doubt> {
+        let cumulative = Self::text(self.executed_qty).ok_or(Doubt::Unreadable)?;
+        let last = match self.last_qty {
+            Some(raw) => Some(Self::text(Some(raw)).ok_or(Doubt::Unreadable)?),
+            None => None,
+        };
+        let status = Self::text(self.status);
+        execution(status.as_deref(), &cumulative, last.as_deref(), None)
+    }
+
+    /// A trade report's own fill: a trade that fills nothing contradicts itself.
+    fn trade(&self) -> Result<f64, Doubt> {
+        let last = Self::text(self.last_qty).ok_or(Doubt::Unreadable)?;
+        match execution(None, &last, None, None)? {
+            0.0 => Err(Doubt::Contradictory),
+            filled => Ok(filled),
+        }
+    }
+}
+
+/// Distinct orders whose reports are retained past their command.
+const REPORTED_FILLS: usize = 4_096;
+
+/// What reports said about one order, whichever source sent them.
+#[derive(Default)]
+struct Reported {
+    filled: f64,
+    doubt: Option<Doubt>,
+    client: Option<String>,
+}
+
+/// Binance IDs sort before client IDs, so a full record lets the lowest Binance ID go first.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum ReportKey {
+    Native(u64),
+    /// A report naming only a client ID.
+    Client(String),
+}
+
+/// Every fill or doubt a source reported for an order that may be a linked
+/// entry, before that source's own checks, kept across commands (TEAL-178). It
+/// is bounded; what it lets go turns into doubt, never into proof of no fill.
 #[derive(Default)]
 pub(crate) struct ReportedFills {
-    fills: HashMap<(String, u64), (f64, Option<String>)>,
-    order: VecDeque<(String, u64)>,
+    symbols: HashMap<String, BTreeMap<ReportKey, Reported>>,
+    len: usize,
+    /// Per symbol, the highest Binance ID let go: an order at or below it may
+    /// have had a report. `u64::MAX` once a client-keyed one went.
+    forgotten: HashMap<String, u64>,
+    /// More symbols let reports go than are tracked: every order is in doubt.
+    forgot_all: bool,
 }
 
 impl ReportedFills {
-    fn record(&mut self, symbol: &str, native: u64, client: Option<&str>, filled: f64) {
-        let key = (symbol.to_owned(), native);
-        if let Some((seen, known)) = self.fills.get_mut(&key) {
-            *seen = seen.max(filled);
-            if known.is_none() {
-                *known = client.map(str::to_owned);
+    fn record(
+        &mut self,
+        symbol: &str,
+        native: Option<u64>,
+        client: Option<&str>,
+        report: Result<f64, Doubt>,
+    ) {
+        let key = match (native, client) {
+            (Some(native), _) => ReportKey::Native(native),
+            (None, Some(client)) => ReportKey::Client(client.to_owned()),
+            (None, None) => return,
+        };
+        let orders = self.symbols.entry(symbol.to_owned()).or_default();
+        let reported = match orders.entry(key) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                self.len += 1;
+                entry.insert(Reported::default())
             }
+        };
+        match report {
+            Ok(filled) => reported.filled = reported.filled.max(filled),
+            Err(doubt) => {
+                reported.doubt.get_or_insert(doubt);
+            }
+        }
+        if reported.client.is_none() {
+            reported.client = client.map(str::to_owned);
+        }
+        while self.len > REPORTED_FILLS {
+            self.forget_one();
+        }
+    }
+
+    /// Lets the lowest Binance ID of the fullest symbol go, raising its floor, so
+    /// newer orders stay known and older ones count as doubt.
+    fn forget_one(&mut self) {
+        let Some(symbol) = self
+            .symbols
+            .iter()
+            .max_by_key(|(_, orders)| orders.len())
+            .map(|(symbol, _)| symbol.clone())
+        else {
+            return;
+        };
+        let Some(orders) = self.symbols.get_mut(&symbol) else {
+            return;
+        };
+        let Some((key, _)) = orders.pop_first() else {
+            return;
+        };
+        if orders.is_empty() {
+            self.symbols.remove(&symbol);
+        }
+        self.len -= 1;
+        let floor = match key {
+            ReportKey::Native(native) => native,
+            ReportKey::Client(_) => u64::MAX,
+        };
+        if !self.forgotten.contains_key(&symbol) && self.forgotten.len() >= REPORTED_FILLS {
+            self.forgot_all = true;
             return;
         }
-        if self.order.len() >= REPORTED_FILLS
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.fills.remove(&oldest);
+        let mark = self.forgotten.entry(symbol).or_default();
+        *mark = (*mark).max(floor);
+    }
+
+    /// What retained reports say about an entry, by its Binance ID where known.
+    fn evidence(
+        &self,
+        symbol: &str,
+        native: Option<u64>,
+        client: Option<&str>,
+    ) -> Option<FillEvidence> {
+        let orders = self.symbols.get(symbol);
+        let get = |key: &ReportKey| orders.and_then(|orders| orders.get(key));
+        let mut doubt = client
+            .and_then(|client| get(&ReportKey::Client(client.to_owned())))
+            .and_then(|reported| reported.doubt);
+        match native {
+            Some(native) => match get(&ReportKey::Native(native)) {
+                Some(reported) if reported.filled > 0.0 => return Some(FillEvidence::Fill),
+                Some(reported) => doubt = doubt.or(reported.doubt),
+                None if self.forgot_all
+                    || self
+                        .forgotten
+                        .get(symbol)
+                        .is_some_and(|floor| native <= *floor) =>
+                {
+                    doubt = doubt.or(Some(Doubt::Forgotten));
+                }
+                None => {}
+            },
+            None => {
+                // Without its Binance ID, a report under its client ID can't be tied to it.
+                let unmatched = client.is_some()
+                    && orders.is_some_and(|orders| {
+                        orders.iter().any(|(key, reported)| {
+                            matches!(key, ReportKey::Native(_))
+                                && reported.client.as_deref() == client
+                        })
+                    });
+                if unmatched {
+                    doubt = doubt.or(Some(Doubt::Unmatched));
+                }
+                if self.forgot_all || self.forgotten.contains_key(symbol) {
+                    doubt = doubt.or(Some(Doubt::Forgotten));
+                }
+            }
         }
-        self.order.push_back(key.clone());
-        self.fills.insert(key, (filled, client.map(str::to_owned)));
-    }
-
-    fn filled(&self, symbol: &str, native: u64) -> f64 {
-        self.fills
-            .get(&(symbol.to_owned(), native))
-            .map_or(0.0, |(filled, _)| *filled)
-    }
-
-    /// Whether a fill was reported under this client ID, for any Binance ID.
-    fn under_client(&self, symbol: &str, client: &str) -> bool {
-        self.fills
-            .iter()
-            .any(|((s, _), (_, c))| s == symbol && c.as_deref() == Some(client))
+        doubt.map(FillEvidence::Doubt)
     }
 }
 
@@ -423,10 +625,16 @@ impl Cascade {
                     "Binance’s order stream dropped during the cancel, so entry {entry} may have filled"
                 ),
                 Doubt::Unreadable => format!(
-                    "Binance sent an update about entry {entry} during the cancel that couldn’t be read, so it may have filled"
+                    "Binance sent a report about entry {entry} that couldn’t be read, so it may have filled"
+                ),
+                Doubt::Contradictory => format!(
+                    "Binance sent a report about entry {entry} whose fill figures contradict each other, so it may have filled"
                 ),
                 Doubt::Unmatched => format!(
                     "Binance reported a fill under entry {entry}’s client ID that couldn’t be tied to the entry, so it may have filled"
+                ),
+                Doubt::Forgotten => format!(
+                    "This session no longer holds every report Binance sent about entry {entry}, so it may have filled"
                 ),
             }
         };
@@ -2922,6 +3130,10 @@ impl BinanceFutures {
             },
         };
         let mut follow = Vec::new();
+        if let (Call::CascadeEntry(_), Ok(body)) = (&request.call, &body) {
+            // Its execution, before any check below may refuse the row.
+            let _ = self.report_undecoded(body, false);
+        }
         match request.call {
             Call::CascadeEntry(index) => {
                 let cascade = &job.cascade[index];
@@ -2976,6 +3188,7 @@ impl BinanceFutures {
                             );
                             Ok(EntryReadBack::Unfilled {
                                 native: row.order_id,
+                                client: row.client_order_id.clone(),
                                 stem: link.stem.to_owned(),
                                 legs: link.legs,
                                 sides: (row.side, row.position_side),
@@ -2993,6 +3206,7 @@ impl BinanceFutures {
                 match decided {
                     Ok(EntryReadBack::Unfilled {
                         native,
+                        client,
                         stem,
                         legs,
                         sides: (side, position_side),
@@ -3000,6 +3214,7 @@ impl BinanceFutures {
                     }) => {
                         let cascade = &mut job.cascade[index];
                         cascade.native = Some(native);
+                        cascade.client.get_or_insert(client);
                         cascade.linked = true;
                         cascade.legs = legs;
                         cascade.stem = stem;
@@ -3223,12 +3438,7 @@ impl BinanceFutures {
         ack: &CancelAck,
     ) {
         let (amount, filled) = cancel_quantities(ack).expect("validated read-back quantities");
-        self.observe_entry_fill(
-            &ack.symbol,
-            ack.order_id,
-            self.report_client(target, ack),
-            filled,
-        );
+        self.report_answer(ack);
         let now = cx.now;
         let inverse = self.is_inverse();
         if self.cancel_target_is_current(cx, target, false) {
@@ -3278,34 +3488,49 @@ impl BinanceFutures {
                 .any(|order| order.filled != 0.0)
         });
         let native = self.entry_native(cascade);
+        let retained = self.trading.reported_fills.evidence(
+            &cascade.symbol,
+            native,
+            cascade.client.as_deref(),
+        );
         let filled = stored
             || cascade.seen_fill > 0.0
-            || native.is_some_and(|native| {
-                self.known_native_filled(&cascade.symbol, native) > 0.0
-                    || self.trading.reported_fills.filled(&cascade.symbol, native) > 0.0
-            });
+            || retained == Some(FillEvidence::Fill)
+            || native.is_some_and(|native| self.known_native_filled(&cascade.symbol, native) > 0.0);
         if filled {
             return Some(FillEvidence::Fill);
         }
-        let unmatched = native.is_none()
-            && self
-                .trading
-                .reported_fills
-                .under_client(&cascade.symbol, &cascade.entry);
-        cascade
-            .doubt
-            .or(unmatched.then_some(Doubt::Unmatched))
-            .map(FillEvidence::Doubt)
+        let retained = match retained {
+            Some(FillEvidence::Doubt(doubt)) => Some(doubt),
+            _ => None,
+        };
+        cascade.doubt.or(retained).map(FillEvidence::Doubt)
     }
 
-    /// The client ID a cancel or modify answer reports for `target`: PM names its
-    /// orders by it.
-    fn report_client<'a>(&self, target: &'a CancelTarget, ack: &'a CancelAck) -> Option<&'a str> {
-        if self.options.portfolio_margin {
-            Some(&target.id)
-        } else {
-            ack.client_order_id.as_deref()
+    /// The client ID an order answer reports, where it names one.
+    fn answer_client(ack: &CancelAck) -> Option<&str> {
+        ack.client_order_id
+            .as_deref()
+            .or(ack.orig_client_order_id.as_deref())
+    }
+
+    /// An order answer's execution, reported before any check may refuse the answer.
+    fn report_answer(&mut self, ack: &CancelAck) {
+        if ack.order_id == 0 {
+            return;
         }
+        let report = execution(
+            Some(&ack.status),
+            &ack.executed_qty,
+            None,
+            Some(&ack.orig_qty),
+        );
+        self.report_execution(
+            &ack.symbol,
+            Some(ack.order_id),
+            Self::answer_client(ack),
+            report,
+        );
     }
 
     /// Whether a report for `symbol`, Binance ID `native` and client ID `client`
@@ -3323,70 +3548,77 @@ impl BinanceFutures {
         }
         match (self.entry_native(cascade), native) {
             (Some(own), Some(native)) => (own == native).then_some(EntryMatch::Proven),
-            _ => (client == Some(cascade.entry.as_str())).then_some(EntryMatch::Ambiguous),
+            _ => (client.is_some() && client == cascade.client.as_deref())
+                .then_some(EntryMatch::Ambiguous),
         }
     }
 
-    /// The one way a reported fill reaches the cascades. Every source that can show
-    /// an order's cumulative fill (order frames, open-orders rows, cancel and modify
-    /// answers, read-backs, history reads) calls this before its own acceptance
-    /// checks, which may discard the row. A linked order's fill is retained past
-    /// its command; a running cascade counts it only when it is proven the entry's.
-    /// A fill that is not a readable non-negative number is doubt.
-    pub(crate) fn observe_entry_fill(
+    /// The one way a report about an order's execution reaches the cascades
+    /// (TEAL-178). Every source that can show one (order and trade frames,
+    /// open-orders rows, cancel, modify and read-back answers, history reads)
+    /// calls this before its own acceptance checks, which may discard the report.
+    /// A possibly linked order's report is retained past its command; a running
+    /// cascade counts a fill only when its Binance ID proves it the entry's.
+    pub(crate) fn report_execution(
         &mut self,
         symbol: &str,
-        native: u64,
+        native: Option<u64>,
         client: Option<&str>,
-        filled: f64,
+        report: Result<f64, Doubt>,
     ) {
-        if filled == 0.0 {
-            return;
-        }
-        if !(filled.is_finite() && filled > 0.0) {
-            self.doubt_entry(symbol, Some(native), client, Doubt::Unreadable);
-            return;
-        }
+        let report = match (report, native) {
+            (Ok(0.0), _) => return,
+            // A fill no Binance ID proves cannot be tied to any order.
+            (Ok(_), None) => Err(Doubt::Unmatched),
+            (report, _) => report,
+        };
         let Some(link) = self.link() else {
             return;
         };
+        // A plain order's client ID shows it has no legs; no client ID could be an entry's.
         if client.is_none_or(|client| link.entry(Some(client)).is_some()) {
             self.trading
                 .reported_fills
-                .record(symbol, native, client, filled);
+                .record(symbol, native, client, report);
         }
-        for (command, index, matched) in self.watching(symbol, Some(native), client) {
+        for (command, index, matched) in self.watching(symbol, native, client) {
             if let Some(job) = self.trading.jobs.get_mut(&command) {
                 let cascade = &mut job.cascade[index];
-                match matched {
-                    EntryMatch::Proven => cascade.seen_fill = cascade.seen_fill.max(filled),
-                    EntryMatch::Ambiguous => {
+                match (report, matched) {
+                    (Ok(filled), EntryMatch::Proven) => {
+                        cascade.seen_fill = cascade.seen_fill.max(filled);
+                    }
+                    (Ok(_), EntryMatch::Ambiguous) => {
                         cascade.doubt.get_or_insert(Doubt::Unmatched);
+                    }
+                    (Err(doubt), _) => {
+                        cascade.doubt.get_or_insert(doubt);
                     }
                 }
             }
         }
     }
 
-    /// A report about this identity could not be read: each running cascade it may
-    /// be about counts its entry as possibly filled. No identity at all is every one's.
-    pub(crate) fn doubt_entry(
-        &mut self,
-        symbol: &str,
-        native: Option<u64>,
-        client: Option<&str>,
-        doubt: Doubt,
-    ) {
-        for (command, index, _) in self.watching(symbol, native, client) {
-            if let Some(job) = self.trading.jobs.get_mut(&command) {
-                job.cascade[index].doubt.get_or_insert(doubt);
-            }
-        }
+    /// A report read for its execution alone, as when it fails its full decode:
+    /// what it says about its order, unreadable with no Binance ID. False when it
+    /// names no order. `trade`: it reports one trade's fill, not the order's total.
+    pub(crate) fn report_undecoded(&mut self, text: &str, trade: bool) -> bool {
+        let report = serde_json::from_str::<ExecutionReport>(text).unwrap_or_default();
+        let Some((symbol, native, client)) = report.identity() else {
+            return false;
+        };
+        let execution = match native {
+            None => Err(Doubt::Unreadable),
+            Some(_) if trade => report.trade(),
+            Some(_) => report.execution(),
+        };
+        self.report_execution(&symbol, native, client.as_deref(), execution);
+        true
     }
 
-    /// The private stream dropped, its listen key expired, or it sent an order
-    /// update that names no readable order: every running cascade may have missed
-    /// a fill, so its entry may have filled.
+    /// The private stream dropped, its listen key expired, or a report naming no
+    /// readable order arrived: every running cascade may have missed a fill, so
+    /// its entry may have filled. Nothing ties it to any one order to retain.
     pub(crate) fn doubt_cascades(&mut self, doubt: Doubt) {
         for job in self.trading.jobs.values_mut() {
             for cascade in &mut job.cascade {
@@ -3500,11 +3732,16 @@ impl BinanceFutures {
                 call: Call::CascadeEntry(job.cascade.len()),
                 roles: Vec::new(),
             }]);
-            let native = self.cancel_target(order).native;
+            let client = if pm {
+                Some(order.id.clone())
+            } else {
+                order.client_order_id.clone()
+            };
             job.cascade.push(Cascade {
                 entry: order.id.clone(),
+                client,
                 symbol: order.symbol.clone(),
-                native,
+                native: self.cancel_target(order).native,
                 linked: entry.is_some(),
                 legs: entry
                     .as_ref()
@@ -3515,10 +3752,7 @@ impl BinanceFutures {
                 position_side: String::new(),
                 settled: false,
                 cut: Vec::new(),
-                // A fill reported before this command, even in a row its checks refused.
-                seen_fill: native.map_or(0.0, |native| {
-                    self.trading.reported_fills.filled(&order.symbol, native)
-                }),
+                seen_fill: 0.0,
                 doubt: lapsed.then_some(Doubt::Down),
                 fenced: None,
             });
@@ -3583,12 +3817,6 @@ impl BinanceFutures {
             return None;
         }
         let answer = serde_json::from_str::<Answer>(body).ok()?;
-        if answer.order_id == 0
-            || target.native != Some(answer.order_id)
-            || answer.symbol != target.symbol
-        {
-            return None;
-        }
         let price = answer
             .price
             .parse::<f64>()
@@ -3603,13 +3831,12 @@ impl BinanceFutures {
             client_order_id: None,
             orig_client_order_id: None,
         };
+        // Its execution is its own order's, whether or not it is the target's answer.
+        self.report_answer(&ack);
+        if ack.order_id == 0 || target.native != Some(ack.order_id) || ack.symbol != target.symbol {
+            return None;
+        }
         let (amount, filled) = cancel_quantities(&ack)?;
-        self.observe_entry_fill(
-            &ack.symbol,
-            ack.order_id,
-            self.report_client(target, &ack),
-            filled,
-        );
         let ended = match ack.status.as_str() {
             "NEW" | "PARTIALLY_FILLED" | "FILLED" => None,
             "CANCELED" => Some("was cancelled"),
@@ -5821,12 +6048,7 @@ impl BinanceFutures {
         ack: &CancelAck,
     ) -> bool {
         let (amount, filled) = cancel_quantities(ack).expect("validated cancellation quantities");
-        self.observe_entry_fill(
-            &ack.symbol,
-            ack.order_id,
-            self.report_client(target, ack),
-            filled,
-        );
+        self.report_answer(ack);
         let now = cx.now;
         let inverse = self.is_inverse();
         let mut final_filled = filled.max(self.known_native_filled(&ack.symbol, ack.order_id));
@@ -5879,8 +6101,10 @@ impl BinanceFutures {
         match proof {
             CancelProof::One(target) => {
                 let Ok(ack) = serde_json::from_str::<CancelAck>(body) else {
+                    let _ = self.report_undecoded(body, false);
                     return invalid();
                 };
+                self.report_answer(&ack);
                 if !self.valid_cancel_ack(&target, &ack) {
                     return invalid();
                 }
@@ -5924,6 +6148,9 @@ impl BinanceFutures {
             }
             CancelProof::Batch(targets) => {
                 let Ok(rows) = serde_json::from_str::<Vec<CancelRow>>(body) else {
+                    for row in serde_json::from_str::<Vec<&RawValue>>(body).unwrap_or_default() {
+                        let _ = self.report_undecoded(row.get(), false);
+                    }
                     return invalid();
                 };
                 let mismatched = rows.len() != targets.len();
@@ -5940,6 +6167,7 @@ impl BinanceFutures {
                 for row in rows {
                     match row {
                         CancelRow::Order(ack) => {
+                            self.report_answer(&ack);
                             let Some(target) = targets
                                 .iter()
                                 .find(|target| target.native == Some(ack.order_id))
@@ -6734,23 +6962,116 @@ mod notification_display_tests {
 
 #[cfg(test)]
 mod reported_fills_tests {
-    use super::{REPORTED_FILLS, ReportedFills};
+    use super::{Doubt, FillEvidence, REPORTED_FILLS, ReportedFills, execution};
 
     #[test]
     fn the_retained_fills_stay_bounded_and_keep_the_largest_report() {
         let mut fills = ReportedFills::default();
-        fills.record("BTCUSDT", 77, Some("linked"), 0.004);
-        fills.record("BTCUSDT", 77, None, 0.002);
-        assert_eq!(fills.filled("BTCUSDT", 77), 0.004);
-        assert!(fills.under_client("BTCUSDT", "linked"));
-        assert!(!fills.under_client("ETHUSDT", "linked"));
-        for native in 0..REPORTED_FILLS as u64 {
-            fills.record("ETHUSDT", native, None, 1.0);
+        fills.record("BTCUSDT", Some(77), Some("linked"), Ok(0.004));
+        fills.record("BTCUSDT", Some(77), None, Ok(0.002));
+        assert!(fills.evidence("BTCUSDT", Some(77), None) == Some(FillEvidence::Fill));
+        // Its Binance ID unknown, a report under its client ID is not proof.
+        assert!(
+            fills.evidence("BTCUSDT", None, Some("linked"))
+                == Some(FillEvidence::Doubt(Doubt::Unmatched))
+        );
+        assert!(fills.evidence("ETHUSDT", None, Some("linked")).is_none());
+        for native in 1_000..1_000 + REPORTED_FILLS as u64 {
+            fills.record("ETHUSDT", Some(native), None, Ok(1.0));
         }
-        assert_eq!(fills.fills.len(), REPORTED_FILLS);
-        assert_eq!(fills.order.len(), REPORTED_FILLS);
-        // The oldest order went first.
-        assert_eq!(fills.filled("BTCUSDT", 77), 0.0);
-        assert_eq!(fills.filled("ETHUSDT", 0), 1.0);
+        assert_eq!(fills.len, REPORTED_FILLS);
+        let held: usize = fills.symbols.values().map(|orders| orders.len()).sum();
+        assert_eq!(held, REPORTED_FILLS);
+        assert_eq!(fills.forgotten.len(), 1);
+    }
+
+    #[test]
+    fn a_report_let_go_leaves_doubt_for_older_orders_only() {
+        let mut fills = ReportedFills::default();
+        fills.record("BTCUSDT", Some(77), Some("linked"), Ok(0.004));
+        for native in 1_000..1_000 + REPORTED_FILLS as u64 {
+            fills.record("BTCUSDT", Some(native), None, Ok(1.0));
+        }
+        // 77's fill went first; it and every older order are doubt, never proof of none.
+        for native in [1, 77] {
+            assert!(
+                fills.evidence("BTCUSDT", Some(native), None)
+                    == Some(FillEvidence::Doubt(Doubt::Forgotten)),
+                "{native}"
+            );
+        }
+        assert!(fills.evidence("BTCUSDT", Some(1_000), None) == Some(FillEvidence::Fill));
+        assert!(fills.evidence("BTCUSDT", Some(900_000), None).is_none());
+        assert!(fills.evidence("ETHUSDT", Some(77), None).is_none());
+        // A report naming only a client ID, let go, leaves its whole symbol in doubt.
+        let mut fills = ReportedFills::default();
+        for client in 0..=REPORTED_FILLS {
+            let client = format!("linked-{client}");
+            fills.record("BTCUSDT", None, Some(&client), Err(Doubt::Unreadable));
+        }
+        assert_eq!(fills.len, REPORTED_FILLS);
+        assert!(
+            fills.evidence("BTCUSDT", Some(900_000), None)
+                == Some(FillEvidence::Doubt(Doubt::Forgotten))
+        );
+        assert!(fills.evidence("ETHUSDT", Some(900_000), None).is_none());
+    }
+
+    #[test]
+    fn a_report_proves_a_fill_only_when_its_figures_agree() {
+        assert_eq!(
+            execution(Some("NEW"), "0", Some("0"), Some("0.010")),
+            Ok(0.0)
+        );
+        assert_eq!(
+            execution(
+                Some("PARTIALLY_FILLED"),
+                "0.004",
+                Some("0.004"),
+                Some("0.010")
+            ),
+            Ok(0.004)
+        );
+        assert_eq!(execution(Some("CANCELED"), "0", None, None), Ok(0.0));
+        for (status, cumulative, last, size, doubt) in [
+            (Some("FILLED"), "x", None, None, Doubt::Unreadable),
+            (Some("NEW"), "-0.004", None, None, Doubt::Unreadable),
+            (Some("NEW"), "NaN", None, None, Doubt::Unreadable),
+            (Some("NEW"), "0", Some("x"), None, Doubt::Unreadable),
+            (
+                Some("PARTIALLY_FILLED"),
+                "0",
+                Some("0.004"),
+                None,
+                Doubt::Contradictory,
+            ),
+            (
+                Some("FILLED"),
+                "0",
+                None,
+                Some("0.010"),
+                Doubt::Contradictory,
+            ),
+            (
+                Some("PARTIALLY_FILLED"),
+                "0",
+                None,
+                None,
+                Doubt::Contradictory,
+            ),
+            (
+                Some("CANCELED"),
+                "0.020",
+                None,
+                Some("0.010"),
+                Doubt::Contradictory,
+            ),
+        ] {
+            assert_eq!(
+                execution(status, cumulative, last, size),
+                Err(doubt),
+                "{status:?} {cumulative} {last:?} {size:?}"
+            );
+        }
     }
 }

@@ -156,25 +156,31 @@ same `CancelOrders`/`CancelOrdersWithSymbols` command:
    leg's cancel is proven like any PM algo cancel (see PM algo cancel read-back).
 
 **A possible fill always wins** (TEAL-178). Every source that can report an
-order's cumulative fill feeds one intake before its own acceptance checks run:
-order frames, open-orders rows, cancel and modify answers, read-backs,
-client-ID lookups, and order and fill history reads. So a row those checks
-reject, such as an open-orders census refused because the cancel already ended
-the entry, still counts.
-- The intake keeps a linked order's reported fill (or any fill whose report has
-  no client ID) by symbol and Binance ID, across commands, for the 1,024 most
-  recent orders. A cascade starts from it, so a fill reported before the cancel,
-  or seen by an earlier cancel of the same entry, still fences it.
+order's fill calls one intake (`report_execution`) before its own acceptance
+checks run: order updates and `TRADE_LITE` trades, open-orders rows, cancel,
+batch-cancel and modify answers, read-backs, client-ID lookups, and order and
+fill history rows. So a row those checks reject, such as an open-orders census
+refused because the cancel already ended the entry, still counts.
+- Each report reads as a fill, as zero, or as doubt. A figure that is missing,
+  unreadable or negative is doubt. So are contradicting figures: a last fill
+  above the cumulative fill, a fill above the order's size, a `FILLED` or
+  `PARTIALLY_FILLED` status with no fill, or a trade that fills nothing.
+- A report that fails its full decode is read again for its order and fill
+  figures alone, so a readable fill in it still counts. One that names no order
+  (or a private message that is not JSON, or a history or open-orders page that
+  can't be read) is doubt for every running cascade.
+- The intake keeps every fill or doubt reported for an order that may be a
+  linked entry (a linked client ID, or none), by symbol and Binance ID, across
+  commands, for up to 4,096 orders. When it is full it lets the lowest Binance ID
+  of its fullest symbol go and remembers that ID as the symbol's floor: any
+  order at or below it is doubt from then on, never proof of no fill. A report
+  naming only a client ID that is let go leaves its whole symbol in doubt.
 - While a command runs, each cascading entry also has its own fill record. It is
   dropped when the command ends.
 - A report counts as the entry's fill only when its symbol and Binance ID are the
   entry's. Another Binance order that reused the entry's client ID (PM) is not
   the entry. When the entry's Binance ID is not yet known, a report matching only
   its client ID is doubt.
-- An order update or open-orders row that names the entry but cannot be read,
-  or a fill that is not a non-negative number, is doubt. So is a private order
-  update naming no readable order, or a private message that is not JSON: every
-  running cascade's entry may have filled.
 
 The check also reads the entry's store row or lost copy, and Binance's per-order
 fill evidence. The cascade keeps each entry's Binance ID itself, from planning
