@@ -3441,9 +3441,10 @@ OKX/Bybit retire refused public topics (round 4). At #4089 head `ad61fdaf`, Rust
 their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
 The raise is the commit that adds this entry.
 
-Growth against master `07fe166d` (this PR's base; master run 47290141569): combined +52660 B (master 18720414 B).
+Run 47354503818 measured #4089 merged into master `90443ddf` (the CI merge ref); head `0b6d6b01` merges that master, so the trees match.
+Growth against master `90443ddf` (master run 47352744421): combined +5600 B (master 18767474 B). Cap before is master's.
 Cause: #4089's topic-retirement code in `sdk-rs/venues/okx` and `sdk-rs/venues/bybit`.
 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
-| combined | 18773074 (job 145116882228) | 18731008 | 18784256 |
+| combined | 18773074 (job 145116882228) | 18769920 | 18784256 |
