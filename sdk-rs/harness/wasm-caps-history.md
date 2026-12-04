@@ -3178,6 +3178,15 @@ ceil((2818738 + 10 KiB) / 1 KiB) KiB = 2829312.
 | --- | ---: | ---: | ---: |
 | bybit | 2818738 | 2818048 | 2829312 |
 
+## 2026-12-04 — #4024 raises caps at 6fe4f287
+
+TEAL-219 (#4024) At #4024 head `6fe4f287`, Rust SDK run 47261925388 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18709389 (job 144803745585) | 18703360 | 18719744 |
+
 ## 2026-12-03 — #3962 raises the Binance family cap
 
 At #3962 head `0e968d43`, Rust SDK run 47023385496 fails `wasm family (binance)`
