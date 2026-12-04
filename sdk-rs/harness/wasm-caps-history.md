@@ -3482,3 +3482,16 @@ Cause: #3989's entry-cancel TP/SL cascade and fill-evidence retention in `sdk-rs
 | --- | ---: | ---: | ---: |
 | combined | 18812569 (job 145028977529) | 18778112 | 18823168 |
 | grvt | 2341581 (job 145028978174) | 2336768 | 2352128 |
+
+## 2026-12-04 — #3989 raises caps at cfcc05b5
+
+GRVT entry-cancel cascade (TEAL-183). At #3989 head `cfcc05b5`, Rust SDK run 47353295937 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `82f5cbac` (this PR's base; master run 47349860182): combined +61410 B (master 18767474 B).
+Cause: #3989's GRVT entry-cancel cascade in `sdk-rs/venues/grvt`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18828884 (job 145112457552) | 18823168 | 18839552 |
