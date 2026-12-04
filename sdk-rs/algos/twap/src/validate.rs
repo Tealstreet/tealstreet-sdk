@@ -44,13 +44,13 @@ pub fn options(options: &TwapOptions) -> Result<(), String> {
 }
 
 /// A new plan with a slice below the market minimum (the larger of the amount
-/// step and `limits.amount.min`) would refuse every such slice (AGT-286). The
+/// step and the venue's order minimum) would refuse every such slice (AGT-286). The
 /// smallest slice is the worst randomness can draw, floored to the step as
 /// `whole_steps` sends it; the web preflight checks the same amount.
 /// The reason is static because every venue's wasm carries it; hosts add numbers.
 pub fn slice_minimum(options: &TwapOptions, view: &dyn TwapMarketView) -> Result<(), String> {
     let Some((step, minimum)) = view
-        .amount_rules(options.symbol())
+        .amount_rules(options.symbol(), options.slice_kind())
         .map(|(step, min)| (step, step.max(min)))
         .filter(|(_, minimum)| minimum.is_finite() && *minimum > 0.0)
     else {

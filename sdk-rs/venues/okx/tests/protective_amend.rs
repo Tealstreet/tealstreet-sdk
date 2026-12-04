@@ -234,6 +234,10 @@ fn full_position_amend_never_replaces_its_zero_size_sentinel_with_new_size() {
 const TRAILING: &str = r#"{"instId":"BTC-USDT-SWAP","algoId":"91","ordType":"move_order_stop","state":"live","side":"sell","sz":"4","tdMode":"cross","posSide":"net","reduceOnly":"true","algoClOrdId":"OldTrail91","callbackSpread":"50","callbackRatio":"","activePx":"41000","moveTriggerPx":"39500","last":"40000"}"#;
 
 fn native_engine(row: &str, kind: &str) -> Engine<Okx> {
+    native_engine_on(MARKET, row, kind)
+}
+
+fn native_engine_on(instrument: &str, row: &str, kind: &str) -> Engine<Okx> {
     let mut e = engine(FixtureOptions {
         key: Some("test-key".into()),
         secret: Some("test-secret".into()),
@@ -242,7 +246,7 @@ fn native_engine(row: &str, kind: &str) -> Engine<Okx> {
     });
     e.start(0.);
     let a = take_http(&mut prepared(&mut e, 0.));
-    reply(&mut e, &a, &envelope(MARKET), 1.);
+    reply(&mut e, &a, &envelope(instrument), 1.);
     let mut out = prepared(&mut e, 1.);
     let ticker = take_http(&mut out);
     reply(&mut e, &ticker, &envelope(TICKER), 2.);
@@ -635,6 +639,33 @@ fn amount_only_trailing_edit_preserves_ratio_and_activation_and_restores_origina
     assert_eq!(restore["callbackRatio"], "0.005");
     assert_eq!(restore["activePx"], "41000");
     assert_eq!(restore["sz"], "4");
+}
+
+#[test]
+fn a_trailing_size_edit_is_held_to_the_minimum_in_contracts() {
+    // 10-BTC contracts, minSz 1: `limits.amount.min` stores 10 BTC, the edit sends contracts.
+    let instrument = MARKET
+        .replace(r#""ctVal":"0.01""#, r#""ctVal":"10""#)
+        .replace(r#""lotSz":"0.01""#, r#""lotSz":"1""#)
+        .replace(r#""minSz":"0.01""#, r#""minSz":"1""#);
+    let mut e = native_engine_on(&instrument, TRAILING, "move_order_stop");
+    assert_eq!(e.store().market("BTCUSDT").unwrap().limits.amount.min, 10.);
+    amend(&mut e, "91_tsl", None, Some(5.));
+    let out = prepared(&mut e, 5.);
+    assert!(
+        !out.iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { .. }))),
+        "5 contracts meet OKX's 1-contract minimum: {out:?}"
+    );
+    let cancel = post(&out, "/cancel-algos");
+    reply(
+        &mut e,
+        &cancel,
+        &envelope(r#"{"algoId":"91","sCode":"0"}"#),
+        6.,
+    );
+    let replace = post(&prepared(&mut e, 6.), "/order-algo");
+    assert_eq!(body(&replace)["sz"], "5");
 }
 
 #[test]
