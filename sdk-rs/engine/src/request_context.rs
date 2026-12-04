@@ -1568,6 +1568,7 @@ struct StreamedWrites {
 pub(crate) struct PreparedWriteSeal {
     failure: Option<VenueError>,
     evidence: evidence::EvidenceBudget,
+    venue_unknown: bool,
 }
 #[cfg(feature = "http-plans")]
 impl PreparedWriteSeal {
@@ -1577,6 +1578,11 @@ impl PreparedWriteSeal {
 
     pub(crate) fn failure(&self) -> Option<&VenueError> {
         self.failure.as_ref()
+    }
+
+    /// The venue itself failed this seal Unknown, so it owns the report.
+    pub(crate) fn venue_unknown(&self) -> bool {
+        self.venue_unknown
     }
 
     #[cfg(feature = "plan-element-reports")]
@@ -2067,6 +2073,16 @@ impl CommandWrites {
                     .any(|later| later.leg == attempt.leg && !later.released)
                     .then_some((attempt.id, status))
             })
+    }
+
+    /// The latest released write, naming a journal-only Unknown that no
+    /// unreleased resend explains. Telemetry only; grants nothing.
+    pub(crate) fn latest_released_source(&self) -> Option<(RequestId, Option<u16>)> {
+        self.attempts
+            .iter()
+            .rev()
+            .find(|attempt| attempt.released)
+            .map(|attempt| (attempt.id, attempt.status))
     }
 
     /// Record an unproven released response using the same retained-evidence
@@ -2667,8 +2683,12 @@ impl CommandWrites {
             return Ok(PreparedWriteSeal {
                 failure: None,
                 evidence: self.evidence,
+                venue_unknown: false,
             });
         }
+        let venue_unknown = error
+            .as_ref()
+            .is_some_and(|error| error.outcome == Some(Outcome::Unknown));
         let (error, evidence) = self.failure_projection(
             error.unwrap_or_else(|| {
                 VenueError::new("Command writes are not all confirmed accepted")
@@ -2678,6 +2698,7 @@ impl CommandWrites {
         Ok(PreparedWriteSeal {
             failure: Some(error),
             evidence,
+            venue_unknown,
         })
     }
 

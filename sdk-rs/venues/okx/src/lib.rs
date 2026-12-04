@@ -8,6 +8,7 @@ mod history;
 mod sign;
 mod socket_codec;
 mod trading;
+mod unknown_telemetry;
 mod wire;
 
 use safe_cex_engine::Level;
@@ -872,6 +873,10 @@ impl Okx {
 }
 
 impl Venue for Okx {
+    fn unknown_outcome_telemetry() -> Option<safe_cex_engine::UnknownOutcomeTelemetry> {
+        Some(unknown_telemetry::project)
+    }
+
     fn display_name(&self) -> Option<&str> {
         Some("OKX")
     }

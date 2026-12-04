@@ -296,12 +296,14 @@ impl ContextRegistry {
         let seal = match prepared.journal {
             Some(journal) => {
                 let writes = owner.writes.as_mut().expect("prepared write journal");
+                let venue_unknown = journal.venue_unknown();
                 match writes.commit_seal(journal) {
                     Some(error) => {
                         super::super::unknown_outcome::UnknownOutcomeSource::retain_journal(
                             &mut owner.engine_unknown,
                             writes,
                             &error,
+                            venue_unknown,
                         );
                         Seal::Failure(error, prepared.reports)
                     }

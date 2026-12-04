@@ -2104,3 +2104,70 @@ fn a_stop_entry_with_attached_legs_is_refused_before_any_io() {
         }
     }
 }
+
+/// The parent rebuild's follow-up read after an accepted cancel, lost or
+/// inconclusive, ends known rather than Unknown, so it reports no outcome event.
+#[test]
+fn lost_or_inconclusive_rebuild_read_ends_known_without_an_unknown_event() {
+    for lost in [true, false] {
+        let (mut e, socket) = startup();
+        event(
+            &mut e,
+            socket,
+            r#"{"ch":"order","data":{"event":"UPDATE","symbol":"BTCUSDT","orderId":"one","slPrice":"110.04"}}"#,
+        );
+        after_failure_actions(&mut e);
+        e.handle(
+            1.0,
+            Event::Command(Command::CancelOrders {
+                command: 1104,
+                ids: vec!["one__tp".into()],
+            }),
+        );
+        let cancel = parity_next_write(&mut e);
+        reply(
+            &mut e,
+            cancel.id,
+            r#"{"code":0,"data":{"successList":[{"orderId":"one"}],"failureList":[]}}"#,
+        );
+        let reads = requests(&mut e);
+        assert!(reads[0].url.contains("get_order_detail"));
+        if lost {
+            e.handle(
+                0.0,
+                Event::HttpFailed {
+                    request: reads[0].id,
+                    error: "connection reset",
+                },
+            );
+        } else {
+            reply(
+                &mut e,
+                reads[0].id,
+                r#"{"code":0,"data":{"symbol":"BTCUSDT","orderId":"one","qty":"3","tradeQty":"1","status":"NEW","orderType":"LIMIT","side":"SELL"}}"#,
+            );
+        }
+        let actions = safe_cex_engine::test_support::prepared_now(&mut e);
+        let outcome = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Notice(Notice::CommandFailed {
+                    command: 1104,
+                    error,
+                }) => Some(error.outcome),
+                _ => None,
+            })
+            .expect("the rebuild fails");
+        let events = actions
+            .iter()
+            .filter(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown"))
+            .count();
+        assert_eq!(outcome, None, "lost={lost}");
+        assert_eq!(events, 0, "lost={lost}");
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Http(r) if r.method != safe_cex_engine::Method::Get))
+        );
+    }
+}

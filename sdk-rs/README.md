@@ -118,7 +118,13 @@ that case the engine reports exactly one `order.outcome_unknown` event. It names
 the released write's request and HTTP status, and uses the venue's
 `unknown_outcome_telemetry` projection, or a closed default (`command`,
 `outcome`, `request`, `status`). It is published at `drain_actions` only for a
-terminal Unknown. If the venue emitted its own `order.outcome_unknown` for that
+terminal Unknown.
+
+The journal can also project Unknown over a terminal the venue failed without
+`Outcome::Unknown`: an accepted ID over the retained-ID field budget, an
+unproven row, or inherited uncertainty. That report names the latest released
+write and its status, if one was answered. It is published only for a venue with
+its own `unknown_outcome_telemetry` projection. If the venue emitted its own `order.outcome_unknown` for that
 command, the engine adds nothing. Attribution uses the event's `command` field
 (a number, or a decimal suffix such as `asterdex.7`), or otherwise the delivery's
 command. Engine-owned sources (transport loss, unproven replies) are recorded

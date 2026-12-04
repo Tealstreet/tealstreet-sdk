@@ -134,6 +134,18 @@ export const positionEnums = (word) => ({
 // Native registries may import before their host supplies text codecs.
 let utf8 = typeof TextDecoder === 'function' ? new TextDecoder() : undefined;
 let nativeText;
+// Hermes uses a JS TextDecoder polyfill; short ASCII identities need no byte stream.
+const SHORT_TEXT_LIMIT = 128;
+const shortAsciiText = (bytes, start, end) => {
+  if (end - start > SHORT_TEXT_LIMIT) return undefined;
+  let text = '';
+  for (let i = start; i < end; i++) {
+    const code = bytes[i];
+    if (code > 127) return undefined;
+    text += String.fromCharCode(code);
+  }
+  return text;
+};
 const align8 = (n) => Math.ceil(n / 8) * 8;
 const requireEnd = (section, end) => {
   if (!Number.isSafeInteger(end) || end > section.offset + section.length) throw new Error(`truncated section ${section.kind}`);
@@ -171,7 +183,8 @@ class Strings {
     this.validate(index);
     let value = this.cache[index];
     if (value === undefined) {
-      value = (utf8 ??= new TextDecoder()).decode(this.bytes.subarray(this.offsets[index], this.offsets[index + 1]));
+      value = shortAsciiText(this.bytes, this.offsets[index], this.offsets[index + 1]) ??
+        (utf8 ??= new TextDecoder()).decode(this.bytes.subarray(this.offsets[index], this.offsets[index + 1]));
       this.cache[index] = value;
     }
     return value;
@@ -282,6 +295,10 @@ export class Frame {
       }
       const start = take(n * 2);
       let out = '';
+      if (n <= SHORT_TEXT_LIMIT) {
+        for (let i = 0; i < n; i++) out += String.fromCharCode(view.getUint16(start + i * 2, true));
+        return out;
+      }
       // Bounded calls also support large retained venue info on Hermes.
       for (let i = 0; i < n; i += 4096) {
         const units = [];
@@ -314,7 +331,10 @@ export class Frame {
           for (let i = 0; i < n; i++) {
             const key = text();
             if (Object.prototype.hasOwnProperty.call(out, key)) throw new Error('duplicate native store key');
-            Object.defineProperty(out, key, { value: read(depth + 1), writable: true, enumerable: true, configurable: true });
+            const value = read(depth + 1);
+            // An inherited setter must never intercept a decoded own property.
+            if (key in out) Object.defineProperty(out, key, { value, writable: true, enumerable: true, configurable: true });
+            else out[key] = value;
           }
           return out;
         }

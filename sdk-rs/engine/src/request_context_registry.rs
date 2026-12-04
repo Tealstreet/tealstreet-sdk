@@ -470,6 +470,7 @@ impl ContextRegistry {
                     request: delivery.attempt.request,
                     status,
                     journal: false,
+                    projected: false,
                 });
         }
     }
@@ -1439,6 +1440,9 @@ impl ContextRegistry {
         if error.is_none() && writes.succeed().is_ok() {
             return Seal::Success;
         }
+        let venue_unknown = error
+            .as_ref()
+            .is_some_and(|error| error.outcome == Some(crate::Outcome::Unknown));
         let error = error
             .unwrap_or_else(|| VenueError::new("Command writes are not all confirmed accepted"));
         match writes.fail(error) {
@@ -1448,6 +1452,7 @@ impl ContextRegistry {
                         &mut owner.engine_unknown,
                         &writes,
                         &error,
+                        venue_unknown,
                     );
                 }
                 Seal::Failure(error, writes.reports().map(str::to_owned).collect())
