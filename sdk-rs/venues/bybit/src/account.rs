@@ -22,6 +22,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Account info that got no answer is read again after this wait, doubling to the cap.
 const ACCOUNT_INFO_RETRY_MIN_MS: f64 = 5_000.0;
+/// Code-less auth refusals reported as the key's even though no read of Bybit's
+/// time answered: a private stream that never authenticates is never silent.
+const UNVERIFIED_AUTH_REFUSALS: u8 = 3;
 const ACCOUNT_INFO_RETRY_MAX_MS: f64 = 60_000.0;
 /// Positions and the wallet are re-read this often; the stream carries
 /// changes in between, so this only repairs what a dropped frame missed.
@@ -293,6 +296,10 @@ pub struct AccountState {
     /// Per-coin holdings; `None` until a wallet read or push is accepted.
     coins: Option<Vec<CoinBalance>>,
     pub authed: bool,
+    /// Code-less private auth refusals since the last accepted auth.
+    auth_refusals: u8,
+    /// The clock read after the latest auth refusal answered with Bybit's time.
+    pub(crate) auth_clock_verified: bool,
     pub session_version: u32,
     pub orders_snapshot_version: u32,
     fill_cursors: HashMap<String, Cursor>,
@@ -2596,6 +2603,8 @@ impl BybitLinear {
         match (op, frame.success) {
             ("auth", Some(true)) => {
                 self.account.authed = true;
+                self.account.auth_refusals = 0;
+                self.account.auth_clock_verified = false;
                 if let Some(socket) = self.private.socket {
                     cx.send(
                         socket,
@@ -2633,10 +2642,27 @@ impl BybitLinear {
                 let message = frame.ret_msg.as_deref().unwrap_or_default();
                 let mut error = VenueError::new(format!("[WS]{op}:{message}"));
                 if op == "auth" {
-                    if let Some(code) = frame.venue_code() {
-                        error = error.venue_code(code);
+                    // Each refusal's own clock read decides the next one.
+                    let verified = std::mem::take(&mut self.account.auth_clock_verified);
+                    match frame.venue_code() {
+                        Some(code) => {
+                            error = error.venue_code(code);
+                            cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
+                        }
+                        // Bybit refuses a lapsed `expires` with no code, as when the auth was
+                        // signed before a frozen page or stalled relay (TEALSTREET-NEXT-ERM).
+                        // Only a refused re-auth on Bybit's read clock is the key's refusal.
+                        None => {
+                            let refusals = &mut self.account.auth_refusals;
+                            *refusals = refusals.saturating_add(1);
+                            if (*refusals > 1 && verified) || *refusals >= UNVERIFIED_AUTH_REFUSALS
+                            {
+                                cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
+                            } else {
+                                cx.notice(Level::Warn, code::STREAM_UNAVAILABLE, error.message);
+                            }
+                        }
                     }
-                    cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
                 } else {
                     cx.notice(Level::Error, code::SUBSCRIPTION_REJECTED, error.message);
                 }
