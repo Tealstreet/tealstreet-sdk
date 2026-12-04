@@ -3296,3 +3296,13 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 | backpack | 2356837 (job 144887830758) | 2355200 | 2367488 |
 | bitunix | 2237685 (job 144887830791) | 2236416 | 2248704 |
 | bybit | 2863455 (job 144887830784) | 2862080 | 2874368 |
+
+## 2026-12-04 — #3809 raises caps at 97716d78
+
+Hyperliquid burst batching. At #3809 head `97716d78`, Rust SDK run 47290438188 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| blofin | 2331334 (job 144898295293) | 2330624 | 2341888 |
+| kucoinspot | 2832133 (job 144898295271) | 2831360 | 2842624 |
