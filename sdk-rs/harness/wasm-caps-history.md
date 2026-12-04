@@ -3136,3 +3136,13 @@ TP/SL cascade. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
 | --- | ---: | ---: | ---: |
 | asterdex | 2490655 | 2480128 | 2501632 |
 | combined | 18509508 | 18505728 | 18520064 |
+
+## 2026-12-04 — #3983 raises the combined cap at fbee299e
+
+TEAL-181 adds the AsterDEX entry-cancel TP/SL cascade. After merging master `a2bf5190`, #3983 head `fbee299e`
+measures `replay combined consumers` at 18648344 (job 144767673005); every venue family passes. Rule 17 gives
+ceil((18648344 + 10 KiB) / 1 KiB) KiB = 18659328.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18648344 | 18637824 | 18659328 |
