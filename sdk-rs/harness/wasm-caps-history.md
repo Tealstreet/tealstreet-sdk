@@ -3121,3 +3121,13 @@ ceil((18626113 + 10 KiB) / 1 KiB) KiB = 18636800.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18626113 | 18624512 | 18636800 |
+
+## 2026-12-04 — #4085 raises the Bybit cap at 4a208824
+
+TEAL-312 adds the native Partial-stop amend path to Bybit. At #4085 head `4a208824` the Bybit family measures
+2818738 (job 144664826963); combined (18635551) and every other family pass. Rule 17 gives
+ceil((2818738 + 10 KiB) / 1 KiB) KiB = 2829312.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bybit | 2818738 | 2818048 | 2829312 |
