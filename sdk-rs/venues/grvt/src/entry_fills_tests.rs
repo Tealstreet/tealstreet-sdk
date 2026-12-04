@@ -1,6 +1,7 @@
-//! Retained entry executions stay bounded (Codex #3989 round 6, finding 2).
+//! Retained entry executions stay bounded (Codex #3989 round 6, finding 2), and
+//! an evicted one leaves doubt scoped to its order (round 7).
 use super::*;
-use crate::trading::cascade::{CROWDED, Evidence};
+use crate::trading::cascade::Evidence;
 
 const ENTRY: &str = "7112345678901234513";
 const NATIVE: &str = "0x01010104037b0e3a0000000137dc9494";
@@ -42,9 +43,10 @@ fn report(client: String, native: String) -> Sighting {
 }
 
 /// Codex's probe: distinct reports naming one live order, by its native ID under
-/// unreadable client IDs, or by its link under distinct native IDs.
+/// unreadable client IDs, or by its link under distinct native IDs. Evicting
+/// them doubts only that order, never the account.
 #[test]
-fn reports_naming_one_live_order_stay_capped_and_latch_doubt() {
+fn reports_naming_one_live_order_stay_capped_and_doubt_only_it() {
     let variants: [fn(usize) -> Sighting; 2] = [
         |n| report(format!("x{n}"), NATIVE.into()),
         |n| report(ENTRY.into(), format!("0x09{n:030}")),
@@ -61,8 +63,46 @@ fn reports_naming_one_live_order_stay_capped_and_latch_doubt() {
             unreachable!()
         };
         assert!(account.entry_fills.contains(&newest));
-        assert_eq!(account.missed, Some(CROWDED));
+        assert_eq!(account.missed, None);
+        assert!(account.doubted.contains(ENTRY));
+        assert!(account.doubted.iter().all(|id| id == ENTRY || id == NATIVE));
     }
+}
+
+/// An evicted execution's doubt ends when a report names its order again, or
+/// once no stored or lost order or leg holds it. The flood names another order.
+#[test]
+fn evicted_doubt_ends_only_by_report_or_order_gone() {
+    const OTHER: &str = "7112345678901234613";
+    const OTHER_NATIVE: &str = "0x01010104037b0e3a0000000137dc0002";
+    let (mut account, mut store) = live();
+    let mut other = store.order(ENTRY).unwrap().clone();
+    other.id = OTHER.into();
+    other.client_order_id = Some(OTHER.into());
+    store.upsert_order(other);
+    account.native_ids.insert(OTHER.into(), OTHER_NATIVE.into());
+    let flood = |account: &mut Account, store: &Store, from: usize| {
+        for n in from..from + ENTRY_FILLS_CAP {
+            account.sighted(store, report(format!("x{n}"), OTHER_NATIVE.into()));
+        }
+    };
+
+    account.sighted(&store, report(ENTRY.into(), NATIVE.into()));
+    flood(&mut account, &store, 0);
+    assert!(account.doubted.contains(ENTRY));
+    assert!(account.doubted.contains(NATIVE));
+    account.sighted(&store, report(ENTRY.into(), NATIVE.into()));
+    assert!(!account.doubted.contains(ENTRY));
+    assert!(!account.doubted.contains(NATIVE));
+
+    flood(&mut account, &store, ENTRY_FILLS_CAP);
+    assert!(account.doubted.contains(ENTRY));
+    store.remove_orders(&[ENTRY]);
+    account.prune_doubted(&store);
+    assert!(!account.doubted.contains(ENTRY));
+    assert!(!account.doubted.contains(NATIVE));
+    assert!(account.doubted.contains(OTHER));
+    assert_eq!(account.missed, None);
 }
 
 /// Reports no known order holds are pruned, never latching doubt.
@@ -80,6 +120,7 @@ fn unheld_reports_are_pruned_without_doubt() {
         proven: true,
     }));
     assert_eq!(account.missed, None);
+    assert!(account.doubted.is_empty());
 }
 
 /// One record per identity pair; a proven report upgrades an unproven one.

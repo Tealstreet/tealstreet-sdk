@@ -36,7 +36,10 @@ fn boot() -> Engine<Grvt> {
 }
 /// Boots with the private socket open and authenticated, so account frames land.
 fn authenticated() -> (Engine<Grvt>, SocketId) {
-    let (mut e, socket) = boot_with_socket();
+    authenticated_on(CATALOG)
+}
+fn authenticated_on(catalog: &str) -> (Engine<Grvt>, SocketId) {
+    let (mut e, socket) = boot_on(catalog);
     e.handle(NOW + 1., Event::WsOpened { socket });
     e.handle(
         NOW + 1.,
@@ -72,6 +75,9 @@ fn frame(e: &mut Engine<Grvt>, socket: SocketId, text: &str) {
     drain(e);
 }
 fn boot_with_socket() -> (Engine<Grvt>, SocketId) {
+    boot_on(CATALOG)
+}
+fn boot_on(catalog: &str) -> (Engine<Grvt>, SocketId) {
     let options = Options {
         key: Some("grvt-test-key".into()),
         secret: Some(format!("0x{}", "01".repeat(32))),
@@ -100,7 +106,7 @@ fn boot_with_socket() -> (Engine<Grvt>, SocketId) {
             break;
         };
         let (headers, body) = if request.url.ends_with("all_instruments") {
-            ("", CATALOG)
+            ("", catalog)
         } else if request.url.ends_with("auth/api_key/login") {
             (
                 "Set-Cookie: gravity=test-session; Path=/\nX-Grvt-Account-Id: test-account",
@@ -2197,4 +2203,182 @@ fn a_running_cascade_keeps_its_fill_past_retention_eviction() {
         );
     }
     assert_legs_kept(&mut e, &read, "eviction during the cancel");
+}
+
+/// Eleven perpetuals, so a busy account holds at most 94 entries on each.
+const BUSY: [&str; 11] = [
+    "BTC", "ETH", "SOL", "XRP", "DOGE", "ADA", "AVAX", "LINK", "DOT", "LTC", "BNB",
+];
+fn busy_catalog() -> String {
+    let rows: Vec<String> = BUSY
+        .iter()
+        .enumerate()
+        .map(|(n, base)| {
+            format!(
+                r#"{{"i":"{base}_USDT_Perp","ih":"0x03{:02x}01","b":"{base}","q":"USDT","k":"PERPETUAL","ts":"0.01","ms":"0.001","mp":"1000","bd":9,"qd":6}}"#,
+                0x05 + n
+            )
+        })
+        .collect();
+    format!(r#"{{"r":[{}]}}"#, rows.join(","))
+}
+/// `count` other linked entries, each with its own client and native ID and
+/// spread over the busy instruments.
+fn linked_entries(count: usize) -> Vec<(String, String, String)> {
+    (0..count)
+        .map(|n| {
+            (
+                format!("71{:015}13", 200_000_000_000_000 + n),
+                format!("0x0101010403{:022x}", 0x1000 + n),
+                format!("{}_USDT_Perp", BUSY[n % BUSY.len()]),
+            )
+        })
+        .collect()
+}
+/// A signed lite order row, as the account census lists it.
+fn linked_row(co: &str, oi: &str, instrument: &str, status: &str, traded: &str) -> String {
+    let book = if traded == "0" { "1" } else { "0.8" };
+    format!(
+        r#"{{"oi":"{oi}","sa":"{ACCOUNT}","im":false,"ti":"GOOD_TILL_TIME","po":false,"ro":false,"l":[{{"i":"{instrument}","s":"1","lp":"100","ib":true}}],"s":{SIGNATURE},"m":{{"co":"{co}","ct":"1699999999000000000","b":"UNSPECIFIED"}},"s1":{{"s":"{status}","rr":"UNSPECIFIED","bs":["{book}"],"ts":["{traded}"],"ut":"1700000000002000000","af":["100"]}}}}"#
+    )
+}
+/// A signed lite `v1.fill` for one linked entry.
+fn linked_fill(co: &str, oi: &str, instrument: &str, trade: usize) -> String {
+    format!(
+        r#"{{"s":"v1.fill","f":{{"et":"1700000000002000000","sa":"{ACCOUNT}","i":"{instrument}","ib":true,"it":true,"s":"0.2","p":"100","mp":"100","ip":"100","ir":0.0003,"fp":"100","rp":"0","f":"0.006","fr":0.0003,"ti":"5{trade}","oi":"{oi}","v":"ORDERBOOK","co":"{co}","s1":"{SIGNER}","b":"UNSPECIFIED","ir1":false}}}}"#
+    )
+}
+/// The entry's stale open, unfilled row and both its open legs.
+fn entry_and_legs() -> [String; 3] {
+    [
+        linked_row(ENTRY, ENTRY_NATIVE, "BTC_USDT_Perp", "OPEN", "0"),
+        leg(&sl_leg()),
+        leg(&tp_leg()),
+    ]
+}
+/// A routine cancel succeeds, and the account census after it lists `rows`.
+fn census(e: &mut Engine<Grvt>, rows: &[String]) {
+    seed_plain(e, "42");
+    let actions = cancel(e, &["42"]);
+    let actions = reply(e, &http(&actions, "cancel_order"), 200, ACK);
+    assert!(matches!(finished(&actions), Some(Ok(_))), "{actions:?}");
+    let listed = format!(r#"{{"r":[{}]}}"#, rows.join(","));
+    let mut actions = reply(e, &http(&actions, "open_orders"), 200, &listed);
+    while let Some(again) = try_http(&actions, "open_orders") {
+        actions = reply(e, &again, 200, &listed);
+    }
+}
+/// Cancels the entry, whose read-back stale reports it cancelled unfilled
+/// while both legs are open: no leg cancel is sent, and the command names
+/// why the entry's fill can't be ruled out.
+fn assert_crowded_legs_kept(e: &mut Engine<Grvt>, case: &str) {
+    let actions = cancel(e, &[ENTRY]);
+    let actions = reply(e, &http(&actions, "cancel_order"), 200, ACK);
+    let read = http(&actions, "v1/order");
+    let actions = reply(e, &read, 200, &entry_row(ENTRY, "CANCELLED", "0"));
+    let actions = match (finished(&actions), try_http(&actions, "open_orders")) {
+        (None, Some(legs)) => answer_legs(e, &[Action::Http(legs)]),
+        _ => actions,
+    };
+    assert!(try_http(&actions, "cancel_order").is_none(), "{case}");
+    let error = failure(&actions);
+    assert!(
+        error.message.contains(&format!(
+            "GRVT couldn’t confirm entry {ENTRY} was cancelled unfilled (too many fills arrived before the cancel to rule one out), so any stop-loss or take-profit placed with it may still be open"
+        )),
+        "{case}: {}",
+        error.message
+    );
+    assert_nx_keeps(&error.message);
+}
+
+/// Codex #3989 round 7, finding 1: signed fills for 1,024 other known linked
+/// entries evict the entry's received fill, then a census lists their fills
+/// beside the entry's stale open, unfilled row. The census proves nothing of
+/// the evicted execution, so a stale zero-fill read-back keeps both legs.
+/// Control: with 1,023 others the fill is retained and keeps the legs too.
+#[test]
+fn an_evicted_entry_fill_outlives_a_zero_fill_census() {
+    for (count, evicted) in [(1_024, true), (1_023, false)] {
+        let (mut e, socket) = authenticated_on(&busy_catalog());
+        let others = linked_entries(count);
+        let mut rows: Vec<String> = others
+            .iter()
+            .map(|(co, oi, instrument)| linked_row(co, oi, instrument, "OPEN", "0"))
+            .collect();
+        rows.extend(entry_and_legs());
+        census(&mut e, &rows);
+        entry_fill(&mut e, socket, ENTRY);
+        for (n, (co, oi, instrument)) in others.iter().enumerate() {
+            frame(&mut e, socket, &linked_fill(co, oi, instrument, n));
+        }
+        let mut rows: Vec<String> = others
+            .iter()
+            .map(|(co, oi, instrument)| linked_row(co, oi, instrument, "OPEN", "0.2"))
+            .collect();
+        rows.extend(entry_and_legs());
+        census(&mut e, &rows);
+        assert_eq!(e.store().order(ENTRY).map(|o| o.filled), Some(0.));
+        if evicted {
+            assert_crowded_legs_kept(&mut e, "evicted");
+        } else {
+            let actions = cancel(&mut e, &[ENTRY]);
+            let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+            assert_legs_kept(&mut e, &http(&actions, "v1/order"), "retained");
+        }
+    }
+}
+
+/// Codex #3989 round 7, finding 1's second reproduction: reports naming one
+/// other live linked order evict the entry's fill, then a census lists the
+/// entry's stale unfilled row. The leg cancels stay unsent.
+#[test]
+fn an_entry_fill_evicted_by_another_orders_reports_outlives_a_census() {
+    const OTHER: &str = "7112345678901234613";
+    const OTHER_NATIVE: &str = "0x01010104037b0e3a0000000137dc0002";
+    let (mut e, socket) = authenticated();
+    let mut rows = vec![linked_row(
+        OTHER,
+        OTHER_NATIVE,
+        "BTC_USDT_Perp",
+        "OPEN",
+        "0",
+    )];
+    rows.extend(entry_and_legs());
+    census(&mut e, &rows);
+    entry_fill(&mut e, socket, ENTRY);
+    for n in 0..1_100 {
+        frame(
+            &mut e,
+            socket,
+            &contradicting_fill(&format!("x{n}"), OTHER_NATIVE).replace("7878", &format!("6{n}")),
+        );
+    }
+    census(&mut e, &rows);
+    assert_crowded_legs_kept(&mut e, "evicted by another order's reports");
+}
+
+/// Codex #3989 round 7, finding 2: a healthy account holding more partly
+/// filled linked entries than the 1,024 executions retained. Three successful
+/// censuses each evict and reread one, yet cancelling another, unfilled entry
+/// still cancels both its legs, as with 1,024 (control) and on master.
+#[test]
+fn a_busy_healthy_account_still_cancels_an_unfilled_entrys_legs() {
+    for count in [1_025, 1_024] {
+        let (mut e, _) = authenticated_on(&busy_catalog());
+        let mut rows: Vec<String> = linked_entries(count)
+            .iter()
+            .map(|(co, oi, instrument)| linked_row(co, oi, instrument, "OPEN", "0.2"))
+            .collect();
+        rows.extend(entry_and_legs());
+        for _ in 0..3 {
+            census(&mut e, &rows);
+        }
+        let case = format!("{count} partly filled entries");
+        let actions = cascade_with(&mut e, |row| row, &case);
+        assert!(
+            matches!(finished(&actions), Some(Ok(_))),
+            "{case}: {actions:?}"
+        );
+    }
 }

@@ -165,9 +165,16 @@ Between commands, reports are retained apart from the 1,000-fill dedup queue,
 one record per client and native ID pair, at most 1,024. Past that, a report
 is dropped once the session can no longer name its order: its client ID names
 no stored or lost order and no leg, and its native ID maps to no stored order.
-If every record still names one, the oldest go, and the next cascade starts
-in doubt until a census on the live stream has read the account again; a
-running cascade keeps its own copy. A fill arriving before the cancel with
+If every record still names one, the oldest go, and the IDs each named that
+the session still holds become doubted: a cascade on that order can't rule
+its fill out, whatever a census or read-back reports, since neither proves an
+execution GRVT already sent did not happen. Other orders are unaffected, so a
+busy account still cancels an unfilled entry's legs. A doubted ID clears only
+when a retained report names it again, or once no stored or lost order or leg
+holds it. The set is pruned of such IDs at each cascade's start and whenever it
+passes 1,024 and twice its size after the last prune, so it stays proportional
+to the orders the session holds. A running cascade keeps its own copy of both.
+A fill arriving before the cancel with
 client ID `0`, for an entry whose native ID the session has evicted (after
 1,000 newer order identities), can therefore be dropped; that cancel's
 read-back then decides.

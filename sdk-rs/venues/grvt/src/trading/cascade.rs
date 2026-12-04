@@ -83,12 +83,15 @@ pub(crate) fn entry_fill(client: &str) -> bool {
 /// A recorded entry fill is kept while its order or a leg it names is still
 /// known. A running cascade keeps its own copy (`Watch`).
 pub(crate) fn fill_held(store: &safe_cex_engine::store::Store, client: &str, native: &str) -> bool {
-    let held =
-        |id: &str| !id.is_empty() && (store.order(id).is_some() || store.lost_order(id).is_some());
-    held(client)
-        || held(native)
-        || entry_link(client)
-            .is_some_and(|(stem, legs)| legs.iter().any(|&kind| held(&leg_id(stem, kind))))
+    let held = |id: &str| store.order(id).is_some() || store.lost_order(id).is_some();
+    names_held(client, held) || (!native.is_empty() && held(native))
+}
+/// `id` names an order `held` holds, or is an entry's link with a held leg.
+pub(crate) fn names_held(id: &str, held: impl Fn(&str) -> bool) -> bool {
+    !id.is_empty()
+        && (held(id)
+            || entry_link(id)
+                .is_some_and(|(stem, legs)| legs.iter().any(|&kind| held(&leg_id(stem, kind)))))
 }
 
 /// Opens every unprotected note: an entry read back cancelled unfilled that
@@ -105,7 +108,7 @@ pub(crate) const BLIND: &str = "GRVT’s private stream dropped updates";
 pub(crate) const OFFLINE: &str = "GRVT’s private stream wasn’t live";
 /// Why it can't once an execution report couldn't be read.
 pub(crate) const UNREADABLE: &str = "GRVT sent an execution update that couldn’t be read";
-/// Why it can't once more retained executions arrived than the account keeps.
+/// Why it can't once its retained execution was evicted for newer ones.
 pub(crate) const CROWDED: &str = "too many fills arrived before the cancel to rule one out";
 /// Why it can't when a report names the entry but isn't proven to be its fill.
 const AMBIGUOUS: &str = "GRVT reported a fill that couldn’t be matched to it for certain";
@@ -119,11 +122,14 @@ pub(crate) struct Evidence {
     pub(crate) proven: bool,
 }
 
-/// A running cascade's execution evidence: the retained entry executions at its
-/// start, then every reported one that could be one of its entries'. Nothing
-/// prunes it; past its cap, or once the stream drops frames, `doubt` refuses leg cancels.
+/// A running cascade's execution evidence: the retained entry executions and
+/// evicted IDs at its start, then every reported one that could be one of its
+/// entries'. Nothing prunes it; past its cap, or once the stream drops frames,
+/// `doubt` refuses leg cancels.
 pub(crate) struct Watch {
     records: Vec<Evidence>,
+    /// IDs whose retained execution was evicted before it started.
+    evicted: HashSet<String>,
     cap: usize,
     /// Every ID of its entries.
     ids: HashSet<String>,
@@ -134,6 +140,7 @@ pub(crate) struct Watch {
 impl Watch {
     pub(crate) fn new(
         records: Vec<Evidence>,
+        evicted: HashSet<String>,
         ids: HashSet<String>,
         open: bool,
         doubt: Option<&'static str>,
@@ -141,6 +148,7 @@ impl Watch {
         let cap = records.len() + RECENT_EXECUTIONS;
         Self {
             records,
+            evicted,
             cap,
             ids,
             open,
@@ -197,7 +205,12 @@ impl Watch {
             }
             doubt = true;
         }
-        doubt.then_some(Execution::Doubt(AMBIGUOUS))
+        if doubt {
+            return Some(Execution::Doubt(AMBIGUOUS));
+        }
+        let evicted = |id: Option<&str>| id.is_some_and(|id| self.evicted.contains(id));
+        (evicted(Some(&entry.id)) || evicted(link) || evicted(native))
+            .then_some(Execution::Doubt(CROWDED))
     }
 }
 /// Distinct executions a cascade keeps beyond those retained at its start.

@@ -102,8 +102,14 @@ pub(crate) struct Account {
     /// (TEAL-183), oldest first and one per identity pair. Kept while the session
     /// can still name their order or its legs, so neither a gate nor fill-dedup
     /// eviction erases an entry's execution; past `ENTRY_FILLS_CAP` the oldest
-    /// goes and the next cascade doubts until a census rereads the account.
+    /// goes, and the IDs it named join `doubted`.
     entry_fills: Vec<crate::trading::cascade::Evidence>,
+    /// IDs of known orders whose retained execution was evicted: a cascade on
+    /// one can't rule its fill out, whatever a census says. Each stays until a
+    /// retained report names it again or no stored or lost order or leg holds
+    /// it, pruned once past 1,024 and twice its size after the last prune.
+    doubted: HashSet<String>,
+    doubted_bound: usize,
     /// The running cascade's own evidence, which no prune or gate touches.
     pub(crate) watch: Option<crate::trading::cascade::Watch>,
     /// Why execution reports may be missing that no order census has read since;
@@ -155,14 +161,23 @@ impl Account {
     /// A cascade starts with every retained entry execution, in doubt unless the
     /// private stream is live and missed nothing since a census; a command
     /// without one ends any watch.
-    pub(crate) fn watch_cascade(&mut self, scope: Option<(HashSet<String>, bool)>) {
+    pub(crate) fn watch_cascade(&mut self, store: &Store, scope: Option<(HashSet<String>, bool)>) {
         let doubt = if self.authenticated {
             self.missed
         } else {
             Some(crate::trading::cascade::OFFLINE)
         };
+        if scope.is_some() {
+            self.prune_doubted(store);
+        }
         self.watch = scope.map(|(ids, open)| {
-            crate::trading::cascade::Watch::new(self.entry_fills.clone(), ids, open, doubt)
+            crate::trading::cascade::Watch::new(
+                self.entry_fills.clone(),
+                self.doubted.clone(),
+                ids,
+                open,
+                doubt,
+            )
         });
     }
     /// The one way an execution report reaches the cascade: private frames
@@ -192,23 +207,23 @@ impl Account {
             Sighting::Nothing => {}
         }
     }
-    /// Execution reports were, or may have been, lost: GRVT never replays them.
+    /// Execution reports were, or may have been, lost: GRVT never replays them,
+    /// so later cascades doubt until a census on the live stream clears it.
     fn miss(&mut self, reason: &'static str) {
-        self.latch(reason);
+        self.missed.get_or_insert(reason);
+        self.misses += 1;
         if let Some(watch) = &mut self.watch {
             watch.doubt(reason);
         }
-    }
-    /// Holds doubt over later cascades until a census on the live stream clears it.
-    fn latch(&mut self, reason: &'static str) {
-        self.missed.get_or_insert(reason);
-        self.misses += 1;
     }
     fn unauthenticate(&mut self) {
         self.authenticated = false;
         self.miss(crate::trading::cascade::BLIND);
     }
     fn record_entry_fill(&mut self, store: &Store, evidence: crate::trading::cascade::Evidence) {
+        // A retained report speaks for the IDs it names again.
+        self.doubted.remove(&evidence.client);
+        self.doubted.remove(&evidence.native);
         if let Some(kept) = self
             .entry_fills
             .iter_mut()
@@ -221,24 +236,45 @@ impl Account {
         if self.entry_fills.len() <= ENTRY_FILLS_CAP {
             return;
         }
-        let live: HashSet<&str> = self
-            .native_ids
-            .iter()
-            .filter(|(id, _)| store.order(id).is_some())
-            .map(|(_, native)| native.as_str())
-            .collect();
+        let live = live_natives(&self.native_ids, store);
         self.entry_fills
             .retain(|crate::trading::cascade::Evidence { client, native, .. }| {
                 crate::trading::cascade::fill_held(store, client, native)
-                    || (!native.is_empty() && live.contains(native.as_str()))
+                    || (!native.is_empty() && live.contains_key(native.as_str()))
             });
         let excess = self.entry_fills.len().saturating_sub(ENTRY_FILLS_CAP);
-        if excess > 0 {
-            // Each still names a known order, so dropping one loses an execution
-            // a later cascade may need; doubt stands in for it.
-            self.entry_fills.drain(..excess);
-            self.latch(crate::trading::cascade::CROWDED);
+        if excess == 0 {
+            return;
         }
+        // Each still names a known order, so dropping one loses an execution a
+        // later cascade on that order may need; doubt scoped to its IDs stands in.
+        let held = |id: &str| store.order(id).is_some() || store.lost_order(id).is_some();
+        for evicted in self.entry_fills.drain(..excess) {
+            if crate::trading::cascade::names_held(&evicted.client, held) {
+                self.doubted.insert(evicted.client);
+            }
+            if let Some(client) = live.get(evicted.native.as_str()) {
+                self.doubted.insert((*client).to_owned());
+            }
+            if live.contains_key(evicted.native.as_str()) || held(&evicted.native) {
+                self.doubted.insert(evicted.native);
+            }
+        }
+        if self.doubted.len() > self.doubted_bound.max(ENTRY_FILLS_CAP) {
+            self.prune_doubted(store);
+        }
+    }
+    /// Drops doubt over IDs no stored or lost order or leg holds: no cascade can
+    /// act on that lifecycle any more.
+    fn prune_doubted(&mut self, store: &Store) {
+        let stored: HashSet<&str> = store.orders().iter().map(|o| o.id.as_str()).collect();
+        let live = live_natives(&self.native_ids, store);
+        let held = |id: &str| {
+            stored.contains(id) || live.contains_key(id) || store.lost_order(id).is_some()
+        };
+        self.doubted
+            .retain(|id| crate::trading::cascade::names_held(id, held));
+        self.doubted_bound = 2 * self.doubted.len();
     }
     pub(crate) fn order_progress(&self, client: &str) -> Option<&OrderProgress> {
         self.progress.get(client)
@@ -992,6 +1028,17 @@ fn report(row: &str, kind: Row) -> Option<Report<'_>> {
             )
         }),
     }
+}
+/// Natives of stored orders, to the stored ID each maps from.
+fn live_natives<'a>(
+    native_ids: &'a HashMap<String, String>,
+    store: &Store,
+) -> HashMap<&'a str, &'a str> {
+    native_ids
+        .iter()
+        .filter(|(id, _)| store.order(id).is_some())
+        .map(|(id, native)| (native.as_str(), id.as_str()))
+        .collect()
 }
 /// The subaccount a private selector names (`<account>` or `<account>-<feed>`).
 fn selector_account(selector: &str) -> Option<&str> {
