@@ -1568,7 +1568,7 @@ impl Grvt {
                     );
                 }
                 self.account
-                    .record_identity(&order.id, None, order.last_update);
+                    .record_identity(cx.store, &order.id, None, order.last_update);
                 cx.store.upsert_order(*order.clone());
             }
             Effect::Cancel(id) => {
@@ -1958,6 +1958,7 @@ impl Grvt {
                     }
                     if !created.id.is_empty() && !matches!(&*created.id, "0" | "0x00" | "0x0") {
                         self.account.record_identity(
+                            cx.store,
                             &order.id,
                             Some(&created.id),
                             order.last_update,

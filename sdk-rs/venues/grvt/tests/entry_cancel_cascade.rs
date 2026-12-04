@@ -2382,3 +2382,70 @@ fn a_busy_healthy_account_still_cancels_an_unfilled_entrys_legs() {
         );
     }
 }
+
+/// Codex #3989 round 8: a census learns the entry, another linked order and
+/// both legs; the entry's fill arrives under client ID `0`; a census then omits
+/// the entry, leaving its lost copy; reports naming the other order overflow
+/// the retained executions. The entry's native-ID mapping still holds it, so
+/// its eviction doubts the entry, as for a stored one, and a stale zero-fill
+/// read-back keeps and names both legs. Without the flood the fill keeps them.
+#[test]
+fn a_native_only_fill_outlives_its_entrys_move_to_a_lost_copy() {
+    const OTHER: &str = "7112345678901234613";
+    const OTHER_NATIVE: &str = "0x01010104037b0e3a0000000137dc0002";
+    for flood in [true, false] {
+        let (mut e, socket) = authenticated();
+        let other = linked_row(OTHER, OTHER_NATIVE, "BTC_USDT_Perp", "OPEN", "0");
+        let mut rows = vec![other.clone()];
+        rows.extend(entry_and_legs());
+        census(&mut e, &rows);
+        entry_fill(&mut e, socket, "0");
+        census(&mut e, &[other, leg(&sl_leg()), leg(&tp_leg())]);
+        assert!(e.store().order(ENTRY).is_none());
+        assert_eq!(e.store().lost_order(ENTRY).map(|o| o.filled), Some(0.));
+        if !flood {
+            let actions = cancel(&mut e, &[ENTRY]);
+            let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+            assert_legs_kept(&mut e, &http(&actions, "v1/order"), "lost copy");
+            continue;
+        }
+        for n in 0..1_100 {
+            frame(
+                &mut e,
+                socket,
+                &contradicting_fill(&format!("x{n}"), OTHER_NATIVE)
+                    .replace("7878", &format!("6{n}")),
+            );
+        }
+        assert_crowded_legs_kept(&mut e, "lost copy, flood");
+    }
+}
+
+/// The same fill once 1,000 newer identities evict the entry's native-ID
+/// mapping, so nothing ties that fill to the entry any more and unattributed
+/// fills prune it. The entry, held by its lost copy or, once 64 newer lost
+/// copies evict that, by its legs, is doubted instead, so both legs are kept.
+#[test]
+fn an_entry_whose_native_mapping_is_evicted_doubts_its_native_only_fill() {
+    for lost_copy_evicted in [false, true] {
+        let (mut e, socket) = authenticated_on(&busy_catalog());
+        let others = linked_entries(1_000);
+        let row = |(co, oi, instrument): &(String, String, String)| {
+            linked_row(co, oi, instrument, "OPEN", "0")
+        };
+        let mut rows = entry_and_legs().to_vec();
+        rows.extend(others[..64].iter().map(row));
+        census(&mut e, &rows);
+        entry_fill(&mut e, socket, "0");
+        let kept = if lost_copy_evicted { 64 } else { 0 };
+        let mut rows = vec![leg(&sl_leg()), leg(&tp_leg())];
+        rows.extend(others[kept..].iter().map(row));
+        census(&mut e, &rows);
+        assert_eq!(e.store().lost_order(ENTRY).is_none(), lost_copy_evicted);
+        unrelated_fills(&mut e, socket, "0");
+        assert_crowded_legs_kept(
+            &mut e,
+            &format!("native mapping evicted, lost copy evicted {lost_copy_evicted}"),
+        );
+    }
+}

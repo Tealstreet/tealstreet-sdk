@@ -104,10 +104,10 @@ pub(crate) struct Account {
     /// eviction erases an entry's execution; past `ENTRY_FILLS_CAP` the oldest
     /// goes, and the IDs it named join `doubted`.
     entry_fills: Vec<crate::trading::cascade::Evidence>,
-    /// IDs of known orders whose retained execution was evicted: a cascade on
-    /// one can't rule its fill out, whatever a census says. Each stays until a
-    /// retained report names it again or no stored or lost order or leg holds
-    /// it, pruned once past 1,024 and twice its size after the last prune.
+    /// IDs of known orders whose retained execution was evicted or untied from
+    /// them: a cascade on one can't rule its fill out, whatever a census says.
+    /// Each stays until a retained report names it again or nothing holds it
+    /// (`holder`), pruned once past 1,024 and twice its size after the last prune.
     doubted: HashSet<String>,
     doubted_bound: usize,
     /// The running cascade's own evidence, which no prune or gate touches.
@@ -196,6 +196,7 @@ impl Account {
                 }
                 let native = evidence.native.as_str();
                 let names_entry = store.order(native).is_some()
+                    || store.lost_order(native).is_some()
                     || self.native_ids.iter().any(|(id, known)| {
                         known == native && crate::trading::cascade::entry_fill(id)
                     });
@@ -236,11 +237,11 @@ impl Account {
         if self.entry_fills.len() <= ENTRY_FILLS_CAP {
             return;
         }
-        let live = live_natives(&self.native_ids, store);
+        let held = holder(&self.native_ids, store);
         self.entry_fills
             .retain(|crate::trading::cascade::Evidence { client, native, .. }| {
-                crate::trading::cascade::fill_held(store, client, native)
-                    || (!native.is_empty() && live.contains_key(native.as_str()))
+                crate::trading::cascade::names_held(client, &held)
+                    || (!native.is_empty() && held(native))
             });
         let excess = self.entry_fills.len().saturating_sub(ENTRY_FILLS_CAP);
         if excess == 0 {
@@ -248,33 +249,60 @@ impl Account {
         }
         // Each still names a known order, so dropping one loses an execution a
         // later cascade on that order may need; doubt scoped to its IDs stands in.
-        let held = |id: &str| store.order(id).is_some() || store.lost_order(id).is_some();
         for evicted in self.entry_fills.drain(..excess) {
-            if crate::trading::cascade::names_held(&evicted.client, held) {
+            if crate::trading::cascade::names_held(&evicted.client, &held) {
                 self.doubted.insert(evicted.client);
             }
-            if let Some(client) = live.get(evicted.native.as_str()) {
-                self.doubted.insert((*client).to_owned());
-            }
-            if live.contains_key(evicted.native.as_str()) || held(&evicted.native) {
+            if !evicted.native.is_empty() && held(&evicted.native) {
+                self.doubted.extend(
+                    self.native_ids
+                        .iter()
+                        .filter(|(_, native)| **native == evicted.native)
+                        .map(|(id, _)| id.clone()),
+                );
                 self.doubted.insert(evicted.native);
             }
         }
+        drop(held);
+        self.bound_doubted(store);
+    }
+    fn bound_doubted(&mut self, store: &Store) {
         if self.doubted.len() > self.doubted_bound.max(ENTRY_FILLS_CAP) {
             self.prune_doubted(store);
         }
     }
-    /// Drops doubt over IDs no stored or lost order or leg holds: no cascade can
-    /// act on that lifecycle any more.
+    /// Drops doubt over IDs nothing holds any more (`holder`): no cascade can act
+    /// on that lifecycle.
     fn prune_doubted(&mut self, store: &Store) {
-        let stored: HashSet<&str> = store.orders().iter().map(|o| o.id.as_str()).collect();
-        let live = live_natives(&self.native_ids, store);
-        let held = |id: &str| {
-            stored.contains(id) || live.contains_key(id) || store.lost_order(id).is_some()
-        };
+        let held = holder(&self.native_ids, store);
         self.doubted
-            .retain(|id| crate::trading::cascade::names_held(id, held));
+            .retain(|id| crate::trading::cascade::names_held(id, &held));
         self.doubted_bound = 2 * self.doubted.len();
+    }
+    /// Forgets the oldest identities past `RECENT_LIMIT`. A retained execution its
+    /// dropped native ID alone tied to the order no longer names it, so the order
+    /// is doubted instead while anything still holds it.
+    fn trim_identities(&mut self, store: &Store) {
+        while self.identity_queue.len() > RECENT_LIMIT {
+            let Some(id) = self.identity_queue.pop_front() else {
+                break;
+            };
+            if let Some(native) = self.native_ids.remove(&id)
+                && self
+                    .entry_fills
+                    .iter()
+                    .any(|kept| kept.native == native && kept.client != id)
+            {
+                self.doubted.insert(id.clone());
+            }
+            self.progress.remove(&id);
+            self.order_times.remove(&id);
+            self.order_created.remove(&id);
+            self.placement_created.remove(&id);
+            self.pending_placements.remove(&id);
+            self.prior_lifecycle.remove(&id);
+        }
+        self.bound_doubted(store);
     }
     pub(crate) fn order_progress(&self, client: &str) -> Option<&OrderProgress> {
         self.progress.get(client)
@@ -285,7 +313,13 @@ impl Account {
             .copied()
             .filter(|time| *time > 0)
     }
-    pub(crate) fn record_identity(&mut self, client: &str, native: Option<&str>, created_at: f64) {
+    pub(crate) fn record_identity(
+        &mut self,
+        store: &Store,
+        client: &str,
+        native: Option<&str>,
+        created_at: f64,
+    ) {
         let created = nanos("", created_at);
         if native.is_some()
             && self
@@ -325,17 +359,7 @@ impl Account {
         if let Some(native) = native {
             self.native_ids.insert(client.to_owned(), native.to_owned());
         }
-        while self.identity_queue.len() > RECENT_LIMIT {
-            if let Some(id) = self.identity_queue.pop_front() {
-                self.native_ids.remove(&id);
-                self.progress.remove(&id);
-                self.order_times.remove(&id);
-                self.order_created.remove(&id);
-                self.placement_created.remove(&id);
-                self.pending_placements.remove(&id);
-                self.prior_lifecycle.remove(&id);
-            }
-        }
+        self.trim_identities(store);
     }
 }
 /// Logs a skipped row once per `key` until it maps again; polls would otherwise repeat it.
@@ -1029,16 +1053,21 @@ fn report(row: &str, kind: Row) -> Option<Report<'_>> {
         }),
     }
 }
-/// Natives of stored orders, to the stored ID each maps from.
-fn live_natives<'a>(
+/// Whether an entry-cancel cascade may still act on an ID: a stored order's, a
+/// lost copy's, or either side of an identity the native map keeps. Those are
+/// capped (64 lost copies, 1,000 identities); `names_held` adds an entry's legs.
+fn holder<'a>(
     native_ids: &'a HashMap<String, String>,
-    store: &Store,
-) -> HashMap<&'a str, &'a str> {
-    native_ids
-        .iter()
-        .filter(|(id, _)| store.order(id).is_some())
-        .map(|(id, native)| (native.as_str(), id.as_str()))
-        .collect()
+    store: &'a Store,
+) -> impl Fn(&str) -> bool + 'a {
+    let stored: HashSet<&str> = store.orders().iter().map(|o| o.id.as_str()).collect();
+    let natives: HashSet<&str> = native_ids.values().map(String::as_str).collect();
+    move |id| {
+        stored.contains(id)
+            || native_ids.contains_key(id)
+            || natives.contains(id)
+            || store.lost_order(id).is_some()
+    }
 }
 /// The subaccount a private selector names (`<account>` or `<account>-<feed>`).
 fn selector_account(selector: &str) -> Option<&str> {
@@ -1702,7 +1731,7 @@ impl Grvt {
             .any(|o| o.client_order_id.is_some() && !self.account.native_ids.contains_key(&o.id));
         if unmapped { Err(()) } else { Ok(None) }
     }
-    fn remember_identity(&mut self, decoded: &DecodedOrder) {
+    fn remember_identity(&mut self, store: &Store, decoded: &DecodedOrder) {
         let previous = self.account.progress.get(&decoded.order.id);
         let same_lifecycle = previous.is_some_and(|old| {
             old.native_id == decoded.native_id
@@ -1752,17 +1781,7 @@ impl Grvt {
                 .native_ids
                 .insert(decoded.order.id.clone(), native.clone());
         }
-        while self.account.identity_queue.len() > RECENT_LIMIT {
-            if let Some(id) = self.account.identity_queue.pop_front() {
-                self.account.native_ids.remove(&id);
-                self.account.progress.remove(&id);
-                self.account.order_times.remove(&id);
-                self.account.order_created.remove(&id);
-                self.account.placement_created.remove(&id);
-                self.account.pending_placements.remove(&id);
-                self.account.prior_lifecycle.remove(&id);
-            }
-        }
+        self.account.trim_identities(store);
     }
     fn accept_order(&mut self, store: &Store, decoded: &DecodedOrder) -> bool {
         let id = &decoded.order.id;
@@ -2059,7 +2078,7 @@ impl Grvt {
                                 snapshot.push(previous.clone());
                             }
                         } else if decoded.order.status == OrderStatus::Open {
-                            self.remember_identity(&decoded);
+                            self.remember_identity(cx.store, &decoded);
                             snapshot.push(decoded.order);
                         }
                     }
@@ -2478,7 +2497,7 @@ impl Grvt {
                         if !self.accept_order(cx.store, &decoded) {
                             return true;
                         }
-                        self.remember_identity(&decoded);
+                        self.remember_identity(cx.store, &decoded);
                         let updated_ns = decoded.updated_ns;
                         let native = decoded.native_id;
                         let mut order = decoded.order;

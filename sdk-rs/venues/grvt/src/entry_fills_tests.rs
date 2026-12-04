@@ -70,7 +70,8 @@ fn reports_naming_one_live_order_stay_capped_and_doubt_only_it() {
 }
 
 /// An evicted execution's doubt ends when a report names its order again, or
-/// once no stored or lost order or leg holds it. The flood names another order.
+/// once nothing holds it: not its row, nor its native-ID mapping. The flood
+/// names another order.
 #[test]
 fn evicted_doubt_ends_only_by_report_or_order_gone() {
     const OTHER: &str = "7112345678901234613";
@@ -98,6 +99,9 @@ fn evicted_doubt_ends_only_by_report_or_order_gone() {
     flood(&mut account, &store, ENTRY_FILLS_CAP);
     assert!(account.doubted.contains(ENTRY));
     store.remove_orders(&[ENTRY]);
+    account.prune_doubted(&store);
+    assert!(account.doubted.contains(ENTRY));
+    account.native_ids.remove(ENTRY);
     account.prune_doubted(&store);
     assert!(!account.doubted.contains(ENTRY));
     assert!(!account.doubted.contains(NATIVE));
@@ -138,4 +142,24 @@ fn a_repeated_report_keeps_one_record() {
     account.sighted(&store, report(ENTRY.into(), NATIVE.into()));
     assert_eq!(account.entry_fills.len(), 1);
     assert!(account.entry_fills[0].proven);
+}
+
+/// Evicting an identity unties a retained report its native ID alone named, so
+/// the order is doubted; one its client ID still names keeps speaking for it.
+#[test]
+fn evicting_a_native_mapping_doubts_its_native_only_report() {
+    for (client, doubted) in [(String::new(), true), (ENTRY.to_owned(), false)] {
+        let (mut account, store) = live();
+        account.sighted(&store, report(client, NATIVE.into()));
+        account.identity_queue.push_back(ENTRY.into());
+        for n in 0..RECENT_LIMIT {
+            account.identity_queue.push_back(format!("{n}"));
+        }
+        account.trim_identities(&store);
+        assert!(!account.native_ids.contains_key(ENTRY));
+        assert_eq!(account.doubted.contains(ENTRY), doubted);
+        // Its stored row still holds it.
+        account.prune_doubted(&store);
+        assert_eq!(account.doubted.contains(ENTRY), doubted);
+    }
 }

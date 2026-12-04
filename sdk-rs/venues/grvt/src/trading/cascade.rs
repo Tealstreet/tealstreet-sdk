@@ -80,12 +80,6 @@ fn leg_link(id: &str) -> bool {
 pub(crate) fn entry_fill(client: &str) -> bool {
     !rules_out(client)
 }
-/// A recorded entry fill is kept while its order or a leg it names is still
-/// known. A running cascade keeps its own copy (`Watch`).
-pub(crate) fn fill_held(store: &safe_cex_engine::store::Store, client: &str, native: &str) -> bool {
-    let held = |id: &str| store.order(id).is_some() || store.lost_order(id).is_some();
-    names_held(client, held) || (!native.is_empty() && held(native))
-}
 /// `id` names an order `held` holds, or is an entry's link with a held leg.
 pub(crate) fn names_held(id: &str, held: impl Fn(&str) -> bool) -> bool {
     !id.is_empty()
