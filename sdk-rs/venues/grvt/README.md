@@ -162,28 +162,33 @@ possibly still open, and any leg already cancelled is named as possibly
 leaving the position unprotected.
 
 Between commands, reports are retained apart from the 1,000-fill dedup queue,
-one record per client and native ID pair, at most 1,024. An ID stays held
-while a cascade may still act on it: a stored order or its lost copy (at most
-64), either side of an identity the native-ID map keeps (at most 1,000), or
-an entry whose stored or lost leg is held. Past the cap, a report is dropped
-once neither of its IDs is held. If every record is still held, the oldest
-go, and the held IDs each named become doubted: a cascade on that order can't
-rule its fill out, whatever a census or read-back reports, since neither
-proves an execution GRVT already sent did not happen. When the native-ID map
-forgets a possible entry's identity (a linked or unreadable client ID; a plain
-order or leg can't be one), the pair moves to an unmapped list. Its native ID
+one record per client and native ID pair. An ID stays held while a cascade may
+still act on it: a stored order or its lost copy (at most 64), either side of
+an identity the native-ID map keeps (at most 1,000), or an entry whose stored
+or lost leg is held. A report is pruned once neither of its IDs is held, past
+1,024 records and twice their size after the last prune; held records are
+never dropped for being many. An ID's own report and one blank on the other
+side agree, so a third naming the same ID has a different counterpart and
+contradicts them: the oldest naming it goes, so at most two name any ID and
+the records stay proportional to held orders. Any held ID the dropped report
+alone named becomes doubted: a cascade on that order can't rule its fill out,
+whatever a census or read-back reports, since neither proves an execution GRVT
+already sent did not happen. When the native-ID map forgets a possible
+entry's identity (a linked or unreadable client ID; a plain order or leg can't
+be one), the pair moves to an unmapped list, one per client ID. Its native ID
 stays held while the entry's client ID is, so a report naming only that native
 ID, received before or after, keeps naming the entry, and a cancel of the
 entry reads it back by that native ID, as it would with the mapping. So losing a
-representation never turns a received fill into proof of none. The list is
-pruned to held entries once past 1,024 and twice its size after the last
-prune; if more than 1,024 are still held, the oldest go and each becomes
-doubted. Other orders are unaffected, so a busy account still cancels an
-unfilled entry's legs. A doubted ID clears only when a retained
-report names it again, or once nothing holds it. The set is pruned of such IDs
-at each cascade's start and whenever it passes 1,024 and twice its size after
-the last prune, so it stays proportional to the orders the session holds. A
-running cascade keeps its own copy of both.
+representation never turns a received fill into proof of none. The pair goes
+when the mapping returns, as each census that lists the entry restores it, and
+when a new lifecycle reuses the client ID, so its read-back never uses the
+previous native ID. The list is pruned to held entries past 1,024 and twice
+its size after the last prune, so it stays proportional to the orders the
+session holds and never doubts one by count: a busy account still cancels an
+unfilled entry's legs. A doubted ID clears only when a retained report names
+it again, or once nothing holds it. The set is pruned of such IDs at each
+cascade's start and whenever it passes 1,024 and twice its size after the last
+prune. A running cascade keeps its own copy of both.
 
 **After the command.** A fill GRVT reports only after the command ended
 cannot change its result. The last check runs as the final leg cancel's

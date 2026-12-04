@@ -102,8 +102,6 @@ pub(crate) const BLIND: &str = "GRVT’s private stream dropped updates";
 pub(crate) const OFFLINE: &str = "GRVT’s private stream wasn’t live";
 /// Why it can't once an execution report couldn't be read.
 pub(crate) const UNREADABLE: &str = "GRVT sent an execution update that couldn’t be read";
-/// Why it can't once its retained execution was evicted for newer ones.
-pub(crate) const CROWDED: &str = "too many fills arrived before the cancel to rule one out";
 /// Why it can't when a report names the entry but isn't proven to be its fill.
 const AMBIGUOUS: &str = "GRVT reported a fill that couldn’t be matched to it for certain";
 
@@ -117,13 +115,14 @@ pub(crate) struct Evidence {
 }
 
 /// A running cascade's execution evidence: the retained entry executions and
-/// evicted IDs at its start, then every reported one that could be one of its
+/// doubted IDs at its start, then every reported one that could be one of its
 /// entries'. Nothing prunes it; past its cap, or once the stream drops frames,
 /// `doubt` refuses leg cancels.
 pub(crate) struct Watch {
     records: Vec<Evidence>,
-    /// IDs whose retained execution was evicted before it started.
-    evicted: HashSet<String>,
+    /// IDs whose retained execution was dropped for contradicting reports
+    /// before it started.
+    doubted: HashSet<String>,
     cap: usize,
     /// Every ID of its entries.
     ids: HashSet<String>,
@@ -134,7 +133,7 @@ pub(crate) struct Watch {
 impl Watch {
     pub(crate) fn new(
         records: Vec<Evidence>,
-        evicted: HashSet<String>,
+        doubted: HashSet<String>,
         ids: HashSet<String>,
         open: bool,
         doubt: Option<&'static str>,
@@ -142,7 +141,7 @@ impl Watch {
         let cap = records.len() + RECENT_EXECUTIONS;
         Self {
             records,
-            evicted,
+            doubted,
             cap,
             ids,
             open,
@@ -199,12 +198,9 @@ impl Watch {
             }
             doubt = true;
         }
-        if doubt {
-            return Some(Execution::Doubt(AMBIGUOUS));
-        }
-        let evicted = |id: Option<&str>| id.is_some_and(|id| self.evicted.contains(id));
-        (evicted(Some(&entry.id)) || evicted(link) || evicted(native))
-            .then_some(Execution::Doubt(CROWDED))
+        let doubted = |id: Option<&str>| id.is_some_and(|id| self.doubted.contains(id));
+        (doubt || doubted(Some(&entry.id)) || doubted(link) || doubted(native))
+            .then_some(Execution::Doubt(AMBIGUOUS))
     }
 }
 /// Distinct executions a cascade keeps beyond those retained at its start.

@@ -2174,9 +2174,9 @@ fn a_contradicting_report_before_the_cancel_keeps_the_legs() {
     );
 }
 
-/// Codex #3989 round 6, finding 2: retained reports are capped, but a flood
-/// that evicts them mid-command never takes the running cascade's own copy of
-/// the entry's fill. The flood names another live linked order, so only the
+/// Codex #3989 round 6, finding 2: contradicting reports naming one order are
+/// collapsed, but a flood of them mid-command never takes the running cascade's
+/// own copy of the entry's fill. The flood names another live linked order, so only the
 /// entry's fill can keep its legs.
 #[test]
 fn a_running_cascade_keeps_its_fill_past_retention_eviction() {
@@ -2271,7 +2271,7 @@ fn census(e: &mut Engine<Grvt>, rows: &[String]) {
 /// Cancels the entry, whose read-back stale reports it cancelled unfilled
 /// while both legs are open: no leg cancel is sent, and the command names
 /// why the entry's fill can't be ruled out.
-fn assert_crowded_legs_kept(e: &mut Engine<Grvt>, case: &str) {
+fn assert_contradicted_legs_kept(e: &mut Engine<Grvt>, case: &str) {
     let actions = cancel(e, &[ENTRY]);
     let actions = reply(e, &http(&actions, "cancel_order"), 200, ACK);
     let read = http(&actions, "v1/order");
@@ -2284,7 +2284,7 @@ fn assert_crowded_legs_kept(e: &mut Engine<Grvt>, case: &str) {
     let error = failure(&actions);
     assert!(
         error.message.contains(&format!(
-            "GRVT couldn’t confirm entry {ENTRY} was cancelled unfilled (too many fills arrived before the cancel to rule one out), so any stop-loss or take-profit placed with it may still be open"
+            "GRVT couldn’t confirm entry {ENTRY} was cancelled unfilled (GRVT reported a fill that couldn’t be matched to it for certain), so any stop-loss or take-profit placed with it may still be open"
         )),
         "{case}: {}",
         error.message
@@ -2293,13 +2293,12 @@ fn assert_crowded_legs_kept(e: &mut Engine<Grvt>, case: &str) {
 }
 
 /// Codex #3989 round 7, finding 1: signed fills for 1,024 other known linked
-/// entries evict the entry's received fill, then a census lists their fills
-/// beside the entry's stale open, unfilled row. The census proves nothing of
-/// the evicted execution, so a stale zero-fill read-back keeps both legs.
-/// Control: with 1,023 others the fill is retained and keeps the legs too.
+/// entries, then a census listing their fills beside the entry's stale open,
+/// unfilled row. Retained executions are never dropped by count, so the
+/// entry's received fill keeps both legs, as with 1,023 others.
 #[test]
-fn an_evicted_entry_fill_outlives_a_zero_fill_census() {
-    for (count, evicted) in [(1_024, true), (1_023, false)] {
+fn an_entry_fill_outlives_other_entries_fills_and_a_zero_fill_census() {
+    for count in [1_024, 1_023] {
         let (mut e, socket) = authenticated_on(&busy_catalog());
         let others = linked_entries(count);
         let mut rows: Vec<String> = others
@@ -2319,21 +2318,22 @@ fn an_evicted_entry_fill_outlives_a_zero_fill_census() {
         rows.extend(entry_and_legs());
         census(&mut e, &rows);
         assert_eq!(e.store().order(ENTRY).map(|o| o.filled), Some(0.));
-        if evicted {
-            assert_crowded_legs_kept(&mut e, "evicted");
-        } else {
-            let actions = cancel(&mut e, &[ENTRY]);
-            let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
-            assert_legs_kept(&mut e, &http(&actions, "v1/order"), "retained");
-        }
+        let actions = cancel(&mut e, &[ENTRY]);
+        let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+        assert_legs_kept(
+            &mut e,
+            &http(&actions, "v1/order"),
+            &format!("{count} others"),
+        );
     }
 }
 
 /// Codex #3989 round 7, finding 1's second reproduction: reports naming one
-/// other live linked order evict the entry's fill, then a census lists the
-/// entry's stale unfilled row. The leg cancels stay unsent.
+/// other live linked order under 1,100 client IDs contradict each other, then a
+/// census lists the entry's stale unfilled row. Only that order's reports are
+/// collapsed, so the entry's fill keeps both legs.
 #[test]
-fn an_entry_fill_evicted_by_another_orders_reports_outlives_a_census() {
+fn another_orders_contradicting_reports_never_drop_the_entrys_fill() {
     const OTHER: &str = "7112345678901234613";
     const OTHER_NATIVE: &str = "0x01010104037b0e3a0000000137dc0002";
     let (mut e, socket) = authenticated();
@@ -2355,13 +2355,36 @@ fn an_entry_fill_evicted_by_another_orders_reports_outlives_a_census() {
         );
     }
     census(&mut e, &rows);
-    assert_crowded_legs_kept(&mut e, "evicted by another order's reports");
+    let actions = cancel(&mut e, &[ENTRY]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    assert_legs_kept(&mut e, &http(&actions, "v1/order"), "other order's reports");
 }
 
-/// Codex #3989 round 7, finding 2: a healthy account holding more partly
-/// filled linked entries than the 1,024 executions retained. Three successful
-/// censuses each evict and reread one, yet cancelling another, unfilled entry
-/// still cancels both its legs, as with 1,024 (control) and on master.
+/// The entry's own fill, then reports naming its link under two other native
+/// IDs: they contradict it, so the oldest goes, and a census lists the entry's
+/// stale unfilled row. Its fill can't be ruled out, so a stale zero-fill
+/// read-back keeps and names both legs, also past 1,100 such reports.
+#[test]
+fn an_entry_fill_dropped_for_contradicting_reports_keeps_its_legs() {
+    for count in [2, 1_100] {
+        let (mut e, socket) = authenticated();
+        census(&mut e, &entry_and_legs());
+        entry_fill(&mut e, socket, ENTRY);
+        for n in 0..count {
+            frame(
+                &mut e,
+                socket,
+                &linked_fill(ENTRY, &format!("0x0b{n:030}"), "BTC_USDT_Perp", n),
+            );
+        }
+        census(&mut e, &entry_and_legs());
+        assert_contradicted_legs_kept(&mut e, &format!("{count} contradicting reports"));
+    }
+}
+
+/// Codex #3989 round 7, finding 2: a healthy account holding 1,025 partly
+/// filled linked entries. After three successful censuses, cancelling another,
+/// unfilled entry still cancels both its legs, as with 1,024 and on master.
 #[test]
 fn a_busy_healthy_account_still_cancels_an_unfilled_entrys_legs() {
     for count in [1_025, 1_024] {
@@ -2383,12 +2406,80 @@ fn a_busy_healthy_account_still_cancels_an_unfilled_entrys_legs() {
     }
 }
 
+/// Claude #3989 (`zz_probe_busy_no_fills_unmapped_overflow`): a healthy account
+/// with no fills at all, whose censuses list the entry and both legs beside more
+/// other unfilled linked entries than the native-ID map keeps. Each census
+/// rotates every identity through that map, yet cancelling the entry still
+/// cancels both its legs, as with 1,023 others (control) and on master, and
+/// whether the census lists the entry first or last.
+#[test]
+fn a_busy_account_without_fills_still_cancels_an_unfilled_entrys_legs() {
+    for (count, censuses, entry_last) in [
+        (1_024, 3, false),
+        (1_024, 2, false),
+        (1_100, 2, false),
+        (1_023, 3, false),
+        (1_024, 6, true),
+        (1_023, 6, true),
+    ] {
+        let (mut e, _) = authenticated_on(&busy_catalog());
+        let others = linked_entries(count)
+            .into_iter()
+            .map(|(co, oi, instrument)| linked_row(&co, &oi, &instrument, "OPEN", "0"));
+        let rows: Vec<String> = if entry_last {
+            others.chain(entry_and_legs()).collect()
+        } else {
+            entry_and_legs().into_iter().chain(others).collect()
+        };
+        for _ in 0..censuses {
+            census(&mut e, &rows);
+        }
+        let case = format!("{count} others, {censuses} censuses, entry last {entry_last}");
+        let actions = cascade_with(&mut e, |row| row, &case);
+        assert!(
+            matches!(finished(&actions), Some(Ok(_))),
+            "{case}: {actions:?}"
+        );
+    }
+}
+
+/// Claude #3989 (`zz_probe_busy_unfilled_entry_after_mapping_eviction`): 1,100
+/// other linked entries fill under client ID `0`, unattributed fills follow and
+/// a second census lists them all again. The entry never filled, so cancelling
+/// it still cancels both its legs.
+#[test]
+fn a_busy_account_still_cancels_an_unfilled_entrys_legs_after_mapping_eviction() {
+    let (mut e, socket) = authenticated_on(&busy_catalog());
+    let others = linked_entries(1_100);
+    let rows = |traded: &str| -> Vec<String> {
+        entry_and_legs()
+            .into_iter()
+            .chain(
+                others
+                    .iter()
+                    .map(|(co, oi, instrument)| linked_row(co, oi, instrument, "OPEN", traded)),
+            )
+            .collect()
+    };
+    census(&mut e, &rows("0"));
+    for (n, (_, oi, instrument)) in others.iter().enumerate() {
+        frame(&mut e, socket, &linked_fill("0", oi, instrument, n));
+    }
+    unrelated_fills(&mut e, socket, "0");
+    census(&mut e, &rows("0.2"));
+    let case = "1,100 others filled by native ID";
+    let actions = cascade_with(&mut e, |row| row, case);
+    assert!(
+        matches!(finished(&actions), Some(Ok(_))),
+        "{case}: {actions:?}"
+    );
+}
+
 /// Codex #3989 round 8: a census learns the entry, another linked order and
 /// both legs; the entry's fill arrives under client ID `0`; a census then omits
-/// the entry, leaving its lost copy; reports naming the other order overflow
-/// the retained executions. The entry's native-ID mapping still holds it, so
-/// its eviction doubts the entry, as for a stored one, and a stale zero-fill
-/// read-back keeps and names both legs. Without the flood the fill keeps them.
+/// the entry, leaving its lost copy; reports naming the other order under 1,100
+/// client IDs follow. They contradict only each other, so the entry's
+/// native-only fill keeps both legs, as without them.
 #[test]
 fn a_native_only_fill_outlives_its_entrys_move_to_a_lost_copy() {
     const OTHER: &str = "7112345678901234613";
@@ -2403,21 +2494,23 @@ fn a_native_only_fill_outlives_its_entrys_move_to_a_lost_copy() {
         census(&mut e, &[other, leg(&sl_leg()), leg(&tp_leg())]);
         assert!(e.store().order(ENTRY).is_none());
         assert_eq!(e.store().lost_order(ENTRY).map(|o| o.filled), Some(0.));
-        if !flood {
-            let actions = cancel(&mut e, &[ENTRY]);
-            let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
-            assert_legs_kept(&mut e, &http(&actions, "v1/order"), "lost copy");
-            continue;
+        if flood {
+            for n in 0..1_100 {
+                frame(
+                    &mut e,
+                    socket,
+                    &contradicting_fill(&format!("x{n}"), OTHER_NATIVE)
+                        .replace("7878", &format!("6{n}")),
+                );
+            }
         }
-        for n in 0..1_100 {
-            frame(
-                &mut e,
-                socket,
-                &contradicting_fill(&format!("x{n}"), OTHER_NATIVE)
-                    .replace("7878", &format!("6{n}")),
-            );
-        }
-        assert_crowded_legs_kept(&mut e, "lost copy, flood");
+        let actions = cancel(&mut e, &[ENTRY]);
+        let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+        assert_legs_kept(
+            &mut e,
+            &http(&actions, "v1/order"),
+            &format!("lost copy, flood {flood}"),
+        );
     }
 }
 

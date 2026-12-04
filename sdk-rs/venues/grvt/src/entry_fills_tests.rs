@@ -1,6 +1,7 @@
-//! Retained entry executions stay bounded (Codex #3989 round 6, finding 2), an
-//! evicted one leaves doubt scoped to its order (round 7), and a forgotten
-//! native-ID mapping still names a held entry (round 9).
+//! Retained entry executions stay bounded (Codex #3989 round 6, finding 2), one
+//! dropped for contradicting reports leaves doubt scoped to its order (round 7),
+//! and a forgotten native-ID mapping still names a held entry (round 9) without
+//! ever doubting one by count (Claude, after round 9).
 use super::*;
 use crate::trading::cascade::Evidence;
 
@@ -44,10 +45,11 @@ fn report(client: String, native: String) -> Sighting {
 }
 
 /// Codex's probe: distinct reports naming one live order, by its native ID under
-/// unreadable client IDs, or by its link under distinct native IDs. Evicting
-/// them doubts only that order, never the account.
+/// unreadable client IDs, or by its link under distinct native IDs. They
+/// contradict each other, so only the newest two naming it are kept, and no
+/// order loses a report no other kept one replaces.
 #[test]
-fn reports_naming_one_live_order_stay_capped_and_doubt_only_it() {
+fn contradicting_reports_naming_one_live_order_keep_the_newest_two() {
     let variants: [fn(usize) -> Sighting; 2] = [
         |n| report(format!("x{n}"), NATIVE.into()),
         |n| report(ENTRY.into(), format!("0x09{n:030}")),
@@ -56,58 +58,69 @@ fn reports_naming_one_live_order_stay_capped_and_doubt_only_it() {
         let (mut account, store) = live();
         for n in 0..6_000 {
             account.sighted(&store, variant(n));
-            assert!(account.entry_fills.len() <= ENTRY_FILLS_CAP);
+            assert!(account.entry_fills.len() <= REPORTS_PER_ID);
         }
-        assert_eq!(account.entry_fills.len(), ENTRY_FILLS_CAP);
-        // Oldest first: the newest report is kept.
-        let Sighting::Execution(newest) = variant(5_999) else {
-            unreachable!()
-        };
-        assert!(account.entry_fills.contains(&newest));
+        for n in [5_998, 5_999] {
+            let Sighting::Execution(newest) = variant(n) else {
+                unreachable!()
+            };
+            assert!(account.entry_fills.contains(&newest));
+        }
         assert_eq!(account.missed, None);
-        assert!(account.doubted.contains(ENTRY));
-        assert!(account.doubted.iter().all(|id| id == ENTRY || id == NATIVE));
+        assert!(account.doubted.is_empty());
     }
 }
 
-/// An evicted execution's doubt ends when a report names its order again, or
-/// once nothing holds it: not its row, nor its native-ID mapping. The flood
-/// names another order.
+/// The entry's own fill dropped for two reports naming its link under other
+/// native IDs doubts the native ID it alone named, and the client mapped to it.
+/// That doubt ends when a report names the order again, or once nothing holds
+/// it: not its row, nor its native-ID mapping.
 #[test]
-fn evicted_doubt_ends_only_by_report_or_order_gone() {
-    const OTHER: &str = "7112345678901234613";
-    const OTHER_NATIVE: &str = "0x01010104037b0e3a0000000137dc0002";
+fn contradicted_doubt_ends_only_by_report_or_order_gone() {
     let (mut account, mut store) = live();
-    let mut other = store.order(ENTRY).unwrap().clone();
-    other.id = OTHER.into();
-    other.client_order_id = Some(OTHER.into());
-    store.upsert_order(other);
-    account.native_ids.insert(OTHER.into(), OTHER_NATIVE.into());
-    let flood = |account: &mut Account, store: &Store, from: usize| {
-        for n in from..from + ENTRY_FILLS_CAP {
-            account.sighted(store, report(format!("x{n}"), OTHER_NATIVE.into()));
+    let contradict = |account: &mut Account, store: &Store, from: usize| {
+        for n in from..from + REPORTS_PER_ID {
+            account.sighted(store, report(ENTRY.into(), format!("0x09{n:030}")));
         }
     };
 
     account.sighted(&store, report(ENTRY.into(), NATIVE.into()));
-    flood(&mut account, &store, 0);
-    assert!(account.doubted.contains(ENTRY));
+    contradict(&mut account, &store, 0);
     assert!(account.doubted.contains(NATIVE));
-    account.sighted(&store, report(ENTRY.into(), NATIVE.into()));
-    assert!(!account.doubted.contains(ENTRY));
-    assert!(!account.doubted.contains(NATIVE));
-
-    flood(&mut account, &store, ENTRY_FILLS_CAP);
     assert!(account.doubted.contains(ENTRY));
+    account.sighted(&store, report(ENTRY.into(), NATIVE.into()));
+    assert!(account.doubted.is_empty());
+
+    contradict(&mut account, &store, 10);
+    assert!(account.doubted.contains(NATIVE));
     store.remove_orders(&[ENTRY]);
     account.prune_doubted(&store);
-    assert!(account.doubted.contains(ENTRY));
+    assert!(account.doubted.contains(NATIVE));
     account.native_ids.remove(ENTRY);
     account.prune_doubted(&store);
-    assert!(!account.doubted.contains(ENTRY));
-    assert!(!account.doubted.contains(NATIVE));
-    assert!(account.doubted.contains(OTHER));
+    assert!(account.doubted.is_empty());
     assert_eq!(account.missed, None);
+}
+
+/// Codex #3989 round 7, finding 1 without its count cap: fills for more held
+/// orders than the old cap never drop the entry's fill or doubt anything.
+#[test]
+fn many_held_orders_fills_keep_every_report_without_doubt() {
+    let (mut account, mut store) = live();
+    let template = store.order(ENTRY).unwrap().clone();
+    account.sighted(&store, report(ENTRY.into(), NATIVE.into()));
+    for n in 0..3_000 {
+        let id = format!("71{:015}13", 200_000_000_000_000_u64 + n);
+        store.upsert_order(Order {
+            id: id.clone(),
+            client_order_id: Some(id.clone()),
+            ..template.clone()
+        });
+        account.sighted(&store, report(id, format!("0x0a{n:030}")));
+    }
+    assert_eq!(account.entry_fills.len(), 3_001);
+    assert_eq!(account.entry_fills[0].client, ENTRY);
+    assert!(account.doubted.is_empty());
 }
 
 /// Reports no known order holds are pruned, never latching doubt.
@@ -117,7 +130,7 @@ fn unheld_reports_are_pruned_without_doubt() {
     account.sighted(&store, report(ENTRY.into(), NATIVE.into()));
     for n in 0..6_000 {
         account.sighted(&store, report(String::new(), format!("0x09{n:030}")));
-        assert!(account.entry_fills.len() <= ENTRY_FILLS_CAP);
+        assert!(account.entry_fills.len() <= PRUNE_FLOOR);
     }
     assert!(account.entry_fills.contains(&Evidence {
         client: ENTRY.into(),
@@ -178,13 +191,13 @@ fn an_unmapped_entry_keeps_its_native_only_report() {
         }
         for n in 0..6_000 {
             account.sighted(&store, report(String::new(), format!("0x09{n:030}")));
-            assert!(account.entry_fills.len() <= ENTRY_FILLS_CAP);
+            assert!(account.entry_fills.len() <= PRUNE_FLOOR);
         }
         assert!(account.entry_fills.contains(&fill), "before {before}");
         assert!(account.doubted.is_empty(), "before {before}");
 
         store.remove_orders(&[ENTRY]);
-        for n in 6_000..6_000 + ENTRY_FILLS_CAP {
+        for n in 6_000..6_000 + PRUNE_FLOOR {
             account.sighted(&store, report(String::new(), format!("0x09{n:030}")));
         }
         assert!(!account.entry_fills.contains(&fill), "before {before}");
@@ -192,10 +205,10 @@ fn an_unmapped_entry_keeps_its_native_only_report() {
     }
 }
 
-/// Unmapped entries stay bounded: unheld ones are pruned without doubt, and
-/// past 1,024 held ones the oldest go, each doubted instead.
+/// Unmapped entries are pruned only once nothing holds them, never by count
+/// and never into doubt (Claude, after round 9: 1,025 held, unfilled entries).
 #[test]
-fn unmapped_entries_stay_bounded() {
+fn unmapped_entries_are_pruned_only_once_unheld() {
     for held in [false, true] {
         let (mut account, mut store) = live();
         let template = store.order(ENTRY).unwrap().clone();
@@ -211,12 +224,32 @@ fn unmapped_entries_stay_bounded() {
             account.native_ids.insert(id.clone(), format!("0x{n:032x}"));
             account.identity_queue.push_back(id.clone());
             account.trim_identities(&store);
-            assert!(account.unmapped.len() <= 2 * ENTRY_FILLS_CAP);
+            if !held {
+                assert!(account.unmapped.len() <= 2 * PRUNE_FLOOR);
+            }
         }
-        // The newest stay unmapped either way.
         assert!(account.unmapped_native(&ids[2_999]).is_some());
-        assert_eq!(account.doubted.contains(&ids[0]), held);
-        assert!(account.doubted.len() <= 2 * ENTRY_FILLS_CAP);
-        assert!(account.doubted.iter().all(|id| ids.contains(id)));
+        assert_eq!(account.unmapped_native(&ids[0]).is_some(), held);
+        assert_eq!(account.unmapped.len() == 3_000, held);
+        assert!(account.doubted.is_empty());
     }
+}
+
+/// A forgotten mapping goes once the mapping returns, so a census rotating every
+/// identity never accumulates it, and once a new lifecycle reuses the client ID,
+/// so its read-back never uses the previous lifecycle's native ID.
+#[test]
+fn a_returning_mapping_or_new_lifecycle_clears_the_forgotten_one() {
+    let (mut account, store) = live();
+    for _ in 0..3 {
+        evict_mapping(&mut account, &store);
+        assert_eq!(account.unmapped_native(ENTRY), Some(NATIVE));
+        account.record_identity(&store, ENTRY, Some(NATIVE), 0.);
+        assert_eq!(account.unmapped_native(ENTRY), None);
+        assert!(account.unmapped.is_empty());
+    }
+    evict_mapping(&mut account, &store);
+    account.record_identity(&store, ENTRY, None, 1.);
+    assert_eq!(account.unmapped_native(ENTRY), None);
+    assert!(!account.native_ids.contains_key(ENTRY));
 }

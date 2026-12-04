@@ -28,8 +28,12 @@ const ORDERS: &str = "/lite/v1/open_orders";
 const LEVERAGE: &str = "/lite/v1/get_all_initial_leverage";
 const BUILDERS: &str = "/full/v1/get_authorized_builders";
 const RECENT_LIMIT: usize = 1000;
-/// Retained entry executions, one per identity pair.
-const ENTRY_FILLS_CAP: usize = 1_024;
+/// Retained cascade evidence is pruned of what no order holds past this, and
+/// past twice its size after the last prune; it is never dropped by count.
+const PRUNE_FLOOR: usize = 1_024;
+/// An ID's own report and one blank on the other side agree; a third report
+/// naming it has a different counterpart, so the reports contradict each other.
+const REPORTS_PER_ID: usize = 2;
 pub(crate) const BUILDER_MAINNET: &str = "0xee8f3559f298fffa79b8253437969d15b5dccff3";
 pub(crate) const BUILDER_TESTNET: &str = "0xb0108ae4c07218ce320e5e22dd911a01c2042162";
 
@@ -101,21 +105,21 @@ pub(crate) struct Account {
     /// Executions an entry-cancel cascade may act on, read before any gate
     /// (TEAL-183), oldest first and one per identity pair. Kept while the session
     /// can still name their order or its legs, so neither a gate nor fill-dedup
-    /// eviction erases an entry's execution; past `ENTRY_FILLS_CAP` the oldest
-    /// goes, and the IDs it named join `doubted`.
+    /// eviction erases an entry's execution. Past `REPORTS_PER_ID` naming one ID
+    /// the oldest of those goes, and IDs no kept report names join `doubted`.
     entry_fills: Vec<crate::trading::cascade::Evidence>,
-    /// IDs of known orders whose retained execution, or unmapped native ID, was
-    /// evicted: a cascade on one can't rule its fill out, whatever a census says.
+    entry_fills_bound: usize,
+    /// IDs of known orders whose retained execution was dropped for contradicting
+    /// reports: a cascade on one can't rule its fill out, whatever a census says.
     /// Each stays until a retained report names it again or nothing holds it
-    /// (`holder`), pruned once past 1,024 and twice its size after the last prune.
+    /// (`holder`).
     doubted: HashSet<String>,
     doubted_bound: usize,
-    /// Client and native ID of each possible entry whose native-ID mapping was
-    /// forgotten, oldest first: `holder` keeps that native ID held while the
-    /// entry or its legs are, so a later report naming only it still counts.
-    /// Pruned to held ones past 1,024 and twice its size after the last prune;
-    /// past 1,024 held, the oldest go and their clients become doubted.
-    unmapped: Vec<(String, String)>,
+    /// The native ID of each possible entry whose native-ID mapping was
+    /// forgotten, by client ID: `holder` keeps it held while the entry or its
+    /// legs are, so a later report naming only it still counts. A returning
+    /// mapping or a new lifecycle removes it.
+    unmapped: HashMap<String, String>,
     unmapped_bound: usize,
     /// The running cascade's own evidence, which no prune or gate touches.
     pub(crate) watch: Option<crate::trading::cascade::Watch>,
@@ -207,7 +211,7 @@ impl Account {
                     || self.native_ids.iter().any(|(id, known)| {
                         known == native && crate::trading::cascade::entry_fill(id)
                     })
-                    || self.unmapped.iter().any(|(_, known)| known == native);
+                    || self.unmapped.values().any(|known| known == native);
                 if names_entry {
                     self.record_entry_fill(store, evidence);
                 }
@@ -241,42 +245,53 @@ impl Account {
             kept.proven |= evidence.proven;
             return;
         }
+        let ids = [evidence.client.clone(), evidence.native.clone()];
         self.entry_fills.push(evidence);
-        if self.entry_fills.len() <= ENTRY_FILLS_CAP {
-            return;
-        }
-        let held = holder(&self.native_ids, &self.unmapped, store);
-        self.entry_fills
-            .retain(|crate::trading::cascade::Evidence { client, native, .. }| {
-                crate::trading::cascade::names_held(client, &held)
-                    || (!native.is_empty() && held(native))
-            });
-        let excess = self.entry_fills.len().saturating_sub(ENTRY_FILLS_CAP);
-        if excess == 0 {
-            return;
-        }
-        // Each still names a known order, so dropping one loses an execution a
-        // later cascade on that order may need; doubt scoped to its IDs stands in.
-        for evicted in self.entry_fills.drain(..excess) {
-            if crate::trading::cascade::names_held(&evicted.client, &held) {
-                self.doubted.insert(evicted.client);
-            }
-            if !evicted.native.is_empty() && held(&evicted.native) {
-                self.doubted.extend(
-                    self.native_ids
-                        .iter()
-                        .chain(self.unmapped.iter().map(|(id, native)| (id, native)))
-                        .filter(|(_, native)| **native == evicted.native)
-                        .map(|(id, _)| id.clone()),
-                );
-                self.doubted.insert(evicted.native);
+        for id in ids.iter().filter(|id| !id.is_empty()) {
+            let names =
+                |kept: &crate::trading::cascade::Evidence| kept.client == *id || kept.native == *id;
+            if self.entry_fills.iter().filter(|kept| names(kept)).count() > REPORTS_PER_ID {
+                let oldest = self.entry_fills.iter().position(names).expect("counted");
+                let dropped = self.entry_fills.remove(oldest);
+                self.doubt_dropped(store, dropped);
             }
         }
-        drop(held);
+        if self.entry_fills.len() > self.entry_fills_bound.max(PRUNE_FLOOR) {
+            let held = holder(&self.native_ids, &self.unmapped, store);
+            self.entry_fills.retain(
+                |crate::trading::cascade::Evidence { client, native, .. }| {
+                    crate::trading::cascade::names_held(client, &held)
+                        || (!native.is_empty() && held(native))
+                },
+            );
+            drop(held);
+            self.entry_fills_bound = 2 * self.entry_fills.len();
+        }
         self.bound_doubted(store);
     }
+    /// A report dropped for contradicting ones may have been the only one naming
+    /// an order a cascade can still act on; doubt scoped to its IDs stands in.
+    fn doubt_dropped(&mut self, store: &Store, dropped: crate::trading::cascade::Evidence) {
+        let kept = &self.entry_fills;
+        let unnamed = |id: &str| !kept.iter().any(|k| k.client == id || k.native == id);
+        let held = holder(&self.native_ids, &self.unmapped, store);
+        if unnamed(&dropped.client) && crate::trading::cascade::names_held(&dropped.client, &held) {
+            self.doubted.insert(dropped.client);
+        }
+        let native = dropped.native;
+        if !native.is_empty() && unnamed(&native) && held(&native) {
+            self.doubted.extend(
+                self.native_ids
+                    .iter()
+                    .chain(&self.unmapped)
+                    .filter(|(_, known)| **known == native)
+                    .map(|(id, _)| id.clone()),
+            );
+            self.doubted.insert(native);
+        }
+    }
     fn bound_doubted(&mut self, store: &Store) {
-        if self.doubted.len() > self.doubted_bound.max(ENTRY_FILLS_CAP) {
+        if self.doubted.len() > self.doubted_bound.max(PRUNE_FLOOR) {
             self.prune_doubted(store);
         }
     }
@@ -287,6 +302,15 @@ impl Account {
         self.doubted
             .retain(|id| crate::trading::cascade::names_held(id, &held));
         self.doubted_bound = 2 * self.doubted.len();
+    }
+    /// Sets or clears a client's native-ID mapping. Either way a forgotten one no
+    /// longer speaks for it: the mapping returned, or a new lifecycle began.
+    fn map_native(&mut self, client: &str, native: Option<&str>) {
+        self.unmapped.remove(client);
+        match native {
+            Some(native) => self.native_ids.insert(client.to_owned(), native.to_owned()),
+            None => self.native_ids.remove(client),
+        };
     }
     /// Forgets the oldest identities past `RECENT_LIMIT`. A possible entry's
     /// mapping moves to `unmapped`, so a report naming only its native ID, before
@@ -299,12 +323,8 @@ impl Account {
             if let Some(native) = self.native_ids.remove(&id)
                 && native != id
                 && crate::trading::cascade::entry_fill(&id)
-                && !self
-                    .unmapped
-                    .iter()
-                    .any(|(client, known)| *client == id && *known == native)
             {
-                self.unmapped.push((id.clone(), native));
+                self.unmapped.insert(id.clone(), native);
             }
             self.progress.remove(&id);
             self.order_times.remove(&id);
@@ -314,31 +334,23 @@ impl Account {
             self.prior_lifecycle.remove(&id);
         }
         self.bound_unmapped(store);
-        self.bound_doubted(store);
     }
+    /// Prunes forgotten mappings nothing holds. Each held one names a stored or
+    /// lost order or a held leg, so the rest stay proportional to those.
     fn bound_unmapped(&mut self, store: &Store) {
-        if self.unmapped.len() <= self.unmapped_bound.max(ENTRY_FILLS_CAP) {
+        if self.unmapped.len() <= self.unmapped_bound.max(PRUNE_FLOOR) {
             return;
         }
-        let held = holder(&self.native_ids, &[], store);
+        let none = HashMap::new();
+        let held = holder(&self.native_ids, &none, store);
         self.unmapped
-            .retain(|(client, _)| crate::trading::cascade::names_held(client, &held));
+            .retain(|client, _| crate::trading::cascade::names_held(client, &held));
         drop(held);
-        let excess = self.unmapped.len().saturating_sub(ENTRY_FILLS_CAP);
-        // Its native ID no longer names it, so a report naming only that may be
-        // pruned unseen; doubt scoped to the entry stands in.
-        for (client, _) in self.unmapped.drain(..excess) {
-            self.doubted.insert(client);
-        }
         self.unmapped_bound = 2 * self.unmapped.len();
     }
     /// The native ID last known for a possible entry whose mapping was forgotten.
     pub(crate) fn unmapped_native(&self, client: &str) -> Option<&str> {
-        self.unmapped
-            .iter()
-            .rev()
-            .find(|(id, _)| id == client)
-            .map(|(_, native)| native.as_str())
+        self.unmapped.get(client).map(String::as_str)
     }
     pub(crate) fn order_progress(&self, client: &str) -> Option<&OrderProgress> {
         self.progress.get(client)
@@ -379,7 +391,7 @@ impl Account {
             self.terminal.remove(client);
             self.terminal_queue.retain(|id| id != client);
             self.acked_cancels.remove(client);
-            self.native_ids.remove(client);
+            self.map_native(client, None);
             self.progress.remove(client);
             self.order_times.remove(client);
             self.order_created.remove(client);
@@ -393,7 +405,7 @@ impl Account {
         self.order_created.entry(client.to_owned()).or_insert(0);
         self.order_times.entry(client.to_owned()).or_insert(0);
         if let Some(native) = native {
-            self.native_ids.insert(client.to_owned(), native.to_owned());
+            self.map_native(client, Some(native));
         }
         self.trim_identities(store);
     }
@@ -1091,11 +1103,12 @@ fn report(row: &str, kind: Row) -> Option<Report<'_>> {
 }
 /// Whether an entry-cancel cascade may still act on an ID: a stored order's, a
 /// lost copy's, either side of an identity the native map keeps, or an unmapped
-/// entry's native ID while its client ID is held. Those are capped (64 lost
-/// copies, 1,000 identities, `unmapped`); `names_held` adds an entry's legs.
+/// entry's native ID while its client ID is held. The store tracks open orders,
+/// and lost copies (64) and identities (1,000) are capped; `names_held` adds an
+/// entry's legs.
 fn holder<'a>(
     native_ids: &'a HashMap<String, String>,
-    unmapped: &'a [(String, String)],
+    unmapped: &'a HashMap<String, String>,
     store: &'a Store,
 ) -> impl Fn(&str) -> bool + 'a {
     let stored: HashSet<&str> = store.orders().iter().map(|o| o.id.as_str()).collect();
@@ -1833,9 +1846,7 @@ impl Grvt {
                 .insert(decoded.order.id.clone(), decoded.created_ns);
         }
         if let Some(native) = &decoded.native_id {
-            self.account
-                .native_ids
-                .insert(decoded.order.id.clone(), native.clone());
+            self.account.map_native(&decoded.order.id, Some(native));
         }
         self.account.trim_identities(store);
     }
@@ -1883,7 +1894,7 @@ impl Grvt {
             self.account.terminal_queue.retain(|old| old != id);
             self.account.acked_cancels.remove(id);
             self.account.order_times.remove(id);
-            self.account.native_ids.remove(id);
+            self.account.map_native(id, None);
             self.account.identity_queue.retain(|old| old != id);
         } else {
             if self
