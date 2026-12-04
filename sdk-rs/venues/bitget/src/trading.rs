@@ -272,6 +272,9 @@ struct Job {
     /// The symbol of a plain order this job cancels before placing its replacement.
     replaces_order: Option<String>,
     guard: Option<crate::protective::Guard>,
+    /// Native ids this job already proved cancelled, or a symbol cancel's unnamed kept
+    /// copies: a later per-order "does not exist" for one says it is done (TEAL-292).
+    settled_if_absent: HashSet<String>,
 }
 
 pub struct Request {
@@ -573,13 +576,40 @@ struct Failure {
     error_msg: String,
     /// Which order of the batch this row refuses; anything unreadable names none.
     #[serde(default)]
-    client_oid: Option<FailureClient>,
+    client_oid: Option<FailureId>,
+    #[serde(default)]
+    order_id: Option<FailureId>,
     #[serde(default)]
     error_code: Number,
 }
+impl Failure {
+    fn absent(&self) -> bool {
+        absent(self.error_code.0, &self.error_msg)
+    }
+
+    /// The order this row names by native or client id; an unnamed row names none.
+    fn order<'o>(&self, orders: &'o [Order]) -> Option<&'o Order> {
+        fn named(id: &Option<FailureId>) -> Option<&str> {
+            match id {
+                Some(FailureId::Text(id)) if !id.is_empty() => Some(id),
+                _ => None,
+            }
+        }
+        let (native, client) = (named(&self.order_id), named(&self.client_oid));
+        orders.iter().find(|o| {
+            native.is_some_and(|id| id == native_id(o) || id == o.id)
+                || client.is_some_and(|id| o.client_order_id.as_deref() == Some(id))
+        })
+    }
+}
+/// Bitget's "does not exist" for an order: it already ended, by any means.
+fn absent(code: Option<f64>, msg: &str) -> bool {
+    code.is_some_and(|code| [24056.0, 25204.0, 40768.0].contains(&code))
+        || matches!(msg, "notExistend" | "not existed" | "Order does not exist")
+}
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum FailureClient {
+enum FailureId {
     Text(String),
     Other(serde::de::IgnoredAny),
 }
@@ -824,6 +854,7 @@ impl BitgetFutures {
             replaces_stop: None,
             replaces_order: None,
             guard: None,
+            settled_if_absent: HashSet::new(),
         };
         self.drive(cx, job, At::Entry);
     }
@@ -1509,14 +1540,34 @@ impl BitgetFutures {
         id: &str,
     ) -> Option<&'s Order> {
         store.lost_order(id).filter(|order| {
-            if !(is_algo(order.kind) && (order.parent_id.is_none() || self.account.uta)) {
+            if self.account.uta && is_preset_child(order) {
+                // Presets share a regular entry's native identity, never a strategy's.
+                return order.parent_id.as_deref().is_some_and(|id| {
+                    store
+                        .order(id)
+                        .or_else(|| store.lost_order(id))
+                        .is_some_and(|parent| {
+                            parent.kind == OrderType::Limit
+                                && parent.parent_id.is_none()
+                                && parent.symbol == order.symbol
+                                && !self.account.plans.contains_key(id)
+                                && !self.account.plans.contains_key(&order.id)
+                        })
+                });
+            }
+            if !is_algo(order.kind) || is_preset_child(order) {
                 return true;
             }
-            // UTA routes by the entry itself; Classic needs a plan type it can name.
-            self.account
-                .plans
-                .get(&order.id)
-                .is_some_and(|plan| self.account.uta || plan_type(plan).is_some())
+            let plan = self.account.plans.get(&order.id).map(String::as_str);
+            match (self.account.uta, order.parent_id.is_some()) {
+                // A strategy's TP/SL leg reaches the strategy endpoint only under `uta_tpsl`.
+                (true, true) => plan == Some("uta_tpsl"),
+                (true, false) => plan.is_some(),
+                // A `normal_plan` trigger's leg would go to the regular batch, where
+                // "does not exist" proves nothing; no cancel-plan type names it.
+                (false, true) => false,
+                (false, false) => plan.is_some_and(|plan| plan_type(plan).is_some()),
+            }
         })
     }
 
@@ -1758,19 +1809,42 @@ impl BitgetFutures {
                 job.calls.extend(clears);
             }
             Command::CancelSymbolOrders { symbol, .. } => {
-                let orders: Vec<_> = cx
+                let mut orders: Vec<_> = cx
                     .store
                     .orders()
                     .iter()
                     .filter(|o| o.symbol == *symbol)
                     .cloned()
                     .collect();
+                let listed: HashSet<_> = orders.iter().map(native_id).collect();
+                // A kept copy may have ended while the stream was down; the user did not
+                // name it, so Bitget's "does not exist" ends it as done (TEAL-292).
+                for kept in cx.store.lost_orders().filter(|o| o.symbol == *symbol) {
+                    if let Some(kept) = self.routable_lost_order(cx.store, &kept.id) {
+                        if !listed.contains(&native_id(kept)) {
+                            job.settled_if_absent.insert(native_id(kept));
+                        }
+                        orders.push(kept.clone());
+                    }
+                }
+                // An acknowledged placement already reached by its row, under any id.
+                let reached: HashSet<_> = orders
+                    .iter()
+                    .flat_map(|o| {
+                        [
+                            Some(&o.id),
+                            o.parent_id.as_ref(),
+                            o.client_order_id.as_ref(),
+                        ]
+                    })
+                    .flatten()
+                    .collect();
                 job.calls = self.cancel_calls(cx, &orders, true)?.into();
-                for (_, call) in self
+                for (_, (_, call)) in self
                     .trading
                     .acknowledged
-                    .values()
-                    .filter(|(s, _)| s == symbol)
+                    .iter()
+                    .filter(|(id, (s, _))| s == symbol && !reached.contains(id))
                 {
                     if call.path.is_empty() {
                         return Err(
@@ -3498,16 +3572,26 @@ impl BitgetFutures {
                 .as_ref()
                 .is_ok_and(|reply| reply.code.0 == Some(25204.0))
             && request.call.is_cancel();
+        // A sweep's unnamed kept copies, on their proven route: any "does not exist" ends them.
+        let unnamed_kept = match &request.call.effect {
+            Effect::Cancel { orders, .. } => {
+                !orders.is_empty()
+                    && orders
+                        .iter()
+                        .all(|o| job.settled_if_absent.contains(&native_id(o)))
+            }
+            _ => false,
+        };
         let gone = !is_replacing
             && matches!(request.call.effect, Effect::Cancel { .. })
-            && parsed
-                .as_ref()
-                .is_ok_and(|reply| reply.code.0 == Some(25204.0));
+            && parsed.as_ref().is_ok_and(|reply| {
+                reply.code.0 == Some(25204.0) || unnamed_kept && absent(reply.code.0, &reply.msg)
+            });
         if gone {
             error = None;
             if let Effect::Cancel { orders, .. } = &request.call.effect {
                 for order in orders {
-                    self.trading.acknowledged.remove(&native_id(order));
+                    self.retire_acknowledged(order);
                 }
             }
         }
@@ -3584,9 +3668,28 @@ impl BitgetFutures {
                     }
                 }
             }
+            let failure_list = data.map_or(&[][..], |d| d.failure_list.as_slice());
+            let ended = |failure: &Failure| {
+                failure.absent()
+                    && failure
+                        .order(orders)
+                        .is_some_and(|o| job.settled_if_absent.contains(&native_id(o)))
+            };
+            accepted.extend(
+                failure_list
+                    .iter()
+                    .filter(|f| ended(f))
+                    .filter_map(|f| f.order(orders))
+                    .map(native_id),
+            );
+            let failures: Vec<_> = failure_messages(failure_list.iter().filter(|f| !ended(f)))
+                .into_iter()
+                .chain(data.map_or_else(Vec::new, |d| listed_failures(&d.list)))
+                .collect();
             for order in orders {
                 if accepted.contains(&native_id(order)) {
-                    self.trading.acknowledged.remove(&native_id(order));
+                    self.retire_acknowledged(order);
+                    job.settled_if_absent.insert(native_id(order));
                     self.mark_canceled(cx, &order.id);
                     if !write_noted {
                         self.note_write(cx);
@@ -3594,14 +3697,7 @@ impl BitgetFutures {
                     }
                 }
             }
-            if let Some(failures) = data
-                .map(|d| {
-                    let mut failures = failure_messages(&d.failure_list);
-                    failures.extend(listed_failures(&d.list));
-                    failures
-                })
-                .filter(|f| !f.is_empty())
-            {
+            if !failures.is_empty() {
                 error = Some(format!(
                     "Bitget cancel failure: {}",
                     failure_text(&failures)
@@ -3620,7 +3716,7 @@ impl BitgetFutures {
             } else if request.call.path == paths::UTA_CANCEL_STRATEGY && data.is_none() {
                 // One strategy's cancel: a success code is its acknowledgement, data null.
                 for order in orders {
-                    self.trading.acknowledged.remove(&native_id(order));
+                    self.retire_acknowledged(order);
                 }
             } else if (request.call.path == paths::BATCH_CANCEL
                 || request.call.path == paths::CANCEL_PLAN
@@ -3745,7 +3841,7 @@ impl BitgetFutures {
                     let rows = data.map_or(&[][..], |d| d.failure_list.as_slice());
                     for (row, (_, message)) in rows.iter().zip(&mut failures) {
                         let client = match &row.client_oid {
-                            Some(FailureClient::Text(client)) => Some(client.as_str()),
+                            Some(FailureId::Text(client)) => Some(client.as_str()),
                             _ => None,
                         };
                         if let Some(clear) =
@@ -4076,6 +4172,7 @@ impl BitgetFutures {
             }
             Effect::Cancel { orders, .. } if !confirming => {
                 for order in orders {
+                    job.settled_if_absent.insert(native_id(order));
                     self.mark_canceled(cx, &order.id);
                 }
             }
@@ -4265,6 +4362,14 @@ impl BitgetFutures {
             matches!(&fact, WriteFact::Failed { fact, .. } if fact.verdict().is_refusal());
         let grant = cx.http_write_fact(context, fact, None).ok().flatten();
         (refusal, grant, unknown)
+    }
+
+    /// A settled order's placement custody ends under its native and client ids alike.
+    fn retire_acknowledged(&mut self, order: &Order) {
+        self.trading.acknowledged.remove(&native_id(order));
+        if let Some(client) = &order.client_order_id {
+            self.trading.acknowledged.remove(client);
+        }
     }
 
     /// Native placement custody: each acknowledged ID keeps its own cancel call
@@ -5094,9 +5199,11 @@ fn failure_text(failures: &[(Option<i64>, String)]) -> String {
 }
 
 /// Each failed row's message and integer code, when Bitget sends one.
-fn failure_messages(failures: &[Failure]) -> Vec<(Option<i64>, String)> {
+fn failure_messages<'f>(
+    failures: impl IntoIterator<Item = &'f Failure>,
+) -> Vec<(Option<i64>, String)> {
     failures
-        .iter()
+        .into_iter()
         .map(|e| {
             let code = e.error_code.0.filter(|code| code.fract() == 0.0);
             (code.map(|code| code as i64), e.error_msg.clone())

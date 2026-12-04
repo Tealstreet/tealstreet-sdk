@@ -1058,6 +1058,9 @@ fn isolated_hedge_leverage_ack_only_updates_the_requested_long_side() {
 #[test]
 fn symbol_cancel_covers_acknowledged_placement_before_private_echo() {
     let mut h = Harness::classic();
+    // Isolate the acknowledged placement from the harness's initial open order.
+    h.engine.store_mut().set_orders(vec![]);
+    h.engine.store_mut().forget_lost_orders(&["1"]);
     place(&mut h, vec![limit()]);
     let placed = h.take("/batch-place-order");
     batch_success(&mut h, placed.id, &["ack-only"]);
@@ -1116,6 +1119,9 @@ fn retained_conditional_cancels_require_their_own_semantic_ack() {
             r#"{"code":"00000","data":{"orderId":"unrelated"}}"#,
         ] {
             let mut h = if uta_mode { uta() } else { Harness::classic() };
+            // Isolate the acknowledged placement from the harness's initial open order.
+            h.engine.store_mut().set_orders(vec![]);
+            h.engine.store_mut().forget_lost_orders(&["1"]);
             place(
                 &mut h,
                 vec![
@@ -1724,6 +1730,9 @@ fn an_unproven_batch_row_beside_an_accepted_one_is_partial_unknown() {
 #[test]
 fn a_symbol_cancel_finding_an_order_gone_succeeds() {
     let mut h = Harness::classic();
+    // Isolate the acknowledged placement from the harness's initial open order.
+    h.engine.store_mut().set_orders(vec![]);
+    h.engine.store_mut().forget_lost_orders(&["1"]);
     place(&mut h, vec![limit()]);
     let placed = h.take("/batch-place-order");
     batch_success(&mut h, placed.id, &["ack-only"]);
@@ -2103,6 +2112,9 @@ fn retained_whole_position_cancels_keep_their_plan_and_client_identity_before_pr
         ("stop_market", "pos_loss"),
     ] {
         let mut h = Harness::classic();
+        // Isolate the acknowledged placement from the harness's initial open order.
+        h.engine.store_mut().set_orders(vec![]);
+        h.engine.store_mut().forget_lost_orders(&["1"]);
         place(
             &mut h,
             vec![json!({"symbol":"BTCUSDT","type":kind,"side":"sell","amount":0,"price":120})],
