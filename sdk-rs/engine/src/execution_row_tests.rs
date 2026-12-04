@@ -47,7 +47,15 @@ mod row_execution {
         late: bool,
         /// Try `done_plan` before `done_row_plan`.
         plain_done: bool,
+        /// The founder's declared rows; one when unset.
+        founder_rows: Option<usize>,
+        /// Detach the first adopted observer once the write is accepted.
+        detach_first: bool,
         parked: Vec<Preflight>,
+        founder: Option<(Preflight, Context)>,
+        roots: Vec<Context>,
+        /// Owner retirements naming the founder's own Preflight.
+        founder_retirements: usize,
         adopted: Vec<Result<(), Error>>,
         refusals: Vec<Error>,
         plan: Option<Plan>,
@@ -92,26 +100,33 @@ mod row_execution {
                     write_credential: Some(credential("fixture")),
                 })
                 .unwrap();
-            let (plan, slot, _, _) = cx
-                .begin_serial_row_execution(
-                    &preflight,
-                    call(),
-                    SerialPolicy {
-                        credential: Some(credential("fixture")),
-                        pacing: None,
-                        refusals_complete: false,
-                    },
-                    "7",
-                    1,
-                )
-                .unwrap();
-            let mut next = 1;
+            let rows = self.founder_rows.unwrap_or(1);
+            let begun = cx.begin_serial_row_execution(
+                &preflight,
+                call(),
+                SerialPolicy {
+                    credential: Some(credential("fixture")),
+                    pacing: None,
+                    refusals_complete: false,
+                },
+                "7",
+                rows,
+            );
+            let (plan, slot, _, founder) = match begun {
+                Ok(begun) => begun,
+                Err(error) => {
+                    self.refusals.push(error);
+                    return;
+                }
+            };
+            self.founder = Some((preflight, founder));
+            let mut next = rows;
             for follower in self.parked.clone() {
                 let start = next + usize::from(self.gap);
                 let ids = cx.io.core.next_id;
                 let adopted = cx
                     .adopt_planned_observer(&plan, &follower, "follower", start..start + 1)
-                    .map(drop);
+                    .map(|root| self.roots.push(root));
                 if adopted.is_err() {
                     assert_eq!(cx.io.core.next_id, ids, "a refusal spends no identity");
                 }
@@ -194,6 +209,10 @@ mod row_execution {
                 },
             )
             .unwrap();
+            if self.detach_first {
+                cx.detach_execution_observer(&self.roots[0], "observer left")
+                    .unwrap();
+            }
             cx.finish_plan_call(&plan, &slot, &context).unwrap();
             if self.plain_done {
                 self.refusals
@@ -210,6 +229,19 @@ mod row_execution {
             _: &Context,
         ) -> Result<crate::request_context::ReconciliationData, Error> {
             crate::request_context::ReconciliationData::new("row-execution".into())
+        }
+        fn on_http_owner_retired_preflight(
+            &mut self,
+            owner: &crate::request_context::HttpOwnerRetirement,
+        ) -> Option<Preflight> {
+            if self
+                .founder
+                .as_ref()
+                .is_some_and(|(preflight, _)| owner.matches_preflight(preflight))
+            {
+                self.founder_retirements += 1;
+            }
+            None
         }
         fn on_open(&mut self, _: &mut Cx<'_, Context>, _: SocketId) {}
         fn on_close(&mut self, _: &mut Cx<'_, Context>, _: SocketId, _: u16) {}
@@ -409,5 +441,77 @@ mod row_execution {
             &[FIRST, SECOND],
         );
         assert_eq!(e.venue.refusals, [Error::State]);
+    }
+
+    #[test]
+    fn a_founder_range_beyond_the_row_bound_is_refused_before_admission() {
+        let mut e = crate::test_support::seeded_engine(Rows {
+            founder_rows: Some(crate::execution_group::MAX_ROWS + 1),
+            ..Default::default()
+        });
+        e.start(0.);
+        command(&mut e, FOUNDER);
+        assert_eq!(e.venue.refusals, [Error::Invalid]);
+        assert!(e.venue.plan.is_none());
+        assert!(!e.io.core.request_contexts.has_planned_executions());
+        let (e, _) = rig(
+            Rows {
+                founder_rows: Some(crate::execution_group::MAX_ROWS),
+                ..Default::default()
+            },
+            &[],
+        );
+        assert!(e.venue.refusals.is_empty(), "the bound itself is valid");
+    }
+
+    #[test]
+    fn an_early_detached_observer_never_receives_a_sibling_order_id() {
+        let (mut e, token) = rig(
+            Rows {
+                detach_first: true,
+                ..Default::default()
+            },
+            &[FIRST, SECOND],
+        );
+        let actions = respond(&mut e, token);
+        let first = terminals(&actions, FIRST);
+        let error = first[0].as_ref().unwrap_err();
+        assert_eq!(error.message, "observer left");
+        assert_eq!(error.outcome, Some(crate::Outcome::Unknown));
+        // The shared write's IDs are not attributed to rows before the seal.
+        assert!(
+            error
+                .partial
+                .as_ref()
+                .is_none_or(|partial| partial.order_ids.iter().all(|id| id == "native-2")),
+            "{:?}",
+            error.partial
+        );
+        assert_eq!(terminals(&actions, FOUNDER), [Ok("[\"native-1\"]".into())]);
+        assert_eq!(terminals(&actions, SECOND), [Ok("[\"native-3\"]".into())]);
+    }
+
+    #[test]
+    fn a_detached_founder_retires_no_preflight_and_its_followers_take_the_shared_ack() {
+        let (mut e, token) = rig(Rows::default(), &[FIRST, SECOND]);
+        let (_, founder) = e.venue.founder.clone().unwrap();
+        Cx {
+            now: 5.,
+            store: &mut e.store,
+            io: &mut e.io,
+        }
+        .detach_execution_observer(&founder, "founder left")
+        .unwrap();
+        e.handle(5., Event::NetworkRestored);
+        let detached = e.drain_actions().collect::<Vec<_>>();
+        assert_eq!(terminals(&detached, FOUNDER).len(), 1);
+        // The founder's Preflight moved into the execution-owned Plan, so no
+        // retirement names it and venue custody keeps the shared write.
+        assert_eq!(e.venue.founder_retirements, 0);
+        let actions = respond(&mut e, token);
+        assert!(terminals(&actions, FOUNDER).is_empty());
+        assert_eq!(terminals(&actions, FIRST), [Ok("[\"native-2\"]".into())]);
+        assert_eq!(terminals(&actions, SECOND), [Ok("[\"native-3\"]".into())]);
+        assert_eq!(e.venue.founder_retirements, 0);
     }
 }

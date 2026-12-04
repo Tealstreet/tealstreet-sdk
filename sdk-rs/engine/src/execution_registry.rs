@@ -398,6 +398,12 @@ impl ContextRegistry {
             return;
         };
         if let Ok(projected) = writes.project_failure(error.clone()) {
+            // A row-attributed observer never takes a sibling's rows.
+            #[cfg(feature = "serial-plans")]
+            let projected = match sealed.rows.clone() {
+                Some((rows, total)) => crate::execution_rows::project_early(projected, rows, total),
+                None => projected,
+            };
             // The observer keeps its own reason; the journal supplies the
             // write outcome and known IDs. A live peer keeps declared work
             // open, so no current answer can rule out a later effect.

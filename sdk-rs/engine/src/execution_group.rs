@@ -11,7 +11,7 @@ const MAX_MEMBERS: usize = 256;
 const MAX_PROGRESS: usize = 256;
 const MAX_KEY: usize = 128;
 /// Declared rows across one row-attributed execution's single write.
-const MAX_ROWS: usize = 256;
+pub(crate) const MAX_ROWS: usize = 256;
 
 /// Opaque and never reused, so an old handle cannot reach a newer execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -82,6 +82,9 @@ pub(crate) struct Sealed {
     /// the physical journal's non-consuming projection for its outcome.
     #[cfg_attr(not(feature = "http-plans"), allow(dead_code))]
     pub early: Option<Execution>,
+    /// A row-attributed observer's own rows and the write's declared total.
+    #[cfg_attr(not(feature = "serial-plans"), allow(dead_code))]
+    pub rows: Option<(Range<usize>, usize)>,
 }
 
 #[derive(Clone)]
@@ -167,6 +170,7 @@ impl Group {
             journal,
             projected: self.planned,
             early: self.planned.then_some(entry.token),
+            rows: entry.rows.zip(self.next_row),
         }
     }
 
@@ -721,6 +725,7 @@ impl Groups {
                     journal: group.operation == Operation::Mutation,
                     projected: true,
                     early: None,
+                    rows: None,
                 }
             } else {
                 group.seal(entry, result, true)

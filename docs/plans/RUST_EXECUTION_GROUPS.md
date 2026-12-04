@@ -839,8 +839,9 @@ projects only those rows.
 
 - **Begin:** `Cx::begin_serial_row_execution(preflight, first, policy, key, rows)`
   is `admit_serial_plan` with a physical owner, the same transaction as
-  `begin_planned_execution`. The founder owns rows `0..rows`. It refuses a
-  receipt-capped founder, and a founder with inherited uncertainty.
+  `begin_planned_execution`. The founder owns rows `0..rows`, at most 256. It
+  refuses a larger range before admission, a receipt-capped founder, and a
+  founder with inherited uncertainty.
 - **Adopt:** `Cx::adopt_planned_observer(plan, follower, key, rows)` runs in the
   founder's custody, before the Plan's first call is issued. Once a call has
   been issued it is refused (`State`). The follower's exact Preflight must be
@@ -869,12 +870,18 @@ projects only those rows.
     seal does. A released write therefore stays Unknown for everyone.
   - Rejection reports reach a sliced observer only when they name its own
     rows.
-- **Unchanged:** early observer seals (expiry or detach before the Plan seal)
-  keep the non-consuming projection, so they are Unknown while a peer remains.
-  Order-lock marking at release and orphan handling are unchanged.
+- **Early seals:** an observer sealed by expiry or detach before the Plan seal
+  keeps the non-consuming projection, so it is Unknown while a peer remains. It
+  takes only its own rows: with a complete element journal, those rows' IDs;
+  without one, no ID, and Unknown if the journal holds any accepted ID.
+- **Founder detach:** the founder's Preflight moved into the execution-owned
+  Plan, so its detach retires no Preflight; only the Plan's own retirement ends
+  venue custody of the shared write, after every observer is sealed.
+- **Unchanged:** order-lock marking at release and orphan handling.
 
 Controls: `execution_row_tests.rs` (adoption refusals, a late adoption, per-row
-success, one refused row, lost reply) and `execution_rows_tests.rs` (the pure
+success, one refused row, lost reply, oversize founder range, early detach,
+founder detach) and `execution_rows_tests.rs` (the pure
 projection). Venue adoption is pinned by Hyperliquid's
 `tests/cross_command_batch.rs`.
 

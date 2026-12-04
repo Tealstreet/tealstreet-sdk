@@ -129,3 +129,27 @@ fn a_failure_without_complete_rows_reaches_every_observer_whole() {
     lost.elements = Some(Box::new(ElementOutcomes(vec![placed("1")])));
     assert_eq!(project(&Err(lost.clone()), None, 1..2, 2), Err(lost));
 }
+
+#[test]
+fn an_early_observer_takes_only_its_own_rows_from_the_journal() {
+    let Err(mut whole) = failed(
+        Outcome::Unknown,
+        vec![placed("1"), placed("2"), refused("no")],
+    ) else {
+        unreachable!()
+    };
+    whole = whole.partial_ids(&["1".to_owned(), "2".to_owned()]);
+    let own = project_early(whole.clone(), 1..2, 3);
+    assert_eq!(own.partial.unwrap().order_ids, ["2"]);
+    assert_eq!(own.outcome, Some(Outcome::Unknown));
+    // Without per-row outcomes no accepted ID belongs to anyone.
+    whole.elements = None;
+    let unattributed = project_early(whole, 2..3, 3);
+    assert!(unattributed.partial.is_none());
+    assert_eq!(unattributed.outcome, Some(Outcome::Unknown));
+    let unsent = VenueError::new("batch").outcome(Outcome::NotSent);
+    assert_eq!(
+        project_early(unsent, 0..1, 3).outcome,
+        Some(Outcome::NotSent)
+    );
+}

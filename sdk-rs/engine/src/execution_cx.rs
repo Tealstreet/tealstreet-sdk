@@ -524,6 +524,7 @@ impl<P> Cx<'_, P> {
             return Err(Error::Invalid);
         };
         if rows == 0
+            || rows > crate::execution_group::MAX_ROWS
             || self
                 .io
                 .core

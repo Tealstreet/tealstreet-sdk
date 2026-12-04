@@ -88,6 +88,45 @@ pub(crate) fn project(
     Err(error.partial_ids(&placed))
 }
 
+/// What an observer leaving before the seal takes from the shared journal's
+/// projection: only its own rows. Without complete per-row outcomes no accepted
+/// ID can be attributed, so it carries none and any accepted ID makes it Unknown.
+pub(crate) fn project_early(whole: VenueError, rows: Range<usize>, total: usize) -> VenueError {
+    if let Some(outcomes) = whole.elements.as_deref().filter(|o| o.len() == total) {
+        let placed = outcomes
+            .0
+            .get(rows.clone())
+            .into_iter()
+            .flatten()
+            .flat_map(|row| match &row.result {
+                ElementResult::Placed { order_ids } => order_ids.clone(),
+                _ => Vec::new(),
+            });
+        let placed = placed.collect::<Vec<_>>();
+        return match project(&Err(whole.clone()), None, rows, total) {
+            Err(own) => own,
+            // Every own row took effect, but this observer left before the seal.
+            Ok(_) => VenueError {
+                elements: None,
+                partial: None,
+                ..whole
+            }
+            .outcome(Outcome::Unknown)
+            .partial_ids(&placed),
+        };
+    }
+    let mut error = whole;
+    error.elements = None;
+    if error
+        .partial
+        .take()
+        .is_some_and(|partial| !partial.order_ids.is_empty())
+    {
+        error.outcome = Some(Outcome::Unknown);
+    }
+    error
+}
+
 fn settled(row: &ElementOutcome) -> bool {
     matches!(
         row.result,
