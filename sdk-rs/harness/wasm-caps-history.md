@@ -3253,3 +3253,14 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 | --- | ---: | ---: | ---: |
 | combined | 18738601 (job 144864967538) | 18733056 | 18749440 |
 | lighter | 2520712 (job 144864968340) | 2518016 | 2531328 |
+
+## 2026-12-04 — #3809 raises caps at 4015e3e2
+
+AGT-145 (#3809) At #3809 head `4015e3e2`, Rust SDK run 47287290055 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| backpack | 2356837 (job 144887830758) | 2355200 | 2367488 |
+| bitunix | 2237685 (job 144887830791) | 2236416 | 2248704 |
+| bybit | 2863455 (job 144887830784) | 2862080 | 2874368 |
