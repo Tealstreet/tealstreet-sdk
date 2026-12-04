@@ -143,7 +143,7 @@ const commandTimeout = (value) => {
   }
   return value;
 };
-const WRITE_COMMANDS = new Set(['placeOrders', 'cancelOrders', 'cancelOrdersWithSymbols', 'amendOrder',
+const WRITE_COMMANDS = new Set(['placeOrders', 'cancelOrders', 'cancelOrdersWithSymbols', 'cancelVisibleOrder', 'amendOrder',
   'amendOrderWithSymbol', 'cancelSymbolOrders', 'setLeverage', 'setMarginType', 'setPositionMode', 'setStpMode',
   'setAccountTier', 'scheduleCancel']);
 export const writeCommandOf = (value) => typeof value === 'string' && WRITE_COMMANDS.has(value) ? value : undefined;

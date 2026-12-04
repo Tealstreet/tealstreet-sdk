@@ -1627,6 +1627,7 @@ impl Venue for Grvt {
             // Only AmendOrderWithSymbol and SetStpMode reach here. The rest went to `trade_command`
             // above (CancelOrdersWithSymbols as CancelOrders); this match is exhaustive.
             Command::CancelOrdersWithSymbols { .. }
+            | Command::CancelVisibleOrder { .. }
             | Command::AmendOrderWithSymbol { .. }
             | Command::SetStpMode { .. }
             | Command::PlaceOrders { .. }

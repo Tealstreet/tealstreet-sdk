@@ -83,6 +83,7 @@ pub struct Store {
     /// A missing copy may have been a native algo's sibling. Keep that uncertainty
     /// through the copy retention window, without retaining unbounded evicted IDs.
     lost_order_evicted_at: Option<f64>,
+    visible_cancel_orders: HashMap<crate::CommandId, Order>,
     /// Selective read fence: only `invalidate_order_snapshots` advances it.
     order_snapshot_epoch: Epoch,
     /// Which read the rows are as fresh as, and which reads may replace them.
@@ -701,8 +702,9 @@ impl Store {
         self.orders.iter().find(|order| order.id == id)
     }
 
-    /// Last open row: the latest 64 confirmed losses or pending reset candidates,
-    /// for at most a day. Any later row of it, or its removal, forgets it.
+    /// Last open row: the latest 64 confirmed losses or pending reset candidates for at
+    /// most a day, else an active UI cancel's pinned row. A later native row or explicit
+    /// removal supersedes any copy.
     pub fn lost_order(&self, id: &str) -> Option<&Order> {
         if self.order(id).is_some() {
             return None;
@@ -713,6 +715,56 @@ impl Store {
             .chain(self.lost_orders.iter().rev())
             .find(|(at, order)| order.id == id && self.clock - at < LOST_ORDER_KEPT_MS)
             .map(|(_, order)| order)
+            .or_else(|| {
+                self.visible_cancel_orders
+                    .values()
+                    .find(|order| order.id == id)
+            })
+    }
+
+    /// Pin a UI-only row until its cancel settles without evicting native lost copies.
+    /// A snapshot may catch up after the bulk cancel planned: current native identity
+    /// wins, but that row still needs the extra cancel.
+    pub(crate) fn keep_visible_cancel_order(
+        &mut self,
+        command: crate::CommandId,
+        order: &Order,
+    ) -> bool {
+        let open = |row: &Order| !matches!(row.status, OrderStatus::Closed | OrderStatus::Canceled);
+        // A creating row's id is a placeholder, not the venue's order.
+        if order.id.is_empty()
+            || order.symbol.is_empty()
+            || !open(order)
+            || order.status == OrderStatus::Creating
+        {
+            return false;
+        }
+        if self
+            .visible_cancel_orders
+            .values()
+            .any(|known| known.id == order.id)
+        {
+            return false;
+        }
+        let kept = self
+            .order(&order.id)
+            .or_else(|| self.lost_order(&order.id))
+            .unwrap_or(order);
+        if kept.symbol != order.symbol || !open(kept) {
+            return false;
+        }
+        self.visible_cancel_orders.insert(command, kept.clone());
+        true
+    }
+
+    /// The UI row `command` pinned: its id names the native order, not a client index.
+    pub fn visible_cancel_order(&self, command: crate::CommandId) -> Option<&Order> {
+        self.visible_cancel_orders.get(&command)
+    }
+
+    pub(crate) fn retain_visible_cancels(&mut self, commands: &[crate::CommandId]) {
+        self.visible_cancel_orders
+            .retain(|command, _| commands.contains(command));
     }
 
     /// Capacity eviction makes absence of a lost copy inconclusive for a day.
@@ -721,8 +773,9 @@ impl Store {
             .is_some_and(|at| self.clock - at < LOST_ORDER_KEPT_MS)
     }
 
-    /// Every kept copy [`Store::lost_order`] still answers, e.g. to find the dropped
-    /// legs a native parent cancel also ends.
+    /// Every native kept copy [`Store::lost_order`] still answers, e.g. to find the
+    /// dropped legs a native parent cancel also ends. UI cancel pins are not native
+    /// evidence, so no parent cancel claims them; their own command settles them.
     pub fn lost_orders(&self) -> impl Iterator<Item = &Order> {
         self.lost_orders
             .iter()
@@ -735,6 +788,8 @@ impl Store {
 
     /// A venue reported these orders finished: their kept copies, if any, end.
     pub fn forget_lost_orders(&mut self, ids: &[&str]) {
+        self.visible_cancel_orders
+            .retain(|_, order| !ids.contains(&order.id.as_str()));
         self.reset_orders
             .retain(|(_, order)| !ids.contains(&order.id.as_str()));
         if !self.lost_orders.is_empty() {
@@ -748,6 +803,9 @@ impl Store {
         let clock = self.clock;
         let orders = &self.orders;
         let listed = |id: &str| orders.iter().any(|order| order.id == id);
+        // A listed native row supersedes a UI pin for good, terminal or not.
+        self.visible_cancel_orders
+            .retain(|_, order| !listed(&order.id));
         self.lost_orders
             .retain(|(at, order)| clock - at < LOST_ORDER_KEPT_MS && !listed(&order.id));
         self.reset_orders
@@ -2309,6 +2367,27 @@ mod tests {
         assert!(ids(&store).is_empty());
         assert!(store.lost_order("pending").is_none());
         assert!(store.order("visible").is_some());
+    }
+
+    #[test]
+    fn visible_cancel_pins_adopt_reset_copies_without_counting_as_native_evidence() {
+        let mut store = Store::default();
+        store.set_orders(vec![snapshot_order("reset")]);
+        store.reset_account();
+        let mut ui = snapshot_order("reset");
+        ui.price = 99.;
+        assert!(store.keep_visible_cancel_order(1, &ui));
+        assert_eq!(store.lost_order("reset").unwrap().price, 10.);
+        assert!(store.keep_visible_cancel_order(2, &snapshot_order("ui-only")));
+        assert!(store.lost_order("ui-only").is_some());
+        let mut native: Vec<_> = store.lost_orders().map(|o| o.id.as_str()).collect();
+        native.sort();
+        assert_eq!(native, ["reset"]);
+
+        store.forget_lost_orders(&["reset", "ui-only"]);
+        assert!(store.lost_order("reset").is_none());
+        assert!(store.lost_order("ui-only").is_none());
+        assert!(store.visible_cancel_orders.is_empty());
     }
 
     #[test]
