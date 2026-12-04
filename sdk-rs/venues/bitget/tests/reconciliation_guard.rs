@@ -65,6 +65,14 @@ fn stale_join_cannot_unfence_lost_placement_but_fresh_complete_read_can() {
         command: 34,
         symbol: "BTCUSDT".into(),
     });
+    // The fresh empty census dropped the fixture's open row; symbol cancel now
+    // reaches that kept copy before completing, after the uncertainty fence clears.
+    let cancel = h.take("/batch-cancel-orders");
+    h.reply(
+        cancel.id,
+        200,
+        r#"{"code":"00000","data":{"successList":[{"orderId":"1"}],"failureList":[]}}"#,
+    );
     assert!(
         h.done
             .iter()
