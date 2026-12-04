@@ -159,7 +159,9 @@ same `CancelOrders`/`CancelOrdersWithSymbols` command:
 its legs, even when a later read-back reports none: its store row or lost copy,
 a cancel answer, a read-back, an order frame or an open-orders snapshot. Binance's
 cumulative fill per order ID is kept for the session and never evicted, so the
-evidence outlives the 16,384-trade dedupe window. It is checked at the read-back,
+evidence outlives the 16,384-trade dedupe window. Frame-fed clients still prune
+the PM client-to-Binance ID maps to live orders; the cascade keeps each entry's
+Binance ID itself, from planning or its read-back. It is checked at the read-back,
 at each leg read, before each leg cancel is sent, and once more as the command
 ends. A fill seen after a leg was cancelled keeps every leg not yet cancelled and
 names each cancelled one as possibly leaving the position unprotected, to be
@@ -196,8 +198,11 @@ open`:
 
 Every terminal path also names unsent cascade calls, including one a failure
 stops just before sending, such as a PM leg still settling at the command bound. When the detail would
-overflow the roughly 4 KB terminal text budget, it lists the linked entries
-compactly, ending in "and N more".
+overflow the roughly 4 KB terminal text budget, each warning present keeps its
+own sentence and lists its entries compactly, ending in "and N more": first the
+entries that filled after the cascade cancelled a leg ("may be unprotected.
+Place them again"), then, when any order may still be open, every linked entry
+the cancel covered. The text opens with whichever of those it carries.
 
 Entries placed before this change and split entries (above the maximum
 quantity) have no link. Their legs stay open after the entry is cancelled, as

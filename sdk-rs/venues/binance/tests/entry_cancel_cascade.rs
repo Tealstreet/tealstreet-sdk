@@ -28,6 +28,14 @@ fn ready_with(hedged: bool, client: &str, filled: &str) -> Harness {
 }
 
 fn ready_with_algos(hedged: bool, client: &str, filled: &str, algos: &str) -> Harness {
+    let mut row = entry_row(client, filled);
+    if hedged {
+        row = row.replace(r#""positionSide":"BOTH""#, r#""positionSide":"LONG""#);
+    }
+    ready_with_rows(hedged, &format!("[{row}]"), algos)
+}
+
+fn ready_with_rows(hedged: bool, rows: &str, algos: &str) -> Harness {
     let mut h = Harness::started(Options {
         key: Some("api-key".into()),
         secret: Some("secret".into()),
@@ -51,11 +59,7 @@ fn ready_with_algos(hedged: bool, client: &str, filled: &str, algos: &str) -> Ha
     h.respond("/fapi/v3/positionRisk", 200, "[]");
     h.respond("/fapi/v1/symbolConfig", 200, SYMBOL_CONFIG);
     h.respond("/fapi/v3/account", 200, ACCOUNT);
-    let mut row = entry_row(client, filled);
-    if hedged {
-        row = row.replace(r#""positionSide":"BOTH""#, r#""positionSide":"LONG""#);
-    }
-    h.respond("/fapi/v1/openOrders", 200, &format!("[{row}]"));
+    h.respond("/fapi/v1/openOrders", 200, rows);
     h.respond("/fapi/v1/openAlgoOrders", 200, algos);
     for path in ["/public/ws", "/market/ws", "/private/ws"] {
         let socket = h.socket(path).unwrap();
@@ -1148,4 +1152,105 @@ fn a_separately_requested_legs_failed_cancel_keeps_its_identity() {
         text.contains("stop-loss 201") && text.contains("may still be open"),
         "{text}"
     );
+}
+
+/// Entry `native` of a ladder: 77 carries `LINK`, every other its own stem.
+fn ladder_client(native: u64) -> String {
+    if native == 77 {
+        format!("{LINK}B")
+    } else {
+        format!("x-s3vFFRQpAbCdEfGhIjKlMnOpQr{native:03}LK02B")
+    }
+}
+
+#[test]
+fn a_compacted_bulk_cancel_keeps_the_unprotected_warning() {
+    // Entry 77's stop-loss is cancelled before its fill arrives; every other
+    // entry's read-back is rate limited. Past a dozen entries the detail compacts.
+    for count in [2, 20] {
+        let natives: Vec<u64> = (77..77 + count).collect();
+        let rows: Vec<String> = natives
+            .iter()
+            .map(|&native| {
+                entry_row(&ladder_client(native), "0")
+                    .replace(r#""orderId":77"#, &format!(r#""orderId":{native}"#))
+            })
+            .collect();
+        let mut h = ready_with_rows(false, &format!("[{}]", rows.join(",")), "[]");
+        h.event(Event::Command(Command::CancelOrders {
+            command: 9,
+            ids: natives.iter().map(u64::to_string).collect(),
+        }));
+        while let Some(index) = h.requests.iter().position(|r| {
+            ["/fapi/v1/order", "batchOrders", "algoOrder"]
+                .iter()
+                .any(|p| r.url.contains(p))
+        }) {
+            let request = h.requests.remove(index);
+            let url = request.url.clone();
+            if url.contains("batchOrders") {
+                let list = urlencoding_decode(&param(&url, "orderIdList").unwrap());
+                let acks: Vec<String> = list
+                    .trim_matches(|c| c == '[' || c == ']')
+                    .split(',')
+                    .map(|native| {
+                        let native: u64 = native.parse().unwrap();
+                        cancel_ack("0")
+                            .replace(r#""orderId":77"#, &format!(r#""orderId":{native}"#))
+                            .replace(&format!("{LINK}B"), &ladder_client(native))
+                    })
+                    .collect();
+                h.reply(request.id, 200, "", &format!("[{}]", acks.join(",")));
+            } else if url.contains("/fapi/v1/order?") && request.method == Method::Delete {
+                h.reply(request.id, 200, "", &cancel_ack("0"));
+            } else if url.contains("/fapi/v1/order?") {
+                if param(&url, "orderId").as_deref() == Some("77") {
+                    h.reply(request.id, 200, "", &read_back("CANCELED", "0", "BOTH"));
+                } else {
+                    h.reply(
+                        request.id,
+                        429,
+                        "",
+                        r#"{"code":-1003,"msg":"Too many requests; current limit is 2400 requests per minute."}"#,
+                    );
+                }
+            } else if request.method == Method::Delete {
+                assert_eq!(param(&url, "algoId").as_deref(), Some("201"), "{url}");
+                h.reply(
+                    request.id,
+                    200,
+                    "",
+                    r#"{"algoId":201,"code":"200","msg":"success"}"#,
+                );
+            } else if param(&url, "clientAlgoId") == Some(format!("{LINK}s")) {
+                h.reply(
+                    request.id,
+                    200,
+                    "",
+                    &algo_row(201, 's', "STOP_MARKET", true, "BOTH"),
+                );
+            } else {
+                assert_eq!(
+                    param(&url, "clientAlgoId"),
+                    Some(format!("{LINK}t")),
+                    "{url}"
+                );
+                entry_fill_frame(&mut h, "0.004");
+                h.reply(
+                    request.id,
+                    200,
+                    "",
+                    &algo_row(202, 't', "TAKE_PROFIT_MARKET", true, "BOTH"),
+                );
+            }
+        }
+        let (text, outcome) = failure_text(&h, 9);
+        assert_eq!(outcome, None, "{count}: {text}");
+        assert!(text.len() <= 4_000, "{count}: {}", text.len());
+        assert!(
+            text.contains("77") && text.contains("unprotected") && text.contains("again"),
+            "{count}: {text}"
+        );
+        assert!(text.contains("may still be open"), "{count}: {text}");
+    }
 }

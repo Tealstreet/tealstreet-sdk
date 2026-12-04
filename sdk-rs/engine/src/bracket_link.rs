@@ -135,30 +135,81 @@ pub fn in_flight_ms(writes: usize, write_bound_ms: f64, clock_tolerance_ms: f64)
     (writes as f64 + 1.0) * write_bound_ms + clock_tolerance_ms
 }
 
-/// The terminal's cascade detail. Past the text budget, every linked entry the
-/// cancel covered is named compactly instead, so none drops off the end.
-/// Without a cascade the detail is the plain notes, kept as before.
-pub fn bounded_notes(venue: &str, entries: &[&str], notes: Vec<String>) -> String {
-    let detailed = notes.join_with(". ");
+/// A cascade terminal note, by the warning it carries; compaction keeps one
+/// warning per kind.
+#[derive(Clone)]
+pub enum Note {
+    /// An order, such as a leg, may still be open.
+    Open(String),
+    /// The cascade cancelled a leg of `entry`, which then filled: that
+    /// position may be unprotected.
+    Unprotected { entry: String, text: String },
+}
+
+impl Note {
+    pub fn text(&self) -> &str {
+        match self {
+            Note::Open(text) | Note::Unprotected { text, .. } => text,
+        }
+    }
+}
+
+/// The terminal's cascade detail. Past the text budget, each warning present
+/// keeps its own sentence and names its entries compactly, so none drops off
+/// the end: entries left unprotected first, then every linked entry the cancel
+/// covered when an order may still be open. Without a cascade the detail is
+/// the plain notes, kept as before.
+pub fn bounded_notes(venue: &str, entries: &[&str], notes: Vec<Note>) -> String {
+    let texts: Vec<&str> = notes.iter().map(Note::text).collect();
+    let detailed = texts.join_with(". ");
     if detailed.len() <= NOTE_BUDGET || entries.is_empty() {
         return detailed;
     }
-    let mut text = format!(
-        "{venue} couldn’t confirm every order this cancel covered was cancelled, so some, \
-        including the stop-loss and take-profit of its entries, may still be open. Check your \
-        open orders, including the stop-loss and take-profit of entries"
-    );
-    let mut listed = 0;
-    for entry in entries {
-        if text.len() + entry.len() + 24 > NOTE_BUDGET {
+    let mut unprotected: Vec<&str> = Vec::new();
+    for note in &notes {
+        if let Note::Unprotected { entry, .. } = note
+            && !unprotected.contains(&entry.as_str())
+        {
+            unprotected.push(entry);
+        }
+    }
+    // Each sentence's fixed text stays under 300 bytes.
+    let budget = NOTE_BUDGET / 2 - 300;
+    let mut parts = Vec::new();
+    if !unprotected.is_empty() {
+        parts.push(format!(
+            "{venue} cancelled the stop-loss or take-profit of entries {}, but they filled during \
+            the cancel, so those positions may be unprotected. Place them again if you still want them",
+            listed(&unprotected, budget)
+        ));
+    }
+    if notes.iter().any(|note| matches!(note, Note::Open(_))) {
+        parts.push(format!(
+            "{venue} couldn’t confirm every order this cancel covered was cancelled, so some, \
+            including the stop-loss and take-profit of its entries, may still be open. Check your \
+            open orders, including the stop-loss and take-profit of entries {}",
+            listed(entries, budget)
+        ));
+    }
+    parts.join_with(". ")
+}
+
+/// `ids` joined within `budget` bytes, ending in "and N more" past it.
+fn listed(ids: &[&str], budget: usize) -> String {
+    let mut text = String::new();
+    let mut count = 0;
+    for id in ids {
+        if text.len() + id.len() + 24 > budget {
             break;
         }
-        text.push_str(if listed == 0 { " " } else { ", " });
-        text.push_str(entry);
-        listed += 1;
+        if count > 0 {
+            text.push_str(", ");
+        }
+        text.push_str(id);
+        count += 1;
     }
-    if listed < entries.len() {
-        text.push_str(&format!(" and {} more", entries.len() - listed));
+    if count < ids.len() {
+        text.push_str(&format!(" and {} more", ids.len() - count));
     }
     text
 }
@@ -209,11 +260,44 @@ mod tests {
     fn a_long_cascade_lists_its_entries_within_budget() {
         let entries: Vec<String> = (0..400).map(|n| format!("{:019}", n)).collect();
         let refs: Vec<&str> = entries.iter().map(String::as_str).collect();
-        let notes = vec!["x".repeat(5_000)];
+        let notes = vec![Note::Open("x".repeat(5_000))];
         let text = bounded_notes("Binance", &refs, notes);
         assert!(text.len() <= NOTE_BUDGET, "{}", text.len());
         assert!(text.contains(&entries[0]));
         assert!(text.ends_with("more"));
         assert!(text.contains("may still be open"), "{text}");
+        assert!(!text.contains("unprotected"), "{text}");
+    }
+
+    #[test]
+    fn compaction_keeps_every_warning_present_and_only_those() {
+        let entries: Vec<String> = (0..400).map(|n| format!("{:019}", n)).collect();
+        let refs: Vec<&str> = entries.iter().map(String::as_str).collect();
+        let unprotected = |n: usize| Note::Unprotected {
+            entry: entries[n].clone(),
+            text: "u".repeat(20),
+        };
+        let mut notes: Vec<Note> = (0..300).map(unprotected).collect();
+        notes.push(unprotected(0));
+        let text = bounded_notes("Binance", &refs, notes.clone());
+        assert!(text.len() <= NOTE_BUDGET, "{}", text.len());
+        assert!(
+            text.starts_with("Binance cancelled the stop-loss"),
+            "{text}"
+        );
+        assert!(text.contains("unprotected. Place them again"), "{text}");
+        assert!(!text.contains("may still be open"), "{text}");
+        assert_eq!(text.matches(&entries[0]).count(), 1, "{text}");
+
+        notes.push(Note::Open("o".repeat(1_000)));
+        let text = bounded_notes("Binance", &refs, notes);
+        assert!(text.len() <= NOTE_BUDGET, "{}", text.len());
+        assert!(
+            text.starts_with("Binance cancelled the stop-loss"),
+            "{text}"
+        );
+        assert!(text.contains("unprotected. Place them again"), "{text}");
+        assert!(text.contains("may still be open"), "{text}");
+        assert!(text.ends_with("more"), "{text}");
     }
 }

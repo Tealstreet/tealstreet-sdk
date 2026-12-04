@@ -7,7 +7,7 @@ use crate::sign::Query;
 use crate::wire::{BatchItem, PlacedOrder};
 use crate::{BinanceFutures, Pending};
 use safe_cex_engine::Level;
-use safe_cex_engine::bracket_link::{self, Layout};
+use safe_cex_engine::bracket_link::{self, Layout, Note};
 use safe_cex_engine::classify::{
     CodeTable, Intent, Key, Native, NativeCode, Row, Verdict, WriteFact,
 };
@@ -247,7 +247,7 @@ struct Job {
     /// Each leg cancel the cascade itself planned, by algo id: its entry and kind.
     leg_cancels: HashMap<String, (usize, OrderType)>,
     /// Legs a cascade could not resolve, named for the terminal.
-    cascade_notes: Vec<String>,
+    cascade_notes: Vec<Note>,
     /// A PM leg's cancel is still settling: the next step waits for this timer.
     waiting: Option<TimerId>,
 }
@@ -319,7 +319,7 @@ impl Cascade {
 
     /// What a fill seen for the entry means for its legs: those not yet cancelled
     /// stay; any the cascade already cancelled leave the filled part unprotected.
-    fn fence_note(&self) -> String {
+    fn fence_note(&self) -> Note {
         let names = |kinds: Vec<OrderType>| -> String {
             kinds
                 .into_iter()
@@ -335,11 +335,11 @@ impl Cascade {
             .collect();
         if self.cut.is_empty() {
             let stay = if kept.len() > 1 { "stay" } else { "stays" };
-            return format!(
+            return Note::Open(format!(
                 "Binance reports a fill for entry {}, so its {} {stay} open for the filled part",
                 self.entry,
                 names(kept)
-            );
+            ));
         }
         let (were, them) = if self.cut.len() > 1 {
             ("were", "them")
@@ -351,11 +351,14 @@ impl Cascade {
         } else {
             format!(", so its {} was kept", names(kept))
         };
-        format!(
-            "Entry {} filled during the cancel{kept}, but its {} {were} already cancelled, so that position may be unprotected. Place {them} again if you still want {them}",
-            self.entry,
-            names(self.cut.clone())
-        )
+        Note::Unprotected {
+            entry: self.entry.clone(),
+            text: format!(
+                "Entry {} filled during the cancel{kept}, but its {} {were} already cancelled, so that position may be unprotected. Place {them} again if you still want {them}",
+                self.entry,
+                names(self.cut.clone())
+            ),
+        }
     }
 }
 
@@ -454,14 +457,15 @@ fn reporting_count(call: &Call) -> usize {
 impl Job {
     /// Every leg the cascade left unresolved, and every cascade call this job
     /// still owes, by name; bounded to the terminal's text budget.
-    fn cascade_detail(&self, first: Vec<String>) -> Option<String> {
+    fn cascade_detail(&self, first: Vec<Note>) -> Option<String> {
         let mut notes = first;
         notes.extend(self.cascade_notes.iter().cloned());
         notes.extend(
             self.steps
                 .iter()
                 .flatten()
-                .filter_map(|planned| self.unsent_note(&planned.call)),
+                .filter_map(|planned| self.unsent_note(&planned.call))
+                .map(Note::Open),
         );
         if notes.is_empty() {
             return None;
@@ -1395,9 +1399,10 @@ impl BinanceFutures {
         let amending = job.amendment.is_some();
         // A step this loop has popped is no longer queued: a failure before it is
         // sent still names what it leaves open (TEAL-19).
-        let unsent: Vec<String> = step
+        let unsent: Vec<Note> = step
             .iter()
             .filter_map(|planned| job.unsent_note(&planned.call))
+            .map(Note::Open)
             .collect();
         let note_unsent = |trading: &mut TradingState| {
             if let Some(job) = trading.jobs.get_mut(&command) {
@@ -1563,9 +1568,9 @@ impl BinanceFutures {
         // The engine seals this terminal itself: it still names every leg the
         // cascade left unresolved or unchecked, the one in flight first (TEAL-19).
         if let Some(job) = self.trading.jobs.get(&request.command) {
-            let mut first: Vec<String> = job
+            let mut first: Vec<Note> = job
                 .leg_name(&request.call)
-                .map(|name| unconfirmed_leg(&name, None))
+                .map(|name| Note::Open(unconfirmed_leg(&name, None)))
                 .into_iter()
                 .collect();
             // No store here: the retained native fill evidence alone decides.
@@ -2182,7 +2187,7 @@ impl BinanceFutures {
                             unconfirmed_leg(name, Some(told))
                         };
                         if let Some(job) = self.trading.jobs.get_mut(&command) {
-                            job.cascade_notes.push(note.clone());
+                            job.cascade_notes.push(Note::Open(note.clone()));
                         }
                         note
                     }
@@ -2199,8 +2204,10 @@ impl BinanceFutures {
             } else if let Some(name) = &leg
                 && let Some(job) = self.trading.jobs.get_mut(&command)
             {
-                job.cascade_notes
-                    .push(unconfirmed_leg(name, Some(message.trim_end_matches('.'))));
+                job.cascade_notes.push(Note::Open(unconfirmed_leg(
+                    name,
+                    Some(message.trim_end_matches('.')),
+                )));
             }
             if let Some(job) = self.trading.jobs.get_mut(&command)
                 && !continue_after_item_refusal
@@ -2711,7 +2718,7 @@ impl BinanceFutures {
             return;
         };
         if !valid && let Some(name) = job.leg_names.get(&target_id) {
-            let note = unconfirmed_leg(name, None);
+            let note = Note::Open(unconfirmed_leg(name, None));
             job.cascade_notes.push(note);
         }
         if !valid {
@@ -2907,14 +2914,14 @@ impl BinanceFutures {
                             .collect();
                         let whole = cancel_quantities(&ack)
                             .is_some_and(|(amount, filled)| amount > 0.0 && filled >= amount);
-                        job.cascade_notes.push(format!(
+                        job.cascade_notes.push(Note::Open(format!(
                             "Binance reports entry {} was {} ({}) before it was cancelled, so its {} {} open for the filled part",
                             cascade.entry,
                             if whole { "filled" } else { "partly filled" },
                             ack.executed_qty,
                             names.join(" and "),
                             if names.len() > 1 { "stay" } else { "stays" },
-                        ));
+                        )));
                         let cascade = &mut job.cascade[index];
                         cascade.legs = legs;
                         cascade.fenced = true;
@@ -2931,14 +2938,14 @@ impl BinanceFutures {
                             .iter()
                             .map(|kind| bracket_link::leg_name(*kind))
                             .collect();
-                        job.cascade_notes.push(format!(
+                        job.cascade_notes.push(Note::Open(format!(
                             "Binance reports entry {} is {} with {} filled after its cancel, so it may still be open, and its {} {} open for the filled part. Check your open orders",
                             cascade.entry,
                             ack.status,
                             ack.executed_qty,
                             names.join(" and "),
                             if names.len() > 1 { "stay" } else { "stays" },
-                        ));
+                        )));
                         let cascade = &mut job.cascade[index];
                         cascade.legs = legs;
                         cascade.fenced = true;
@@ -2951,7 +2958,7 @@ impl BinanceFutures {
                         ));
                     }
                     Err(reason) => {
-                        let note = cascade.unconfirmed(&reason);
+                        let note = Note::Open(cascade.unconfirmed(&reason));
                         job.cascade_notes.push(note);
                     }
                 }
@@ -3053,7 +3060,7 @@ impl BinanceFutures {
                     }
                     Ok(None) => {}
                     Err(reason) => {
-                        let note = cascade.leg_unknown(kind, &reason);
+                        let note = Note::Open(cascade.leg_unknown(kind, &reason));
                         job.cascade_notes.push(note);
                     }
                 }
