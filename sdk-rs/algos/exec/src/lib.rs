@@ -2,6 +2,8 @@
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 
+#[cfg(not(target_arch = "wasm32"))]
+mod activity;
 mod algo_commands;
 mod capabilities;
 mod chart;
@@ -22,6 +24,8 @@ pub const MAX_PARALLEL: usize = 32;
 /// The runtime projects its engine store into the existing TS store shape.
 /// `call` routes through the server's engine-backed callMethod translator.
 pub trait Host {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn activity(&mut self, _state: Value) {}
     fn snapshot(&self) -> Value;
     fn call(&mut self, token: u64, method: &str, args: Value) -> Result<(), Value>;
     fn emit(&mut self, op: &str, data: Value);
@@ -50,6 +54,8 @@ pub trait Host {
 #[derive(Default)]
 pub struct Exec {
     next: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    activities: activity::Activities,
     chains: HashMap<u64, Chain>,
     pending: HashMap<u64, Pending>,
     disposed: bool,
@@ -63,6 +69,8 @@ struct Chain {
     last: Option<Value>,
 }
 struct Pending {
+    #[cfg(not(target_arch = "wasm32"))]
+    activity: (u64, usize),
     chain: Option<u64>,
     req_id: Option<Value>,
     success: String,
@@ -157,6 +165,8 @@ impl Action {
 }
 
 struct Swarm {
+    #[cfg(not(target_arch = "wasm32"))]
+    activity: (u64, usize),
     chain: Option<u64>,
     req_id: Option<Value>,
     symbol: String,
@@ -170,6 +180,17 @@ impl Exec {
         if self.disposed {
             return;
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let id = self.id();
+        #[cfg(not(target_arch = "wasm32"))]
+        let total = payload["command"]
+            .as_str()
+            .unwrap_or("")
+            .split(';')
+            .filter(|s| !s.trim().is_empty())
+            .count();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.activities.start(id, total, host);
         let req_id = payload.get("reqId").cloned();
         let Some(object) = payload.as_object() else {
             log(host, &req_id, "Invalid command payload.");
@@ -178,6 +199,8 @@ impl Exec {
                 &req_id,
                 json!({"handled":false,"success":false,"error":"Invalid command payload."}),
             );
+            #[cfg(not(target_arch = "wasm32"))]
+            self.activities.dispatched(id, true, host);
             return;
         };
         let Some(command) = object.get("command").and_then(Value::as_str) else {
@@ -188,10 +211,14 @@ impl Exec {
                 &req_id,
                 json!({"handled":true,"success":false,"error":message}),
             );
+            #[cfg(not(target_arch = "wasm32"))]
+            self.activities.dispatched(id, true, host);
             return;
         };
         if command.len() > MAX_COMMAND_BYTES {
             resource_refusal(host, &req_id);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.activities.dispatched(id, true, host);
             return;
         }
         let steps: VecDeque<String> = command
@@ -209,8 +236,11 @@ impl Exec {
             .max(host.parallel_in_flight());
         if steps.len() > MAX_STEPS || parallel + in_flight > MAX_PARALLEL {
             resource_refusal(host, &req_id);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.activities.dispatched(id, true, host);
             return;
         }
+        #[cfg(target_arch = "wasm32")]
         let id = self.id();
         self.chains.insert(
             id,
@@ -356,6 +386,12 @@ impl Exec {
                 json!({"handled":true,"success":false,"error":message,"errorReported":true,"errorDetails":error})
             }
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.activities.complete(
+            pending.activity,
+            result["success"] == false || pending.failed > 0,
+            host,
+        );
         if let Some(id) = pending.chain {
             if let Some(chain) = self.chains.get_mut(&id) {
                 let mut result = result;
@@ -369,6 +405,8 @@ impl Exec {
     }
 
     fn issue(&mut self, mut pending: Pending, method: &str, args: Value, host: &mut impl Host) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.activities.context(pending.activity, &args, true, host);
         let token = self.id();
         let parallel = pending.parallel;
         pending.current_place = matches!(method, "placeOrder" | "placeOrders");
@@ -432,12 +470,19 @@ impl Exec {
             log(host, &group.req_id, "Swarm: all orders failed to place");
             json!({"handled":true,"success":false,"error":"Swarm: all orders failed to place","errorDetails":first_error})
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.activities.complete(group.activity, failures > 0, host);
         if let Some(chain) = group.chain {
             if let Some(chain) = self.chains.get_mut(&chain) {
                 chain.last = Some(result);
             }
             self.drive(chain, host);
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn abandon_activity(&mut self, host: &mut impl Host) {
+        self.activities.abandon(host);
     }
 
     /// The owning socket's close disposes its scope; issued writes are not resent.
@@ -459,6 +504,8 @@ impl Exec {
     fn drive(&mut self, id: u64, host: &mut impl Host) {
         while let Some(mut chain) = self.chains.remove(&id) {
             let Some(text) = chain.steps.pop_front() else {
+                #[cfg(not(target_arch = "wasm32"))]
+                self.activities.dispatched(id, false, host);
                 reply(
                     host,
                     &chain.req_id,
@@ -478,9 +525,16 @@ impl Exec {
                     Some("wait" | "sleep")
                 );
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            let step = self
+                .activities
+                .begin(id, text, &chain.symbol, &host.snapshot(), host);
             let action = evaluate(&chain.symbol, text, &host.snapshot(), &chain.req_id, host);
             match action {
                 Evaluation::Text { message, result } => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.activities
+                        .complete((id, step), result["success"] == false, host);
                     log(host, &chain.req_id, &message);
                     if !parallel {
                         chain.last = Some(result);
@@ -488,6 +542,9 @@ impl Exec {
                     self.chains.insert(id, chain);
                 }
                 Evaluation::Done(mut result) => {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.activities
+                        .complete((id, step), result["success"] == false, host);
                     if !parallel {
                         if chain.wait_barrier && result["success"] == false {
                             stop_wait_chain(&mut chain, &mut result, host);
@@ -513,6 +570,8 @@ impl Exec {
                         .expect("placement parser returns at least one");
                     let order = first.prepare(&host.snapshot());
                     let pending = Pending {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        activity: (id, step),
                         chain: (!parallel).then_some(id),
                         req_id: chain.req_id.clone(),
                         success: if placements.is_empty() {
@@ -566,6 +625,8 @@ impl Exec {
                             &chain.req_id,
                             "EXEC command exceeds native resource limits",
                         );
+                        #[cfg(not(target_arch = "wasm32"))]
+                        self.activities.complete((id, step), true, host);
                         self.chains.insert(id, chain);
                         continue;
                     }
@@ -574,6 +635,8 @@ impl Exec {
                     self.swarms.insert(
                         group,
                         Swarm {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            activity: (id, step),
                             chain: (!parallel).then_some(id),
                             req_id: req_id.clone(),
                             symbol,
@@ -584,6 +647,8 @@ impl Exec {
                     self.chains.insert(id, chain);
                     for (index, order) in orders.into_iter().enumerate() {
                         let pending = Pending {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            activity: (id, step),
                             chain: None,
                             req_id: req_id.clone(),
                             success: String::new(),
@@ -607,6 +672,8 @@ impl Exec {
                 }
                 Evaluation::Batch { orders, success } => {
                     let pending = Pending {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        activity: (id, step),
                         chain: (!parallel).then_some(id),
                         req_id: chain.req_id.clone(),
                         success,
@@ -635,6 +702,8 @@ impl Exec {
                     failure_summary,
                 } => {
                     let Some(first) = actions.pop_front() else {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        self.activities.complete((id, step), false, host);
                         log(host, &chain.req_id, &success.replace("{ok}", "0"));
                         if !parallel {
                             chain.last = Some(json!({"handled":true,"success":true}));
@@ -643,6 +712,8 @@ impl Exec {
                         continue;
                     };
                     let pending = Pending {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        activity: (id, step),
                         chain: (!parallel).then_some(id),
                         req_id: chain.req_id.clone(),
                         success,
@@ -686,6 +757,8 @@ impl Exec {
                     self.pending.insert(
                         token,
                         Pending {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            activity: (id, step),
                             chain: (!parallel).then_some(id),
                             req_id: chain.req_id.clone(),
                             success,
@@ -703,6 +776,8 @@ impl Exec {
                         },
                     );
                     self.chains.insert(id, chain);
+                    #[cfg(not(target_arch = "wasm32"))]
+                    self.activities.context((id, step), &args, false, host);
                     match host.call_scoped(token, method, args, parallel) {
                         Ok(()) if !parallel => return,
                         Ok(()) => {}

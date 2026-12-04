@@ -154,6 +154,7 @@ type NukeReadPause = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 /// The chases and TWAPs running on one account, readable off its engine thread.
 pub struct Running {
+    pub(crate) live_activities: Mutex<crate::live_algo::Activities>,
     chases: AtomicUsize,
     twaps: AtomicUsize,
     /// Bumped whenever an account's count falls, so drained sockets recheck.
@@ -174,6 +175,7 @@ pub struct Running {
 impl Running {
     pub fn new(ended: Arc<tokio::sync::watch::Sender<u64>>) -> Self {
         Self {
+            live_activities: Mutex::default(),
             chases: AtomicUsize::new(0),
             twaps: AtomicUsize::new(0),
             ended,
@@ -967,6 +969,11 @@ impl AccountPort for Port {
         })
     }
     fn emit(&self, op: &str, data: String) {
+        self.running
+            .live_activities
+            .lock()
+            .unwrap()
+            .observe(op, &data);
         if let Some(tap) = &self.tap {
             tap.observe(op, &data);
         }
@@ -1264,6 +1271,12 @@ impl Port {
     }
 
     fn apply(&self, snapshot: Snapshot, fills: Vec<Fill>, rejoined: bool) -> Change {
+        // A rejoin's batch can carry fresh executions; a replayed one overwrites its own key.
+        self.running
+            .live_activities
+            .lock()
+            .unwrap()
+            .note_fills(&fills);
         let change = projection::apply(&mut self.store.borrow_mut(), snapshot, fills, rejoined);
         self.placed.sync_markets(self.store.borrow().markets.keys());
         change
@@ -1667,7 +1680,32 @@ pub(crate) async fn run_with_identity(
         });
     }
     // The account actor emits native algo sections on the same ordered frame stream.
+    let published_activities = RefCell::new(std::collections::HashMap::<String, Value>::new());
     let publish = || {
+        // Listing TWAPs can emit (an owner change stops them), and every emit takes this lock.
+        let chasers = serde_json::json!(book.live_activity_rows());
+        let twaps = serde_json::json!(twap.active_twaps(&name));
+        let rows = running.live_activities.lock().unwrap().update(
+            chasers,
+            twaps,
+            &port.store.borrow().orders,
+        );
+        let mut published = published_activities.borrow_mut();
+        published.retain(|id, _| {
+            rows.iter()
+                .any(|row| row["jobId"].as_str() == Some(id.as_str()))
+        });
+        for row in rows {
+            let id = row["jobId"].as_str().unwrap_or_default().to_owned();
+            let mut fields = row.clone();
+            if let Some(object) = fields.as_object_mut() {
+                object.remove("updatedAt");
+            }
+            if published.get(&id) != Some(&fields) {
+                published.insert(id, fields);
+                (port.broadcast)(Some(algo_msg(&name, "algo:activity", row.to_string())));
+            }
+        }
         handle.store_algos(&book.active_chasers(), &twap.active_twaps(&name));
     };
     let capabilities = handle.capabilities();
@@ -1715,6 +1753,8 @@ pub(crate) async fn run_with_identity(
             input = inbox.recv() => match input {
                 Some(AlgoInput::RouterFence { stopped }) => {
                     if let Some(tap) = &tap { tap.end(); tap.flush_fills(&port.store(), true); }
+                    // The fence settles nothing: every live row's outcome is unknown from here.
+                    running.live_activities.lock().unwrap().invalidate();
                     // A user with no chases or TWAPs here has nothing this fence stopped to be told about.
                     let had_algos = !book.active_chasers().is_empty() || !twap.active_twaps(&name).is_empty();
                     for row in twap.active_twaps(&name) {
@@ -2024,6 +2064,10 @@ pub(crate) async fn run_with_identity(
                 // resume window expires (Dispose) or the browser is back.
                 Some(AlgoInput::Joined { socket, device, replaces, outbox, delivery }) => {
                     publish();
+                    let execs = running.live_activities.lock().unwrap().active_execs();
+                    for row in execs {
+                        outbox(algo_msg(&name, "algo:activity", row.to_string()));
+                    }
                     // What it stopped for while the browser was gone, to the socket that joined.
                     for frame in port.replay_for_join(socket, device, replaces, &outbox, delivery) {
                         crate::state::Log::info(&format!("algo notice replayed {name}: {frame}"));
@@ -2039,6 +2083,8 @@ pub(crate) async fn run_with_identity(
     if let Some(tap) = &tap {
         tap.end();
     }
+    // Completions emitted while settling below still refine these rows; progress cannot revive them.
+    running.live_activities.lock().unwrap().invalidate();
     // Disposal contract: stop TWAPs, let chaser cancels settle, then the scope, then the engine.
     let (disposing, reason, stopped, server_stopped) = match ended {
         Some((reason, stopped, server_stopped)) => (true, reason, stopped, server_stopped),

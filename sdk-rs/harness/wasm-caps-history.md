@@ -3219,6 +3219,222 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 | combined | 18720252 (job 144864258546) | 18719744 | 18731008 |
 | lighter | 2519299 (job 144864259192) | 2518016 | 2530304 |
 
+## 2026-12-03 — #3809 raises the Hyperliquid family cap
+
+At #3809 head `b2f20691`, Rust SDK run 47042754561 fails `wasm family (hyperliquid)`
+(job 144035656687) with `web hyperliquid: venue wasm 2550706 exceeds 2540544 bytes`.
+The growth is TEAL-238's batched placement: row-attributed planned executions in the
+engine and the Hyperliquid batch path. Rule 17 gives ceil((2550706 + 10 KiB) / 1 KiB)
+KiB = 2561024; every other family keeps its cap. The combined cap is sized separately
+once its job measures this head.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| hyperliquid | 2550706 | 2540544 | 2561024 |
+
+## 2026-12-03 — #3809 raises the BloFin, KuCoin and combined caps
+
+At #3809 head `37dee8cd` (master `dc565d7b` merged), Rust SDK run 47046119886 fails
+`wasm family (blofin)` (job 144047087864, `web blofin: venue wasm 2291383 exceeds
+2290688 bytes`), `wasm family (kucoin)` (job 144047087804, `web kucoin: venue wasm
+2076593 exceeds 2074624 bytes`) and `combined consumers` (job 144047087268, `combined
+wasm 18567557 exceeds 18541568 bytes`). The growth is TEAL-238's shared engine
+authority (row-attributed planned executions) plus the Hyperliquid batch path; the
+two families had the least reserve. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB)
+KiB for each; every other family keeps its cap.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| blofin | 2291383 | 2290688 | 2301952 |
+| kucoin | 2076593 | 2074624 | 2086912 |
+| combined | 18567557 | 18541568 | 18578432 |
+
+## 2026-12-04 — #3809 raises five family caps and combined at f07d9a82
+
+TEAL-238 batches queued Hyperliquid placement commands through shared engine row-execution code, so
+several venue modules grow. At #3809 head `f07d9a82` (master `a2bf5190` merged in), Rust SDK run 47252522440
+measures the families below over their caps and `replay combined consumers` at 18655358; the other 22
+families pass. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18655358 (job 144772257221) | 18637824 | 18666496 |
+| backpack | 2332548 (job 144772257944) | 2329600 | 2342912 |
+| bingx | 2450832 (job 144772257973) | 2446336 | 2461696 |
+| bitunix | 2213146 (job 144772257865) | 2210816 | 2224128 |
+| bybit | 2824258 (job 144772257811) | 2818048 | 2835456 |
+| kucoinspot | 2792522 (job 144772257962) | 2792448 | 2803712 |
+
+## 2026-12-04 — #3809 raises caps at c7b58dcc
+
+After merging master `73a091de` (#4071 raised every family), TEAL-238's Hyperliquid batching growth stacks on top. At #3809 head `c7b58dcc`, Rust SDK run 47255732366 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18722532 (job 144783345538) | 18703360 | 18733056 |
+| bitget | 3075109 (job 144783346404) | 3068928 | 3086336 |
+| hyperliquid | 2578347 (job 144783346462) | 2567168 | 2588672 |
+
+## 2026-12-04 — #3809 raises caps at abbafffc
+
+AGT-145 (#3809) At #3809 head `abbafffc`, Rust SDK run 47280389332 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18738601 (job 144864967538) | 18733056 | 18749440 |
+| lighter | 2520712 (job 144864968340) | 2518016 | 2531328 |
+
+## 2026-12-04 — #3809 raises caps at 4015e3e2
+
+AGT-145 (#3809) At #3809 head `4015e3e2`, Rust SDK run 47287290055 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| backpack | 2356837 (job 144887830758) | 2355200 | 2367488 |
+| bitunix | 2237685 (job 144887830791) | 2236416 | 2248704 |
+| bybit | 2863455 (job 144887830784) | 2862080 | 2874368 |
+
+## 2026-12-04 — #3809 raises caps at 97716d78
+
+Hyperliquid burst batching. At #3809 head `97716d78`, Rust SDK run 47290438188 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+Raised in commit `71e24316`.
+
+Growth against master `07fe166d` (#3809's base; master run 47290141569 measures blofin 2325298 B and
+kucoinspot 2821334 B): blofin +6036 B, kucoinspot +10799 B. Cause: #3809's cross-command batching code
+in `sdk-rs/engine` (shared row execution), which every venue family links. Master already sat under the
+10 KiB reserve for both (5326 B and 10026 B left), so the growth crossed the byte ceiling.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| blofin | 2331334 (job 144898295293) | 2330624 | 2341888 |
+| kucoinspot | 2832133 (job 144898295271) | 2831360 | 2842624 |
+
+## 2026-12-01 — #3869 Binance, BingX and Bitget Unknown telemetry raises the combined cap
+
+#3869 wires the engine-sealed Unknown telemetry hook into Binance, BingX and Bitget.
+At PR head `a75d9778a4d`, Rust SDK run 46532734249 fails `replay combined consumers`
+(job 142251516990): `combined wasm 18286298 exceeds 18285568 bytes`. Every family
+fits. Rule 17 gives ceil((18286298 + 10 KiB) / 1 KiB) KiB = 18296832.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18286298 | 18285568 | 18296832 |
+
+## 2026-12-04 — #3869 raises caps at 3332a814
+
+unknown-outcome telemetry (#3869) At #3869 head `3332a814`, Rust SDK run 47264683201 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18710558 (job 144812967548) | 18703360 | 18721792 |
+| bitget | 3071119 (job 144812967612) | 3068928 | 3082240 |
+
+## 2026-12-04 — #3869 raises caps at f3dab01a
+
+unknown-telemetry (#3869) At #3869 head `f3dab01a`, Rust SDK run 47280449860 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18726137 (job 144865108748) | 18721792 | 18737152 |
+
+## 2026-12-04 — #3869 raises caps at 662786f9
+
+Unknown telemetry for binance, bingx and bitget, after the master merge of e2979bc4. At #3869 head `662786f9`, Rust SDK run 47303703716 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `e2979bc4` (this PR's base; master run 47303447397): bingx +3518 B (master 2480622 B), combined +9571 B (master 18745975 B).
+Cause: #3869's Unknown-outcome telemetry in `sdk-rs/venues/binance`, `bingx` and `bitget`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18755546 (job 144942017180) | 18749440 | 18765824 |
+| bingx | 2484140 (job 144942017396) | 2481152 | 2494464 |
+
+## 2026-12-04 — #4090 typed expected-refusal causes
+
+These initial BingX, OKX and combined caps were set by commit
+`739f49447cca0cfc113e220d08f87ec256c002fe`.
+
+At #4090 head `e00e1ae90dc2d61d72deea271dad8f2628f52cbc`, Rust SDK run
+[47311875437](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47311875437)
+builds GitHub merge ref `6909be6a404ec4dbc96dcb46715abb2545ff3512` over master
+`e2979bc4aeda6503a91aa0fdc3828a1b712b2b84`. Typed refusal classification,
+structured notices and propagation add 583 B to BingX, 1329 B to OKX and 3679 B
+to combined versus that master's run 47303447397. The old caps had 530 B, 482 B
+and 3465 B left, so each crosses its ceiling.
+
+The family artifacts were downloaded and their seals, source/run, module hashes
+and current input fingerprints validated by `update-wasm-caps.mjs`. Combined
+consumers passed 52 tests before the byte-cap gate reported the matching web and
+Node measurement below (SHA-256 `b64c688989d2e4c8354ac2775bcc3361974fe90fa18b4d4ed56217abb833e5a5`).
+Rule 17 restores the 10 KiB reserve, rounded up to KiB; no code/profile changes.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bingx | 2481205 (job 144969977488) | 2481152 | 2492416 |
+| okx | 2348879 (job 144969977854) | 2348032 | 2359296 |
+| combined | 18749654 (job 144969976725) | 18749440 | 18760704 |
+
+## 2026-12-04 — #4090 measured caps after merging master
+
+The cap-setting commit is the direct child of merge
+`fd3a0a7e23c1f43ca849bad96e7e557e587e2fb3` with subject
+`chore(wasm): set merged TEAL-208 caps from CI`; it adds this entry and sets
+the changed caps below. OKX retains its cap from `739f49447cca0cfc113e220d08f87ec256c002fe`;
+the merged measurement gives the same target. Both #3869 and #4090 history entries remain.
+
+Rust SDK run [47316728942](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47316728942)
+measures the merged source through CI merge ref
+`57225daf771cdaac87e9e0c18764260367e40129`. Downloaded family artifacts pass
+seal, run, source fingerprint and module hash validation. Web and Node sizes
+are equal for these modules. Each target is exactly
+`ceil((measured + 10240) / 1024) * 1024`, without taking the branch maximum.
+The combined package is from the same CI run; both modules have SHA-256
+`b3c05762407ac4c6d7eec4f1751f939d2e68d5adf82b577ee6b2b67e5e225b5f`.
+
+Against master `de45f62cbc470f8b91fecdc5219a7a78119d4940` artifacts from run
+47316187277, growth is BingX +576 B (2484140 B), Bitget +1515 B (3085651 B),
+OKX +1329 B (2347550 B), and combined +3668 B (18755546 B). It comes from
+the typed refusal classifiers and structured notice metadata; build profiles
+are unchanged. All family jobs completed; Bitget alone exceeded its ceiling.
+
+| module | measured B | cap at merge | measured cap B |
+| --- | ---: | ---: | ---: |
+| bingx | 2484716 (job 144986761521) | 2494464 | 2495488 |
+| bitget | 3087166 (job 144986761681) | 3086336 | 3097600 |
+| okx | 2348879 (job 144986761582) | 2359296 | 2359296 |
+| combined | 18759214 (job 144986760066) | 18765824 | 18769920 |
+
+## 2026-12-04 — #4087 raises caps at 94f2bfb7
+
+TEAL-292 (#4087) At #4087 head `94f2bfb7`, Rust SDK run 47287678253 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitget | 3069296 (job 144889117168) | 3068928 | 3080192 |
+
+## 2026-12-04 — #4087 raises caps at 0a92be89
+
+Bitget lost-row cancel, after the master merge of e2979bc4. At #4087 head `0a92be89`, Rust SDK run 47304514237 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `e2979bc4` (this PR's base; master run 47303447397): bitget +8471 B (master 3081976 B), combined +8258 B (master 18745975 B).
+Cause: #4087's lost-row cancel and UTA preset routing in `sdk-rs/venues/bitget`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18754233 (job 144945020016) | 18749440 | 18764800 |
+| bitget | 3090447 (job 144945020081) | 3086336 | 3101696 |
+
 ## 2026-12-04 — #4089 raises caps at ad61fdaf
 
 OKX/Bybit retire refused public topics (round 4). At #4089 head `ad61fdaf`, Rust SDK run 47354503818 measures the modules below over

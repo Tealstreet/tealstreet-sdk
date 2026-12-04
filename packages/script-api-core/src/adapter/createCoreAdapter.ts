@@ -28,6 +28,7 @@ import type {
 } from '../api/CoreApi.types';
 import type { CoreAdapter } from './AdapterContext';
 import type { HostBindings, HostExchange, HostWriteEvent } from './HostBindings';
+import { ownerChangedBeforeSend, ScriptOwnerChangedError } from './ScriptOwnerChangedError';
 
 import { OrderStatus } from '@tealstreet/safe-cex/src/types';
 
@@ -155,7 +156,9 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
 
   /** Fires the host's write observer, success or failure, from inside the
    *  body — a wrapper outside it could not see a partial `orderIds` on a
-   *  thrown `closePosition`. */
+   *  thrown `closePosition`. It never consults the host's owner: a reply that
+   *  lands after a replacement is still the venue's outcome, and a host that
+   *  retires a binding decides itself what to publish. */
   const observe = (
     method: string,
     account: string,
@@ -203,6 +206,33 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
   };
 
   return {
+    captureAccountOwners: () => {
+      const names = new Set([
+        ...host.readAllAccounts().map((account) => account.name),
+        ...host.readStreamingAccounts(),
+        host.readActiveAccount(),
+      ]);
+      // A host may throw for an account with no live connection (the web
+      // does); that account is unbound for this run and refuses only its own writes.
+      const owners = new Map<string, HostExchange | undefined>();
+      for (const account of names) {
+        try {
+          owners.set(account, host.getExchange(account));
+        } catch {
+          owners.set(account, undefined);
+        }
+      }
+      return (account) => {
+        const owner = owners.get(account);
+        // Pre-send: a host refusal here propagates, as master's lookup did.
+        const current = host.getExchange(account);
+        if (owner === undefined && current === undefined) {
+          throw new Error(`exchange not connected for account '${account}'`);
+        }
+        if (current !== owner) throw ownerChangedBeforeSend(account);
+      };
+    },
+
     // ── Ambient ──────────────────────────────────────────────────────────
     getActiveAccount: () => host.readActiveAccount(),
     getActiveAccounts: () => host.readStreamingAccounts(),
@@ -420,11 +450,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
     closePosition: async (opts: Omit<ClosePositionOpts, 'account'>, account) => {
       const intent = capturePlacementIntent();
       guardWrites();
-      // Fail fast on a disconnected account, but do NOT reuse this handle for
-      // the writes: `closePosition` awaits once per leg, and a reconnect in
-      // that window disposes the exchange and builds a new one under the same
-      // name, so a hedge-mode second leg would be sent to a dead object.
-      requireExchange(account);
+      const exchange = requireExchange(account);
       const summary = `closePosition ${opts.symbol}${opts.side ? ` ${opts.side}` : ''}`;
       const orderIds: string[] = [];
       try {
@@ -436,13 +462,19 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
         );
         if (candidates.length === 0) return { orderIds: Object.freeze([]) };
         const market = requireMarket(opts.symbol, account);
+        let sentLegs = 0;
         for (const position of candidates) {
+          // The next leg's pre-send fence. A host may refuse here itself (the
+          // web throws on a retired binding); either way the catch records the
+          // legs already sent without consulting the host again.
+          if (sentLegs > 0 && host.getExchange(account) !== exchange) {
+            throw new ScriptOwnerChangedError('closePosition', account, sentLegs, orderIds);
+          }
           // `position.contracts` is BASE and `placeOrder.amount` is NATIVE —
           // they differ by `contractSize`, so the old fallback asked a
           // thousandfold on OKX's `DOGE-USDT-SWAP` and a fraction of the
           // position on a Bybit inverse market. `opts.amount` is already
           // native by contract; only the fallback needed converting.
-          const exchange = requireExchange(account);
           const amount =
             opts.percent !== undefined
               ? roundPercentageCloseSize(nativePositionSize(position, market), opts.percent, market, exchange.name)
@@ -468,6 +500,7 @@ export const createCoreAdapter = (host: HostBindings): CoreAdapter => {
               reduceOnly: true,
             } as PlaceOrderOpts),
           );
+          sentLegs += 1;
           for (const id of ids ?? []) orderIds.push(id);
         }
         observe('closePosition', account, summary, true, { orderIds });

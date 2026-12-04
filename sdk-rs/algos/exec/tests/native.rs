@@ -1733,3 +1733,51 @@ async fn a_symbol_scoped_sweep_skips_symbols_the_nuke_already_cancelled() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn expired_action_fence_ends_activity_without_continuing_commands() {
+    LocalSet::new()
+        .run_until(async {
+            let port = Rc::new(Port::default());
+            let cx = AlgoCx::new(port.clone(), Scope::new());
+            let allowed = Rc::new(Cell::new(true));
+            let fence = {
+                let allowed = allowed.clone();
+                Rc::new(move || {
+                    if allowed.get() {
+                        Ok(())
+                    } else {
+                        Err("retired".into())
+                    }
+                })
+            };
+            ExecFactory::default()
+                .handle_guarded(
+                    r#"{"symbol":"BTCUSDT","command":"cancel; lev 3","reqId":"r"}"#,
+                    &cx,
+                    port.clone(),
+                    fence,
+                )
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert_eq!(port.commands.borrow().len(), 1);
+            allowed.set(false);
+            port.replies
+                .borrow_mut()
+                .remove(0)
+                .send(Ok("[]".into()))
+                .unwrap();
+            tokio::task::yield_now().await;
+            assert_eq!(port.commands.borrow().len(), 1);
+            let events = port.events.borrow();
+            let states: Vec<_> = events
+                .iter()
+                .filter(|(op, _)| op == "algo:activity")
+                .map(|(_, state)| state)
+                .collect();
+            assert_eq!(states.first().unwrap()["status"], "running");
+            assert_eq!(states.last().unwrap()["status"], "failed");
+            assert!(!events.iter().any(|(op, _)| op == "exec-result"));
+        })
+        .await;
+}

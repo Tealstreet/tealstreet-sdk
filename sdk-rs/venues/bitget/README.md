@@ -92,8 +92,17 @@ never retried. This is the recorded stop-after-UNKNOWN parity exception
 Venue-authored terminal write failures retain acknowledged IDs and name the
 unconfirmed request with
 `We couldn’t confirm this change. Check your open orders before trying again.`; the companion
-`order.outcome_unknown` event reports the command, acknowledged count and
-unconfirmed request. Engine-sealed failures retain the engine's canonical text. History reads page executions, orders, income and public trades
+`order.outcome_unknown` event emits once for native uncertainty or an engine-sealed
+Unknown, including frame-fed HTTP and transport failures. Its fields match NX
+#9262: `command` is `command-<ID>`, `outcome` is `unknown`, `request` is the opaque
+decimal request ID, and optional numeric `status` is limited to 100–599.
+`placedOrderIds` admits 1–32 decimal digits per ID; `unknownIndices` admits
+indices 0–65535. Both comma-separated lists retain at most 16 entries, with
+placed IDs also stopping at the engine's 512-byte field limit without splitting
+an ID. A plan cancel whose confirming read cannot prove the plan gone reports the
+answered cancel's request and status. No URL, query, body or signed payload enters
+these fields. Engine-sealed
+failures retain the engine's canonical text. History reads page executions, orders, income and public trades
 into the engine query shapes and reject incomplete financial results.
 
 After a placement refusal, dispatch follows the legacy TS path: Classic
@@ -125,15 +134,30 @@ own symbol routes its cancel.
 
 A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or a
 page engine's later source snapshot) is cancelled from that kept copy, by its own
-symbol and plan type, in `CancelOrders` and `CancelOrdersWithSymbols` alike
+symbol and plan type, in `CancelOrders`, `CancelOrdersWithSymbols` and symbol-wide
+`CancelSymbolOrders` alike
 (AGT-394; Sentry TEALSTREET-NEXT-DZG, where Bitget LOCAL users could not cancel
 orders their Open Orders still showed). A trigger order's copy is used only while
 its plan entry still names its route; a later source frame without it leaves the
-copy unsent rather than guessing a plan type or endpoint. 25204 ends it as done,
+copy unsent rather than guessing a plan type or endpoint. A UTA entry preset can
+also prove its regular cancel route from its listed or kept limit parent on the
+same symbol, when neither has strategy metadata. Naming the entry with its
+dropped presets then sends one regular cancel for their shared native identity;
+a preset named alone still refuses rather than cancelling its entry. 25204 ends it as done,
 like a listed row; an Unknown or refused answer keeps the copy and is never
 resent. An entry's presets share its native id, so its accepted or 25204 cancel
 also ends the kept copies of `<id>__stop_loss` / `<id>__take_profit` that name
 it as parent, with no second cancel; a stream frame ending the entry does too.
+A kept copy is not proof the order is open: one a `CancelSymbolOrders` sweeps in
+unnamed ends as done on a per-order or top-level "does not exist" (24056, 25204,
+40768, `notExistend`), without failing the command (TEAL-292). A named copy's answer
+reads as a listed row's. That answer counts only from the endpoint that holds the
+order, so a kept TP/SL leg of a trigger is swept only on its proven strategy route
+(UTA `uta_tpsl`). A Classic `normal_plan` trigger's legs name no cancel-plan type
+and would reach the regular batch, so they stay unsent and kept, named or swept. The sweep sends one cancel per order: an acknowledged
+placement already reached by a listed or kept row under its native, parent or
+client id is not sent again, and a "does not exist" for an order the same command
+already confirmed cancelled is done.
 An id with no row, acknowledgement or kept copy is still refused NotSent and
 never guessed onto a symbol: "Open orders are still loading" while the store's
 orders are unloaded, otherwise "isn’t among your open orders".

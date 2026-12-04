@@ -179,7 +179,127 @@ struct Run {
     native_ids: Vec<String>,
     error: Option<VenueError>,
 }
+
+const UNKNOWN_LIST_CAP: usize = 16;
+
+fn bounded_unknown_list<T: AsRef<str>>(entries: impl Iterator<Item = T>) -> String {
+    let mut list = String::new();
+    for entry in entries.take(UNKNOWN_LIST_CAP) {
+        let entry = entry.as_ref();
+        let separator = usize::from(!list.is_empty());
+        if list.len() + separator + entry.len() > safe_cex_engine::log::MAX_LOG_BYTES {
+            break;
+        }
+        if separator != 0 {
+            list.push(',');
+        }
+        list.push_str(entry);
+    }
+    list
+}
+
+fn unknown_indices(error: &VenueError) -> impl Iterator<Item = usize> + '_ {
+    error
+        .elements
+        .iter()
+        .flat_map(|elements| elements.iter())
+        .filter_map(|element| {
+            matches!(
+                element.result,
+                safe_cex_engine::write_plan::ElementResult::Unknown { .. }
+            )
+            .then_some(element.element.index)
+        })
+}
+
+fn unknown_event<'a>(
+    command: CommandId,
+    request: Option<safe_cex_engine::RequestId>,
+    status: Option<u16>,
+    order_ids: impl Iterator<Item = &'a str>,
+    indices: impl Iterator<Item = usize>,
+) -> safe_cex_engine::LogEvent {
+    let order_ids =
+        bounded_unknown_list(order_ids.filter(|id| {
+            (1..=32).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_digit())
+        }));
+    let indices = bounded_unknown_list(
+        indices
+            .filter(|index| u16::try_from(*index).is_ok())
+            .map(|index| index.to_string()),
+    );
+    let mut fields = vec![
+        ("command", format!("bingx-perp-{command}").into()),
+        ("outcome", "unknown".into()),
+        ("placedOrderIds", order_ids.into()),
+        ("unknownIndices", indices.into()),
+    ];
+    if let Some(request) = request {
+        fields.push(("request", request.0.to_string().into()));
+    }
+    if let Some(status) = status.filter(|status| (100..=599).contains(status)) {
+        fields.push(("status", u32::from(status).into()));
+    }
+    safe_cex_engine::LogEvent {
+        level: safe_cex_engine::Level::Warn,
+        code: "order.outcome_unknown",
+        message: safe_cex_engine::UNKNOWN_OUTCOME_TEXT.into(),
+        fields,
+    }
+}
+
+pub fn engine_unknown_telemetry(
+    facts: &safe_cex_engine::EngineUnknownOutcome<'_>,
+) -> safe_cex_engine::LogEvent {
+    unknown_event(
+        facts.command,
+        Some(facts.request),
+        facts.status,
+        facts
+            .error
+            .partial
+            .iter()
+            .flat_map(|partial| partial.order_ids.iter())
+            .map(String::as_str),
+        unknown_indices(facts.error),
+    )
+}
+
 impl Run {
+    /// A venue-decoded Unknown seals its command at once, so it reports here; an
+    /// engine-sealed Unknown reports through the engine hook instead.
+    fn emit_native_unknown(
+        &self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        status: u16,
+        sealed: &VenueError,
+    ) {
+        let event = unknown_event(
+            command,
+            None,
+            Some(status),
+            self.native_ids.iter().map(String::as_str),
+            unknown_indices(sealed),
+        );
+        cx.event(event.level, event.code, event.message, event.fields);
+    }
+
+    /// An engine-refused proven reply seals here too, so its Unknown reports once
+    /// with the same scrubbed fields; an unreportable field never drops the event.
+    fn fail_reporting(
+        &self,
+        cx: &mut Cx<'_, Pending>,
+        request: &Request,
+        status: u16,
+        error: VenueError,
+    ) {
+        let unknown = error.outcome == Some(Outcome::Unknown);
+        if cx.fail_plan(&request.plan, error.clone()).is_ok() && unknown {
+            self.emit_native_unknown(cx, request.command, status, &error);
+        }
+    }
+
     /// Every terminal names the legs a cascade left unresolved or unchecked.
     fn failure(&self, error: VenueError) -> VenueError {
         let mut error = self.writes.failure(error);
@@ -1004,6 +1124,27 @@ impl Trading {
             .record_failure(request.write, &request.call, error.clone());
         run.failure(error)
     }
+
+    /// A proven reply the engine refused to record fails like any other terminal.
+    fn fail_response(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: &Request,
+        status: u16,
+        error: VenueError,
+    ) {
+        let error = self.journal_failure(request, error);
+        match self
+            .jobs
+            .get(&request.command)
+            .filter(|run| run.plan.owner() == request.plan.owner())
+        {
+            Some(run) => run.fail_reporting(cx, request, status, error),
+            None => {
+                let _ = cx.fail_plan(&request.plan, error);
+            }
+        }
+    }
     pub fn on_failed(
         &mut self,
         cx: &mut Cx<'_, Pending>,
@@ -1195,9 +1336,8 @@ impl Trading {
             ) {
                 Ok(_) => Ok(ids),
                 Err(error) => {
-                    let error = self
-                        .journal_failure(&request, error.venue_error().outcome(Outcome::Unknown));
-                    let _ = cx.fail_plan(&request.plan, error);
+                    let error = error.venue_error().outcome(Outcome::Unknown);
+                    self.fail_response(cx, &request, response.status, error);
                     return;
                 }
             }
@@ -1217,7 +1357,7 @@ impl Trading {
                             },
                             Intent::Place,
                         ),
-                        Verdict::Refused(_) | Verdict::RefusedResend(_)
+                        Verdict::Refused(_) | Verdict::RefusedCause(_) | Verdict::RefusedResend(_)
                     )
             });
             let partial_note = self
@@ -1285,9 +1425,8 @@ impl Trading {
             let fact = match cx.classify_write(&request.context, table, native.as_ref(), message) {
                 Ok(fact) => fact,
                 Err(error) => {
-                    let error = self
-                        .journal_failure(&request, error.venue_error().outcome(Outcome::Unknown));
-                    let _ = cx.fail_plan(&request.plan, error);
+                    let error = error.venue_error().outcome(Outcome::Unknown);
+                    self.fail_response(cx, &request, response.status, error);
                     return;
                 }
             };
@@ -1316,7 +1455,7 @@ impl Trading {
             let replace_refused = matches!(call, Call::Replace { .. })
                 && matches!(
                     fact.verdict(),
-                    Verdict::Refused(_) | Verdict::RefusedResend(_)
+                    Verdict::Refused(_) | Verdict::RefusedCause(_) | Verdict::RefusedResend(_)
                 );
             let fact = if envelope.as_ref().is_ok_and(|e| e.code == 0) {
                 // A code-0 reply that still failed did not prove its change (EM6, DZG).
@@ -1349,9 +1488,8 @@ impl Trading {
             ) {
                 Ok(grant) => grant,
                 Err(error) => {
-                    let error = self
-                        .journal_failure(&request, error.venue_error().outcome(Outcome::Unknown));
-                    let _ = cx.fail_plan(&request.plan, error);
+                    let error = error.venue_error().outcome(Outcome::Unknown);
+                    self.fail_response(cx, &request, response.status, error);
                     return;
                 }
             };
@@ -1366,8 +1504,7 @@ impl Trading {
                         self.queue(cx, credentials, request);
                     }
                     Err(error) => {
-                        let error = self.journal_failure(&request, error.venue_error());
-                        let _ = cx.fail_plan(&request.plan, error);
+                        self.fail_response(cx, &request, response.status, error.venue_error());
                     }
                 }
                 return;
@@ -1513,12 +1650,14 @@ impl Trading {
         // An ordered write continues only from this call's accepted DATA.
         if uncertain {
             let error = run.failure(run.error.clone().unwrap_or_else(|| unknown(UNKNOWN_WORDS)));
-            let _ = cx.fail_plan(&request.plan, error);
+            if cx.fail_plan(&request.plan, error.clone()).is_ok() {
+                run.emit_native_unknown(cx, request.command, response.status, &error);
+            }
             return;
         }
         if Self::settle_call(cx, run, &request).is_err() {
             let error = run.failure(unknown("BingX write settlement refused"));
-            let _ = cx.fail_plan(&request.plan, error);
+            run.fail_reporting(cx, &request, response.status, error);
             return;
         }
         self.advance(cx, credentials, request.command);
@@ -1573,7 +1712,7 @@ impl Trading {
             let cause = VenueError::new("BingX follow-up settlement refused");
             run.abandon(&cause);
             let error = run.failure(cause);
-            let _ = cx.fail_plan(&request.plan, error);
+            run.fail_reporting(cx, &request, response.status, error);
             return;
         }
         self.advance(cx, credentials, request.command);
