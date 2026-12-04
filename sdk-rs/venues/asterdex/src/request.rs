@@ -314,7 +314,11 @@ impl AsterDex {
         if let Pending::Trade(trade) = &request.pending
             && let Some((plan, slot)) = trade.plan()
         {
-            match cx.plan_leg_context_with_intent(plan, slot, trade.intent()) {
+            let leg = match trade.intent() {
+                Some(intent) => cx.plan_leg_context_with_intent(plan, slot, intent),
+                None => cx.plan_leg_context(plan, slot),
+            };
+            match leg {
                 Ok(leg) => request.read = Some(leg),
                 Err(error) => {
                     self.on_request_failed(cx, request.pending, &error.venue_error().message);
@@ -356,7 +360,10 @@ impl AsterDex {
             (Pending::Trade(trade), Some(slot)) => {
                 let intent = trade.intent();
                 trade.resume(plan.clone(), slot.clone());
-                cx.plan_leg_context_with_intent(plan, &slot, intent)
+                match intent {
+                    Some(intent) => cx.plan_leg_context_with_intent(plan, &slot, intent),
+                    None => cx.plan_leg_context(plan, &slot),
+                }
             }
             _ => Err(safe_cex_engine::request_context::Error::State),
         };

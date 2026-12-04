@@ -3685,3 +3685,101 @@ Cause: #3989's GRVT entry-cancel cascade in `sdk-rs/venues/grvt`.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18943057 (job 145188454226) | 18892800 | 18954240 |
+
+## 2026-12-03 — #3983 raises the AsterDEX family and combined caps
+
+At #3983 head `8df99792` (master `00a46feb` merged in), Rust SDK run 47022538340 fails
+`wasm family (asterdex)` (job 143968231269) with `venue wasm 2490655 exceeds 2480128
+bytes`, and `combined consumers` (job 143968231214) with `combined wasm 18509508
+exceeds 18492416 bytes`. Master `00a46feb` alone measures asterdex 2469766 B (sealed
+`wasm-family-asterdex`, run 46900713205) and combined 18494919 B, so this PR's own
+growth is 20889 B in the family and 14589 B combined: TEAL-181's AsterDEX entry-cancel
+TP/SL cascade. The job's combined ceiling was 18492416 B; merging master's bot #4014 restore
+(`9788c222`) then raised it to 18505728 B, the cap before this raise. Rule 17 gives
+ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| asterdex | 2490655 | 2480128 | 2501632 |
+| combined | 18509508 | 18505728 | 18520064 |
+
+## 2026-12-04 — #3983 raises the combined cap at fbee299e
+
+TEAL-181 adds the AsterDEX entry-cancel TP/SL cascade. After merging master `a2bf5190`, #3983 head `fbee299e`
+measures `replay combined consumers` at 18648344 (job 144767673005); every venue family passes. Rule 17 gives
+ceil((18648344 + 10 KiB) / 1 KiB) KiB = 18659328.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18648344 | 18637824 | 18659328 |
+
+## 2026-12-04 — #3983 raises caps at cb65e3ac
+
+After merging master `73a091de` (#4071 raised every family), TEAL-181's AsterDEX cascade growth stacks on top. At #3983 head `cb65e3ac`, Rust SDK run 47255723978 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18715491 (job 144783298494) | 18703360 | 18725888 |
+| asterdex | 2518091 (job 144783298493) | 2506752 | 2529280 |
+
+## 2026-12-04 — #3983 raises caps at 3cbc5047
+
+TEAL-181 (#3983) At #3983 head `3cbc5047`, Rust SDK run 47280283208 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18735670 (job 144864537805) | 18725888 | 18746368 |
+
+## 2026-12-04 — #3983 raises caps at 9edcaa4a
+
+AsterDEX entry-cancel cascade, after the master merge of e2979bc4. At #3983 head `9edcaa4a`, Rust SDK run 47303687393 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `e2979bc4` (this PR's base; master run 47303447397): asterdex +26152 B (master 2505309 B), combined +18741 B (master 18745975 B).
+Cause: #3983's entry-cancel TP/SL cascade in `sdk-rs/venues/asterdex` (asterdex family and the combined package).
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18764716 (job 144942067304) | 18749440 | 18775040 |
+| asterdex | 2531461 (job 144942068323) | 2529280 | 2542592 |
+
+## 2026-12-04 — #3983 raises caps at ff30aae6
+
+AsterDEX entry-cancel cascade, after the master merge of 36d445df. At #3983 head `ff30aae6`, Rust SDK run 47339279986 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+Growth against master `36d445df` (this PR's base; master run 47338901885, job 145062083287 measures combined 18759203 B): combined +18790 B.
+Cause: #3983's entry-cancel TP/SL cascade in `sdk-rs/venues/asterdex`, in the combined package.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18777993 (job 145063447305) | 18775040 | 18788352 |
+
+## 2026-12-04 — #3983 raises caps at 1b4f02c2
+
+AsterDEX entry-cancel cascade, after master 962715d6. At #3983 head `1b4f02c2`, Rust SDK run 47360680240 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `962715d6` (CI's merged master; master run 47360167352): combined +18713 B (master 18781166 B).
+Cause: #3983's AsterDEX entry-cancel TP/SL cascade in `sdk-rs/venues/asterdex`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18799879 (job 145138118291) | 18788352 | 18810880 |
+
+## 2026-12-04 — #3983 raises caps at f89d3c2c
+
+AsterDEX entry-cancel cascade (TEAL-181) final, after master aeb9a994. At #3983 head `f89d3c2c`, Rust SDK run 47390982435 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `aeb9a994` (CI's merged master; master run 47390681594): combined +21343 B (master 18943057 B).
+Cause: #3983's AsterDEX entry-cancel TP/SL cascade in `sdk-rs/venues/asterdex`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18964400 (job 145245513307) | 18954240 | 18974720 |
