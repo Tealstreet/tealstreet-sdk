@@ -1,12 +1,15 @@
 /**
  * Persistent bottom "footer" — a Claude-Code-style status line pinned to the
- * last terminal row, showing always-on live data (connection, account, balance,
- * PnL, …). Counterpart to the top alert bar (`status-line.ts`): the top bar is
- * transient (warn/error events that auto-dim), the footer is always-on.
+ * last terminal rows, showing always-on live data (connection, account, balance,
+ * PnL, …). Counterpart to the alert bar (`status-line.ts`), which sits directly
+ * above it: the alert bar is transient (warn/error events that auto-dim), the
+ * footer is always-on.
  *
  * Surface mechanics (shared with the top bar via `scroll-region.ts`):
  *  - Reserves the bottom TWO rows through the coordinator (a divider rule +
- *    the content line), so the scroll region becomes `[topReserved+1, rows-2]`.
+ *    the content line); the scroll region is `[1, rows - 2 - alert rows]`.
+ *    Inside tmux/screen the coordinator applies no region (it would cost the
+ *    user their scrollback, TEAL-53), and the footer draws nothing.
  *    The readline prompt then sits at the bottom of the region — above the
  *    divider + footer — and scrolling output never touches them.
  *  - Redraws on a timer (live data changes without user input) and after a
@@ -27,7 +30,7 @@
 import chalk from 'chalk';
 import { captureStorageSession, onStorageOwnerChange } from './storage-context';
 
-import { addResizeListener, reserveBottom, resumeRegion, suspendRegion } from './scroll-region';
+import { addResizeListener, regionActive, reserveBottom, resumeRegion, suspendRegion } from './scroll-region';
 import { BRAND } from './brand';
 import { G, terminalText } from './console-glyphs';
 
@@ -106,7 +109,7 @@ export function setFooterRenderer(fn: () => { left: string; right: string }): vo
  * addressing row 0. The coordinator already leaves the region full-screen when
  * the terminal is this short; this guards the direct draws too.
  */
-const hasRoom = (): boolean => rows() >= FOOTER_HEIGHT;
+const hasRoom = (): boolean => rows() >= FOOTER_HEIGHT && regionActive();
 
 function drawFooter(): void {
   if (!enabled || suspended || !isTty() || !hasRoom()) return;
@@ -140,9 +143,9 @@ function drawDivider(): void {
 }
 
 /** Clear both reserved bottom rows without disturbing the prompt cursor. */
-function blankFooterRows(): void {
+function blankFooterRows(released = false): void {
   lastContentLine = null;
-  if (!isTty() || !hasRoom()) return;
+  if (!isTty() || (!released && !hasRoom())) return;
   process.stdout.write(
     SAVE_CURSOR + moveTo(dividerRow(), 1) + CLEAR_ROW + moveTo(contentRow(), 1) + CLEAR_ROW + RESTORE_CURSOR,
   );
@@ -194,8 +197,9 @@ export function disableFooter(): void {
     removeResizeListener();
     removeResizeListener = null;
   }
-  reserveBottom(0); // release the bottom reservation (top bar's is preserved)
-  blankFooterRows();
+  const hadRoom = hasRoom();
+  reserveBottom(0); // release the bottom reservation (the alert bar's is preserved)
+  if (hadRoom) blankFooterRows(true);
 }
 
 /** Reset the region before an alt-screen takeover (watch modes). */

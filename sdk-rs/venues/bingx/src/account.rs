@@ -1490,7 +1490,7 @@ impl Account {
                 snapshot,
                 read_epoch,
                 mut rows,
-                metas,
+                mut metas,
                 skipped,
                 unproven,
                 issues,
@@ -1524,6 +1524,17 @@ impl Account {
                     .cloned()
                     .collect();
                 let kept_ids: Vec<String> = kept.iter().map(|order| order.id.clone()).collect();
+                // The amendment metadata copy keeps the same id as the stored row.
+                for row in rows
+                    .iter_mut()
+                    .chain(metas.iter_mut().map(|meta| &mut meta.0))
+                {
+                    let known = cx
+                        .store
+                        .order(&row.id)
+                        .and_then(|o| o.client_order_id.clone());
+                    keep_client_order_id(row, known.as_deref());
+                }
                 let fresh: Vec<Order> = rows.clone();
                 rows.extend(kept);
                 // Rows and venue-side order state change together, only for the
@@ -2002,6 +2013,14 @@ impl Account {
             order.filled = order.filled.max(order.amount);
         }
         order.remaining = (order.amount - order.filled).max(0.0);
+        // Before the metadata copy, so amendment metadata matches the stored row.
+        if order.status == OrderStatus::Open && order.kind != OrderType::Market {
+            let known = cx
+                .store
+                .order(&order.id)
+                .and_then(|o| o.client_order_id.clone());
+            keep_client_order_id(&mut order, known.as_deref());
+        }
         if native.complete_metadata() {
             self.observations.push(observation(order.clone(), &native));
         }
@@ -2233,6 +2252,20 @@ fn original_protection(native: &NativeOrder<'_>) -> Option<crate::trading::prote
         price_protect: scalar(native.price_protect)?,
         position_id: scalar(native.position_id)?,
     })
+}
+
+/// A BingX order's client ID never changes, so a row that omits the optional
+/// field, or sends it empty, keeps the one already known; a bracket entry's
+/// link lives there (TEAL-179).
+fn keep_client_order_id(order: &mut Order, known: Option<&str>) {
+    if order
+        .client_order_id
+        .as_deref()
+        .is_none_or(|id| id.trim().is_empty())
+        && let Some(known) = known.filter(|id| !id.trim().is_empty())
+    {
+        order.client_order_id = Some(known.to_owned());
+    }
 }
 
 pub(crate) fn map_order(native: &NativeOrder<'_>, cx: &Cx<'_, Pending>) -> Option<Order> {

@@ -30,6 +30,7 @@ const ENGINE_UNKNOWN_TEXT: &str =
 pub enum Pending {
     Trade(trading::Request),
     ProtectiveReference(Box<trading::ReferenceRead>),
+    PriceBand(Box<trading::BandRead>),
 }
 impl Pending {
     fn into_trade(self) -> Option<trading::Request> {
@@ -46,6 +47,8 @@ struct TestVenue {
     acknowledgements: Vec<(bool, bool)>,
     admitted_entries: usize,
     original: Option<trading::protection::Original>,
+    reconciles: usize,
+    band: Option<trading::PriceBand>,
 }
 impl Venue for TestVenue {
     type Pending = Pending;
@@ -78,9 +81,16 @@ impl Venue for TestVenue {
             mark: 100.0,
             ..Ticker::default()
         }]);
-        for source in [StopTriggerType::LastPrice, StopTriggerType::MarkPrice] {
+        for source in [
+            StopTriggerType::LastPrice,
+            StopTriggerType::MarkPrice,
+            StopTriggerType::IndexPrice,
+        ] {
             self.trading
                 .observe_reference("BTCUSDT", source, 100.0, cx.now);
+        }
+        if let Some(band) = self.band.take() {
+            self.trading.observe_price_band("BTC-USDT", band, cx.now);
         }
         if let Some((order, raw, status)) = self.initial.take() {
             self.trading
@@ -90,20 +100,25 @@ impl Venue for TestVenue {
             cx.store.set_orders(vec![order]);
         }
     }
+    fn reconcile_uncertain(&mut self, _: &mut Cx<'_, Pending>, _: Option<&[String]>) {
+        self.reconciles += 1;
+    }
     fn on_open(&mut self, _: &mut Cx<'_, Pending>, _: SocketId) {}
     fn on_message(&mut self, cx: &mut Cx<'_, Pending>, _: SocketId, text: &str) {
-        let [last, mark]: [Option<f64>; 2] = serde_json::from_str(text).unwrap();
-        for (source, value) in [
-            (StopTriggerType::LastPrice, last),
-            (StopTriggerType::MarkPrice, mark),
-        ] {
+        let quotes: Vec<Option<f64>> = serde_json::from_str(text).unwrap();
+        let sources = [
+            StopTriggerType::LastPrice,
+            StopTriggerType::MarkPrice,
+            StopTriggerType::IndexPrice,
+        ];
+        for (source, value) in sources.into_iter().zip(quotes) {
             if let Some(value) = value {
                 self.trading
                     .observe_reference("BTCUSDT", source, value, cx.now);
                 cx.store.update_ticker("BTCUSDT", |t| match source {
                     StopTriggerType::LastPrice => t.last = value,
                     StopTriggerType::MarkPrice => t.mark = value,
-                    StopTriggerType::IndexPrice => unreachable!(),
+                    StopTriggerType::IndexPrice => t.index = value,
                 });
             }
         }
@@ -125,6 +140,11 @@ impl Venue for TestVenue {
                     .ok_or_else(|| "refused public reference".to_string());
                 self.trading
                     .reference_response(cx, Some(&self.credentials), *read, accepted);
+                return;
+            }
+            Pending::PriceBand(read) => {
+                self.trading
+                    .band_response(cx, Some(&self.credentials), *read, response);
                 return;
             }
         };
@@ -178,6 +198,7 @@ impl Venue for TestVenue {
                     .on_sign_failed(cx, Some(&self.credentials), request, error)
             }
             Pending::ProtectiveReference(read) => read.reject(cx, &error.message),
+            Pending::PriceBand(read) => read.reject(cx, &error.message),
         }
     }
     fn on_request_failed(&mut self, cx: &mut Cx<'_, Pending>, pending: Pending, error: &str) {
@@ -187,6 +208,7 @@ impl Venue for TestVenue {
                     .on_failed(cx, Some(&self.credentials), request, error)
             }
             Pending::ProtectiveReference(read) => read.reject(cx, error),
+            Pending::PriceBand(read) => read.reject(cx, error),
         }
     }
     fn on_sign_error(
@@ -201,6 +223,7 @@ impl Venue for TestVenue {
                     .on_sign_failed(cx, Some(&self.credentials), request, error)
             }
             Pending::ProtectiveReference(read) => read.reject(cx, &error.message),
+            Pending::PriceBand(read) => read.reject(cx, &error.message),
         }
     }
     fn on_timer(&mut self, _: &mut Cx<'_, Pending>, _: TimerId) {}
@@ -237,6 +260,10 @@ impl Venue for TestVenue {
 mod after_failure;
 #[path = "trading/allocation.rs"]
 mod allocation;
+#[path = "trading/entry_cancel_cascade.rs"]
+mod entry_cancel_cascade;
+#[path = "trading/price_band.rs"]
+mod price_band;
 #[path = "trading/shape.rs"]
 mod shape;
 
@@ -261,6 +288,14 @@ impl Harness {
         status: &str,
         original: Option<trading::protection::Original>,
     ) -> Self {
+        Self::with_band(initial, status, original, Some(btc_band()))
+    }
+    fn with_band(
+        initial: Option<(Order, &str)>,
+        status: &str,
+        original: Option<trading::protection::Original>,
+        band: Option<trading::PriceBand>,
+    ) -> Self {
         let (local, identities) =
             safe_cex_crypto::signer::LocalSigner::from_setup(safe_cex_crypto::signer::LocalSetup {
                 primary: Some(safe_cex_crypto::signer::LocalIdentity {
@@ -277,6 +312,8 @@ impl Harness {
             acknowledgements: Vec::new(),
             admitted_entries: 0,
             original,
+            reconciles: 0,
+            band,
             credentials: Credentials {
                 read: None,
                 primary: identities.primary.unwrap(),
@@ -348,11 +385,14 @@ impl Harness {
         self.collect();
     }
     fn quote(&mut self, last: Option<f64>, mark: Option<f64>) {
+        self.quote_all(last, mark, None);
+    }
+    fn quote_all(&mut self, last: Option<f64>, mark: Option<f64>, index: Option<f64>) {
         self.engine.handle(
             self.now,
             Event::WsMessage {
                 socket: SocketId(1),
-                text: &serde_json::to_string(&[last, mark]).unwrap(),
+                text: &serde_json::to_string(&[last, mark, index]).unwrap(),
             },
         );
     }
@@ -392,6 +432,15 @@ impl Harness {
     }
     fn body(&self) -> &str {
         self.requests[0].body.as_deref().unwrap()
+    }
+}
+/// BTC-USDT's tradingRules ratios as BingX returned them on 2026-11-30.
+fn btc_band() -> trading::PriceBand {
+    trading::PriceBand {
+        buy_min: 0.2,
+        buy_max: 1.1,
+        sell_min: 0.9,
+        sell_max: 5.0,
     }
 }
 fn market() -> Market {
@@ -553,7 +602,9 @@ fn placements_are_sequential_and_an_ambiguous_write_is_never_retried() {
     assert!(h.done[0].is_err());
 }
 #[test]
-fn brackets_have_no_client_id_and_use_opposite_side() {
+// TEAL-179 changed this pin: legs used to carry no client ID; a single-lot bracket's
+// legs now carry its link stem (`entry_cancel_cascade.rs` pins the link itself).
+fn brackets_carry_their_link_and_use_opposite_side() {
     let mut h = Harness::new(None);
     h.engine.store_mut().set_hedged(true);
     h.place(vec![PlaceOrderOpts {
@@ -567,11 +618,49 @@ fn brackets_have_no_client_id_and_use_opposite_side() {
         assert!(h.body().contains("\"type\":\"TRIGGER_MARKET\""));
         assert!(h.body().contains("\"side\":\"SELL\""));
         assert!(h.body().contains("\"positionSide\":\"LONG\""));
-        assert!(!h.body().contains("clientOrderId"));
+        assert!(h.body().contains("\"clientOrderId\":\"tslk"));
         assert!(!h.body().contains("reduceOnly"));
         h.reply(&format!(r#"{{"code":0,"data":{{"orderId":{id}}}}}"#));
     }
     assert_eq!(h.done[0].as_ref().unwrap(), "[\"1\",\"2\",\"3\"]");
+}
+#[test]
+fn close_market_order_reduces_the_held_position_in_either_mode() {
+    // `close` only reduces (engine `order_minimum::closing`); a hedged close sent
+    // as LONG opens a second position and BingX answers 101204 for its margin.
+    for (hedged, side, native) in [
+        (true, OrderSide::Sell, "LONG"),
+        (true, OrderSide::Buy, "SHORT"),
+        (false, OrderSide::Sell, "BOTH"),
+    ] {
+        let mut h = Harness::new(None);
+        h.engine.store_mut().set_hedged(hedged);
+        let mut held = position();
+        held.side = if side == OrderSide::Sell {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+        h.engine.store_mut().set_positions(vec![held]);
+        h.place(vec![PlaceOrderOpts {
+            kind: OrderType::Market,
+            side,
+            amount: 2.0,
+            price: None,
+            close: Some(true),
+            ..opts()
+        }]);
+        let body: serde_json::Value = serde_json::from_str(h.body()).expect("payload");
+        assert_eq!(body["type"], "MARKET", "{hedged}");
+        assert_eq!(body["positionSide"], native, "{hedged} {side:?}");
+        assert_eq!(body["quantity"], 2.0);
+        assert!(body.get("closePosition").is_none());
+        if hedged {
+            assert!(body.get("reduceOnly").is_none(), "{body}");
+        } else {
+            assert_eq!(body["reduceOnly"], true, "{body}");
+        }
+    }
 }
 #[test]
 fn full_position_stop_has_reconciled_quantity_and_close_flag_without_reduce_only() {
@@ -618,7 +707,8 @@ fn quantity_amend_keeps_id_and_requires_matching_acknowledgement() {
     h.reply(
         r#"{"code":0,"data":{"orderId":"9223372036854775806","symbol":"BTC-USDT","quantity":"2"}}"#,
     );
-    assert!(h.done[0].is_ok());
+    // TEAL-215: a DELEGATED receipt settles applied only on the amended order's id.
+    assert_eq!(h.done[0].as_ref().unwrap(), r#"["9223372036854775806"]"#);
     assert_eq!(h.engine.store().orders()[0].amount, 1.0);
     let mut h = Harness::new(Some((order(), "LIMIT")));
     h.command(Command::AmendOrder {
@@ -1004,9 +1094,11 @@ fn legacy_parity_quantity_amend_has_quantity_bounds_without_notional_gate() {
 
 #[test]
 // TS: packages/safe-cex/src/__tests__/reference/bingx/bingx.exchange.ts:1331-1343;1360-1440
-// KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: bingx | ordinary-atomic-cancel-replace trading.rs:1540
-fn legacy_parity_atomic_replace_does_not_add_new_quantity_or_notional_checks() {
-    for maximum in [10., 0.5] {
+// Replaces `legacy_parity_atomic_replace_does_not_add_new_quantity_or_notional_checks`
+// (TEAL-32): STOP_ON_FAILURE may cancel before BingX refuses the replacement, so quantity
+// and tradeMinUSDT are now refused notSent first. A price band waits on TEAL-51.
+fn atomic_replace_checks_quantity_and_notional_before_sending() {
+    for (maximum, price, sent) in [(10., 96., true), (0.5, 96., false), (10., 1.04, false)] {
         let mut h = Harness::new(Some((order(), "LIMIT")));
         let mut native = market();
         native.limits.amount.max = maximum;
@@ -1014,14 +1106,22 @@ fn legacy_parity_atomic_replace_does_not_add_new_quantity_or_notional_checks() {
         h.command(Command::AmendOrder {
             command: 1,
             id: order().id,
-            price: Some(1.04),
+            price: Some(price),
             amount: None,
         });
+        if !sent {
+            assert!(h.requests.is_empty(), "{maximum} {price}");
+            assert_eq!(
+                h.failures[0].outcome,
+                Some(safe_cex_engine::Outcome::NotSent)
+            );
+            continue;
+        }
         assert_eq!(h.requests.len(), 1);
         assert!(h.requests[0].url.ends_with("/trade/cancelReplace"));
         let body: serde_json::Value = serde_json::from_str(h.body()).expect("replacement payload");
         assert_eq!(body["quantity"], 1.);
-        assert_eq!(body["price"], 1.);
+        assert_eq!(body["price"], 96.);
         assert_eq!(body["cancelReplaceMode"], "STOP_ON_FAILURE");
         h.reply(r#"{"code":0,"data":{"cancelResult":"true","replaceResult":"true","newOrderResponse":{"orderId":9223372036854775807}}}"#);
         assert!(h.requests.is_empty());
@@ -1297,6 +1397,36 @@ fn writeplan_independent_cancels_keep_native_continuation_and_applied_targets() 
             .as_ref()
             .is_none_or(|partial| partial.order_ids.is_empty())
     );
+}
+
+/// BingX binds a DELETE that declares JSON from its empty body and answers 109400
+/// "does not meet the requirements" (TEALSTREET-NEXT-EK1, TEAL-34): only a body
+/// carries a Content-Type, as in BingX's reference client and the legacy TS wire.
+#[test]
+fn a_bodyless_cancel_declares_no_content_type() {
+    let content_type = |r: &HttpRequest| {
+        r.headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+            .map(|(_, value)| value.clone())
+    };
+    let mut h = Harness::new(None);
+    h.engine.store_mut().set_orders(vec![order()]);
+    h.command(Command::CancelOrders {
+        command: 1,
+        ids: vec![order().id],
+    });
+    let cancel = &h.requests[0];
+    assert_eq!(cancel.method, safe_cex_engine::Method::Delete);
+    assert!(cancel.url.contains("/openApi/swap/v2/trade/order?"));
+    assert!(cancel.body.is_none());
+    assert_eq!(content_type(cancel), None, "{:?}", cancel.headers);
+
+    let mut h = Harness::new(None);
+    h.place(vec![opts()]);
+    let place = &h.requests[0];
+    assert_eq!(place.method, safe_cex_engine::Method::Post);
+    assert_eq!(content_type(place).as_deref(), Some("application/json"));
 }
 
 #[test]
@@ -2848,14 +2978,246 @@ fn a_limit_replace_that_cancels_and_refuses_says_the_order_is_gone() {
         amount: None,
     });
     h.reply(r#"{"code":0,"data":{"cancelResult":"SUCCESS","newOrderResult":"FAILED"}}"#);
-    let error = h.done[0].as_ref().unwrap_err();
-    assert!(
-        error.contains("confirm")
-            && error
-                .replace("Check your open orders", "Check Open Orders")
-                .contains("Check Open Orders"),
-        "{error}"
+    let [error] = h.failures.as_slice() else {
+        panic!("{:?}", h.failures);
+    };
+    // TEAL-32: the venue said exactly what happened; the generic Unknown text hid it.
+    assert_eq!(
+        error.message,
+        "Your BTCUSDT order was cancelled and its replacement was declined"
     );
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+}
+
+#[test]
+fn a_limit_replace_that_cancels_without_a_placement_result_says_the_order_is_gone() {
+    let mut h = Harness::new(Some((order(), "LIMIT")));
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: order().id,
+        price: Some(96.0),
+        amount: None,
+    });
+    h.reply(r#"{"code":0,"data":{"cancelResult":"SUCCESS"}}"#);
+    let [error] = h.failures.as_slice() else {
+        panic!("{:?}", h.failures);
+    };
+    assert_eq!(
+        error.message,
+        safe_cex_engine::error::order_gone_text("BTCUSDT", true)
+    );
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+}
+
+/// TEAL-32: STOP_ON_FAILURE stops only on a failed cancel, so a backend refusal of the
+/// whole request may follow the cancel. The user must hear the original may be gone.
+#[test]
+fn a_refused_limit_replace_says_the_original_may_have_been_cancelled() {
+    for body in [
+        r#"{"code":101211,"msg":"order price exceeds the allowed range"}"#,
+        r#"{"code":101202,"msg":"order value below minimum"}"#,
+        r#"{"code":101204,"msg":"insufficient margin"}"#,
+        r#"{"code":109999,"msg":"unlisted"}"#,
+    ] {
+        let mut h = Harness::new(Some((order(), "LIMIT")));
+        h.command(Command::AmendOrder {
+            command: 1,
+            id: order().id,
+            price: Some(96.0),
+            amount: None,
+        });
+        h.reply(body);
+        assert!(h.requests.is_empty(), "{body}: no resend and no put-back");
+        let [error] = h.failures.as_slice() else {
+            panic!("{body}: {:?}", h.failures);
+        };
+        assert!(
+            error
+                .message
+                .starts_with("Your BTCUSDT order may have been cancelled")
+                && error
+                    .message
+                    .ends_with("Check your open orders before trying again."),
+            "{body}: {}",
+            error.message
+        );
+    }
+}
+
+/// Review B #3926: a refusal that may follow the cancel is Unknown, and the orders are
+/// re-read, whether or not the code table lists it as a definite refusal.
+#[test]
+fn a_refused_limit_replace_that_may_have_cancelled_is_unknown() {
+    for body in [
+        r#"{"code":101204,"msg":"insufficient margin"}"#,
+        r#"{"code":101211,"msg":"order price exceeds the allowed range"}"#,
+        r#"{"code":101212,"msg":"insufficient available balance"}"#,
+        r#"{"code":101253,"msg":"insufficient margin"}"#,
+        r#"{"code":109400,"msg":"invalid parameter"}"#,
+    ] {
+        let mut h = Harness::new(Some((order(), "LIMIT")));
+        h.command(Command::AmendOrder {
+            command: 1,
+            id: order().id,
+            price: Some(96.0),
+            amount: None,
+        });
+        h.reply(body);
+        assert!(h.requests.is_empty(), "{body}: no resend and no put-back");
+        let [error] = h.failures.as_slice() else {
+            panic!("{body}: {:?}", h.failures)
+        };
+        assert!(
+            error.message.contains("may have been cancelled"),
+            "{body}: {error:?}"
+        );
+        assert_eq!(
+            error.outcome,
+            Some(safe_cex_engine::Outcome::Unknown),
+            "{body}: {error:?}"
+        );
+        assert!(h.engine.venue().reconciles > 0, "{body}: no orders re-read");
+    }
+}
+
+/// The live string-boolean reply names a refused replacement with `replaceResult`.
+#[test]
+fn a_string_boolean_declined_replacement_says_it_was_declined() {
+    let mut h = Harness::new(Some((order(), "LIMIT")));
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: order().id,
+        price: Some(96.0),
+        amount: None,
+    });
+    h.reply(r#"{"code":0,"data":{"cancelResult":"true","replaceResult":"false","replaceMsg":"price out of range"}}"#);
+    let [error] = h.failures.as_slice() else {
+        panic!("{:?}", h.failures);
+    };
+    assert_eq!(
+        error.message,
+        "Your BTCUSDT order was cancelled and its replacement was declined"
+    );
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert_eq!(
+        h.engine.store().order(&order().id).unwrap().status,
+        OrderStatus::Canceled
+    );
+}
+
+/// A stale timestamp is refused before processing, so it claims no cancellation.
+#[test]
+fn a_timestamp_refused_limit_replace_does_not_claim_a_cancellation() {
+    let mut h = Harness::new(Some((order(), "LIMIT")));
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: order().id,
+        price: Some(96.0),
+        amount: None,
+    });
+    h.reply(r#"{"code":109400,"msg":"timestamp is invalid","data":{}}"#);
+    let error = h
+        .failures
+        .first()
+        .expect("a timestamp refusal fails the amend");
+    assert!(
+        !error.message.contains("may have been cancelled"),
+        "{}",
+        error.message
+    );
+    assert_ne!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+}
+
+/// BingX's gateway answers its common codes before the backend runs the cancel.
+#[test]
+fn a_gateway_refused_limit_replace_does_not_claim_a_cancellation() {
+    for body in [
+        r#"{"code":100001,"msg":"Signature verification failed"}"#,
+        r#"{"code":100419,"msg":"ip not in whitelist"}"#,
+        r#"{"code":109421,"msg":"order not exist"}"#,
+    ] {
+        let mut h = Harness::new(Some((order(), "LIMIT")));
+        h.command(Command::AmendOrder {
+            command: 1,
+            id: order().id,
+            price: Some(96.0),
+            amount: None,
+        });
+        h.reply(body);
+        let [error] = h.failures.as_slice() else {
+            panic!("{body}: {:?}", h.failures);
+        };
+        assert!(
+            !error.message.contains("may have been cancelled")
+                && !error.message.contains("order was cancelled"),
+            "{body}: {}",
+            error.message
+        );
+    }
+}
+
+/// TEAL-32: a price move below tradeMinUSDT would cancel the original before BingX
+/// refuses its replacement, so it is refused before anything is sent.
+#[test]
+fn a_limit_price_move_below_the_minimum_value_is_refused_before_cancelling() {
+    let mut h = Harness::new(Some((order(), "LIMIT")));
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: order().id,
+        price: Some(1.9),
+        amount: None,
+    });
+    assert!(h.requests.is_empty());
+    let [error] = h.failures.as_slice() else {
+        panic!("{:?}", h.failures);
+    };
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(
+        error.message.contains("below the BingX minimum of 2 USDT"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        h.engine.store().order(&order().id).unwrap().status,
+        OrderStatus::Open
+    );
+
+    let mut h = Harness::new(Some((order(), "LIMIT")));
+    // Keep 2.0 inside the tradingRules band so only the minimum is under test.
+    h.quote(Some(2.0), None);
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: order().id,
+        price: Some(2.0),
+        amount: None,
+    });
+    assert_eq!(h.requests.len(), 1, "at the minimum it is sent");
+}
+
+#[test]
+fn a_limit_price_move_outside_the_quantity_limits_is_refused_before_cancelling() {
+    for amount in [20.0, 0.0005] {
+        let mut o = order();
+        o.amount = amount;
+        o.remaining = amount;
+        let mut h = Harness::new(Some((o, "LIMIT")));
+        h.command(Command::AmendOrder {
+            command: 1,
+            id: order().id,
+            price: Some(96.0),
+            amount: None,
+        });
+        assert!(h.requests.is_empty(), "{amount}");
+        let [error] = h.failures.as_slice() else {
+            panic!("{amount}: {:?}", h.failures);
+        };
+        assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+        assert!(
+            error.message.contains("quantity"),
+            "{amount}: {}",
+            error.message
+        );
+    }
 }
 
 fn moved_stop() -> Harness {
@@ -3766,6 +4128,12 @@ fn missing_order_edits_never_place_without_cancel_proof() {
             );
             assert_ne!(error.kind, Some(safe_cex_engine::ErrorKind::InvalidInput));
             assert_eq!(error.protection, None);
+            // Only a proven refusal is an expected one (TEALSTREET-NEXT-ENQ).
+            assert_eq!(
+                error.cause_code == Some(safe_cex_engine::error::ErrorCause::OrderGone),
+                error.outcome == Some(safe_cex_engine::Outcome::Rejected),
+                "shape {shape}: {error:?}"
+            );
             assert_eq!(h.engine.store().order(&original.id), Some(&original));
         }
     }
@@ -3780,6 +4148,7 @@ fn missing_order_text_on_placement_keeps_the_generic_parameter_classification() 
         h.failures[0].kind,
         Some(safe_cex_engine::ErrorKind::InvalidInput)
     );
+    assert_eq!(h.failures[0].cause_code, None);
     assert_eq!(
         h.failures[0].outcome,
         Some(safe_cex_engine::Outcome::Rejected)

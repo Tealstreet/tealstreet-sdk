@@ -1,6 +1,7 @@
 //! Order entry. Each command becomes a job of sequential steps; a step's
 //! requests go out together and the next step starts when they all answer.
-//! Stops, take-profits and trailing stops use the Algo Order API.
+//! Stops, take-profits and trailing stops use the Algo Order API. USD-M and
+//! COIN-M limit amends modify in place; every other amend cancels, then replaces.
 use crate::account::{PmOrderSource, venue_error};
 use crate::sign::Query;
 use crate::wire::{BatchItem, PlacedOrder};
@@ -23,7 +24,7 @@ use safe_cex_engine::setting_holds::SettingKey;
 use safe_cex_engine::text::JoinWith;
 use safe_cex_engine::write_plan::{AppliedEffect, Element, ElementResult, LegRole, WritePlan};
 use safe_cex_engine::{
-    Command, CommandId, Cx, ErrorKind, Method, Outcome, Response, VenueError, num,
+    Command, CommandId, Cx, ErrorKind, Method, Outcome, Response, TimerId, VenueError, num,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -35,8 +36,16 @@ const BROKER_PREFIX: &str = "x-s3vFFRQp";
 /// Errors callers handle themselves; they are not shown to the user.
 const SILENT_CODES: [i64; 4] = [-2011, -2013, -4059, -5022];
 const UNKNOWN_ORDER: i64 = -2011;
+const NO_SUCH_ORDER: i64 = -2013;
+const INVALID_ORDER_STATUS: i64 = -4000;
+/// USD-M Existing_Pending_Modification: an earlier modify of this order has not finished.
+const PENDING_MODIFICATION: i64 = -5043;
 const UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
+/// PM applies an acknowledged algo cancel about 1.1 s later (seen live, TEAL-187),
+/// so a still-NEW read-back is read again this often, at most this many times.
+const PM_SETTLE_MS: f64 = 500.0;
+const PM_SETTLE_READS: u8 = 8;
 
 pub(crate) fn terminal_failure_text(error: &VenueError) -> String {
     if error.outcome == Some(Outcome::Unknown)
@@ -109,6 +118,17 @@ enum Call {
     },
     VerifyPmAlgo {
         target: CancelTarget,
+        /// Earlier reads that found the cancel not yet applied.
+        attempt: u8,
+    },
+    /// Spot's PERCENT_PRICE reference, read unsigned before an amend's cancel.
+    BandReference(BandCheck),
+    /// The live best bid and ask, read unsigned before a post-only modify.
+    BookQuote(QuoteCheck),
+    /// USD-M/COIN-M `PUT order`: a refusal leaves the original order resting.
+    Modify {
+        target: CancelTarget,
+        post_only: bool,
     },
     Leverage {
         symbol: String,
@@ -183,6 +203,8 @@ struct Job {
     stop: bool,
     planning_error: Option<VenueError>,
     amendment: Option<Amendment>,
+    /// The order a native modify is moving.
+    modifying: Option<String>,
     /// An amend's cancel landed and this stop's replacement is next: any refusal
     /// now leaves the position without it.
     replacing_stop: Option<(String, OrderSide, OrderType)>,
@@ -193,6 +215,8 @@ struct Job {
     /// Putting it back is under way; the replacement's refusal.
     restoring: Option<String>,
     report: Option<PlacementReport>,
+    /// A PM algo cancel is still settling: the next step waits for this timer.
+    waiting: Option<TimerId>,
 }
 
 struct PlacementReport {
@@ -265,7 +289,7 @@ impl PlacementReport {
 fn reporting_count(call: &Call) -> usize {
     match call {
         Call::PlaceBatch { expected } => *expected,
-        Call::VerifyPmAlgo { .. } => 0,
+        Call::VerifyPmAlgo { .. } | Call::BandReference(_) | Call::BookQuote(_) => 0,
         _ => 1,
     }
 }
@@ -302,6 +326,8 @@ struct Amendment {
     /// A trailing stop's native parameters, captured before the cancel: what its put-back
     /// restores, whatever a later snapshot says.
     trailing: Option<NativeTrailing>,
+    /// The band and reference that approved a limit's price, held to the final wire tick.
+    band: Option<(PriceBand, f64)>,
 }
 
 #[derive(Clone)]
@@ -335,6 +361,8 @@ pub struct TradingState {
     /// Futures LOT_SIZE minQty by symbol: market limits merge it with MARKET_LOT_SIZE,
     /// which binds market orders only.
     pub(crate) lot_minimum: HashMap<String, f64>,
+    /// PERCENT_PRICE or PERCENT_PRICE_BY_SIDE by symbol, checked before a cancel-replace.
+    pub(crate) price_band: HashMap<String, PriceBand>,
     jobs: HashMap<CommandId, Job>,
     /// While an amendment plans its replacement: the original row's hedge side.
     amended_position_side: Option<&'static str>,
@@ -342,6 +370,187 @@ pub struct TradingState {
     restoring_trailing: Option<NativeTrailing>,
     #[cfg(test)]
     id_generator: Option<fn() -> Result<String, String>>,
+}
+
+/// Multipliers of the reference price that bound a limit, as (down, up) per side.
+/// A `None` leaves that side open: USD-M bounds a buy from above and a sell from below.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PriceBand {
+    buy: (Option<f64>, Option<f64>),
+    sell: (Option<f64>, Option<f64>),
+    /// Spot's `avgPriceMins`: the average its null reference falls back to (0: last price).
+    window: Option<u32>,
+}
+
+impl PriceBand {
+    /// `price` on `tick`, moved to the furthest tick inside the band if rounding left it;
+    /// None when no tick fits inside the band at all.
+    fn clamp(&self, side: OrderSide, reference: f64, price: f64, tick: f64) -> Option<f64> {
+        let (down, up) = if side == OrderSide::Buy {
+            self.buy
+        } else {
+            self.sell
+        };
+        let ceiling = up.map(|up| inward_tick(reference, up, tick, true));
+        let floor = down.map(|down| inward_tick(reference, down, tick, false));
+        if let (Some(ceiling), Some(floor)) = (ceiling, floor)
+            && floor > ceiling
+        {
+            return None;
+        }
+        let price = num::adjust(price, tick);
+        let price = ceiling.map_or(price, |ceiling| price.min(ceiling));
+        Some(floor.map_or(price, |floor| price.max(floor)))
+    }
+
+    /// Spot prefers PERCENT_PRICE_BY_SIDE, the filter Binance now publishes on every symbol.
+    pub(crate) fn from_filters(filters: &[crate::wire::Filter<'_>], spot: bool) -> Option<Self> {
+        let multiplier = |text: &Option<Cow<'_, str>>| {
+            text.as_deref()
+                .map(num::parse)
+                .filter(|value| value.is_finite() && *value > 0.0)
+        };
+        let filter = |kind: &str| filters.iter().find(|f| f.filter_type == kind);
+        let window = |f: &crate::wire::Filter<'_>| {
+            f.avg_price_mins
+                .filter(|mins| {
+                    spot && mins.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(mins)
+                })
+                .map(|mins| mins as u32)
+        };
+        if spot && let Some(f) = filter("PERCENT_PRICE_BY_SIDE") {
+            return Some(Self {
+                window: window(f),
+                buy: (
+                    multiplier(&f.bid_multiplier_down),
+                    multiplier(&f.bid_multiplier_up),
+                ),
+                sell: (
+                    multiplier(&f.ask_multiplier_down),
+                    multiplier(&f.ask_multiplier_up),
+                ),
+            });
+        }
+        let f = filter("PERCENT_PRICE")?;
+        let (down, up) = (multiplier(&f.multiplier_down), multiplier(&f.multiplier_up));
+        Some(if spot {
+            Self {
+                buy: (down, up),
+                sell: (down, up),
+                window: window(f),
+            }
+        } else {
+            Self {
+                buy: (None, up),
+                sell: (down, None),
+                window: None,
+            }
+        })
+    }
+}
+
+/// A replacement price to hold against a band once its reference is known.
+#[derive(Clone)]
+pub(crate) struct BandCheck {
+    symbol: String,
+    side: OrderSide,
+    price: f64,
+    tick: f64,
+    band: PriceBand,
+    source: BandSource,
+}
+
+/// A post-only modify's new price, held against the live book before it is sent.
+#[derive(Clone)]
+pub(crate) struct QuoteCheck {
+    symbol: String,
+    side: OrderSide,
+    price: f64,
+}
+
+/// Which Spot price the band follows: its reference price, or, when that is absent,
+/// the `avgPriceMins` average (the last price when that is 0).
+#[derive(Clone, Copy, PartialEq)]
+enum BandSource {
+    Reference,
+    Average(u32),
+    Last,
+}
+
+impl BandCheck {
+    /// The refusal for a price outside the band, or None inside it.
+    fn breach(&self, reference: f64, reference_name: &str) -> Option<String> {
+        let (side, (down, up)) = if self.side == OrderSide::Buy {
+            ("buy", self.band.buy)
+        } else {
+            ("sell", self.band.sell)
+        };
+        let (tick, price) = (self.tick, self.price);
+        let (bound, limit, multiplier) =
+            [("most", up), ("least", down)]
+                .into_iter()
+                .find_map(|(bound, multiplier)| {
+                    let multiplier = multiplier?;
+                    let limit = inward_tick(reference, multiplier, tick, bound == "most");
+                    let outside = if bound == "most" {
+                        price > limit
+                    } else {
+                        price < limit
+                    };
+                    outside.then_some((bound, limit, multiplier))
+                })?;
+        Some(format!(
+            "Your {} order was not changed: Binance accepts a {side} limit at {bound} {} right now ({reference_name} {} × {}), so its replacement at {} would be refused after the cancel",
+            self.symbol,
+            number(limit),
+            number(reference),
+            number(multiplier),
+            number(price),
+        ))
+    }
+}
+
+/// The furthest whole tick at or inside `reference × multiplier`. Binance compares in
+/// decimal, so this does too: every input's shortest digits are exact venue decimals.
+fn inward_tick(reference: f64, multiplier: f64, tick: f64, most: bool) -> f64 {
+    exact_inward_tick(reference, multiplier, tick, most).unwrap_or_else(|| {
+        let ticks = reference * multiplier / tick;
+        num::adjust(if most { ticks.floor() } else { ticks.ceil() } * tick, tick)
+    })
+}
+
+fn exact_inward_tick(reference: f64, multiplier: f64, tick: f64, most: bool) -> Option<f64> {
+    fn decimal(value: f64) -> Option<(i128, u32)> {
+        if !value.is_finite() || value <= 0.0 {
+            return None;
+        }
+        let text = value.to_string();
+        let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
+        Some((
+            format!("{whole}{fraction}").parse().ok()?,
+            fraction.len().try_into().ok()?,
+        ))
+    }
+    let rescale =
+        |(digits, from): (i128, u32), to: u32| digits.checked_mul(10i128.checked_pow(to - from)?);
+    let (r, rs) = decimal(reference)?;
+    let (m, ms) = decimal(multiplier)?;
+    let tick = decimal(tick)?;
+    let limit = (r.checked_mul(m)?, rs + ms);
+    let scale = limit.1.max(tick.1);
+    let (limit, tick) = (rescale(limit, scale)?, rescale(tick, scale)?);
+    let ticks = if most {
+        limit.div_euclid(tick)
+    } else {
+        -(-limit).div_euclid(tick)
+    };
+    let digits = format!(
+        "{:0>width$}",
+        ticks.checked_mul(tick)?,
+        width = scale as usize + 1
+    );
+    let (whole, fraction) = digits.split_at(digits.len() - scale as usize);
+    format!("{whole}.{fraction}0").parse().ok()
 }
 
 /// Request parameters in order, rendered as a query or as a batch JSON object, and
@@ -744,6 +953,21 @@ impl BinanceFutures {
         }
     }
 
+    /// A PM algo cancel's settle wait ended: its job reads the order again.
+    pub(crate) fn on_trading_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
+        let Some((&command, job)) = self
+            .trading
+            .jobs
+            .iter_mut()
+            .find(|(_, job)| job.waiting == Some(timer))
+        else {
+            return false;
+        };
+        job.waiting = None;
+        self.advance(cx, command);
+        true
+    }
+
     /// Send the job's next step, or finish it.
     fn advance(&mut self, cx: &mut Cx<'_, Pending>, command: CommandId) {
         let Some(job) = self.trading.jobs.get_mut(&command) else {
@@ -803,6 +1027,31 @@ impl BinanceFutures {
                 amendment.target_total - filled
             };
             self.trading.amended_position_side = amendment.position_side;
+            // A tick-size refresh since the check re-rounds the price; keep it in the band.
+            if let (Some((band, reference)), Some(price), Some(market)) = (
+                amendment.band,
+                amendment.replacement.price,
+                cx.store.market(&amendment.replacement.symbol),
+            ) {
+                let side = amendment.replacement.side;
+                match band.clamp(side, reference, price, market.precision.price) {
+                    Some(price) => amendment.replacement.price = Some(price),
+                    None => {
+                        self.trading.amended_position_side = None;
+                        if let Some(job) = self.trading.jobs.get_mut(&command) {
+                            let detail = "no price on its new tick size fits Binance's price band";
+                            job.planning_error = Some(match job.gone_text(false) {
+                                Some(gone) => VenueError::new(safe_cex_engine::error::with_detail(
+                                    &gone, detail,
+                                )),
+                                None => VenueError::new(detail),
+                            });
+                        }
+                        self.advance(cx, command);
+                        return;
+                    }
+                }
+            }
             let plan = self.plan_place(cx, std::slice::from_ref(&amendment.replacement));
             self.trading.amended_position_side = None;
             if let Some(job) = self.trading.jobs.get_mut(&command) {
@@ -853,6 +1102,14 @@ impl BinanceFutures {
         // amendment's cancel stays part of the amend.
         let amending = job.amendment.is_some();
         for planned in step {
+            if let Call::BandReference(check) = planned.call {
+                self.send_band_reference(cx, command, &root, check);
+                continue;
+            }
+            if let Call::BookQuote(check) = planned.call {
+                self.send_book_quote(cx, command, &root, check);
+                continue;
+            }
             let verifying_pm_cancel = matches!(planned.call, Call::VerifyPmAlgo { .. });
             if verifying_pm_cancel && root.deadline() <= cx.now + 20_000.0 {
                 let _ = cx.inherit_http_uncertainty(&root);
@@ -1118,8 +1375,14 @@ impl BinanceFutures {
         response: Result<Response<'_>, &str>,
         local_error: Option<VenueError>,
     ) {
-        if let Call::VerifyPmAlgo { target } = &request.call {
-            return self.pm_cancel_readback(cx, &request, target.clone(), response);
+        if let Call::VerifyPmAlgo { target, attempt } = &request.call {
+            return self.pm_cancel_readback(cx, &request, target.clone(), *attempt, response);
+        }
+        if let Call::BandReference(check) = &request.call {
+            return self.band_readback(cx, request.command, check.clone(), response);
+        }
+        if let Call::BookQuote(check) = &request.call {
+            return self.quote_readback(cx, request.command, check.clone(), response);
         }
         let Request {
             command,
@@ -1157,6 +1420,13 @@ impl BinanceFutures {
         let mut reported_rows = Vec::new();
         let mut known_cancel_effects = false;
         let mut restore_planned = false;
+        // A modify answer that moved the order, or one that proves it ended instead.
+        let mut modified = None;
+        let mut ended = None;
+        let modify_symbol = match &call {
+            Call::Modify { target, .. } => Some(target.symbol.clone()),
+            _ => None,
+        };
         let error = match (call, outcome) {
             (Call::PlaceOne { .. }, Ok(body)) if self.is_options() => {
                 if let Some(id) = crate::options::placed_id(body) {
@@ -1267,6 +1537,8 @@ impl BinanceFutures {
                                         .unwrap_or("Binance batch order rejected");
                                     let mut detail = if code == REDUCE_ONLY_REJECT {
                                         VenueError::reduce_only_refused(message)
+                                    } else if code == POST_ONLY_REJECTED {
+                                        VenueError::post_only_refused(message, message)
                                     } else {
                                         VenueError::new(message).venue_message(message)
                                     }
@@ -1415,7 +1687,44 @@ impl BinanceFutures {
                 cx.hold_setting(SettingKey::Hedged);
                 None
             }
-            (Call::VerifyPmAlgo { .. }, _) => unreachable!("read handled before write facts"),
+            (Call::Modify { target, post_only }, Ok(body)) => {
+                match self.apply_modify_answer(cx, &target, post_only, body) {
+                    Some(Ok(())) => {
+                        modified = Some(target.id);
+                        None
+                    }
+                    Some(Err(error)) => {
+                        ended = Some(error);
+                        None
+                    }
+                    None => Some((0, "Binance’s modify reply couldn’t be read".into())),
+                }
+            }
+            // The order already has this price and size.
+            (Call::Modify { target, .. }, Err((code, _)))
+                if !unproven && code == self.same_order_code() =>
+            {
+                modified = Some(target.id);
+                None
+            }
+            // Binance cancels a post-only order whose new price would execute at once.
+            (
+                Call::Modify {
+                    target,
+                    post_only: true,
+                },
+                Err((POST_ONLY_REJECTED, _)),
+            ) if !unproven => {
+                ended = Some(VenueError {
+                    presents: true,
+                    ..VenueError::new(post_only_cancelled_text(&target.symbol))
+                });
+                self.schedule_orders_refresh(cx);
+                None
+            }
+            (Call::VerifyPmAlgo { .. } | Call::BandReference(_) | Call::BookQuote(_), _) => {
+                unreachable!("read handled before write facts")
+            }
             (_, Err(error)) => Some(error),
         };
         let mut native_fact = None;
@@ -1476,8 +1785,21 @@ impl BinanceFutures {
                         )
                     }
                     (Some(gone), None) => safe_cex_engine::error::with_detail(gone, &detail),
-                    _ => detail,
+                    _ => match &modify_symbol {
+                        Some(symbol) if refused => self.modify_refusal_text(symbol, code, &detail),
+                        None if refused && code == POST_ONLY_REJECTED => {
+                            safe_cex_engine::error::post_only_refused_text(&detail)
+                        }
+                        _ => detail,
+                    },
                 };
+                // Binance says the order can no longer change: read what it became.
+                if modify_symbol.is_some()
+                    && refused
+                    && matches!(code, UNKNOWN_ORDER | NO_SUCH_ORDER | INVALID_ORDER_STATUS)
+                {
+                    self.schedule_orders_refresh(cx);
+                }
                 // Only a proven refusal of a stop's replacement puts the old stop back, once;
                 // an unknown one may have landed, and a second protective order is never added.
                 if gone.is_some() && refused {
@@ -1495,9 +1817,13 @@ impl BinanceFutures {
                         ..VenueError::new(told.clone())
                     });
                 }
-                let Ok(fact) = cx.classify_write(&context, &BINANCE, native.as_ref(), &told) else {
+                let Ok(mut fact) = cx.classify_write(&context, &BINANCE, native.as_ref(), &told)
+                else {
                     return;
                 };
+                if matches!(code, UNKNOWN_ORDER | NO_SUCH_ORDER) && gone.is_none() {
+                    fact = fact.order_gone();
+                }
                 native_fact = Some(if unproven { fact.unproven() } else { fact });
             }
             if let Some(job) = self.trading.jobs.get_mut(&command)
@@ -1622,7 +1948,289 @@ impl BinanceFutures {
             }
             report.record(resend.elements, reported_rows, error);
         }
+        if let Some(error) = ended {
+            job.planning_error = Some(error);
+        }
+        job.ids.extend(modified);
         job.ids.extend(ids);
+        job.outstanding = job.outstanding.saturating_sub(1);
+        if job.outstanding == 0 {
+            self.advance(cx, command);
+        }
+    }
+
+    /// An unsigned public read under the amend's root: Spot refuses signed parameters here.
+    fn send_band_reference(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        root: &Context,
+        check: BandCheck,
+    ) {
+        let path = match check.source {
+            BandSource::Reference => "/api/v3/referencePrice",
+            BandSource::Average(_) => "/api/v3/avgPrice",
+            BandSource::Last => "/api/v3/ticker/price",
+        };
+        let url = format!("{}{path}?symbol={}", self.urls.rest, check.symbol);
+        if !self.send_public_read(cx, command, root, url, Call::BandReference(check.clone())) {
+            self.band_readback(cx, command, check, Err("not sent"));
+        }
+    }
+
+    /// A post-only modify's live quote: `!bookTicker` is sampled every 5s, too old to
+    /// say whether the new price would execute.
+    fn send_book_quote(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        root: &Context,
+        check: QuoteCheck,
+    ) {
+        let url = format!(
+            "{}{}?symbol={}",
+            self.urls.rest, self.paths.book_tickers, check.symbol
+        );
+        if !self.send_public_read(cx, command, root, url, Call::BookQuote(check.clone())) {
+            self.quote_readback(cx, command, check, Err("not sent"));
+        }
+    }
+
+    /// An unsigned public read under a command's root; false when it was not sent.
+    fn send_public_read(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        root: &Context,
+        url: String,
+        call: Call,
+    ) -> bool {
+        let context = cx.http_leg_context(
+            root,
+            Policy {
+                operation: Operation::Read,
+                credential: None,
+                timeout_ms: 10_000,
+                pacing: None,
+                retry: RetryPolicy::Never,
+            },
+        );
+        let pending = |context: Context| {
+            Pending::Trade(Request {
+                command,
+                context,
+                call: call.clone(),
+                resend: Resend {
+                    method: Method::Get,
+                    url: url.clone(),
+                    query: Query::new(),
+                    elements: 0..0,
+                },
+            })
+        };
+        let sent = context.and_then(|context| {
+            cx.request_managed(
+                context.clone(),
+                None,
+                Method::Get,
+                url.clone(),
+                None,
+                pending(context),
+            )
+            .map_err(|(_, error)| error)
+        });
+        sent.is_ok()
+    }
+
+    /// Refuse a post-only modify whose new price would execute, or whose quote is
+    /// unreadable: Binance cancels such an order instead of moving it.
+    fn quote_readback(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        check: QuoteCheck,
+        response: Result<Response<'_>, &str>,
+    ) {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Quote<'a> {
+            #[serde(borrow)]
+            symbol: Cow<'a, str>,
+            #[serde(borrow)]
+            bid_price: Cow<'a, str>,
+            #[serde(borrow)]
+            ask_price: Cow<'a, str>,
+        }
+        let positive = |text: &str| Some(num::parse(text)).filter(|v| v.is_finite() && *v > 0.0);
+        // USD-M answers one object for a symbol; COIN-M a one-row array.
+        let quote = match response {
+            Ok(r) if (200..300).contains(&r.status) && venue_error(&r).is_none() => {
+                let row = if self.is_inverse() {
+                    serde_json::from_str::<Vec<Quote>>(r.body)
+                        .ok()
+                        .filter(|rows| rows.len() == 1)
+                        .and_then(|rows| rows.into_iter().next())
+                } else {
+                    serde_json::from_str::<Quote>(r.body).ok()
+                };
+                row.filter(|q| q.symbol == check.symbol)
+                    .and_then(|q| Some((positive(&q.bid_price)?, positive(&q.ask_price)?)))
+            }
+            _ => None,
+        };
+        let Some(job) = self.trading.jobs.get_mut(&command) else {
+            return;
+        };
+        let unchanged = format!("Your {} order was not changed", check.symbol);
+        let refusal = match quote {
+            None => Some(format!(
+                "{unchanged}: Binance's best bid and ask could not be read, so its post-only price could not be checked before the change. Try again shortly"
+            )),
+            Some((_, ask)) if check.side == OrderSide::Buy && check.price >= ask => Some(format!(
+                "{unchanged}: as post-only, a buy at {} would fill against the best ask {} right now, and Binance would cancel it",
+                number(check.price),
+                number(ask)
+            )),
+            Some((bid, _)) if check.side == OrderSide::Sell && check.price <= bid => Some(format!(
+                "{unchanged}: as post-only, a sell at {} would fill against the best bid {} right now, and Binance would cancel it",
+                number(check.price),
+                number(bid)
+            )),
+            Some(_) => None,
+        };
+        if let Some(message) = refusal {
+            job.stop = true;
+            job.planning_error = Some(not_sent(message));
+        }
+        job.outstanding = job.outstanding.saturating_sub(1);
+        if job.outstanding == 0 {
+            self.advance(cx, command);
+        }
+    }
+
+    /// Hold the replacement to the band, or refuse the amend before its cancel.
+    /// A missing or unreadable reference refuses too: the cancel would be blind.
+    fn band_readback(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        check: BandCheck,
+        response: Result<Response<'_>, &str>,
+    ) {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Reference<'a> {
+            #[serde(borrow)]
+            symbol: Cow<'a, str>,
+            // Required, though null: a missing field is not Binance saying "none".
+            #[serde(borrow, deserialize_with = "Option::deserialize")]
+            reference_price: Option<Cow<'a, str>>,
+        }
+        /// `avgPrice` names its window; `ticker/price` its symbol.
+        #[derive(Deserialize)]
+        struct Price<'a> {
+            #[serde(default)]
+            mins: Option<u32>,
+            #[serde(borrow, default)]
+            symbol: Option<Cow<'a, str>>,
+            #[serde(borrow)]
+            price: Cow<'a, str>,
+        }
+        let positive = |text: &str| Some(num::parse(text)).filter(|v| v.is_finite() && *v > 0.0);
+        // Ok(Some): a reference. Ok(None): Spot has none, so its average applies.
+        let reference: Result<Option<f64>, ()> = match response {
+            // -2043: the symbol has never had a reference price set.
+            Ok(r)
+                if check.source == BandSource::Reference
+                    && venue_error(&r).is_some_and(|(code, _)| code == -2043) =>
+            {
+                Ok(None)
+            }
+            // Only the documented objects count; derived structs would also take an array.
+            Ok(r)
+                if (200..300).contains(&r.status)
+                    && venue_error(&r).is_none()
+                    && r.body.trim_start().starts_with('{') =>
+            {
+                if check.source != BandSource::Reference {
+                    // The average must be over the filter's own window; the last price
+                    // must name this symbol.
+                    serde_json::from_str::<Price>(r.body)
+                        .ok()
+                        .filter(|p| match check.source {
+                            BandSource::Average(mins) => p.mins == Some(mins),
+                            _ => p.symbol.as_deref() == Some(check.symbol.as_str()),
+                        })
+                        .and_then(|p| positive(&p.price))
+                        .map(Some)
+                        .ok_or(())
+                } else {
+                    match serde_json::from_str::<Reference>(r.body) {
+                        Ok(b) if b.symbol == check.symbol => match b.reference_price.as_deref() {
+                            None => Ok(None),
+                            Some(text) => positive(text).map(Some).ok_or(()),
+                        },
+                        _ => Err(()),
+                    }
+                }
+            }
+            _ => Err(()),
+        };
+        let Some(job) = self.trading.jobs.get_mut(&command) else {
+            return;
+        };
+        match reference {
+            Ok(Some(reference)) => {
+                let name = match check.source {
+                    BandSource::Reference => "the reference price".to_owned(),
+                    BandSource::Average(mins) => format!("the {mins}-minute average price"),
+                    BandSource::Last => "the last price".to_owned(),
+                };
+                // The tick may have changed while the read was out; it must still fit.
+                let fits = cx.store.market(&check.symbol).is_some_and(|market| {
+                    check
+                        .band
+                        .clamp(check.side, reference, check.price, market.precision.price)
+                        .is_some()
+                });
+                if let Some(message) = check.breach(reference, &name) {
+                    job.stop = true;
+                    job.planning_error = Some(not_sent(message));
+                } else if !fits {
+                    job.stop = true;
+                    job.planning_error = Some(not_sent(format!(
+                        "Your {} order was not changed: no price on its current tick size fits Binance's price band right now ({name} {})",
+                        check.symbol,
+                        number(reference),
+                    )));
+                } else if let Some(amendment) = job.amendment.as_mut() {
+                    amendment.band = Some((check.band, reference));
+                }
+            }
+            // Only a reference read can answer "none"; an unknown window can't be read.
+            Ok(None) if check.band.window.is_some() => {
+                let source = match check.band.window {
+                    Some(0) => BandSource::Last,
+                    Some(mins) => BandSource::Average(mins),
+                    None => unreachable!(),
+                };
+                job.steps.push_front(vec![Planned {
+                    receipts: Vec::new(),
+                    method: Method::Get,
+                    path: "",
+                    query: Query::new(),
+                    call: Call::BandReference(BandCheck { source, ..check }),
+                    roles: Vec::new(),
+                }]);
+            }
+            Ok(None) | Err(()) => {
+                job.stop = true;
+                job.planning_error = Some(not_sent(format!(
+                    "Your {} order was not changed: Binance's reference price for its price band could not be read, so the replacement could not be checked before the cancel. Try again shortly",
+                    check.symbol
+                )));
+            }
+        }
         job.outstanding = job.outstanding.saturating_sub(1);
         if job.outstanding == 0 {
             self.advance(cx, command);
@@ -1634,6 +2242,7 @@ impl BinanceFutures {
         cx: &mut Cx<'_, Pending>,
         request: &Request,
         target: CancelTarget,
+        attempt: u8,
         response: Result<Response<'_>, &str>,
     ) {
         #[derive(Deserialize)]
@@ -1647,30 +2256,70 @@ impl BinanceFutures {
             actual_price: String,
             trigger_time: u64,
         }
-        let valid = response
+        // Live, the read right after the ack has also answered -2013 for our own algo.
+        let not_yet_queryable = response
+            .as_ref()
+            .ok()
+            .and_then(venue_error)
+            .is_some_and(|(code, _)| code == NO_SUCH_ORDER);
+        let proof = response
             .ok()
             .filter(|r| (200..300).contains(&r.status) && venue_error(r).is_none())
             .filter(|r| r.body.trim_start().starts_with('{'))
-            .and_then(|r| serde_json::from_str::<Proof>(r.body).ok())
-            .is_some_and(|p| {
-                // Execution requires a triggered child: all three never-triggered fields prove zero fills.
-                // https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#query-current-um-open-algo-order-user_data
-                p.algo_id > 0
-                    && target.native == Some(p.algo_id)
-                    && p.client_algo_id == target.id
-                    && p.symbol == target.symbol
-                    && p.algo_status == "CANCELED"
-                    && p.actual_order_id.is_empty()
-                    && p.trigger_time == 0
-                    && p.actual_price
-                        .parse::<f64>()
-                        .is_ok_and(|price| price == 0.0)
-            })
-            && self.cancel_target_is_current(cx, &target, true)
+            .and_then(|r| serde_json::from_str::<Proof>(r.body).ok());
+        // A filled or rebound target can never be proven cancelled, so it is not read again.
+        let current = self.cancel_target_is_current(cx, &target, true)
             && cx
                 .store
                 .order(&target.id)
                 .is_none_or(|order| order.filled == 0.0 && order.status != OrderStatus::Closed);
+        // Execution requires a triggered child: all three never-triggered fields prove zero fills.
+        // https://developers.binance.com/en/docs/catalog/advanced-trading-derivatives-trading-portfolio-margin/api/rest-api/trade#query-current-um-open-algo-order-user_data
+        let untriggered = |p: &Proof| {
+            p.algo_id > 0
+                && target.native == Some(p.algo_id)
+                && p.client_algo_id == target.id
+                && p.symbol == target.symbol
+                && p.actual_order_id.is_empty()
+                && p.trigger_time == 0
+                && p.actual_price
+                    .parse::<f64>()
+                    .is_ok_and(|price| price == 0.0)
+        };
+        // A triggered NEW is never read again: no later answer can prove zero fills.
+        let settling = current
+            && (not_yet_queryable
+                || proof
+                    .as_ref()
+                    .is_some_and(|p| p.algo_status == "NEW" && untriggered(p)));
+        let valid = current
+            && proof
+                .as_ref()
+                .is_some_and(|p| p.algo_status == "CANCELED" && untriggered(p));
+        // Only the same read is repeated; the cancel itself is never resent.
+        if !valid
+            && settling
+            && attempt < PM_SETTLE_READS
+            && let Some(job) = self.trading.jobs.get_mut(&request.command)
+        {
+            let native = target.native.expect("matched native").to_string();
+            job.steps.push_front(vec![Planned {
+                receipts: Vec::new(),
+                method: Method::Get,
+                path: crate::paths::PM_ALGO_QUERY,
+                query: Query::new().str("algoId", &native),
+                call: Call::VerifyPmAlgo {
+                    target,
+                    attempt: attempt + 1,
+                },
+                roles: Vec::new(),
+            }]);
+            job.outstanding = job.outstanding.saturating_sub(1);
+            if job.outstanding == 0 {
+                job.waiting = Some(cx.set_timer(PM_SETTLE_MS));
+            }
+            return;
+        }
         if valid {
             self.mark_captured_canceled(cx, &[target], true);
         }
@@ -1692,6 +2341,127 @@ impl BinanceFutures {
         job.outstanding = job.outstanding.saturating_sub(1);
         if job.outstanding == 0 {
             self.advance(cx, request.command);
+        }
+    }
+
+    /// Ok when a modify answer proves the order moved, Err with what ended it instead,
+    /// None when the answer proves neither for this order.
+    fn apply_modify_answer(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        target: &CancelTarget,
+        post_only: bool,
+        body: &str,
+    ) -> Option<Result<(), VenueError>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Answer {
+            #[serde(deserialize_with = "crate::options::native_id")]
+            order_id: u64,
+            symbol: String,
+            status: String,
+            price: String,
+            orig_qty: String,
+            executed_qty: String,
+        }
+        if !body.trim_start().starts_with('{') {
+            return None;
+        }
+        let answer = serde_json::from_str::<Answer>(body).ok()?;
+        if answer.order_id == 0
+            || target.native != Some(answer.order_id)
+            || answer.symbol != target.symbol
+        {
+            return None;
+        }
+        let price = answer
+            .price
+            .parse::<f64>()
+            .ok()
+            .filter(|price| price.is_finite() && *price > 0.0);
+        let ack = CancelAck {
+            order_id: answer.order_id,
+            symbol: answer.symbol,
+            status: answer.status,
+            orig_qty: answer.orig_qty,
+            executed_qty: answer.executed_qty,
+            client_order_id: None,
+            orig_client_order_id: None,
+        };
+        let (amount, filled) = cancel_quantities(&ack)?;
+        let ended = match ack.status.as_str() {
+            "NEW" | "PARTIALLY_FILLED" | "FILLED" => None,
+            "CANCELED" => Some("was cancelled"),
+            "EXPIRED" | "EXPIRED_IN_MATCH" => Some("expired"),
+            "REJECTED" => Some("was rejected"),
+            _ => return None,
+        };
+        if let Some(ended) = ended {
+            self.apply_cancel_ack(cx, target, &ack);
+            self.fence_order_snapshots(cx);
+            // The book moved after the quote read: Binance cancels a GTX order that would execute.
+            let message = if post_only && ack.status == "CANCELED" {
+                post_only_cancelled_text(&target.symbol)
+            } else {
+                format!("Your {} order {ended} instead of moving", target.symbol)
+            };
+            return Some(Err(VenueError {
+                presents: true,
+                ..VenueError::new(message)
+            }));
+        }
+        let price = price?;
+        let closed = ack.status == "FILLED" || filled >= amount;
+        let mut final_filled = filled.max(self.known_native_filled(&ack.symbol, ack.order_id));
+        if self.cancel_target_is_current(cx, target, false) {
+            let now = cx.now;
+            let inverse = self.is_inverse();
+            cx.store.update_order(&target.id, |order| {
+                order.price = price;
+                order.amount = amount;
+                order.filled = order.filled.max(final_filled);
+                final_filled = order.filled;
+                order.remaining = (amount - order.filled).max(0.0);
+                if inverse {
+                    order
+                        .extra
+                        .get_or_insert_with(Default::default)
+                        .remaining_native = Some(order.remaining);
+                }
+                if closed {
+                    order.status = OrderStatus::Closed;
+                }
+                order.last_update = now;
+            });
+        }
+        if closed {
+            self.observe_native_terminal(cx, &ack.symbol, ack.order_id, final_filled);
+        }
+        self.fence_order_snapshots(cx);
+        Some(Ok(()))
+    }
+
+    /// SAME_ORDER: the modify asked for the price and size the order already has.
+    fn same_order_code(&self) -> i64 {
+        if self.is_inverse() { -4197 } else { -5027 }
+    }
+
+    /// What a refused modify tells the user; the order is still where it was.
+    fn modify_refusal_text(&self, symbol: &str, code: i64, message: &str) -> String {
+        let unchanged = format!("Your {symbol} order was not changed");
+        let modify_limit = if self.is_inverse() { -4198 } else { -5026 };
+        if code == modify_limit {
+            format!(
+                "{unchanged}: Binance allows each order fewer than 10,000 changes. Cancel it and place a new one."
+            )
+        } else if matches!(code, UNKNOWN_ORDER | NO_SUCH_ORDER) {
+            format!("{unchanged}: it is no longer open")
+        } else if code == PENDING_MODIFICATION && !self.is_inverse() {
+            format!(
+                "{unchanged}: another change to it is still pending. Check your open orders before trying again."
+            )
+        } else {
+            safe_cex_engine::error::with_detail(&unchanged, message)
         }
     }
 
@@ -2051,7 +2821,7 @@ impl BinanceFutures {
                         method: Method::Get,
                         path: crate::paths::PM_ALGO_QUERY,
                         query: Query::new().str("algoId", &identity),
-                        call: Call::VerifyPmAlgo { target },
+                        call: Call::VerifyPmAlgo { target, attempt: 0 },
                         roles: Vec::new(),
                     }]);
                 }
@@ -2459,7 +3229,8 @@ impl BinanceFutures {
         Ok((regular, algo))
     }
 
-    /// Binance has no amend for these orders: cancel, then place the replacement.
+    /// USD-M and COIN-M modify LIMIT orders natively. Spot, Options and PM limits, and
+    /// every stop, cancel and then place the replacement.
     fn plan_amend(
         &self,
         cx: &mut Cx<'_, Pending>,
@@ -2468,9 +3239,11 @@ impl BinanceFutures {
         amount: Option<f64>,
     ) -> Result<Job, String> {
         if self.trading.jobs.values().any(|job| {
-            job.amendment
-                .as_ref()
-                .is_some_and(|amendment| amendment.id == id)
+            job.modifying.as_deref() == Some(id)
+                || job
+                    .amendment
+                    .as_ref()
+                    .is_some_and(|amendment| amendment.id == id)
         }) {
             return Err("An amendment is already pending for this order".into());
         }
@@ -2481,6 +3254,9 @@ impl BinanceFutures {
             .ok_or_else(|| format!("Order {id} not found"))?;
         if order.status != OrderStatus::Open {
             return Err("Only an open order can be amended".into());
+        }
+        if self.native_modify() && order.kind == OrderType::Limit {
+            return self.plan_modify(cx, &order, price, amount);
         }
         // Its put-back restores the native callback rate exactly, never one recomputed
         // from the current last price (or from a row price Binance may leave empty).
@@ -2544,9 +3320,44 @@ impl BinanceFutures {
                 "Replacement worth {value} is below the {minimum} minimum; the order is unchanged"
             ));
         }
+        let band = (order.kind == OrderType::Limit)
+            .then(|| self.band_check(cx, &order, replacement.price))
+            .flatten();
+        let mut approved = None;
+        if let Some(check) = &band
+            && !self.is_spot()
+        {
+            let mark = cx.store.ticker(&order.symbol).map_or(0.0, |t| t.mark);
+            if mark.is_finite() && mark > 0.0 {
+                if let Some(message) = check.breach(mark, "the mark price") {
+                    return Err(message);
+                }
+                approved = Some((check.band, mark));
+            }
+        }
+        // The replacement carries the price the band approved: re-rounding it after a
+        // tick-size refresh could send one the check never saw.
+        let replacement = match &band {
+            Some(check) => PlaceOrderOpts {
+                price: Some(check.price),
+                ..replacement
+            },
+            None => replacement,
+        };
         // Validate before canceling; build the final payload after its cumulative fill is known.
         self.plan_place(cx, std::slice::from_ref(&replacement))?;
         let mut job = self.plan_cancel(std::slice::from_ref(&order));
+        // Spot's band moves with a reference only Binance holds: read it before the cancel.
+        if let Some(check) = band.filter(|_| self.is_spot()) {
+            job.steps.push_front(vec![Planned {
+                receipts: Vec::new(),
+                method: Method::Get,
+                path: "/api/v3/referencePrice",
+                query: Query::new(),
+                call: Call::BandReference(check),
+                roles: Vec::new(),
+            }]);
+        }
         let step = cx
             .store
             .market(&order.symbol)
@@ -2564,7 +3375,106 @@ impl BinanceFutures {
             original,
             position_side: self.order_position_side(id),
             trailing,
+            band: approved,
         });
+        Ok(job)
+    }
+
+    /// Binance refuses a limit outside PERCENT_PRICE, and a cancel-replace learns that
+    /// only after the original is gone. PM holds it to the mark price; Spot reads its
+    /// reference first. No band, market or positive price leaves the amend unchecked.
+    fn band_check(
+        &self,
+        cx: &Cx<'_, Pending>,
+        order: &Order,
+        price: Option<f64>,
+    ) -> Option<BandCheck> {
+        let band = *self.trading.price_band.get(&order.symbol)?;
+        let tick = cx.store.market(&order.symbol)?.precision.price;
+        let price = positive_price(price, tick).ok()?;
+        Some(BandCheck {
+            symbol: order.symbol.clone(),
+            side: order.side,
+            price,
+            tick,
+            band,
+            source: BandSource::Reference,
+        })
+    }
+
+    /// Only USD-M and COIN-M are routed to `PUT order`.
+    fn native_modify(&self) -> bool {
+        !self.is_spot() && !self.is_options() && !self.options.portfolio_margin
+    }
+
+    /// One native modify: Binance keeps the original when the new price or size fails
+    /// PRICE_FILTER, PERCENT_PRICE or LOT_SIZE, so a refusal never loses the order.
+    fn plan_modify(
+        &self,
+        cx: &Cx<'_, Pending>,
+        order: &Order,
+        price: Option<f64>,
+        amount: Option<f64>,
+    ) -> Result<Job, String> {
+        let unchanged = format!("Your {} order was not changed", order.symbol);
+        let market = cx
+            .store
+            .market(&order.symbol)
+            .ok_or_else(|| format!("Market {} not found", order.symbol))?;
+        // Binance's quantity is the order's whole size, fills included. It cancels a
+        // partly filled order modified to a quantity at or below what has filled.
+        let quantity = num::adjust(amount.unwrap_or(order.amount), market.precision.amount);
+        if !quantity.is_finite() || quantity <= 0.0 || quantity <= order.filled {
+            return Err(if order.filled > 0.0 {
+                format!(
+                    "{unchanged}: its size must exceed the {} already filled",
+                    number(order.filled)
+                )
+            } else {
+                format!("{unchanged}: its size must be positive")
+            });
+        }
+        let price = positive_price(Some(price.unwrap_or(order.price)), market.precision.price)
+            .map_err(|_| format!("{unchanged}: its price must be positive"))?;
+        let target = self.cancel_target(order);
+        let native = target
+            .native
+            .ok_or_else(|| format!("{unchanged}: its Binance order id is not known"))?;
+        let mut query = Query::new()
+            .str("symbol", &order.symbol)
+            .str("orderId", &native.to_string())
+            .str("side", side_text(order.side))
+            .str("quantity", &number(quantity))
+            .str("price", &number(price));
+        // USD-M skips the notional minimum for a reduce-only order only when asked;
+        // COIN-M documents no such parameter, and hedge mode refuses it, as at placement.
+        if order.reduce_only && !self.is_inverse() && !cx.store.hedged() {
+            query = query.str("reduceOnly", "true");
+        }
+        let post_only = order.time_in_force == Some(TimeInForce::PostOnly);
+        let mut job = single(
+            Method::Put,
+            self.paths.order,
+            query,
+            Call::Modify { target, post_only },
+        );
+        // Binance cancels a GTX order whose modified price would execute, so the
+        // modify waits for a live quote that shows it would rest.
+        if post_only {
+            job.steps.push_front(vec![Planned {
+                receipts: Vec::new(),
+                method: Method::Get,
+                path: "",
+                query: Query::new(),
+                call: Call::BookQuote(QuoteCheck {
+                    symbol: order.symbol.clone(),
+                    side: order.side,
+                    price,
+                }),
+                roles: Vec::new(),
+            }]);
+        }
+        job.modifying = Some(order.id.clone());
         Ok(job)
     }
 
@@ -3131,6 +4041,13 @@ fn item_unknown(code: i64) -> bool {
 #[test]
 fn binance_code_table_satisfies_the_engine_invariants() {
     safe_cex_engine::classify::assert_table(&BINANCE);
+}
+
+/// Binance cancelled a post-only order whose modified price would have executed.
+fn post_only_cancelled_text(symbol: &str) -> String {
+    format!(
+        "Your {symbol} post-only order was cancelled: its new price would have filled immediately"
+    )
 }
 
 /// Refused before any request was sent.

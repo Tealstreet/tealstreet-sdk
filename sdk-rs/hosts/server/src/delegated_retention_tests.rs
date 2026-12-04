@@ -731,7 +731,7 @@ async fn restart_marker_reports_waiting_for_key_and_keeps_restores_paused() {
                 .unwrap(),
             )
             .unwrap();
-        assert!(notices.deliver("A", "synthetic-main", &out.with_instance_id(id)));
+        assert!(notices.deliver("A", "synthetic-main", &out.with_instance_id(id), false));
         let text = messages.recv().await.unwrap();
         let value: Value = serde_json::from_str(&text).unwrap();
         assert!(
@@ -741,7 +741,7 @@ async fn restart_marker_reports_waiting_for_key_and_keeps_restores_paused() {
                 .contains("needs your key again")
         );
         assert_eq!(value["d"].get("instanceId").and_then(Value::as_str), id);
-        assert!(!notices.deliver("B", "synthetic-main", &out));
+        assert!(!notices.deliver("B", "synthetic-main", &out, false));
     }
 }
 
@@ -1261,7 +1261,8 @@ async fn successor_publication_control(published: bool) {
             outbox: Arc::new(|_| true),
             token: None
         },
-        &successor.name
+        &successor.name,
+        Delegated,
     ));
     if published {
         assert!(
@@ -2222,7 +2223,7 @@ async fn a_fenced_release_records_the_twaps_its_fence_stops() {
         .run_until(async {
             let registry = tests::registry();
             let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
-            let account = tests::held_account_counted(&registry, link, String::new());
+            let account = tests::held_account_counted(&registry, link, String::new(), None);
             tokio::time::sleep(Duration::from_millis(200)).await;
             start_twap(&account);
             tokio::time::sleep(Duration::from_millis(600)).await;

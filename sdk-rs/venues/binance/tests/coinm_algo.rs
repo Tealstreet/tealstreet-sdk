@@ -14,6 +14,8 @@ const LIMIT_ROW: &str = r#"{"symbol":"BTCUSD_PERP","orderId":12,"clientOrderId":
 const LEGACY_STOP_ROW: &str = r#"{"symbol":"BTCUSD_PERP","orderId":14,"clientOrderId":"legacy","price":"0","stopPrice":"8000","origQty":"7","executedQty":"0","type":"STOP_MARKET","side":"SELL","reduceOnly":true,"workingType":"MARK_PRICE"}"#;
 const ALGO_ROW: &str = r#"{"algoId":5550,"clientAlgoId":"algo","algoType":"CONDITIONAL","orderType":"STOP_MARKET","symbol":"BTCUSD_PERP","side":"SELL","positionSide":"BOTH","quantity":"7","algoStatus":"NEW","triggerPrice":"8500","price":"0","workingType":"MARK_PRICE","reduceOnly":true,"closePosition":false,"createTime":1}"#;
 
+const EXCHANGE_INFO: &str = r#"{"symbols":[{"symbol":"BTCUSD_PERP","status":"TRADING","baseAsset":"BTC","quoteAsset":"USD","marginAsset":"BTC","contractType":"PERPETUAL","contractSize":100,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"1","minQty":"1","maxQty":"100"},{"filterType":"MARKET_LOT_SIZE","stepSize":"1","minQty":"1","maxQty":"100"}]}]}"#;
+
 fn ready() -> Harness {
     ready_with_algo(&format!("[{ALGO_ROW}]"))
 }
@@ -25,7 +27,7 @@ fn ready_with_algo(algo: &str) -> Harness {
         secret: Some("secret".into()),
         ..Options::default()
     });
-    h.respond("/dapi/v1/exchangeInfo", 200, r#"{"symbols":[{"symbol":"BTCUSD_PERP","status":"TRADING","baseAsset":"BTC","quoteAsset":"USD","marginAsset":"BTC","contractType":"PERPETUAL","contractSize":100,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"1","minQty":"1","maxQty":"100"},{"filterType":"MARKET_LOT_SIZE","stepSize":"1","minQty":"1","maxQty":"100"}]}]}"#);
+    h.respond("/dapi/v1/exchangeInfo", 200, EXCHANGE_INFO);
     h.respond("/dapi/v2/leverageBracket", 200, "[]");
     h.respond("/dapi/v1/ticker/24hr", 200, r#"[{"symbol":"BTCUSD_PERP","lastPrice":"10000","priceChangePercent":"0","volume":"1","baseVolume":"1"}]"#);
     h.respond(
@@ -346,7 +348,7 @@ fn a_4120_batch_element_gets_the_same_refusal() {
     );
 }
 
-/// Master's bytes for an ordinary COIN-M limit placement and amend.
+/// Master's bytes for an ordinary COIN-M limit placement; its amend is one native modify.
 #[test]
 fn an_ordinary_limit_is_unchanged() {
     let mut h = ready();
@@ -366,22 +368,12 @@ fn an_ordinary_limit_is_unchanged() {
         price: Some(9100.0),
         amount: None,
     }));
-    let cancel = h.take("/dapi/v1/order");
+    let modify = h.take("/dapi/v1/order");
     assert_eq!(
-        format!("{} {}", cancel.method.as_str(), cancel.url),
-        "DELETE https://dapi.binance.com/dapi/v1/order?symbol=BTCUSD_PERP&orderId=12&timestamp=1000&recvWindow=20000&signature=42a8e2dedf1da41966e6617094d7718670a699b029a319cf6fbce6e71282843b"
+        format!("{} {}", modify.method.as_str(), modify.url),
+        "PUT https://dapi.binance.com/dapi/v1/order?symbol=BTCUSD_PERP&orderId=12&side=BUY&quantity=7&price=9100&timestamp=1000&recvWindow=20000&signature=76cafa2120246e7be6df66762e8c907bab2352c42b8a2b5b80b3e1372bafb326"
     );
-    h.reply(
-        cancel.id,
-        200,
-        "",
-        r#"{"symbol":"BTCUSD_PERP","orderId":12,"clientOrderId":"cancel-request","origClientOrderId":"maker","origQty":"7","executedQty":"0","status":"CANCELED"}"#,
-    );
-    let replacement = h.take("/dapi/v1/order");
-    assert_eq!(
-        format!("{} {}", replacement.method.as_str(), replacement.url),
-        "POST https://dapi.binance.com/dapi/v1/order?symbol=BTCUSD_PERP&positionSide=BOTH&side=BUY&type=LIMIT&workingType=MARK_PRICE&price=9100&timeInForce=GTC&quantity=7&newClientOrderId=x-s3vFFRQpj7sHRjFY3nmpX4uRVHBu&timestamp=1000&recvWindow=20000&signature=36ee5df57d02fc0698c861e3049ecdc200a8e4976380ec12891debeab7e07000"
-    );
+    assert!(!h.has_request("/dapi/v1/order"));
 }
 
 /// A frame-fed COIN-M engine (no sockets, no account reads) fed `source`'s snapshot:
@@ -580,4 +572,36 @@ fn a_lost_algo_row_still_cancels_by_its_algo_id() {
         r#"{"algoId":5550,"clientAlgoId":"algo","code":"200","msg":"success"}"#,
     );
     assert!(matches!(h.result(1), Some(Ok(_))), "{:?}", h.result(1));
+}
+
+/// A UI-only row decoded from JSON has no `native_algo`, so its route cannot be proven.
+/// Binance has not opted in to UI-only cancels: the page refuses it unsent and never
+/// guesses the order endpoint for a live algo.
+#[test]
+fn a_page_engine_refuses_a_visible_algo_row_unsent() {
+    let mut source = ready();
+    let visible = source.engine.store().order("5550").unwrap().clone();
+    source.engine.store_mut().set_orders(vec![]);
+    let frame = source.engine.snapshot_frame(source.now).to_vec();
+    let mut engine = support::engine(Options {
+        variant: Variant::CoinM,
+        key: Some("api-key".into()),
+        secret: Some("secret".into()),
+        ..Options::default()
+    });
+    engine.set_frame_fed().unwrap();
+    let mut page = Harness::from_engine(engine);
+    page.respond("/dapi/v1/exchangeInfo", 200, EXCHANGE_INFO);
+    page.now = source.now;
+    page.engine.apply_frame(page.now, &frame, true).unwrap();
+    page.collect();
+    page.requests.clear();
+    let input = serde_json::json!({"op": "cancelVisibleOrder", "command": 7, "order": visible});
+    page.event(Event::Command(
+        safe_cex_engine::command::decode_command(&input.to_string()).unwrap(),
+    ));
+    assert!(page.requests.is_empty(), "{:?}", page.paths());
+    let (command, error) = page.failures.last().expect("the visible cancel failed");
+    assert_eq!(*command, 7);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
 }

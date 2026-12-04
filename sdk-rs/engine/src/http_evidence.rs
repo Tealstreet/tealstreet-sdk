@@ -112,6 +112,14 @@ impl UnprovenEvidence {
         }
     }
 
+    /// Venue context the sealed terminal must still carry, such as protective
+    /// orders a multi-step command leaves unresolved. Budgeted like other text.
+    pub fn note(&mut self, text: &str) {
+        let text = self.budget.text(text);
+        self.error.message = format!("{}. {text}", self.error.message);
+        self.error.presents = true;
+    }
+
     /// Preserve the venue's recorded logical facts when the engine seals an
     /// unproven response before the venue decoder runs. Pending rows stay Unknown.
     pub fn write_plan(&mut self, plan: &crate::write_plan::WritePlan) {

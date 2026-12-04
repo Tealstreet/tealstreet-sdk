@@ -125,6 +125,19 @@ impl H {
         self.event(Event::WsOpened { socket });
         self.event(Event::WsMessage { socket, text });
     }
+    fn balance_read(&mut self) -> Option<HttpRequest> {
+        let i = self
+            .http
+            .iter()
+            .position(|r| r.url.contains("/balance-allowance?"))?;
+        Some(self.http.remove(i))
+    }
+    /// Answers an amend's balance read with ample funds.
+    fn fund(&mut self) {
+        while let Some(read) = self.balance_read() {
+            self.respond(read, 200, r#"{"balance":"1000000000","allowances":{}}"#);
+        }
+    }
     fn writes(&self) -> usize {
         self.http
             .iter()
@@ -163,6 +176,7 @@ fn replace(h: &mut H, command: u32) {
         price: Some(0.6),
         amount: None,
     });
+    h.fund();
     h.response("/order", 200, r#"{"canceled":["o1"],"not_canceled":{}}"#);
 }
 fn ack(id: &str) -> String {
@@ -568,12 +582,15 @@ fn dispatched_ambiguous_writes_are_unknown_without_resend_or_replacement() {
                     command: 91,
                     ids: vec!["o1".into()],
                 }),
-                "amend-cancel" => h.command(Command::AmendOrder {
-                    command: 91,
-                    id: "o1".into(),
-                    price: Some(0.6),
-                    amount: None,
-                }),
+                "amend-cancel" => {
+                    h.command(Command::AmendOrder {
+                        command: 91,
+                        id: "o1".into(),
+                        price: Some(0.6),
+                        amount: None,
+                    });
+                    h.fund();
+                }
                 "replacement" => {
                     replace(&mut h, 91);
                     h.response("/data/order/o1", 200, &detail("o1", "CANCELED", 4.));
@@ -919,6 +936,7 @@ fn amend_preflight_and_conflicting_mutations_fail_before_cancel() {
         price: Some(0.6),
         amount: None,
     });
+    h.fund();
     assert_eq!(h.writes(), 1);
     h.command(Command::CancelOrders {
         command: 3,
@@ -1002,6 +1020,7 @@ fn ambiguous_cancel_failure_is_not_retried_and_unlocks_the_old_order() {
         price: Some(0.6),
         amount: None,
     });
+    h.fund();
     let request = h.take("/order");
     h.event(Event::HttpFailed {
         request: request.id,
@@ -1414,6 +1433,7 @@ fn final_missing_or_null_matched_size_never_proves_zero_fills() {
             price: Some(0.6),
             amount: None,
         });
+        h.fund();
         h.response(
             "/order",
             200,
@@ -1804,7 +1824,10 @@ fn failures_after_an_effective_step_are_never_rejected_or_not_sent() {
     let [error] = h.failures.as_slice() else {
         panic!("{:?}", h.failures);
     };
-    assert_eq!(error.message, "Polymarket market is inactive");
+    assert_eq!(
+        error.message,
+        "Your election-Yes order was cancelled and its replacement was declined: Polymarket market is inactive"
+    );
     assert_eq!(error.outcome, None);
     assert_ne!(error.outcome, Some(Outcome::Unknown));
 }
@@ -1907,4 +1930,209 @@ fn review_a_size_that_rounds_to_the_minimum_at_two_decimals_is_sent() {
     let request = h.take("/order");
     let body: Value = serde_json::from_str(request.body.as_ref().unwrap()).unwrap();
     assert_eq!(body["order"]["takerAmount"], "5000000");
+}
+
+fn amend(h: &mut H, command: u32, id: &str, price: Option<f64>, amount: Option<f64>) {
+    h.command(Command::AmendOrder {
+        command,
+        id: id.into(),
+        price,
+        amount,
+    });
+}
+
+fn not_sent(h: &H) -> &safe_cex_engine::VenueError {
+    let error = h.failures.last().expect("a failure");
+    assert_eq!(
+        error.outcome,
+        Some(safe_cex_engine::Outcome::NotSent),
+        "{error:?}"
+    );
+    error
+}
+
+#[test]
+fn an_amend_whose_known_fills_leave_less_than_the_minimum_is_not_sent() {
+    // o1 is 10 shares with 2 filled: 6 in total re-places 4, under the minimum of 5.
+    let mut h = H::new();
+    amend(&mut h, 1, "o1", Some(0.4), Some(6.0));
+    assert_eq!(h.writes(), 0, "{:?}", h.http);
+    assert_eq!(
+        not_sent(&h).message,
+        "Your election-Yes order was not changed: its unfilled 4 shares are below Polymarket's minimum of 5"
+    );
+    assert_eq!(h.e.store().order("o1").unwrap().status, OrderStatus::Open);
+    // The order stays usable: the lock is released.
+    amend(&mut h, 2, "o1", Some(0.4), None);
+    assert_eq!(h.writes(), 1);
+}
+
+#[test]
+fn a_price_move_of_a_mostly_filled_order_is_not_sent_below_the_minimum() {
+    let mut h = H::new();
+    h.e.store_mut().set_orders(vec![]);
+    h.command(Command::PlaceOrders {
+        command: 1,
+        orders: vec![order()],
+    });
+    h.response("/order", 200, &ack("p1"));
+    one_share_execution_of(&mut h, "p1", 6.0);
+    amend(&mut h, 2, "p1", Some(0.4), None);
+    assert_eq!(h.writes(), 0, "{:?}", h.http);
+    assert_eq!(
+        not_sent(&h).message,
+        "Your election-Yes order was not changed: its unfilled 4 shares are below Polymarket's minimum of 5"
+    );
+}
+
+fn one_share_execution_of(h: &mut H, id: &str, size: f64) {
+    h.ws(&json!({"event_type":"trade","id":"fill-p1","taker_order_id":id,"asset_id":"1","side":"BUY","size":size.to_string(),"price":"0.5","status":"MATCHED","owner":"api-test","trader_side":"TAKER"}).to_string());
+}
+
+#[test]
+fn a_move_that_needs_no_more_than_the_order_holds_reads_no_balance() {
+    // o1 holds 8 unfilled shares at 0.5 (4 pUSD); at 0.4 they need 3.2.
+    let mut h = H::new();
+    amend(&mut h, 1, "o1", Some(0.4), None);
+    assert!(h.balance_read().is_none());
+    assert_eq!(h.writes(), 1);
+    assert_eq!(h.take("/order").method, Method::Delete);
+}
+
+#[test]
+fn a_buy_replacement_the_free_balance_cannot_cover_is_not_sent() {
+    // 1998 unfilled shares at 0.9 need 1798.2 pUSD; the wallet holds 1000.
+    let mut h = H::new();
+    amend(&mut h, 1, "o1", Some(0.9), Some(2000.0));
+    assert_eq!(
+        h.writes(),
+        0,
+        "nothing is cancelled before the balance read"
+    );
+    let read = h.balance_read().expect("balance read");
+    assert_eq!(read.method, Method::Get);
+    assert!(
+        read.url
+            .ends_with("/balance-allowance?asset_type=COLLATERAL&signature_type=0"),
+        "{}",
+        read.url
+    );
+    h.respond(read, 200, r#"{"balance":"1000000000","allowances":{}}"#);
+    assert_eq!(h.writes(), 0, "{:?}", h.http);
+    assert_eq!(
+        not_sent(&h).message,
+        "Your election-Yes order was not changed: its replacement needs 1798.2 pUSD and 1000 is free"
+    );
+    assert_eq!(h.e.store().order("o1").unwrap().status, OrderStatus::Open);
+}
+
+#[test]
+fn other_open_buys_hold_their_share_of_the_balance() {
+    // 1000 pUSD less p1's 5 leaves 995; 1990 unfilled shares at 0.5 need 995 and fit,
+    // 1992 need 996 and do not.
+    for (amount, fits) in [(1992.0, true), (1994.0, false)] {
+        let mut h = H::new();
+        h.command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![order()],
+        });
+        h.response("/order", 200, &ack("p1"));
+        amend(&mut h, 2, "o1", None, Some(amount));
+        let read = h.balance_read().expect("balance read");
+        h.respond(read, 200, r#"{"balance":"1000000000"}"#);
+        if fits {
+            assert_eq!(h.writes(), 1, "{amount}: {:?}", h.done);
+            assert_eq!(h.take("/order").method, Method::Delete);
+        } else {
+            assert_eq!(h.writes(), 0, "{amount}");
+            assert_eq!(
+                not_sent(&h).message,
+                "Your election-Yes order was not changed: its replacement needs 996 pUSD and 995 is free"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_sell_replacement_reads_its_own_token_balance() {
+    for (balance, fits) in [("25000000", true), ("15000000", false)] {
+        let mut h = H::new();
+        let mut sell = order();
+        sell.side = OrderSide::Sell;
+        h.command(Command::PlaceOrders {
+            command: 1,
+            orders: vec![sell],
+        });
+        h.response("/order", 200, &ack("s1"));
+        amend(&mut h, 2, "s1", None, Some(20.0));
+        assert_eq!(h.writes(), 0);
+        let read = h.balance_read().expect("balance read");
+        assert!(
+            read.url
+                .ends_with("/balance-allowance?asset_type=CONDITIONAL&token_id=1&signature_type=0"),
+            "{}",
+            read.url
+        );
+        h.respond(read, 200, &json!({ "balance": balance }).to_string());
+        if fits {
+            assert_eq!(h.writes(), 1, "{balance}: {:?}", h.done);
+            assert_eq!(h.take("/order").method, Method::Delete);
+        } else {
+            assert_eq!(h.writes(), 0);
+            assert_eq!(
+                not_sent(&h).message,
+                "Your election-Yes order was not changed: its replacement needs 20 shares and 15 are free"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unreadable_balance_leaves_the_order_unchanged() {
+    for answer in [
+        Some((500, r#"{"error":"unavailable"}"#)),
+        Some((200, r#"{"error":"invalid"}"#)),
+        Some((200, r#"{"balance":"-1"}"#)),
+        Some((200, "{}")),
+        None,
+    ] {
+        let mut h = H::new();
+        amend(&mut h, 1, "o1", Some(0.9), Some(2000.0));
+        let read = h.balance_read().expect("balance read");
+        match answer {
+            Some((status, body)) => h.respond(read, status, body),
+            None => h.event(Event::HttpFailed {
+                request: read.id,
+                error: "lost",
+            }),
+        }
+        assert_eq!(h.writes(), 0, "{answer:?}");
+        assert_eq!(
+            not_sent(&h).message,
+            "Your election-Yes order was not changed: Polymarket's balance couldn't be read. Try again.",
+            "{answer:?}"
+        );
+        assert!(h.diagnostics.is_empty(), "{answer:?}");
+        assert!(
+            !h.events.iter().any(|e| e.code == "order.outcome_unknown"),
+            "{answer:?}"
+        );
+        amend(&mut h, 2, "o1", Some(0.4), None);
+        assert_eq!(h.writes(), 1, "{answer:?}: the lock is released");
+    }
+}
+
+#[test]
+fn fills_after_the_check_that_leave_less_than_the_minimum_say_the_order_is_gone() {
+    let mut h = H::new();
+    replace(&mut h, 1);
+    h.response("/data/order/o1", 200, &detail("o1", "CANCELED", 6.0));
+    assert_eq!(h.writes(), 0);
+    let error = h.failures.last().unwrap();
+    assert!(
+        error
+            .message
+            .starts_with("Your election-Yes order was cancelled and its replacement was declined"),
+        "{error:?}"
+    );
 }

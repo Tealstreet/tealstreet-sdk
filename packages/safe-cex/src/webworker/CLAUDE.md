@@ -569,8 +569,8 @@ exchange server. A runtime without Web Locks gets a no-op lock.
 The Rust TWAP persists a slice as `state.inFlight` (its size and, for market and
 limit slices, the `clientOrderId` sent on the order) before its order goes out,
 and clears it when it is counted. A restore settles it before resuming: found by
-client id counts it; a definitive miss (a found refusal; "does not exist" never
-is) puts the size back; anything else (an
+client id counts it; a definitive miss (no venue gives one since TEAL-43) puts
+the size back; anything else (an
 uncertain lookup, a chaser slice, a venue without client ids) counts it with an
 error toast, because placing it again could double it.
 
@@ -629,10 +629,12 @@ the page is visible is not counted as a hidden callback.
 ## Protection-loss telemetry
 
 `workerErrorProtectionTags` derives only `worker_error_unprotected: true` from the
-closed native `protection: 'unprotected'` fact before diagnostic Error cloning.
+closed native `protection: 'unprotected'` fact, and `worker_error_partial: true` from
+non-empty `partialOrderIds`/`partialOrderCount`/`elements` (a write that partly landed,
+so the host never files it as a plain venue refusal; TEAL-288), before diagnostic Error cloning.
 BaseExchange and direct worker error reporting attach it to plain metadata;
 custom Error properties disappear during `postMessage` structured cloning.
-Hosts may preserve this fixed safety fact through privacy projection; the SDK
+Hosts may preserve these fixed safety facts through privacy projection; the SDK
 does not decide host reporting policy or add a telemetry client.
 
 ## Closed history diagnostics

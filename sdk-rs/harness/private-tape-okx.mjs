@@ -12,10 +12,12 @@ import { venueOf } from './venues.mjs';
 const { values } = parseArgs({ options: {
   out: { type: 'string' },
   venue: { type: 'string', default: 'okx' },
+  'legs-only': { type: 'boolean', default: false },
 } });
 venueOf(values.venue);
 if (!['okx', 'okxeu', 'okxdemo', 'okxeudemo'].includes(values.venue)) throw new Error('Expected an OKX venue');
-const out = values.out ?? `sdk-rs/harness/tapes/${values.venue}-private.jsonl`;
+const legsOnly = values['legs-only'];
+const out = values.out ?? `sdk-rs/harness/tapes/${values.venue}${legsOnly ? '-legs' : ''}-private.jsonl`;
 const eea = values.venue.startsWith('okxeu');
 const demo = values.venue.endsWith('demo');
 const REST = eea ? 'https://eea.okx.com' : demo ? 'https://openapi.okx.com' : 'https://www.okx.com';
@@ -125,6 +127,80 @@ const oco = algo({ algoId: '201', ordType: 'oco', tpTriggerPx: '3200', slTrigger
 const stop = algo({ algoId: '202', slTriggerPx: '2850' });
 const trigger = algo({ algoId: '203', ordType: 'trigger', side: 'buy', reduceOnly: 'false', triggerPx: '3100', triggerPxType: 'last', ordPx: '-1' });
 const trailing = algo({ algoId: '204', ordType: 'move_order_stop', callbackSpread: '100', moveTriggerPx: '100' });
+
+if (legsOnly) {
+  // TEAL-231: joining a lone full-position TP to the held full SL, and deleting one
+  // leg of the result, both go through amend-algos, whose ack moves no row. The
+  // private socket stays silent, so only the census each ack asks for (250 ms, then
+  // 2 s) moves the legs: without the join's census the SL cancel would not be a leg
+  // deletion, and without the deletion's census the SL would stay. The TS reference
+  // never joined or deleted a leg (AGT-68/AGT-98), so Rust replays alone.
+  const held = algo({ instId: BTC, algoId: '501', algoClOrdId: '', sz: '', closeFraction: '1', lever: '10', ccy: 'USDT', last: '40000', slTriggerPx: '36000' });
+  const joined = { ...held, ordType: 'oco', tpTriggerPx: '42000', tpTriggerPxType: 'last', uTime: '1760880001000' };
+  const kept = { ...joined, ordType: 'conditional', slTriggerPx: '', slOrdPx: '', uTime: '1760880002000' };
+  const legsCensus = (rows, metadata) => {
+    http('GET', '/api/v5/trade/orders-pending?instType=SWAP', [], undefined, metadata);
+    for (const kind of ['oco', 'conditional', 'trigger', 'move_order_stop'])
+      http('GET', `/api/v5/trade/orders-algo-pending?instType=SWAP&ordType=${kind}`, rows.filter((row) => row.ordType === kind), undefined, metadata);
+  };
+  legsCensus([held]);
+  ws('private', { event: 'login', code: '0', msg: '' });
+  ws('business', { event: 'login', code: '0', msg: '' });
+  let stage = command({ op: 'placeOrders', orders: [{ symbol: 'BTCUSDT', type: 'take_profit_market', side: 'sell', amount: 0, price: 42000 }] });
+  http('POST', '/api/v5/trade/amend-algos', [{ algoId: '501', algoClOrdId: '', sCode: '0', sMsg: '' }],
+    { instId: BTC, algoId: '501', cxlOnFail: false, newTpTriggerPx: '42000', newTpOrdPx: '-1', newTpTriggerPxType: 'last' });
+  legsCensus([joined], { afterCommand: stage });
+  clock += 2400;
+  stage = command({ op: 'cancelOrders', ids: ['501_sl'] });
+  http('POST', '/api/v5/trade/amend-algos', [{ algoId: '501', algoClOrdId: '', sCode: '0', sMsg: '' }],
+    { instId: BTC, algoId: '501', cxlOnFail: false, newSlTriggerPx: '0', newSlOrdPx: '0' });
+  legsCensus([kept], { afterCommand: stage });
+  records.push({ t: clock += 2400, type: 'wait' });
+  records[0].oracle = 'rust-only';
+  // Balance, positions and settings are the shared startup seed's; only the TP leg
+  // stays, and only because both censuses landed.
+  const long = (symbol, entryPrice, contracts, notional, leverage, unrealizedPnl) => ({
+    symbol, side: 'long', entryPrice, contracts, notional, leverage, unrealizedPnl, realizedPnl: null,
+    liquidationPrice: symbol === 'ETHUSDC' ? 2000 : 30000, marginType: 'cross', positionMode: 'oneway', marginSize: null,
+  });
+  records[0].expected = {
+    commands: [{ ok: ['501'] }, { ok: [] }],
+    account: {
+      hedged: false,
+      balance: {
+        currencies: {
+          USDT: { free: 3800, used: 200, total: 3950, upnl: 50 },
+          USDC: { free: 850, used: 150, total: 900, upnl: 100 },
+          BTC: { free: 0.99875, used: 0.00125, total: 0.9996794871794872, upnl: 0.0003205128205128205 },
+        },
+        free: 44600, total: 44837.18, upnl: 162.82, used: 400,
+      },
+      orders: [{
+        id: '501_tp', clientOrderId: null, symbol: 'BTCUSDT', status: 'open', type: 'take_profit_market', side: 'sell',
+        price: 42000, takeProfit: null, stopLoss: null, conditionalOrderPrice: null, parentId: null,
+        amount: 0, filled: 0, remaining: 0, reduceOnly: true, close: false,
+        trigger: 'last_price', takeProfitTrigger: 'last_price', stopLossTrigger: null, rejectReason: null,
+      }],
+      positions: [
+        long('BTCUSD', 39000, 0.0125, 500, 10, 12.8),
+        long('BTCUSDT', 39000, 0.05, 2000, 10, 50),
+        long('ETHUSDC', 2900, 1, 3000, 20, 100),
+      ],
+      flatPositionPnl: [],
+      settings: [
+        { symbol: 'BTCUSD', marginType: 'cross', leverage: 10 },
+        { symbol: 'BTCUSDT', marginType: 'cross', leverage: 10 },
+        { symbol: 'ETHUSDC', marginType: 'cross', leverage: 20 },
+      ],
+      fills: [],
+    },
+  };
+  records.sort((a, b) => a.t - b.t);
+  mkdirSync(dirname(out), { recursive: true });
+  writeFileSync(out, `${records.map((r) => JSON.stringify(r)).join('\n')}\n`);
+  console.log(JSON.stringify({ out, venue: values.venue, records: records.length }));
+  process.exit(0);
+}
 const inverseOrder = order({ instId: INVERSE, ordId: 'inverse-101', clOrdId: 'inverse101', sz: '4', accFillSz: '1', px: '40000', avgPx: '40000', ccy: 'BTC' });
 const xperpOrder = order({ instType: 'FUTURES', instId: XPERP, ordId: 'xperp-101', clOrdId: 'xperp101', sz: '10', accFillSz: '2', px: '40000', avgPx: '40000', ccy: 'USD' });
 const productOrders = [inverseOrder, ...(eea ? [xperpOrder] : [])];
@@ -139,31 +215,55 @@ push('public', 'mark-price', [{ instId: BTC, markPx: '40000' }, { instId: ETH, m
 push('business', 'orders-algo', [oco, stop]);
 push('business', 'algo-advance', [trigger, trailing]);
 
-// Two executions, each delivered twice: expected amounts are 0.01 and 0.02 BTC.
-const partial = order({ state: 'partially_filled', accFillSz: '2', fillSz: '1', fillPx: '38000', tradeId: '7001', fillTime: '1760880001000', uTime: '1760880001000' });
-const filled = order({ state: 'filled', accFillSz: '4', fillSz: '2', fillPx: '37999.9', tradeId: '7002', fillTime: '1760880002000', uTime: '1760880002000' });
-for (const row of [partial, partial, filled, filled]) push('private', 'orders', [row]);
+// Every amend runs before any order ends: each ack asks Rust for an order census at
+// 250 ms and 2 s (TEAL-226), and a census replaces the order list, so a terminal row
+// interleaved with the amends would leave Rust's list while TS keeps it. Each staged
+// census answer is the venue's open set after that amend; TS never reads it again.
+const placedLimit = order({ ordId: '301', clOrdId: 'OKXCaller123', sz: '2.1', accFillSz: '0', px: '38500.1' });
+const amendedLimit = { ...placedLimit, sz: '3.2', px: '38600.1', uTime: '1760880003000' };
+const placedTrigger = algo({ algoId: '302', ordType: 'trigger', side: 'buy', reduceOnly: 'false', triggerPx: '3100', triggerPxType: 'last', ordPx: '-1', sz: '2' });
+const amendedTrigger = { ...placedTrigger, triggerPx: '3150', sz: '3', uTime: '1760880005000' };
+// Native contract-count writes and per-execution base conversion on products
+// formerly filtered from the Rust lane. Caller IDs remain exact on the wire.
+const products = [
+  { instId: INVERSE, symbol: 'BTCUSD', id: '1301', clientOrderId: 'OKXInverse123', ccy: 'BTC', instType: 'SWAP' },
+  ...(eea ? [{ instId: XPERP, symbol: 'BTCUSD_UM_XPERP310404', id: '2301', clientOrderId: 'OKXXperp123', ccy: 'USD', instType: 'FUTURES' }] : []),
+].map((product) => {
+  const { instId, id, clientOrderId, ccy, instType } = product;
+  const row = order({ instId, instType, ordId: id, clOrdId: clientOrderId, sz: '2', accFillSz: '0', px: '40000', avgPx: '40000', ccy, uTime: '1760880011000' });
+  return { ...product, row, amended: { ...row, sz: '3', px: '40100', uTime: '1760880011500' } };
+});
+const census = (afterCommand, limits, triggers) => {
+  http('GET', '/api/v5/trade/orders-pending?instType=SWAP', [order({}), ...productOrders, ...limits], undefined, { afterCommand });
+  for (const [kind, rows] of [['oco', [oco]], ['conditional', [stop]], ['trigger', [trigger, ...triggers]], ['move_order_stop', [trailing]]]) {
+    http('GET', `/api/v5/trade/orders-algo-pending?instType=SWAP&ordType=${kind}`, rows, undefined, { afterCommand });
+  }
+};
 
 command({ op: 'placeOrders', orders: [{ symbol: 'BTCUSDT', type: 'limit', side: 'buy', amount: 2.1, price: 38500.06, clientOrderId: 'OKXCaller123' }] });
 http('POST', '/api/v5/trade/batch-orders', [{ ordId: '301', clOrdId: 'OKXCaller123', sCode: '0', sMsg: '' }], [
   { instId: BTC, tag: BROKER, tdMode: 'cross', side: 'buy', ordType: 'limit', px: '38500.1', clOrdId: 'OKXCaller123', sz: '2.1' },
 ]);
-push('private', 'orders', [order({ ordId: '301', clOrdId: 'OKXCaller123', sz: '2.1', accFillSz: '0', px: '38500.1' })]);
-command({ op: 'amendOrder', id: '301', price: 38600.1, amount: 3.2 });
-http('POST', '/api/v5/trade/amend-order', [{ ordId: '301', sCode: '0', sMsg: '' }], { instId: BTC, ordId: '301', newPx: '38600.1', newSz: '3.2' });
-push('private', 'orders', [order({ ordId: '301', clOrdId: 'OKXCaller123', sz: '3.2', accFillSz: '0', px: '38600.1', uTime: '1760880003000' })]);
-command({ op: 'cancelOrders', ids: ['301'] });
-http('POST', '/api/v5/trade/cancel-batch-orders', [{ ordId: '301', sCode: '0', sMsg: '' }], [{ instId: BTC, ordId: '301' }]);
-push('private', 'orders', [order({ ordId: '301', clOrdId: 'OKXCaller123', sz: '3.2', accFillSz: '0', px: '38600.1', state: 'canceled', uTime: '1760880004000' })]);
-
+push('private', 'orders', [placedLimit]);
 command({ op: 'placeOrders', orders: [{ symbol: 'ETHUSDC', type: 'conditional', side: 'buy', amount: 2, triggerPrice: 3100, triggerType: 'last_price' }] });
 http('POST', '/api/v5/trade/order-algo', [{ algoId: '302', algoClOrdId: GENERATED, sCode: '0', sMsg: '' }], {
   instId: ETH, tdMode: 'cross', algoClOrdId: GENERATED, tag: BROKER, side: 'buy', ordType: 'trigger',
   sz: '2', triggerPx: '3100', orderPx: '-1', triggerPxType: 'last',
 });
-const placedTrigger = algo({ algoId: '302', ordType: 'trigger', side: 'buy', reduceOnly: 'false', triggerPx: '3100', triggerPxType: 'last', ordPx: '-1', sz: '2' });
 push('business', 'algo-advance', [placedTrigger]);
-command({ op: 'amendOrder', id: '302', price: 3150, amount: 3 });
+for (const { instId, symbol, id, clientOrderId, row } of products) {
+  command({ op: 'placeOrders', orders: [{ symbol, type: 'limit', side: 'buy', amount: 2, price: 40000, clientOrderId }] });
+  http('POST', '/api/v5/trade/batch-orders', [{ ordId: id, clOrdId: clientOrderId, sCode: '0', sMsg: '' }], [
+    { instId, tag: BROKER, tdMode: 'cross', side: 'buy', ordType: 'limit', px: '40000', clOrdId: clientOrderId, sz: '2' },
+  ]);
+  push('private', 'orders', [row]);
+}
+
+let stage = command({ op: 'amendOrder', id: '301', price: 38600.1, amount: 3.2 });
+http('POST', '/api/v5/trade/amend-order', [{ ordId: '301', sCode: '0', sMsg: '' }], { instId: BTC, ordId: '301', newPx: '38600.1', newSz: '3.2' });
+census(stage, [amendedLimit, ...products.map((p) => p.row)], [placedTrigger]);
+push('private', 'orders', [amendedLimit]);
+stage = command({ op: 'amendOrder', id: '302', price: 3150, amount: 3 });
 const legacyTriggerAmend = {
   instId: ETH, algoId: '302', newTriggerPx: '3150', newOrdPx: '-1', newTriggerPxType: 'last', newSz: '3',
 };
@@ -171,10 +271,36 @@ const legacyTriggerAmend = {
 // Match each exact body so a cancel-on-failure request cannot borrow this ACK.
 http('POST', '/api/v5/trade/amend-algos', [{ algoId: '302', sCode: '0', sMsg: '' }],
   { ...legacyTriggerAmend, cxlOnFail: false }, { tsRequestBody: legacyTriggerAmend });
-push('business', 'orders-algo', [{ ...placedTrigger, triggerPx: '3150', sz: '3', uTime: '1760880005000' }]);
+census(stage, [amendedLimit, ...products.map((p) => p.row)], [amendedTrigger]);
+push('business', 'orders-algo', [amendedTrigger]);
+for (const [index, { instId, id }] of products.entries()) {
+  stage = command({ op: 'amendOrder', id, price: 40100, amount: 3 });
+  http('POST', '/api/v5/trade/amend-order', [{ ordId: id, sCode: '0', sMsg: '' }], { instId, ordId: id, newPx: '40100', newSz: '3' });
+  census(stage, [amendedLimit, ...products.map((p, i) => (i <= index ? p.amended : p.row))], [amendedTrigger]);
+}
+// Both censuses of the last amend land before anything below.
+clock += 2400;
+
+for (const { id, amended } of products) {
+  const partial = { ...amended, avgPx: '40000', state: 'partially_filled', accFillSz: '1', fillSz: '1', fillPx: '40000', fillTime: '1760880012000', tradeId: `${id}1`, uTime: '1760880012000' };
+  push('private', 'orders', [partial]);
+}
+command({ op: 'cancelOrders', ids: ['301'] });
+http('POST', '/api/v5/trade/cancel-batch-orders', [{ ordId: '301', sCode: '0', sMsg: '' }], [{ instId: BTC, ordId: '301' }]);
+push('private', 'orders', [{ ...amendedLimit, state: 'canceled', uTime: '1760880004000' }]);
 command({ op: 'cancelOrders', ids: ['302'] });
 http('POST', '/api/v5/trade/cancel-algos', [{ algoId: '302', sCode: '0', sMsg: '' }], [{ instId: ETH, algoId: '302' }]);
-push('business', 'orders-algo', [{ ...placedTrigger, triggerPx: '3150', sz: '3', state: 'canceled', uTime: '1760880006000' }]);
+push('business', 'orders-algo', [{ ...amendedTrigger, state: 'canceled', uTime: '1760880006000' }]);
+for (const { instId, id, amended } of products) {
+  command({ op: 'cancelOrders', ids: [id] });
+  http('POST', '/api/v5/trade/cancel-batch-orders', [{ ordId: id, sCode: '0', sMsg: '' }], [{ instId, ordId: id }]);
+  push('private', 'orders', [{ ...amended, avgPx: '40000', state: 'canceled', accFillSz: '1', fillSz: '0', fillPx: '40000', fillTime: '1760880012000', tradeId: `${id}1`, uTime: '1760880013000' }]);
+}
+
+// Two executions, each delivered twice: expected amounts are 0.01 and 0.02 BTC.
+const partial = order({ state: 'partially_filled', accFillSz: '2', fillSz: '1', fillPx: '38000', tradeId: '7001', fillTime: '1760880001000', uTime: '1760880001000' });
+const filled = order({ state: 'filled', accFillSz: '4', fillSz: '2', fillPx: '37999.9', tradeId: '7002', fillTime: '1760880002000', uTime: '1760880002000' });
+for (const row of [partial, partial, filled, filled]) push('private', 'orders', [row]);
 
 command({ op: 'fetchPublicTrades', symbol: 'BTCUSDT', limit: 2 });
 http('GET', '/api/v5/market/trades?instId=BTC-USDT-SWAP&limit=2', [
@@ -189,26 +315,6 @@ http('POST', '/api/v5/account/set-leverage', [{ instId: BTC, lever: '12', mgnMod
 http('GET', '/api/v5/account/positions?instType=SWAP', [
   { ...positions[0], lever: '12', imr: '166.66666666666666', uTime: '1760880007000' }, positions[1], ...productPositions,
 ], undefined, { afterCommand: leverageCommand });
-
-// Native contract-count writes and per-execution base conversion on products
-// formerly filtered from the Rust lane. Caller IDs remain exact on the wire.
-const productLifecycle = (instId, symbol, id, clientOrderId, ccy, instType) => {
-  command({ op: 'placeOrders', orders: [{ symbol, type: 'limit', side: 'buy', amount: 2, price: 40000, clientOrderId }] });
-  http('POST', '/api/v5/trade/batch-orders', [{ ordId: id, clOrdId: clientOrderId, sCode: '0', sMsg: '' }], [
-    { instId, tag: BROKER, tdMode: 'cross', side: 'buy', ordType: 'limit', px: '40000', clOrdId: clientOrderId, sz: '2' },
-  ]);
-  const row = order({ instId, instType, ordId: id, clOrdId: clientOrderId, sz: '2', accFillSz: '0', px: '40000', avgPx: '40000', ccy, uTime: '1760880011000' });
-  push('private', 'orders', [row]);
-  command({ op: 'amendOrder', id, price: 40100, amount: 3 });
-  http('POST', '/api/v5/trade/amend-order', [{ ordId: id, sCode: '0', sMsg: '' }], { instId, ordId: id, newPx: '40100', newSz: '3' });
-  const partial = { ...row, sz: '3', px: '40100', avgPx: '40000', state: 'partially_filled', accFillSz: '1', fillSz: '1', fillPx: '40000', fillTime: '1760880012000', tradeId: `${id}1`, uTime: '1760880012000' };
-  push('private', 'orders', [partial]);
-  command({ op: 'cancelOrders', ids: [id] });
-  http('POST', '/api/v5/trade/cancel-batch-orders', [{ ordId: id, sCode: '0', sMsg: '' }], [{ instId, ordId: id }]);
-  push('private', 'orders', [{ ...partial, state: 'canceled', fillSz: '0', uTime: '1760880013000' }]);
-};
-productLifecycle(INVERSE, 'BTCUSD', '1301', 'OKXInverse123', 'BTC', 'SWAP');
-if (eea) productLifecycle(XPERP, 'BTCUSD_UM_XPERP310404', '2301', 'OKXXperp123', 'USD', 'FUTURES');
 
 // Fills exercise the recent/history overlap, distinct executions of one order,
 // seconds input bounds, contract-to-base conversion and optional fee/PnL fields.

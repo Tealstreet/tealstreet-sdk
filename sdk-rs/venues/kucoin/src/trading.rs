@@ -27,6 +27,8 @@ enum Call {
         fallback: bool,
     },
     ConfirmCancel(Box<Replacement>),
+    /// The live band read just before an amend's cancel.
+    BandRead(Band),
     Write,
     Leverage {
         symbol: String,
@@ -237,6 +239,25 @@ struct Placement {
     trigger_stop_down_price: Option<String>,
 }
 
+/// "No open positions to close.": KuCoin Futures' answer to a reduce-only order on a
+/// flat symbol, captured from a team test account (tests/fixtures/reduce-only-refusal.json).
+const REDUCE_ONLY_CODE: &str = "300009";
+const REDUCE_ONLY_MESSAGE: &str = "No open positions to close.";
+
+/// Only the exact captured pair: HTTP 200 with string `code` 300009 and exactly this
+/// `msg`. Anything else, including another message under 300009, keeps its classification.
+/// The TS reference shows KuCoin's own `msg`; here it stays in `venue_message`, as for WOO (#3920).
+fn reduce_only_refusal(status: u16, body: &str) -> Option<VenueError> {
+    #[derive(Deserialize)]
+    struct Refusal {
+        code: String,
+        msg: String,
+    }
+    let refusal = serde_json::from_str::<Refusal>(body).ok()?;
+    (status == 200 && refusal.code == REDUCE_ONLY_CODE && refusal.msg == REDUCE_ONLY_MESSAGE)
+        .then(|| VenueError::reduce_only_refused(refusal.msg).venue_code(REDUCE_ONLY_CODE))
+}
+
 fn advanced(kind: OrderType) -> bool {
     matches!(kind, OrderType::StopLoss | OrderType::TakeProfit)
 }
@@ -372,6 +393,96 @@ fn confirm_cancel(replacement: Replacement, symbol: &str) -> Step {
         ),
         body: None,
         call: Call::ConfirmCancel(Box::new(replacement)),
+    }
+}
+/// KuCoin Futures' live limit-price band for one amend's limit replacement (TEAL-242).
+/// The contract row's `buyLimit`/`sellLimit` are the exact edges KuCoin enforces: live, a
+/// buy past `buyLimit` drew 300011 "Order price cannot be higher than 3.6." at `buyLimit` 3.6.
+#[derive(Clone)]
+pub(crate) struct Band {
+    symbol: String,
+    market: String,
+    side: OrderSide,
+    price: f64,
+    tick: f64,
+}
+impl Band {
+    /// The band for a limit replacement; other kinds are not checked.
+    pub(crate) fn of(cx: &Cx<'_, Pending>, opts: &PlaceOrderOpts) -> Option<Self> {
+        if opts.kind != OrderType::Limit {
+            return None;
+        }
+        let market = cx.store.market(&opts.symbol)?;
+        Some(Self {
+            symbol: opts.symbol.clone(),
+            market: market.id.clone(),
+            side: opts.side,
+            price: num::adjust(opts.price?, market.precision.price),
+            tick: market.precision.price,
+        })
+    }
+    pub(crate) fn path(&self) -> String {
+        format!("/api/v1/contracts/{}", encode(&self.market))
+    }
+    /// Past the edge, or unreadable, the amend is refused before its cancel.
+    pub(crate) fn check(&self, status: u16, body: &str) -> Result<(), String> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Limits<'a> {
+            #[serde(default)]
+            symbol: &'a str,
+            buy_limit: Option<Number>,
+            sell_limit: Option<Number>,
+        }
+        let limits = serde_json::from_str::<Envelope<'_>>(body)
+            .ok()
+            .filter(|row| (200..300).contains(&status) && row.code == "200000")
+            .and_then(|row| serde_json::from_str::<Limits<'_>>(row.data?.get()).ok())
+            .filter(|limits| limits.symbol == self.market);
+        let edge = limits.and_then(|limits| match self.side {
+            OrderSide::Buy => limits.buy_limit,
+            OrderSide::Sell => limits.sell_limit,
+        });
+        let Some(edge) = edge.map(Number::get).filter(|edge| positive(*edge)) else {
+            return Err(self.unreadable());
+        };
+        // Both are tick prices: half a tick absorbs f64 error and nothing else.
+        let (breached, kind, name) = match self.side {
+            OrderSide::Buy => (
+                self.price - edge > self.tick / 2.0,
+                "buy",
+                "maximum buying price",
+            ),
+            OrderSide::Sell => (
+                edge - self.price > self.tick / 2.0,
+                "sell",
+                "minimum selling price",
+            ),
+        };
+        if breached {
+            return Err(format!(
+                "Your {} order was not changed: a {kind} limit at {} is past KuCoin's {name} of {}",
+                self.symbol,
+                num::format(self.price),
+                num::format(edge),
+            ));
+        }
+        Ok(())
+    }
+    pub(crate) fn unreadable(&self) -> String {
+        format!(
+            "Your {} order was not changed: KuCoin's price limits couldn't be read. Try again.",
+            self.symbol
+        )
+    }
+}
+fn band_read(band: Band) -> Step {
+    Step {
+        receipt: None,
+        method: Method::Get,
+        path: band.path(),
+        body: None,
+        call: Call::BandRead(band),
     }
 }
 fn json<T: Serialize>(value: &T) -> String {
@@ -750,6 +861,10 @@ impl Kucoin {
                     .order(&id)
                     .map(|o| (o.side, o.kind))
                     .ok_or_else(|| format!("Order not found: {id}"))?;
+                // No native futures amend: a replacement refused after the cancel loses the order.
+                if let Some(band) = Band::of(cx, &opts) {
+                    steps.push_back(band_read(band));
+                }
                 steps.push_back(cancel(&parent.id, &api_symbol(cx.store, &parent.symbol)));
                 let filled = parent
                     .extra
@@ -1237,6 +1352,19 @@ impl Kucoin {
             );
             return;
         }
+        if let Call::BandRead(band) = &request.step.call
+            && let Err(message) = band.check(status, body)
+        {
+            let error = not_sent(message);
+            cx.command_error(request.command, &error.message);
+            let job = self.trading.jobs.get_mut(&request.command).unwrap();
+            job.record(error);
+            job.steps.clear();
+            self.trading.active = false;
+            self.trading.queue.push_front(request.command);
+            self.trading.timer = Some(cx.set_timer(20.0));
+            return;
+        }
         let mut delay = 20.0;
         let result = envelope
             .map_err(|_| format!("Invalid KuCoin response (HTTP {status})"))
@@ -1418,11 +1546,12 @@ impl Kucoin {
             _ => {}
         }
         if let Err(error) = result {
-            let replacing = match &request.step.call {
+            let (placing, replacing) = match &request.step.call {
                 Call::PlaceAfterCancel {
                     symbol, amended, ..
-                } => Some((symbol.clone(), *amended)),
-                _ => None,
+                } => (true, Some((symbol.clone(), *amended))),
+                Call::Place => (true, None),
+                _ => (false, None),
             };
             let confirming = request.step.call.confirms_cancel();
             if let Call::ConfirmCancel(mut replacement) = request.step.call
@@ -1443,6 +1572,8 @@ impl Kucoin {
             }
             let mut error = if read {
                 write_failure(status, body, error)
+            } else if placing && let Some(refusal) = reduce_only_refusal(status, body) {
+                refusal
             } else {
                 dispatched_write_failure(status, body, error, FUTURES_RATE_CODES)
             };

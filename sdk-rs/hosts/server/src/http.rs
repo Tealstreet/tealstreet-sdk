@@ -122,6 +122,10 @@ fn routes(app: Arc<App>, proof: Arc<Proof>) -> Router {
             post(user_idle_release).with_state(proof.clone()),
         )
         .route(
+            "/proof/live-activity/position",
+            post(live_activity_position).with_state(proof.clone()),
+        )
+        .route(
             "/lease/router-heartbeat",
             post(router_heartbeat)
                 .with_state(proof)
@@ -409,6 +413,82 @@ async fn user_drain_proof(
             .proof(&request.user_id, &request.drain_id),
     )
     .into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LivePositionRequest {
+    user_id: String,
+    exchange: String,
+    account_name: String,
+    symbol: String,
+}
+
+/// How long the account's engine thread may take to answer the read.
+const LIVE_POSITION_READ: Duration = Duration::from_millis(1000);
+
+/// One user's DELEGATED position on one symbol, for the router's Live Activity
+/// read (TEAL-267/268). Access-checked like every `/proof/*` route; the router
+/// asks only the user's owner boxes. Logs nothing about the user or position.
+async fn live_activity_position(
+    State(proof): State<Arc<Proof>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(status) = proof.authorize(&headers, peer).await {
+        return status.into_response();
+    }
+    let Ok(request) = serde_json::from_slice::<LivePositionRequest>(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    if request.user_id.is_empty()
+        || request.user_id.len() > 512
+        || request.exchange.is_empty()
+        || request.exchange.len() > 32
+        || request.account_name.is_empty()
+        // Characters, as the router and news-gateway count an account name.
+        || request.account_name.chars().count() > 128
+        || request.symbol.is_empty()
+        || request.symbol.len() > 64
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let answer = match proof.registry.delegated_by_label(
+        &request.user_id,
+        &request.exchange,
+        &request.account_name,
+    ) {
+        None => crate::live_position::LivePosition::Unavailable,
+        Some(account) => {
+            let registry = proof.registry.clone();
+            let handle = account.handle.clone();
+            let read = handle.read(move |store| {
+                let LivePositionRequest {
+                    user_id,
+                    exchange,
+                    account_name,
+                    symbol,
+                } = request;
+                crate::live_position::read_resolved(
+                    &registry,
+                    &account,
+                    (&user_id, &exchange, &account_name),
+                    store,
+                    &symbol,
+                )
+            });
+            match tokio::time::timeout(LIVE_POSITION_READ, read).await {
+                Ok(Some(answer)) => answer,
+                _ => crate::live_position::LivePosition::Unavailable,
+            }
+        }
+    };
+    let mut response = axum::Json(answer.to_json()).into_response();
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1067,6 +1147,46 @@ mod activation_scope_tests;
 mod tests {
     use super::*;
 
+    /// Serves `registry` through `router()` with unsigned tokens; call in a `LocalSet`.
+    async fn serve_unsigned(registry: Arc<crate::accounts::Registry>) -> SocketAddr {
+        let app = Arc::new(App {
+            registry,
+            metrics: Arc::default(),
+            verifier: Arc::new(Verifier::unsigned()),
+            config: Config {
+                port: 0,
+                region: None,
+                release: None,
+                engine_threads: 1,
+                max_connections: 16,
+                max_public_per_ip: 2,
+                idle_timeout: Duration::from_secs(30),
+                resume_grace: Duration::from_secs(60),
+                account_flush: Duration::from_millis(60),
+                access: None,
+                router_lease: Default::default(),
+                idle_release_ttl: Duration::from_millis(
+                    crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS,
+                ),
+            },
+            started: Instant::now(),
+            public_per_ip: Default::default(),
+            closing: tokio::sync::watch::channel(false).0,
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = router(app);
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        address
+    }
+
     /// A registered device's socket hears an algo error live and answers the
     /// keepalive Ping written after it: that Pong, reaching the ledger its join
     /// handed the algo host, proves the device has it, so its next socket is told nothing.
@@ -1076,41 +1196,7 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let registry = crate::accounts::tests::registry();
-                let app = Arc::new(App {
-                    registry: registry.clone(),
-                    metrics: Arc::default(),
-                    verifier: Arc::new(Verifier::unsigned()),
-                    config: Config {
-                        port: 0,
-                        region: None,
-                        release: None,
-                        engine_threads: 1,
-                        max_connections: 16,
-                        max_public_per_ip: 2,
-                        idle_timeout: Duration::from_secs(30),
-                        resume_grace: Duration::from_secs(60),
-                        account_flush: Duration::from_millis(60),
-                        access: None,
-                        router_lease: Default::default(),
-                        idle_release_ttl: Duration::from_millis(
-                            crate::user_drain::DEFAULT_IDLE_RELEASE_TTL_MS,
-                        ),
-                    },
-                    started: Instant::now(),
-                    public_per_ip: Default::default(),
-                    closing: tokio::sync::watch::channel(false).0,
-                });
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let address = listener.local_addr().unwrap();
-                let router = router(app);
-                tokio::spawn(async move {
-                    axum::serve(
-                        listener,
-                        router.into_make_service_with_connect_info::<SocketAddr>(),
-                    )
-                    .await
-                    .unwrap();
-                });
+                let address = serve_unsigned(registry.clone()).await;
                 let init = json!({"accountName":"acct","exchangeName":"bybit","key":"k",
                     "instanceId":"tab"});
                 let account = crate::accounts::testing::trading_account(
@@ -1208,6 +1294,133 @@ mod tests {
                 .await
                 .unwrap();
                 assert_eq!(errors(&replayed), 0, "{replayed:?}");
+            })
+            .await;
+    }
+
+    /// NX reloads re-init the same account on the same socket under a new
+    /// `instanceId` (#3864). The socket then belongs to the new registration: an
+    /// end its Pong proves is proved for "tab2", so tab2's next socket is told
+    /// nothing, while the phone that left before it is still owed it.
+    #[tokio::test]
+    async fn a_same_socket_reinit_moves_the_socket_to_its_new_registration() {
+        use tokio_tungstenite::tungstenite::{Message as ClientMessage, client::IntoClientRequest};
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let registry = crate::accounts::tests::registry();
+                let address = serve_unsigned(registry.clone()).await;
+                let init = |instance: &str| {
+                    json!({"accountName":"acct","exchangeName":"bybit","key":"k",
+                        "instanceId":instance})
+                };
+                let account = crate::accounts::testing::trading_account(
+                    &registry,
+                    "u",
+                    &serde_json::from_value(init("tab1")).unwrap(),
+                );
+                let token = crate::auth::unsigned_token("u", now_ms() / 1000 + 3600);
+                let connect = || async {
+                    let request = format!("ws://{address}/account?proxyToken={token}")
+                        .into_client_request()
+                        .unwrap();
+                    tokio_tungstenite::connect_async(request).await.unwrap().0
+                };
+                let errors = |frames: &[serde_json::Value]| {
+                    frames
+                        .iter()
+                        .filter(|frame| frame["d"]["op"] == "error")
+                        .count()
+                };
+                // Sends `init`, then returns what arrives up to a quiet second after the pong.
+                async fn init_on(
+                    socket: &mut tokio_tungstenite::WebSocketStream<
+                        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+                    >,
+                    init: serde_json::Value,
+                ) -> Vec<serde_json::Value> {
+                    for frame in [json!({"t":"init","d":init}), json!({"t":"ping","d":null})] {
+                        socket
+                            .send(ClientMessage::text(frame.to_string()))
+                            .await
+                            .unwrap();
+                    }
+                    let mut frames = Vec::new();
+                    let mut ponged = false;
+                    tokio::time::timeout(Duration::from_secs(15), async {
+                        while !ponged {
+                            if let ClientMessage::Text(text) = socket.next().await.unwrap().unwrap()
+                            {
+                                let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                                ponged = frame["t"] == "pong";
+                                frames.push(frame);
+                            }
+                        }
+                    })
+                    .await
+                    .expect("the pong after init");
+                    while let Ok(Some(Ok(message))) =
+                        tokio::time::timeout(Duration::from_secs(1), socket.next()).await
+                    {
+                        if let ClientMessage::Text(text) = message {
+                            frames.push(serde_json::from_str(&text).unwrap());
+                        }
+                    }
+                    frames
+                }
+                // The phone holds the account but sleeps: never read, it never Pongs,
+                // so the end stays kept while tab2's proof is checked.
+                let mut phone = connect().await;
+                init_on(&mut phone, init("phone")).await;
+                let mut shared = connect().await;
+                init_on(&mut shared, init("tab1")).await;
+                init_on(&mut shared, init("tab2")).await;
+                account
+                    .algos
+                    .as_ref()
+                    .unwrap()
+                    .send(crate::algos::AlgoInput::Op {
+                        op: "chaser:start".into(),
+                        data: "not a chase".into(),
+                        origin: "test".into(),
+                        twap_owner: account.twap_owner.snapshot(),
+                        action: None,
+                    })
+                    .unwrap();
+                let mut heard = Vec::new();
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    loop {
+                        match shared.next().await.unwrap().unwrap() {
+                            ClientMessage::Text(text) => {
+                                heard.push(
+                                    serde_json::from_str::<serde_json::Value>(&text).unwrap(),
+                                );
+                            }
+                            // tungstenite answers it; the next write flushes that Pong.
+                            ClientMessage::Ping(_) if errors(&heard) == 1 => break,
+                            _ => {}
+                        }
+                    }
+                    shared
+                        .send(ClientMessage::text(
+                            json!({"t":"ping","d":null}).to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                })
+                .await
+                .expect("the keepalive Ping after the error");
+                assert_eq!(errors(&heard), 1, "the shared socket heard it live");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let mut reloaded = connect().await;
+                let replayed = init_on(&mut reloaded, init("tab2")).await;
+                assert_eq!(errors(&replayed), 0, "tab2 proved it: {replayed:?}");
+                let mut woken = connect().await;
+                let replayed = init_on(&mut woken, init("phone")).await;
+                assert_eq!(
+                    errors(&replayed),
+                    1,
+                    "the phone never proved it: {replayed:?}"
+                );
             })
             .await;
     }
@@ -1780,7 +1993,7 @@ mod tests {
                 let registry = crate::accounts::tests::registry();
                 let link = safe_cex_remote_signer::SignerLink::new(7, Arc::new(|_| true));
                 let account =
-                    crate::accounts::tests::held_account_counted(&registry, link, String::new());
+                    crate::accounts::tests::held_account_counted(&registry, link, String::new(), None);
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 let op = |op: &str, data: &str| {
                     let input = crate::algos::AlgoInput::Op {

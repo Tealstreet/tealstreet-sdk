@@ -24,8 +24,27 @@ const CANCEL_ALL: &str = "/lite/v1/cancel_all_orders";
 const GET: &str = "/lite/v1/order";
 const OPEN: &str = "/lite/v1/open_orders";
 const LEVERAGE: &str = "/lite/v1/set_initial_leverage";
+/// "Reduce only order with no position": GRVT's code for a reduce-only order on a
+/// flat symbol, captured from a team test account (tests/fixtures/reduce-only-refusal.json).
+const REDUCE_ONLY_CODE: i64 = 2400;
+const REDUCE_ONLY_MESSAGE: &str = "Reduce only order with no position";
 const UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
+
+/// Only the exact captured pair: a 400 with integer `c` 2400 and exactly this `m`.
+/// Anything else, including another message under 2400, keeps the ordinary classification.
+fn reduce_only_refusal(response: &Response<'_>) -> Option<VenueError> {
+    #[derive(Deserialize)]
+    struct Refusal {
+        c: i64,
+        m: String,
+    }
+    let refusal = serde_json::from_str::<Refusal>(response.body).ok()?;
+    (response.status == 400 && refusal.c == REDUCE_ONLY_CODE && refusal.m == REDUCE_ONLY_MESSAGE)
+        .then(|| {
+            VenueError::reduce_only_refused(refusal.m).venue_code(REDUCE_ONLY_CODE.to_string())
+        })
+}
 
 #[derive(Default)]
 pub(crate) struct Trading {
@@ -60,10 +79,17 @@ impl Request {
             .is_some_and(|edit| edit.restoring)
     }
     pub(crate) fn is_read(&self) -> bool {
+        if self.is_public() {
+            return true;
+        }
         matches!(
             self.step.effect,
             Effect::Inspect(_) | Effect::Verify(_) | Effect::ReadSymbol(_)
         )
+    }
+    /// The amend's live book read goes to GRVT's public market data, not the trade API.
+    pub(crate) fn is_public(&self) -> bool {
+        matches!(self.step.effect, Effect::Book(_))
     }
     pub(crate) fn is_symbol_read(&self) -> bool {
         matches!(self.step.effect, Effect::ReadSymbol(_))
@@ -122,13 +148,18 @@ struct Step {
 }
 enum Effect {
     Place(Box<Order>),
+    /// A post-only amend's live book read before its cancel (TEAL-241).
+    Book(Box<amend_checks::BookCheck>),
     Cancel(String),
     CancelSymbol(String),
     ReadSymbol(Box<CancelRead>),
     CancelExact(Target),
     Inspect(Box<Amend>),
     Verify(Target),
-    Leverage { symbol: String, leverage: f64 },
+    Leverage {
+        symbol: String,
+        leverage: f64,
+    },
 }
 struct CancelScope {
     instrument: String,
@@ -727,7 +758,7 @@ impl Grvt {
         match &request.step.effect {
             Effect::CancelExact(target) => self.guard_exact_cancel(cx, &request.plan, target),
             Effect::Inspect(amend) => self.guard_amend(cx, &amend.target),
-            Effect::Place(_) | Effect::Verify(_) => request
+            Effect::Place(_) | Effect::Verify(_) | Effect::Cancel(_) => request
                 .plan
                 .guard
                 .as_ref()
@@ -1451,8 +1482,11 @@ impl Grvt {
             self.trade_finish(cx, plan, None);
             return;
         };
-        if matches!(step.effect, Effect::Place(_) | Effect::Verify(_))
-            && let Some(target) = plan.guard.as_ref()
+        // The amend's cancel is guarded too: a fill can land during its book read.
+        if matches!(
+            step.effect,
+            Effect::Place(_) | Effect::Verify(_) | Effect::Cancel(_)
+        ) && let Some(target) = plan.guard.as_ref()
             && let Err(error) = self.guard_amend(cx, target)
         {
             self.trade_finish(cx, plan, Some(not_sent(error)));
@@ -1531,7 +1565,22 @@ impl Grvt {
                     .order(id)
                     .is_some_and(|o| o.status == OrderStatus::Canceling)
             {
-                cx.store.set_order_status(id, OrderStatus::Open);
+                // An amend's only write before its replacement is the cancel: once
+                // GRVT acknowledged it the order is going, whatever execution it raced.
+                match plan
+                    .guard
+                    .as_ref()
+                    .filter(|t| plan.effective && t.id == *id)
+                {
+                    Some(target) => self.account.cancel_acknowledged(
+                        id,
+                        target.native.clone(),
+                        target.created_ns,
+                    ),
+                    None => {
+                        cx.store.set_order_status(id, OrderStatus::Open);
+                    }
+                }
             }
         }
         self.account.orders_revision += 1;
@@ -1616,6 +1665,24 @@ impl Grvt {
         self.refresh_positions(cx);
         self.trade_next(cx);
     }
+    /// A failed trade answer. A placement GRVT refused as reduce-only with nothing
+    /// to reduce reads as the engine's one reason; anything else keeps its verdict.
+    pub(crate) fn trade_refused(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        response: &Response<'_>,
+        error: &str,
+    ) {
+        if matches!(request.step.effect, Effect::Place(_))
+            && let Some(refusal) = reduce_only_refusal(response)
+        {
+            self.trade_failed_error(cx, request, refusal, Outcome::Rejected);
+            return;
+        }
+        let outcome = request.failed_outcome(response);
+        self.trade_failed(cx, request, error, outcome);
+    }
     /// `outcome` is `Unknown` unless the write definitively did not reach the book.
     pub(crate) fn trade_failed(
         &mut self,
@@ -1624,6 +1691,12 @@ impl Grvt {
         error: &str,
         outcome: Outcome,
     ) {
+        if let Effect::Book(check) = &request.step.effect {
+            // Only a read has run, so the order is untouched whatever the failure.
+            let refusal = check.unreadable();
+            self.trade_failed_error(cx, request, refusal, Outcome::NotSent);
+            return;
+        }
         self.trade_failed_error(cx, request, VenueError::new(error), outcome);
     }
     fn trade_failed_error(
@@ -1707,8 +1780,7 @@ impl Grvt {
         response: Response<'_>,
     ) {
         if let Err(error) = crate::wire::check(&response) {
-            let outcome = request.failed_outcome(&response);
-            self.trade_failed(cx, request, &error, outcome);
+            self.trade_refused(cx, request, &response, &error);
             return;
         }
         let result = (|| -> Result<(), VenueError> {
@@ -1948,6 +2020,31 @@ impl Grvt {
                         conditional.then_some((semantics.market, semantics.legs[0].price.0)),
                         &mut HashSet::new(),
                     )?;
+                    // GRVT's refusals that would land after the cancel are refused first.
+                    let book = if conditional {
+                        None
+                    } else {
+                        let Effect::Place(order) = &replacement.effect else {
+                            unreachable!()
+                        };
+                        let market = cx
+                            .store
+                            .market(&order.symbol)
+                            .ok_or("Unknown GRVT replacement market")?;
+                        let min_notional =
+                            self.metadata.get(&market.id).and_then(|i| i.min_notional);
+                        amend_checks::check_min_notional(
+                            order,
+                            min_notional,
+                            market.precision.price,
+                        )?;
+                        amend_checks::book_step(
+                            order,
+                            &market.id,
+                            market.precision.price,
+                            order.price != source.price,
+                        )
+                    };
                     let standalone = source.close == Some(true)
                         || decoded.native_id.as_ref().is_some_and(|native| {
                             self.trading.standalone.get(&amend.target.id) == Some(native)
@@ -1983,6 +2080,7 @@ impl Grvt {
                     }
                     request.plan.guard = Some(target.clone());
                     request.plan.affected.push(target.id.clone());
+                    request.plan.steps.extend(book);
                     request.plan.steps.push_back(Step {
                         signing: None,
                         path: CANCEL,
@@ -1997,6 +2095,7 @@ impl Grvt {
                     });
                     request.plan.steps.push_back(replacement);
                 }
+                Effect::Book(check) => check.check(response.body)?,
                 Effect::Verify(target) => {
                     self.guard_amend(cx, target)?;
                     let raw: Reply<'_> = serde_json::from_str(response.body)
@@ -2116,3 +2215,5 @@ fn ensure_identity(
 fn not_sent(error: impl Into<VenueError>) -> VenueError {
     error.into().outcome(Outcome::NotSent)
 }
+
+mod amend_checks;

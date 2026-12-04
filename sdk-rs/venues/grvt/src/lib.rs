@@ -49,6 +49,8 @@ pub struct InstrumentInfo {
     pub hash: String,
     pub base_decimals: Option<i32>,
     pub quote_decimals: Option<i32>,
+    /// GRVT's minimum order value (`min_notional`), checked before an amend's cancel.
+    pub min_notional: Option<f64>,
 }
 pub struct Pending {
     pub(crate) path: &'static str,
@@ -295,6 +297,11 @@ impl Grvt {
                     self.account_headers()
                 },
                 request.array_at(),
+            ),
+            Job::Trade(request) if request.is_public() => (
+                self.mdg(),
+                vec![("Content-Type", "application/json".into())],
+                None,
             ),
             Job::Trade(request) => (
                 if self.options.testnet {
@@ -1064,6 +1071,7 @@ impl Venue for Grvt {
                         hash: i.hash.into_owned(),
                         base_decimals: i.base_decimals,
                         quote_decimals: i.quote_decimals,
+                        min_notional: i.min_notional.map(|value| value.0),
                     },
                 );
                 rows.push(Market {
@@ -1154,8 +1162,7 @@ impl Venue for Grvt {
                 }
                 self.account_refresh(cx, pending);
             } else if let Job::Trade(request) = pending.job {
-                let outcome = request.failed_outcome(&response);
-                self.trade_failed(cx, request, &error, outcome);
+                self.trade_refused(cx, request, &response, &error);
             } else if let Job::History(request) = pending.job {
                 self.history_failed(cx, *request, &error);
             } else {
@@ -1620,6 +1627,7 @@ impl Venue for Grvt {
             // Only AmendOrderWithSymbol and SetStpMode reach here. The rest went to `trade_command`
             // above (CancelOrdersWithSymbols as CancelOrders); this match is exhaustive.
             Command::CancelOrdersWithSymbols { .. }
+            | Command::CancelVisibleOrder { .. }
             | Command::AmendOrderWithSymbol { .. }
             | Command::SetStpMode { .. }
             | Command::PlaceOrders { .. }

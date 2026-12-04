@@ -811,6 +811,11 @@ pub enum Command {
         command: CommandId,
         symbol: String,
     },
+    /// A row from this account's UI, used only by the frame-fed manual writer.
+    CancelVisibleOrder {
+        command: CommandId,
+        order: Box<crate::model::Order>,
+    },
     SetLeverage {
         command: CommandId,
         symbol: String,
@@ -883,6 +888,7 @@ impl Command {
             Self::PlaceOrders { .. } => Intent::Place,
             Self::CancelOrders { .. }
             | Self::CancelOrdersWithSymbols { .. }
+            | Self::CancelVisibleOrder { .. }
             | Self::CancelSymbolOrders { .. }
             | Self::Venue {
                 action: VenueAction::CancelAccountOrders,
@@ -920,6 +926,7 @@ impl Command {
             | Self::AmendOrder { command, .. }
             | Self::CancelOrders { command, .. }
             | Self::CancelOrdersWithSymbols { command, .. }
+            | Self::CancelVisibleOrder { command, .. }
             | Self::CancelSymbolOrders { command, .. }
             | Self::SetLeverage { command, .. }
             | Self::SetMarginType { command, .. }
@@ -2105,6 +2112,7 @@ struct IoCore {
     /// A frame-fed engine (`crate::frame_fed`): its account state arrives as
     /// frames from a data source; it opens no socket and makes no account read.
     frame_fed: bool,
+    visible_cancel_commands: Vec<CommandId>,
     /// Frame-fed: settings this engine confirmed, kept over the source's frames.
     setting_holds: crate::setting_holds::SettingHolds,
     /// Frame-fed: the source's VENUE_STATE in the frame being applied was
@@ -2383,6 +2391,7 @@ impl Default for IoCore {
             public_feed_watch: PublicFeedWatch::default(),
             private_feed_policy: Default::default(),
             frame_fed: false,
+            visible_cancel_commands: Vec::new(),
             setting_holds: Default::default(),
             venue_state_unreadable: false,
             venue_state_warned: false,
@@ -4124,6 +4133,10 @@ impl crate::engine::CoreCx<'_> {
         #[cfg(feature = "order-locks")]
         let cancel = self.io.core.request_contexts.owner_intent(command)
             == Some(crate::classify::Intent::Cancel);
+        self.io
+            .core
+            .visible_cancel_commands
+            .retain(|id| *id != command);
         self.io.finish_command_wait(command);
         self.io.retire_http_command(command);
         if !self.io.core.request_contexts.finish(command) {
@@ -4291,6 +4304,7 @@ struct PublicFeedWatch {
     serial: u64,
     seen_serial: u64,
     last_attempt: f64,
+    last_check: Option<f64>,
     deadline: Option<f64>,
     noticed: bool,
 }
@@ -4298,6 +4312,10 @@ impl PublicFeedWatch {
     const WAIT_MS: f64 = 20_000.;
     /// Longer than any public feed's backoff, so a feed retired on purpose stays quiet.
     const STILL_TRYING_MS: f64 = 17_000.;
+    /// A silence this long is a suspension. A failing feed's own events can be 45 s apart
+    /// (Kraken's public connect timeout; 30 s backoff caps) and a hidden tab's timers run once
+    /// a minute, so anything shorter mistook a real outage for a wake and re-armed forever.
+    const SUSPENDED_MS: f64 = 120_000.;
 
     fn attempted(&mut self, socket: SocketId) {
         self.attempts.insert(socket);
@@ -4315,6 +4333,15 @@ impl PublicFeedWatch {
     fn is_due(&mut self, now: f64) -> bool {
         if !now.is_finite() {
             return false;
+        }
+        // A silence longer than any failing feed's own event spacing means the engine was
+        // suspended (a sleeping laptop): the feed has had no time to recover.
+        let suspended = self
+            .last_check
+            .is_some_and(|last| now - last > Self::SUSPENDED_MS);
+        self.last_check = Some(now);
+        if suspended && self.deadline.is_some() {
+            self.deadline = Some(now + Self::WAIT_MS);
         }
         if self.serial != self.seen_serial {
             self.seen_serial = self.serial;
@@ -4375,6 +4402,56 @@ mod public_feed_watch_tests {
             watch.is_due(70000.),
             "a fresh outage after recovery is noticed again"
         );
+    }
+
+    /// TEALSTREET-NEXT-ECK/EDX: a laptop asleep past the wait woke and noticed the feed in
+    /// the same second, before its reconnect had run. A silence longer than the wait means
+    /// the engine was not running, so the feed gets the full wait after it resumes.
+    #[test]
+    fn a_wait_that_elapsed_while_the_engine_was_suspended_starts_again() {
+        let mut watch = PublicFeedWatch::default();
+        watch.attempted(SocketId(1));
+        assert!(!watch.is_due(0.));
+        assert!(!watch.is_due(8_000.));
+        let woke = 8_000. + 8. * 3_600_000.;
+        assert!(!watch.is_due(woke), "the wait ran out while suspended");
+        assert!(!watch.is_due(woke + 19_900.));
+        assert!(
+            watch.is_due(woke + 20_000.),
+            "still failing a full wait after waking"
+        );
+
+        let mut recovered = PublicFeedWatch::default();
+        recovered.attempted(SocketId(1));
+        assert!(!recovered.is_due(0.));
+        assert!(!recovered.is_due(woke));
+        recovered.opened(SocketId(1));
+        assert!(
+            !recovered.is_due(woke + 20_000.),
+            "reconnected after waking"
+        );
+    }
+
+    /// A blackholed feed's only events are its own timers. Review of #3922: when they are
+    /// further apart than the wait (Kraken's 45 s public connect timeout, a 22.5-30 s capped
+    /// backoff, a hidden tab's once-a-minute timers) each one looked like a wake.
+    #[test]
+    fn a_feed_whose_own_events_are_slower_than_the_wait_is_still_noticed() {
+        for spacing in [45_000., 25_000., 60_000.] {
+            let mut watch = PublicFeedWatch::default();
+            let mut now = 0.;
+            let mut noticed = false;
+            for socket in 1..=10 {
+                watch.attempted(SocketId(socket));
+                noticed |= watch.is_due(now);
+                now += spacing;
+                noticed |= watch.is_due(now);
+                now += 10.;
+                watch.closed(SocketId(socket));
+                noticed |= watch.is_due(now);
+            }
+            assert!(noticed, "events {spacing} ms apart were never noticed");
+        }
     }
 }
 
@@ -5573,10 +5650,24 @@ impl<V: Venue> Engine<V> {
         }
         self.expire_read_roots(now);
         self.store.set_clock(now);
-        let parsed = crate::ingest::parse(frame)?;
+        let parsed = match crate::ingest::parse(frame) {
+            Ok(parsed) => parsed,
+            Err(error) if snapshot => {
+                crate::ingest::unload_account(&mut self.store);
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         let expired = self.io.core.setting_holds.expire(now);
         let kept = self.io.core.setting_holds.keep(&self.store);
-        let applied = crate::ingest::apply(&mut self.store, &mut self.ingest, &parsed, snapshot)?;
+        let applied =
+            match crate::ingest::apply(&mut self.store, &mut self.ingest, &parsed, snapshot) {
+                Ok(applied) => applied,
+                Err(error) => {
+                    crate::setting_holds::SettingHolds::reimpose(&mut self.store, kept);
+                    return Err(error);
+                }
+            };
         // Only a frame carrying CAPABILITIES (a snapshot) says; others keep it.
         if let Some(read_covers) = applied.read_covers {
             self.source_read_covers = read_covers;
@@ -6012,6 +6103,20 @@ impl<V: Venue> Engine<V> {
         // A poisoned engine traps before any expiry cleanup; then a due root
         // is sealed before this receipt can find it still live.
         self.assert_live();
+        if self.io.core.frame_fed
+            && matches!(
+                &event,
+                Event::Command(
+                    Command::CancelSymbolOrders { .. }
+                        | Command::Venue {
+                            action: VenueAction::CancelAccountOrders,
+                            ..
+                        }
+                )
+            )
+        {
+            self.preempt_visible_cancels(now);
+        }
         self.expire_read_roots(now);
         // An external command receipt gets the SDK default caller wait.
         if let Event::Command(command) = &event
@@ -6029,6 +6134,8 @@ impl<V: Venue> Engine<V> {
             _ => {}
         }
         self.handle_received(now, event);
+        self.store
+            .retain_visible_cancels(&self.io.core.visible_cancel_commands);
         if self.io.core.public_feed_watch.is_due(now) {
             let core = &mut self.io.core;
             core.actions
@@ -6060,15 +6167,69 @@ impl<V: Venue> Engine<V> {
         let deadline = command_entry::wait_deadline(now, wait_ms)
             .ok_or(crate::request_context::Error::Invalid)?;
         self.assert_live();
+        if self.io.core.frame_fed
+            && matches!(
+                &command,
+                Command::CancelSymbolOrders { .. }
+                    | Command::Venue {
+                        action: VenueAction::CancelAccountOrders,
+                        ..
+                    }
+            )
+        {
+            self.preempt_visible_cancels(now);
+        }
         self.expire_read_roots(now);
         if let Some(id) = command.completion_id() {
             self.io.receive_command_wait(id, Some(deadline), now);
         }
         self.handle_received(now, Event::Command(command));
+        self.store
+            .retain_visible_cancels(&self.io.core.visible_cancel_commands);
         self.io.core.command_waits.end_receipt();
         #[cfg(feature = "repair-mutations")]
         self.flush_repair_notices(now);
         Ok(())
+    }
+
+    /// Retire every active extra cancel before a bulk cancel: unsent ones NotSent,
+    /// sent ones Unknown. One with no retirable phase keeps its pin until it runs,
+    /// so it never runs without its row.
+    fn preempt_visible_cancels(&mut self, now: f64) {
+        let pending = std::mem::take(&mut self.io.core.visible_cancel_commands);
+        let mut kept = Vec::new();
+        for command in pending {
+            let authority = self.io.core.request_contexts.cancel_authority(command);
+            let mut cx = Cx {
+                now,
+                store: &mut self.store,
+                io: &mut self.io,
+            };
+            let error = VenueError::new("Extra cancellation interrupted by a bulk cancel");
+            let retired = match authority {
+                Some(request_context_registry::CancelAuthority::Context(context)) => {
+                    cx.fail_context(&context, error)
+                }
+                #[cfg(feature = "http-plans")]
+                Some(request_context_registry::CancelAuthority::Preflight(preflight)) => {
+                    // A read before the first send (Lighter's nextNonce) would refuse the seal.
+                    cx.io.core_io().discard_unsent_preflight_reads(&preflight);
+                    cx.fail_preflight(&preflight, error)
+                }
+                #[cfg(feature = "http-plans")]
+                Some(request_context_registry::CancelAuthority::Plan(plan)) => {
+                    cx.fail_plan_owned(&plan, error)
+                }
+                None => Err(crate::request_context::Error::State),
+            };
+            if retired.is_err() {
+                kept.push(command);
+            }
+        }
+        self.io.core.visible_cancel_commands.extend(kept);
+        self.flush_http_owner_retirements();
+        self.store
+            .retain_visible_cancels(&self.io.core.visible_cancel_commands);
     }
 
     fn handle_received(&mut self, now: f64, event: Event<'_>) {
@@ -6754,6 +6915,30 @@ impl<V: Venue> Engine<V> {
                 cx.refuse_before_entry(command, crate::protective_amend::refused(reason));
             }
             Event::Command(command) => {
+                let command = if let Command::CancelVisibleOrder { command, order } = command {
+                    // Only opted-in venues: a row decoded from JSON loses Rust-only routing
+                    // evidence (Binance's `native_algo`), so no other route may be guessed.
+                    if !cx.io.core.frame_fed
+                        || !self.venue.capabilities().symbol_cancel_misses_unseen
+                        || !cx.store.keep_visible_cancel_order(command, &order)
+                    {
+                        cx.refuse_before_entry(
+                            command,
+                            VenueError::new(
+                                "Visible order cancellation requires this page's open row",
+                            )
+                            .outcome(crate::Outcome::NotSent),
+                        );
+                        return;
+                    }
+                    cx.io.core.visible_cancel_commands.push(command);
+                    Command::CancelOrders {
+                        command,
+                        ids: vec![order.id],
+                    }
+                } else {
+                    command
+                };
                 // AGT-120: legs on an order that can only reduce would outlive the position,
                 // so the whole command is refused before any lock, fence or venue sees it.
                 if let Command::PlaceOrders { command, orders } = &command
@@ -9430,6 +9615,7 @@ mod streaming_tests {
         fn capabilities(&self) -> Capabilities {
             Capabilities {
                 amend_with_symbol: self.symbol_amend,
+                symbol_cancel_misses_unseen: true,
                 ..Capabilities::BASE
             }
         }
@@ -10239,6 +10425,64 @@ mod streaming_tests {
             scoped: true,
             commands: Vec::new(),
         })
+    }
+
+    /// This venue holds a command with no retirable phase. A bulk cancel cannot
+    /// retire it, so it keeps its pinned row: it must never run without that row.
+    #[test]
+    fn a_bulk_cancel_keeps_the_row_of_an_extra_cancel_it_cannot_retire() {
+        let mut engine = frame_engine();
+        engine.set_frame_fed().unwrap();
+        engine.store.set_markets(vec![market("A")]);
+        let row = crate::model::Order {
+            id: "ui".into(),
+            parent_id: None,
+            status: crate::model::OrderStatus::Open,
+            symbol: "A".into(),
+            kind: crate::model::OrderType::Limit,
+            side: crate::model::OrderSide::Buy,
+            price: 1.,
+            amount: 1.,
+            filled: 0.,
+            remaining: 1.,
+            reduce_only: false,
+            close: None,
+            client_order_id: None,
+            time_in_force: None,
+            last_update: 0.,
+            trigger_type: None,
+            take_profit: None,
+            stop_loss: None,
+            extra: None,
+        };
+        engine.handle(
+            0.,
+            Event::Command(Command::CancelVisibleOrder {
+                command: 1,
+                order: Box::new(row),
+            }),
+        );
+        assert!(matches!(
+            engine.venue.commands.last(),
+            Some(Command::CancelOrders { command: 1, .. })
+        ));
+        assert!(engine.store.lost_order("ui").is_some());
+        engine.handle(
+            0.,
+            Event::Command(Command::CancelSymbolOrders {
+                command: 2,
+                symbol: "A".into(),
+            }),
+        );
+        assert!(
+            engine.store.lost_order("ui").is_some(),
+            "the held cancel keeps its row"
+        );
+        assert!(
+            !engine
+                .drain_actions()
+                .any(|a| matches!(a, Action::Notice(Notice::CommandFailed { command: 1, .. })))
+        );
     }
 
     #[test]
@@ -12826,6 +13070,10 @@ mod cold_path_tests;
 #[cfg(all(test, feature = "order-locks"))]
 #[path = "read_cover_lift_tests.rs"]
 mod read_cover_lift_tests;
+
+#[cfg(test)]
+#[path = "refused_frame_hold_tests.rs"]
+mod refused_frame_hold_tests;
 
 #[cfg(all(test, feature = "order-locks"))]
 #[path = "orders_refresh_tests.rs"]

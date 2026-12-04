@@ -84,6 +84,7 @@ enum Task {
 #[derive(Default)]
 struct Catalogue {
     rows: Vec<Market>,
+    price_limits: HashMap<String, (f64, f64)>,
     context: Option<Context>,
 }
 impl Task {
@@ -995,8 +996,21 @@ impl Venue for WeexFutures {
             Task::Account(r) => self.account_item(cx, r, item),
             Task::History(r) => self.history_item(cx, r, item),
             Task::Markets(request) => {
-                match serde_json::from_str::<Symbol<'_>>(item).map(Symbol::market) {
-                    Ok(Some(market)) if market.precision.is_tradable() => request.rows.push(market),
+                let row = serde_json::from_str::<Symbol<'_>>(item);
+                let limits = row
+                    .as_ref()
+                    .ok()
+                    .map(|row| (row.buy_limit_price_ratio, row.sell_limit_price_ratio));
+                match row.map(Symbol::market) {
+                    Ok(Some(market)) if market.precision.is_tradable() => {
+                        if let Some((buy, sell)) = limits {
+                            request.price_limits.insert(
+                                market.symbol.clone(),
+                                (buy.unwrap_or(0.0), sell.unwrap_or(0.0)),
+                            );
+                        }
+                        request.rows.push(market);
+                    }
                     Ok(None) => {}
                     _ => {
                         p.skipped.push(row_symbol(item));
@@ -1220,6 +1234,7 @@ impl Venue for WeexFutures {
                     return;
                 }
                 cx.store.set_markets(markets.rows);
+                self.trading.price_limits = markets.price_limits;
                 self.seed = Seed {
                     rows: cx
                         .store

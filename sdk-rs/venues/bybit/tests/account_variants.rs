@@ -1344,9 +1344,18 @@ fn hyro_v1_optional_position_fields_still_reject_supplied_nonfinite_numbers() {
 }
 
 #[test]
-fn hyro_explicit_handshake_refusal_is_typed_without_condemning_the_key() {
+// TEALSTREET-NEXT-EC3: a stream outage was a Sentry error and a "network" badge.
+fn hyro_explicit_handshake_refusal_is_the_accounts_key_rejection() {
     use safe_cex_engine::{Notice, log::Value};
-    for code in [serde_json::json!(10003), serde_json::json!("10003")] {
+    // Live Hyro (2026-12-01) answers a refused key with no code at all, echoing req_id:
+    // {"conn_id":"…","op":"auth","req_id":"<sent>","ret_msg":"invalid api key","success":false};
+    // REST says 10003 for the same key.
+    for (code, ret_msg) in [
+        (Some(serde_json::json!(10003)), ""),
+        (Some(serde_json::json!("10003")), ""),
+        (None, "invalid api key"),
+        (None, "Invalid API key"),
+    ] {
         let op = "auth";
         let mut h = startup(Variant::Hyrotrader);
         let socket = h.socket("/v5/private").unwrap();
@@ -1361,32 +1370,50 @@ fn hyro_explicit_handshake_refusal_is_typed_without_condemning_the_key() {
         .unwrap();
         h.message(
             "/v5/private",
-            &serde_json::json!({
-                "op":op, "req_id":sent["req_id"], "success":false,
-                "ret_code":code, "ret_msg":""
-            })
+            &{
+                let mut frame = serde_json::json!({
+                    "op":op, "req_id":sent["req_id"], "success":false, "ret_msg":ret_msg
+                });
+                if let Some(code) = &code {
+                    frame["ret_code"] = code.clone();
+                }
+                frame
+            }
             .to_string(),
         );
         let errors: Vec<_> = h
             .notices
             .iter()
             .filter_map(|notice| match notice {
-                Notice::Event(event) if event.code == "stream.unavailable" => Some(event),
+                Notice::Event(event) if event.code == "auth.rejected" => Some(event),
                 _ => None,
             })
             .collect();
         assert_eq!(errors.len(), 1, "one original refusal event");
         assert!(
-            errors[0].fields.iter().any(|(name, value)| *name == "kind"
-                && matches!(value, Value::Str(text) if text == "rejected")),
-            "an explicit handshake refusal must settle the admission: {errors:?}"
+            !h.notices.iter().any(|notice| matches!(notice,
+                Notice::Event(event) if event.code == "stream.unavailable")),
+            "a key refusal is not a stream outage"
         );
         assert!(
+            errors[0]
+                .message
+                .contains("HyroTrader rejected your API key"),
+            "{errors:?}"
+        );
+        assert!(
+            errors[0].fields.iter().any(|(name, value)| *name == "kind"
+                && matches!(value, Value::Str(text) if text == "authInvalid")),
+            "an explicit handshake refusal must settle the admission: {errors:?}"
+        );
+        // The code is reported only when the frame carried it; none is invented.
+        assert_eq!(
             errors[0]
                 .fields
                 .iter()
                 .any(|(name, value)| *name == "venueCode"
-                    && matches!(value, Value::Str(text) if text == "10003"))
+                    && matches!(value, Value::Str(text) if text == "10003")),
+            code.is_some()
         );
         assert!(!h.deactivated, "a refusal does not diagnose the key or IP");
         assert!(h.closed.contains(&socket));
@@ -1394,6 +1421,64 @@ fn hyro_explicit_handshake_refusal_is_typed_without_condemning_the_key() {
         assert!(!h.engine.store().loaded().balance);
         assert!(!h.engine.store().loaded().orders);
         assert!(!h.engine.store().loaded().positions);
+    }
+}
+
+#[test]
+fn hyro_other_uncoded_auth_denials_stay_stream_failures() {
+    use safe_cex_engine::Notice;
+    // The text counts only with no code at all: a malformed or conflicting code is uncertain.
+    for (ret_msg, codes) in [
+        ("", serde_json::json!({})),
+        ("request expired", serde_json::json!({})),
+        ("invalid api key, retry later", serde_json::json!({})),
+        (
+            "invalid api key",
+            serde_json::json!({"ret_code":"10003junk"}),
+        ),
+        (
+            "invalid api key",
+            serde_json::json!({"ret_code":10003,"retCode":10006}),
+        ),
+        ("invalid api key", serde_json::json!({"ret_code":10006})),
+        // Review 6134965397: a present null code is a code, not its absence.
+        ("invalid api key", serde_json::json!({"ret_code":null})),
+        ("invalid api key", serde_json::json!({"retCode":null})),
+        ("", serde_json::json!({"ret_code":10003,"retCode":null})),
+        ("", serde_json::json!({"ret_code":null,"retCode":10003})),
+    ] {
+        let mut h = startup(Variant::Hyrotrader);
+        let socket = h.socket("/v5/private").unwrap();
+        h.event(Event::WsOpened { socket });
+        let sent: serde_json::Value = serde_json::from_str(
+            h.sent_on("/v5/private")
+                .iter()
+                .rev()
+                .find(|text| text.contains("\"op\":\"auth\""))
+                .unwrap(),
+        )
+        .unwrap();
+        h.message(
+            "/v5/private",
+            &{
+                let mut frame = serde_json::json!({
+                    "op":"auth", "req_id":sent["req_id"], "success":false, "ret_msg":ret_msg
+                });
+                for (key, value) in codes.as_object().unwrap() {
+                    frame[key] = value.clone();
+                }
+                frame
+            }
+            .to_string(),
+        );
+        assert!(
+            h.notices.iter().any(|notice| matches!(notice,
+                Notice::Event(event) if event.code == "stream.unavailable")),
+            "{ret_msg:?} {codes}"
+        );
+        assert!(!h.notices.iter().any(|notice| matches!(notice,
+            Notice::Event(event) if event.code == "auth.rejected")));
+        assert!(!h.deactivated);
     }
 }
 
@@ -1464,6 +1549,7 @@ fn hyro_uncertain_or_foreign_handshake_frames_never_claim_typed_rejection() {
         assert!(h.notices.iter().all(|notice| match notice {
             Notice::Event(event) if event.code == "stream.unavailable" =>
                 event.fields.iter().all(|(name, _)| *name != "kind"),
+            Notice::Event(event) => event.code != "auth.rejected",
             _ => true,
         }));
         assert!(!h.deactivated);
@@ -1830,4 +1916,69 @@ fn hyro_signed_reads_carry_no_broker_referer() {
         Harness::header(&orders, "X-Referer").as_deref(),
         Some("Tealstreet")
     );
+}
+
+#[test]
+fn hyro_balance_keeps_the_venue_pnl_across_marks() {
+    // Hyro snapshots replace rows without mark anchors, so marks must not revalue them.
+    let mut h = startup(Variant::Hyrotrader);
+    handshake(&mut h);
+    hyro_snapshot(&mut h);
+    assert!(h.engine.store().loaded().positions);
+    let row = r#"{"symbol":"BTCUSDT","positionIdx":0,"side":"Buy","size":"1","avgPrice":"50000","markPrice":"51000","positionValue":"51000","leverage":"10","unrealisedPnl":"100","curRealisedPnl":"0","positionIM":"10"}"#;
+    h.message(
+        "/v5/private",
+        &format!(r#"{{"topic":"position","data":[{row}]}}"#),
+    );
+    h.advance(5_000.0);
+    let read = POSITIONS
+        .replace(r#""markPrice":"51000""#, r#""markPrice":"52000""#)
+        .replace(r#""unrealisedPnl":"100""#, r#""unrealisedPnl":"200""#);
+    h.respond("/v5/order/realtime", 200, EMPTY);
+    h.respond("/v5/position/list", 200, &read);
+    h.respond("/v5/account/wallet-balance", 200, WALLET);
+    assert_eq!(h.engine.store().positions()[0].unrealized_pnl, 200.0);
+    h.now += 100.0;
+    let public = h.socket("/v5/public/linear").unwrap();
+    h.event(Event::WsOpened { socket: public });
+    h.message(
+        "/v5/public/linear",
+        r#"{"topic":"tickers.BTCUSDT","type":"snapshot","data":{"symbol":"BTCUSDT","markPrice":"52001"}}"#,
+    );
+    assert_eq!(
+        h.engine.store().ticker("BTCUSDT").map(|t| t.mark),
+        Some(52001.0)
+    );
+    let balance = h.engine.store().balance();
+    assert_eq!((balance.upnl, balance.total), (200.0, 900.0));
+}
+
+#[test]
+fn an_inverse_re_read_at_a_new_mark_leaves_the_wallet_total_alone() {
+    let mut h = startup(Variant::Inverse);
+    let wallet = WALLET.replace(r#""coin":[]"#, r#""totalPerpUPL":"100","coin":[]"#);
+    h.respond("/v5/order/realtime", 200, EMPTY);
+    h.respond("/v5/position/list", 200, INVERSE);
+    h.respond("/v5/account/wallet-balance", 200, &wallet);
+    assert_eq!(h.engine.store().balance().total, 1000.0);
+    // Same 1000 native contracts; only the mark (and so the display quantity) moved.
+    let public = h.socket("/v5/public/inverse").unwrap();
+    h.event(Event::WsOpened { socket: public });
+    h.message(
+        "/v5/public/inverse",
+        r#"{"topic":"tickers.BTCUSD","type":"snapshot","data":{"symbol":"BTCUSD","markPrice":"55000"}}"#,
+    );
+    assert_eq!(
+        h.engine.store().ticker("BTCUSD").map(|t| t.mark),
+        Some(55000.0)
+    );
+    h.advance(5_000.0);
+    while h.has_request("/v5/position/list") {
+        h.respond(
+            "/v5/position/list",
+            200,
+            &INVERSE.replace(r#""markPrice":"50000""#, r#""markPrice":"55000""#),
+        );
+    }
+    assert_eq!(h.engine.store().balance().total, 1000.0);
 }

@@ -325,6 +325,29 @@ test('private command output is withheld while a nonzero child stays a failure',
   assert.equal(require('node:fs').statSync(join(directory, 'nx-test.log')).mode & 0o777, 0o600);
 });
 
+test('a failing NX run names its failing tests and withholds their messages', async (t) => {
+  const { runNxCommand } = await import(pathToFileURL(join(__dirname, '../scripts/nx-command.mjs')).href);
+  const directory = mkdtempSync(join(tmpdir(), 'nx-command-ids-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const output = [
+    'web:test-ci:  \x1b[31mFAIL\x1b[39m  src/a.test.ts > suite > keeps order 12ms',
+    'web:test-ci: AssertionError: PRIVATE_EXPECTED',
+    'web:test-ci:  FAIL  src/b.test.ts [ src/b.test.ts ]',
+    'web:test-ci:  FAIL  src/a.test.ts > suite > keeps order',
+    'not ok 2 - pin refuses tampering',
+  ].join('\n');
+  const errors = [];
+  t.mock.method(console, 'error', (line) => errors.push(line));
+  assert.throws(() => runNxCommand(directory, 'test', process.execPath,
+    ['-e', `console.log(${JSON.stringify(output)});process.exit(1)`], directory), /test failed \(1\)/);
+  assert.deepEqual(errors, [
+    'NX test diagnosis: consumer break',
+    'NX test failing: src/a.test.ts > suite > keeps order',
+    'NX test failing: src/b.test.ts',
+    'NX test failing: pin refuses tampering',
+  ]);
+});
+
 test('gate scripts run from the workflow merge ref, not the PR head checkout', () => {
   // A PR branch cut before these scripts existed has no .github/scripts at its head.
   assert.match(workflow, /ref: \$\{\{ github\.sha \}\}\n          path: gate\n          sparse-checkout: \.github\/scripts\n          persist-credentials: false/);
@@ -451,4 +474,205 @@ test('Git errors in ref and ancestry checks fail closed instead of falling back'
   writeFileSync(join(f.nx, '.git/refs/remotes/origin/copybara/sdk-import-ready'), `${'d'.repeat(40)}\n`);
   assert.throws(() => selectNxBase(f), /git show-ref failed/);
   assert.equal(git(f.nx, 'rev-parse', 'HEAD'), f.master);
+});
+
+const commandModulePath = pathToFileURL(join(__dirname, '../scripts/nx-command.mjs')).href;
+const withSummary = (t, summary) => {
+  const previous = process.env.GITHUB_STEP_SUMMARY;
+  process.env.GITHUB_STEP_SUMMARY = summary;
+  t.after(() => { if (previous === undefined) delete process.env.GITHUB_STEP_SUMMARY; else process.env.GITHUB_STEP_SUMMARY = previous; });
+};
+
+test('typecheck, lint and turbo failures name packages, paths, codes and rules, never messages', async () => {
+  const { diagnoseOutput, classifyFailure } = await import(commandModulePath);
+  const output = [
+    'tealstreet-next:typecheck: src/order/amend.ts(12,3): error TS2322: Type PRIVATE_TYPE is not assignable.',
+    '@tealstreet/ui:typecheck: src/Button.tsx:4:9 - error TS2307: Cannot find module PRIVATE_MODULE.',
+    'tealstreet-next:lint: /runner/nx/apps/web/src/a.tsx',
+    'tealstreet-next:lint:   7:2  error  PRIVATE_IDENTIFIER is unused  @typescript-eslint/no-unused-vars',
+    'tealstreet-next:lint:   9:1  warning  PRIVATE_WARNING  no-console',
+    'tealstreet-next#typecheck: command (/runner/nx/apps/web) /usr/bin/yarn run typecheck exited (2)',
+    ' Tasks:    3 successful, 5 total',
+    'Failed:    tealstreet-next#typecheck, @tealstreet/ui#typecheck',
+  ].join('\n');
+  const diagnosis = diagnoseOutput(output, '/runner/nx');
+  assert.deepEqual(diagnosis, {
+    tests: [],
+    packages: ['tealstreet-next#typecheck', '@tealstreet/ui#typecheck'],
+    typeErrors: ['tealstreet-next src/order/amend.ts:12:3 TS2322', '@tealstreet/ui src/Button.tsx:4:9 TS2307'],
+    lint: ['apps/web/src/a.tsx @typescript-eslint/no-unused-vars'],
+    infra: [],
+  });
+  assert.doesNotMatch(JSON.stringify(diagnosis), /PRIVATE/);
+  assert.equal(classifyFailure({ status: 2 }, diagnosis), 'consumer break');
+});
+
+test('infra failures are named by signature or exit, and unknown failures say so', async () => {
+  const { diagnoseOutput, classifyFailure } = await import(commandModulePath);
+  const network = diagnoseOutput('error An unexpected error occurred: "https://registry.yarnpkg.com/x: ETIMEDOUT PRIVATE".');
+  assert.deepEqual(network.infra, ['network']);
+  assert.equal(classifyFailure({ status: 1 }, network), 'infra failure (network)');
+  const nothing = diagnoseOutput('PRIVATE_OUTPUT');
+  assert.equal(classifyFailure({ status: null, signal: 'SIGKILL' }, nothing), 'infra failure (killed by SIGKILL)');
+  assert.equal(classifyFailure({ status: 137 }, nothing), 'infra failure (killed, exit 137)');
+  assert.equal(classifyFailure({ error: { code: 'ENOENT' } }, nothing), 'infra failure (could not start: ENOENT)');
+  assert.match(classifyFailure({ status: 1 }, nothing), /^unclassified/);
+  // A test that prints a network error is still a consumer break.
+  const test = diagnoseOutput('web:test-ci: ECONNREFUSED PRIVATE\nweb:test-ci:  FAIL  src/net.test.ts > reconnects');
+  assert.equal(classifyFailure({ status: 1 }, test), 'consumer break');
+});
+
+test('a failing NX command writes its diagnosis to the job summary without private output', async (t) => {
+  const { runNxCommand } = await import(commandModulePath);
+  const directory = mkdtempSync(join(tmpdir(), 'nx-command-summary-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const summary = join(directory, 'summary.md');
+  withSummary(t, summary);
+  t.mock.method(console, 'error', () => {});
+  const output = 'web:test-ci:  FAIL  src/a.test.ts > keeps `order`\nweb:test-ci: AssertionError: PRIVATE_EXPECTED\nFailed:    web#test-ci';
+  assert.throws(() => runNxCommand(directory, 'test', process.execPath,
+    ['-e', `console.log(${JSON.stringify(output)});process.exit(1)`], directory), /test failed \(1\)/);
+  assert.equal(readFileSync(summary, 'utf8'),
+    "### NX `test` failed: consumer break\n\n- failing package `web#test-ci`\n- failing `src/a.test.ts > keeps 'order'`\n\n");
+});
+
+// The PR branched before SDK master changed `sdk-rs/value.txt`, and NX imported that change.
+function lagFixture(t, { nxEdit = false, prFiles = {} } = {}) {
+  const f = fixture(t);
+  const file = 'sdk-rs/value.txt';
+  const edit = (root, value) => put(root, file, readFileSync(join(root, file), 'utf8').replace('line 1\n', `${value}\n`));
+  git(f.sdk, 'checkout', '-qb', 'pr');
+  edit(f.sdk, 'PR edit');
+  for (const [path, value] of Object.entries(prFiles)) put(f.sdk, path, value);
+  const head = commit(f.sdk);
+  git(f.sdk, 'checkout', '-q', 'master');
+  let imported = f.base;
+  if (!nxEdit) {
+    edit(f.sdk, 'SDK master edit');
+    imported = commit(f.sdk);
+    edit(f.nx, 'SDK master edit');
+  }
+  git(f.nx, 'add', '.');
+  git(f.nx, 'commit', '-q', '--allow-empty', '-m', `Import SDK\n\nSdkMirror-RevId: ${imported}`);
+  if (nxEdit) {
+    edit(f.nx, 'NX-only edit');
+    commit(f.nx);
+  }
+  git(f.sdk, 'checkout', '-q', 'pr');
+  return { ...f, head, imported };
+}
+
+test('an overlay conflict from a stale PR base names the file, the NX import and the SDK commit', async (t) => {
+  const f = lagFixture(t, { prFiles: { 'sdk-rs/clean.txt': 'applies cleanly\n' } });
+  const directory = mkdtempSync(join(tmpdir(), 'nx-overlay-summary-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const summary = join(directory, 'summary.md');
+  const run = require('node:child_process').spawnSync(process.execPath,
+    [join(__dirname, '../scripts/nx-overlay.mjs'), f.sdk, f.nx, f.base, f.head],
+    { encoding: 'utf8', env: { ...process.env, GITHUB_STEP_SUMMARY: summary } });
+  assert.equal(run.status, 1);
+  const short = (sha) => sha.slice(0, 12);
+  const lines = [
+    `NX overlay conflict: 1 file(s) do not apply onto NX baseline ${short(git(f.nx, 'rev-parse', 'HEAD'))}`,
+    `NX baseline carries SDK import ${short(f.imported)}; this PR's delta starts at SDK ${short(f.base)} (head ${short(f.head)})`,
+    'the PR base lacks 1 SDK commit(s) NX already has: merge SDK master into the PR',
+    `conflicted file sdk-rs/value.txt: changed on SDK master after the PR base by ${git(f.sdk, 'rev-parse', '--short', f.imported)}`,
+  ];
+  assert.equal(run.stderr, lines.map((line) => `${line}\n`).join(''));
+  const markdown = lines.slice(1).map((line) => line.replace('file sdk-rs/value.txt', 'file `sdk-rs/value.txt`'));
+  assert.equal(readFileSync(summary, 'utf8'), `### ${lines[0]}\n\n${markdown.map((line) => `- ${line}\n`).join('')}\n`);
+});
+
+test('a conflicted path cannot start a workflow command or inject Markdown', async () => {
+  const { conflictLines, markdownCode } = await import(modulePath);
+  const conflict = { nxSha: 'a'.repeat(40), nxImport: null, missingImport: null, sdkBase: 'b'.repeat(40), sdkHead: 'c'.repeat(40),
+    files: [{ path: 'sdk-rs/a\n::warning::x`[y](z).txt', prBehind: [], nxBehind: [], nxEdited: null }] };
+  for (const line of [...conflictLines(conflict), ...conflictLines(conflict, markdownCode)]) assert.doesNotMatch(line, /\n/);
+  assert.equal(conflictLines(conflict).at(-1), 'conflicted file "sdk-rs/a\\n::warning::x`[y](z).txt"');
+  assert.equal(conflictLines(conflict, markdownCode).at(-1), 'conflicted file `"sdk-rs/a\\n::warning::x\'[y](z).txt"`');
+});
+
+test('no public line can carry a legacy ##[ or line-start :: workflow command', async () => {
+  const { publicLine } = await import(commandModulePath);
+  assert.equal(publicLine('conflicted file sdk-rs/##[warning]x.txt ##[group]y'), 'conflicted file sdk-rs/# #[warning]x.txt # #[group]y');
+  assert.equal(publicLine('::error::x'), ': :error::x');
+  assert.equal(publicLine(' \t::warning::x'), ' \t: :warning::x');
+  // The runner also breaks lines on CR, and .NET trims U+0085 before `::`.
+  assert.equal(publicLine('a\r::warning::x'), 'a\\u000d::warning::x');
+  assert.equal(publicLine('a\n\u0085::warning::x'), 'a\\u000a\\u0085::warning::x');
+  for (const script of ['nx-command.mjs', 'nx-overlay.mjs', 'nx-base.mjs']) {
+    const source = readFileSync(join(__dirname, '../scripts', script), 'utf8');
+    for (const [call] of source.matchAll(/console\.error\([^\n]*/g)) {
+      assert.ok(/publicLine\(|console\.error\(error\.message\)/.test(call), `${script}: ${call}`);
+    }
+  }
+});
+
+test('Git refusal records name C-quoted paths; with no named path the files are only patch candidates', async (t) => {
+  const { describeConflict, conflictLines } = await import(modulePath);
+  const f = lagFixture(t);
+  const odd = 'sdk-rs/a"b.txt';
+  const args = { sdk: f.sdk, nx: f.nx, nxSha: git(f.nx, 'rev-parse', 'HEAD'), ancestor: f.base, head: f.head, prefix: '',
+    files: ['sdk-rs/value.txt', odd] };
+  const named = describeConflict({ ...args, stderr: 'error: patch failed: "sdk-rs/a\\"b.txt":3\nerror: "sdk-rs/a\\"b.txt": patch does not apply\n' });
+  assert.deepEqual([named.identified, named.files.map((file) => file.path)], [true, [odd]]);
+  // Refusal text quoted inside another record's filename cannot name a clean file.
+  const embedded = describeConflict({ ...args, stderr: 'error: patch failed: "x\\nerror: patch failed: sdk-rs/value.txt:1":3\n' });
+  assert.equal(embedded.identified, false);
+  // Git prints some paths raw: a path with a line break could forge a whole record line.
+  const forged = describeConflict({ ...args, files: ['sdk-rs/value.txt', 'sdk-rs/a\nerror: sdk-rs/value.txt: does not exist in index\nz.txt'],
+    stderr: 'error: sdk-rs/a\nerror: sdk-rs/value.txt: does not exist in index\nz.txt: does not exist in index\n' });
+  assert.equal(forged.identified, false);
+  const unnamed = describeConflict({ ...args, stderr: 'error: something unrecognised\n' });
+  assert.deepEqual([unnamed.identified, unnamed.files.length], [false, 2]);
+  const lines = conflictLines(unnamed);
+  assert.match(lines[0], /^NX overlay conflict: Git named no path; 2 file\(s\) were in the refused patch/);
+  assert.ok(lines.slice(-2).every((line) => line.startsWith('patch file ')));
+});
+
+test('an infra signature outranks a bare failed Turbo task, and ESLint files are tracked per task', async () => {
+  const { diagnoseOutput, classifyFailure } = await import(commandModulePath);
+  const oom = diagnoseOutput('web:build: FATAL ERROR: Reached heap limit Allocation failed - JavaScript heap out of memory\nFailed:    web#build');
+  assert.equal(classifyFailure({ status: 1 }, oom), 'infra failure (out of memory)');
+  assert.deepEqual(oom.packages, ['web#build']);
+  const lint = diagnoseOutput([
+    'web:lint: /runner/nx/apps/web/a.ts',
+    'ui:lint: /runner/nx/packages/ui/b.ts',
+    'web:lint:   1:2  error  unused  no-unused-vars',
+    '/runner/nx/c.ts',
+    '  3:4  error  bad  eqeqeq',
+  ].join('\n'), '/runner/nx');
+  assert.deepEqual(lint.lint, ['apps/web/a.ts no-unused-vars', 'c.ts eqeqeq']);
+});
+
+test('an overlay conflict with an NX-side edit says so, and a missing import trailer is named', async (t) => {
+  const { overlaySdk, conflictLines } = await import(modulePath);
+  const f = lagFixture(t, { nxEdit: true });
+  const error = (() => { try { overlaySdk({ ...f, head: f.head }); } catch (caught) { return caught; } })();
+  const lines = conflictLines(error.conflict);
+  assert.equal(lines.at(-1), 'conflicted file sdk-rs/value.txt: NX copy differs from the SDK at its import (NX-side edit)');
+  assert.ok(!lines.some((line) => /merge SDK master|import lag/.test(line)));
+  assert.match(conflictLines({ ...error.conflict, nxImport: null, missingImport: null, files: [] })[1], /no SdkMirror-RevId import trailer/);
+});
+
+test('the final summary names every failed step and its kind, including checkout failures', () => {
+  assert.match(workflow, /name: Summarize the NX caller failure\n        if: \$\{\{ failure\(\) \}\}/);
+  const body = workflow.match(/name: Summarize the NX caller failure[\s\S]*?        run: \|\n([\s\S]*)$/)?.[1];
+  assert.ok(body);
+  const directory = mkdtempSync(join(tmpdir(), 'nx-final-summary-'));
+  try {
+    const summary = join(directory, 'summary.md');
+    const steps = { nx: { outcome: 'failure' }, overlay: { outcome: 'skipped' }, test: { outcome: 'failure' }, lint: { outcome: 'success' } };
+    const out = require('node:child_process').spawnSync('bash', ['-e', '-c', body.replace(/^          /gm, '')],
+      { encoding: 'utf8', env: { ...process.env, STEPS: JSON.stringify(steps), GITHUB_STEP_SUMMARY: summary } });
+    assert.equal(out.status, 0, out.stderr);
+    assert.equal(out.stdout, 'NX failed step nx: infra: runner setup, checkout or NX baseline selection failed\n' +
+      'NX failed step test: NX step failed: see its diagnosis above\n');
+    assert.match(readFileSync(summary, 'utf8'), /^- failed step `nx`: infra/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+  for (const id of ['admission', 'sdk', 'gate', 'node', 'nx', 'baseline', 'overlay', 'typecheck', 'lint', 'test', 'build']) {
+    assert.match(workflow, new RegExp(`id: ${id}\\n`), `step ${id} needs an id for the final summary`);
+  }
 });

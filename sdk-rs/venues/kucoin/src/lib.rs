@@ -98,6 +98,7 @@ pub enum Pending {
     Account(account::Request),
     Trade(trading::Request),
     Protective(trading::protective::Request),
+    Band(trading::protective::BandRead),
     History(history::Request),
     Funding(funding::Request),
     Markets {
@@ -1310,6 +1311,10 @@ impl Venue for Kucoin {
             self.protective_response(cx, request, response.status, response.body);
             return;
         }
+        if let Pending::Band(read) = pending {
+            self.protective_band_response(cx, read, response.status, response.body);
+            return;
+        }
         let status = response.status;
         let body = response.body;
         if matches!(pending, Pending::Markets { .. } | Pending::Tickers { .. }) {
@@ -1320,7 +1325,8 @@ impl Venue for Kucoin {
             Pending::Read(_)
             | Pending::Identity { .. }
             | Pending::Leverage(_)
-            | Pending::Protective(_) => unreachable!(),
+            | Pending::Protective(_)
+            | Pending::Band(_) => unreachable!(),
             Pending::Account(request) => self.account_response(cx, request, status, body),
             Pending::Trade(request) => self.trading_response(cx, request, status, body),
             Pending::History(request) => self.history_response(cx, request, status, body),
@@ -1505,6 +1511,7 @@ impl Venue for Kucoin {
     ) {
         match pending {
             Pending::Protective(request) => self.protective_failed(cx, request, error),
+            Pending::Band(read) => self.protective_band_failed(cx, read),
             other => self.on_request_failed(cx, other, &error.message),
         }
     }
@@ -1535,6 +1542,7 @@ impl Venue for Kucoin {
                 request,
                 safe_cex_engine::VenueError::new(error).outcome(safe_cex_engine::Outcome::Unknown),
             ),
+            Pending::Band(read) => self.protective_band_failed(cx, read),
             Pending::History(request) => self.history_response(cx, request, 0, error),
             Pending::Funding(request) => self.funding_response(cx, request, 0, error),
             Pending::Depth { symbol, generation } => {

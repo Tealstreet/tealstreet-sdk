@@ -35,6 +35,62 @@ HTTP 200 is also unknown, including a row with order ID `0` under an
 authorize a protective put-back. Native rate failures direct the caller to
 Check Open Orders and retain the venue code/message as diagnostic evidence.
 Reads and documented definitive refusal codes on other statuses are unchanged.
+Price-band refusals 102122-102125 (min/max buy, min/max sell) are Rejected
+with BloFin's own limit text, such as "Order maximum sell price is 302,471 USDT".
+They come back with order ID `0` and were captured live, not taken from the docs table.
+
+A resting limit's price move or resize (an amount equal to the current total
+counts as no resize) is edited in place with one `POST /api/v1/trade/amend-order`
+carrying only `newPrice` and/or `newSize`, then read back through `order-detail`;
+it is never cancelled first (TEAL-29, Sentry ECJ). `newSize` is the new total:
+BloFin's docs say that for a partly filled order it "must not be less than the
+filled size", and a total at or below the known fill is refused NotSent. Live 2026-12-01 on DOGE-USDT: in-band moves kept the orderId; a
+move past the band (`102123`) and a matching post-only move (`102060`, Rejected
+for amends only) left the order resting unchanged; that refusal's message ends
+with the engine's `POST_ONLY_REFUSED` (TEAL-209).
+
+An entry with attached TP/SL moves the same way (TEAL-247). BloFin's amend-order
+edits "a single limit order" and leaves TP/SL fields it is not sent unchanged.
+Live 2026-12-03 on DOGE-USDT (TP 0.07, SL 0.045): in-band moves kept the orderId
+and both legs; `102123`/`102122` (band) and `102051` (a move past the stop) left
+the entry, its price and both legs as they were. The read-back must show both
+legs' triggers as stored, and each present leg's execution price (`tpOrderPrice`/
+`slOrderPrice`) and trigger reference (`tpTriggerPriceType`/`slTriggerPriceType`)
+wherever the stored order knew them, read from the order or its first
+`attachAlgoOrders` entry as the census reads them; otherwise the accepted edit
+stays unconfirmed. Legacy TS
+cancelled and re-placed such an entry, which lost it to any of those refusals;
+this is a deliberate parity exception.
+
+An attached leg's native cancel target is its entry, so cancelling only the leg
+would cancel the entry. A listed inline leg named without its entry is refused
+NotSent before any write; named with its entry, it rides the entry's one cancel.
+The docs say amend-order removes a leg whose trigger price is sent as `0`, but how a
+removed leg reads back has not been captured, and every native edit here must read back.
+
+Leg edits on a partly filled entry keep the guarded cancel and re-place. Between
+the cancel and the replacement the entry is read through `order-detail`: it must
+read `canceled`/`partially_canceled` with the fills the replacement was planned
+from. A read that is unreadable, unlisted or still resting may predate the cancel
+and is repeated up to twice, 500 ms apart; a fill, or a read that never shows the
+cancel, ends the edit with no replacement sent.
+
+An in-place edit whose read-back matches completes with the edited order's id, which
+it keeps; a DELEGATED receipt settles an ID-less ordinary amend as Unknown (TEAL-215,
+live 2026-12-02). An accepted edit that does not read back reports no id.
+
+A proven edit (ack plus matching read-back) moves the stored row at once: price
+or trigger, a size edit's amount, and the tp/sl trigger on every source naming
+the edited tpsl order or entry, which the next edit's read-back compares against
+(TEAL-216). With the private socket down no frame follows and no census runs, so
+nothing else would. Only a row or source still reading what it read when the edit
+was planned moves: a frame that changed it meanwhile, such as an edit made
+elsewhere landing before the read-back is handled, is newer than the proof. BloFin frames carry no edit sequence: until a frame shows the
+latest edit, a frame still reading a (price, amount) the row held before any
+unreconciled proven edit is stale. It changes no price, size or source and only
+advances fill progress. A frame showing the edit, or any other pair, clears the
+fence; a census keeps it only while the row still reads as proven. An entry's
+attached triggers are re-attached from the stored leg rows, which the fence covers.
 
 Trading validation and compensating writes follow the legacy TS adapter.
 Normal split lots and grouped rows do not gain a whole-plan native min/max gate;
@@ -98,6 +154,16 @@ blank code in HTTP 200. They retain native diagnostics, leave local settings
 unchanged and never resend the POST. Documented setting refusals still name the
 setting and its actual code/message.
 
+BloFin answers `set-position-mode` with code `400` "Bad Request" for every body
+from a Tealstreet key, including `{}` and an invalid mode, while `set-margin-mode`
+and `set-leverage` on the same key validate parameters (`152001`). A live probe
+on a flat account with no orders showed this on 2026-12-03 (TEAL-230). The
+request is the documented shape. The refusal is BloFin's, not the request's or
+the account's open exposure. That exact top-level answer (HTTP 200, code `400`, "Bad Request")
+therefore tells the user to change position mode on BloFin and reload; any other
+code-400 reply, including a nested row, keeps its native text. The outcome stays a refusal and the native
+code/message stay in the journal.
+
 Every failed write uses the dispatched attempt's classifier verdict before
 choosing journal text or a fallback. Internal errors, blank codes and unlisted
 codes retain Unknown guidance on HTTP 200 and HTTP 400, including native edits
@@ -121,6 +187,26 @@ row acknowledgement to the Store and cannot authorize put-back or replacement.
 Success code `0` and aggregate status codes `1`/`2` retain their row semantics.
 An uncertain error envelope emits one `order.outcome_unknown` event alongside
 the existing logical child-failure report and its per-element journal.
+
+A row a snapshot dropped while it was open (`Store::lost_order`: a census that
+omitted it, or a page engine's later source snapshot) is cancelled from that kept
+copy by its own symbol and the route the copy proves (AGT-394, TEAL-289): an
+order on `cancel-batch-orders`, a trigger (a Conditional, whose id is its algoId)
+on `cancel-algo`, a standalone TP/SL leg on `cancel-tpsl` by its tpslId. A leg
+attached inline to its entry, unless its entry is cancelled with it, a placement
+still creating, and one leg of a tpsl whose other leg is still held, unless both
+are cancelled together, stay refused: `cancel-tpsl` would end the other leg unasked.
+Each native target carries one cleanup set, whichever route the request names first
+(a listed row, a placement acknowledgement or a kept copy): its listed rows, the
+requested kept copies routed to it, for an entry its own kept copy and the kept legs
+attached to it inline, and for a tpsl the kept copies of its legs. An accepted cancel
+or an already-gone answer (`1000`, `102068`) ends that whole set, answering as for
+a listed row; an Unknown answer keeps all of it and is never resent. A copy is
+never marked Canceling or reopened.
+An id with no row, acknowledgement or routable copy is refused NotSent and never
+guessed onto a symbol: "Open orders are still loading" while the store's orders are
+unloaded, otherwise "isn’t among your open orders". BloFin does not answer
+`CancelOrdersWithSymbols`, so a named cancel is refused before planning.
 
 ## Stale request timestamps (152405)
 

@@ -1508,3 +1508,30 @@ fn native_rate_rejection_cannot_be_granted_by_a_phrase() {
         Verdict::Refused(ErrorKind::Rejected)
     );
 }
+
+/// TEALSTREET-NEXT-ENQ: ORDER_GONE marks only a proven refusal, never an uncertain one.
+#[test]
+fn order_gone_marks_only_a_proven_refusal() {
+    let gone = Some(crate::error::ErrorCause::OrderGone);
+    let refusal = || {
+        fact(
+            &TABLE,
+            Intent::Amend,
+            Released::Response(&response(400)),
+            Some(&int(-2011)),
+            "gone",
+        )
+    };
+    assert!(refusal().verdict().is_refusal());
+    assert_eq!(refusal().order_gone().error().cause_code, gone);
+    assert_eq!(refusal().order_gone().unproven().error().cause_code, None);
+    let uncertain = fact(
+        &TABLE,
+        Intent::Amend,
+        Released::Response(&response(200)),
+        Some(&int(-9999)),
+        "unlisted",
+    );
+    assert!(matches!(uncertain.verdict(), Verdict::Unknown(_)));
+    assert_eq!(uncertain.order_gone().error().cause_code, None);
+}

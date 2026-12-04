@@ -87,7 +87,7 @@ High-level entry points:
 - `src/commands/` — command implementations (shared logic in `@tealstreet/cli-core`)
 - `src/config.ts` + `src/storage-context.ts` — user-scoped `config.json` (accounts, listener kill-switches, footer layout)
 - `src/logger.ts` + `src/log-classify.ts` — console interception, severity taxonomy, operational-noise routing
-- `src/scroll-region.ts` + `src/status-line.ts` + `src/footer.ts` + `src/footer-segments.ts` — the pinned output surfaces (top alert bar + bottom status footer over one shared ANSI scroll region)
+- `src/scroll-region.ts` + `src/status-line.ts` + `src/footer.ts` + `src/footer-segments.ts` — the pinned output surfaces (alert bar + status footer, both at the bottom, over one shared ANSI scroll region that always starts at row 1)
 - `src/audit-log.ts` — durable append-only write-op trail + command tracing (`audit` command)
 
 Account add/import surfaces must use
@@ -101,7 +101,7 @@ CLI-local credential schemas or exchange support tables.
 Watch modes (wa, wp, wo, wm, watch chart, watch chase) need to "take over" the terminal to:
 
 1. Display live-updating content
-2. Capture single keystrokes to exit (Escape or Ctrl+X in REPL mode, also Ctrl+C when running via CLI args)
+2. Capture single keystrokes to exit (Escape or Ctrl+X in REPL mode, also Ctrl+C when running via CLI args); arrows, PgUp/PgDn and Home/End scroll a frame taller than the terminal (`viewportFrame`)
 3. Prevent the REPL prompt from showing
 
 **Exit Keys** (centralized in `utils/exit-keys.ts`):
@@ -262,8 +262,8 @@ print(chalk.green('✓ Operation complete'));
 ```
 
 **Pinned surfaces** (one shared ANSI scroll region, `src/scroll-region.ts`):
-the transient **top alert bar** (`status-line.ts`, warn/error/critical, dims)
-and the always-on **bottom footer** (`footer.ts` + `footer-segments.ts`,
+the transient **alert bar** (`status-line.ts`, warn/error/critical, dims;
+directly above the footer) and the always-on **bottom footer** (`footer.ts` + `footer-segments.ts`,
 user-customizable segments). Both no-op on non-TTY. The PnL segment preserves
 known currency PnL and shows `—` for its percentage when valuation is unknown.
 
