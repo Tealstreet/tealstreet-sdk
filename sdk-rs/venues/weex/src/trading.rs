@@ -46,8 +46,39 @@ struct Job {
     replacing: Option<String>,
     journal: WritePlan,
     next_element: usize,
+    native_unknown: Option<(safe_cex_engine::RequestId, u16)>,
+    engine_unknown: bool,
 }
 impl Job {
+    fn retain_native_unknown(&mut self, request: &Request, status: u16) {
+        self.native_unknown.get_or_insert((
+            request
+                .released_request
+                .expect("response follows signing release"),
+            status,
+        ));
+    }
+
+    /// Every Plan terminal calls this first: a retained native Unknown reports
+    /// once unless a released engine failure owns this Plan's report.
+    fn emit_native_unknown(&mut self, cx: &mut Cx<'_, Pending>, command: CommandId) {
+        if self.engine_unknown {
+            return;
+        }
+        let Some((request, status)) = self.native_unknown.take() else {
+            return;
+        };
+        let error = self.journal.attach(unknown(UNKNOWN_OUTCOME_TEXT));
+        let event = crate::unknown_telemetry::project(&safe_cex_engine::EngineUnknownOutcome {
+            now: cx.now,
+            command,
+            request,
+            status: Some(status),
+            error: &error,
+        });
+        cx.event(event.level, event.code, event.message, event.fields);
+    }
+
     fn gone_note(&self, unknown: bool) -> Option<String> {
         self.replacing
             .as_deref()
@@ -63,6 +94,7 @@ pub(crate) struct Request {
     slot: Slot,
     context: Context,
     elements: std::ops::Range<usize>,
+    released_request: Option<safe_cex_engine::RequestId>,
 }
 struct ReplacementGuard {
     id: String,
@@ -1240,6 +1272,8 @@ impl WeexFutures {
                 replacing: None,
                 journal,
                 next_element: 0,
+                native_unknown: None,
+                engine_unknown: false,
             },
         );
         self.trade_next(cx, id);
@@ -1258,6 +1292,7 @@ impl WeexFutures {
                         && order.filled == guard.filled
                 })
             {
+                job.emit_native_unknown(cx, command);
                 let _ = cx.fail_plan(&job.plan, "WEEX order changed while canceling; replacement not submitted; reconcile before retrying");
                 self.refresh_account(cx);
                 return;
@@ -1274,6 +1309,7 @@ impl WeexFutures {
             }) {
                 Ok(slot) => slot,
                 Err(error) => {
+                    job.emit_native_unknown(cx, command);
                     let _ = cx.fail_plan(&plan, error.venue_error());
                     return;
                 }
@@ -1290,6 +1326,7 @@ impl WeexFutures {
             let context = match leg {
                 Ok(context) => context,
                 Err(error) => {
+                    job.emit_native_unknown(cx, command);
                     let _ = cx.fail_plan(&plan, error.venue_error());
                     return;
                 }
@@ -1308,6 +1345,7 @@ impl WeexFutures {
                     _ => None,
                 };
                 if let Err(error) = cx.store.metadata_write_started(command, scope) {
+                    job.emit_native_unknown(cx, command);
                     let _ = cx.fail_plan(&plan, error);
                     return;
                 }
@@ -1390,6 +1428,7 @@ impl WeexFutures {
                     slot,
                     context: context.clone(),
                     elements,
+                    released_request: None,
                 }),
                 invalid: false,
                 skipped: Vec::new(),
@@ -1408,6 +1447,7 @@ impl WeexFutures {
                 self.trade_failed(cx, request, error.venue_error());
             }
         } else {
+            job.emit_native_unknown(cx, command);
             let plan = job.plan.clone();
             let result = json(&job.native_ids);
             let refresh = job.refresh;
@@ -1438,6 +1478,8 @@ impl WeexFutures {
         );
         self.account.invalidate_orders();
         if let Some(job) = self.trading.jobs.get_mut(&request.command) {
+            // Released engine failures own terminal telemetry for this Plan.
+            job.engine_unknown |= request.released_request.is_some();
             for index in request.elements.clone() {
                 let _ = job
                     .journal
@@ -1457,11 +1499,13 @@ impl WeexFutures {
             self.refresh_account(cx);
             return;
         }
-        let error = self
-            .trading
-            .jobs
-            .get(&request.command)
-            .map_or_else(|| error.clone(), |job| job.journal.attach(error.clone()));
+        let error = match self.trading.jobs.get_mut(&request.command) {
+            Some(job) => {
+                job.emit_native_unknown(cx, request.command);
+                job.journal.attach(error.clone())
+            }
+            None => error.clone(),
+        };
         let gone = self
             .trading
             .jobs
@@ -1501,6 +1545,10 @@ impl WeexFutures {
         };
         let elements = context::element_results(&request.call, response, &assessment);
         let mut assessed = assessment.result;
+        let native_unknown = assessed.is_err()
+            && elements
+                .iter()
+                .any(|result| matches!(result, ElementResult::Unknown { .. }));
         let owned = request.revision == self.account.order_revision();
         // A fill frame can revoke ownership before the cumulative order frame
         // changes cached quantities. Never replace from that stale amount.
@@ -1537,6 +1585,13 @@ impl WeexFutures {
             }
         }
         if replacement_lost {
+            // The guard's terminal still reports a native Unknown answer, once.
+            if let Some(job) = self.trading.jobs.get_mut(&request.command) {
+                if native_unknown {
+                    job.retain_native_unknown(&request, response.status);
+                }
+                job.emit_native_unknown(cx, request.command);
+            }
             let _ = cx.fail_plan(&request.plan, "WEEX order changed while canceling; replacement not submitted; reconcile before retrying");
             return;
         }
@@ -1561,26 +1616,11 @@ impl WeexFutures {
             // `Unknown`.
             let _ = cx.override_plan_failure_message(&request.plan, &error.message);
             cx.command_error(request.command, &error.message);
-            let placed = job
-                .journal
-                .outcomes()
-                .iter()
-                .map(|element| match &element.result {
-                    ElementResult::Placed { order_ids } => order_ids.len(),
-                    _ => 0,
-                })
-                .sum::<usize>();
-            let command = request.command;
-            cx.event(
-                Level::Warn,
-                "order.outcome_unknown",
-                UNKNOWN_OUTCOME_TEXT,
-                vec![
-                    ("command", command.into()),
-                    ("placedCount", (placed as f64).into()),
-                    ("elementIndices", json(&unknown_indices).into()),
-                ],
-            );
+            job.retain_native_unknown(&request, response.status);
+            // Bulk cancellation keeps both families; report once at its terminal.
+            if !job.continue_on_error {
+                job.emit_native_unknown(cx, request.command);
+            }
         }
         match assessed {
             Ok(ids) => job.native_ids.extend(ids),
@@ -1596,6 +1636,7 @@ impl WeexFutures {
             Err(_) => {}
         }
         if let Err(error) = cx.finish_plan_call(&request.plan, &request.slot, &request.context) {
+            job.emit_native_unknown(cx, request.command);
             let error = job.journal.attach(error.venue_error());
             let _ = cx.fail_plan(&request.plan, error);
             return;
@@ -2020,6 +2061,10 @@ enum LateTargets {
     Other,
 }
 impl Request {
+    pub(crate) fn observe_release(&mut self, request: safe_cex_engine::RequestId) {
+        self.released_request = Some(request);
+    }
+
     pub(crate) fn unproven_evidence(
         &self,
         body: &str,

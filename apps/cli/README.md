@@ -79,6 +79,10 @@ require re-entry instead of silently completing migration.
 
 [`CLAUDE.md`](./CLAUDE.md) has the full source map, the listener subsystem, the
 remote-signing model, the logging taxonomy, and the script-types pipeline.
+Script writes are fenced to the account connection the run started on. A
+replacement refuses later writes and stops stale output and capture-writeback;
+a write already sent is still audited and its ids are still linked to fills.
+
 High-level entry points:
 
 - `src/index.ts` — Commander.js entry

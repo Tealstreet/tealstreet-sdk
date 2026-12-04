@@ -4236,7 +4236,7 @@ impl crate::engine::CoreCx<'_> {
         ) {
             (Notice::CommandFailed { error, .. }, Some(source), telemetry)
                 if error.outcome == Some(crate::Outcome::Unknown)
-                    && (source.journal || telemetry.is_some()) =>
+                    && (telemetry.is_some() || source.journal && !source.projected) =>
             {
                 let facts = crate::EngineUnknownOutcome {
                     now: self.now,

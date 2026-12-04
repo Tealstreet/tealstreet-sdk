@@ -3435,6 +3435,77 @@ Cause: #4087's lost-row cancel and UTA preset routing in `sdk-rs/venues/bitget`.
 | combined | 18754233 (job 144945020016) | 18749440 | 18764800 |
 | bitget | 3090447 (job 144945020081) | 3086336 | 3101696 |
 
+## 2026-12-01 — #3870 OKX, KuCoin, BloFin, WEEX and Bitunix Unknown telemetry raises the combined cap
+
+#3870 wires the engine-sealed Unknown telemetry hook into OKX, KuCoin, BloFin, WEEX
+and Bitunix. At PR head `39a396e09f4`, Rust SDK run 46534735399 fails `combined
+consumers` (job 142258414723) and `replay combined consumers`: `combined wasm
+18292574 exceeds 18285568 bytes`. Every family fits. Rule 17 gives
+ceil((18292574 + 10 KiB) / 1 KiB) KiB = 18302976.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18292574 | 18285568 | 18302976 |
+
+## 2026-12-04 — #3870 raises caps at 47ab3a31
+
+unknown-outcome telemetry (#3870) At #3870 head `47ab3a31`, Rust SDK run 47267295700 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18714657 (job 144821658902) | 18703360 | 18725888 |
+
+## 2026-12-04 — #3870 raises caps at 2b166877
+
+unknown-outcome telemetry (#3870) At #3870 head `2b166877`, Rust SDK run 47280941843 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18730332 (job 144867059651) | 18725888 | 18741248 |
+
+## 2026-12-04 — #3870 raises caps at a3742ac5
+
+Engine-sealed Unknown telemetry for okx, kucoin, blofin, weex and bitunix. At #3870 head `a3742ac5`, Rust SDK run 47292428004 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+Raised in commit `a7383c42`.
+
+Growth against master `07fe166d` (#3870's base; master run 47290141569 measures bitunix 2234762 B):
+bitunix +2225 B. Cause: #3870's Unknown-outcome telemetry in `sdk-rs/engine` and `sdk-rs/venues/bitunix`.
+Master already sat 1654 B under the cap, short of the 10 KiB reserve, so the growth crossed the byte ceiling.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitunix | 2236987 (job 144904697261) | 2236416 | 2247680 |
+
+## 2026-12-04 — #3870 raises caps at b597ef66
+
+Unknown telemetry for okx, kucoin, blofin, weex and bitunix, after the master merge of e2979bc4. At #3870 head `b597ef66`, Rust SDK run 47303730061 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `e2979bc4` (this PR's base; master run 47303447397): combined +13670 B (master 18745975 B), kucoin +5938 B (master 2107121 B), okx +2017 B (master 2347550 B).
+Cause: #3870's Unknown-outcome telemetry in `sdk-rs/engine` and the okx, kucoin, blofin, weex and bitunix venue crates.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18759645 (job 144942146807) | 18749440 | 18769920 |
+| kucoin | 2113059 (job 144942147435) | 2110464 | 2123776 |
+| okx | 2349567 (job 144942147522) | 2348032 | 2360320 |
+
+## 2026-12-04 — #3870 raises caps at 265383af
+
+Unknown telemetry for okx, kucoin, blofin, weex and bitunix, after the master merge of 36d445df. At #3870 head `265383af`, Rust SDK run 47339676264 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+Growth against master `36d445df` (this PR's base; master run 47338901885, job 145062083287 measures combined 18759203 B): combined +13718 B.
+Cause: #3870's Unknown-outcome telemetry in `sdk-rs/engine` and five venue crates, in the combined package.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18772921 (job 145064978646) | 18769920 | 18783232 |
+
 ## 2026-12-03 — #3983 raises the AsterDEX family and combined caps
 
 At #3983 head `8df99792` (master `00a46feb` merged in), Rust SDK run 47022538340 fails
