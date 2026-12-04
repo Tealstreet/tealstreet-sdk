@@ -3192,3 +3192,13 @@ ceil((18648344 + 10 KiB) / 1 KiB) KiB = 18659328.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18648344 | 18637824 | 18659328 |
+
+## 2026-12-04 — #3983 raises caps at cb65e3ac
+
+After merging master `73a091de` (#4071 raised every family), TEAL-181's AsterDEX cascade growth stacks on top. At #3983 head `cb65e3ac`, Rust SDK run 47255723978 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18715491 (job 144783298494) | 18703360 | 18725888 |
+| asterdex | 2518091 (job 144783298493) | 2506752 | 2529280 |
