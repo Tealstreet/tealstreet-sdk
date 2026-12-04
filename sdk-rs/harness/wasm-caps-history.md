@@ -3192,3 +3192,13 @@ cascade. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
 | --- | ---: | ---: | ---: |
 | grvt | 2265281 | 2258944 | 2276352 |
 | combined | 18511233 | 18505728 | 18522112 |
+
+## 2026-12-04 — #3989 raises caps at 0caded60
+
+TEAL-183 GRVT entry-cancel cascade (#3989) At #3989 head `0caded60`, Rust SDK run 47270597449 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18747378 (job 144832686776) | 18703360 | 18757632 |
+| grvt | 2326359 (job 144832686777) | 2291712 | 2336768 |
