@@ -413,6 +413,16 @@ impl Drop for FrameServer {
     }
 }
 
+/// The venue's `order_minimum`, borrowed from the account's engine for one read.
+pub type OrderMinimumOf<'a> = dyn Fn(
+        &safe_cex_engine::model::Market,
+        safe_cex_engine::model::OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum
+    + 'a;
+
+/// A one-off read of the engine Store, lent the venue's `order_minimum`.
+type StoreRead = Box<dyn for<'a> FnOnce(&safe_cex_engine::Store, &'a OrderMinimumOf<'a>) + Send>;
+
 /// One account actor reached in-process, for hosts that own their client wire.
 /// Spawn it inside a tokio `LocalSet`; the handle is `Send` and may cross threads.
 #[derive(Clone)]
@@ -696,10 +706,20 @@ impl AccountHandle {
         &self,
         read: impl FnOnce(&safe_cex_engine::Store) -> R + Send + 'static,
     ) -> Option<R> {
+        self.read_with_minimum(move |store, _| read(store)).await
+    }
+
+    /// [`Self::read`], also given the venue's `order_minimum` for the Store's markets.
+    pub async fn read_with_minimum<R: Send + 'static>(
+        &self,
+        read: impl for<'a> FnOnce(&safe_cex_engine::Store, &'a OrderMinimumOf<'a>) -> R + Send + 'static,
+    ) -> Option<R> {
         let (reply, result) = oneshot::channel();
-        let read = Box::new(move |store: &safe_cex_engine::Store| {
-            let _ = reply.send(read(store));
-        });
+        let read = Box::new(
+            move |store: &safe_cex_engine::Store, minimum: &OrderMinimumOf<'_>| {
+                let _ = reply.send(read(store, minimum));
+            },
+        );
         self.commands.send(Control::Read(read)).await.ok()?;
         result.await.ok()
     }
@@ -800,7 +820,7 @@ enum Control {
         ceiling_ms: Option<f64>,
     },
     Leave(u64),
-    Read(Box<dyn FnOnce(&safe_cex_engine::Store) + Send>),
+    Read(StoreRead),
     Snapshot(oneshot::Sender<Vec<u8>>),
     Books(Vec<String>, oneshot::Sender<Vec<BookLevels>>),
 }
@@ -1052,7 +1072,10 @@ impl<V: Venue, T: Transport> Account<V, T> {
                         }
                     }
                     Some(Control::Leave(client)) => self.leave(client),
-                    Some(Control::Read(read)) => read(self.host.engine.store()),
+                    Some(Control::Read(read)) => {
+                        let engine = &self.host.engine;
+                        read(engine.store(), &|market, kind| engine.order_minimum(market, kind))
+                    }
                     Some(Control::FlushStore(reply)) => { self.flush(); let _ = reply.send(()); }
                     Some(Control::Snapshot(reply)) => {
                         // Absolute values only: a one-off read leaves every stream baseline alone.
