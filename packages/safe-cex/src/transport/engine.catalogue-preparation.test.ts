@@ -284,3 +284,33 @@ it('attributes an unchanged deadline spent waiting on a peer catalogue lease to 
   peer?.cancel();
   await flush();
 });
+
+// TEALSTREET-NEXT-E5G: a sleeping laptop expired the wait; the catalogue was never asked.
+it('raises no coordination failure for a peer lease wait that expired while the page was frozen', async () => {
+  const { sharedBinanceCatalogue } = await import('./binanceCatalogue');
+  const route = { network: 'mainnet' as const, route: `how:jp:${new URL(tunnelEgressUrl('jp')).href}` };
+  const peer = await sharedBinanceCatalogue.prepare(packet(), new AbortController().signal, Date.now() + 5_000, route);
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const { engine, reports, prepares, native } = await setup();
+  const pending = Promise.allSettled([engine.prepareHttp!(packet(CATALOGUE_URL, 500))]);
+  await flush();
+  await vi.advanceTimersByTimeAsync(100);
+  // The page sleeps: the wall clock moves on while no timer runs.
+  vi.setSystemTime(Date.now() + 200_000);
+  for (let step = 0; step < 5; step++) {
+    await flush();
+    await vi.advanceTimersByTimeAsync(100);
+  }
+  await flush();
+  const [result] = await pending;
+  expect(result).toMatchObject({ status: 'rejected', reason: { code: 'HTTP_PREPARATION_TIMED_OUT' } });
+  expect(prepares()).toBe(0);
+  expect(reports).not.toHaveBeenCalled();
+  expect(String(warn.mock.lastCall?.[0])).toMatch(
+    /^\[binance\] A catalogue read expired while the page was frozen for \d+ s; not a coordination failure$/,
+  );
+  expect(socket.frames).toEqual([]);
+  expect(native.request).not.toHaveBeenCalled();
+  peer?.cancel();
+  await flush();
+});
