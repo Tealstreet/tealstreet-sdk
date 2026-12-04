@@ -393,6 +393,28 @@ impl Lighter {
         }
     }
 
+    /// The order index a cancel id names, and whether a lost copy may stand in for its
+    /// row: a current row, then a UI cancel's pin, then a client mapping, which resolves
+    /// only to its current native row, never to a lost copy kept under either id.
+    fn cancel_index(
+        &self,
+        store: &safe_cex_engine::Store,
+        command: CommandId,
+        id: String,
+    ) -> (String, bool) {
+        if store.order(&id).is_some()
+            || store
+                .visible_cancel_order(command)
+                .is_some_and(|pinned| pinned.id == id)
+        {
+            return (id, true);
+        }
+        match self.account.client_orders.get(&id) {
+            Some(native) => (native.clone(), false),
+            None => (id, true),
+        }
+    }
+
     pub(crate) fn trade_command(&mut self, cx: &mut Cx<'_, Pending>, cmd: Command) {
         let mut amend = None;
         let mut protection = None;
@@ -420,11 +442,7 @@ impl Lighter {
                 for id in ids {
                     // The ID a placement returned is its client index.
                     let known_client = self.account.client_orders.contains_key(&id);
-                    let id = if cx.store.order(&id).is_some() {
-                        id
-                    } else {
-                        self.account.client_orders.get(&id).cloned().unwrap_or(id)
-                    };
+                    let (id, lost_stands_in) = self.cancel_index(cx.store, command, id);
                     if self.group_pending(&id) {
                         refuse(
                             cx,
@@ -439,7 +457,11 @@ impl Lighter {
                         );
                         return;
                     }
-                    let row = cx.store.order(&id).cloned();
+                    let row = cx
+                        .store
+                        .order(&id)
+                        .or_else(|| lost_stands_in.then(|| cx.store.lost_order(&id)).flatten())
+                        .cloned();
                     let Some(order) =
                         row.or_else(|| self.account.unnamed_placements.get(&id).cloned())
                     else {
