@@ -139,6 +139,13 @@ like a listed row; an Unknown or refused answer keeps the copy and is never
 resent. An entry's presets share its native id, so its accepted or 25204 cancel
 also ends the kept copies of `<id>__stop_loss` / `<id>__take_profit` that name
 it as parent, with no second cancel; a stream frame ending the entry does too.
+A kept copy is not proof the order is open: one a `CancelSymbolOrders` sweeps in
+unnamed ends as done on a per-order "does not exist" (24056, 25204, 40768,
+`notExistend`), without failing the command (TEAL-292). A named copy's answer
+reads as a listed row's. The sweep sends one cancel per order: an acknowledged
+placement already reached by a listed or kept row under its native, parent or
+client id is not sent again, and a "does not exist" for an order the same command
+already confirmed cancelled is done.
 An id with no row, acknowledgement or kept copy is still refused NotSent and
 never guessed onto a symbol: "Open orders are still loading" while the store's
 orders are unloaded, otherwise "isn’t among your open orders".

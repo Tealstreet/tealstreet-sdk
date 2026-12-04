@@ -817,3 +817,211 @@ fn uta_dropped_presets_need_their_regular_parent_and_never_cancel_it_alone() {
         }
     }
 }
+
+const ABSENT: &str = r#"{"code":"00000","data":{"successList":[],"failureList":[{"orderId":"ack-only","errorCode":"24056","errorMsg":"not existed"}]}}"#;
+
+/// Classic, with `ack-only` placed and acknowledged; `observed` then lists its live row.
+fn acknowledged_placement(observed: bool) -> Harness {
+    let mut h = Harness::classic();
+    // Isolate the placement from the harness's initial open order.
+    h.engine.store_mut().set_orders(vec![]);
+    h.engine.store_mut().forget_lost_orders(&["1"]);
+    h.command(Command::PlaceOrders {
+        command: 1,
+        orders: vec![
+            serde_json::from_str(
+                r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","amount":0.0021,"price":90.04}"#,
+            )
+            .unwrap(),
+        ],
+    });
+    let placed = h.take("/batch-place-order");
+    h.reply(
+        placed.id,
+        200,
+        r#"{"code":"00000","data":{"successList":[{"orderId":"ack-only"}],"failureList":[]}}"#,
+    );
+    if observed {
+        h.private_message(r#"{"arg":{"channel":"orders"},"action":"snapshot","data":[{"orderId":"ack-only","symbol":"BTCUSDT","size":"0.0021","baseVolume":"0","price":"90.04","side":"buy","orderType":"limit","status":"live"}]}"#);
+        assert!(h.engine.store().order("ack-only").is_some());
+    }
+    h.requests.clear();
+    h
+}
+
+/// TEAL-292 review: a placement the stream listed and a snapshot then dropped is both
+/// a kept copy and an acknowledged placement. Its symbol cancel is sent once, and the
+/// confirmed cancel completes rather than waiting on a duplicate Bitget calls gone.
+#[test]
+fn an_observed_then_dropped_placement_is_cancelled_once() {
+    let mut h = acknowledged_placement(true);
+    h.engine.store_mut().set_orders(vec![]);
+    assert!(h.engine.store().lost_order("ack-only").is_some());
+    h.command(Command::CancelSymbolOrders {
+        command: 2,
+        symbol: "BTCUSDT".into(),
+    });
+    let request = h.take("/batch-cancel-orders");
+    assert!(
+        request
+            .body
+            .as_deref()
+            .unwrap()
+            .contains(r#""orderIdList":[{"orderId":"ack-only"}]"#)
+    );
+    h.reply(
+        request.id,
+        200,
+        r#"{"code":"00000","data":{"successList":[{"orderId":"ack-only"}],"failureList":[]}}"#,
+    );
+    assert!(
+        !h.requests.iter().any(|r| r.url.contains("cancel")),
+        "{:?}",
+        h.requests
+    );
+    assert!(
+        h.done.iter().any(|(id, r)| *id == 2 && r.is_ok()),
+        "{:?}",
+        h.done
+    );
+    assert!(h.engine.store().lost_order("ack-only").is_none());
+    h.command(Command::CancelSymbolOrders {
+        command: 3,
+        symbol: "BTCUSDT".into(),
+    });
+    assert!(!h.requests.iter().any(|r| r.url.contains("cancel")));
+}
+
+/// Control: a placement the stream never listed has no kept copy, so its symbol
+/// cancel's "not existed" is a refusal, as before.
+#[test]
+fn an_unobserved_placements_not_existed_still_fails_its_symbol_cancel() {
+    let mut h = acknowledged_placement(false);
+    assert!(h.engine.store().lost_order("ack-only").is_none());
+    h.command(Command::CancelSymbolOrders {
+        command: 2,
+        symbol: "BTCUSDT".into(),
+    });
+    let request = h.take("/batch-cancel-orders");
+    h.reply(request.id, 200, ABSENT);
+    assert!(
+        h.done.iter().any(|(id, r)| *id == 2 && r.is_err()),
+        "{:?}",
+        h.done
+    );
+    assert_eq!(failure(&h).outcome, Some(Outcome::Rejected));
+}
+
+/// A kept copy is not proof the order is open: a plan that triggered or was cancelled
+/// while the stream was down answers `notExistend`. The symbol cancel the user did
+/// not name it in completes, and the copy ends rather than failing every later one.
+#[test]
+fn a_stale_dropped_plan_ends_quietly_in_a_symbol_cancel() {
+    let mut h = Harness::classic();
+    h.private_message(PLAN);
+    h.engine.store_mut().set_orders(vec![]);
+    h.engine.store_mut().forget_lost_orders(&["1"]);
+    h.requests.clear();
+    h.command(Command::CancelSymbolOrders {
+        command: 80,
+        symbol: "BTCUSDT".into(),
+    });
+    let request = h.take("/cancel-plan-order");
+    h.reply(
+        request.id,
+        200,
+        r#"{"code":"00000","data":{"successList":[],"failureList":[{"orderId":"target","errorMsg":"notExistend"}]}}"#,
+    );
+    assert!(
+        h.done.iter().any(|(id, r)| *id == 80 && r.is_ok()),
+        "{:?}",
+        h.done
+    );
+    assert!(h.engine.store().lost_order("target").is_none());
+    h.command(Command::CancelSymbolOrders {
+        command: 81,
+        symbol: "BTCUSDT".into(),
+    });
+    assert!(!h.requests.iter().any(|r| r.url.contains("cancel")));
+}
+
+/// Listed `1` with kept copy `2`, which shares its batch cancel.
+fn listed_beside_dropped() -> Harness {
+    let mut h = Harness::classic();
+    let listed = h.engine.store().order("1").unwrap().clone();
+    let mut dropped = listed.clone();
+    dropped.id = "2".into();
+    h.engine
+        .store_mut()
+        .set_orders(vec![listed.clone(), dropped]);
+    h.engine.store_mut().set_orders(vec![listed]);
+    assert!(h.engine.store().lost_order("2").is_some());
+    h.requests.clear();
+    h
+}
+
+/// The regular variant: a kept copy's per-order "does not exist" in the listed rows'
+/// batch ends that copy, and the accepted listed row completes the symbol cancel.
+#[test]
+fn a_stale_dropped_row_in_a_listed_batch_ends_quietly() {
+    for (code, message) in [
+        ("40768", "Order does not exist"),
+        ("25204", "Order does not exist"),
+        ("24056", "not existed"),
+    ] {
+        let mut h = listed_beside_dropped();
+        h.command(Command::CancelSymbolOrders {
+            command: 82,
+            symbol: "BTCUSDT".into(),
+        });
+        let request = h.take("/batch-cancel-orders");
+        assert!(
+            request
+                .body
+                .as_deref()
+                .unwrap()
+                .contains(r#""orderIdList":[{"orderId":"1"},{"orderId":"2"}]"#),
+            "{code}"
+        );
+        let reply = serde_json::json!({"code":"00000","data":{"successList":[{"orderId":"1"}],"failureList":[{"orderId":"2","errorCode":code,"errorMsg":message}]}});
+        h.reply(request.id, 200, &reply.to_string());
+        assert!(
+            h.done.iter().any(|(id, r)| *id == 82 && r.is_ok()),
+            "{code}: {:?}",
+            h.done
+        );
+        assert!(h.engine.store().lost_order("2").is_none(), "{code}");
+        assert_eq!(
+            h.engine.store().order("1").map(|o| o.status),
+            Some(OrderStatus::Canceled),
+            "{code}"
+        );
+    }
+}
+
+/// Control: a listed row's "does not exist" still fails the symbol cancel, and the
+/// kept copy beside it is only ended by its own answer.
+#[test]
+fn a_listed_rows_does_not_exist_still_fails_the_symbol_cancel() {
+    let mut h = listed_beside_dropped();
+    h.command(Command::CancelSymbolOrders {
+        command: 83,
+        symbol: "BTCUSDT".into(),
+    });
+    let request = h.take("/batch-cancel-orders");
+    h.reply(
+        request.id,
+        200,
+        r#"{"code":"00000","data":{"successList":[{"orderId":"2"}],"failureList":[{"orderId":"1","errorCode":"40768","errorMsg":"Order does not exist"}]}}"#,
+    );
+    assert!(
+        h.done.iter().any(|(id, r)| *id == 83 && r.is_err()),
+        "{:?}",
+        h.done
+    );
+    assert!(h.engine.store().lost_order("2").is_none());
+    assert_eq!(
+        h.engine.store().order("1").map(|o| o.status),
+        Some(OrderStatus::Open)
+    );
+}
