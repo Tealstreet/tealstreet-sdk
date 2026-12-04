@@ -2060,6 +2060,9 @@ pub(crate) async fn run_with_identity(
                 // resume window expires (Dispose) or the browser is back.
                 Some(AlgoInput::Joined { socket, device, replaces, outbox, delivery }) => {
                     publish();
+                    for row in running.live_activities.lock().unwrap().active_execs() {
+                        outbox(algo_msg(&name, "algo:activity", row.to_string()));
+                    }
                     // What it stopped for while the browser was gone, to the socket that joined.
                     for frame in port.replay_for_join(socket, device, replaces, &outbox, delivery) {
                         crate::state::Log::info(&format!("algo notice replayed {name}: {frame}"));

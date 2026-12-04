@@ -33,6 +33,12 @@ impl Activities {
         let Ok(value) = serde_json::from_str::<Value>(data) else {
             return;
         };
+        if op == "algo:activity" && value["algoType"] == "exec" {
+            if let Some(id) = value["jobId"].as_str() {
+                self.rows.insert(id.into(), value);
+            }
+            return;
+        }
         if op == "twap:stateUpdate" {
             if let Some(rows) = value.as_object() {
                 let rows: Vec<_> = rows
@@ -197,6 +203,9 @@ impl Activities {
             }
         }
         for (id, row) in &mut self.rows {
+            if row["algoType"] == "exec" {
+                continue;
+            }
             row["averagePrice"] = Value::Null;
             let fills: Vec<_> = self
                 .fills
@@ -255,6 +264,14 @@ impl Activities {
         self.orders.retain(|id, _| self.rows.contains_key(id));
         self.fills.retain(|(id, _), _| self.rows.contains_key(id));
         self.rows.values().cloned().collect()
+    }
+
+    pub fn active_execs(&self) -> Vec<Value> {
+        self.rows
+            .values()
+            .filter(|row| row["algoType"] == "exec" && !terminal(row))
+            .cloned()
+            .collect()
     }
 
     pub fn read(&self, id: &str, symbol: &str, kind: &str) -> Value {
@@ -342,6 +359,32 @@ mod race_tests {
         assert_eq!(
             activities.read("c", "BTCUSDT", "chaser")["algo"]["filled"].as_f64(),
             Some(2.0)
+        );
+    }
+}
+
+#[cfg(test)]
+mod exec_tests {
+    use super::*;
+    #[test]
+    fn exec_steps_survive_snapshots_and_rejoin_without_order_fills() {
+        let mut activities = Activities::default();
+        let mut row = json!({"jobId":"exec", "algoType":"exec", "symbol":"EXEC", "status":"running", "target":2, "filled":0, "completedSteps":0, "totalSteps":2, "currentStepSymbol":"BTCUSDT", "currentStepSide":"buy", "updatedAt":crate::accounts::now_ms()});
+        activities.observe("algo:activity", &row.to_string());
+        assert_eq!(activities.active_execs().len(), 1);
+        activities.update(json!([]), json!([]), &[]);
+        assert_eq!(
+            activities.read("exec", "EXEC", "exec")["algo"]["completedSteps"],
+            0
+        );
+        row["completedSteps"] = json!(2);
+        row["filled"] = json!(2);
+        row["status"] = json!("completed");
+        activities.observe("algo:activity", &row.to_string());
+        assert!(activities.active_execs().is_empty());
+        assert_eq!(
+            activities.read("exec", "EXEC", "exec")["algo"]["status"],
+            "completed"
         );
     }
 }

@@ -82,6 +82,7 @@ impl ExecFactory {
         }
         let guard = nuke::NukeGuard(self.nuking.clone());
         let adapter = Adapter {
+            activity_prefix: activity_prefix(cx),
             cx: cx.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             action_fence: None,
@@ -132,6 +133,7 @@ impl ExecFactory {
         let payload: Value = serde_json::from_str(data).map_err(|_| "Invalid command payload.")?;
         let exec = Rc::new(RefCell::new(Exec::default()));
         let mut host = Adapter {
+            activity_prefix: activity_prefix(account_cx),
             cx: AlgoCx::new(command_port, account_cx.scope.clone()),
             action_fence: Some(action_fence),
             exec: Rc::downgrade(&exec),
@@ -171,6 +173,7 @@ impl AlgoFactory for ExecFactory {
         let payload: Value = serde_json::from_str(data).map_err(|_| "Invalid command payload.")?;
         let exec = Rc::new(RefCell::new(Exec::default()));
         let mut host = Adapter {
+            activity_prefix: activity_prefix(cx),
             cx: cx.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             action_fence: None,
@@ -190,6 +193,7 @@ impl AlgoFactory for ExecFactory {
 #[derive(Clone)]
 struct Adapter {
     cx: AlgoCx,
+    activity_prefix: String,
     #[cfg(not(target_arch = "wasm32"))]
     action_fence: Option<ActionFence>,
     exec: Weak<RefCell<Exec>>,
@@ -216,7 +220,29 @@ impl Adapter {
     }
 }
 
+fn activity_prefix(cx: &AlgoCx) -> String {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    format!(
+        "exec-{}-{}",
+        cx.now_ms(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
 impl Host for Adapter {
+    fn activity(&mut self, state: Value) {
+        let side = state["currentStepSide"]
+            .as_str()
+            .filter(|s| matches!(*s, "buy" | "sell"))
+            .unwrap_or("none");
+        // This read-only terminal observation must survive an expired action fence.
+        self.cx.port.emit("algo:activity", json!({"jobId":format!("{}-{}", self.activity_prefix, state["id"]),
+            "algoType":"exec", "symbol":"EXEC", "side":side, "status":state["status"],
+            "filled":state["completedSteps"], "target":state["totalSteps"], "averagePrice":null,
+            "endsAt":null, "updatedAt":self.cx.now_ms(), "completedSteps":state["completedSteps"],
+            "totalSteps":state["totalSteps"], "currentStepSymbol":state["currentStepSymbol"], "currentStepSide":side}).to_string());
+    }
+
     fn algo(&mut self, request: AlgoRequest) -> Result<AlgoReply, Value> {
         #[cfg(not(target_arch = "wasm32"))]
         self.check_action()?;
@@ -335,10 +361,12 @@ impl Host for Adapter {
             let reservation = reservation;
             let nuke_guard = nuke_guard;
             if adapter.cx.scope.is_disposed() {
+                exec.borrow_mut().abandon_activity(&mut adapter);
                 return;
             }
             #[cfg(not(target_arch = "wasm32"))]
             if adapter.check_action().is_err() {
+                exec.borrow_mut().abandon_activity(&mut adapter);
                 return;
             }
             let result = if let Some(mode) = nuke_mode {
@@ -374,10 +402,13 @@ impl Host for Adapter {
             // the action is checked again after the awaited native/wait result.
             #[cfg(not(target_arch = "wasm32"))]
             if adapter.check_action().is_err() {
+                exec.borrow_mut().abandon_activity(&mut adapter);
                 return;
             }
             if !adapter.cx.scope.is_disposed() {
                 exec.borrow_mut().complete(token, result, &mut adapter);
+            } else {
+                exec.borrow_mut().abandon_activity(&mut adapter);
             }
         });
         Ok(())

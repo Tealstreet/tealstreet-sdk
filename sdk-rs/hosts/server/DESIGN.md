@@ -1615,6 +1615,11 @@ account label under the user and venue, including COSIGNED accounts. Reads
 return `{status:"algo",algo:{jobId,algoType,symbol,side,status,target,filled,
 averagePrice,endsAt,updatedAt}}` or `unavailable`; they never restore or run a job.
 The account actor retains bounded recent job snapshots for the gateway after
-completion. Measured fills alone drive progress; submitted slices do not.
+completion. TWAP/chaser progress uses measured fills; submitted slices do not count.
+Every EXEC instead reports `completedSteps`, `totalSteps`, `currentStepSymbol`
+and `currentStepSide`, including parallel, zero-step and non-order commands.
+The registration symbol stays `EXEC` while the current command's market changes.
+Expired action fences end the activity through a read-only observation; they
+never resume a command or weaken the trading fence.
 Unknown fills/prices are null. `algo:activity` broadcasts the same snapshots to
 connected clients; `algo:orders` associates acknowledged TWAP slice identities.

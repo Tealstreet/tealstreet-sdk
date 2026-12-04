@@ -8,6 +8,9 @@ struct Port {
     events: Vec<(String, Value)>,
 }
 impl Host for Port {
+    fn activity(&mut self, state: Value) {
+        self.events.push(("activity".into(), state));
+    }
     fn snapshot(&self) -> Value {
         self.store.clone()
     }
@@ -281,5 +284,55 @@ fn empty_filter_selections_still_call_cancel_orders_like_ts() {
         e.handle(&request(&format!("cancel {head}")), &mut p);
         assert_eq!(p.calls[0].1, "cancelOrders");
         assert_eq!(p.calls[0].2, json!([[]]));
+    }
+}
+
+fn activities(p: &Port) -> Vec<&Value> {
+    p.events
+        .iter()
+        .filter(|(op, _)| op == "activity")
+        .map(|(_, state)| state)
+        .collect()
+}
+#[test]
+fn activity_counts_completed_steps_and_tracks_each_symbols_side() {
+    let mut e = Exec::default();
+    let mut p = port();
+    p.store = json!({"venue":"binance","markets":[{"symbol":"BTCUSDT","base":"BTC","quote":"USDT","precision":{"amount":0.001,"price":0.5}},{"symbol":"ETHUSDT","base":"ETH","quote":"USDT","precision":{"amount":0.01,"price":0.1}}],"tickers":[{"symbol":"BTCUSDT","last":50000},{"symbol":"ETHUSDT","last":3000}],"balance":{"free":1000},"positions":[],"orders":[]});
+    e.handle(&request("buy $100 ETHUSDT; sell $100 BTCUSDT"), &mut p);
+    let first = activities(&p).last().unwrap().to_owned().clone();
+    assert_eq!(first["completedSteps"], 0);
+    assert_eq!(first["totalSteps"], 2);
+    assert_eq!(first["currentStepSymbol"], "ETHUSDT");
+    assert_eq!(first["currentStepSide"], "buy");
+    e.complete(p.calls[0].0, Ok(json!(["one"])), &mut p);
+    let second = activities(&p).last().unwrap().to_owned().clone();
+    assert_eq!(second["completedSteps"], 1);
+    assert_eq!(second["currentStepSymbol"], "BTCUSDT");
+    assert_eq!(second["currentStepSide"], "sell");
+    e.complete(p.calls[1].0, Ok(json!(["two"])), &mut p);
+    let last = activities(&p).last().unwrap().to_owned().clone();
+    assert_eq!(last["completedSteps"], 2);
+    assert_eq!(last["status"], "completed");
+}
+#[test]
+fn activity_waits_for_parallel_steps_and_records_failure() {
+    let mut e = Exec::default();
+    let mut p = port();
+    e.handle(&request("@cancel; echo done"), &mut p);
+    assert_eq!(activities(&p).last().unwrap()["status"], "running");
+    assert_eq!(activities(&p).last().unwrap()["completedSteps"], 1);
+    e.complete(p.calls[0].0, Err(json!({"message":"refused"})), &mut p);
+    assert_eq!(activities(&p).last().unwrap()["completedSteps"], 2);
+    assert_eq!(activities(&p).last().unwrap()["status"], "failed");
+}
+#[test]
+fn activity_exists_for_empty_invalid_and_read_only_execs() {
+    for payload in [request(""), Value::Null, request("echo hello")] {
+        let mut e = Exec::default();
+        let mut p = port();
+        e.handle(&payload, &mut p);
+        assert_eq!(activities(&p).first().unwrap()["status"], "running");
+        assert_ne!(activities(&p).last().unwrap()["status"], "running");
     }
 }
