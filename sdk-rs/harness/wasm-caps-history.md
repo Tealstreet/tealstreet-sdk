@@ -3167,3 +3167,12 @@ at 18692625 (job 144614932893); the other 26 families pass. Rule 17 gives ceil((
 | --- | ---: | ---: | ---: |
 | phemex | 2375731 | 2370560 | 2386944 |
 | combined | 18692625 | 18675712 | 18703360 |
+
+## 2026-12-04 — #4024 raises caps at 6fe4f287
+
+TEAL-219 (#4024) At #4024 head `6fe4f287`, Rust SDK run 47261925388 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18709389 (job 144803745585) | 18703360 | 18719744 |
