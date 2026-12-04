@@ -2703,3 +2703,43 @@ fn an_unproven_cascade_leg_cancel_keeps_the_leg_live_for_stream_and_snapshots() 
     h.reply("/openOrders", &format!("[{live}]"));
     assert_eq!(status(&h), Some(OrderStatus::Open));
 }
+
+#[test]
+fn a_leg_the_caller_cancelled_unproven_is_shown_again_once_the_cascade_finds_it_live() {
+    const STEM: &str = "tslk0123456789abcdef01234567";
+    let mut h = H::new();
+    h.ws(json!({"e":"ORDER_TRADE_UPDATE","E":10,"o":{"i":100,"s":"BTCUSDT","S":"BUY","o":"LIMIT","ot":"LIMIT","X":"NEW","p":"100","q":"1","z":"0","f":"GTC","c":format!("{STEM}es")}}));
+    let leg = |time: u64, stop: &str| json!({"e":"ORDER_TRADE_UPDATE","E":time,"o":{"i":101,"s":"BTCUSDT","S":"SELL","o":"STOP_MARKET","ot":"STOP_MARKET","X":"NEW","p":"0","sp":stop,"q":"1","z":"0","R":true,"wt":"MARK_PRICE","c":format!("{STEM}s")}});
+    h.ws(leg(11, "90"));
+    h.event(Event::Command(safe_cex_engine::Command::CancelOrders {
+        command: 40,
+        ids: vec!["100".into(), "101".into()],
+    }));
+    h.reply(
+        "/order",
+        &json!({"orderId":100,"symbol":"BTCUSDT","status":"CANCELED","clientOrderId":format!("{STEM}es"),"price":"100","origQty":"1","executedQty":"0","type":"LIMIT","side":"BUY","reduceOnly":false,"positionSide":"BOTH"}).to_string(),
+    );
+    // The caller's own cancel of 101 answers without its row, then the cascade reads it live.
+    h.reply("/order", "{}");
+    let live = json!({"orderId":101,"symbol":"BTCUSDT","status":"NEW","clientOrderId":format!("{STEM}s"),"price":"0","stopPrice":"90","origQty":"1","executedQty":"0","type":"STOP_MARKET","side":"SELL","reduceOnly":true,"positionSide":"BOTH","workingType":"MARK_PRICE","time":11});
+    h.reply("/order", &live.to_string());
+    h.reply("/order", "{}");
+    let (_, result) = h.done.iter().find(|(id, _)| *id == 40).unwrap();
+    let message = result.as_ref().unwrap_err();
+    assert!(message.contains("may still be open"), "{message}");
+    let status = |h: &H| h.engine.store().order("101").map(|o| o.status);
+    assert_eq!(status(&h), Some(OrderStatus::Open));
+    // Later stream frames and snapshots reach it again.
+    let row = |h: &H| h.engine.store().order("101").map(|o| (o.status, o.price));
+    h.ws(leg(12, "95"));
+    assert_eq!(row(&h), Some((OrderStatus::Open, 95.0)));
+    // The startup snapshot predates the stream frames; the fresh one follows it.
+    let mut later = live.clone();
+    later["stopPrice"] = json!("85");
+    later["time"] = json!(13);
+    h.fire_after(10_000.0);
+    h.reply("/openOrders", &format!("[{later}]"));
+    h.fire_after(1_000.0);
+    h.reply("/openOrders", &format!("[{later}]"));
+    assert_eq!(row(&h), Some((OrderStatus::Open, 85.0)));
+}

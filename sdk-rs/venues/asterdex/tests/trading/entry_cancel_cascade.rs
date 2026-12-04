@@ -110,6 +110,19 @@ impl Harness {
             self.requests
         );
     }
+    /// The DELETE order for one native ID.
+    fn take_cancel(&mut self, id: &str) -> HttpRequest {
+        let index = self
+            .requests
+            .iter()
+            .position(|r| {
+                r.method == Method::Delete
+                    && r.url.contains("/order?")
+                    && query(r, "orderId").as_deref() == Some(id)
+            })
+            .unwrap_or_else(|| panic!("missing cancel of {id}: {:?}", self.requests));
+        self.requests.remove(index)
+    }
     fn failure(&self, id: u32) -> String {
         self.result(id).as_ref().unwrap_err().clone()
     }
@@ -445,7 +458,7 @@ fn a_hedge_mode_leg_closes_through_the_entrys_position_side() {
 
 #[test]
 fn a_leg_that_is_no_longer_open_is_left_alone() {
-    for status in ["CANCELED", "FILLED", "EXPIRED"] {
+    for status in ["FILLED", "EXPIRED"] {
         let mut h = Harness::linked('s', 0.0);
         h.cancel(&["100"]);
         let cancel = h.take(Method::Delete);
@@ -458,6 +471,161 @@ fn a_leg_that_is_no_longer_open_is_left_alone() {
         h.no_order_calls();
         assert!(h.result(2).is_ok(), "{status}: {:?}", h.result(2));
     }
+}
+
+#[test]
+fn a_leg_found_cancelled_on_its_first_read_may_be_mid_edit() {
+    // An edit cancels first and places its replacement under the same link after,
+    // so a cancelled leg is named unless this command's own cancel proved it ended.
+    for own in [None, Some("{}".to_owned()), Some(UNKNOWN_ORDER.to_owned())] {
+        let mut h = Harness::linked('s', 0.0);
+        h.cancel(if own.is_some() {
+            &["100", "101"]
+        } else {
+            &["100"]
+        });
+        let cancel = h.take_cancel("100");
+        h.reply(
+            cancel,
+            &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+        );
+        if let Some(body) = &own {
+            let own = h.take_cancel("101");
+            h.reply(own, body);
+        }
+        let read = h.expect_read();
+        h.reply(read, &leg_row("101", 's', "CANCELED"));
+        h.no_order_calls();
+        let message = h.failure(2);
+        assert!(
+            message.contains("stop-loss of cancelled entry 100 may still be open"),
+            "{own:?}: {message}"
+        );
+    }
+}
+
+#[test]
+fn an_edit_in_flight_on_this_engine_never_leaves_its_replacement_silently() {
+    // The user drags stop 101 (command 1), then cancels entry 100 (command 2). The
+    // edit's cancel lands first, and its replacement is still in flight when the
+    // cascade reads the leg: only the cancelled original is there to see.
+    let mut h = Harness::new();
+    h.load(r#"{"symbols":[{"symbol":"BTCUSDT","status":"TRADING","baseAsset":"BTC","quoteAsset":"USDT","pricePrecision":1,"quantityPrecision":3,"filters":[{"filterType":"PRICE_FILTER","tickSize":"0.1"},{"filterType":"LOT_SIZE","stepSize":"0.001","minQty":"0.001","maxQty":"2"}]}]}"#);
+    let i = h
+        .requests
+        .iter()
+        .position(|r| r.url.contains("/openOrders"))
+        .unwrap();
+    let read = h.requests.remove(i);
+    h.reply(read, &format!(r#"[{{"orderId":100,"symbol":"BTCUSDT","type":"LIMIT","side":"BUY","price":"9000","origQty":"1","executedQty":"0","reduceOnly":false,"closePosition":false,"status":"NEW","timeInForce":"GTC","clientOrderId":"{}"}},{{"orderId":101,"symbol":"BTCUSDT","type":"STOP_MARKET","side":"SELL","price":"0","stopPrice":"9300","origQty":"1","executedQty":"0","reduceOnly":true,"closePosition":false,"workingType":"CONTRACT_PRICE","priceProtect":false,"status":"NEW","timeInForce":"GTC","clientOrderId":"{}"}}]"#, entry_id('s'), leg_client('s')));
+    h.engine.store_mut().set_tickers(vec![Ticker {
+        symbol: "BTCUSDT".into(),
+        last: 10000.0,
+        mark: 10000.0,
+        ..Ticker::default()
+    }]);
+    h.command(Command::AmendOrder {
+        command: 1,
+        id: "101".into(),
+        price: Some(9200.04),
+        amount: None,
+    });
+    h.cancel(&["100"]);
+    let edit = h.take_cancel("101");
+    h.reply(edit, &leg_row("101", 's', "CANCELED"));
+    let replacement = h.take(Method::Post);
+    assert_eq!(
+        query(&replacement, "newClientOrderId"),
+        Some(leg_client('s'))
+    );
+    let cancel = h.take_cancel("100");
+    h.reply(
+        cancel,
+        &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    let leg = h.expect_read();
+    assert_eq!(query(&leg, "origClientOrderId"), Some(leg_client('s')));
+    h.reply(leg, &leg_row("101", 's', "CANCELED"));
+    h.reply(replacement, r#"{"orderId":103}"#);
+    h.no_order_calls();
+    assert!(h.result(1).is_ok(), "{:?}", h.result(1));
+    let message = h.failure(2);
+    assert!(
+        message.contains("stop-loss of cancelled entry 100 may still be open"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_leg_the_caller_cancelled_unproven_and_the_cascade_finds_live_is_restored() {
+    use safe_cex_engine::write_plan::ElementResult;
+    let mut h = Harness::linked('s', 0.0);
+    h.cancel(&["100", "101"]);
+    let cancel = h.take_cancel("100");
+    h.reply(
+        cancel,
+        &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    // The caller's own cancel answers without a row: an ordinary cancel, as on master.
+    let own = h.take_cancel("101");
+    h.reply(own, "{}");
+    assert_eq!(
+        h.engine.store().order("101").map(|o| o.status),
+        Some(OrderStatus::Canceled)
+    );
+    let read = h.expect_read();
+    h.reply(read, &leg_row("101", 's', "NEW"));
+    // Aster reports the leg live: the store shows it again.
+    assert_eq!(
+        h.engine.store().order("101").map(|o| o.status),
+        Some(OrderStatus::Open)
+    );
+    let leg = h.take_cancel("101");
+    h.reply(leg, "{}");
+    h.no_order_calls();
+    let (_, error) = h.failures.last().expect("the command fails visibly");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Unknown));
+    assert!(
+        error
+            .message
+            .contains("stop-loss 101 of cancelled entry 100 may still be open"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        h.engine.store().order("101").map(|o| o.status),
+        Some(OrderStatus::Open)
+    );
+    // The caller's own cancel of 101 is no longer reported applied.
+    let rows = error.elements.as_ref().expect("each cancel's result");
+    assert!(
+        matches!(rows[0].result, ElementResult::Applied { .. }),
+        "{:?}",
+        rows[0].result
+    );
+    assert!(
+        matches!(rows[1].result, ElementResult::Unknown { .. }),
+        "{:?}",
+        rows[1].result
+    );
+
+    // The cascade's own cancel then proves it ended: the command succeeds.
+    let mut h = Harness::linked('s', 0.0);
+    h.cancel(&["100", "101"]);
+    let cancel = h.take_cancel("100");
+    h.reply(
+        cancel,
+        &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    let own = h.take_cancel("101");
+    h.reply(own, "{}");
+    h.cancels_leg('s', "101");
+    h.no_order_calls();
+    assert!(h.result(2).is_ok(), "{:?}", h.result(2));
+    assert_eq!(
+        h.engine.store().order("101").map(|o| o.status),
+        Some(OrderStatus::Canceled)
+    );
 }
 
 #[test]

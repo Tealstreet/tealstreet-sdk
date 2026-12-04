@@ -147,10 +147,21 @@ impl Linked {
     }
 }
 
+/// One of the caller's own accepted cancels in this command.
+struct Own {
+    id: String,
+    /// Its reply was the order's own row in a terminal state.
+    ended: bool,
+    /// Its `elements` row.
+    write: Option<usize>,
+}
+
 #[derive(Default)]
 pub(super) struct Cascade {
     entries: Vec<Linked>,
     notes: Vec<String>,
+    /// The caller's accepted cancels, at most one per caller step.
+    own: Vec<Own>,
 }
 
 /// An unfilled limit or market entry's link, from its row or, before the store
@@ -288,6 +299,26 @@ pub(super) enum ReadReply<'a> {
 }
 
 impl Cascade {
+    /// The caller's own accepted cancel: a leg it proved ended is not named when
+    /// the cascade finds it cancelled.
+    pub(super) fn own_cancel(&mut self, id: &str, ended: bool, write: Option<usize>) {
+        self.own.push(Own {
+            id: id.to_owned(),
+            ended,
+            write,
+        });
+    }
+    /// A leg the caller's own cancel reported applied, read live after it: that
+    /// cancel's `elements` row.
+    pub(super) fn own_write(&self, id: &str) -> Option<usize> {
+        self.own
+            .iter()
+            .find(|own| own.id == id)
+            .and_then(|own| own.write)
+    }
+    fn ended_here(&self, id: &str) -> bool {
+        self.own.iter().any(|own| own.ended && own.id == id)
+    }
     pub(super) fn sent(&mut self, link: Link) {
         if let Link::Entry(index) = link {
             self.entries[index].sent = true;
@@ -450,12 +481,16 @@ impl Cascade {
                         }
                         match row.status.as_str() {
                             "NEW" | "PARTIALLY_FILLED" => Ok(Some(row.order_id)),
-                            // Gone under this cancel: another client's edit cancels
-                            // first and may not have placed its replacement yet.
-                            "CANCELED" if entry.reread.contains(&kind) => Err(
-                                "it was cancelled elsewhere first, and an edit may still be replacing it"
-                                    .to_owned(),
-                            ),
+                            // An edit, from this client or another, cancels first and
+                            // may not have placed its replacement yet: only this
+                            // command's own proven cancel rules that out.
+                            "CANCELED"
+                                if entry.reread.contains(&kind)
+                                    || !self.ended_here(&row.order_id) =>
+                            {
+                                Err("it was cancelled elsewhere first, and an edit may still be replacing it"
+                                    .to_owned())
+                            }
                             "FILLED" | "CANCELED" | "EXPIRED" | "REJECTED" => Ok(None),
                             status => Err(format!("its status is {status}")),
                         }

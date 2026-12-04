@@ -152,7 +152,16 @@ the caller's own cancels (a cascade call that fails ends only cascade work):
    leg's order type, the exact opposite side (`BUY` or `SELL`), and
    either `reduceOnly` or the entry's hedge position side. A leg the caller
    also cancels is read after that cancel. A leg Aster reports `FILLED`,
-   `CANCELED`, `EXPIRED` or `REJECTED` is no longer open.
+   `EXPIRED` or `REJECTED` is no longer open. One it reports `CANCELED` is
+   no longer open only if this command's own cancel of that order ID answered
+   with its row in a terminal state; otherwise an edit, from this client or
+   another, may have cancelled it and still be placing its replacement under
+   the same link, so the leg is named (below).
+
+A leg read live that this client had marked cancelled (an earlier cancel
+answered without its row, such as `{}`) is shown open again, so later stream
+frames and snapshots reach it. If that earlier cancel was the caller's own in
+this command, its `elements` row becomes Unknown instead of Applied.
 
 The link comes from the entry's store row, or, until the store sees the order,
 from its placement acknowledgement, so an entry known only from its
@@ -167,10 +176,14 @@ ends the command naming the entry or leg that "may still be open":
   accepted one whose reply isn't that leg's own row in a terminal state. That
   one is Unknown, and the leg's row stays live for later stream frames and
   snapshots. An already-gone `-2011` reads the leg's link once more, since
-  another client's edit may have replaced it under the same ID: a live
-  replacement is cancelled too, and a second `-2011` names it. So does a
-  re-read that finds the leg `CANCELED`, since an edit cancels first and its
-  replacement may still be on its way;
+  an edit may have replaced it under the same ID: a live replacement is
+  cancelled too, and a second `-2011` names it;
+- a leg read `CANCELED` that this command's own cancel didn't prove ended,
+  on the first read or the re-read, since an edit cancels first and its
+  replacement may still be on its way. A leg the user cancelled earlier by
+  hand is named too; the row's `updateTime` doesn't separate the two, since
+  an edit's cancel can land before this command starts while its replacement
+  is still in flight;
 - an entry not proven cancelled unfilled, or a failed read-back;
 - a named leg Aster has no record of (`-2013`): the entry names it, so it was
   placed or its placement may still be in flight, and an absence never proves
@@ -202,10 +215,9 @@ the opposite side with the exact linked leg ID would have that order cancelled;
 this SDK never gives orders caller IDs on Aster. A leg replaced outside this
 SDK (the Aster UI, or a client from before this change) takes a fresh client ID,
 so a later entry cancel finds the original leg ended and leaves the replacement,
-in the same class as these residuals. So does an edit from another client whose
-cancel lands before the cascade's first read of the leg and whose replacement
-lands after it: that read finds the original ended, and nothing yet shows the
-edit. An edit that lands after that read is caught by the `-2011` re-read above.
+in the same class as these residuals. An edit of a linked leg, from any
+client, is named whenever the cascade's read finds the cancelled original and
+caught by the `-2011` re-read when it lands after that read.
 
 **Live check** (team V3 key, 2026-12-02, XRPUSDT, this branch's WASM):
 - a full bracket (twice) and an SL-only bracket each lost every leg when only
