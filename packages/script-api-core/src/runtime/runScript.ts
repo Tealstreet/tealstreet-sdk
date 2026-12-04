@@ -34,6 +34,7 @@ import type { Capabilities, TargetName } from '../api/capabilities.types';
 import type { CoreApi, CoreMeta, InvokedFrom, PrintKind } from '../api/CoreApi.types';
 import type { ScriptArgs } from '../api/args.types';
 import type { CoreAdapter } from '../adapter/AdapterContext';
+import { ownerChangedDuringRun, ScriptOwnerRefusedError } from '../adapter/ScriptOwnerChangedError';
 import { InProcessProxy } from '../proxy/InProcessProxy';
 import type { ApiProxy } from '../proxy/ApiProxy';
 import { parseScriptArgs } from './argParser';
@@ -182,6 +183,30 @@ export const runScript = async (record: ScriptRecord, rawArgs: string, ctx: RunC
 
     // 2. Parse args per SPEC §7.1.
     const args = parseScriptArgs(rawArgs);
+    const checkAccountOwner = ctx.adapter.captureAccountOwners();
+    const selectedAccounts = new Set<string>();
+    const assertAccountOwner = (account: string, method: string): void => {
+      try {
+        checkAccountOwner(account);
+      } catch (error) {
+        // After a dispatched write, "start a new operation" would invite a rerun
+        // that places it again; say what was kept and what was refused instead.
+        if (selectedAccounts.size > 0 && error instanceof ScriptOwnerRefusedError) {
+          throw ownerChangedDuringRun(account, method);
+        }
+        throw error;
+      }
+      selectedAccounts.add(account);
+    };
+    const assertSelectedOwners = (): void => {
+      for (const account of selectedAccounts) {
+        try {
+          checkAccountOwner(account);
+        } catch {
+          throw ownerChangedDuringRun(account);
+        }
+      }
+    };
 
     // 3. Build the api object the IIFE receives.
     const sink = createScriptIoSink();
@@ -199,13 +224,19 @@ export const runScript = async (record: ScriptRecord, rawArgs: string, ctx: RunC
     }
 
     const api = buildApi({
+      assertAccountOwner,
       proxy,
       capabilities: record.capabilities,
       activeAccount,
       accountToExchange,
       sink,
       meta: buildMeta(record, ctx),
-      printingHost: ctx.adapter,
+      printingHost: {
+        print: (text, kind) => {
+          assertSelectedOwners();
+          return ctx.adapter.print(text, kind);
+        },
+      },
       runCommandDepth: ctx.runCommandDepth,
     });
 
@@ -222,6 +253,8 @@ export const runScript = async (record: ScriptRecord, rawArgs: string, ctx: RunC
     } else {
       throw new Error(`script '${record.name}': neither code nor fn is set`);
     }
+    // A body error already fails the run and says more than this would.
+    assertSelectedOwners();
 
     return {
       ok: true,
