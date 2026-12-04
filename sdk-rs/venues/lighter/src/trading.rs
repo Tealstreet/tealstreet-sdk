@@ -74,6 +74,8 @@ struct Job {
     builder: Option<Option<sign::Builder>>,
     retried_nonce: bool,
     amend: Option<Order>,
+    /// What a proven plain limit modify leaves on the stored row (TEAL-219).
+    modify_target: Option<placement::ModifyTarget>,
     protection: Option<protection::Edit>,
     amend_filled: bool,
     /// A write took effect, so a later failure cannot mean nothing happened.
@@ -417,6 +419,7 @@ impl Lighter {
 
     pub(crate) fn trade_command(&mut self, cx: &mut Cx<'_, Pending>, cmd: Command) {
         let mut amend = None;
+        let mut modify_target = None;
         let mut protection = None;
         let (command, steps) = match cmd {
             Command::PlaceOrders { command, orders } => {
@@ -758,6 +761,19 @@ impl Lighter {
                         );
                         return;
                     };
+                    modify_target = self.metadata.get(&old.symbol).map(|meta| {
+                        let unit = |native: f64, decimals: u32| {
+                            let step = 10_f64.powi(-(decimals as i32));
+                            (num::adjust(native * step, step), step)
+                        };
+                        let (left, step) = unit(modify.base_amount as f64, meta.size_decimals);
+                        placement::ModifyTarget {
+                            observed: (old.price, old.amount),
+                            price: unit(f64::from(modify.price), meta.price_decimals),
+                            size: (old.filled, left, step),
+                            planned: self.unordered_writes(),
+                        }
+                    });
                     steps = VecDeque::from([Step::Modify(modify)]);
                 }
                 amend = Some(old);
@@ -860,6 +876,7 @@ impl Lighter {
             builder: None,
             retried_nonce: false,
             amend,
+            modify_target,
             protection,
             amend_filled: false,
             effective: false,
@@ -1949,8 +1966,9 @@ impl Lighter {
                         self.trade_finish(cx, uncertain("Invalid Lighter write evidence"));
                         return;
                     };
+                    let target = self.trading.active.as_mut().unwrap().modify_target.take();
                     self.trade_await_proof(cx, |deadline, token| {
-                        placement::Proof::modify(receipt, id, hash, deadline, token)
+                        placement::Proof::modify(receipt, id, hash, target, deadline, token)
                     });
                     return;
                 }
@@ -2004,7 +2022,14 @@ impl Lighter {
                 return;
             }
         }
-        self.refresh_orders(cx);
+        let job = self.trading.active.as_ref().unwrap();
+        if !job
+            .proof
+            .as_ref()
+            .is_some_and(placement::Proof::defers_census)
+        {
+            self.refresh_orders(cx);
+        }
         self.proof_poll(cx);
     }
 
