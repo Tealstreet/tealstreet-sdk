@@ -585,3 +585,31 @@ fn an_unreadable_frame_resnapshots_a_selected_unpaced_client_instead_of_forwardi
 }
 
 mod financial_tickers;
+
+#[test]
+fn every_balance_change_publishes_immediately_under_the_slowest_public_cadence() {
+    let (mut publisher, mut source) = seeded();
+    publisher.set_interval(MAX_INTERVAL_MS).unwrap();
+    for total in [1000., 1001., 1002.] {
+        source.set_balance(safe_cex_engine::model::Balance {
+            total,
+            ..Default::default()
+        });
+        source.update_ticker_at(0, |ticker| ticker.mark += 1.);
+        let out = publisher.receive(encode(&mut source), false).unwrap();
+        // The private balance leads the output and never waits for the public deadline;
+        // only the first frame also releases the seeded readiness barrier after it.
+        assert_eq!(kinds(&out[0])[0], section::BALANCE);
+        if total > 1000. {
+            assert_eq!(out.len(), 1);
+        }
+        let payload = wire::sections(&out[0])
+            .find(|(kind, _)| *kind == section::BALANCE)
+            .unwrap()
+            .1;
+        assert_eq!(
+            f64::from_le_bytes(payload[16..24].try_into().unwrap()),
+            total
+        );
+    }
+}

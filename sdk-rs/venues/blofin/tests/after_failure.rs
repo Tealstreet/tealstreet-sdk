@@ -175,9 +175,33 @@ fn protective_children_continue_after_a_row_refusal_but_stop_on_envelope_failure
     }
 }
 
-/// An entry with an attached take profit: a plain limit would be amended in place.
-fn seed_normal(h: &mut Harness) {
-    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"4","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1"}]}"#);
+/// A plain limit's price move and resize are native amend-order edits, so the
+/// normal cancel-replacement is reached through a partly filled entry's attached
+/// stop, whose native cancel target is the entry itself.
+fn entry_with_stop() -> Harness {
+    let mut h = Harness::new();
+    h.open_private();
+    h.modes();
+    h.reply("account/positions", r#"{"code":"0","data":[]}"#);
+    h.reply(
+        "balances",
+        r#"{"code":"0","data":[{"balance":"1000","available":"1000","frozen":"0"}]}"#,
+    );
+    h.reply("orders-pending", r#"{"code":"0","data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"4","filledSize":"1","price":"60000","slTriggerPrice":"55000","state":"partially_filled"}]}"#);
+    for path in [
+        "orders-pending",
+        "orders-tpsl-pending",
+        "orders-algo-pending",
+    ] {
+        h.reply(path, r#"{"code":"0","data":[]}"#);
+    }
+    h.requests.clear();
+    h.e.store_mut().update_ticker("BTCUSDT", |ticker| {
+        ticker.mark = 60000.0;
+        ticker.last = 60000.0;
+        ticker.index = 60000.0;
+    });
+    h
 }
 
 fn amend(h: &mut Harness, id: &str, price: Option<f64>, amount: Option<f64>) {
@@ -198,9 +222,8 @@ fn normal_cancel_replacement_continues_after_an_ignored_row_refusal() {
     // TS:1355-1361/2445-2464: successful envelope ignores row failures before placeOrder.
     // KNOWN-ISSUE: see ~/agent-reports/known-issues-for-sam.txt row: blofin | trading.rs:1449 cancel-replace ordinary/protective
     for envelope in ["0", "1"] {
-        let mut h = setup(5);
-        seed_normal(&mut h);
-        amend(&mut h, "12", None, Some(3.0));
+        let mut h = entry_with_stop();
+        amend(&mut h, "12__stop_loss", Some(54000.0), None);
         h.reply(
             "cancel-batch-orders",
             &json!({"code":envelope,"data":[{"orderId":"12","code":"102014","msg":"refused"}]})
@@ -208,7 +231,7 @@ fn normal_cancel_replacement_continues_after_an_ignored_row_refusal() {
         );
         if envelope == "0" {
             pause(&mut h, 350);
-            h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"0"}}"#);
+            h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"partially_canceled","filledSize":"1"}}"#);
             assert_eq!(writes(&h), ["cancel-batch-orders", "batch-orders"]);
         } else {
             assert_eq!(writes(&h), ["cancel-batch-orders"]);
@@ -558,9 +581,8 @@ fn protective_cancel_chunks_stop_after_an_unknown_row() {
 #[test]
 fn normal_cancel_replacement_stops_after_an_unknown_cancel() {
     // PARITY-EXCEPTION: stop-after-UNKNOWN (Sean/daxx, 2026-11-08); TS continues at packages/safe-cex/src/__tests__/reference/blofin/blofin.exchange.ts:1355-1361,2445-2464.
-    let mut h = setup(5);
-    seed_normal(&mut h);
-    amend(&mut h, "12", None, Some(3.0));
+    let mut h = entry_with_stop();
+    amend(&mut h, "12__stop_loss", Some(54000.0), None);
     h.reply(
         "cancel-batch-orders",
         r#"{"code":"0","data":[{"orderId":"12","code":"103013"}]}"#,
