@@ -1655,6 +1655,13 @@ impl AsterDex {
                         .map_or_else(|| failure(*code, message.clone()).outcome, |e| e.outcome)
                         == Some(Outcome::Unknown)
                 }));
+        // The cancelled order's client ID ties the caller's cancel to a leg's link.
+        let cancel_client = cancel_id.as_ref().and_then(|id| {
+            (cx.store.order(id))
+                .or_else(|| self.account.terminal.get(id).map(|(_, order)| order))
+                .and_then(|order| order.client_order_id.clone())
+                .or_else(|| self.trading.placed.get(id).cloned())
+        });
         if let Some(job) = self.trading.jobs.get_mut(&command) {
             if let (None, Some(id), true, Some(cascade)) = (
                 cancel_link,
@@ -1664,6 +1671,7 @@ impl AsterDex {
             ) {
                 cascade.own_cancel(
                     id,
+                    cancel_client.as_deref(),
                     reply_body.is_some_and(|body| cascade::leg_ended(id, body)),
                     request.write,
                 );
@@ -1866,34 +1874,29 @@ impl AsterDex {
             },
             Err(error) => cascade::ReadReply::Failed(error.message.clone()),
         };
-        let follow = job
+        let (follow, reopened) = job
             .cascade
             .as_mut()
             .map(|cascade| cascade.after_read(link, reply))
             .unwrap_or_default();
-        // A leg read live is open whatever an earlier cancel's reply let this client
-        // assume: the caller's own cancel of it is no longer reported applied.
-        let live = follow.iter().find_map(|step| match &step.call {
-            Call::Cancel {
-                id,
-                link: Some(cascade::Link::Leg(..)),
-                ..
-            } => Some(id.clone()),
-            _ => None,
-        });
-        if let (Some(id), Some(cascade)) = (&live, &job.cascade)
-            && let Some(write) = cascade.own_write(id)
-            && let Some(journal) = &mut job.journal
-        {
-            let _ = journal.record(
-                write,
-                failed_element(
-                    VenueError::new("Aster didn’t confirm this cancel").outcome(Outcome::Unknown),
-                ),
-            );
+        // A leg read live, or not proven ended after the caller's unproven cancel, may
+        // be open whatever that cancel let this client assume: it is no longer applied.
+        for id in &reopened {
+            if let Some(cascade) = &job.cascade
+                && let Some(write) = cascade.own_write(id)
+                && let Some(journal) = &mut job.journal
+            {
+                let _ = journal.record(
+                    write,
+                    failed_element(
+                        VenueError::new("Aster didn’t confirm this cancel")
+                            .outcome(Outcome::Unknown),
+                    ),
+                );
+            }
         }
         job.queue_cascade(follow);
-        if let Some(id) = &live {
+        for id in &reopened {
             self.revive_order(cx, id);
         }
         let Some(job) = self.trading.jobs.get_mut(&command) else {

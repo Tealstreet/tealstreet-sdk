@@ -629,6 +629,74 @@ fn a_leg_the_caller_cancelled_unproven_and_the_cascade_finds_live_is_restored() 
 }
 
 #[test]
+fn a_leg_the_caller_cancelled_unproven_and_the_cascade_cannot_read_stays_unknown() {
+    use safe_cex_engine::write_plan::ElementResult;
+    for reply in ["Bad Gateway", ORDER_GONE] {
+        let mut h = Harness::linked('s', 0.0);
+        h.cancel(&["100", "101"]);
+        let cancel = h.take_cancel("100");
+        h.reply(
+            cancel,
+            &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+        );
+        let own = h.take_cancel("101");
+        h.reply(own, "{}");
+        let read = h.expect_read();
+        if reply == ORDER_GONE {
+            h.reply_status(read, 400, reply);
+        } else {
+            h.reply_status(read, 502, reply);
+        }
+        h.no_order_calls();
+        let (_, error) = h.failures.last().expect("the command fails visibly");
+        assert!(
+            error.message.contains("may still be open"),
+            "{}",
+            error.message
+        );
+        // The leg wasn't proven ended: it shows open, and the caller's cancel is Unknown.
+        assert_eq!(
+            h.engine.store().order("101").map(|o| o.status),
+            Some(OrderStatus::Open)
+        );
+        let rows = error.elements.as_ref().expect("each cancel's result");
+        assert!(
+            matches!(rows[1].result, ElementResult::Unknown { .. }),
+            "{:?}",
+            rows[1].result
+        );
+    }
+
+    // A read proving that order ended leaves it settled and the cancel applied.
+    let mut h = Harness::linked('s', 0.0);
+    h.cancel(&["100", "101"]);
+    let cancel = h.take_cancel("100");
+    h.reply(
+        cancel,
+        &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    let own = h.take_cancel("101");
+    h.reply(own, "{}");
+    let read = h.expect_read();
+    h.reply(read, &leg_row("101", 's', "CANCELED"));
+    h.no_order_calls();
+    let (_, error) = h
+        .failures
+        .last()
+        .expect("an edit may still be replacing it");
+    assert_eq!(
+        h.engine.store().order("101").map(|o| o.status),
+        Some(OrderStatus::Canceled)
+    );
+    let rows = error.elements.as_ref().expect("each cancel's result");
+    assert!(
+        matches!(rows[1].result, ElementResult::Applied { .. }),
+        "{:?}",
+        rows[1].result
+    );
+}
+
+#[test]
 fn a_leg_this_command_already_cancels_is_not_cancelled_twice() {
     let mut h = Harness::linked('b', 0.0);
     h.cancel(&["100", "101"]);

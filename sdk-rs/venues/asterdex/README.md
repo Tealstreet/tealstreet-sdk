@@ -161,7 +161,10 @@ the caller's own cancels (a cascade call that fails ends only cascade work):
 A leg read live that this client had marked cancelled (an earlier cancel
 answered without its row, such as `{}`) is shown open again, so later stream
 frames and snapshots reach it. If that earlier cancel was the caller's own in
-this command, its `elements` row becomes Unknown instead of Applied.
+this command, its `elements` row becomes Unknown instead of Applied. The same
+holds when the leg read doesn't prove that order ended (a failed read, `-2013`,
+or any other unconfirmed answer), matched by the leg's client ID; a read that
+proves it ended leaves it settled.
 
 The link comes from the entry's store row, or, until the store sees the order,
 from its placement acknowledgement, so an entry known only from its

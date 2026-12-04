@@ -150,6 +150,8 @@ impl Linked {
 /// One of the caller's own accepted cancels in this command.
 struct Own {
     id: String,
+    /// Its client ID, when this client knows it: a leg's link.
+    client: Option<String>,
     /// Its reply was the order's own row in a terminal state.
     ended: bool,
     /// Its `elements` row.
@@ -301,9 +303,16 @@ pub(super) enum ReadReply<'a> {
 impl Cascade {
     /// The caller's own accepted cancel: a leg it proved ended is not named when
     /// the cascade finds it cancelled.
-    pub(super) fn own_cancel(&mut self, id: &str, ended: bool, write: Option<usize>) {
+    pub(super) fn own_cancel(
+        &mut self,
+        id: &str,
+        client: Option<&str>,
+        ended: bool,
+        write: Option<usize>,
+    ) {
         self.own.push(Own {
             id: id.to_owned(),
+            client: client.map(str::to_owned),
             ended,
             write,
         });
@@ -434,9 +443,17 @@ impl Cascade {
         vec![read_step(entry, Link::Leg(index, kind))]
     }
 
-    /// A cascade read's reply: the entry's own row, or one leg's.
-    pub(super) fn after_read(&mut self, link: Link, reply: ReadReply<'_>) -> Vec<Planned> {
+    /// A cascade read's reply: the entry's own row, or one leg's. Also returns the
+    /// orders this client marked cancelled that the read leaves possibly open: a
+    /// leg read live, or the caller's unproven cancel of a leg the read didn't
+    /// prove ended.
+    pub(super) fn after_read(
+        &mut self,
+        link: Link,
+        reply: ReadReply<'_>,
+    ) -> (Vec<Planned>, Vec<String>) {
         let mut steps = Vec::new();
+        let mut reopened = Vec::new();
         match link {
             Link::Entry(index) => {
                 let decided = match reply {
@@ -461,6 +478,8 @@ impl Cascade {
                 } else {
                     "TAKE_PROFIT_MARKET"
                 };
+                // The order ID the read proved no longer open, if any.
+                let mut ended = None;
                 let live = match reply {
                     // The entry names this leg, so it was placed or may still be in
                     // flight: an absence never proves it gone.
@@ -478,6 +497,12 @@ impl Cascade {
                             || !(row.reduce_only || row.position_side == entry.hedge_side())
                         {
                             return Err("its row doesn’t match the entry".to_owned());
+                        }
+                        if matches!(
+                            row.status.as_str(),
+                            "FILLED" | "CANCELED" | "EXPIRED" | "REJECTED"
+                        ) {
+                            ended = Some(row.order_id.clone());
                         }
                         match row.status.as_str() {
                             "NEW" | "PARTIALLY_FILLED" => Ok(Some(row.order_id)),
@@ -502,8 +527,20 @@ impl Cascade {
                 {
                     owed.1 = Some(id.clone());
                 }
+                if live.is_err() {
+                    reopened.extend(
+                        (self.own.iter())
+                            .filter(|own| {
+                                !own.ended
+                                    && own.client.as_deref() == Some(expected.as_str())
+                                    && ended.as_deref() != Some(own.id.as_str())
+                            })
+                            .map(|own| own.id.clone()),
+                    );
+                }
                 match live {
                     Ok(Some(id)) => {
+                        reopened.push(id.clone());
                         steps.push(Planned {
                             method: Method::Delete,
                             endpoint: "order",
@@ -528,7 +565,7 @@ impl Cascade {
                 }
             }
         }
-        steps
+        (steps, reopened)
     }
 
     /// The terminal detail: every unresolved leg, every cascade call left unsent

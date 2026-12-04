@@ -2743,3 +2743,71 @@ fn a_leg_the_caller_cancelled_unproven_is_shown_again_once_the_cascade_finds_it_
     h.reply("/openOrders", &format!("[{later}]"));
     assert_eq!(row(&h), Some((OrderStatus::Open, 85.0)));
 }
+
+/// The caller's own cancel of leg 101 answers without its row, and the cascade's
+/// read of the leg proves nothing: the leg stays reachable and that cancel Unknown.
+fn an_unproven_own_leg_cancel_survives_an_unreadable_leg(status: u16, body: &str) {
+    use safe_cex_engine::write_plan::ElementResult;
+    const STEM: &str = "tslk0123456789abcdef01234567";
+    let mut h = H::new();
+    h.ws(json!({"e":"ORDER_TRADE_UPDATE","E":10,"o":{"i":100,"s":"BTCUSDT","S":"BUY","o":"LIMIT","ot":"LIMIT","X":"NEW","p":"100","q":"1","z":"0","f":"GTC","c":format!("{STEM}es")}}));
+    let leg = |time: u64, stop: &str| json!({"e":"ORDER_TRADE_UPDATE","E":time,"o":{"i":101,"s":"BTCUSDT","S":"SELL","o":"STOP_MARKET","ot":"STOP_MARKET","X":"NEW","p":"0","sp":stop,"q":"1","z":"0","R":true,"wt":"MARK_PRICE","c":format!("{STEM}s")}});
+    h.ws(leg(11, "90"));
+    h.event(Event::Command(safe_cex_engine::Command::CancelOrders {
+        command: 40,
+        ids: vec!["100".into(), "101".into()],
+    }));
+    h.reply(
+        "/order",
+        &json!({"orderId":100,"symbol":"BTCUSDT","status":"CANCELED","clientOrderId":format!("{STEM}es"),"price":"100","origQty":"1","executedQty":"0","type":"LIMIT","side":"BUY","reduceOnly":false,"positionSide":"BOTH"}).to_string(),
+    );
+    // The caller's own cancel of 101 answers without its row; the leg read proves nothing.
+    h.reply("/order", "{}");
+    let read = h.take("/order");
+    h.respond_status(read, status, body);
+    assert!(h.requests.iter().all(|r| !r.url.contains("/order?")));
+    let error = h
+        .failures
+        .last()
+        .expect("the command fails visibly")
+        .clone();
+    assert!(
+        error.message.contains("may still be open"),
+        "{}",
+        error.message
+    );
+    let row = |h: &H| h.engine.store().order("101").map(|o| (o.status, o.price));
+    assert_eq!(row(&h).map(|(status, _)| status), Some(OrderStatus::Open));
+    // Later stream frames and snapshots reach it.
+    h.ws(leg(12, "95"));
+    assert_eq!(row(&h), Some((OrderStatus::Open, 95.0)));
+    let later = json!({"orderId":101,"symbol":"BTCUSDT","status":"NEW","clientOrderId":format!("{STEM}s"),"price":"0","stopPrice":"85","origQty":"1","executedQty":"0","type":"STOP_MARKET","side":"SELL","reduceOnly":true,"positionSide":"BOTH","workingType":"MARK_PRICE","time":13});
+    h.fire_after(10_000.0);
+    h.reply("/openOrders", &format!("[{later}]"));
+    assert_eq!(row(&h), Some((OrderStatus::Open, 85.0)));
+    // The caller's own cancel of 101 is no longer reported applied.
+    let rows = error.elements.as_ref().expect("each cancel's result");
+    assert!(
+        matches!(rows[0].result, ElementResult::Applied { .. }),
+        "{:?}",
+        rows[0].result
+    );
+    assert!(
+        matches!(rows[1].result, ElementResult::Unknown { .. }),
+        "{:?}",
+        rows[1].result
+    );
+}
+
+#[test]
+fn a_leg_the_caller_cancelled_unproven_stays_reachable_when_its_read_is_lost() {
+    an_unproven_own_leg_cancel_survives_an_unreadable_leg(502, "Bad Gateway");
+}
+
+#[test]
+fn a_leg_the_caller_cancelled_unproven_stays_reachable_when_aster_has_no_record() {
+    an_unproven_own_leg_cancel_survives_an_unreadable_leg(
+        400,
+        r#"{"code":-2013,"msg":"Order does not exist."}"#,
+    );
+}
