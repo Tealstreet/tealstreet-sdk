@@ -158,12 +158,19 @@ impl Request {
 pub(crate) struct OrderRow<'a> {
     #[serde(flatten, borrow)]
     pub row: OpenOrder<'a>,
-    #[serde(default = "new_status", borrow)]
-    pub status: Cow<'a, str>,
+    /// Absent from some rows; the store reads it as `NEW`, the cascade as no state.
+    /// An explicit `null` is malformed.
+    #[serde(default, deserialize_with = "present_status")]
+    pub status: Option<Cow<'a, str>>,
     #[serde(default)]
     pub time: f64,
     #[serde(default, borrow)]
     pub position_side: Option<Cow<'a, str>>,
+}
+fn present_status<'de, 'a, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Cow<'a, str>>, D::Error> {
+    String::deserialize(deserializer).map(|status| Some(Cow::Owned(status)))
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -174,9 +181,6 @@ struct ProtectionFlags {
     reduce_only: Option<bool>,
     #[serde(alias = "cp")]
     close_position: Option<bool>,
-}
-fn new_status<'a>() -> Cow<'a, str> {
-    Cow::Borrowed("NEW")
 }
 
 #[derive(Deserialize)]
@@ -358,7 +362,7 @@ pub(crate) fn order_from_wire(row: &OrderRow<'_>) -> Option<Order> {
     Some(Order {
         id: o.order_id.to_string(),
         parent_id: None,
-        status: status(&row.status)?,
+        status: status(row.status.as_deref().unwrap_or("NEW"))?,
         symbol: o.symbol.to_string(),
         kind,
         side: order_side(&o.side),
@@ -696,6 +700,10 @@ impl AsterDex {
         );
     }
     pub(crate) fn mark_order_canceled(&mut self, cx: &mut Cx<'_, Pending>, id: &str) {
+        // Aster already reported it ended: nothing provisional for a revive to undo.
+        if self.account.terminal.contains_key(id) && !self.account.canceled_ids.contains_key(id) {
+            return;
+        }
         self.account.order_revision += 1;
         self.account.canceled_ids.insert(id.into(), cx.now);
         if cx
@@ -713,6 +721,27 @@ impl AsterDex {
                 .insert(id.into(), (cx.now, order.clone()));
             cx.store.upsert_order(order);
         }
+    }
+    /// An order this client marked cancelled that Aster later reports live: stream
+    /// frames and snapshots reach it again, and it shows open until they do. Returns
+    /// whether this client had marked it cancelled.
+    pub(crate) fn revive_order(&mut self, cx: &mut Cx<'_, Pending>, id: &str) -> bool {
+        if self.account.canceled_ids.remove(id).is_none() {
+            return false;
+        }
+        self.account.order_revision += 1;
+        self.account.terminal.remove(id);
+        if let Some(mut order) = cx
+            .store
+            .order(id)
+            .filter(|o| o.status == OrderStatus::Canceled)
+            .cloned()
+        {
+            order.status = OrderStatus::Open;
+            order.last_update = cx.now;
+            cx.store.upsert_order(order);
+        }
+        true
     }
     pub(crate) fn on_account_item(
         &mut self,
@@ -1695,6 +1724,8 @@ impl AsterDex {
             cx.store.upsert_order(order.clone());
         }
         if status != OrderStatus::Open {
+            // Aster's own terminal frame supersedes this client's provisional cancel.
+            self.account.canceled_ids.remove(&id);
             self.account.terminal.insert(id.clone(), (cx.now, order));
         }
         if let Some(t) = self.account.orders_timer.take() {

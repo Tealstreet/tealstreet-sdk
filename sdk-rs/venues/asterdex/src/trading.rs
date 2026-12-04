@@ -23,6 +23,8 @@ use safe_cex_engine::{
 use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
 
+mod cascade;
+
 pub struct Request {
     command: CommandId,
     call: Call,
@@ -63,8 +65,10 @@ impl Request {
         self.plan.as_ref()
     }
 
-    pub(crate) fn intent(&self) -> Intent {
-        match self.call {
+    /// A cascade read is not a write and declares no intent.
+    pub(crate) fn intent(&self) -> Option<Intent> {
+        Some(match self.call {
+            Call::Read { .. } => return None,
             Call::Place { .. } => Intent::Place,
             Call::Cancel {
                 filled_at_amend: Some(_),
@@ -73,7 +77,7 @@ impl Request {
             | Call::Modify { .. } => Intent::Amend,
             Call::Cancel { .. } | Call::CancelSymbol(_) => Intent::Cancel,
             _ => Intent::Setting,
-        }
+        })
     }
 }
 
@@ -297,10 +301,18 @@ enum Call {
     Place {
         symbol: String,
         position_side: Option<PositionSide>,
+        /// A bracket entry's or leg's linked client ID, remembered at its ACK (TEAL-181).
+        link: Option<String>,
     },
     Cancel {
         id: String,
         filled_at_amend: Option<f64>,
+        /// A linked entry's cancel, or a leg cancel its cascade added (TEAL-181).
+        link: Option<cascade::Link>,
+    },
+    /// A cascade read: a cancelled entry's own row, or one linked leg's.
+    Read {
+        link: cascade::Link,
     },
     /// V3 `PUT order`: a refusal leaves the original order resting.
     Modify {
@@ -317,10 +329,21 @@ enum Call {
 }
 
 impl Call {
-    /// The STP setting read is the only read in a trading job.
+    /// A cascade's own read or leg cancel, as opposed to one of the caller's calls.
+    fn cascade(&self) -> bool {
+        matches!(
+            self,
+            Self::Read { .. }
+                | Self::Cancel {
+                    link: Some(cascade::Link::Leg(..)),
+                    ..
+                }
+        )
+    }
+    /// The STP setting read and a cascade's reads are a trading job's reads.
     fn role(&self) -> CredentialRole {
         match self {
-            Self::StpRead => CredentialRole::Read { scope: None },
+            Self::StpRead | Self::Read { .. } => CredentialRole::Read { scope: None },
             _ => CredentialRole::Mutation,
         }
     }
@@ -355,8 +378,37 @@ struct Job {
     result: Option<String>,
     /// A refused replacement here leaves the position without its stop.
     replacing_stop: Option<(String, OrderSide, OrderType)>,
+    /// Linked unfilled entries whose legs follow their cancellation (TEAL-181).
+    cascade: Option<cascade::Cascade>,
+    /// Cancelled entries whose link only the cancel reply revealed, with their note.
+    missed: Vec<(String, String)>,
+    /// Unfilled entries with no known client ID: their reply must rule a link out.
+    unidentified: Vec<String>,
+    /// Cancel-all by symbol: it cancels every order there, legs included.
+    cancel_all: bool,
+    /// Routes this command's own cancels removed. Only these are restored, and
+    /// admission reserves them meanwhile, so a reopened leg stays within the bound.
+    unrouted: HashMap<String, String>,
 }
 impl Job {
+    /// A cascade call's follow-ups run next among the cascade's calls, after every
+    /// one of the caller's own: a cascade call that fails then ends only cascade work.
+    fn queue_cascade(&mut self, follow: Vec<Planned>) {
+        let at = (self.steps.iter())
+            .position(|step| step.call.cascade())
+            .unwrap_or(self.steps.len());
+        for (offset, step) in follow.into_iter().enumerate() {
+            self.steps.insert(at + offset, step);
+        }
+    }
+    /// What the terminal must still name: unresolved legs of linked entries, and
+    /// the legs of entries whose link only their cancel reply revealed (TEAL-181).
+    fn cascade_detail(&self) -> Option<String> {
+        match &self.cascade {
+            Some(cascade) => cascade.detail(&self.missed),
+            None => cascade::Cascade::default().detail(&self.missed),
+        }
+    }
     fn failure(&self, error: VenueError) -> VenueError {
         match &self.journal {
             Some(journal) => journal.attach(error),
@@ -382,6 +434,9 @@ pub struct TradingState {
     // Keep routing provenance only until Store/terminal sees the ID or cancellation.
     acknowledged: HashMap<String, String>,
     pub(crate) protections: HashMap<String, NativeProtection>,
+    /// Acknowledged placements by native ID, until the store sees them: a bracket
+    /// entry's or leg's linked client ID, or empty for an unlinked placement (TEAL-181).
+    placed: HashMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -550,6 +605,7 @@ struct PlaceData {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CancelAck {
+    order_id: Option<Id>,
     executed_qty: Option<String>,
     status: Option<String>,
 }
@@ -597,13 +653,14 @@ impl AsterDex {
         let Pending::Trade(request) = &signed.pending else {
             return;
         };
-        if let Some(journal) = self
-            .trading
-            .jobs
-            .get(&request.command)
-            .and_then(|job| job.journal.as_ref())
-        {
+        let Some(job) = self.trading.jobs.get(&request.command) else {
+            return;
+        };
+        if let Some(journal) = &job.journal {
             evidence.write_plan(journal);
+        }
+        if let Some(detail) = job.cascade_detail() {
+            evidence.note(&detail);
         }
     }
 
@@ -611,6 +668,19 @@ impl AsterDex {
         self.trading
             .jobs
             .retain(|_, job| !job.plan.as_ref().is_some_and(|plan| plan.owner() == owner));
+    }
+
+    /// An engine-sealed Plan never reaches `advance_trade`'s terminal: drop its job,
+    /// and with it the placement and route reservations admission still counts.
+    pub(crate) fn retire_trade_owner(
+        &mut self,
+        owner: &safe_cex_engine::request_context::HttpOwnerRetirement,
+    ) {
+        self.trading.jobs.retain(|_, job| {
+            !job.plan
+                .as_ref()
+                .is_some_and(|plan| owner.matches_plan(plan))
+        });
     }
 
     pub(crate) fn on_trade_command(&mut self, cx: &mut Cx<'_, Pending>, command: Command) {
@@ -652,13 +722,20 @@ impl AsterDex {
                     command,
                     self.plan_cancel_refs(&orders).map(|mut job| {
                         job.error = error.map(not_sent);
+                        cascade::attach(cx, &self.trading.placed, &mut job);
+                        job.unidentified = cascade::unidentified(cx, &self.trading.placed, &job);
                         job
                     }),
                 )
             }
-            Command::CancelOrdersWithSymbols { command, orders, .. } => {
-                (command, self.plan_cancel_refs(&orders))
-            }
+            Command::CancelOrdersWithSymbols { command, orders, .. } => (
+                command,
+                self.plan_cancel_refs(&orders).map(|mut job| {
+                    cascade::attach(cx, &self.trading.placed, &mut job);
+                    job.unidentified = cascade::unidentified(cx, &self.trading.placed, &job);
+                    job
+                }),
+            ),
             Command::CancelSymbolOrders { command, symbol } => {
                 let mut orders = cx
                     .store
@@ -685,6 +762,9 @@ impl AsterDex {
                         }),
                 );
                 let mut job = self.plan_cancel_refs(&orders);
+                if let Ok(job) = &mut job {
+                    job.cancel_all = true;
+                }
                 if let Ok(job) = &mut job
                     && !symbol.is_empty()
                 {
@@ -857,7 +937,7 @@ impl AsterDex {
                         .trading
                         .jobs
                         .values()
-                        .map(|job| job.reserved_places)
+                        .map(|job| job.reserved_places + job.unrouted.len())
                         .sum::<usize>();
                     let acknowledged = self.trading.acknowledged.keys().filter(|id| {
                         cx.store.order(id).is_none() && !self.account.terminal.contains_key(*id)
@@ -903,9 +983,16 @@ impl AsterDex {
             .select(CredentialRole::Mutation)
             .ok()
             .map(|(selection, identity)| selection.credential(identity.credential.clone()));
+        // A cascade reads its entries and legs back within the same Plan.
+        let read_credential = job.cascade.as_ref().and_then(|_| {
+            self.credentials
+                .select(CredentialRole::Read { scope: None })
+                .ok()
+                .map(|(selection, identity)| selection.credential(identity.credential.clone()))
+        });
         let Ok(preflight) = cx.begin_preflight(PreflightPolicy {
             purpose: PreflightPurpose::WriteAfterReads,
-            read_credential: None,
+            read_credential,
             write_credential: credential,
         }) else {
             return;
@@ -1001,6 +1088,10 @@ impl AsterDex {
         self.trading.acknowledged.retain(|id, _| {
             cx.store.order(id).is_none() && !self.account.terminal.contains_key(id)
         });
+        let acknowledged = &self.trading.acknowledged;
+        self.trading
+            .placed
+            .retain(|id, _| acknowledged.contains_key(id));
     }
     fn advance_trade(&mut self, cx: &mut Cx<'_, Pending>, id: CommandId) {
         let Some(job) = self.trading.jobs.get_mut(&id) else {
@@ -1031,14 +1122,29 @@ impl AsterDex {
                 );
                 let _ = cx.present_plan_failure(&plan, words);
             }
-            let write = job.next_element;
-            job.next_element += 1;
-            if let Some(journal) = &mut job.journal {
-                let _ = journal.record(
-                    write,
-                    failed_element(VenueError::new(ENGINE_UNKNOWN_TEXT).outcome(Outcome::Unknown)),
-                );
+            if let (
+                Call::Cancel {
+                    link: Some(link), ..
+                },
+                Some(cascade),
+            ) = (&step.call, &mut job.cascade)
+            {
+                cascade.sent(*link);
             }
+            // A cascade's reads and leg cancels add no `elements` rows.
+            let write = (!step.call.cascade()).then(|| {
+                let write = job.next_element;
+                job.next_element += 1;
+                if let Some(journal) = &mut job.journal {
+                    let _ = journal.record(
+                        write,
+                        failed_element(
+                            VenueError::new(ENGINE_UNKNOWN_TEXT).outcome(Outcome::Unknown),
+                        ),
+                    );
+                }
+                write
+            });
             let path = self.path(step.endpoint);
             // The request layer consumes the pending request and reports any
             // signing failure through on_trade_response, including synchronous
@@ -1054,7 +1160,7 @@ impl AsterDex {
                     call: step.call,
                     plan: Some((plan, slot)),
                     root: None,
-                    write: Some(write),
+                    write,
                 }),
             );
             return;
@@ -1062,9 +1168,22 @@ impl AsterDex {
         let Some(mut job) = self.trading.jobs.remove(&id) else {
             return;
         };
+        // A command whose own calls all completed still fails while a leg is unresolved.
+        let detail = job.cascade_detail();
+        if let Some(detail) = &detail {
+            let error = job.error.get_or_insert_with(|| {
+                VenueError::new(
+                    "Aster cancelled the entry, but not every stop-loss or take-profit placed with it",
+                )
+                .kind(ErrorKind::Rejected)
+            });
+            error.message = safe_cex_engine::error::with_detail(&error.message, detail);
+            error.presents = true;
+        }
         let _ = match job.error.take() {
             Some(mut error)
-                if !job.continue_on_error
+                if detail.is_some()
+                    || !job.continue_on_error
                     || job.sweep_failed
                     || job.successes == 0
                     || error.outcome == Some(Outcome::Unknown) =>
@@ -1108,11 +1227,25 @@ impl AsterDex {
         reported: bool,
     ) {
         let command = request.command;
+        if let Call::Read { link } = request.call {
+            self.cascade_read(cx, command, link, request.plan, response, leg);
+            return;
+        }
         if let Some(job) = self.trading.jobs.get_mut(&command)
             && let Some((_, status)) = &mut job.telemetry_source
         {
             *status = response.as_ref().ok().map(|response| response.status);
         }
+        // A user's cancel: a linked entry's, a cascade leg's, or a plain one (TEAL-181).
+        let (cancel_link, cancel_id) = match &request.call {
+            Call::Cancel {
+                id,
+                filled_at_amend: None,
+                link,
+            } => (*link, Some(id.clone())),
+            _ => (None, None),
+        };
+        let reply_body = response.as_ref().ok().map(|response| response.body);
         let root = request.root.clone();
         let plan = request.plan.clone();
         let call = &request.call;
@@ -1142,6 +1275,9 @@ impl AsterDex {
             _ => None,
         };
         let mut cancel_applied = false;
+        let mut unrouted = None;
+        // A cascade leg's cancel whose reply doesn't prove the leg ended (TEAL-181).
+        let mut leg_unproven = false;
         // A gateway failure is unproven whatever body it carries.
         let unproven = response
             .as_ref()
@@ -1185,6 +1321,7 @@ impl AsterDex {
                 Call::Place {
                     symbol,
                     position_side,
+                    link,
                 },
                 Ok(body),
             ) => {
@@ -1202,7 +1339,14 @@ impl AsterDex {
                     });
                     if cx.store.order(&id).is_none() && !self.account.terminal.contains_key(&id) {
                         self.trading.acknowledged.insert(id.clone(), symbol);
+                        self.trading
+                            .placed
+                            .insert(id.clone(), link.unwrap_or_default());
                     }
+                    let acknowledged = &self.trading.acknowledged;
+                    self.trading
+                        .placed
+                        .retain(|id, _| acknowledged.contains_key(id));
                     if let Some(side) = position_side {
                         self.record_order_position_side(&id, side);
                     }
@@ -1229,12 +1373,17 @@ impl AsterDex {
                 Call::Cancel {
                     id,
                     filled_at_amend,
+                    ..
                 },
                 Ok(body),
             ) => {
                 // The cancel response can report a fill before its WebSocket
-                // event arrives. Its cumulative quantity is authoritative too.
-                if let Ok(ack) = serde_json::from_str::<CancelAck>(body) {
+                // event arrives. Its cumulative quantity is authoritative too. A
+                // cascade leg's reply counts only as the leg's own row.
+                if let Ok(ack) = serde_json::from_str::<CancelAck>(body)
+                    && (!matches!(cancel_link, Some(cascade::Link::Leg(..)))
+                        || ack.order_id.as_ref().is_some_and(|own| own.matches(&id)))
+                {
                     let filled = ack
                         .executed_qty
                         .as_deref()
@@ -1273,13 +1422,22 @@ impl AsterDex {
                         .chain(self.account.terminal.get(&id).map(|(_, order)| order))
                         .any(|order| order.status == OrderStatus::Closed || order.filled > before)
                 });
-                cancel_applied = true;
-                self.trading.acknowledged.remove(&id);
-                self.mark_order_canceled(cx, &id);
-                if filled_during_cancel {
-                    Err((0,"Aster order filled while cancellation was in flight; replacement was not submitted".into()))
+                // A cascade leg stays live until its own cancel proves it ended.
+                leg_unproven = matches!(cancel_link, Some(cascade::Link::Leg(..)))
+                    && !reply_body.is_some_and(|body| {
+                        cascade::leg_ended(&id, body) || cascade::unknown_order(body)
+                    });
+                if leg_unproven {
+                    Err((0, "Aster didn’t confirm this cancel".into()))
                 } else {
-                    Ok(())
+                    cancel_applied = true;
+                    unrouted = self.trading.acknowledged.remove_entry(&id);
+                    self.mark_order_canceled(cx, &id);
+                    if filled_during_cancel {
+                        Err((0,"Aster order filled while cancellation was in flight; replacement was not submitted".into()))
+                    } else {
+                        Ok(())
+                    }
                 }
             }
             (Call::Modify { id, symbol }, Ok(body)) => {
@@ -1374,6 +1532,8 @@ impl AsterDex {
                 }
             }
             (_, Err(error)) => Err(error),
+            // Cascade reads return before the write path.
+            (Call::Read { .. }, Ok(_)) => Err((0, "Aster read reached the write path".into())),
         };
         if let Some(root) = root {
             let _ = match outcome {
@@ -1403,6 +1563,7 @@ impl AsterDex {
         }) {
             let _ = match &outcome {
                 _ if replied
+                    && !leg_unproven
                     && !(was_place && placed.is_none())
                     && !(modifying.is_some() && !modify_proven)
                     && !(was_sweep && outcome.is_err()) =>
@@ -1501,14 +1662,114 @@ impl AsterDex {
                 );
             }
         }
+        // A linked entry's cancel queues its read-back or leg reads; a leg's cancel
+        // settles or names that leg. A cancel never sent was refused, whatever its
+        // code; a delivered native Unknown (-1007 and the like) doesn't refuse it.
+        let not_sent = transport_error
+            .as_ref()
+            .is_some_and(|e| e.outcome == Some(Outcome::NotSent));
+        let uncertain = !not_sent
+            && (unproven
+                || transport
+                || outcome.as_ref().err().is_some_and(|(code, message)| {
+                    classified_error
+                        .as_ref()
+                        .map_or_else(|| failure(*code, message.clone()).outcome, |e| e.outcome)
+                        == Some(Outcome::Unknown)
+                }));
+        // The cancelled order's client ID ties the caller's cancel to a leg's link.
+        let cancel_client = cancel_id.as_ref().and_then(|id| {
+            (cx.store.order(id))
+                .or_else(|| self.account.terminal.get(id).map(|(_, order)| order))
+                .and_then(|order| order.client_order_id.clone())
+                .or_else(|| self.trading.placed.get(id).cloned())
+        });
+        if let Some(job) = self.trading.jobs.get_mut(&command) {
+            // Only a leg's route can be reopened by a cascade read; any other frees now.
+            if job.cascade.is_some()
+                && (matches!(cancel_link, Some(cascade::Link::Leg(..)))
+                    || cascade::is_leg_link(cancel_client.as_deref()))
+            {
+                job.unrouted.extend(unrouted);
+            }
+            if let (None, Some(id), true, Some(cascade)) = (
+                cancel_link,
+                &cancel_id,
+                cancel_applied,
+                job.cascade.as_mut(),
+            ) {
+                cascade.own_cancel(
+                    id,
+                    cancel_client.as_deref(),
+                    reply_body.is_some_and(|body| cascade::leg_ended(id, body)),
+                    request.write,
+                );
+            }
+            let mut follow = Vec::new();
+            let owed_leg = match cancel_link {
+                Some(cascade::Link::Leg(index, kind)) => Some((index, kind)),
+                _ => None,
+            };
+            match (cancel_link, job.cascade.as_mut()) {
+                (Some(cascade::Link::Entry(index)), Some(cascade)) => match &outcome {
+                    Ok(()) => follow = cascade.after_entry_cancel(index, reply_body),
+                    Err(_) if !uncertain => {
+                        cascade.after_entry_cancel(index, None);
+                    }
+                    // An unproven cancel stays unconfirmed and is named at the end.
+                    Err(_) => {}
+                },
+                // Already gone: an edited leg's replacement keeps its link, so read it again.
+                (_, Some(cascade))
+                    if let Some((index, kind)) = owed_leg
+                        && outcome.is_ok()
+                        && reply_body.is_some_and(cascade::unknown_order) =>
+                {
+                    follow = cascade.after_leg_gone(index, kind);
+                }
+                (_, Some(cascade)) if let Some((index, kind)) = owed_leg => {
+                    // A reply that doesn't prove the leg ended is an Unknown outcome.
+                    let result = match &outcome {
+                        Ok(()) => Ok(()),
+                        Err(_) if uncertain => Err(None),
+                        Err((code, message)) => Err(Some(refusal_text(*code, message))),
+                    };
+                    cascade.after_leg_cancel(
+                        index,
+                        kind,
+                        result.as_ref().map_err(Option::as_deref).copied(),
+                    );
+                }
+                _ => {
+                    if let (None, Some(id), Ok(()), Some(body), false) = (
+                        cancel_link,
+                        &cancel_id,
+                        &outcome,
+                        reply_body,
+                        job.cancel_all,
+                    ) && let Some(note) =
+                        cascade::missed_link(id, body, job.unidentified.contains(id))
+                    {
+                        job.missed.push((id.clone(), note));
+                    }
+                }
+            }
+            job.queue_cascade(follow);
+        }
         // The fact is recorded: continue the serial plan into the next native
         // step, or settle this last call before the terminal.
         if let (Some(leg), Some((plan, slot))) = (leg, &plan) {
-            let continues = self.trading.jobs.get(&command).is_some_and(|job| {
-                !job.steps.is_empty() && (job.continue_on_error || outcome.is_ok() || job.restoring)
-            });
-            if continues {
-                match cx.continue_serial_plan(plan, slot, leg, serial()) {
+            let next = self
+                .trading
+                .jobs
+                .get(&command)
+                .filter(|job| {
+                    !job.steps.is_empty()
+                        && (job.continue_on_error || outcome.is_ok() || job.restoring)
+                })
+                .map(next_call);
+            if let Some(call) = next {
+                match cx.continue_serial_plan(plan, slot, leg, call) {
                     Ok(next) => {
                         if let Some(job) = self.trading.jobs.get_mut(&command) {
                             job.slot = Some(next);
@@ -1565,6 +1826,11 @@ impl AsterDex {
                         error.outcome = Some(Outcome::Unknown);
                     }
                     let unknown = error.outcome == Some(Outcome::Unknown);
+                    // A refused leg cancel is named by the cascade, not raised as its own text.
+                    let leg_refusal = matches!(cancel_link, Some(cascade::Link::Leg(..)))
+                        && element_error
+                            .as_ref()
+                            .is_some_and(|e| e.outcome != Some(Outcome::Unknown));
                     job.sweep_failed |= was_sweep;
                     if was_place && let Some(gone) = job.gone_text(unknown) {
                         error.protection =
@@ -1576,7 +1842,9 @@ impl AsterDex {
                             &refusal_text(*code, message),
                         );
                     }
-                    job.error = Some(error);
+                    if !leg_refusal {
+                        job.error = Some(error);
+                    }
                 }
             }
             if let (Some(index), Some(journal)) = (request.write, &mut job.journal) {
@@ -1612,6 +1880,96 @@ impl AsterDex {
         self.advance_trade(cx, command);
     }
 
+    /// A cascade read's answer: the cancelled entry's row, or one linked leg's. It
+    /// writes nothing, so its leg continues the Plan without a write fact.
+    fn cascade_read(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        command: CommandId,
+        link: cascade::Link,
+        plan: Option<(Plan, Slot)>,
+        response: Result<Response<'_>, VenueError>,
+        leg: Option<&Context>,
+    ) {
+        let Some(job) = self.trading.jobs.get_mut(&command) else {
+            return;
+        };
+        let reply = match &response {
+            Ok(response) => match venue_error(response) {
+                None => cascade::ReadReply::Body(response.body),
+                Some((-2013, _)) => cascade::ReadReply::Absent,
+                Some((0, message)) => cascade::ReadReply::Failed(message),
+                Some((code, message)) => cascade::ReadReply::Failed(refusal_text(code, &message)),
+            },
+            Err(error) => cascade::ReadReply::Failed(error.message.clone()),
+        };
+        let (follow, reopened) = job
+            .cascade
+            .as_mut()
+            .map(|cascade| cascade.after_read(link, reply))
+            .unwrap_or_default();
+        // A leg read live, or not proven ended after the caller's unproven cancel, may
+        // be open whatever that cancel let this client assume: it is no longer applied.
+        for id in &reopened {
+            if let Some(cascade) = &job.cascade
+                && let Some(write) = cascade.own_write(id)
+                && let Some(journal) = &mut job.journal
+            {
+                let _ = journal.record(
+                    write,
+                    failed_element(
+                        VenueError::new("Aster didn’t confirm this cancel")
+                            .outcome(Outcome::Unknown),
+                    ),
+                );
+            }
+        }
+        job.queue_cascade(follow);
+        // A reopened order the store hasn't seen keeps the route its cancel removed,
+        // and the leg link a prune may have dropped with it.
+        let mut unrouted: Vec<_> = (reopened.iter())
+            .filter_map(|id| job.unrouted.remove_entry(id))
+            .collect();
+        let leg_link = job
+            .cascade
+            .as_ref()
+            .and_then(|cascade| cascade.leg_link(link));
+        for id in &reopened {
+            if self.revive_order(cx, id)
+                && cx.store.order(id).is_none()
+                && let Some(at) = unrouted.iter().position(|(own, _)| own == id)
+            {
+                let (id, symbol) = unrouted.swap_remove(at);
+                if let Some(client) = &leg_link {
+                    self.trading.placed.insert(id.clone(), client.clone());
+                }
+                self.trading.acknowledged.insert(id, symbol);
+            }
+        }
+        let Some(job) = self.trading.jobs.get_mut(&command) else {
+            return;
+        };
+        match (leg, &plan) {
+            (Some(leg), Some((plan, slot))) if !job.steps.is_empty() => {
+                match cx.continue_serial_plan(plan, slot, leg, next_call(job)) {
+                    Ok(next) => job.slot = Some(next),
+                    Err(error) => {
+                        job.steps.clear();
+                        job.error
+                            .get_or_insert(VenueError::new(error.venue_error().message));
+                    }
+                }
+            }
+            (Some(leg), Some((plan, slot))) => {
+                let _ = cx.finish_plan_call(plan, slot, leg);
+            }
+            // A read that was never sent ends the Plan. The caller's own cancels went
+            // first, so only cascade work is left, and the terminal names it.
+            _ => job.steps.clear(),
+        }
+        self.advance_trade(cx, command);
+    }
+
     fn plan_cancel_refs(&self, orders: &[CancelOrderRef]) -> Result<Job, String> {
         if orders
             .iter()
@@ -1631,6 +1989,7 @@ impl AsterDex {
                     call: Call::Cancel {
                         id: order.id.clone(),
                         filled_at_amend: None,
+                        link: None,
                     },
                     role: None,
                 })
@@ -1652,6 +2011,7 @@ impl AsterDex {
                     call: Call::Cancel {
                         id: order.id.clone(),
                         filled_at_amend: (!continue_on_error).then_some(order.filled),
+                        link: None,
                     },
                     role: None,
                 })
@@ -1796,9 +2156,10 @@ impl AsterDex {
             reference: native.reference,
         };
         guard.validate(cx.store, cx.now).map_err(|e| e.message)?;
-        // The replacement keeps the original's price protection, as its put-back does.
+        // The replacement keeps the original's price protection, as its put-back does,
+        // and a bracket leg's link: Aster reuses a client ID once its order is gone.
         if let Some(step) = place.steps.front_mut() {
-            step.query = std::mem::replace(&mut step.query, Query::new()).str(
+            let mut query = std::mem::replace(&mut step.query, Query::new()).str(
                 "priceProtect",
                 if native.price_protect {
                     "TRUE"
@@ -1806,6 +2167,17 @@ impl AsterDex {
                     "FALSE"
                 },
             );
+            if let Some(client) = order
+                .client_order_id
+                .as_deref()
+                .filter(|client| cascade::is_leg_link(Some(client)))
+            {
+                query = query.str("newClientOrderId", client);
+                if let Call::Place { link, .. } = &mut step.call {
+                    *link = Some(client.to_owned());
+                }
+            }
+            step.query = query;
         }
         job.guard = Some(guard);
         job.restore = Some(Planned {
@@ -1815,6 +2187,9 @@ impl AsterDex {
             call: Call::Place {
                 symbol: order.symbol.clone(),
                 position_side,
+                link: (native.query.value("newClientOrderId"))
+                    .filter(|client| cascade::is_leg_link(Some(client)))
+                    .map(str::to_owned),
             },
             role: None,
         });
@@ -2009,6 +2384,11 @@ impl AsterDex {
             }
             // Only an entry that was actually split names its rows (AGT-214).
             let split = children.len() > 1;
+            // A single-lot bracket shares one client ID stem, so cancelling its
+            // unfilled entry can find its legs from any client (TEAL-181).
+            let legs: Vec<OrderType> = children[1..].iter().map(|child| child.kind).collect();
+            let linkable = split && replacing.is_none();
+            let mut linked = None;
             for (row, child) in children.into_iter().enumerate() {
                 let role = split.then(|| match row {
                     0 => LegRole::Entry,
@@ -2017,7 +2397,26 @@ impl AsterDex {
                 let position_side = hedge_position_side(cx, &child, position_side);
                 match self.format_order(cx, &child, builder.as_ref(), position_side) {
                     Ok(queries) => {
-                        for query in queries {
+                        // A split entry is out of scope: none of its rows is linked.
+                        let single = queries.len() == 1;
+                        for mut query in queries {
+                            let mut link = None;
+                            match (row, &linked) {
+                                // Only an entry that formats into one query draws a stem.
+                                (0, _) if single && linkable => {
+                                    let stem = cascade::bracket_stem(cx)?;
+                                    let client = cascade::entry_id(&stem, &legs);
+                                    query = query.str("newClientOrderId", &client);
+                                    link = Some(client);
+                                    linked = Some(stem);
+                                }
+                                (1.., Some(stem)) => {
+                                    let client = cascade::leg_id(stem, child.kind);
+                                    query = query.str("newClientOrderId", &client);
+                                    link = Some(client);
+                                }
+                                _ => {}
+                            }
                             job.steps.push_back(Planned {
                                 method: Method::Post,
                                 endpoint: "order",
@@ -2025,6 +2424,7 @@ impl AsterDex {
                                 call: Call::Place {
                                     symbol: child.symbol.clone(),
                                     position_side,
+                                    link,
                                 },
                                 role,
                             });
@@ -2230,6 +2630,18 @@ pub(crate) fn serial() -> SerialCall {
         timeout_ms: 20_000,
         attempts: 2,
         pacing: None,
+    }
+}
+
+/// The next step's terms: a cascade read is a Read with one attempt.
+fn next_call(job: &Job) -> SerialCall {
+    match job.steps.front().map(|step| &step.call) {
+        Some(Call::Read { .. }) => SerialCall {
+            operation: Operation::Read,
+            attempts: 1,
+            ..serial()
+        },
+        _ => serial(),
     }
 }
 
