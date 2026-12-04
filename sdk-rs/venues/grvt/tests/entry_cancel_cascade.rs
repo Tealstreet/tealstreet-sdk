@@ -2422,11 +2422,11 @@ fn a_native_only_fill_outlives_its_entrys_move_to_a_lost_copy() {
 }
 
 /// The same fill once 1,000 newer identities evict the entry's native-ID
-/// mapping, so nothing ties that fill to the entry any more and unattributed
-/// fills prune it. The entry, held by its lost copy or, once 64 newer lost
-/// copies evict that, by its legs, is doubted instead, so both legs are kept.
+/// mapping. The entry, held by its lost copy or, once 64 newer lost copies
+/// evict that, by its legs, keeps its native ID held, so unattributed fills
+/// never prune that fill and it keeps both legs.
 #[test]
-fn an_entry_whose_native_mapping_is_evicted_doubts_its_native_only_fill() {
+fn an_entry_whose_native_mapping_is_evicted_keeps_its_native_only_fill() {
     for lost_copy_evicted in [false, true] {
         let (mut e, socket) = authenticated_on(&busy_catalog());
         let others = linked_entries(1_000);
@@ -2443,9 +2443,68 @@ fn an_entry_whose_native_mapping_is_evicted_doubts_its_native_only_fill() {
         census(&mut e, &rows);
         assert_eq!(e.store().lost_order(ENTRY).is_none(), lost_copy_evicted);
         unrelated_fills(&mut e, socket, "0");
-        assert_crowded_legs_kept(
+        let actions = cancel(&mut e, &[ENTRY]);
+        let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+        assert_legs_kept(
             &mut e,
+            &http(&actions, "v1/order"),
             &format!("native mapping evicted, lost copy evicted {lost_copy_evicted}"),
         );
+    }
+}
+
+/// Codex #3989 round 9 (`review_native_only_fill_received_after_mapping_eviction`)
+/// and Claude's (`zz_probe_residual_fill_after_mapping_eviction`): a census
+/// learns the entry and both legs; a second lists them again beside 1,000 newer
+/// linked orders, evicting the entry's native-ID mapping while all three stay
+/// stored. Only then does its fill arrive, under client ID `0`, followed by
+/// unattributed fills. A stale zero-fill read-back must not cancel either leg.
+/// Controls: the fill before the eviction (Codex), no flood, or the fill under
+/// the entry's client ID (Claude) keep the legs too.
+#[test]
+fn a_native_only_fill_after_its_entrys_mapping_is_evicted_keeps_its_legs() {
+    for (case, before, co, flood) in [
+        ("fill before eviction", true, "0", true),
+        ("no flood", false, "0", false),
+        ("fill under client ID", false, ENTRY, true),
+        ("fill after eviction", false, "0", true),
+    ] {
+        let (mut e, socket) = authenticated_on(&busy_catalog());
+        census(&mut e, &entry_and_legs());
+        if before {
+            entry_fill(&mut e, socket, co);
+        }
+        let mut rows = entry_and_legs().to_vec();
+        rows.extend(
+            linked_entries(1_000)
+                .iter()
+                .map(|(co, oi, instrument)| linked_row(co, oi, instrument, "OPEN", "0")),
+        );
+        census(&mut e, &rows);
+        assert_eq!(e.store().order(ENTRY).map(|o| o.filled), Some(0.), "{case}");
+        if !before {
+            entry_fill(&mut e, socket, co);
+        }
+        if flood {
+            unrelated_fills(&mut e, socket, "0");
+        }
+        let actions = cancel(&mut e, &[ENTRY]);
+        let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+        let actions = reply(
+            &mut e,
+            &http(&actions, "v1/order"),
+            200,
+            &entry_row(ENTRY, "CANCELLED", "0"),
+        );
+        let actions = match (finished(&actions), try_http(&actions, "open_orders")) {
+            (None, Some(legs)) => answer_legs(&mut e, &[Action::Http(legs)]),
+            _ => actions,
+        };
+        assert!(try_http(&actions, "cancel_order").is_none(), "{case}");
+        match finished(&actions) {
+            Some(Ok(_)) => {}
+            Some(Err(error)) => assert_nx_keeps(&error.message),
+            None => panic!("{case}: {actions:?}"),
+        }
     }
 }

@@ -430,6 +430,7 @@ pub(super) fn attach(grvt: &Grvt, cx: &Cx<'_, Pending>, plan: &mut Plan) {
             .native_ids
             .get(id)
             .cloned()
+            .or_else(|| grvt.account.unmapped_native(id).map(str::to_owned))
             .or_else(|| id.starts_with("0x").then(|| id.clone()));
         let link = match client {
             Some(client) if entry_link(&client).is_some() => Some(client),

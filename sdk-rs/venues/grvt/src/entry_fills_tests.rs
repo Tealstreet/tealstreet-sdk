@@ -1,5 +1,6 @@
-//! Retained entry executions stay bounded (Codex #3989 round 6, finding 2), and
-//! an evicted one leaves doubt scoped to its order (round 7).
+//! Retained entry executions stay bounded (Codex #3989 round 6, finding 2), an
+//! evicted one leaves doubt scoped to its order (round 7), and a forgotten
+//! native-ID mapping still names a held entry (round 9).
 use super::*;
 use crate::trading::cascade::Evidence;
 
@@ -144,22 +145,78 @@ fn a_repeated_report_keeps_one_record() {
     assert!(account.entry_fills[0].proven);
 }
 
-/// Evicting an identity unties a retained report its native ID alone named, so
-/// the order is doubted; one its client ID still names keeps speaking for it.
+/// Forgets `ENTRY`'s native-ID mapping behind `RECENT_LIMIT` newer identities.
+fn evict_mapping(account: &mut Account, store: &Store) {
+    account.identity_queue.push_back(ENTRY.into());
+    for n in 0..RECENT_LIMIT {
+        account.identity_queue.push_back(format!("{n}"));
+    }
+    account.trim_identities(store);
+    assert!(!account.native_ids.contains_key(ENTRY));
+}
+
+/// Codex #3989 round 9: a held entry whose native-ID mapping was forgotten keeps
+/// its native ID held, so its native-only report, received before or after,
+/// outlives a flood of unattributed ones. Once nothing holds the entry, neither
+/// is held and no doubt is left behind.
 #[test]
-fn evicting_a_native_mapping_doubts_its_native_only_report() {
-    for (client, doubted) in [(String::new(), true), (ENTRY.to_owned(), false)] {
-        let (mut account, store) = live();
-        account.sighted(&store, report(client, NATIVE.into()));
-        account.identity_queue.push_back(ENTRY.into());
-        for n in 0..RECENT_LIMIT {
-            account.identity_queue.push_back(format!("{n}"));
+fn an_unmapped_entry_keeps_its_native_only_report() {
+    let fill = Evidence {
+        client: String::new(),
+        native: NATIVE.into(),
+        proven: true,
+    };
+    for before in [true, false] {
+        let (mut account, mut store) = live();
+        if before {
+            account.sighted(&store, report(String::new(), NATIVE.into()));
         }
-        account.trim_identities(&store);
-        assert!(!account.native_ids.contains_key(ENTRY));
-        assert_eq!(account.doubted.contains(ENTRY), doubted);
-        // Its stored row still holds it.
-        account.prune_doubted(&store);
-        assert_eq!(account.doubted.contains(ENTRY), doubted);
+        evict_mapping(&mut account, &store);
+        assert_eq!(account.unmapped_native(ENTRY), Some(NATIVE));
+        if !before {
+            account.sighted(&store, report(String::new(), NATIVE.into()));
+        }
+        for n in 0..6_000 {
+            account.sighted(&store, report(String::new(), format!("0x09{n:030}")));
+            assert!(account.entry_fills.len() <= ENTRY_FILLS_CAP);
+        }
+        assert!(account.entry_fills.contains(&fill), "before {before}");
+        assert!(account.doubted.is_empty(), "before {before}");
+
+        store.remove_orders(&[ENTRY]);
+        for n in 6_000..6_000 + ENTRY_FILLS_CAP {
+            account.sighted(&store, report(String::new(), format!("0x09{n:030}")));
+        }
+        assert!(!account.entry_fills.contains(&fill), "before {before}");
+        assert!(account.doubted.is_empty(), "before {before}");
+    }
+}
+
+/// Unmapped entries stay bounded: unheld ones are pruned without doubt, and
+/// past 1,024 held ones the oldest go, each doubted instead.
+#[test]
+fn unmapped_entries_stay_bounded() {
+    for held in [false, true] {
+        let (mut account, mut store) = live();
+        let template = store.order(ENTRY).unwrap().clone();
+        let ids: Vec<String> = (0..4_000).map(|n| format!("71{n:015}13")).collect();
+        for (n, id) in ids.iter().enumerate() {
+            if held {
+                store.upsert_order(Order {
+                    id: id.clone(),
+                    client_order_id: Some(id.clone()),
+                    ..template.clone()
+                });
+            }
+            account.native_ids.insert(id.clone(), format!("0x{n:032x}"));
+            account.identity_queue.push_back(id.clone());
+            account.trim_identities(&store);
+            assert!(account.unmapped.len() <= 2 * ENTRY_FILLS_CAP);
+        }
+        // The newest stay unmapped either way.
+        assert!(account.unmapped_native(&ids[2_999]).is_some());
+        assert_eq!(account.doubted.contains(&ids[0]), held);
+        assert!(account.doubted.len() <= 2 * ENTRY_FILLS_CAP);
+        assert!(account.doubted.iter().all(|id| ids.contains(id)));
     }
 }
