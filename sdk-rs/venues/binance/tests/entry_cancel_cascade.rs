@@ -36,11 +36,20 @@ fn ready_with_algos(hedged: bool, client: &str, filled: &str, algos: &str) -> Ha
 }
 
 fn ready_with_rows(hedged: bool, rows: &str, algos: &str) -> Harness {
-    let mut h = Harness::started(Options {
-        key: Some("api-key".into()),
-        secret: Some("secret".into()),
-        ..Options::default()
-    });
+    ready_from(
+        Options {
+            key: Some("api-key".into()),
+            secret: Some("secret".into()),
+            ..Options::default()
+        },
+        hedged,
+        rows,
+        algos,
+    )
+}
+
+fn ready_from(options: Options, hedged: bool, rows: &str, algos: &str) -> Harness {
+    let mut h = Harness::started(options);
     h.respond("/fapi/v1/exchangeInfo", 200, support::EXCHANGE_INFO);
     h.respond("/fapi/v1/leverageBracket", 200, r#"[{"symbol":"BTCUSDT","brackets":[{"bracket":1,"initialLeverage":125,"notionalCap":50000}]}]"#);
     h.respond("/fapi/v1/ticker/24hr", 200, support::DAILY);
@@ -1396,6 +1405,7 @@ fn a_private_stream_lapse_before_the_first_leg_cancel_keeps_both_legs() {
                 && text.contains("stop-loss and take-profit stay open"),
             "{expiry}: {text}"
         );
+        assert!(nx_keeps_on_screen(&text), "{expiry}: {text}");
     }
 }
 
@@ -1522,7 +1532,312 @@ fn a_cancel_while_the_private_stream_is_down_keeps_the_legs() {
     assert!(!h.has_request("algoOrder"), "{:?}", h.paths());
     let (text, _) = failure_text(&h, 9);
     assert!(
-        text.contains("may have filled") && text.contains("stop-loss and take-profit stay open"),
+        text.contains("was down")
+            && text.contains("may have filled")
+            && text.contains("stop-loss and take-profit stay open"),
         "{text}"
     );
+    assert!(nx_keeps_on_screen(&text), "{text}");
+}
+
+/// Entry 77's private order update, `status`/`execution` with cumulative fill `filled`.
+fn entry_frame(status: &str, execution: &str, filled: &str) -> String {
+    format!(
+        r#"{{"e":"ORDER_TRADE_UPDATE","E":3,"T":3,"o":{{"s":"BTCUSDT","c":"{LINK}B","S":"BUY","o":"LIMIT","f":"GTC","q":"0.010","p":"90","ap":"90","sp":"0","x":"{execution}","X":"{status}","i":77,"l":"{filled}","z":"{filled}","L":"90","T":3,"t":5,"b":"0","a":"0","m":false,"R":false,"wt":"CONTRACT_PRICE","ot":"LIMIT","ps":"BOTH","cp":false,"rp":"0"}}}}"#
+    )
+}
+
+#[test]
+fn a_fill_reported_before_the_cancel_keeps_the_legs_whatever_its_source() {
+    for source in ["census", "lookup", "fills", "orders"] {
+        // A client-ID lookup reads with the account's read key.
+        let mut h = ready_from(
+            Options {
+                key: Some("api-key".into()),
+                secret: Some("secret".into()),
+                read_credentials: Some(safe_cex_engine::ReadCredentials {
+                    key: "read-key".into(),
+                    secret: "read-secret".into(),
+                    passphrase: None,
+                }),
+                ..Options::default()
+            },
+            false,
+            &format!("[{}]", entry_row(&format!("{LINK}B"), "0")),
+            "[]",
+        );
+        let partly = read_back("PARTIALLY_FILLED", "0.004", "BOTH");
+        let query = |h: &mut Harness, query| {
+            h.event(Event::Command(Command::Query { command: 41, query }));
+        };
+        match source {
+            // The entry's own CANCELED frame ends it, so the census may not replace its row.
+            "census" => {
+                h.message("/private/ws", &entry_frame("CANCELED", "CANCELED", "0"));
+                snapshot_shows_entry_filled(&mut h);
+            }
+            "lookup" => {
+                query(
+                    &mut h,
+                    safe_cex_engine::Query::OrderByClientId {
+                        symbol: "BTCUSDT".into(),
+                        client_order_id: format!("{LINK}B"),
+                    },
+                );
+                h.respond("/fapi/v1/order", 200, &partly);
+            }
+            "fills" => {
+                query(
+                    &mut h,
+                    safe_cex_engine::Query::Fills {
+                        symbol: Some("BTCUSDT".into()),
+                        order_id: None,
+                        from_ms: None,
+                        to_ms: None,
+                        limit: Some(10),
+                    },
+                );
+                h.respond(
+                    "/fapi/v1/userTrades",
+                    200,
+                    r#"[{"id":1,"symbol":"BTCUSDT","orderId":77,"price":"90","qty":"0.004","side":"BUY","time":2}]"#,
+                );
+            }
+            _ => {
+                query(
+                    &mut h,
+                    safe_cex_engine::Query::OrderHistory {
+                        symbol: Some("BTCUSDT".into()),
+                        from_ms: None,
+                        to_ms: None,
+                        limit: Some(10),
+                    },
+                );
+                h.respond("/fapi/v1/allOrders", 200, &format!("[{partly}]"));
+            }
+        }
+        assert!(
+            h.result(41).is_none_or(Result::is_ok),
+            "{source}: {:?}",
+            h.result(41)
+        );
+        // The control: none of these sources reached the stored row.
+        let stored = h.engine.store().order("77").map_or(0.0, |o| o.filled);
+        assert_eq!(stored, 0.0, "{source}");
+        h.now += SETTLED_MS;
+        cancel_and_read(&mut h, 9, "CANCELED", "0");
+        assert!(no_leg_cancel(&h), "{source}: {:?}", h.paths());
+        let (text, _) = failure_text(&h, 9);
+        assert!(
+            text.contains("Binance reports a fill for entry 77")
+                && text.contains("stop-loss and take-profit stay open"),
+            "{source}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_fill_one_cancel_saw_still_fences_the_next_cancel() {
+    let mut h = ready(&format!("{LINK}B"));
+    h.now += SETTLED_MS;
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    let sl = take_leg_read(&mut h, 's');
+    snapshot_shows_entry_filled(&mut h);
+    h.reply(
+        sl.id,
+        200,
+        "",
+        &algo_row(201, 's', "STOP_MARKET", true, "BOTH"),
+    );
+    failure_text(&h, 9);
+    cancel_and_read(&mut h, 10, "CANCELED", "0");
+    assert!(no_leg_cancel(&h), "{:?}", h.paths());
+    let (text, _) = failure_text(&h, 10);
+    assert!(
+        text.contains("Binance reports a fill for entry 77"),
+        "{text}"
+    );
+}
+
+/// SL 201 is cancelled and TP 202's cancel is in flight when `frame` arrives.
+fn last_leg_cancel_with_frame(frame: &str) -> Harness {
+    let mut h = ready(&format!("{LINK}B"));
+    // A recent entry: the engine still delivers its socket epoch's frames.
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    for (mark, algo, kind) in [('s', 201, "STOP_MARKET"), ('t', 202, "TAKE_PROFIT_MARKET")] {
+        let read = take_leg_read(&mut h, mark);
+        h.reply(read.id, 200, "", &algo_row(algo, mark, kind, true, "BOTH"));
+        let cancel = take_leg_cancel(&mut h, algo);
+        if mark == 't' {
+            h.message("/private/ws", frame);
+        }
+        h.reply(
+            cancel.id,
+            200,
+            "",
+            &format!(r#"{{"algoId":{algo},"code":"200","msg":"success"}}"#),
+        );
+    }
+    h
+}
+
+#[test]
+fn an_unreadable_order_update_during_the_cascade_is_doubt_not_absence() {
+    let fill = entry_frame("PARTIALLY_FILLED", "TRADE", "0.004");
+    let broken = [
+        ("no price", fill.replace(r#""p":"90","#, "")),
+        ("no quantity", fill.replace(r#""q":"0.010","#, "")),
+        (
+            "unreadable cumulative fill",
+            fill.replace(r#""z":"0.004""#, r#""z":"x""#),
+        ),
+        (
+            "no order ID",
+            fill.replace(r#""i":77,"#, "").replace(r#""p":"90","#, ""),
+        ),
+        ("unreadable JSON", fill[..fill.len() - 3].to_owned()),
+    ];
+    for (case, frame) in broken {
+        let h = last_leg_cancel_with_frame(&frame);
+        let (text, outcome) = failure_text(&h, 9);
+        assert_eq!(outcome, None, "{case}: {text}");
+        assert!(
+            text.contains("couldn’t be read")
+                && text.contains("its stop-loss and take-profit were already cancelled")
+                && text.contains("unprotected"),
+            "{case}: {text}"
+        );
+        assert!(nx_keeps_on_screen(&text), "{case}: {text}");
+    }
+    // The control: an unreadable update naming another order is not the entry's.
+    let other = fill
+        .replace(r#""i":77"#, r#""i":78"#)
+        .replace(r#""p":"90","#, "");
+    let h = last_leg_cancel_with_frame(&other);
+    assert_eq!(h.result(9), Some(&Ok("[]".to_owned())), "{:?}", h.failures);
+}
+
+#[test]
+fn another_pm_incarnation_of_the_entrys_client_id_is_not_its_fill() {
+    let entry = format!("{PM_LINK}S");
+    let mut h = pm_ready();
+    h.event(Event::Command(Command::CancelOrders {
+        command: 9,
+        ids: vec![entry.clone()],
+    }));
+    let cancel = h.take("/papi/v1/um/order");
+    h.reply(
+        cancel.id,
+        200,
+        "",
+        &format!(r#"{{"symbol":"BTCUSDT","orderId":77,"clientOrderId":"{entry}","origQty":"0.010","executedQty":"0","status":"CANCELED"}}"#),
+    );
+    let read = h.take("/papi/v1/um/order");
+    h.reply(
+        read.id,
+        200,
+        "",
+        &read_back("CANCELED", "0", "BOTH").replace(&format!("{LINK}B"), &entry),
+    );
+    let leg = h.take("/papi/v1/um/algo/algoOrder");
+    // Binance order 76 once carried the same client ID; it is not entry 77.
+    h.message(
+        "/pm/ws",
+        &entry_frame("PARTIALLY_FILLED", "TRADE", "0.004")
+            .replace(&format!("{LINK}B"), &entry)
+            .replace(r#""i":77"#, r#""i":76"#),
+    );
+    assert_eq!(h.engine.store().order(&entry).unwrap().filled, 0.0);
+    h.reply(
+        leg.id,
+        200,
+        "",
+        &algo_row(301, 's', "STOP_MARKET", true, "BOTH").replace(LINK, PM_LINK),
+    );
+    let delete = h.take("/papi/v1/um/algo/order");
+    assert_eq!(delete.method, Method::Delete);
+    assert_eq!(param(&delete.url, "algoId").as_deref(), Some("301"));
+    h.reply(delete.id, 200, "", r#"{"complete":true}"#);
+    h.pm_cancel_proof(301, &format!("{PM_LINK}s"), "BTCUSDT");
+    assert!(
+        matches!(h.result(9), Some(Ok(_))),
+        "{:?} {:?}",
+        h.result(9),
+        h.failures
+    );
+}
+
+#[test]
+fn a_negative_read_back_fill_is_not_proof_of_zero() {
+    let mut h = ready(&format!("{LINK}B"));
+    h.now += SETTLED_MS;
+    cancel_and_read(&mut h, 9, "CANCELED", "-0.004");
+    assert!(!h.has_request("algoOrder"), "{:?}", h.paths());
+    let (text, _) = failure_text(&h, 9);
+    assert!(
+        text.contains("unreadable fill size") && text.contains("may still be open"),
+        "{text}"
+    );
+}
+
+/// A payload-signer engine: private REST only, so no stream can drop.
+fn rest_only_ready() -> Harness {
+    let mut engine = support::engine(Options {
+        key: Some("api-key".into()),
+        secret: Some("secret".into()),
+        ..Options::default()
+    });
+    engine
+        .set_private_feed_policy(safe_cex_engine::signing_policy::PrivateFeedPolicy::RestOnly)
+        .unwrap();
+    engine
+        .set_public_feed_policy(safe_cex_engine::PublicFeedPolicy::Direct)
+        .unwrap();
+    let mut h = Harness::from_engine(engine);
+    let rows = format!("[{}]", entry_row(&format!("{LINK}B"), "0"));
+    while let Some(request) = h.requests.first() {
+        let path = request.url.split('?').next().unwrap().to_owned();
+        let body = match path.rsplit('/').next().unwrap() {
+            "exchangeInfo" => support::EXCHANGE_INFO.to_owned(),
+            "leverageBracket" => r#"[{"symbol":"BTCUSDT","brackets":[{"bracket":1,"initialLeverage":125,"notionalCap":50000}]}]"#.to_owned(),
+            "24hr" => support::DAILY.to_owned(),
+            "bookTicker" => support::BOOK_TICKERS.to_owned(),
+            "premiumIndex" => support::PREMIUM.to_owned(),
+            "dual" => r#"{"dualSidePosition":false}"#.to_owned(),
+            "positionRisk" | "openAlgoOrders" => "[]".to_owned(),
+            "symbolConfig" => SYMBOL_CONFIG.to_owned(),
+            "account" => ACCOUNT.to_owned(),
+            "openOrders" => rows.clone(),
+            other => panic!("unexpected REST-only request: {other}"),
+        };
+        h.respond(&path, 200, &body);
+    }
+    for path in ["/public/ws", "/market/ws"] {
+        if let Some(socket) = h.socket(path) {
+            h.event(Event::WsOpened { socket });
+        }
+    }
+    h.answer_open_position_read();
+    h.requests.clear();
+    h
+}
+
+#[test]
+fn a_rest_only_engine_cascades_on_the_read_back() {
+    let mut h = rest_only_ready();
+    assert!(h.socket("/private/ws").is_none());
+    h.now += SETTLED_MS;
+    cancel_and_read(&mut h, 9, "CANCELED", "0");
+    for (mark, algo, kind) in [('s', 201, "STOP_MARKET"), ('t', 202, "TAKE_PROFIT_MARKET")] {
+        let read = take_leg_read(&mut h, mark);
+        h.reply(read.id, 200, "", &algo_row(algo, mark, kind, true, "BOTH"));
+        let cancel = take_leg_cancel(&mut h, algo);
+        h.reply(
+            cancel.id,
+            200,
+            "",
+            &format!(r#"{{"algoId":{algo},"code":"200","msg":"success"}}"#),
+        );
+    }
+    assert_eq!(h.result(9), Some(&Ok("[]".to_owned())), "{:?}", h.failures);
 }

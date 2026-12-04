@@ -766,12 +766,7 @@ impl BinanceFutures {
         {
             return Err("Invalid Binance lookup order".into());
         }
-        let key = if self.options.portfolio_margin {
-            client_order_id.clone()
-        } else {
-            row.order_id.to_string()
-        };
-        self.observe_entry_fill(&symbol, Some(row.order_id), Some(&key), filled);
+        self.observe_entry_fill(&symbol, row.order_id, Some(&client_order_id), filled);
         let kind = row
             .orig_type
             .as_deref()
@@ -1239,8 +1234,9 @@ impl BinanceFutures {
                         })
                     })?;
                     for row in &rows {
-                        let native = row.order_id.parse().ok();
-                        self.observe_entry_fill(&row.symbol, native, Some(&row.order_id), row.qty);
+                        if let Ok(native) = row.order_id.parse() {
+                            self.observe_entry_fill(&row.symbol, native, None, row.qty);
+                        }
                     }
                     let gap = windows.gap(native, *limit, "fill");
                     rows.retain(|row| !windows.seen.contains(&row.id));
@@ -1287,8 +1283,9 @@ impl BinanceFutures {
                         })
                     })?;
                     for row in &rows {
-                        let native = row.id.parse().ok();
-                        self.observe_entry_fill(&row.symbol, native, Some(&row.id), row.filled);
+                        if let Ok(native) = row.id.parse() {
+                            self.observe_entry_fill(&row.symbol, native, None, row.filled);
+                        }
                     }
                     let gap = windows.gap(native, *limit, "order");
                     rows.retain(|row| !windows.seen.contains(&row.id));

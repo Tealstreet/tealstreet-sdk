@@ -145,7 +145,7 @@ same `CancelOrders`/`CancelOrdersWithSymbols` command:
 1. cancels the entry as before;
 2. reads it back (`GET order`, by `orderId`, or by `origClientOrderId` on PM).
    An unlinked client ID ends the cascade there;
-3. if Binance reports `CANCELED` with `executedQty` 0, reads each leg the entry
+3. if Binance reports `CANCELED` with `executedQty` exactly 0, reads each leg the entry
    names by its `clientAlgoId` (`GET algoOrder`);
 4. cancels a leg only if it is `NEW`, carries the exact linked ID and symbol, is
    on the entry's opposite side, and is reduce-only or on the entry's hedge
@@ -155,22 +155,36 @@ same `CancelOrders`/`CancelOrdersWithSymbols` command:
    order, so it is named, never counted as resolved. A cascaded PM
    leg's cancel is proven like any PM algo cancel (see PM algo cancel read-back).
 
-**A possible fill always wins** (TEAL-178). Each cascading entry has one fill
-record for its command, and one check reads it. Every source that can report
-the entry's cumulative fill writes to the record before its own acceptance
-checks run: order frames, open-orders rows, cancel and modify answers,
-read-backs, client-ID lookups, and order and fill history reads. So a row those
-checks reject, such as an open-orders census refused because the cancel already
-ended the entry, still counts. The record is kept only for entries a running
-command watches, and is dropped when the command ends. The check also reads the
-entry's store row or lost copy, and Binance's per-order fill evidence from before
-the command. The cascade keeps each entry's Binance ID itself, from planning or
-its read-back.
+**A possible fill always wins** (TEAL-178). Every source that can report an
+order's cumulative fill feeds one intake before its own acceptance checks run:
+order frames, open-orders rows, cancel and modify answers, read-backs,
+client-ID lookups, and order and fill history reads. So a row those checks
+reject, such as an open-orders census refused because the cancel already ended
+the entry, still counts.
+- The intake keeps a linked order's reported fill (or any fill whose report has
+  no client ID) by symbol and Binance ID, across commands, for the 1,024 most
+  recent orders. A cascade starts from it, so a fill reported before the cancel,
+  or seen by an earlier cancel of the same entry, still fences it.
+- While a command runs, each cascading entry also has its own fill record. It is
+  dropped when the command ends.
+- A report counts as the entry's fill only when its symbol and Binance ID are the
+  entry's. Another Binance order that reused the entry's client ID (PM) is not
+  the entry. When the entry's Binance ID is not yet known, a report matching only
+  its client ID is doubt.
+- An order update or open-orders row that names the entry but cannot be read,
+  or a fill that is not a non-negative number, is doubt. So is a private order
+  update naming no readable order, or a private message that is not JSON: every
+  running cascade's entry may have filled.
+
+The check also reads the entry's store row or lost copy, and Binance's per-order
+fill evidence. The cascade keeps each entry's Binance ID itself, from planning
+or its read-back.
 
 The entry also counts as possibly filled when the private stream is down as the
 command plans, or drops while it runs. This includes a close, an idle timeout and
 `listenKeyExpired`. A frame-fed engine owns no stream; its frames reach the store
-directly.
+directly. A REST-only engine (a payload signer) has no private stream either, so
+its cascade rests on Binance's read-back, as before TEAL-178.
 
 The check runs at the read-back, at each leg read, before each leg cancel is sent,
 and once more as the command ends. A possible fill keeps every leg not yet
@@ -182,8 +196,9 @@ has ended cannot change its result.
 An unprotected note opens with "We couldn’t confirm this order. Check Open Orders
 and Positions before trying again." This is NX's `UNKNOWN_ORDER_OUTCOME_MESSAGE`,
 which keeps the notice on screen. The phrase is true here: Binance read the
-entry back as cancelled unfilled, yet it may have filled. Unprotected notes come
-first in the detail.
+entry back as cancelled unfilled, yet it may have filled. A doubt note that kept
+every leg opens with it too, for the same reason. Only a reported fill that kept
+the legs is informational. Unprotected notes come first in the detail.
 
 A rowless own order's stand-in (see Lost-row cancels) is read back too on
 USD-M and COIN-M, since only Binance's row shows its link; on PM its client ID

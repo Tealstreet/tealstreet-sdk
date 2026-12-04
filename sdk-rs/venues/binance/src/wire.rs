@@ -439,6 +439,22 @@ pub struct OrderUpdateEvent<'a> {
     pub o: OrderUpdate<'a>,
 }
 
+/// Only the order an `ORDER_TRADE_UPDATE` names, for one that fails to decode whole.
+#[derive(Deserialize)]
+pub struct OrderIdentityEvent<'a> {
+    #[serde(borrow)]
+    pub o: OrderIdentity<'a>,
+}
+
+#[derive(Deserialize)]
+pub struct OrderIdentity<'a> {
+    pub i: Id,
+    #[serde(borrow)]
+    pub s: Str<'a>,
+    #[serde(borrow, default)]
+    pub c: Option<Str<'a>>,
+}
+
 /// `ORDER_TRADE_UPDATE.o`.
 #[derive(Deserialize)]
 pub struct OrderUpdate<'a> {

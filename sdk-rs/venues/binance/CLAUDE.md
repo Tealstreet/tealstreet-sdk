@@ -9,6 +9,8 @@ the band check and the modify-count limit: `sdk-rs/venues/binance/README.md` "Li
 
 Cancelling an unfilled single-lot Binance USD-M, COIN-M or PM bracket entry also cancels
 its linked algo TP/SL (TEAL-178); a partly filled entry keeps them. Every fill source
-feeds the command's one fill record before its own checks, and a private stream drop
-counts as a possible fill; either outranks a zero-fill read.
+feeds one bounded intake before its own checks, kept across commands by Binance ID.
+Only a report with the entry's Binance ID is its fill; a client-ID-only match, an
+unreadable update or a dropped stream is doubt. Either outranks a zero-fill read.
+REST-only engines have no stream to drop.
 Link and failure rules: `sdk-rs/venues/binance/README.md` "Entry-cancel TP/SL cascade".

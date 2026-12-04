@@ -291,12 +291,11 @@ struct Cascade {
     settled: bool,
     /// Legs the cascade cancelled.
     cut: Vec<OrderType>,
-    /// The largest cumulative fill any source reported for the entry since this
-    /// command planned it, whether or not that source's row was accepted.
+    /// The largest cumulative fill any source reported for the entry, from the
+    /// retained record as the command planned it and every report since.
     seen_fill: f64,
-    /// The private stream dropped while this command ran: a fill it would have
-    /// carried may be lost, so the entry may have filled.
-    lapsed: bool,
+    /// Why the entry may have filled without a proven report of it.
+    doubt: Option<Doubt>,
     /// Evidence the entry may have filled: it cancels no more legs, and says so once.
     fenced: Option<FillEvidence>,
 }
@@ -304,10 +303,76 @@ struct Cascade {
 /// Why a cascade treats its entry as possibly filled (TEAL-178).
 #[derive(Clone, Copy, PartialEq)]
 enum FillEvidence {
-    /// A source reported a fill.
+    /// A source proven to be about this entry reported a fill.
     Fill,
+    Doubt(Doubt),
+}
+
+/// A fill this entry may have had that no proven report shows.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Doubt {
+    /// The private stream was down as the command planned.
+    Down,
     /// The private stream dropped, so a fill may have gone unreported.
     Lapse,
+    /// A private order update, or a row naming the entry, could not be read.
+    Unreadable,
+    /// A fill was reported under the entry's client ID but not its Binance ID.
+    Unmatched,
+}
+
+/// How a fill report's identity relates to a cascade's entry.
+#[derive(PartialEq)]
+enum EntryMatch {
+    /// Its Binance ID and symbol are the entry's.
+    Proven,
+    /// Only its client ID is the entry's: the entry's Binance ID is not known yet.
+    Ambiguous,
+}
+
+/// Distinct orders whose reported fill is retained past their command.
+const REPORTED_FILLS: usize = 1_024;
+
+/// Every fill a source reported for a linked order, before that source's own
+/// checks, by symbol and Binance ID with its client ID. Kept across commands so
+/// a row a census refused still fences a later cascade; the oldest goes first.
+#[derive(Default)]
+pub(crate) struct ReportedFills {
+    fills: HashMap<(String, u64), (f64, Option<String>)>,
+    order: VecDeque<(String, u64)>,
+}
+
+impl ReportedFills {
+    fn record(&mut self, symbol: &str, native: u64, client: Option<&str>, filled: f64) {
+        let key = (symbol.to_owned(), native);
+        if let Some((seen, known)) = self.fills.get_mut(&key) {
+            *seen = seen.max(filled);
+            if known.is_none() {
+                *known = client.map(str::to_owned);
+            }
+            return;
+        }
+        if self.order.len() >= REPORTED_FILLS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.fills.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.fills.insert(key, (filled, client.map(str::to_owned)));
+    }
+
+    fn filled(&self, symbol: &str, native: u64) -> f64 {
+        self.fills
+            .get(&(symbol.to_owned(), native))
+            .map_or(0.0, |(filled, _)| *filled)
+    }
+
+    /// Whether a fill was reported under this client ID, for any Binance ID.
+    fn under_client(&self, symbol: &str, client: &str) -> bool {
+        self.fills
+            .iter()
+            .any(|((s, _), (_, c))| s == symbol && c.as_deref() == Some(client))
+    }
 }
 
 impl Cascade {
@@ -348,7 +413,23 @@ impl Cascade {
             .copied()
             .filter(|kind| !self.cut.contains(kind))
             .collect();
-        let lapse = "Binance’s order stream dropped during the cancel, so entry";
+        let may_have = |doubt: Doubt| -> String {
+            let entry = &self.entry;
+            match doubt {
+                Doubt::Down => format!(
+                    "Binance’s order stream was down during the cancel, so entry {entry} may have filled"
+                ),
+                Doubt::Lapse => format!(
+                    "Binance’s order stream dropped during the cancel, so entry {entry} may have filled"
+                ),
+                Doubt::Unreadable => format!(
+                    "Binance sent an update about entry {entry} during the cancel that couldn’t be read, so it may have filled"
+                ),
+                Doubt::Unmatched => format!(
+                    "Binance reported a fill under entry {entry}’s client ID that couldn’t be tied to the entry, so it may have filled"
+                ),
+            }
+        };
         if self.cut.is_empty() {
             let stay = if kept.len() > 1 { "stay" } else { "stays" };
             return Note::Open(match evidence {
@@ -357,9 +438,11 @@ impl Cascade {
                     self.entry,
                     names(kept)
                 ),
-                FillEvidence::Lapse => format!(
-                    "{lapse} {} may have filled, so its {} {stay} open. Check your position and open orders",
-                    self.entry,
+                // Unconfirmed, so it keeps NX's persistent wording.
+                FillEvidence::Doubt(doubt) => format!(
+                    "{} {}. Its {} {stay} open",
+                    bracket_link::UNCONFIRMED_ORDER,
+                    may_have(doubt),
                     names(kept)
                 ),
             });
@@ -376,7 +459,7 @@ impl Cascade {
         };
         let filled = match evidence {
             FillEvidence::Fill => format!("Entry {} filled during the cancel", self.entry),
-            FillEvidence::Lapse => format!("{lapse} {} may have filled", self.entry),
+            FillEvidence::Doubt(doubt) => may_have(doubt),
         };
         Note::Unprotected {
             entry: self.entry.clone(),
@@ -628,6 +711,8 @@ pub struct TradingState {
     /// PERCENT_PRICE or PERCENT_PRICE_BY_SIDE by symbol, checked before a cancel-replace.
     pub(crate) price_band: HashMap<String, PriceBand>,
     jobs: HashMap<CommandId, Job>,
+    /// Fills reported for linked orders, kept past their command (TEAL-178).
+    reported_fills: ReportedFills,
     /// While an amendment plans its replacement: the original row's hedge side.
     amended_position_side: Option<&'static str>,
     /// A trailing put-back's native parameters, restored rather than recomputed.
@@ -1006,8 +1091,11 @@ impl BinanceFutures {
             );
             return;
         }
-        // Frame-fed engines own no stream: their frames reach the store directly.
-        let lapsed = !cx.frame_fed() && !self.connection_ref(crate::Channel::Private).open;
+        // Frame-fed and REST-only engines own no stream: frames reach a frame-fed
+        // store directly, and a REST-only cascade rests on Binance's read-back.
+        let lapsed = cx.private_feed_policy().streaming()
+            && !cx.frame_fed()
+            && !self.connection_ref(crate::Channel::Private).open;
         let (id, plan) = match command {
             Command::PlaceOrders { command, orders } => (command, self.plan_place(cx, &orders)),
             Command::CancelOrders { command, ids } => {
@@ -2852,11 +2940,12 @@ impl BinanceFutures {
                     let Some(link) = link_layout.entry(Some(&row.client_order_id)) else {
                         return Ok(EntryReadBack::Unlinked);
                     };
+                    // Only an exact zero proves the entry unfilled.
                     let filled = row
                         .executed_qty
                         .parse::<f64>()
                         .ok()
-                        .filter(|n| n.is_finite())
+                        .filter(|n| n.is_finite() && *n >= 0.0)
                         .ok_or("unreadable fill size")?;
                     if filled > 0.0 {
                         // A partly filled entry keeps its legs for the filled part. Its
@@ -3134,7 +3223,12 @@ impl BinanceFutures {
         ack: &CancelAck,
     ) {
         let (amount, filled) = cancel_quantities(ack).expect("validated read-back quantities");
-        self.observe_entry_fill(&ack.symbol, Some(ack.order_id), Some(&target.id), filled);
+        self.observe_entry_fill(
+            &ack.symbol,
+            ack.order_id,
+            self.report_client(target, ack),
+            filled,
+        );
         let now = cx.now;
         let inverse = self.is_inverse();
         if self.cancel_target_is_current(cx, target, false) {
@@ -3169,8 +3263,8 @@ impl BinanceFutures {
     }
 
     /// The one place a cascade decides whether its entry may have filled: its
-    /// row or lost copy, the fills every source fed this command's record, the
-    /// session's native fill evidence, or a private stream that dropped (TEAL-178).
+    /// row or lost copy, the fills every source reported for it, in this command or
+    /// before, the session's native fill evidence, or doubt (TEAL-178).
     fn entry_fill_evidence(
         &self,
         store: Option<&Store>,
@@ -3183,65 +3277,144 @@ impl BinanceFutures {
                 .chain(store.lost_order(&cascade.entry))
                 .any(|order| order.filled != 0.0)
         });
+        let native = self.entry_native(cascade);
         let filled = stored
             || cascade.seen_fill > 0.0
-            || self
-                .entry_native(cascade)
-                .is_some_and(|native| self.known_native_filled(&cascade.symbol, native) > 0.0);
+            || native.is_some_and(|native| {
+                self.known_native_filled(&cascade.symbol, native) > 0.0
+                    || self.trading.reported_fills.filled(&cascade.symbol, native) > 0.0
+            });
         if filled {
-            Some(FillEvidence::Fill)
+            return Some(FillEvidence::Fill);
+        }
+        let unmatched = native.is_none()
+            && self
+                .trading
+                .reported_fills
+                .under_client(&cascade.symbol, &cascade.entry);
+        cascade
+            .doubt
+            .or(unmatched.then_some(Doubt::Unmatched))
+            .map(FillEvidence::Doubt)
+    }
+
+    /// The client ID a cancel or modify answer reports for `target`: PM names its
+    /// orders by it.
+    fn report_client<'a>(&self, target: &'a CancelTarget, ack: &'a CancelAck) -> Option<&'a str> {
+        if self.options.portfolio_margin {
+            Some(&target.id)
         } else {
-            cascade.lapsed.then_some(FillEvidence::Lapse)
+            ack.client_order_id.as_deref()
         }
     }
 
-    /// The one way a reported fill reaches the cascades in flight. Every source
-    /// that can show an order's cumulative fill (order frames, open-orders rows,
-    /// cancel and modify answers, read-backs, history reads) calls this before its
-    /// own acceptance checks, which may discard the row. Only an entry a running
-    /// command watches keeps anything, and only until that command ends.
+    /// Whether a report for `symbol`, Binance ID `native` and client ID `client`
+    /// is about the cascade's entry. A known Binance ID decides alone, so another
+    /// incarnation of its client ID is not the entry's.
+    fn entry_match(
+        &self,
+        cascade: &Cascade,
+        symbol: &str,
+        native: Option<u64>,
+        client: Option<&str>,
+    ) -> Option<EntryMatch> {
+        if cascade.symbol != symbol {
+            return None;
+        }
+        match (self.entry_native(cascade), native) {
+            (Some(own), Some(native)) => (own == native).then_some(EntryMatch::Proven),
+            _ => (client == Some(cascade.entry.as_str())).then_some(EntryMatch::Ambiguous),
+        }
+    }
+
+    /// The one way a reported fill reaches the cascades. Every source that can show
+    /// an order's cumulative fill (order frames, open-orders rows, cancel and modify
+    /// answers, read-backs, history reads) calls this before its own acceptance
+    /// checks, which may discard the row. A linked order's fill is retained past
+    /// its command; a running cascade counts it only when it is proven the entry's.
+    /// A fill that is not a readable non-negative number is doubt.
     pub(crate) fn observe_entry_fill(
         &mut self,
         symbol: &str,
-        native: Option<u64>,
-        id: Option<&str>,
+        native: u64,
+        client: Option<&str>,
         filled: f64,
     ) {
-        if !(filled.is_finite() && filled > 0.0) {
+        if filled == 0.0 {
             return;
         }
-        let watching: Vec<(CommandId, usize)> = self
-            .trading
+        if !(filled.is_finite() && filled > 0.0) {
+            self.doubt_entry(symbol, Some(native), client, Doubt::Unreadable);
+            return;
+        }
+        let Some(link) = self.link() else {
+            return;
+        };
+        if client.is_none_or(|client| link.entry(Some(client)).is_some()) {
+            self.trading
+                .reported_fills
+                .record(symbol, native, client, filled);
+        }
+        for (command, index, matched) in self.watching(symbol, Some(native), client) {
+            if let Some(job) = self.trading.jobs.get_mut(&command) {
+                let cascade = &mut job.cascade[index];
+                match matched {
+                    EntryMatch::Proven => cascade.seen_fill = cascade.seen_fill.max(filled),
+                    EntryMatch::Ambiguous => {
+                        cascade.doubt.get_or_insert(Doubt::Unmatched);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A report about this identity could not be read: each running cascade it may
+    /// be about counts its entry as possibly filled. No identity at all is every one's.
+    pub(crate) fn doubt_entry(
+        &mut self,
+        symbol: &str,
+        native: Option<u64>,
+        client: Option<&str>,
+        doubt: Doubt,
+    ) {
+        for (command, index, _) in self.watching(symbol, native, client) {
+            if let Some(job) = self.trading.jobs.get_mut(&command) {
+                job.cascade[index].doubt.get_or_insert(doubt);
+            }
+        }
+    }
+
+    /// The private stream dropped, its listen key expired, or it sent an order
+    /// update that names no readable order: every running cascade may have missed
+    /// a fill, so its entry may have filled.
+    pub(crate) fn doubt_cascades(&mut self, doubt: Doubt) {
+        for job in self.trading.jobs.values_mut() {
+            for cascade in &mut job.cascade {
+                cascade.doubt.get_or_insert(doubt);
+            }
+        }
+    }
+
+    /// Each running cascade a report's identity may be about, and how surely.
+    fn watching(
+        &self,
+        symbol: &str,
+        native: Option<u64>,
+        client: Option<&str>,
+    ) -> Vec<(CommandId, usize, EntryMatch)> {
+        self.trading
             .jobs
             .iter()
             .flat_map(|(command, job)| {
                 job.cascade
                     .iter()
                     .enumerate()
-                    .filter(|(_, cascade)| {
-                        cascade.symbol == symbol
-                            && (id == Some(cascade.entry.as_str())
-                                || native.is_some_and(|n| self.entry_native(cascade) == Some(n)))
+                    .filter_map(|(index, cascade)| {
+                        self.entry_match(cascade, symbol, native, client)
+                            .map(|matched| (*command, index, matched))
                     })
-                    .map(|(index, _)| (*command, index))
             })
-            .collect();
-        for (command, index) in watching {
-            if let Some(job) = self.trading.jobs.get_mut(&command) {
-                let cascade = &mut job.cascade[index];
-                cascade.seen_fill = cascade.seen_fill.max(filled);
-            }
-        }
-    }
-
-    /// The private stream dropped or its listen key expired: every running
-    /// cascade may have missed a fill frame, so its entry may have filled.
-    pub(crate) fn lapse_cascades(&mut self) {
-        for job in self.trading.jobs.values_mut() {
-            for cascade in &mut job.cascade {
-                cascade.lapsed = true;
-            }
-        }
+            .collect()
     }
 
     /// Whether the cascade of `command`'s entry `index` is fenced, fencing it now
@@ -3327,10 +3500,11 @@ impl BinanceFutures {
                 call: Call::CascadeEntry(job.cascade.len()),
                 roles: Vec::new(),
             }]);
+            let native = self.cancel_target(order).native;
             job.cascade.push(Cascade {
                 entry: order.id.clone(),
                 symbol: order.symbol.clone(),
-                native: self.cancel_target(order).native,
+                native,
                 linked: entry.is_some(),
                 legs: entry
                     .as_ref()
@@ -3341,8 +3515,11 @@ impl BinanceFutures {
                 position_side: String::new(),
                 settled: false,
                 cut: Vec::new(),
-                seen_fill: 0.0,
-                lapsed,
+                // A fill reported before this command, even in a row its checks refused.
+                seen_fill: native.map_or(0.0, |native| {
+                    self.trading.reported_fills.filled(&order.symbol, native)
+                }),
+                doubt: lapsed.then_some(Doubt::Down),
                 fenced: None,
             });
         }
@@ -3427,7 +3604,12 @@ impl BinanceFutures {
             orig_client_order_id: None,
         };
         let (amount, filled) = cancel_quantities(&ack)?;
-        self.observe_entry_fill(&ack.symbol, Some(ack.order_id), Some(&target.id), filled);
+        self.observe_entry_fill(
+            &ack.symbol,
+            ack.order_id,
+            self.report_client(target, &ack),
+            filled,
+        );
         let ended = match ack.status.as_str() {
             "NEW" | "PARTIALLY_FILLED" | "FILLED" => None,
             "CANCELED" => Some("was cancelled"),
@@ -5639,7 +5821,12 @@ impl BinanceFutures {
         ack: &CancelAck,
     ) -> bool {
         let (amount, filled) = cancel_quantities(ack).expect("validated cancellation quantities");
-        self.observe_entry_fill(&ack.symbol, Some(ack.order_id), Some(&target.id), filled);
+        self.observe_entry_fill(
+            &ack.symbol,
+            ack.order_id,
+            self.report_client(target, ack),
+            filled,
+        );
         let now = cx.now;
         let inverse = self.is_inverse();
         let mut final_filled = filled.max(self.known_native_filled(&ack.symbol, ack.order_id));
@@ -6542,5 +6729,28 @@ mod notification_display_tests {
             assert_eq!(rendered.kind, refusal.kind);
             assert_eq!(rendered.venue_code, refusal.venue_code);
         }
+    }
+}
+
+#[cfg(test)]
+mod reported_fills_tests {
+    use super::{REPORTED_FILLS, ReportedFills};
+
+    #[test]
+    fn the_retained_fills_stay_bounded_and_keep_the_largest_report() {
+        let mut fills = ReportedFills::default();
+        fills.record("BTCUSDT", 77, Some("linked"), 0.004);
+        fills.record("BTCUSDT", 77, None, 0.002);
+        assert_eq!(fills.filled("BTCUSDT", 77), 0.004);
+        assert!(fills.under_client("BTCUSDT", "linked"));
+        assert!(!fills.under_client("ETHUSDT", "linked"));
+        for native in 0..REPORTED_FILLS as u64 {
+            fills.record("ETHUSDT", native, None, 1.0);
+        }
+        assert_eq!(fills.fills.len(), REPORTED_FILLS);
+        assert_eq!(fills.order.len(), REPORTED_FILLS);
+        // The oldest order went first.
+        assert_eq!(fills.filled("BTCUSDT", 77), 0.0);
+        assert_eq!(fills.filled("ETHUSDT", 0), 1.0);
     }
 }
