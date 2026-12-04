@@ -87,7 +87,12 @@ fn an_accepted_tpsl_edit_that_drops_the_other_leg_is_a_typed_error() {
         "amend-tpsl",
         r#"{"code":"0","msg":"success","data":{"tpslId":"500","code":"0","msg":null}}"#,
     );
-    h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":null,"slTriggerPrice":"56000","size":"4","state":"live"}]}"#);
+    every_read(
+        &mut h,
+        "orders-tpsl-pending",
+        200,
+        r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":null,"slTriggerPrice":"56000","size":"4","state":"live"}]}"#,
+    );
     let error = failure(&h).expect("the read-back disagrees");
     assert!(
         error.message.contains("does not read as edited")
@@ -127,8 +132,7 @@ fn a_failed_read_back_is_typed_apart_from_a_mismatch() {
         "amend-tpsl",
         r#"{"code":"0","msg":"success","data":{"tpslId":"500","code":"0","msg":null}}"#,
     );
-    let read = h.take("orders-tpsl-pending");
-    h.respond_status(read, 503, "");
+    every_read(&mut h, "orders-tpsl-pending", 503, "");
     let error = failure(&h).expect("unconfirmed");
     assert!(
         error.message.contains("could not be read back"),
@@ -213,7 +217,12 @@ fn an_attached_edit_that_moved_the_entry_is_a_typed_error() {
         r,
         r#"{"code":"0","msg":"success","data":{"orderId":"12","code":"0","msg":null}}"#,
     );
-    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"59000","size":"10","tpTriggerPrice":"66000","slTriggerPrice":"55000","state":"live"}}"#);
+    every_read(
+        &mut h,
+        "order-detail",
+        200,
+        r#"{"code":"0","data":{"orderId":"12","price":"59000","size":"10","tpTriggerPrice":"66000","slTriggerPrice":"55000","state":"live"}}"#,
+    );
     let error = failure(&h).expect("the entry moved");
     assert!(
         error.message.contains("price reads 59000"),
@@ -426,8 +435,10 @@ fn a_resize_that_reads_back_at_the_old_size_is_unconfirmed() {
         "amend-order",
         r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
     );
-    h.reply(
+    every_read(
+        &mut h,
         "order-detail",
+        200,
         r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","state":"live"}}"#,
     );
     let error = failure(&h).expect("the size did not move");
@@ -643,7 +654,12 @@ fn an_attached_entry_move_that_reads_back_without_a_leg_is_unknown() {
         r,
         r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
     );
-    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"","state":"live"}}"#);
+    every_read(
+        &mut h,
+        "order-detail",
+        200,
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"","state":"live"}}"#,
+    );
     let error = failure(&h).expect("the lost leg");
     assert!(
         error.message.contains("does not read as edited")
@@ -666,7 +682,7 @@ fn attached_move_reads(h: &mut Harness, detail: &str) {
         r,
         r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
     );
-    h.reply("order-detail", detail);
+    every_read(h, "order-detail", 200, detail);
 }
 
 fn unconfirmed(h: &Harness, reason: &str) {
@@ -847,8 +863,10 @@ fn an_unverified_limit_amend_reports_no_order() {
         "amend-order",
         r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
     );
-    h.reply(
+    every_read(
+        &mut h,
         "order-detail",
+        200,
         r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","state":"live"}}"#,
     );
     let error = failure(&h).expect("the edit did not read back");
@@ -905,8 +923,10 @@ fn an_unproven_limit_amend_leaves_the_stored_row() {
         "amend-order",
         r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
     );
-    h.reply(
+    every_read(
+        &mut h,
         "order-detail",
+        200,
         r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","state":"live"}}"#,
     );
     assert!(failure(&h).is_some());
@@ -1473,4 +1493,112 @@ fn a_fill_during_a_resize_leaves_the_new_total_less_every_fill() {
     h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"partially_canceled","filledSize":"4"}}"#);
     let replacement = h.take("batch-orders");
     assert_eq!(body(&replacement)[0]["size"], "8", "12 total less 4 filled");
+}
+
+/// Fires the pause BloFin's read-back waits before reading an accepted edit again.
+fn fire_next_timer(h: &mut Harness) {
+    let (timer, at) = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms > h.now => Some((*timer, *at_ms)),
+            _ => None,
+        })
+        .expect("a pause before the next read");
+    h.handle(at, Event::TimerFired { timer });
+    h.collect();
+}
+
+/// Answers each bounded read-back of an accepted edit with the same reply until the edit ends.
+fn every_read(h: &mut Harness, path: &str, status: u16, body: &str) {
+    for _ in 0..10 {
+        let read = h.take(path);
+        h.respond_status(read, status, body);
+        if done(h) || failure(h).is_some() {
+            return;
+        }
+        fire_next_timer(h);
+    }
+    panic!("the read-back never settled");
+}
+
+const MOVE_ACK: &str = r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#;
+const STILL_AT_60000: &str =
+    r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","state":"live"}}"#;
+const MOVED_TO_61000: &str =
+    r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live"}}"#;
+
+/// Sentry ETG: BloFin reports an amend's result on the orders channel (`amendResult`),
+/// so an `order-detail` read right after the ack can still show the old price. It is
+/// read again before the edit is called unconfirmed.
+#[test]
+fn a_read_back_still_showing_the_old_price_is_read_again() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply("amend-order", MOVE_ACK);
+    h.reply("order-detail", STILL_AT_60000);
+    assert!(
+        failure(&h).is_none(),
+        "{:?}",
+        failure(&h).map(|e| e.message)
+    );
+    assert!(!done(&h));
+    fire_next_timer(&mut h);
+    h.reply("order-detail", MOVED_TO_61000);
+    assert_eq!(
+        result(&h).as_deref(),
+        Some(r#"["12"]"#),
+        "{:?}",
+        failure(&h).map(|e| e.message)
+    );
+    let row = h.e.store().order("12").expect("the limit").clone();
+    assert_eq!(row.price, 61000.0);
+    assert!(!h.pending.iter().any(|r| r.url.contains("amend-order")));
+    assert!(!destructive(&h));
+}
+
+#[test]
+fn an_unreadable_read_back_is_read_again() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply("amend-order", MOVE_ACK);
+    let read = h.take("order-detail");
+    h.respond_status(read, 503, "");
+    assert!(
+        failure(&h).is_none(),
+        "{:?}",
+        failure(&h).map(|e| e.message)
+    );
+    fire_next_timer(&mut h);
+    h.reply("order-detail", MOVED_TO_61000);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+}
+
+/// The re-reads are bounded: an edit that never shows is reported once they run
+/// out, with no second amend, cancel or re-place.
+#[test]
+fn a_read_back_that_never_shows_the_edit_is_unconfirmed_after_bounded_reads() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    let start = h.now;
+    h.reply("amend-order", MOVE_ACK);
+    for _ in 0..2 {
+        h.reply("order-detail", STILL_AT_60000);
+        assert!(failure(&h).is_none());
+        fire_next_timer(&mut h);
+    }
+    h.reply("order-detail", STILL_AT_60000);
+    unconfirmed(&h, "price reads 60000, expected 61000");
+    assert!(
+        h.now - start <= 1_000.0,
+        "bounded wait: {} ms",
+        h.now - start
+    );
+    assert!(!h.pending.iter().any(|r| r.url.contains("order-detail")));
+    assert_eq!(limit_status(&h), safe_cex_engine::model::OrderStatus::Open);
+    assert_eq!(h.e.store().order("12").unwrap().price, 60000.0);
 }

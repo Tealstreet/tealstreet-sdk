@@ -220,6 +220,8 @@ struct Job {
     restoring: bool,
     /// Re-reads of a cancelled original that did not yet read as cancelled.
     verify_reads: u8,
+    /// Re-reads of an accepted native edit that did not yet read as edited.
+    amend_reads: u8,
 }
 /// The amended order (and the entry it is attached to) as planned, and the
 /// replacement trigger's reference: the cancel goes only while all still hold.
@@ -848,6 +850,7 @@ impl Job {
             restore: VecDeque::new(),
             restoring: false,
             verify_reads: 0,
+            amend_reads: 0,
         }
     }
 }
@@ -3308,7 +3311,29 @@ impl Blofin {
             return self.end(cx, active, current, error);
         }
         if let Effect::VerifyAmend(check) = &request.step.effect {
-            return match amend_mismatch(&response, check) {
+            let fault = amend_mismatch(&response, check);
+            // BloFin reports an amend's result on its orders channel (`amendResult`), so a
+            // read straight after the ack can predate the edit (Sentry ETG): read it again.
+            if fault.is_some() && active.job.amend_reads + 1 < VERIFY_READS {
+                active.job.amend_reads += 1;
+                let next = serial(&request.step);
+                active.job.steps.push_front(request.step);
+                let plan = active.plan.clone().expect("live Plan");
+                return match cx.continue_serial_plan_after(
+                    &plan,
+                    &request.slot,
+                    &request.context,
+                    VERIFY_PAUSE_MS,
+                    next,
+                ) {
+                    Ok(()) => self.trading.active = Some(active),
+                    Err(reason) => {
+                        let error = VenueError::new(reason.venue_error().message);
+                        self.end(cx, active, current, error)
+                    }
+                };
+            }
+            return match fault {
                 None => {
                     self.apply_proven_amend(cx, check);
                     // A DELEGATED receipt settles an ID-less ordinary amend as Unknown (TEAL-215).
@@ -4117,7 +4142,8 @@ fn amend_mismatch(response: &Response<'_>, expected: &AmendCheck) -> Option<Read
     None
 }
 
-/// How many times the order a replacement cancelled is read before the edit gives up.
+/// How many times the order a replacement cancelled, or an accepted native edit, is
+/// read before the edit gives up.
 const VERIFY_READS: u8 = 3;
 const VERIFY_PAUSE_MS: u32 = 500;
 

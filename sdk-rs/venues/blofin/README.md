@@ -61,6 +61,12 @@ from. A read that is unreadable, unlisted or still resting may predate the cance
 and is repeated up to twice, 500 ms apart; a fill, or a read that never shows the
 cancel, ends the edit with no replacement sent.
 
+BloFin reports an amend's result on the orders channel (`amendResult`), so a read
+straight after the ack can still show the order as it was (Sentry ETG: accepted
+ETHUSDT limit moves read back at another price). A read-back that differs or cannot be
+read is repeated up to twice, 500 ms apart, before the accepted edit is reported
+unconfirmed. Nothing is re-sent or cancelled.
+
 An in-place edit whose read-back matches completes with the edited order's id, which
 it keeps; a DELEGATED receipt settles an ID-less ordinary amend as Unknown (TEAL-215,
 live 2026-12-02). An accepted edit that does not read back reports no id.
