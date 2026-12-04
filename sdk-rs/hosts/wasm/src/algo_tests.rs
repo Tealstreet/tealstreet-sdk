@@ -13,6 +13,8 @@ const WALL: f64 = 1_700_000_000_000.0;
 thread_local! {
     /// Cancels fail as a lost transport while set: the browser is offline.
     static CANCELS_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The venue states this minimum, finer than the market's 0.001, while set.
+    static VENUE_MINIMUM: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
 }
 
 struct TestVenue {
@@ -142,6 +144,22 @@ impl Venue for TestVenue {
     }
     fn books(&self) -> Box<dyn Iterator<Item = (&str, &Book)> + '_> {
         Box::new(std::iter::empty())
+    }
+    fn order_minimum(
+        &self,
+        market: &Market,
+        _: OrderType,
+    ) -> safe_cex_engine::order_minimum::OrderMinimum {
+        let minimum = safe_cex_engine::order_minimum::OrderMinimum::of_market(market);
+        VENUE_MINIMUM
+            .with(|cell| cell.get())
+            .map_or(minimum, |finer| {
+                safe_cex_engine::order_minimum::OrderMinimum {
+                    step: finer,
+                    amount: finer,
+                    ..minimum
+                }
+            })
     }
 }
 
@@ -503,6 +521,24 @@ fn a_twap_slice_fires_as_the_host_advances() {
     assert_eq!(placed.len(), 2, "the second slice 30 s later");
     assert!(placed.iter().all(|id| *id >= FIRST_COMMAND_ID));
     assert_ne!(placed[0], placed[1]);
+}
+
+#[test]
+fn the_twap_gate_reads_the_engines_venue_minimum() {
+    // 0.0005 slices: below the market's 0.001 step, above the venue's 0.0001.
+    VENUE_MINIMUM.with(|cell| cell.set(Some(0.0001)));
+    let (mut engine, commands) = engine();
+    engine.algo_start("acct", 0.0, WALL).unwrap();
+    let options = serde_json::json!({
+        "accountName": "acct", "activeMarket": { "symbol": "BTCUSDT" }, "size": 0.001,
+        "duration": 1, "ordersCount": 2, "side": "buy", "chaserDelay": 1000,
+        "reduceOnly": false, "randomnessPercentage": 0, "useLimitOrders": false,
+        "useChaserOrders": false,
+    });
+    let started = engine.algo_op("twap:start", &options.to_string(), 0.0, WALL);
+    VENUE_MINIMUM.with(|cell| cell.set(None));
+    started.unwrap();
+    assert_eq!(placements(&commands).len(), 1, "{:?}", emits(&mut engine));
 }
 
 #[test]
