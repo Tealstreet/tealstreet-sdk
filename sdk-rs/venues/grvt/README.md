@@ -117,9 +117,23 @@ entry's cancel is acknowledged, the same command:
 **A known fill always wins.** Any fill this session has seen for the entry
 (its store row or lost copy, an accepted order frame, or a `v1.fill` frame,
 by client or native ID) keeps its legs, even when a later read-back reports
-none. It is rechecked at the read-back, at the open-orders read and before
-each leg cancel is sent. A fill seen after one leg was already cancelled
-keeps the rest and names the cancelled leg so it can be placed again.
+none. It is rechecked at the read-back, at the open-orders read, before
+each leg cancel is sent, and once more as the command ends. A fill seen after
+a leg was already cancelled keeps any leg not yet sent and names each
+cancelled leg as possibly leaving the position unprotected, to be placed
+again. That command fails with outcome None, even when every cancel was
+acknowledged.
+
+A `v1.fill` frame is kept as evidence apart from the 1,000-fill dedup queue,
+for orders whose client ID is a linked entry's or unreadable. Past 1,000
+records, or twice its size after the last prune, it drops only fills whose
+order, named legs and running cascade are all gone, so its size follows the
+live orders.
+
+**After the command.** A fill GRVT reports only after the command ended
+cannot change its result. The last check runs as the final leg cancel's
+answer is handled, so this window is GRVT's own delivery delay; such a fill
+shows in the fill feed and position, and its cancelled legs stay cancelled.
 
 **A leg the user also cancels** stays the cascade's to report until its own
 cancel is acknowledged. If that cancel is refused or lost, the command names

@@ -95,8 +95,15 @@ pub(crate) struct Account {
     orders_timer: Option<TimerId>,
     positions_timer: Option<TimerId>,
     fills: HashSet<String>,
-    /// Accepted fill keys with their order's client and native IDs.
-    fill_queue: VecDeque<(String, String, String)>,
+    fill_queue: VecDeque<String>,
+    /// Client and native IDs of fill frames an entry-cancel cascade may act on
+    /// (TEAL-183). Kept while their order, its legs or the running cascade name
+    /// them, so fill-dedup eviction never erases an entry's execution.
+    entry_fills: Vec<(String, String)>,
+    /// `entry_fills`' length after its last prune; it is pruned again past twice that.
+    entry_fills_kept: usize,
+    /// IDs of the running cascade's entries.
+    cascade_pins: HashSet<String>,
     terminal: HashMap<String, (u64, Option<String>)>,
     terminal_queue: VecDeque<String>,
     identity_queue: VecDeque<String>,
@@ -135,12 +142,36 @@ impl Account {
             })
             .collect()
     }
-    /// A fill frame this session accepted for an order with any of `ids`.
-    pub(crate) fn fill_frame_seen(&self, ids: &[&str]) -> bool {
-        self.fill_queue.iter().any(|(_, client, native)| {
+    /// A retained fill frame for an order with any of `ids`.
+    pub(crate) fn entry_fill_seen(&self, ids: &[&str]) -> bool {
+        self.entry_fills.iter().any(|(client, native)| {
             ids.iter()
                 .any(|id| !id.is_empty() && (*id == client || *id == native))
         })
+    }
+    pub(crate) fn pin_cascade(&mut self, ids: HashSet<String>) {
+        self.cascade_pins = ids;
+    }
+    fn record_entry_fill(&mut self, store: &Store, client: &str, native: &str) {
+        if self
+            .entry_fills
+            .iter()
+            .any(|(c, n)| c == client && n == native)
+        {
+            return;
+        }
+        self.entry_fills
+            .push((client.to_owned(), native.to_owned()));
+        if self.entry_fills.len() > RECENT_LIMIT.max(2 * self.entry_fills_kept) {
+            let (pins, native_ids) = (&self.cascade_pins, &self.native_ids);
+            self.entry_fills.retain(|(client, native)| {
+                crate::trading::cascade::fill_held(store, pins, client, native)
+                    || native_ids.iter().any(|(id, known)| {
+                        !native.is_empty() && known == native && store.order(id).is_some()
+                    })
+            });
+            self.entry_fills_kept = self.entry_fills.len();
+        }
     }
     pub(crate) fn order_progress(&self, client: &str) -> Option<&OrderProgress> {
         self.progress.get(client)
@@ -2325,15 +2356,18 @@ impl Grvt {
                     let key = format!("{}:{}", market.id, fill.trade_id);
                     if self.account.fills.insert(key.clone()) {
                         self.account.execution_revision += 1;
-                        self.account.fill_queue.push_back((
-                            key,
-                            fill.client_id.to_string(),
-                            fill.native_id.to_string(),
-                        ));
+                        self.account.fill_queue.push_back(key);
                         while self.account.fill_queue.len() > RECENT_LIMIT {
-                            if let Some((old, ..)) = self.account.fill_queue.pop_front() {
+                            if let Some(old) = self.account.fill_queue.pop_front() {
                                 self.account.fills.remove(&old);
                             }
+                        }
+                        if crate::trading::cascade::entry_fill(&fill.client_id) {
+                            self.account.record_entry_fill(
+                                cx.store,
+                                &fill.client_id,
+                                &fill.native_id,
+                            );
                         }
                         let id = if !fill.client_id.is_empty() && &*fill.client_id != "0" {
                             fill.client_id.to_string()

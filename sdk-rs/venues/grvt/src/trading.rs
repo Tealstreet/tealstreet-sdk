@@ -1,5 +1,5 @@
 //! Preflighted sequential writes. A cancellation ACK alone never permits replacement.
-mod cascade;
+pub(crate) mod cascade;
 pub(crate) mod protection;
 use crate::account::{BUILDER_MAINNET, BUILDER_TESTNET, BuilderState, decode_order};
 use crate::provider::{Create, Leg, Metadata, Placement, Signature, Trigger, TriggerDetails};
@@ -1505,6 +1505,8 @@ impl Grvt {
             Ok(plan) => {
                 self.trading.busy = true;
                 self.account.orders_revision += 1;
+                self.account
+                    .pin_cascade(plan.cascade.as_ref().map(|c| c.pins()).unwrap_or_default());
                 self.trade_step(cx, plan);
             }
             Err(error) => {
@@ -1635,6 +1637,11 @@ impl Grvt {
         self.trading.busy = false;
         // Every unresolved leg, and every cancel a failure left unattempted, is
         // named: a cascade never ends silently while a leg may still be open.
+        // A fill seen after a leg was cancelled is named too (`cascade::finish`).
+        if let Some(cascade) = &mut plan.cascade {
+            cascade.finish(self, cx);
+        }
+        self.account.pin_cascade(HashSet::new());
         let mut error = error;
         if let Some(cascade) = &plan.cascade {
             let skipped = error
@@ -2037,6 +2044,8 @@ impl Grvt {
                             cascade.after_leg_cancel(index, kind, response.body);
                         }
                     }
+                    // A read-back can name an entry's native ID.
+                    self.account.pin_cascade(cascade.pins());
                 }
                 Effect::CancelSymbol(_) => {
                     require_ack(response.body)?;

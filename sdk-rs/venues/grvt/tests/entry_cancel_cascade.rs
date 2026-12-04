@@ -951,3 +951,211 @@ fn a_lost_own_leg_cancel_names_the_leg_and_stays_unknown() {
         "{text}"
     );
 }
+
+fn entry_fill(e: &mut Engine<Grvt>, socket: SocketId, co: &str) {
+    frame(
+        e,
+        socket,
+        &format!(
+            r#"{{"s":"v1.fill","f":{{"i":"BTC_USDT_Perp","ti":"77","co":"{co}","oi":"{ENTRY_NATIVE}","ib":true,"s":"0.2","p":"100"}}}}"#
+        ),
+    );
+}
+fn assert_unprotected(error: &safe_cex_engine::VenueError, cut: &str) {
+    assert!(
+        error.message.contains(&format!(
+            "Entry {ENTRY} filled during the cancel, but its {cut} already cancelled, so that position may be unprotected"
+        )),
+        "{}",
+        error.message
+    );
+    assert!(error.presents);
+    // The entry and its legs were cancelled.
+    assert_eq!(error.outcome, None, "{}", error.message);
+}
+
+#[test]
+fn a_fill_during_the_final_leg_cancel_names_both_cancelled_legs() {
+    let (mut e, socket) = authenticated();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        200,
+        &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+    );
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let tp = http(&actions, "cancel_order");
+    assert_eq!(body(&tp)["oi"], TP_NATIVE);
+    entry_fill(&mut e, socket, ENTRY);
+    let actions = reply(&mut e, &tp, 200, ACK);
+    assert_unprotected(&failure(&actions), "stop-loss and take-profit were");
+}
+
+#[test]
+fn an_order_frame_fill_before_a_later_own_cancel_names_the_cancelled_legs() {
+    let (mut e, socket) = authenticated();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    seed_plain(&mut e, "42");
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY, "42"]);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        200,
+        &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+    );
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let own = http(&actions, "cancel_order");
+    assert_eq!(body(&own)["co"], "42");
+    frame(
+        &mut e,
+        socket,
+        &entry_frame("CANCELLED", "0.2", "1700000000003000000"),
+    );
+    let actions = reply(&mut e, &own, 200, ACK);
+    assert_unprotected(&failure(&actions), "stop-loss and take-profit were");
+}
+
+#[test]
+fn a_fill_during_a_single_leg_cancel_names_that_leg() {
+    const SL_ONLY: &str = "7112345678901234511";
+    let (mut e, socket) = authenticated();
+    seed_entry(&mut e, SL_ONLY, Some(SL_ONLY), 0.);
+    let actions = cancel(&mut e, &[SL_ONLY]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "v1/order"),
+        200,
+        &entry_row(SL_ONLY, "CANCELLED", "0"),
+    );
+    let actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        200,
+        &open_orders(&[leg(&sl_leg())]),
+    );
+    let sl = http(&actions, "cancel_order");
+    assert_eq!(body(&sl)["oi"], SL_NATIVE);
+    entry_fill(&mut e, socket, SL_ONLY);
+    let error = failure(&reply(&mut e, &sl, 200, ACK));
+    assert!(
+        error.message.contains(&format!(
+            "Entry {SL_ONLY} filled during the cancel, but its stop-loss was already cancelled, so that position may be unprotected. Place it again"
+        )),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.outcome, None);
+}
+
+#[test]
+fn a_fill_during_the_cascade_leg_cancel_names_it_beside_an_own_leg_cancel() {
+    let (mut e, socket) = authenticated();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    seed_plain(&mut e, SL);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY, SL]);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        200,
+        &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+    );
+    let tp = http(&actions, "cancel_order");
+    assert_eq!(body(&tp)["oi"], TP_NATIVE);
+    entry_fill(&mut e, socket, ENTRY);
+    let actions = reply(&mut e, &tp, 200, ACK);
+    let own = http(&actions, "cancel_order");
+    assert_eq!(body(&own)["co"], SL);
+    let actions = reply(&mut e, &own, 200, ACK);
+    assert_unprotected(&failure(&actions), "take-profit was");
+}
+
+/// Fills for orders no cascade can act on, enough to evict the fill-dedup queue
+/// and, with an unreadable client ID, to prune the retained entry fills.
+fn unrelated_fills(e: &mut Engine<Grvt>, socket: SocketId, co: &str) {
+    for n in 0..1_500 {
+        frame(
+            e,
+            socket,
+            &format!(
+                r#"{{"s":"v1.fill","f":{{"i":"BTC_USDT_Perp","ti":"9{n}","co":"{co}","oi":"0x09{n:030}","ib":true,"s":"0.01","p":"100"}}}}"#
+            ),
+        );
+    }
+}
+
+/// Answers the read-back cancelled with zero fill, and any leg read with both
+/// legs open: a retained fill means no leg cancel is sent.
+fn assert_legs_kept(e: &mut Engine<Grvt>, read: &HttpRequest, case: &str) {
+    let actions = reply(e, read, 200, &entry_row(ENTRY, "CANCELLED", "0"));
+    // Done at once, legs kept; any open-orders read is the routine refresh.
+    let actions = match (finished(&actions), try_http(&actions, "open_orders")) {
+        (None, Some(legs)) => reply(
+            e,
+            &legs,
+            200,
+            &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+        ),
+        _ => actions,
+    };
+    assert!(try_http(&actions, "cancel_order").is_none(), "{case}");
+    assert!(
+        matches!(finished(&actions), Some(Ok(_))),
+        "{case}: {actions:?}"
+    );
+}
+
+#[test]
+fn entry_fill_evidence_outlives_fill_dedup_eviction() {
+    for (co, stored) in [("42", true), ("0", true), ("0", false)] {
+        let (mut e, socket) = authenticated();
+        if stored {
+            seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+        }
+        let actions = cancel(&mut e, &[ENTRY]);
+        let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+        let read = http(&actions, "v1/order");
+        entry_fill(&mut e, socket, ENTRY);
+        // Only the running cascade holds the unstored entry's fill.
+        unrelated_fills(&mut e, socket, co);
+        assert_legs_kept(&mut e, &read, &format!("co {co}, stored {stored}"));
+    }
+}
+
+#[test]
+fn an_entry_fill_before_the_cancel_outlives_fill_dedup_eviction() {
+    let (mut e, socket) = authenticated();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    entry_fill(&mut e, socket, ENTRY);
+    unrelated_fills(&mut e, socket, "0");
+    let actions = cancel(&mut e, &[ENTRY]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    assert_legs_kept(
+        &mut e,
+        &http(&actions, "v1/order"),
+        "fill before the cancel",
+    );
+}
+
+#[test]
+fn a_lost_cancel_by_native_id_never_calls_the_order_an_entry() {
+    let mut e = boot();
+    let actions = cancel(&mut e, &[SL_NATIVE]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 503, "unavailable");
+    let error = failure(&actions);
+    let text = format!(
+        "{} {}",
+        error.message,
+        error.venue_message.as_deref().unwrap_or_default()
+    );
+    assert!(!text.contains(&format!("entry {SL_NATIVE}")), "{text}");
+    assert!(
+        text.contains(&format!(
+            "order {SL_NATIVE} was cancelled unfilled (not confirmed), so if it was a bracket entry"
+        )),
+        "{text}"
+    );
+}

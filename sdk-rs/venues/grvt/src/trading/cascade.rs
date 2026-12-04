@@ -74,6 +74,28 @@ fn rules_out(id: &str) -> bool {
 fn leg_link(id: &str) -> bool {
     reserved(id) && id.bytes().all(|b| b.is_ascii_digit()) && matches!(&id[STEM_LEN..], "20" | "30")
 }
+/// A fill on this client ID can keep a cascade's legs: a linked entry's, or one
+/// with no readable client ID. A fill that rules a bracket out never can.
+pub(crate) fn entry_fill(client: &str) -> bool {
+    !rules_out(client)
+}
+/// A recorded entry fill is kept while its order, a leg it names, or the running
+/// cascade still holds its IDs, so that the cascade can still act on it.
+pub(crate) fn fill_held(
+    store: &safe_cex_engine::store::Store,
+    pins: &HashSet<String>,
+    client: &str,
+    native: &str,
+) -> bool {
+    let held = |id: &str| {
+        !id.is_empty()
+            && (pins.contains(id) || store.order(id).is_some() || store.lost_order(id).is_some())
+    };
+    held(client)
+        || held(native)
+        || entry_link(client)
+            .is_some_and(|(stem, legs)| legs.iter().any(|&kind| held(&leg_id(stem, kind))))
+}
 
 #[derive(PartialEq)]
 enum State {
@@ -113,9 +135,32 @@ struct Owed {
 }
 impl Linked {
     fn unconfirmed(&self, reason: &str) -> String {
+        // Known only by native ID, it may be a leg or a plain order, not an entry.
+        let (order, bracket) = if self.link.is_some() {
+            ("entry", "")
+        } else {
+            ("order", "if it was a bracket entry, ")
+        };
         format!(
-            "GRVT couldn’t confirm entry {} was cancelled unfilled ({reason}), so any stop-loss or take-profit placed with it may still be open. Cancel them if you no longer want them",
+            "GRVT couldn’t confirm {order} {} was cancelled unfilled ({reason}), so {bracket}any stop-loss or take-profit placed with it may still be open. Cancel them if you no longer want them",
             self.id
+        )
+    }
+    /// The entry filled after the cascade cancelled `cut`; `kept` is the leg it then kept.
+    fn cut_note(&mut self, kept: Option<OrderType>) -> String {
+        let cut: Vec<&str> = self.cut.drain(..).map(leg_name).collect();
+        let (were, them) = if cut.len() > 1 {
+            ("were", "them")
+        } else {
+            ("was", "it")
+        };
+        let kept = kept.map_or(String::new(), |kind| {
+            format!(", so its {} was kept", leg_name(kind))
+        });
+        format!(
+            "Entry {} filled during the cancel{kept}, but its {} {were} already cancelled, so that position may be unprotected. Place {them} again if you still want {them}",
+            self.id,
+            cut.join(" and ")
         )
     }
     /// A leg read from GRVT is named by its client ID, the ID the store shows.
@@ -174,7 +219,7 @@ fn fill_seen(grvt: &Grvt, cx: &Cx<'_, Pending>, entry: &Linked) -> bool {
                         || progress.native_id.is_none()
                         || progress.native_id.as_deref() == native)
             })
-    }) || grvt.account.fill_frame_seen(&ids)
+    }) || grvt.account.entry_fill_seen(&ids)
 }
 
 #[derive(Default)]
@@ -316,18 +361,27 @@ impl Cascade {
             return true;
         }
         entry.settle_leg(kind);
-        let note = (!entry.cut.is_empty()).then(|| {
-            let cut: Vec<&str> = entry.cut.iter().map(|&kind| leg_name(kind)).collect();
-            format!(
-                "Entry {} filled during the cancel, so its {} was kept, but its {} was already cancelled. Place it again if you still want it",
-                entry.id,
-                leg_name(kind),
-                cut.join(" and ")
-            )
-        });
-        entry.cut.clear();
+        let note = (!entry.cut.is_empty()).then(|| entry.cut_note(Some(kind)));
         self.notes.extend(note);
         false
+    }
+    /// The command is ending: a fill seen for an entry after the cascade cancelled
+    /// its legs is named, even when no leg cancel followed it.
+    pub(super) fn finish(&mut self, grvt: &Grvt, cx: &Cx<'_, Pending>) {
+        for index in 0..self.entries.len() {
+            if !self.entries[index].cut.is_empty() && fill_seen(grvt, cx, &self.entries[index]) {
+                let note = self.entries[index].cut_note(None);
+                self.notes.push(note);
+            }
+        }
+    }
+    /// Every ID of its entries, whose fill evidence must outlive fill-dedup eviction.
+    pub(super) fn pins(&self) -> HashSet<String> {
+        self.entries
+            .iter()
+            .flat_map(|e| std::iter::once(&e.id).chain(&e.link).chain(&e.native))
+            .cloned()
+            .collect()
     }
     /// The entry's cancel was acknowledged: read it back.
     pub(super) fn after_entry_cancel(&mut self, grvt: &Grvt, id: &str) -> Option<Step> {
