@@ -202,9 +202,11 @@ fn list(raw: &RawValue) -> Result<&RawValue, Malformed> {
     object(raw)?.required("list")
 }
 
-/// Reuse the strict object decoder for owned create-batch scope, preserving
-/// the map and positional sequence forms accepted by the former serde structs.
-pub(crate) fn reduce_only_batch_targets(body: &str) -> Option<Vec<(String, String)>> {
+/// Each create-batch row's symbol, side and position index, through the strict
+/// object decoder, preserving the map and positional sequence forms accepted by
+/// the former serde structs. Any row may resize reduce-only peers: a fill that
+/// shrinks the position.
+pub(crate) fn batch_targets(body: &str) -> Option<Vec<(String, String, Option<i64>)>> {
     let raw: &RawValue = serde_json::from_str(body).ok()?;
     let requests = if is_object(raw) {
         object(raw).ok()?.required("request").ok()?
@@ -223,20 +225,41 @@ pub(crate) fn reduce_only_batch_targets(body: &str) -> Option<Vec<(String, Strin
     for row in rows {
         let target = if is_object(row) {
             let fields = object(row).ok()?;
-            if fields.required("reduceOnly").ok()?.get().trim() != "true" {
+            if !fields.raw("reduceOnly").ok()?.is_none_or(optional_bool) {
                 return None;
             }
-            (fields.text("symbol").ok()??, fields.text("side").ok()??)
+            let position_idx = match fields.raw("positionIdx").ok()? {
+                Some(raw) => optional_int(raw)?,
+                None => None,
+            };
+            (
+                fields.text("symbol").ok()??,
+                fields.text("side").ok()??,
+                position_idx,
+            )
         } else {
             let fields = elements(row).ok()?;
-            if fields.len() != 3 || fields[2].get().trim() != "true" {
+            if fields.len() != 4 || !optional_bool(fields[2]) {
                 return None;
             }
-            (string(fields[0]).ok()?, string(fields[1]).ok()?)
+            (
+                string(fields[0]).ok()?,
+                string(fields[1]).ok()?,
+                optional_int(fields[3])?,
+            )
         };
         targets.push(target);
     }
     Some(targets)
+}
+
+fn optional_bool(raw: &RawValue) -> bool {
+    matches!(raw.get().trim(), "true" | "false" | "null")
+}
+
+/// `Some(None)` for null; `None` when the value is not an integer.
+fn optional_int(raw: &RawValue) -> Option<Option<i64>> {
+    serde_json::from_str::<Option<i64>>(raw.get()).ok()
 }
 
 fn code(raw: &RawValue) -> Result<i64, Malformed> {
@@ -310,6 +333,18 @@ pub(crate) fn targeted(result: Option<&RawValue>, order_id: &str) -> Result<(), 
     Ok(())
 }
 
+/// A reduce-only order resting before dispatch, and the request rows (same
+/// symbol and side) whose fill could have resized it.
+#[derive(Debug)]
+pub(crate) struct CreatePeer {
+    pub(crate) id: String,
+    pub(crate) rows: Vec<usize>,
+}
+
+fn peer<'a>(peers: &'a [CreatePeer], id: &str) -> Option<&'a CreatePeer> {
+    peers.iter().find(|peer| peer.id == id)
+}
+
 /// Create-batch rows and statuses stay aligned. A surplus may name only captured
 /// reduce-only peers; every requested row must still be uniquely attributable.
 /// Native IDs and nonempty client echoes cannot repeat.
@@ -317,14 +352,14 @@ pub(crate) fn created_rows(
     result: Option<&RawValue>,
     ext: Option<&RawValue>,
     order_link_ids: &[Option<&str>],
-    known_peers: &[&str],
+    known_peers: &[CreatePeer],
 ) -> Result<Vec<Row>, Malformed> {
     let identities = rows_of(list(result.ok_or(Malformed)?)?, Identity::read)?;
     if identities.len() != order_link_ids.len()
         || identities.iter().any(|row| {
             row.order_id
                 .as_deref()
-                .is_some_and(|id| known_peers.contains(&id))
+                .is_some_and(|id| peer(known_peers, id).is_some())
         })
     {
         let statuses = rows_of(list(ext.ok_or(Malformed)?)?, Status::read)?;
@@ -381,7 +416,7 @@ fn created_with_peers(
     identities: Vec<Identity>,
     statuses: Vec<Status>,
     links: &[Option<&str>],
-    peers: &[&str],
+    peers: &[CreatePeer],
 ) -> Result<Vec<Row>, Malformed> {
     if links.is_empty() || peers.is_empty() || identities.len() != statuses.len() {
         return Err(Malformed);
@@ -410,6 +445,7 @@ fn created_with_peers(
     }
     let mut matched: Vec<Option<Row>> = links.iter().map(|_| None).collect();
     let mut unnamed = Vec::new();
+    let mut resized = Vec::new();
     for (identity, status) in identities.into_iter().zip(statuses) {
         let id = identity.order_id.as_deref().filter(|id| !id.is_empty());
         if let Some(id) = id
@@ -421,10 +457,11 @@ fn created_with_peers(
             .order_link_id
             .as_deref()
             .filter(|id| !id.is_empty());
-        if id.is_some_and(|id| peers.contains(&id)) {
+        if let Some(peer) = id.and_then(|id| peer(peers, id)) {
             if status.code != 0 || echo.is_some_and(|echo| links.contains(&Some(echo))) {
                 return Err(Malformed);
             }
+            resized.push(peer);
             continue;
         }
         let target = echo.and_then(|echo| links.iter().position(|link| *link == Some(echo)));
@@ -460,10 +497,20 @@ fn created_with_peers(
         }
         matched[target] = Some(row);
     }
-    matched
+    let rows: Vec<Row> = matched
         .into_iter()
         .map(|row| row.ok_or(Malformed))
-        .collect()
+        .collect::<Result<_, _>>()?;
+    // Only an accepted row on the peer's own symbol and side can have resized
+    // it; a resize beside refusals or other targets contradicts itself.
+    if !resized.iter().all(|peer| {
+        peer.rows
+            .iter()
+            .any(|&row| matches!(rows.get(row), Some(Row::Accepted(_))))
+    }) {
+        return Err(Malformed);
+    }
+    Ok(rows)
 }
 
 /// Bounded shape and native status codes, never identity/message values.

@@ -23,6 +23,34 @@ accepts a reply without identity at `grvt.exchange.ts:1622-1643`; Rust's existin
 stop on that Unknown follows `docs/plans/SPLIT_PLAN_INVARIANT.md` exception 1.
 Amendment and protective put-back paths are unchanged (exception 2).
 
+# Limit amends
+
+GRVT has no order modify, so a limit amend keeps the guarded flow: read the
+order, cancel it, prove the cancel (`CANCELLED`, fill unchanged), then place the
+replacement. A replacement GRVT refuses after that cancel ends the order (TEAL-241).
+Live mainnet captures (team row 57, DOGE_USDT_Perp, 2026-12-03) are in
+`tests/fixtures/limit-amend-probes.json`:
+
+- **No limit-price band.** Post-only limits at 0.1x, 1.1x, 1.5x and 10x mark all
+  rested, and the instrument row publishes no band. No band check is added.
+- **`lite/v2/bulk_orders` cancel-replace is not used.** Its pre-trade refusals
+  (2064 tick, 2066 minimum notional, 2080 margin) leave the original open, but it
+  acknowledges the cancel and places the new order even when the target is already
+  cancelled or unknown. A fill just before the replace would leave a second order.
+- **Refused `notSent` before the cancel** (a deviation from the TS reference, which
+  cancels first): a replacement worth less than the instrument's `min_notional`
+  (`mn`), and a post-only replacement at a new price that would meet the opposite
+  best quote. GRVT rejects the latter after the cancel, asynchronously
+  (`REJECTED`/`FAIL_POST_ONLY`), and the amend used to report success. The quote
+  comes from a live public `POST /lite/v1/mini` (`bb`/`ba`) just before the cancel;
+  a failed or incomplete read also refuses `notSent` ("Try again"). Size-only and
+  GTC moves skip the read. The text starts "Your SYMBOL order was not changed:" and
+  carries no `POST_ONLY_REFUSED` suffix.
+- **Still lost after the cancel:** a margin refusal (GRVT adds a deviation penalty
+  that cannot be predicted), or a book that moves between the read and the
+  replacement. A synchronous refusal says the order "was cancelled and its
+  replacement was declined"; nothing is resent.
+
 # Unknown outcome telemetry
 
 GRVT registers the engine Unknown hook and emits the same `order.outcome_unknown`
@@ -43,6 +71,18 @@ Invalid lists are omitted as a whole. Native placement IDs are GRVT's existing
 command-result client identities; native failures have no element journal and
 emit an empty index list. The full caller-visible evidence is unchanged. URLs,
 endpoints, queries, bodies, signed payloads and native error text are excluded.
+
+# Acknowledged amend cancels (TEAL-278)
+
+An amend cancels before it replaces. Once GRVT acknowledges that cancel, an amend
+that then aborts (an execution raced the cancel) leaves the row Canceling, never
+Open, and the order census that follows may remove it. Until a terminal frame of
+that lifecycle (same native id or creation time) arrives, its order frames are
+still accepted despite the census tombstone: the fill progress they carry is
+recorded, and the terminal frame ends the store's lost-order copy. A terminal
+frame without a native id keeps the one already known, so no later frame of the
+lifecycle passes as a new one. Non-terminal frames never bring the row back.
+Any other tombstoned lifecycle keeps dropping its late frames.
 
 # Entry-cancel TP/SL cascade (TEAL-183)
 
@@ -101,6 +141,13 @@ ending in "and N more" (ruling 3).
 **No link, no change.** Entries placed before this change, and an entry
 moved by amendment (whose replacement gets a plain ID), keep today's
 behaviour: their legs stay open.
+
+**Amends never cascade.** A limit amend's cancel of a linked entry
+(see "Limit amends") is the amend's own step, never `CancelOrders`, so it
+reads back and cancels no legs. Only the amend sets aside an acknowledged
+cancel's lifecycle (TEAL-278 above). An entry whose cascade cancel GRVT
+acknowledged stays Canceling, like any acknowledged cancel, even when the
+command fails on a leg; its terminal frame or the census removes the row.
 
 **Residual (ruling 1).** A plain order with a pre-existing 19-digit caller
 ID crafted as `71…1<1|2|3>` reads as linked. Its cancel reads it back and

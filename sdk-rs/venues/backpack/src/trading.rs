@@ -20,6 +20,8 @@ use safe_cex_engine::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+#[path = "trading/cascade.rs"]
+mod cascade;
 
 pub(crate) const UNKNOWN_TEXT: &str =
     "We couldn’t confirm this change. Check your open orders before trying again.";
@@ -151,6 +153,12 @@ pub enum Step {
         symbol: String,
         id: String,
         optional: bool,
+        /// Its part in an entry-cancel TP/SL cascade (TEAL-180).
+        link: Option<cascade::Link>,
+    },
+    /// A cascade read: the cancelled entry's history row, or one linked leg's.
+    Read {
+        link: cascade::Link,
     },
     CancelAll {
         symbol: String,
@@ -167,6 +175,34 @@ impl Step {
 
     fn reads_proof(&self) -> bool {
         matches!(self, Self::OpenOrders { .. })
+    }
+
+    /// A cascade's reads and leg cancels are reported through its notes, not rows.
+    fn journaled(&self) -> bool {
+        !matches!(
+            self,
+            Self::OpenOrders { .. }
+                | Self::Read { .. }
+                | Self::Cancel {
+                    link: Some(cascade::Link::Leg(..)),
+                    ..
+                }
+        )
+    }
+
+    fn cascade_read(&self) -> bool {
+        matches!(self, Self::Read { .. })
+    }
+
+    /// One of the user's own cancels, not a cascade's leg cancel.
+    fn user_cancel(&self) -> bool {
+        matches!(
+            self,
+            Self::Cancel {
+                link: None | Some(cascade::Link::Entry(_)),
+                ..
+            }
+        )
     }
 
     fn is_entry(&self) -> bool {
@@ -186,7 +222,7 @@ fn write_plan(steps: &[Step]) -> (WritePlan, Vec<Vec<usize>>) {
     let writes = steps
         .iter()
         .map(|step| {
-            if matches!(step, Step::OpenOrders { .. }) {
+            if !step.journaled() {
                 return vec![];
             }
             let (orders, role): (&[NativeOrder], _) = match step {
@@ -258,6 +294,104 @@ struct Job {
     protect: Option<StopProtect>,
     refused: Option<Box<NativeOrder>>,
     restoring: bool,
+    /// Linked unfilled entries whose legs follow their cancellation (TEAL-180).
+    cascade: Option<cascade::Cascade>,
+    /// A user's cancel: replies may reveal a link the store never knew.
+    watch_links: bool,
+    /// Cancelled entries whose link only the venue's reply revealed.
+    missed: Vec<String>,
+    /// Entries this cancel covers whose client ID the store never knew.
+    unidentified: Vec<String>,
+}
+
+/// The engine seals a 408/5xx itself, with no later venue callback.
+const SEALED_CAUSE: &str = "Backpack didn’t confirm an earlier call";
+
+/// `error` with the terminal detail a cascade must still name.
+fn with_note(mut error: VenueError, note: Option<&str>) -> VenueError {
+    if let Some(note) = note {
+        let stop = if error.message.ends_with('.') {
+            ""
+        } else {
+            "."
+        };
+        error.message = format!("{}{stop} {note}", error.message);
+    }
+    error
+}
+
+impl Job {
+    /// What every terminal must name: the cascade's unresolved legs, and the
+    /// legs of entries whose link only the venue's reply revealed.
+    fn cascade_detail(&self) -> Option<String> {
+        let notes: Vec<String> = self
+            .cascade
+            .as_ref()
+            .and_then(cascade::Cascade::detail)
+            .into_iter()
+            .chain(self.missed.iter().cloned())
+            .collect();
+        (!notes.is_empty()).then(|| notes.join(". "))
+    }
+
+    /// The user's own cancels a cascade's serial Plan has not attempted yet.
+    fn unattempted(&self) -> Vec<&str> {
+        if self.cascade.is_none() {
+            return vec![];
+        }
+        self.steps[self.next.min(self.steps.len())..]
+            .iter()
+            .filter(|step| step.user_cancel())
+            .filter_map(|step| match step {
+                Step::Cancel { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What an engine-sealed failure of the call now in flight must name: the
+    /// legs, compacted to leave the unattempted list its share of the budget.
+    fn sealed_detail(&self) -> Option<String> {
+        let skipped =
+            cascade::skipped_note(&self.unattempted(), SEALED_CAUSE, cascade::SKIPPED_BUDGET);
+        let room = cascade::NOTE_BUDGET - skipped.as_ref().map_or(0, String::len);
+        let detail: Vec<String> = self
+            .cascade
+            .as_ref()
+            .and_then(|cascade| cascade.legs_detail(room))
+            .into_iter()
+            .chain(self.missed.iter().cloned())
+            .chain(skipped)
+            .collect();
+        (!detail.is_empty()).then(|| detail.join(". "))
+    }
+
+    /// A cascade's serial Plan ending early: every cancel it never attempted is
+    /// reported not cancelled, with the cause, in its row and in the terminal text.
+    fn abandon(&mut self, cause: &str) {
+        if self.cascade.is_none() {
+            return;
+        }
+        let ids: Vec<String> = self.unattempted().into_iter().map(str::to_owned).collect();
+        for index in self.next.min(self.steps.len())..self.steps.len() {
+            if self.steps[index].user_cancel() {
+                record_failure(
+                    &mut self.write_plan,
+                    &self.elements[index],
+                    &cascade::not_attempted(cause),
+                );
+            }
+        }
+        self.steps.truncate(self.next);
+        self.elements.truncate(self.next);
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        if let (Some(note), Some(cascade)) = (
+            cascade::skipped_note(&ids, cause, cascade::SKIPPED_BUDGET),
+            self.cascade.as_mut(),
+        ) {
+            cascade.skipped(note);
+        }
+    }
 }
 
 struct StopProtect {
@@ -267,8 +401,15 @@ struct StopProtect {
 }
 
 fn append_step(job: &mut Job, step: Step) {
+    let at = job.steps.len();
+    insert_steps(job, at, vec![step]);
+}
+
+/// Steps inserted at `at`; journaled rows keep their element indices only
+/// because cascade steps (inserted mid-plan) carry no rows.
+fn insert_steps(job: &mut Job, at: usize, steps: Vec<Step>) {
     let outcomes = job.write_plan.outcomes();
-    job.steps.push(step);
+    job.steps.splice(at..at, steps);
     let (plan, elements) = write_plan(&job.steps);
     job.write_plan = plan;
     job.elements = elements;
@@ -297,9 +438,14 @@ fn record_failure(plan: &mut WritePlan, indices: &[usize], error: &VenueError) {
 
 #[derive(Default)]
 pub struct Trading {
+    pub(crate) price_limits: HashMap<String, crate::wire::PriceFilter>,
     jobs: HashMap<u64, Job>,
     next_client: u32,
     cancels: HashMap<String, (usize, OrderStatus)>,
+    /// Bracket entries this client placed, by native ID (TEAL-180).
+    links: cascade::Links,
+    /// Bracket stems this client minted lately (TEAL-180).
+    stems: std::cell::RefCell<cascade::Stems>,
 }
 
 /// A trigger amend's write: one attempt, as every Backpack write.
@@ -314,7 +460,7 @@ fn mutation_call() -> SerialCall {
 }
 fn serial_call(step: &Step) -> SerialCall {
     SerialCall {
-        operation: if matches!(step, Step::OpenOrders { .. }) {
+        operation: if matches!(step, Step::OpenOrders { .. } | Step::Read { .. }) {
             Operation::Read
         } else {
             Operation::Mutation
@@ -358,6 +504,10 @@ fn client_id(id: &str) -> Result<u32, String> {
     if n == 0 || n.to_string() != id {
         return Err("Backpack clientOrderId must be a canonical uint32 decimal string".into());
     }
+    // A caller ID shaped as a bracket link would cascade to foreign legs.
+    if cascade::reserved(n) {
+        return Err(cascade::RESERVED_TEXT.into());
+    }
     Ok(n)
 }
 fn trigger(kind: Option<StopTriggerType>) -> &'static str {
@@ -386,7 +536,81 @@ fn ordinary(o: &PlaceOrderOpts) -> bool {
         && o.client_order_id.is_none()
 }
 
+/// Multiply decimal prices without introducing a binary-float error at an inclusive edge.
+/// The bounded integer product fails closed if an input cannot be represented.
+fn decimal_price_product(a: f64, b: f64) -> Option<f64> {
+    fn parts(value: f64) -> Option<(u128, usize)> {
+        let text = value.to_string();
+        let scale = text
+            .split_once('.')
+            .map_or(0, |(_, fraction)| fraction.len());
+        Some((text.replace('.', "").parse().ok()?, scale))
+    }
+    let (a, a_scale) = parts(a)?;
+    let (b, b_scale) = parts(b)?;
+    let product = a.checked_mul(b)?;
+    let scale = a_scale + b_scale;
+    let mut text = format!("{product:0>width$}", width = scale + 1);
+    if scale > 0 {
+        text.insert(text.len() - scale, '.');
+    }
+    num::parse_decimal(&text).filter(|p| *p > 0.)
+}
+
 impl Backpack {
+    /// Limit bands use the median of best bid, best ask and last, not the mark (TEAL-239).
+    fn limit_price_refusal(&self, cx: &Cx<'_, Pending>, o: &PlaceOrderOpts) -> Option<String> {
+        let filter = self.trading.price_limits.get(&o.symbol)?;
+        let tick = cx.store.market(&o.symbol)?.precision.price;
+        let price = num::parse_decimal(&formatted(o.price?, tick).ok()?)?;
+        let active = cx.store.ticker(&o.symbol).and_then(|ticker| {
+            let mut prices = [ticker.bid, ticker.ask, ticker.last];
+            if !prices.iter().all(|p| p.is_finite() && *p > 0.) {
+                return None;
+            }
+            prices.sort_by(f64::total_cmp);
+            Some(prices[1])
+        });
+        let positive =
+            |n: Option<crate::wire::Number>| n.map(|n| n.0).filter(|n| n.is_finite() && *n > 0.);
+        let min_multiplier = positive(filter.min_multiplier);
+        let max_multiplier = positive(filter.max_multiplier);
+        if active.is_none() && (min_multiplier.is_some() || max_multiplier.is_some()) {
+            return Some(format!(
+                "Your {} order was not changed: Backpack's current bid, ask and last price are unavailable. Try again.",
+                o.symbol,
+            ));
+        }
+        let min_band = active
+            .zip(min_multiplier)
+            .and_then(|(p, m)| decimal_price_product(p, m));
+        let max_band = active
+            .zip(max_multiplier)
+            .and_then(|(p, m)| decimal_price_product(p, m));
+        if (min_multiplier.is_some() && min_band.is_none())
+            || (max_multiplier.is_some() && max_band.is_none())
+        {
+            return Some(format!(
+                "Your {} order was not changed: Backpack's price band could not be calculated. Try again.",
+                o.symbol,
+            ));
+        }
+        let bounds = [
+            (true, positive(filter.min_price)),
+            (false, positive(filter.max_price)),
+            (true, min_band),
+            (false, max_band),
+        ];
+        bounds.into_iter().find_map(|(lower, bound)| {
+            let bound = bound.filter(|p| p.is_finite() && *p > 0.)?;
+            let outside = if lower { price < bound } else { price > bound };
+            outside.then(|| format!(
+                "Your {} order was not changed: its price {} is {} Backpack's published limit of {}",
+                o.symbol, num::format(price), if lower { "below" } else { "above" }, num::format(bound),
+            ))
+        })
+    }
+
     fn native(&self, cx: &Cx<'_, Pending>, o: &PlaceOrderOpts) -> Result<NativeOrder, String> {
         let m = cx
             .store
@@ -500,6 +724,21 @@ impl Backpack {
         }];
         if o.kind == OrderType::Limit {
             let m = cx.store.market(&o.symbol).unwrap();
+            // A limit entry shares its client ID stem with its legs, so its cancel
+            // can find them from any client (TEAL-180). Backpack never splits an entry.
+            let legs: Vec<_> = [
+                (OrderType::StopLoss, o.stop_loss),
+                (OrderType::TakeProfit, o.take_profit),
+            ]
+            .into_iter()
+            .filter_map(|(kind, trigger)| trigger.map(|_| kind))
+            .collect();
+            let stem = (!legs.is_empty())
+                .then(|| self.trading.stems.borrow_mut().mint(cx))
+                .transpose()?;
+            if let (Some(stem), Step::Place { order, .. }) = (stem, &mut steps[0]) {
+                order.client_id = Some(cascade::entry_id(stem, &legs));
+            }
             for (price, kind, role) in [
                 (o.take_profit, o.tp_trigger_type, LegRole::TakeProfit),
                 (o.stop_loss, o.sl_trigger_type, LegRole::StopLoss),
@@ -516,7 +755,16 @@ impl Backpack {
                     order.quantity = None;
                     order.time_in_force = None;
                     order.post_only = None;
-                    order.client_id = None;
+                    order.client_id = stem.map(|stem| {
+                        cascade::leg_id(
+                            stem,
+                            if role == LegRole::StopLoss {
+                                OrderType::StopLoss
+                            } else {
+                                OrderType::TakeProfit
+                            },
+                        )
+                    });
                     order.reduce_only = Some(true);
                     order.trigger_price = Some(formatted(price, m.precision.price)?);
                     order.trigger_quantity = Some(formatted(o.amount, m.precision.amount)?);
@@ -551,7 +799,8 @@ impl Backpack {
         for _ in 0..4096 {
             let id = self.trading.next_client;
             self.trading.next_client = self.trading.next_client.wrapping_add(1).max(1);
-            if !used.contains(&id)
+            if !cascade::reserved(id)
+                && !used.contains(&id)
                 && !cx.store.orders().iter().any(|o| {
                     o.client_order_id
                         .as_ref()
@@ -651,6 +900,8 @@ impl Backpack {
                 | Command::AmendOrder { .. }
                 | Command::SetLeverage { .. }
         );
+        let cascades = matches!(&command, Command::CancelOrders { ids, .. }
+            if cascade::any_linked(cx.store, &self.trading.links, ids));
         let preflight = if managed {
             let credential = self.options.identity.as_ref().map(|identity| Credential {
                 slot: safe_cex_engine::CredentialSlot::Primary,
@@ -658,9 +909,10 @@ impl Backpack {
             });
             let Ok(preflight) = cx.begin_preflight(PreflightPolicy {
                 purpose: PreflightPurpose::WriteAfterReads,
+                // A guarded amend's proof read, or a TP/SL cascade's reads.
                 read_credential: credential
                     .clone()
-                    .filter(|_| matches!(&command, Command::AmendOrder { .. })),
+                    .filter(|_| cascades || matches!(&command, Command::AmendOrder { .. })),
                 write_credential: credential,
             }) else {
                 return;
@@ -686,26 +938,40 @@ impl Backpack {
             None
         };
         let mut protect = None;
+        let mut linked = None;
+        let watch_links = matches!(&command, Command::CancelOrders { .. });
+        let cancel_ids = match &command {
+            Command::CancelOrders { ids, .. } => ids.clone(),
+            _ => vec![],
+        };
         let (id, plan) = match command {
             Command::PlaceOrders { command, orders } => {
                 (command, self.prepare_place(cx, orders).map(|s| (s, true)))
             }
             Command::CancelOrders { command, ids } => {
                 let steps = ids
-                    .into_iter()
+                    .iter()
                     .map(|id| {
                         let order = cx
                             .store
-                            .order(&id)
+                            .order(id)
                             .ok_or_else(|| format!("Order not found: {id}"))?;
                         Ok(Step::Cancel {
                             symbol: order.symbol.clone(),
-                            id,
+                            id: id.clone(),
                             optional: true,
+                            link: None,
                         })
                     })
-                    .collect::<Result<Vec<_>, String>>();
-                (command, steps.map(|s| (s, false)))
+                    .collect::<Result<Vec<_>, String>>()
+                    .map(|mut steps| {
+                        // An unfilled linked entry also takes its legs (TEAL-180).
+                        if cascades {
+                            linked = cascade::attach(cx, &self.trading.links, &mut steps, &ids);
+                        }
+                        (steps, false)
+                    });
+                (command, steps)
             }
             Command::CancelSymbolOrders { command, symbol } => (
                 command,
@@ -775,6 +1041,12 @@ impl Backpack {
                             restorable: old.filled == 0.0,
                         });
                     }
+                    if old.kind == OrderType::Limit
+                        && execution_price.is_none()
+                        && let Some(refusal) = self.limit_price_refusal(cx, &o)
+                    {
+                        return Err(refusal);
+                    }
                     let mut steps = self.placement_steps(cx, &o)?;
                     steps.insert(
                         0,
@@ -782,6 +1054,7 @@ impl Backpack {
                             symbol: old.symbol.clone(),
                             id,
                             optional: false,
+                            link: None,
                         },
                     );
                     Ok((steps, true))
@@ -830,7 +1103,8 @@ impl Backpack {
                     let _ = cx.done_empty_plan(preflight, "[]".into());
                     return;
                 }
-                let admitted = if protect.is_some() {
+                // A cascade's reads and leg cancels follow each entry, so it runs serially.
+                let admitted = if protect.is_some() || linked.is_some() {
                     self.admit_serial(cx, preflight)
                 } else {
                     self.admit_trade(cx, preflight, &steps, continue_rows)
@@ -852,7 +1126,8 @@ impl Backpack {
                         steps,
                         elements,
                         next: 0,
-                        continue_rows,
+                        // A serial cascade decides each failure itself.
+                        continue_rows: continue_rows && linked.is_none(),
                         skip_children: false,
                         failure: None,
                         waiting: false,
@@ -864,6 +1139,14 @@ impl Backpack {
                         protect,
                         refused: None,
                         restoring: false,
+                        cascade: linked,
+                        unidentified: if watch_links {
+                            cascade::unidentified(cx.store, &self.trading.links, &cancel_ids)
+                        } else {
+                            vec![]
+                        },
+                        watch_links,
+                        missed: vec![],
                     },
                 );
                 self.run_trade(cx, u64::from(id));
@@ -960,8 +1243,21 @@ impl Backpack {
         }
         let complete = job.next == job.steps.len();
         if complete && let Some(plan) = &job.managed {
-            if let Some(error) = job.failure.take() {
-                let error = job.write_plan.attach(error);
+            // A command whose own calls all completed still fails while a leg is unresolved.
+            let detail = job.cascade_detail();
+            if let Some(error) = job.failure.take().or_else(|| {
+                detail.as_ref().map(|_| {
+                    VenueError::new(
+                        "Backpack cancelled the entry, but not every stop-loss or take-profit placed with it",
+                    )
+                    .kind(ErrorKind::Rejected)
+                    .outcome(Outcome::Rejected)
+                })
+            }) {
+                let error = job.write_plan.attach(with_note(error, detail.as_deref()));
+                if detail.is_some() {
+                    let _ = cx.override_plan_failure_message(plan, &error.message);
+                }
                 let _ = cx.fail_plan(plan, error);
                 return;
             }
@@ -1001,9 +1297,9 @@ impl Backpack {
             Step::Cancel { .. } if job.amendment => Intent::Amend,
             Step::Cancel { .. } | Step::CancelAll { .. } => Intent::Cancel,
             Step::Leverage(..) => Intent::Setting,
-            Step::OpenOrders { .. } => Intent::Read,
+            Step::OpenOrders { .. } | Step::Read { .. } => Intent::Read,
         };
-        let context = match if matches!(step, Step::OpenOrders { .. }) {
+        let context = match if matches!(step, Step::OpenOrders { .. } | Step::Read { .. }) {
             cx.plan_leg_context(plan, &slot)
         } else {
             cx.plan_leg_context_with_intent(plan, &slot, intent)
@@ -1023,6 +1319,23 @@ impl Backpack {
             &VenueError::new("Backpack write awaiting response").outcome(Outcome::Unknown),
         );
         job.waiting = true;
+        if job.cascade.is_some() || !job.missed.is_empty() {
+            if let (
+                Some(cascade),
+                Step::Cancel {
+                    link: Some(link), ..
+                },
+            ) = (job.cascade.as_mut(), &step)
+            {
+                cascade.sent(*link);
+            }
+            // An engine-sealed failure shows these words: they carry the cascade's report.
+            let words = with_note(
+                VenueError::new(UNKNOWN_TEXT),
+                job.sealed_detail().as_deref(),
+            );
+            let _ = cx.present_plan_failure(plan, words.message);
+        }
         let managed = ManagedWrite {
             plan: plan.clone(),
             slot,
@@ -1125,7 +1438,25 @@ impl Backpack {
                     targets,
                     leverage_revision: self.account.leverage_revision,
                 };
-                self.send_managed_read(cx, delivery, params);
+                self.send_managed_read(cx, delivery, "/api/v1/orders", params);
+                return;
+            }
+            Step::Read { link } => {
+                let (path, params) = job
+                    .cascade
+                    .as_ref()
+                    .expect("a cascade read")
+                    .read_request(*link);
+                let delivery = Request {
+                    managed: Some(managed),
+                    write,
+                    command,
+                    step,
+                    previous,
+                    targets,
+                    leverage_revision: self.account.leverage_revision,
+                };
+                self.send_managed_read(cx, delivery, path, params);
                 return;
             }
             Step::Leverage(leverage) => {
@@ -1151,7 +1482,13 @@ impl Backpack {
         self.send_managed_trade(cx, delivery, method, path, vec![params], body);
     }
 
-    fn send_managed_read(&mut self, cx: &mut Cx<'_, Pending>, delivery: Request, params: Params) {
+    fn send_managed_read(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        delivery: Request,
+        path: &str,
+        params: Params,
+    ) {
         let identity = self
             .options
             .identity
@@ -1163,7 +1500,7 @@ impl Backpack {
             identity,
             crate::sign::Request {
                 method: Method::Get,
-                path: "/api/v1/orders".into(),
+                path: path.into(),
                 rows: vec![params],
                 body: None,
                 window: self
@@ -1177,7 +1514,7 @@ impl Backpack {
             delivery.managed.as_ref().unwrap().context.clone(),
             None,
             Method::Get,
-            format!("{REST}/api/v1/orders?{query}"),
+            format!("{REST}{path}?{query}"),
             None,
             Box::new(recipe),
             Pending::Trade(delivery),
@@ -1248,6 +1585,9 @@ impl Backpack {
             if request.step.reads_proof() {
                 return self.proof_response(cx, request, response);
             }
+            if let Step::Read { link } = request.step {
+                return self.cascade_read(cx, request, link, response);
+            }
             if let Step::Pair(orders) = &request.step
                 && (200..300).contains(&response.status)
                 && !refused_in_body(response.body)
@@ -1308,7 +1648,7 @@ impl Backpack {
                 return Err(format!("Backpack write rejected: {}", response.body));
             }
             match &request.step {
-                Step::Place { .. } => {
+                Step::Place { order, .. } => {
                     #[derive(Deserialize)]
                     struct Placed<'a> {
                         #[serde(borrow)]
@@ -1328,6 +1668,7 @@ impl Backpack {
                         }],
                     );
                     cx.store.invalidate_order_snapshots();
+                    self.trading.links.remember(row.id, order.client_id);
                     if let Some(job) = self.trading.jobs.get_mut(&request.command) {
                         job.ids.push(row.id.into());
                     }
@@ -1424,6 +1765,37 @@ impl Backpack {
                             o.status = OrderStatus::Canceled;
                         }
                     });
+                    let link = match &request.step {
+                        Step::Cancel { link, .. } => *link,
+                        _ => None,
+                    };
+                    if let Some(job) = self.trading.jobs.get_mut(&request.command) {
+                        match (link, job.cascade.as_mut()) {
+                            (Some(cascade::Link::Entry(index)), Some(cascade)) => {
+                                let follow = cascade.after_entry_cancel(index, response.body);
+                                let at = job.next;
+                                insert_steps(job, at, follow);
+                            }
+                            (Some(cascade::Link::Leg(index, kind)), Some(cascade)) => {
+                                cascade.after_leg_reply(index, kind, response.body);
+                            }
+                            (None, _) if job.watch_links => {
+                                if let Some(cascade) = job.cascade.as_mut() {
+                                    cascade.after_user_cancel(id, response.body);
+                                }
+                                if let Some(note) = cascade::missed_link(
+                                    cx.store,
+                                    &self.trading.links,
+                                    id,
+                                    response.body,
+                                    &job.unidentified,
+                                ) {
+                                    job.missed.push(note);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 Step::CancelAll { .. } => {
                     if request.managed.is_some() {
@@ -1451,7 +1823,9 @@ impl Backpack {
                         });
                     }
                 }
-                Step::OpenOrders { .. } => unreachable!("proof reads are answered apart"),
+                Step::OpenOrders { .. } | Step::Read { .. } => {
+                    unreachable!("proof and cascade reads are answered apart")
+                }
                 Step::Leverage(leverage) => {
                     // Documented: PATCH /api/v1/account answers 200 with no content.
                     if request.managed.is_some() && !response.body.trim().is_empty() {
@@ -1488,6 +1862,14 @@ impl Backpack {
                     .is_some_and(|job| job.protect.is_some())
                 {
                     return self.continue_guarded(cx, &request);
+                }
+                if self
+                    .trading
+                    .jobs
+                    .get(&request.command)
+                    .is_some_and(|job| job.cascade.is_some())
+                {
+                    return self.advance_serial(cx, &request);
                 }
                 if let Some(managed) = &request.managed {
                     if let Err(error) =
@@ -1873,6 +2255,14 @@ impl Backpack {
                 record_failure(&mut job.write_plan, &job.elements[request.write], &error);
             }
             error = job.write_plan.attach(error);
+            // A cascade composes its own detail; a plain cancel still names
+            // entries whose link only their reply revealed.
+            if job.cascade.is_none() && !job.missed.is_empty() {
+                error = with_note(error, Some(&job.missed.join(". ")));
+                if let Some(managed) = &request.managed {
+                    let _ = cx.override_plan_failure_message(&managed.plan, &error.message);
+                }
+            }
         }
         if error.outcome == Some(Outcome::Unknown) {
             if let Some(managed) = &request.managed {
@@ -1896,14 +2286,33 @@ impl Backpack {
         evidence: &mut safe_cex_engine::request_context::UnprovenEvidence,
     ) {
         request.unproven_evidence(response, evidence);
-        if let Some(plan) = self
-            .trading
-            .jobs
-            .get(&request.command)
-            .map(|job| &job.write_plan)
-        {
-            evidence.write_plan(plan);
+        let Some(job) = self.trading.jobs.get(&request.command) else {
+            return;
+        };
+        // The engine seals this terminal itself: a cascade's unattempted cancels
+        // still report not cancelled, with the cause.
+        let unattempted: Vec<usize> = (job.next.min(job.steps.len())..job.steps.len())
+            .filter(|index| job.cascade.is_some() && job.steps[*index].user_cancel())
+            .flat_map(|index| job.elements[index].iter().copied())
+            .collect();
+        if unattempted.is_empty() {
+            evidence.write_plan(&job.write_plan);
+            return;
         }
+        let outcomes = job.write_plan.outcomes();
+        let mut plan = WritePlan::new(outcomes.iter().map(|row| row.element.clone()).collect());
+        for row in outcomes {
+            let _ = plan.record(row.element.index, row.result);
+        }
+        for index in unattempted {
+            let _ = plan.record(
+                index,
+                ElementResult::NotSent {
+                    error: Some(Box::new(cascade::not_attempted(SEALED_CAUSE))),
+                },
+            );
+        }
+        evidence.write_plan(&plan);
     }
 
     fn managed_trade_failed(
@@ -1939,6 +2348,14 @@ impl Backpack {
                     }
                 });
             }
+        }
+        if self
+            .trading
+            .jobs
+            .get(&request.command)
+            .is_some_and(|job| job.cascade.is_some())
+        {
+            return self.cascade_failed(cx, request, error, data);
         }
         if self
             .trading
@@ -1985,6 +2402,120 @@ impl Backpack {
             Some(gone) => cx.fail_plan_noted(&managed.plan, error, gone),
             None => cx.fail_plan(&managed.plan, error),
         };
+    }
+
+    /// Continue a cascade's serial Plan with its next call, or finish this one.
+    fn advance_serial(&mut self, cx: &mut Cx<'_, Pending>, request: &Request) {
+        let managed = request.managed.as_ref().expect("a managed cascade");
+        let Some(job) = self.trading.jobs.get_mut(&request.command) else {
+            return;
+        };
+        let settled = match job.steps.get(job.next) {
+            Some(next) => cx
+                .continue_serial_plan(
+                    &managed.plan,
+                    &managed.slot,
+                    &managed.context,
+                    serial_call(next),
+                )
+                .map(drop),
+            None => cx.finish_plan_call(&managed.plan, &managed.slot, &managed.context),
+        };
+        if let Err(reason) = settled {
+            let cause = reason.venue_error();
+            job.abandon(&format!(
+                "the command couldn’t continue ({})",
+                cause.message
+            ));
+            let error = with_note(cause, job.cascade_detail().as_deref());
+            let error = job.write_plan.attach(error);
+            let _ = cx.override_plan_failure_message(&managed.plan, &error.message);
+            let _ = cx.fail_plan(&managed.plan, error);
+            return;
+        }
+        self.run_trade(cx, request.command);
+    }
+
+    /// A cascade read writes nothing: it only decides which legs follow (TEAL-180).
+    fn cascade_read(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        link: cascade::Link,
+        response: Response<'_>,
+    ) {
+        let Some(job) = self.trading.jobs.get_mut(&request.command) else {
+            return;
+        };
+        if let Some(cascade) = job.cascade.as_mut() {
+            let follow = cascade.after_read(link, response.status, response.body);
+            let at = job.next;
+            insert_steps(job, at, follow);
+        }
+        self.advance_serial(cx, &request);
+    }
+
+    /// A cascade's failed call. A definite refusal lets later cancels continue;
+    /// anything unsent or unproven ends the command, naming what may stay open.
+    fn cascade_failed(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        request: Request,
+        error: VenueError,
+        data: bool,
+    ) {
+        let managed = request.managed.as_ref().expect("a managed cascade");
+        let Some(job) = self.trading.jobs.get_mut(&request.command) else {
+            return;
+        };
+        record_failure(&mut job.write_plan, &job.elements[request.write], &error);
+        let refused = data && error.outcome == Some(Outcome::Rejected);
+        let not_sent = error.outcome == Some(Outcome::NotSent);
+        if let Some(cascade) = job.cascade.as_mut() {
+            match &request.step {
+                Step::Read { link } => cascade.read_lost(
+                    *link,
+                    &format!("Backpack’s follow-up check failed: {}", error.message),
+                ),
+                Step::Cancel {
+                    link: Some(link @ cascade::Link::Leg(index, kind)),
+                    ..
+                } => {
+                    if not_sent {
+                        cascade.not_sent(*link, "its cancel wasn’t sent");
+                    } else {
+                        cascade.after_leg_cancel(*index, *kind, Some(&error));
+                    }
+                }
+                Step::Cancel {
+                    link: Some(cascade::Link::Entry(index)),
+                    ..
+                } if refused || not_sent => cascade.entry_refused(*index),
+                _ => {}
+            }
+        }
+        if refused && !request.step.cascade_read() {
+            if request.step.user_cancel() && job.failure.is_none() {
+                job.failure = Some(error);
+            }
+            return self.advance_serial(cx, &request);
+        }
+        job.abandon(&if not_sent {
+            format!("an earlier call wasn’t sent ({})", error.message)
+        } else {
+            "Backpack didn’t confirm an earlier call".to_owned()
+        });
+        let detail = job.cascade_detail();
+        let reporter = if data {
+            UnknownReporter::Venue
+        } else {
+            UnknownReporter::Engine
+        };
+        // Guidance replaces an Unknown's text, so the cascade's report follows it.
+        let error = self.plan_failure(cx, &request, error, false, reporter);
+        let error = with_note(error, detail.as_deref());
+        let _ = cx.override_plan_failure_message(&managed.plan, &error.message);
+        let _ = cx.fail_plan(&managed.plan, error);
     }
 
     fn continue_reported_failure(
@@ -2421,7 +2952,7 @@ impl Request {
             Step::Cancel { id, .. } => ("cancel", vec![id.as_str()], vec![]),
             Step::CancelAll { .. } => ("cancelAll", vec![], vec![]),
             Step::Leverage(..) => ("leverage", vec![], vec![]),
-            Step::OpenOrders { .. } => {
+            Step::OpenOrders { .. } | Step::Read { .. } => {
                 return Err(safe_cex_engine::request_context::Error::Invalid);
             }
         };

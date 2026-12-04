@@ -390,18 +390,66 @@ fn a_post_only_move_refusal_ends_with_the_engine_reason() {
     assert_eq!(error.venue_code.as_deref(), Some("102060"));
 }
 
-/// BloFin does not say whether `newSize` counts fills, and a row can omit
-/// `filledSize`: any resize keeps the guarded replacement rather than guess.
+/// BloFin's amend-order takes `newSize` as the order's new total ("for partially
+/// filled orders, must not be less than the filled size"): a resize is edited in
+/// place and read back, never cancelled first (Sentry ECJ: a cancel-then-place
+/// resize lost the order when its post-cancel check failed).
 #[test]
-fn a_plain_limit_resize_keeps_the_replacement_path() {
+fn a_plain_limit_resize_is_amended_in_place_and_read_back() {
     let mut h = Harness::new();
     plain(&mut h, "0", "live", "limit");
     amend(&mut h, OrderType::Limit, Some(61000.0), Some(12.0));
-    assert!(
-        !h.pending.iter().any(|r| r.url.contains("amend-order")),
-        "a resize is not sent as a native edit"
+    let r = h.take("amend-order");
+    assert_eq!(
+        body(&r),
+        serde_json::json!({"instId":"BTC-USDT","orderId":"12","newPrice":"61000","newSize":"12"})
     );
-    assert!(destructive(&h), "the guarded replacement cancels first");
+    assert!(!destructive(&h), "a resize never cancels the limit");
+    h.respond(
+        r,
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"12","filledSize":"0","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    let row = stored(&h, "12");
+    assert_eq!((row.price, row.amount), (61000.0, 0.012));
+    assert!(!destructive(&h));
+}
+
+/// An accepted resize whose order reads back at its old size is unconfirmed, not lost.
+#[test]
+fn a_resize_that_reads_back_at_the_old_size_is_unconfirmed() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, None, Some(12.0));
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply(
+        "order-detail",
+        r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","state":"live"}}"#,
+    );
+    let error = failure(&h).expect("the size did not move");
+    assert!(error.message.contains("size reads 10"), "{}", error.message);
+    assert!(!destructive(&h));
+}
+
+/// A refused resize leaves the limit resting as it was.
+#[test]
+fn a_refused_resize_leaves_the_limit_resting() {
+    let mut h = Harness::new();
+    plain(&mut h, "0", "live", "limit");
+    amend(&mut h, OrderType::Limit, None, Some(12.0));
+    h.reply(
+        "amend-order",
+        r#"{"code":"102123","msg":"Order maximum buy price is 66000 USDT"}"#,
+    );
+    let error = failure(&h).expect("the refusal");
+    assert!(error.message.contains("unchanged"), "{}", error.message);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert!(!destructive(&h), "no cancel or re-place follows a refusal");
+    assert_eq!(limit_status(&h), safe_cex_engine::model::OrderStatus::Open);
 }
 
 /// The caller restating the current total is a price move, filled or not.
@@ -434,17 +482,280 @@ fn a_partly_filled_plain_limit_moves_its_price_in_place() {
     assert!(!destructive(&h));
 }
 
-/// BloFin does not say whether `newSize` counts fills, so a partly filled
-/// resize keeps the guarded replacement rather than guess.
+/// A partly filled limit's resize sends the new total, which counts its fills.
 #[test]
-fn a_partly_filled_plain_limit_resize_keeps_the_replacement_path() {
+fn a_partly_filled_plain_limit_resize_sends_the_new_total_in_place() {
     let mut h = Harness::new();
     plain(&mut h, "2", "partially_filled", "limit");
     amend(&mut h, OrderType::Limit, None, Some(12.0));
-    assert!(
-        !h.pending.iter().any(|r| r.url.contains("amend-order")),
-        "a partly filled resize is not sent as a native edit"
+    let r = h.take("amend-order");
+    assert_eq!(
+        body(&r),
+        serde_json::json!({"instId":"BTC-USDT","orderId":"12","newSize":"12"})
     );
+    assert!(!destructive(&h));
+    h.respond(
+        r,
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"12","filledSize":"2","state":"partially_filled"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    let row = stored(&h, "12");
+    assert_eq!(row.amount, 0.012);
+    assert!((row.remaining - 0.01).abs() < 1e-12, "{}", row.remaining);
+}
+
+/// A total at or below what has filled is refused before anything is sent.
+#[test]
+fn a_resize_to_no_more_than_the_filled_size_is_not_sent() {
+    let mut h = Harness::new();
+    plain(&mut h, "2", "partially_filled", "limit");
+    amend(&mut h, OrderType::Limit, None, Some(2.0));
+    let error = failure(&h).expect("the refusal");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(
+        error.message.contains("already filled"),
+        "{}",
+        error.message
+    );
+    assert!(
+        !h.pending.iter().any(|r| r.url.contains("amend-order")) && !destructive(&h),
+        "nothing is sent"
+    );
+    assert_eq!(limit_status(&h), safe_cex_engine::model::OrderStatus::Open);
+}
+
+fn legs_rest(h: &Harness) -> bool {
+    [OrderType::TakeProfit, OrderType::StopLoss]
+        .iter()
+        .all(|kind| {
+            h.e.store()
+                .orders()
+                .iter()
+                .any(|o| o.kind == *kind && o.status == safe_cex_engine::model::OrderStatus::Open)
+        })
+}
+
+/// TEAL-247: amend-order moves the price of "a single limit order" and leaves its
+/// attached TP/SL as they are (live 2026-12-03, DOGE-USDT): the entry is never
+/// cancelled, and the read-back must still show both legs.
+#[test]
+fn an_entry_with_attached_legs_moves_its_price_in_place_and_reads_back_its_legs() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    let r = h.take("amend-order");
+    assert_eq!(
+        body(&r),
+        serde_json::json!({"instId":"BTC-USDT","orderId":"12","newPrice":"61000"})
+    );
+    assert!(!destructive(&h), "the entry is never cancelled");
+    h.respond(
+        r,
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    let read = h.take("order-detail");
+    assert!(
+        read.url.ends_with("instId=BTC-USDT&orderId=12"),
+        "{}",
+        read.url
+    );
+    h.respond(read, r#"{"code":"0","data":{"orderId":"12","price":"61000.000000000000000000","size":"10.000000000000000000","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert!(!destructive(&h));
+    assert_eq!(stored(&h, "12").price, 61000.0);
+    assert!(legs_rest(&h));
+}
+
+/// Live 2026-12-03 (DOGE-USDT, entry with TP 0.07 and SL 0.045): a move past the
+/// band answered 102123 and the entry kept its price and both legs.
+#[test]
+fn an_attached_entry_move_past_the_price_band_is_refused_and_everything_stays() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::Limit, Some(90000.0), None);
+    let r = h.take("amend-order");
+    h.respond(
+        r,
+        r#"{"code":"102123","msg":"Order maximum buy price is 66000 USDT"}"#,
+    );
+    let error = failure(&h).expect("the band refusal");
+    assert!(
+        error.message.contains("BTCUSDT limit order is unchanged")
+            && error
+                .message
+                .contains("Order maximum buy price is 66000 USDT"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert!(!destructive(&h), "no cancel or re-place follows a refusal");
+    assert_eq!(limit_status(&h), safe_cex_engine::model::OrderStatus::Open);
+    assert!(legs_rest(&h));
+}
+
+/// Live 2026-12-03: an in-band move past the attached stop answered 102051 ("stop
+/// loss trigger price should be lower than the order price") and nothing changed.
+/// Cancelled first, the same refusal of the replacement lost the entry.
+#[test]
+fn an_attached_entry_move_past_its_stop_is_refused_in_place() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::Limit, Some(54000.0), None);
+    let r = h.take("amend-order");
+    h.respond(
+        r,
+        r#"{"code":"102051","msg":"stop loss trigger price should be lower than the order price"}"#,
+    );
+    let error = failure(&h).expect("the leg refusal");
+    assert!(error.message.contains("unchanged"), "{}", error.message);
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::Rejected));
+    assert!(!destructive(&h));
+    assert!(legs_rest(&h));
+}
+
+/// Live 2026-12-03: an entry holding only its take profit reads back its absent
+/// stop as `""`, which matches no stop.
+#[test]
+fn an_entry_with_one_attached_leg_reads_back_the_absent_leg_as_none() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1"}]}"#);
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    h.reply(
+        "amend-order",
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"61000.000000000000000000","size":"10.000000000000000000","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"","slOrderPrice":"","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert!(!destructive(&h));
+}
+
+/// An accepted move whose read-back lost a leg is unconfirmed: never re-sent or replaced.
+#[test]
+fn an_attached_entry_move_that_reads_back_without_a_leg_is_unknown() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::Limit, Some(61000.0), None);
+    let r = h.take("amend-order");
+    h.respond(
+        r,
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"","state":"live"}}"#);
+    let error = failure(&h).expect("the lost leg");
+    assert!(
+        error.message.contains("does not read as edited")
+            && error.message.contains("slTriggerPrice reads 0"),
+        "{}",
+        error.message
+    );
+    // The accepted edit leaves no NotSent or Rejected outcome.
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Internal));
+    assert_eq!(error.outcome, None);
+    assert!(!h.pending.iter().any(|r| r.url.contains("amend-order")));
+    assert!(!destructive(&h));
+}
+
+/// Sends the attached entry's move, acknowledges it and answers its read with `detail`.
+fn attached_move_reads(h: &mut Harness, detail: &str) {
+    amend(h, OrderType::Limit, Some(61000.0), None);
+    let r = h.take("amend-order");
+    h.respond(
+        r,
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply("order-detail", detail);
+}
+
+fn unconfirmed(h: &Harness, reason: &str) {
+    let error = failure(h).expect("an unconfirmed edit");
+    assert!(
+        error.message.contains("does not read as edited") && error.message.contains(reason),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.kind, Some(safe_cex_engine::ErrorKind::Internal));
+    assert_eq!(error.outcome, None);
+    assert!(!h.pending.iter().any(|r| r.url.contains("amend-order")));
+    assert!(!destructive(h));
+}
+
+/// A leg that reads back with another execution price no longer protects as stored.
+#[test]
+fn an_attached_entry_move_whose_leg_reads_another_execution_price_is_unknown() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    attached_move_reads(
+        &mut h,
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","tpTriggerPrice":"65000","tpOrderPrice":"64900","slTriggerPrice":"55000","slOrderPrice":"-1","state":"live"}}"#,
+    );
+    unconfirmed(&h, "tpOrderPrice reads 64900");
+}
+
+/// A stored trigger reference must read back unchanged.
+#[test]
+fn an_attached_entry_move_whose_leg_reads_another_trigger_type_is_unknown() {
+    let mut h = Harness::new();
+    h.open_private();
+    h.seed();
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"last"}]}"#);
+    attached_move_reads(
+        &mut h,
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","tpTriggerPrice":"65000","tpOrderPrice":"-1","tpTriggerPriceType":"last","slTriggerPrice":"55000","slOrderPrice":"-1","slTriggerPriceType":"mark","state":"live"}}"#,
+    );
+    unconfirmed(&h, "slTriggerPriceType reads \"mark\"");
+}
+
+/// A read that lists the legs under `attachAlgoOrders`, as a census row can, confirms too.
+#[test]
+fn an_attached_entry_move_reads_legs_listed_as_attachments() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    attached_move_reads(
+        &mut h,
+        r#"{"code":"0","data":{"orderId":"12","price":"61000","size":"10","state":"live","attachAlgoOrders":[{"tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"}]}}"#,
+    );
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert_eq!(stored(&h, "12").price, 61000.0);
+    assert!(legs_rest(&h));
+}
+
+/// A partly filled entry's price move is in place too: only `newPrice` is sent.
+#[test]
+fn a_partly_filled_attached_entry_moves_its_price_in_place() {
+    let mut h = Harness::new();
+    attached(&mut h, "2", "partially_filled");
+    amend(&mut h, OrderType::Limit, Some(61000.0), Some(10.0));
+    let r = h.take("amend-order");
+    assert_eq!(
+        body(&r),
+        serde_json::json!({"instId":"BTC-USDT","orderId":"12","newPrice":"61000"})
+    );
+    assert!(!destructive(&h));
+}
+
+/// A resize of an entry with legs is edited in place, and its legs must read back as stored.
+#[test]
+fn an_attached_entry_resize_is_amended_in_place_and_reads_back_its_legs() {
+    let mut h = Harness::new();
+    attached(&mut h, "0", "live");
+    amend(&mut h, OrderType::Limit, None, Some(12.0));
+    let r = h.take("amend-order");
+    assert_eq!(
+        body(&r),
+        serde_json::json!({"instId":"BTC-USDT","orderId":"12","newSize":"12"})
+    );
+    assert!(!destructive(&h), "the entry is never cancelled");
+    h.respond(
+        r,
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"12","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1","state":"live"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    assert_eq!(stored(&h, "12").amount, 0.012);
+    assert!(legs_rest(&h));
 }
 
 fn result(h: &Harness) -> Option<String> {
@@ -840,9 +1151,16 @@ fn a_stale_entry_frame_keeps_the_proven_stop_for_a_later_replacement() {
     h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"10","tpTriggerPrice":"65000","slTriggerPrice":"56000","state":"live"}}"#);
     assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
     h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"0","price":"60000","state":"live","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"}]}"#);
-    // A resize of the entry goes through the guarded replacement, which re-attaches its legs.
+    // Once the entry part-fills, a take-profit edit goes through the guarded
+    // replacement, which re-attaches the stop from the stored leg.
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"4","price":"60000","state":"partially_filled","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"}]}"#);
+    h.e.store_mut().update_ticker("BTCUSDT", |t| {
+        t.mark = 60010.0;
+        t.last = 60005.0;
+        t.index = 60000.0;
+    });
     h.actions.clear();
-    amend(&mut h, OrderType::Limit, Some(60000.0), Some(12.0));
+    amend(&mut h, OrderType::TakeProfit, Some(66000.0), None);
     h.reply(
         "cancel-batch-orders",
         r#"{"code":"0","data":[{"orderId":"12","code":"0","msg":null}]}"#,
@@ -859,11 +1177,12 @@ fn a_stale_entry_frame_keeps_the_proven_stop_for_a_later_replacement() {
     let at = h.now + 350.0;
     h.handle(at, Event::TimerFired { timer });
     h.collect();
-    h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"canceled","filledSize":"0"}}"#);
+    h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"partially_canceled","filledSize":"4"}}"#);
     let replacement = h.take("batch-orders");
+    let legs = &body(&replacement)[0]["attachAlgoOrders"][0];
     assert_eq!(
-        body(&replacement)[0]["attachAlgoOrders"][0]["slTriggerPrice"],
-        "56000"
+        (&legs["slTriggerPrice"], &legs["tpTriggerPrice"]),
+        (&serde_json::json!("56000"), &serde_json::json!("66000"))
     );
 }
 
@@ -1010,4 +1329,56 @@ fn a_tpsl_frame_newer_than_the_read_back_keeps_its_stop() {
     );
     h.reply("orders-tpsl-pending", r#"{"code":"0","data":[{"tpslId":"500","tpTriggerPrice":"66000","slTriggerPrice":"57000","size":"4","state":"live"}]}"#);
     assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+}
+
+/// A fill that lands while a resize is in flight counts against the new total: the
+/// stored remainder is the proven total less the fills seen when the proof lands,
+/// and a later stop edit re-places only that remainder (PR #4065 review).
+#[test]
+fn a_fill_during_a_resize_leaves_the_new_total_less_every_fill() {
+    let mut h = Harness::new();
+    attached(&mut h, "2", "partially_filled");
+    amend(&mut h, OrderType::Limit, None, Some(12.0));
+    let r = h.take("amend-order");
+    h.ws(r#"{"arg":{"channel":"orders"},"data":[{"instId":"BTC-USDT","orderCategory":"normal","orderId":"12","orderType":"limit","side":"buy","marginMode":"cross","positionSide":"net","size":"10","filledSize":"4","price":"60000","state":"partially_filled","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1"}]}"#);
+    h.respond(
+        r,
+        r#"{"code":"0","msg":"Order modified","data":{"orderId":"12","code":"0","msg":"Order modified"}}"#,
+    );
+    h.reply("order-detail", r#"{"code":"0","data":{"orderId":"12","price":"60000","size":"12","filledSize":"4","tpTriggerPrice":"65000","tpOrderPrice":"-1","slTriggerPrice":"55000","slOrderPrice":"-1","state":"partially_filled"}}"#);
+    assert!(done(&h), "{:?}", failure(&h).map(|e| e.message));
+    let row = stored(&h, "12");
+    assert_eq!(row.amount, 0.012);
+    assert!((row.remaining - 0.008).abs() < 1e-12, "{}", row.remaining);
+    assert_eq!(
+        row.extra.as_ref().and_then(|e| e.remaining_native),
+        Some(8.0)
+    );
+
+    h.e.store_mut().update_ticker("BTCUSDT", |t| {
+        t.mark = 60010.0;
+        t.last = 60005.0;
+        t.index = 60000.0;
+    });
+    h.actions.clear();
+    amend(&mut h, OrderType::StopLoss, Some(56000.0), None);
+    h.reply(
+        "cancel-batch-orders",
+        r#"{"code":"0","data":[{"orderId":"12","code":"0","msg":null}]}"#,
+    );
+    let timer = h
+        .actions
+        .iter()
+        .rev()
+        .find_map(|a| match a {
+            Action::SetTimer { timer, at_ms } if *at_ms == h.now + 350.0 => Some(*timer),
+            _ => None,
+        })
+        .expect("the post-cancel pause");
+    let at = h.now + 350.0;
+    h.handle(at, Event::TimerFired { timer });
+    h.collect();
+    h.reply("order-detail", r#"{"code":"0","data":{"instId":"BTC-USDT","orderId":"12","state":"partially_canceled","filledSize":"4"}}"#);
+    let replacement = h.take("batch-orders");
+    assert_eq!(body(&replacement)[0]["size"], "8", "12 total less 4 filled");
 }

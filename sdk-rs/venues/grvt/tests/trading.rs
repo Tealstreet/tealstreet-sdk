@@ -1,6 +1,8 @@
 // Rule 5 (Sam, 2026-11-20): display wording only; outcome and no-retry checks stay.
 #[path = "support/hosted_parity.rs"]
 mod hosted_parity;
+#[path = "trading/limit_amend.rs"]
+mod limit_amend;
 use safe_cex_engine::model::*;
 use safe_cex_engine::{
     Action, Command, Engine, Event, HttpRequest, Notice, Response, SocketChannel, SocketId, TimerId,
@@ -254,6 +256,20 @@ fn reply(e: &mut Engine<Grvt>, r: &HttpRequest, status: u16, body: &str) -> Vec<
         },
     );
     drain(e).collect()
+}
+/// Answers an amend's inspection; a post-only price move first reads GRVT's live
+/// book (TEAL-241), answered here with quotes the replacement does not meet.
+fn past_inspection(e: &mut Engine<Grvt>, get: &HttpRequest, order: &str) -> HttpRequest {
+    let actions = reply(e, get, 200, order);
+    let mini = actions.iter().find_map(|a| match a {
+        Action::Http(r) if r.url.ends_with("/lite/v1/mini") => Some(r.clone()),
+        _ => None,
+    });
+    let actions = match mini {
+        Some(mini) => reply(e, &mini, 200, r#"{"r":{"bb":"1","ba":"100000"}}"#),
+        None => actions,
+    };
+    http(actions, "cancel_order")
 }
 fn done(actions: &[Action], id: u32) -> Option<Result<String, String>> {
     actions.iter().find_map(|a| match a {
@@ -1418,7 +1434,7 @@ fn amendment_waits_for_final_cancellation_and_preserves_post_only() {
         ),
         "/order",
     );
-    let cancel = http(reply(&mut e, &get, 200, OPEN), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, OPEN);
     assert_eq!(
         cancel.body.as_deref(),
         Some(r#"{"sa":"9007199254740993","oi":"0x1234"}"#)
@@ -1447,7 +1463,7 @@ fn a_limit_whose_replacement_is_refused_says_the_order_is_gone() {
         ),
         "/order",
     );
-    let cancel = http(reply(&mut e, &get, 200, OPEN), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, OPEN);
     let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
     let replacement = http(reply(&mut e, &verify, 200, CANCELED), "create_order");
     let actions = reply(&mut e, &replacement, 400, r#"{"c":1001,"m":"refused"}"#);
@@ -1517,7 +1533,7 @@ fn cancellation_ack_without_final_state_or_with_new_fill_aborts_amendment() {
             ),
             "/order",
         );
-        let cancel = http(reply(&mut e, &get, 200, OPEN), "cancel_order");
+        let cancel = past_inspection(&mut e, &get, OPEN);
         let verify = http(
             reply(&mut e, &cancel, 200, r#"{"r":{"a":"true"}}"#),
             "/order",
@@ -1814,7 +1830,7 @@ fn terminal_execution_survives_store_removal_through_every_amendment_boundary() 
         let pending = if stage == 0 {
             get
         } else {
-            let cancel = http(reply(&mut e, &get, 200, OPEN), "cancel_order");
+            let cancel = past_inspection(&mut e, &get, OPEN);
             if stage == 1 {
                 cancel
             } else {
@@ -1874,7 +1890,7 @@ fn fill_topic_only_execution_aborts_pending_inspection_and_final_proof() {
             "/order",
         );
         let pending = if after_cancel {
-            let cancel = http(reply(&mut e, &get, 200, OPEN), "cancel_order");
+            let cancel = past_inspection(&mut e, &get, OPEN);
             http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order")
         } else {
             get
@@ -1928,7 +1944,7 @@ fn authoritative_unchanged_fill_cancellation_still_allows_replacement() {
         ),
         "/order",
     );
-    let cancel = http(reply(&mut e, &get, 200, OPEN), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, OPEN);
     let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
     let canceled = order_frame("CANCELLED", "0.2", "1700000000001000000");
     e.handle(
@@ -1961,7 +1977,7 @@ fn unchanged_fill_but_older_inspection_or_cancellation_proof_is_rejected() {
             "/order",
         );
         let pending = if final_proof {
-            let cancel = http(reply(&mut e, &get, 200, OPEN), "cancel_order");
+            let cancel = past_inspection(&mut e, &get, OPEN);
             http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order")
         } else {
             get
@@ -2017,7 +2033,7 @@ fn cancellation_proof_cannot_predate_the_authoritative_inspection() {
         "/order",
     );
     let inspected = OPEN.replace("1700000000000000000", "1700000000005000000");
-    let cancel = http(reply(&mut e, &get, 200, &inspected), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, &inspected);
     let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
     let actions = reply(&mut e, &verify, 200, CANCELED);
     assert!(
@@ -2050,7 +2066,7 @@ fn authentication_resend_rechecks_execution_progress_for_pending_verify_and_plac
             ),
             "/order",
         );
-        let cancel = http(reply(&mut e, &get, 200, OPEN), "cancel_order");
+        let cancel = past_inspection(&mut e, &get, OPEN);
         let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
         let pending = if pending_place {
             http(reply(&mut e, &verify, 200, CANCELED), "create_order")
@@ -2839,7 +2855,7 @@ fn protective_unknown_replacement_never_puts_back_or_resends() {
     );
     protective_quote(&mut e, public, NOW + 1., r#""mp":"100""#);
     let get = protective_start(&mut e, 80.);
-    let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, &source);
     let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
     let replacement = http(
         reply(
@@ -2868,7 +2884,7 @@ fn protective_foreign_trigger_without_standalone_provenance_is_not_guessed_back(
     );
     protective_quote(&mut e, public, NOW + 1., r#""mp":"100""#);
     let get = protective_start(&mut e, 80.);
-    let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, &source);
     let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
     let replacement = http(
         reply(
@@ -2917,7 +2933,7 @@ fn protective_cancel_auth_refresh_rechecks_freshness_crossing_and_fill() {
         );
         protective_quote(&mut e, public, NOW + 1., r#""mp":"100""#);
         let get = protective_start(&mut e, 80.);
-        let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+        let cancel = past_inspection(&mut e, &get, &source);
         let login = http(
             reply(&mut e, &cancel, 401, r#"{"c":1000,"m":"expired"}"#),
             "auth/api_key/login",
@@ -3032,7 +3048,7 @@ fn protective_known_local_standalone_retains_exact_client_and_native_parameters(
         ),
         "/order",
     );
-    let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, &source);
     let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
     let replacement = http(
         reply(
@@ -3116,7 +3132,7 @@ fn protective_refused_restore_never_renews_session_or_sends_a_second_restore() {
     let source = source.replace("\"cp\":false", "\"cp\":true");
     protective_quote(&mut e, public, NOW + 1., r#""mp":"100""#);
     let get = protective_start(&mut e, 80.);
-    let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, &source);
     let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
     let replacement = http(
         reply(
@@ -3196,7 +3212,7 @@ fn protective_attached_or_extended_native_trigger_cannot_be_guessed_back() {
         let source = native.to_string();
         protective_quote(&mut e, public, NOW + 1., r#""mp":"100""#);
         let get = protective_start(&mut e, 80.);
-        let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+        let cancel = past_inspection(&mut e, &get, &source);
         let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
         let replacement = http(
             reply(
@@ -3239,7 +3255,7 @@ fn protective_missing_cancellation_proof_never_places_or_puts_back() {
     );
     protective_quote(&mut e, public, NOW + 1., r#""mp":"100""#);
     let get = protective_start(&mut e, 80.);
-    let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, &source);
     let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
     let actions = reply(&mut e, &verify, 200, r#"{"r":[]}"#);
     assert!(
@@ -3262,7 +3278,7 @@ fn protective_put_back_ack_needs_positive_native_state() {
         let source = source.replace("\"cp\":false", "\"cp\":true");
         protective_quote(&mut e, public, NOW + 1., r#""mp":"100""#);
         let get = protective_start(&mut e, 80.);
-        let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+        let cancel = past_inspection(&mut e, &get, &source);
         let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
         let replacement = http(
             reply(
@@ -3316,7 +3332,7 @@ fn protective_unknown_response_with_session_code_does_not_refresh_or_resend() {
     );
     protective_quote(&mut e, public, NOW + 1., r#""mp":"100""#);
     let get = protective_start(&mut e, 80.);
-    let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+    let cancel = past_inspection(&mut e, &get, &source);
     let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
     let replacement = http(
         reply(
@@ -3364,7 +3380,7 @@ fn protective_429_on_replacement_or_put_back_stays_unknown_without_retry_or_prot
             let source = source.replace("\"cp\":false", "\"cp\":true");
             protective_quote(&mut e, public, NOW + 1., r#""mp":"100""#);
             let get = protective_start(&mut e, 80.);
-            let cancel = http(reply(&mut e, &get, 200, &source), "cancel_order");
+            let cancel = past_inspection(&mut e, &get, &source);
             let verify = http(reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#), "/order");
             let replacement = http(
                 reply(
@@ -4033,4 +4049,127 @@ fn review_a_a_lost_rows_refused_cancel_keeps_its_copy_for_a_retry() {
     assert!(e.store().lost_order("42").is_some());
     let retry = cancel(&mut e, 100);
     assert_eq!(retry.body, r.body);
+}
+
+/// TEAL-278: a fill lands while an amend's cancel is on the wire. The ACK aborts
+/// the amend, GRVT has cancelled the order, and an empty census follows: the
+/// lifecycle's delayed frames must still be accepted, never dropped by its tombstone.
+#[test]
+fn a_fill_during_an_acknowledged_amend_cancel_survives_an_empty_census() {
+    acknowledged_amend_cancel_with_a_delayed_fill(false);
+    // A sparse terminal frame without the native id must not let a later frame
+    // of the known lifecycle pass as a new one and reopen the order.
+    acknowledged_amend_cancel_with_a_delayed_fill(true);
+}
+fn acknowledged_amend_cancel_with_a_delayed_fill(sparse: bool) {
+    let (mut e, socket) = authenticated();
+    seed(&mut e);
+    let get = http(
+        command(
+            &mut e,
+            Command::AmendOrder {
+                command: 93,
+                id: "42".into(),
+                price: Some(110.),
+                amount: None,
+            },
+        ),
+        "/order",
+    );
+    let cancel = past_inspection(&mut e, &get, OPEN);
+    e.handle(
+        NOW + 4.,
+        Event::WsMessage {
+            socket,
+            text: execution_frame(),
+        },
+    );
+    drain(&mut e);
+    let actions = reply(&mut e, &cancel, 200, r#"{"r":{"a":true}}"#);
+    assert!(
+        done(&actions, 93)
+            .unwrap()
+            .as_ref()
+            .unwrap_err()
+            .contains("account execution")
+    );
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a,Action::Http(r) if r.url.ends_with("create_order")))
+    );
+    assert_eq!(
+        e.store().order("42").unwrap().status,
+        OrderStatus::Canceling,
+        "an acknowledged cancel is never shown as Open again"
+    );
+    let progress = order_frame("OPEN", "0.3", "1700000000005000000");
+    e.handle(
+        NOW + 4.,
+        Event::WsMessage {
+            socket,
+            text: &progress,
+        },
+    );
+    let row = e.store().order("42").unwrap();
+    assert_eq!((row.status, row.filled), (OrderStatus::Canceling, 0.3));
+    let timers: Vec<_> = drain(&mut e)
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, .. } => Some(timer),
+            _ => None,
+        })
+        .collect();
+    // The frame outdated the census in flight; the next one finds nothing open.
+    let stale = http(actions, "open_orders");
+    reply(&mut e, &stale, 200, r#"{"r":[]}"#);
+    assert!(e.store().order("42").is_some());
+    let mut census = Vec::new();
+    for timer in timers {
+        e.handle(NOW + 1005., Event::TimerFired { timer });
+        census.extend(drain(&mut e));
+    }
+    let census = http(census, "open_orders");
+    reply(&mut e, &census, 200, r#"{"r":[]}"#);
+    assert!(e.store().order("42").is_none());
+    let mut delayed = order_frame("CANCELLED", "0.3", "1700000000010000000");
+    if sparse {
+        delayed = delayed.replace("\"oi\":\"0x1234\",", "");
+    }
+    e.handle(
+        NOW + 5.,
+        Event::WsMessage {
+            socket,
+            text: &delayed,
+        },
+    );
+    e.handle(
+        NOW + 5.,
+        Event::WsMessage {
+            socket,
+            text: r#"{"s":"v1.position","f":{"i":"BTC_USDT_Perp","s":"0.3","ep":"100","n":"30","l":"20","el":"50","up":"0","et":"1700000000010000000"}}"#,
+        },
+    );
+    drain(&mut e);
+    assert!(
+        e.store().lost_order("42").is_none(),
+        "the delayed terminal frame with the fill reconciled the order"
+    );
+    assert!(e.store().order("42").is_none());
+    let position = e
+        .store()
+        .positions()
+        .iter()
+        .find(|p| p.symbol == "BTC_USDT_PERP")
+        .expect("position");
+    assert_eq!(position.contracts, 0.3);
+    // A later frame of the same lifecycle, now settled, stays tombstoned.
+    let stale = order_frame("OPEN", "0.3", "1700000000020000000");
+    e.handle(
+        NOW + 6.,
+        Event::WsMessage {
+            socket,
+            text: &stale,
+        },
+    );
+    assert!(e.store().order("42").is_none());
 }

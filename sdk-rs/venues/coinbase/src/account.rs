@@ -1195,41 +1195,6 @@ impl Coinbase {
             .insert(id.into(), self.account.revision);
         self.account.proofs.remove(id);
     }
-    pub(crate) fn private_order_canceled(&mut self, cx: &mut Cx<'_, Pending>, id: &str) {
-        self.private_order_changed(id);
-        let filled = cx
-            .store
-            .order(id)
-            .and_then(|o| o.extra.as_ref().and_then(|e| e.filled_in_placement_units))
-            .unwrap_or(0.0);
-        self.account
-            .terminal_fills
-            .insert(id.into(), (self.account.revision, filled));
-        if self.account.terminal.insert(id.into()) {
-            self.account.terminal_fifo.push_back(id.into());
-        }
-        while self.account.terminal_fifo.len() > MAX_ROWS {
-            if let Some(old) = self.account.terminal_fifo.pop_front() {
-                self.account.terminal.remove(&old);
-                self.account.terminal_fills.remove(&old);
-                self.account.versions.remove(&old);
-            }
-        }
-        cx.store.update_order(id, |o| {
-            if o.status != OrderStatus::Closed {
-                o.status = OrderStatus::Canceled;
-            }
-            o.last_update = cx.now;
-        });
-        if let Some(snapshot) = &mut self.account.snapshot {
-            snapshot.proofs.remove(id);
-            if let Some(o) = snapshot.rows.get_mut(id)
-                && o.status != OrderStatus::Closed
-            {
-                o.status = OrderStatus::Canceled;
-            }
-        }
-    }
     pub(crate) fn private_on_timer(&mut self, cx: &mut Cx<'_, Pending>, timer: TimerId) -> bool {
         if let Some(id) = self
             .account

@@ -1207,6 +1207,15 @@ impl Venue for Cryptocom {
             self.reconcile(cx);
             return;
         }
+        if self.account.amend_census == Some(timer) || self.account.amend_confirm == Some(timer) {
+            if self.account.amend_census == Some(timer) {
+                self.account.amend_census = None;
+            } else {
+                self.account.amend_confirm = None;
+            }
+            self.amend_census_due(cx);
+            return;
+        }
         for channel in 0..2 {
             match self.sockets[channel].supervisor.on_timer(cx, timer) {
                 Tick::Reconnect => {

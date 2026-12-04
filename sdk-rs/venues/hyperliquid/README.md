@@ -167,8 +167,22 @@ a post-only one gets the post-only refusal.
 Compared with cancel-then-replace, this removes the second request and with it
 the gap between cancel and place. A tick-size refusal now leaves the order intact,
 and the client ID stays with the order. It does not protect against every
-placement refusal: margin or minimum-value failures still lose the order, and they
-are reported as such.
+placement refusal (TEAL-246):
+
+- **$10 minimum value.** Every amend (modify or cancel-then-replace) is refused
+  `notSent` when its remaining size at the new price is worth under $10. A limit is
+  valued at its wire price, after the five-significant-figure and decimal rounding,
+  because that is the price HL checks: on a market with five size decimals, 0.11 at
+  90.94 is $10.0034 but is sent as 90.9, $9.999. Live captures (`min_value_uses_limit_price`,
+  `refused_min_value_cancels_original`) show HL values an order at its limit price on
+  both sides of the mark, never at the mark.
+- **Margin** is not checked. HL publishes only the margin to open a position
+  (`size * mark / leverage`), not how a resting order is admitted (reservation price,
+  netting against other orders and the position, unified collateral), so any check
+  would be a guess. A modify refused for margin (live capture
+  `refused_margin_cancels_original`: "Error placing new order during modify:
+  Insufficient margin to place order.") is reported as the lost order it is: the
+  original was cancelled and its replacement declined, and nothing is resent.
 
 ## Confirmed fill reconciliation
 
@@ -208,6 +222,19 @@ the asset is proven. Any other caller's rowless id is refused NotSent before
 sending (TEAL-25): on perps "Order was never placed, already canceled, or filled"
 on a wrong asset is already-gone, so it would read as cancelled while the order
 rests on its real asset. A listed row's own asset routes its cancel.
+
+A row a snapshot dropped while it was open (`Store::lost_order`: a reconnect, or a
+page engine's later source snapshot) is cancelled from that kept copy, by its own
+asset, in `CancelOrders` and `CancelOrdersWithSymbols` alike (AGT-394, TEAL-289).
+A cancel's success or already-gone answer ends the copy; an Unknown or refused
+answer keeps it, a size-0 whole-position stop included, and is never resent. A
+`Creating` or `Updating` copy cannot prove whether the order rested, filled, or
+was cancelled; an unconfirmed cancel stays Unknown and keeps that copy until
+venue evidence resolves it (TEAL-300). An id with no row or kept copy is refused
+NotSent unless `CancelOrdersWithSymbols` carries `own_orders`, and is otherwise
+never guessed onto an asset:
+"Open orders are still loading" while the store's orders are unloaded, otherwise
+"isn’t among your open orders".
 
 ## Protective-edit mark freshness
 
