@@ -159,12 +159,18 @@ pub(crate) struct OrderRow<'a> {
     #[serde(flatten, borrow)]
     pub row: OpenOrder<'a>,
     /// Absent from some rows; the store reads it as `NEW`, the cascade as no state.
-    #[serde(default, borrow)]
+    /// An explicit `null` is malformed.
+    #[serde(default, deserialize_with = "present_status")]
     pub status: Option<Cow<'a, str>>,
     #[serde(default)]
     pub time: f64,
     #[serde(default, borrow)]
     pub position_side: Option<Cow<'a, str>>,
+}
+fn present_status<'de, 'a, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Cow<'a, str>>, D::Error> {
+    String::deserialize(deserializer).map(|status| Some(Cow::Owned(status)))
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

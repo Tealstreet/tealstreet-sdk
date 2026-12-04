@@ -1228,6 +1228,29 @@ fn malformed_open_order_row_is_skipped_and_keeps_known_copy() {
     );
 }
 #[test]
+fn an_explicit_null_order_status_is_malformed_but_an_omitted_one_is_new() {
+    let mut h = H::new();
+    h.ws(order(10.0, "NEW", "0", 1));
+    h.fire_after(10_000.0);
+    h.reply(
+        "/openOrders",
+        r#"[{"orderId":300,"symbol":"BTCUSDT","type":"LIMIT","side":"SELL","price":"110","origQty":"1","executedQty":"0","status":null,"timeInForce":"GTC","reduceOnly":false,"closePosition":false},
+            {"orderId":301,"symbol":"BTCUSDT","type":"LIMIT","side":"SELL","price":"111","origQty":"1","executedQty":"0","timeInForce":"GTC","reduceOnly":false,"closePosition":false}]"#,
+    );
+    assert!(h.engine.store().order("300").is_none());
+    assert!(
+        h.logs
+            .iter()
+            .any(|l| l == "Aster skipped malformed open order row 300"),
+        "{:?}",
+        h.logs
+    );
+    assert_eq!(
+        h.engine.store().order("301").map(|o| o.status),
+        Some(OrderStatus::Open)
+    );
+}
+#[test]
 fn malformed_position_row_is_skipped_and_keeps_known_symbol() {
     let mut h = H::new();
     h.fire_after(27000.0);
@@ -2646,4 +2669,37 @@ fn v3_limit_amend_to_the_filled_size_is_refused_before_any_modify() {
         );
         no_write_after_the_modify(&h);
     }
+}
+
+/// TEAL-181: a cascade leg whose cancel reply doesn't prove it ended stays live, so
+/// later stream frames and snapshots keep reporting it.
+#[test]
+fn an_unproven_cascade_leg_cancel_keeps_the_leg_live_for_stream_and_snapshots() {
+    const STEM: &str = "tslk0123456789abcdef01234567";
+    let mut h = H::new();
+    h.ws(json!({"e":"ORDER_TRADE_UPDATE","E":10,"o":{"i":100,"s":"BTCUSDT","S":"BUY","o":"LIMIT","ot":"LIMIT","X":"NEW","p":"100","q":"1","z":"0","f":"GTC","c":format!("{STEM}es")}}));
+    let leg = |time: u64, stop: &str| json!({"e":"ORDER_TRADE_UPDATE","E":time,"o":{"i":101,"s":"BTCUSDT","S":"SELL","o":"STOP_MARKET","ot":"STOP_MARKET","X":"NEW","p":"0","sp":stop,"q":"1","z":"0","R":true,"wt":"MARK_PRICE","c":format!("{STEM}s")}});
+    h.ws(leg(11, "90"));
+    assert!(h.engine.store().order("101").is_some());
+    h.event(Event::Command(safe_cex_engine::Command::CancelOrders {
+        command: 40,
+        ids: vec!["100".into()],
+    }));
+    h.reply(
+        "/order",
+        &json!({"orderId":100,"symbol":"BTCUSDT","status":"CANCELED","clientOrderId":format!("{STEM}es"),"price":"100","origQty":"1","executedQty":"0","type":"LIMIT","side":"BUY","reduceOnly":false,"positionSide":"BOTH"}).to_string(),
+    );
+    let live = json!({"orderId":101,"symbol":"BTCUSDT","status":"NEW","clientOrderId":format!("{STEM}s"),"price":"0","stopPrice":"90","origQty":"1","executedQty":"0","type":"STOP_MARKET","side":"SELL","reduceOnly":true,"positionSide":"BOTH","workingType":"MARK_PRICE","time":11});
+    h.reply("/order", &live.to_string());
+    h.reply("/order", "{}");
+    let (_, result) = h.done.iter().find(|(id, _)| *id == 40).unwrap();
+    let message = result.as_ref().unwrap_err();
+    assert!(message.contains("may still be open"), "{message}");
+    let status = |h: &H| h.engine.store().order("101").map(|o| o.status);
+    assert_eq!(status(&h), Some(OrderStatus::Open));
+    h.ws(leg(12, "95"));
+    assert_eq!(status(&h), Some(OrderStatus::Open));
+    h.fire_after(10_000.0);
+    h.reply("/openOrders", &format!("[{live}]"));
+    assert_eq!(status(&h), Some(OrderStatus::Open));
 }

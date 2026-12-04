@@ -329,6 +329,17 @@ enum Call {
 }
 
 impl Call {
+    /// A cascade's own read or leg cancel, as opposed to one of the caller's calls.
+    fn cascade(&self) -> bool {
+        matches!(
+            self,
+            Self::Read { .. }
+                | Self::Cancel {
+                    link: Some(cascade::Link::Leg(..)),
+                    ..
+                }
+        )
+    }
     /// The STP setting read and a cascade's reads are a trading job's reads.
     fn role(&self) -> CredentialRole {
         match self {
@@ -377,6 +388,16 @@ struct Job {
     cancel_all: bool,
 }
 impl Job {
+    /// A cascade call's follow-ups run next among the cascade's calls, after every
+    /// one of the caller's own: a cascade call that fails then ends only cascade work.
+    fn queue_cascade(&mut self, follow: Vec<Planned>) {
+        let at = (self.steps.iter())
+            .position(|step| step.call.cascade())
+            .unwrap_or(self.steps.len());
+        for (offset, step) in follow.into_iter().enumerate() {
+            self.steps.insert(at + offset, step);
+        }
+    }
     /// What the terminal must still name: unresolved legs of linked entries, and
     /// the legs of entries whose link only their cancel reply revealed (TEAL-181).
     fn cascade_detail(&self) -> Option<String> {
@@ -1084,33 +1105,17 @@ impl AsterDex {
                 );
                 let _ = cx.present_plan_failure(&plan, words);
             }
-            match (&step.call, &mut job.cascade) {
-                (
-                    Call::Cancel {
-                        link: Some(link), ..
-                    },
-                    Some(cascade),
-                ) => cascade.sent(*link),
-                (
-                    Call::Cancel {
-                        id,
-                        filled_at_amend: None,
-                        link: None,
-                    },
-                    Some(cascade),
-                ) => cascade.sent_plain(id),
-                _ => {}
+            if let (
+                Call::Cancel {
+                    link: Some(link), ..
+                },
+                Some(cascade),
+            ) = (&step.call, &mut job.cascade)
+            {
+                cascade.sent(*link);
             }
             // A cascade's reads and leg cancels add no `elements` rows.
-            let cascade_step = matches!(
-                step.call,
-                Call::Read { .. }
-                    | Call::Cancel {
-                        link: Some(cascade::Link::Leg(..)),
-                        ..
-                    }
-            );
-            let write = (!cascade_step).then(|| {
+            let write = (!step.call.cascade()).then(|| {
                 let write = job.next_element;
                 job.next_element += 1;
                 if let Some(journal) = &mut job.journal {
@@ -1253,6 +1258,8 @@ impl AsterDex {
             _ => None,
         };
         let mut cancel_applied = false;
+        // A cascade leg's cancel whose reply doesn't prove the leg ended (TEAL-181).
+        let mut leg_unproven = false;
         // A gateway failure is unproven whatever body it carries.
         let unproven = response
             .as_ref()
@@ -1393,13 +1400,22 @@ impl AsterDex {
                         .chain(self.account.terminal.get(&id).map(|(_, order)| order))
                         .any(|order| order.status == OrderStatus::Closed || order.filled > before)
                 });
-                cancel_applied = true;
-                self.trading.acknowledged.remove(&id);
-                self.mark_order_canceled(cx, &id);
-                if filled_during_cancel {
-                    Err((0,"Aster order filled while cancellation was in flight; replacement was not submitted".into()))
+                // A cascade leg stays live until its own cancel proves it ended.
+                leg_unproven = matches!(cancel_link, Some(cascade::Link::Leg(..)))
+                    && !reply_body.is_some_and(|body| {
+                        cascade::leg_ended(&id, body) || cascade::unknown_order(body)
+                    });
+                if leg_unproven {
+                    Err((0, "Aster didn’t confirm this cancel".into()))
                 } else {
-                    Ok(())
+                    cancel_applied = true;
+                    self.trading.acknowledged.remove(&id);
+                    self.mark_order_canceled(cx, &id);
+                    if filled_during_cancel {
+                        Err((0,"Aster order filled while cancellation was in flight; replacement was not submitted".into()))
+                    } else {
+                        Ok(())
+                    }
                 }
             }
             (Call::Modify { id, symbol }, Ok(body)) => {
@@ -1525,6 +1541,7 @@ impl AsterDex {
         }) {
             let _ = match &outcome {
                 _ if replied
+                    && !leg_unproven
                     && !(was_place && placed.is_none())
                     && !(modifying.is_some() && !modify_proven)
                     && !(was_sweep && outcome.is_err()) =>
@@ -1623,25 +1640,25 @@ impl AsterDex {
                 );
             }
         }
-        // A linked entry's cancel queues its read-back or leg reads next; a leg's
-        // cancel settles or names that leg.
-        // A delivered native Unknown (-1007 and the like) doesn't refuse the cancel either.
-        let uncertain = unproven
-            || transport_error
-                .as_ref()
-                .is_some_and(|e| e.outcome != Some(Outcome::NotSent))
-            || outcome.as_ref().err().is_some_and(|(code, message)| {
-                classified_error
-                    .as_ref()
-                    .map_or_else(|| failure(*code, message.clone()).outcome, |e| e.outcome)
-                    == Some(Outcome::Unknown)
-            });
+        // A linked entry's cancel queues its read-back or leg reads; a leg's cancel
+        // settles or names that leg. A cancel never sent was refused, whatever its
+        // code; a delivered native Unknown (-1007 and the like) doesn't refuse it.
+        let not_sent = transport_error
+            .as_ref()
+            .is_some_and(|e| e.outcome == Some(Outcome::NotSent));
+        let uncertain = !not_sent
+            && (unproven
+                || transport
+                || outcome.as_ref().err().is_some_and(|(code, message)| {
+                    classified_error
+                        .as_ref()
+                        .map_or_else(|| failure(*code, message.clone()).outcome, |e| e.outcome)
+                        == Some(Outcome::Unknown)
+                }));
         if let Some(job) = self.trading.jobs.get_mut(&command) {
             let mut follow = Vec::new();
-            // A cascade leg's cancel, or the caller's own cancel of a leg the cascade found live.
-            let leg = match (cancel_link, job.cascade.as_mut()) {
-                (Some(cascade::Link::Leg(index, kind)), _) => Some((index, kind)),
-                (None, Some(cascade)) => cancel_id.as_deref().and_then(|id| cascade.awaited(id)),
+            let owed_leg = match cancel_link {
+                Some(cascade::Link::Leg(index, kind)) => Some((index, kind)),
                 _ => None,
             };
             match (cancel_link, job.cascade.as_mut()) {
@@ -1655,21 +1672,16 @@ impl AsterDex {
                 },
                 // Already gone: an edited leg's replacement keeps its link, so read it again.
                 (_, Some(cascade))
-                    if let Some((index, kind)) = leg
+                    if let Some((index, kind)) = owed_leg
                         && outcome.is_ok()
                         && reply_body.is_some_and(cascade::unknown_order) =>
                 {
                     follow = cascade.after_leg_gone(index, kind);
                 }
-                (_, Some(cascade)) if let Some((index, kind)) = leg => {
-                    let ended = cancel_id
-                        .as_deref()
-                        .zip(reply_body)
-                        .is_some_and(|(id, body)| cascade::leg_ended(id, body));
+                (_, Some(cascade)) if let Some((index, kind)) = owed_leg => {
+                    // A reply that doesn't prove the leg ended is an Unknown outcome.
                     let result = match &outcome {
-                        Ok(()) if ended => Ok(()),
-                        // A reply that doesn't prove the leg ended leaves it possibly open.
-                        Ok(()) => Err(Some("Aster didn’t confirm it was cancelled".to_owned())),
+                        Ok(()) => Ok(()),
                         Err(_) if uncertain => Err(None),
                         Err((code, message)) => Err(Some(refusal_text(*code, message))),
                     };
@@ -1693,9 +1705,7 @@ impl AsterDex {
                     }
                 }
             }
-            for step in follow.into_iter().rev() {
-                job.steps.push_front(step);
-            }
+            job.queue_cascade(follow);
         }
         // The fact is recorded: continue the serial plan into the next native
         // step, or settle this last call before the terminal.
@@ -1849,9 +1859,7 @@ impl AsterDex {
             .as_mut()
             .map(|cascade| cascade.after_read(link, reply))
             .unwrap_or_default();
-        for step in follow.into_iter().rev() {
-            job.steps.push_front(step);
-        }
+        job.queue_cascade(follow);
         match (leg, &plan) {
             (Some(leg), Some((plan, slot))) if !job.steps.is_empty() => {
                 match cx.continue_serial_plan(plan, slot, leg, next_call(job)) {
@@ -1866,7 +1874,8 @@ impl AsterDex {
             (Some(leg), Some((plan, slot))) => {
                 let _ = cx.finish_plan_call(plan, slot, leg);
             }
-            // A read that was never sent ends the Plan; the terminal names what is left.
+            // A read that was never sent ends the Plan. The caller's own cancels went
+            // first, so only cascade work is left, and the terminal names it.
             _ => job.steps.clear(),
         }
         self.advance_trade(cx, command);

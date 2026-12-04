@@ -467,14 +467,15 @@ fn a_leg_this_command_already_cancels_is_not_cancelled_twice() {
     let cancel = h.take(Method::Delete);
     assert_eq!(query(&cancel, "orderId").as_deref(), Some("100"));
     h.reply(cancel, &entry_row("CANCELED", "0"));
-    // The stop-loss read finds this command's own cancel of 101 still ahead.
-    let read = h.expect_read();
-    assert_eq!(query(&read, "origClientOrderId"), Some(leg_client('s')));
-    h.reply(read, &leg_row("101", 's', "NEW"));
-    h.cancels_leg('t', "102");
+    // The caller's own cancels go before the cascade's reads.
+    assert!(h.read().is_none(), "{:?}", h.requests);
     let own = h.take(Method::Delete);
     assert_eq!(query(&own, "orderId").as_deref(), Some("101"));
     h.reply(own, &leg_row("101", 's', "CANCELED"));
+    let read = h.expect_read();
+    assert_eq!(query(&read, "origClientOrderId"), Some(leg_client('s')));
+    h.reply(read, &leg_row("101", 's', "CANCELED"));
+    h.cancels_leg('t', "102");
     h.no_order_calls();
     assert!(h.result(2).is_ok(), "{:?}", h.result(2));
 }
@@ -665,24 +666,6 @@ fn a_leg_cancel_reply_that_does_not_prove_the_leg_ended_names_it() {
             "{body}: {message}"
         );
     }
-
-    // Already gone at Aster: a second read by its link shows the leg ended.
-    let mut h = Harness::linked('s', 0.0);
-    h.cancel(&["100"]);
-    let cancel = h.take(Method::Delete);
-    h.reply(
-        cancel,
-        &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
-    );
-    let read = h.expect_read();
-    h.reply(read, &leg_row("101", 's', "NEW"));
-    let leg = h.take(Method::Delete);
-    h.reply(leg, UNKNOWN_ORDER);
-    let reread = h.expect_read();
-    assert_eq!(query(&reread, "origClientOrderId"), Some(leg_client('s')));
-    h.reply(reread, &leg_row("101", 's', "CANCELED"));
-    h.no_order_calls();
-    assert!(h.result(2).is_ok(), "{:?}", h.result(2));
 }
 
 #[test]
@@ -766,11 +749,16 @@ fn an_entry_absent_from_the_store_needs_its_reply_to_rule_a_link_out() {
 }
 
 #[test]
-fn a_leg_the_caller_also_cancels_must_prove_it_ended() {
-    for body in [
-        "{}".to_owned(),
-        leg_row("101", 's', "NEW"),
-        leg_row("999", 's', "CANCELED"),
+fn a_leg_the_caller_also_cancels_is_read_after_that_cancel() {
+    // The caller's cancel of 101 is an ordinary cancel; the leg read after it decides.
+    for (own_reply, read_reply, cascade_reply) in [
+        ("{}".to_owned(), leg_row("101", 's', "NEW"), Some("{}")),
+        (
+            leg_row("101", 's', "NEW"),
+            leg_row("101", 's', "NEW"),
+            Some("{}"),
+        ),
+        ("{}".to_owned(), ORDER_GONE.to_owned(), None),
     ] {
         let mut h = Harness::linked('s', 0.0);
         h.cancel(&["100", "101"]);
@@ -779,16 +767,22 @@ fn a_leg_the_caller_also_cancels_must_prove_it_ended() {
             cancel,
             &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
         );
-        let read = h.expect_read();
-        h.reply(read, &leg_row("101", 's', "NEW"));
         let own = h.take(Method::Delete);
         assert_eq!(query(&own, "orderId").as_deref(), Some("101"));
-        h.reply(own, &body);
+        h.reply(own, &own_reply);
+        let read = h.expect_read();
+        h.reply(read, &read_reply);
+        if let Some(body) = cascade_reply {
+            let leg = h.take(Method::Delete);
+            assert_eq!(query(&leg, "orderId").as_deref(), Some("101"));
+            h.reply(leg, body);
+        }
         h.no_order_calls();
         let message = h.failure(2);
         assert!(
-            message.contains("stop-loss 101 of cancelled entry 100 may still be open"),
-            "{body}: {message}"
+            message.contains("stop-loss 101 of cancelled entry 100 may still be open")
+                || message.contains("stop-loss of cancelled entry 100 may still be open"),
+            "{own_reply} {read_reply}: {message}"
         );
     }
 
@@ -971,14 +965,15 @@ fn a_compacted_detail_still_names_entries_only_the_reply_linked() {
         cancel,
         &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
     );
-    let read = h.expect_read();
-    h.reply(read, ORDER_GONE);
     for id in &ids {
         let cancel = h.take(Method::Delete);
         assert_eq!(query(&cancel, "orderId").as_deref(), Some(id.as_str()));
         let client = format!("tslk{:024x}eb", id.parse::<u64>().unwrap());
         h.reply(cancel, &row(id, &client, "LIMIT", "BUY", "CANCELED", "0"));
     }
+    // Entry 100's leg read follows the caller's own cancels.
+    let read = h.expect_read();
+    h.reply(read, ORDER_GONE);
     // The message itself, not the legacy text's partial order IDs.
     let (_, error) = h.failures.last().expect("the command fails visibly");
     let message = &error.message;
@@ -986,5 +981,193 @@ fn a_compacted_detail_still_names_entries_only_the_reply_linked() {
     assert!(
         message.contains("1000") && message.contains("1029"),
         "{message}"
+    );
+}
+
+/// A V3 account whose read slot names another wallet: its signed reads fail locally,
+/// before dispatch, while its cancels still go out.
+fn unsigned_reads() -> Options {
+    let key = format!("0x{}", "36".repeat(32));
+    let signer = safe_cex_crypto::ethereum::private_key_address(&key).unwrap();
+    Options {
+        key: Some(signer.clone()),
+        application_id: Some("0x63DD5aCC6b1aa0f563956C0e534DD30B6dcF7C4e".into()),
+        auth_private_key: Some(key),
+        read_key: Some("0x2222222222222222222222222222222222222222".into()),
+        read_secret: Some("ignored-when-aliased".into()),
+        ..Options::default()
+    }
+}
+
+#[test]
+fn an_unproven_leg_cancel_leaves_the_leg_open_in_the_store() {
+    for ids in [&["100"][..]] {
+        for body in ["{}".to_owned(), leg_row("101", 's', "NEW")] {
+            let mut h = Harness::linked('s', 0.0);
+            h.cancel(ids);
+            let cancel = h.take(Method::Delete);
+            h.reply(
+                cancel,
+                &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+            );
+            let read = h.expect_read();
+            h.reply(read, &leg_row("101", 's', "NEW"));
+            let leg = h.take(Method::Delete);
+            assert_eq!(query(&leg, "orderId").as_deref(), Some("101"));
+            h.reply(leg, &body);
+            h.no_order_calls();
+            let (_, error) = h.failures.last().expect("the command fails visibly");
+            assert_eq!(
+                error.outcome,
+                Some(safe_cex_engine::Outcome::Unknown),
+                "{ids:?} {body}"
+            );
+            assert!(
+                error
+                    .message
+                    .contains("stop-loss 101 of cancelled entry 100 may still be open"),
+                "{ids:?} {body}: {}",
+                error.message
+            );
+            assert_eq!(
+                h.engine.store().order("101").map(|o| o.status),
+                Some(OrderStatus::Open),
+                "{ids:?} {body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_leg_found_cancelled_after_it_went_missing_may_have_been_replaced() {
+    // Another client's edit cancelled 101 and has yet to place its replacement under
+    // the same link: the re-read lands in that gap and sees only the cancelled original.
+    let mut h = Harness::linked('s', 0.0);
+    h.cancel(&["100"]);
+    let cancel = h.take(Method::Delete);
+    h.reply(
+        cancel,
+        &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    let read = h.expect_read();
+    h.reply(read, &leg_row("101", 's', "NEW"));
+    let leg = h.take(Method::Delete);
+    h.reply(leg, UNKNOWN_ORDER);
+    let reread = h.expect_read();
+    assert_eq!(query(&reread, "origClientOrderId"), Some(leg_client('s')));
+    h.reply(reread, &leg_row("101", 's', "CANCELED"));
+    h.no_order_calls();
+    let message = h.failure(2);
+    assert!(
+        message.contains("stop-loss 101 of cancelled entry 100 may still be open"),
+        "{message}"
+    );
+
+    // A stop that fired is never replaced by an edit.
+    let mut h = Harness::linked('s', 0.0);
+    h.cancel(&["100"]);
+    let cancel = h.take(Method::Delete);
+    h.reply(
+        cancel,
+        &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    let read = h.expect_read();
+    h.reply(read, &leg_row("101", 's', "NEW"));
+    let leg = h.take(Method::Delete);
+    h.reply(leg, UNKNOWN_ORDER);
+    let reread = h.expect_read();
+    h.reply(reread, &leg_row("101", 's', "FILLED"));
+    h.no_order_calls();
+    assert!(h.result(2).is_ok(), "{:?}", h.result(2));
+}
+
+#[test]
+fn a_live_entry_read_back_is_not_a_confirmed_cancellation() {
+    let mut h = Harness::linked('b', 0.0);
+    h.cancel(&["100"]);
+    let cancel = h.take(Method::Delete);
+    h.reply(cancel, UNKNOWN_ORDER);
+    let back = h.expect_read();
+    h.reply(back, &entry_row("PARTIALLY_FILLED", "0.25"));
+    h.no_order_calls();
+    let message = h.failure(2);
+    assert!(message.contains("entry 100"), "{message}");
+    assert!(message.contains("may still be open"), "{message}");
+
+    // Cancelled elsewhere after a partial fill: the legs stay and the cancel stands.
+    let mut h = Harness::linked('b', 0.0);
+    h.cancel(&["100"]);
+    let cancel = h.take(Method::Delete);
+    h.reply(cancel, UNKNOWN_ORDER);
+    let back = h.expect_read();
+    h.reply(back, &entry_row("CANCELED", "0.25"));
+    h.no_order_calls();
+    assert!(h.result(2).is_ok(), "{:?}", h.result(2));
+}
+
+#[test]
+fn an_unsent_cascade_read_still_sends_the_callers_other_cancels() {
+    let mut h = Harness::options(unsigned_reads());
+    h.engine.store_mut().set_orders(vec![
+        entry("100", Some(entry_id('s')), 0.0),
+        Order {
+            client_order_id: Some(leg_client('s')),
+            ..order("101", OrderType::StopLoss)
+        },
+        order("200", OrderType::Limit),
+    ]);
+    h.cancel(&["100", "200"]);
+    let cancel = h.take(Method::Delete);
+    assert_eq!(query(&cancel, "orderId").as_deref(), Some("100"));
+    h.reply(
+        cancel,
+        &row("100", &entry_id('s'), "LIMIT", "BUY", "CANCELED", "0"),
+    );
+    assert!(h.read().is_none(), "{:?}", h.requests);
+    let other = h.take(Method::Delete);
+    assert_eq!(query(&other, "orderId").as_deref(), Some("200"));
+    h.reply(
+        other,
+        &row("200", "plain200", "LIMIT", "SELL", "CANCELED", "0"),
+    );
+    h.no_order_calls();
+    let message = h.failure(2);
+    assert!(
+        message.contains("stop-loss of cancelled entry 100 may still be open"),
+        "{message}"
+    );
+    assert!(
+        h.engine
+            .store()
+            .order("200")
+            .is_none_or(|o| o.status != OrderStatus::Open)
+    );
+}
+
+#[test]
+fn an_unsent_entry_cancel_is_not_reported_as_unconfirmed() {
+    // The primary slot names another wallet: every write fails locally, before dispatch.
+    let key = format!("0x{}", "37".repeat(32));
+    let mut h = Harness::options(Options {
+        key: Some("0x2222222222222222222222222222222222222222".into()),
+        application_id: Some("0x63DD5aCC6b1aa0f563956C0e534DD30B6dcF7C4e".into()),
+        auth_private_key: Some(key),
+        ..Options::default()
+    });
+    h.engine.store_mut().set_orders(vec![
+        entry("100", Some(entry_id('s')), 0.0),
+        Order {
+            client_order_id: Some(leg_client('s')),
+            ..order("101", OrderType::StopLoss)
+        },
+    ]);
+    h.cancel(&["100"]);
+    h.no_order_calls();
+    let (_, error) = h.failures.last().expect("the command fails visibly");
+    assert_eq!(error.outcome, Some(safe_cex_engine::Outcome::NotSent));
+    assert!(
+        !error.message.contains("couldn’t confirm entry 100"),
+        "{}",
+        error.message
     );
 }

@@ -150,10 +150,6 @@ impl Linked {
 #[derive(Default)]
 pub(super) struct Cascade {
     entries: Vec<Linked>,
-    /// Native IDs this command still has to cancel as the caller's own cancels.
-    cancelling: Vec<String>,
-    /// Live legs whose proof is the caller's own queued cancel of them.
-    awaiting: Vec<(String, usize, OrderType)>,
     notes: Vec<String>,
 }
 
@@ -180,7 +176,8 @@ fn linked_entry(
 }
 
 /// Links each unfilled linked entry's cancel to its legs. Aster cancels already run
-/// as one serial Plan, so the cascade's reads and cancels follow each entry.
+/// as one serial Plan; the cascade's reads and cancels follow the caller's own
+/// cancels, so a cascade call that fails ends only cascade work.
 pub(super) fn attach(cx: &Cx<'_, Pending>, placed: &HashMap<String, String>, job: &mut Job) {
     let mut cascade = Cascade::default();
     for step in &mut job.steps {
@@ -192,7 +189,6 @@ pub(super) fn attach(cx: &Cx<'_, Pending>, placed: &HashMap<String, String>, job
         else {
             continue;
         };
-        cascade.cancelling.push(id.clone());
         let order = cx.store.order(id);
         let Some((stem, legs)) = linked_entry(order, id, placed) else {
             continue;
@@ -297,18 +293,6 @@ impl Cascade {
             self.entries[index].sent = true;
         }
     }
-    /// The caller's own cancel of `id` is issued: a leg read after this cancels
-    /// a still-live leg itself rather than waiting for it.
-    pub(super) fn sent_plain(&mut self, id: &str) {
-        self.cancelling.retain(|known| known != id);
-    }
-    /// The leg whose proof is the caller's own cancel of `id`, if any.
-    pub(super) fn awaited(&mut self, id: &str) -> Option<(usize, OrderType)> {
-        let index = self.awaiting.iter().position(|(known, ..)| known == id)?;
-        let (_, entry, kind) = self.awaiting.remove(index);
-        Some((entry, kind))
-    }
-
     /// Decides from the entry's proven row: only a cancel with zero fill reads its legs.
     fn decide(&mut self, index: usize, row: &Row, steps: &mut Vec<Planned>) -> Result<(), String> {
         let entry = &mut self.entries[index];
@@ -330,8 +314,11 @@ impl Cascade {
         entry.side = Some(side);
         let filled = row.filled().ok_or("its fill is unreadable")?;
         if filled > 0.0 {
-            // A partly filled entry keeps its legs unchanged.
-            return Ok(());
+            // A partly filled entry keeps its legs unchanged, but a live one wasn't cancelled.
+            return match row.status.as_str() {
+                "CANCELED" | "EXPIRED" | "FILLED" => Ok(()),
+                status => Err(format!("its status is {status}")),
+            };
         }
         if !row.cancelled() {
             return Err(format!("its status is {}", row.status));
@@ -463,6 +450,12 @@ impl Cascade {
                         }
                         match row.status.as_str() {
                             "NEW" | "PARTIALLY_FILLED" => Ok(Some(row.order_id)),
+                            // Gone under this cancel: another client's edit cancels
+                            // first and may not have placed its replacement yet.
+                            "CANCELED" if entry.reread.contains(&kind) => Err(
+                                "it was cancelled elsewhere first, and an edit may still be replacing it"
+                                    .to_owned(),
+                            ),
                             "FILLED" | "CANCELED" | "EXPIRED" | "REJECTED" => Ok(None),
                             status => Err(format!("its status is {status}")),
                         }
@@ -475,10 +468,6 @@ impl Cascade {
                     owed.1 = Some(id.clone());
                 }
                 match live {
-                    // The caller's own queued cancel of it must prove it ended.
-                    Ok(Some(id)) if self.cancelling.contains(&id) => {
-                        self.awaiting.push((id, index, kind));
-                    }
                     Ok(Some(id)) => {
                         steps.push(Planned {
                             method: Method::Delete,
@@ -496,7 +485,8 @@ impl Cascade {
                     }
                     Ok(None) => entry.settle_leg(kind),
                     Err(reason) => {
-                        let note = entry.leg_unknown(kind, None, &reason);
+                        let id = entry.owed_id(kind);
+                        let note = entry.leg_unknown(kind, id.as_deref(), &reason);
                         entry.settle_leg(kind);
                         self.notes.push(note);
                     }
@@ -569,7 +559,8 @@ pub(super) fn unknown_order(body: &str) -> bool {
         .is_ok_and(|error| error.code == -2011)
 }
 /// A leg cancel's reply proves the leg ended only with its own row in a terminal
-/// state. Anything else leaves it possibly open; `-2011` is read again first.
+/// state. Anything else leaves it possibly open, and its row live; `-2011` is
+/// read again first.
 pub(super) fn leg_ended(id: &str, body: &str) -> bool {
     Row::read(body).is_some_and(|row| {
         row.order_id == id
