@@ -4586,6 +4586,12 @@ fn margin_noop_cannot_satisfy_full_or_partial_protection_writes_or_resend() {
                 price: Some(87000.),
                 amount: None,
             });
+            // Exercise the existing replacement path after an unsupported native edit.
+            h.respond(
+                "/v5/order/amend",
+                200,
+                r#"{"retCode":110060,"retMsg":"TP/SL modification is unsupported","result":{}}"#,
+            );
             h.respond(
                 "/v5/order/cancel-batch",
                 200,

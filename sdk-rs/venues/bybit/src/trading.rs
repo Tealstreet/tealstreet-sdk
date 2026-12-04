@@ -72,6 +72,9 @@ enum Call {
         refusal: String,
     },
     Amend,
+    NativePartialStop {
+        guard: Box<PartialStopGuard>,
+    },
     /// Clears an attached TP/SL, a field of its parent, by amending the field to 0.
     ClearAttachedLeg,
     Cancel {
@@ -1409,6 +1412,7 @@ impl BybitLinear {
         if order.status != OrderStatus::Open {
             return Err("Only an open Partial position stop can be amended".into());
         }
+        let native_price_only = price.is_some() && amount.is_none();
         if price.is_some_and(|value| !value.is_finite() || value <= 0.0)
             || amount.is_some_and(|value| !value.is_finite() || value < 0.0)
         {
@@ -1541,6 +1545,41 @@ impl BybitLinear {
                     },
                 }],
             });
+            // TEAL-312 proved linear Market stops retain protection on native refusal.
+            // A trigger-only Limit edit could leave its execution price beyond the trigger.
+            if native_price_only
+                && !self.variant.is_hyro()
+                && self.category_for(&order.symbol) == Category::Linear
+                && limit.is_none()
+                && kind == order.kind
+            {
+                let native_price = num::adjust(price, market.precision.price);
+                if !native_price.is_finite() || native_price <= 0.0 {
+                    return Err("Amended stop price must be positive after tick rounding".into());
+                }
+                let mut native_guard = guard.clone();
+                native_guard.price = native_price;
+                native_guard
+                    .validate(cx.store, cx.now)
+                    .map_err(|error| error.message)?;
+                let native = Body::new()
+                    .str("category", self.category_for(&order.symbol).as_str())
+                    .str("symbol", &order.symbol)
+                    .str("orderId", &order.id)
+                    .str("triggerPrice", &number(native_price))
+                    .finish();
+                job.steps.push_front(Step {
+                    delay_ms: 0.0,
+                    requests: vec![Planned {
+                        receipts: Vec::new(),
+                        path: "/v5/order/amend",
+                        body: native,
+                        call: Call::NativePartialStop {
+                            guard: Box::new(native_guard),
+                        },
+                    }],
+                });
+            }
             return Ok(job);
         }
         // Inverse trading-stop has no size field; an amount-only body would carry nothing (10001).
@@ -1554,7 +1593,7 @@ impl BybitLinear {
         ))
     }
 
-    /// Partial position stops cancel/recreate; ordinary orders amend in place.
+    /// Native trigger edits precede the guarded Partial stop replacement fallback.
     fn plan_amend(
         &self,
         cx: &Cx<'_, Pending>,
