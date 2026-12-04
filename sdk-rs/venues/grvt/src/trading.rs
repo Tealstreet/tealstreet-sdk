@@ -1518,6 +1518,14 @@ impl Grvt {
             self.trade_finish(cx, plan, None);
             return;
         };
+        // A fill seen since the entry's read-back keeps its legs (TEAL-183).
+        if let Effect::Cascade(cascade::Link::Cancel(index, kind)) = step.effect
+            && let Some(cascade) = &mut plan.cascade
+            && !cascade.leg_cancel_allowed(self, cx, index, kind)
+        {
+            self.trade_step(cx, plan);
+            return;
+        }
         // The amend's cancel is guarded too: a fill can land during its book read.
         if matches!(
             step.effect,
@@ -1780,10 +1788,12 @@ impl Grvt {
             return;
         }
         if let Effect::Cancel(id) = &request.step.effect
-            && outcome != Outcome::Unknown
             && let Some(cascade) = &mut request.plan.cascade
         {
-            cascade.entry_cancel_refused(id);
+            if outcome != Outcome::Unknown {
+                cascade.entry_cancel_refused(id);
+            }
+            cascade.own_cancel_failed(id, &error.message, outcome);
         }
         if let Effect::Place(order) = &request.step.effect
             && request.plan.protection.is_some()
@@ -1990,6 +2000,9 @@ impl Grvt {
                 }
                 Effect::Cancel(id) => {
                     require_ack(response.body)?;
+                    if let Some(cascade) = &mut request.plan.cascade {
+                        cascade.own_cancel_acked(id);
+                    }
                     let read = request
                         .plan
                         .cascade

@@ -2,7 +2,9 @@
 //! bracket's standalone legs open when only the entry is cancelled (live check
 //! on TEAL-183), so cancelling an unfilled linked entry cancels its legs too.
 use safe_cex_engine::model::*;
-use safe_cex_engine::{Action, Command, Engine, Event, HttpRequest, Notice, Outcome, Response};
+use safe_cex_engine::{
+    Action, Command, Engine, Event, HttpRequest, Notice, Outcome, Response, SocketChannel, SocketId,
+};
 use safe_cex_venue_grvt::{Grvt, Options};
 use serde_json::Value;
 use std::collections::VecDeque;
@@ -23,6 +25,46 @@ fn drain(e: &mut Engine<Grvt>) -> Vec<Action> {
     safe_cex_engine::test_support::prepared_actions(e, NOW + 3.)
 }
 fn boot() -> Engine<Grvt> {
+    boot_with_socket().0
+}
+/// Boots with the private socket open and authenticated, so account frames land.
+fn authenticated() -> (Engine<Grvt>, SocketId) {
+    let (mut e, socket) = boot_with_socket();
+    e.handle(NOW + 1., Event::WsOpened { socket });
+    e.handle(
+        NOW + 1.,
+        Event::WsMessage {
+            socket,
+            text: r#"{"type":"auth_success"}"#,
+        },
+    );
+    let mut pending: VecDeque<HttpRequest> = http_of(drain(&mut e)).collect();
+    while let Some(request) = pending.pop_front() {
+        let body = if request.url.ends_with("aggregated_account_summary") {
+            r#"{"r":{"te":"1000","ts2":"1000","tu":"0","sas":[{"si":"9007199254740993"}]}}"#
+        } else {
+            r#"{"r":[]}"#
+        };
+        e.handle(
+            NOW + 1.,
+            Event::HttpResponse {
+                request: request.id,
+                response: Response {
+                    status: 200,
+                    headers: "",
+                    body,
+                },
+            },
+        );
+        pending.extend(http_of(drain(&mut e)));
+    }
+    (e, socket)
+}
+fn frame(e: &mut Engine<Grvt>, socket: SocketId, text: &str) {
+    e.handle(NOW + 3., Event::WsMessage { socket, text });
+    drain(e);
+}
+fn boot_with_socket() -> (Engine<Grvt>, SocketId) {
     let options = Options {
         key: Some("grvt-test-key".into()),
         secret: Some(format!("0x{}", "01".repeat(32))),
@@ -32,8 +74,21 @@ fn boot() -> Engine<Grvt> {
     };
     let mut e = safe_cex_engine::test_support::seeded_engine(Grvt::new(options));
     e.start(NOW);
-    let mut pending: VecDeque<HttpRequest> = http_of(drain(&mut e)).collect();
+    let mut private = None;
+    let mut actions = drain(&mut e);
+    let mut pending: VecDeque<HttpRequest> = VecDeque::new();
     for _ in 0..30 {
+        for action in actions {
+            match action {
+                Action::Http(request) => pending.push_back(request),
+                Action::WsConnect {
+                    socket,
+                    channel: Some(SocketChannel::Private),
+                    ..
+                } => private = Some(socket),
+                _ => {}
+            }
+        }
         let Some(request) = pending.pop_front() else {
             break;
         };
@@ -67,9 +122,9 @@ fn boot() -> Engine<Grvt> {
                 },
             },
         );
-        pending.extend(http_of(drain(&mut e)));
+        actions = drain(&mut e);
     }
-    e
+    (e, private.expect("GRVT private socket"))
 }
 fn http_of(actions: Vec<Action>) -> impl Iterator<Item = HttpRequest> {
     actions.into_iter().filter_map(|a| match a {
@@ -767,4 +822,132 @@ fn a_refused_entry_cancel_leaves_the_entry_open() {
     assert!(failure(&actions).message.contains("refused"));
     assert!(try_http(&actions, "v1/order").is_none());
     assert_eq!(e.store().order(ENTRY).unwrap().status, OrderStatus::Open);
+}
+
+const ENTRY_NATIVE: &str = "0x01010104037b0e3a0000000137dc9494";
+/// The entry's own `v1.order` frame, as its account stream reports it.
+fn entry_frame(status: &str, traded: &str, updated_ns: &str) -> String {
+    entry_row(ENTRY, status, traded)
+        .replacen(r#"{"r":"#, r#"{"s":"v1.order","f":"#, 1)
+        .replace("1700000000002000000", updated_ns)
+}
+
+#[test]
+fn a_fill_frame_during_the_read_back_outranks_its_zero_fill() {
+    let (mut e, socket) = authenticated();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel(&mut e, &[ENTRY]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let read = http(&actions, "v1/order");
+    frame(
+        &mut e,
+        socket,
+        &entry_frame("OPEN", "0.2", "1700000000003000000"),
+    );
+    assert_eq!(e.store().order(ENTRY).unwrap().filled, 0.2);
+    // The read-back is older than the fill and reports none.
+    let actions = reply(&mut e, &read, 200, &entry_row(ENTRY, "CANCELLED", "0"));
+    // Done at once, legs kept; any open-orders read is the routine refresh.
+    assert!(matches!(finished(&actions), Some(Ok(_))), "{actions:?}");
+    assert!(try_http(&actions, "cancel_order").is_none());
+}
+
+#[test]
+fn a_fill_frame_between_leg_cancels_keeps_the_other_leg() {
+    let (mut e, socket) = authenticated();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        200,
+        &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+    );
+    let sl = http(&actions, "cancel_order");
+    assert_eq!(body(&sl)["oi"], SL_NATIVE);
+    frame(
+        &mut e,
+        socket,
+        &format!(
+            r#"{{"s":"v1.fill","f":{{"i":"BTC_USDT_Perp","ti":"77","co":"{ENTRY}","oi":"{ENTRY_NATIVE}","ib":true,"s":"0.2","p":"100"}}}}"#
+        ),
+    );
+    let actions = reply(&mut e, &sl, 200, ACK);
+    assert!(try_http(&actions, "cancel_order").is_none());
+    let error = failure(&actions);
+    assert!(
+        error.message.contains(&format!(
+            "Entry {ENTRY} filled during the cancel, so its take-profit was kept, but its stop-loss was already cancelled"
+        )),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.outcome, None);
+}
+
+#[test]
+fn a_refused_own_leg_cancel_names_the_leg_after_the_cascade() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    seed_plain(&mut e, SL);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY, SL]);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        200,
+        &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+    );
+    let tp = http(&actions, "cancel_order");
+    assert_eq!(body(&tp)["oi"], TP_NATIVE);
+    let actions = reply(&mut e, &tp, 200, ACK);
+    let own = http(&actions, "cancel_order");
+    assert_eq!(body(&own), serde_json::json!({"sa": ACCOUNT, "co": SL}));
+    let actions = reply(
+        &mut e,
+        &own,
+        400,
+        r#"{"code":2001,"message":"refused","status":400}"#,
+    );
+    let error = failure(&actions);
+    assert!(
+        error.message.contains(&format!(
+            "stop-loss {SL} of cancelled entry {ENTRY} may still be open"
+        )),
+        "{}",
+        error.message
+    );
+    assert!(error.presents);
+    // The entry and its take-profit were cancelled.
+    assert_eq!(error.outcome, None);
+}
+
+#[test]
+fn a_lost_own_leg_cancel_names_the_leg_and_stays_unknown() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    seed_plain(&mut e, SL);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY, SL]);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "open_orders"),
+        200,
+        &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+    );
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let own = http(&actions, "cancel_order");
+    assert_eq!(body(&own)["co"], SL);
+    let actions = reply(&mut e, &own, 503, "unavailable");
+    let error = failure(&actions);
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    let text = format!(
+        "{} {}",
+        error.message,
+        error.venue_message.as_deref().unwrap_or_default()
+    );
+    assert!(
+        text.contains(&format!(
+            "stop-loss {SL} of cancelled entry {ENTRY} may still be open"
+        )),
+        "{text}"
+    );
 }

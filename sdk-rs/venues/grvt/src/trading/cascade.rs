@@ -99,8 +99,17 @@ struct Linked {
     /// GRVT acknowledged its cancel, so the store must not restore it as open.
     acked: bool,
     state: State,
-    /// Legs whose read or cancel is outstanding, with their native ID once read.
-    owed: Vec<(OrderType, Option<String>)>,
+    /// Legs whose read or cancel is outstanding.
+    owed: Vec<Owed>,
+    /// Legs the cascade itself cancelled.
+    cut: Vec<OrderType>,
+}
+struct Owed {
+    kind: OrderType,
+    /// Its native ID once read.
+    native: Option<String>,
+    /// The user's own cancel of it in this command, which reports it.
+    own: Option<String>,
 }
 impl Linked {
     fn unconfirmed(&self, reason: &str) -> String {
@@ -127,15 +136,55 @@ impl Linked {
         )
     }
     fn settle_leg(&mut self, kind: OrderType) {
-        self.owed.retain(|(owed, _)| *owed != kind);
+        self.owed.retain(|owed| owed.kind != kind);
     }
+    fn owed_native(&self, kind: OrderType) -> Option<&str> {
+        self.owed
+            .iter()
+            .find(|owed| owed.kind == kind)
+            .and_then(|owed| owed.native.as_deref())
+    }
+}
+
+/// Any fill seen for the entry: its row or lost copy, an accepted order frame,
+/// or a fill frame. A known fill keeps its legs, whatever a read-back says.
+fn fill_seen(grvt: &Grvt, cx: &Cx<'_, Pending>, entry: &Linked) -> bool {
+    let native = entry.native.as_deref();
+    let mut ids: Vec<&str> = vec![&entry.id];
+    ids.extend(entry.link.as_deref());
+    ids.extend(native);
+    if let Some(native) = native {
+        ids.extend(
+            grvt.account
+                .native_ids
+                .iter()
+                .filter(|(_, known)| known.as_str() == native)
+                .map(|(id, _)| id.as_str()),
+        );
+    }
+    ids.iter().any(|id| {
+        cx.store
+            .order(id)
+            .into_iter()
+            .chain(cx.store.lost_order(id))
+            .any(|order| order.filled != 0.)
+            || grvt.account.order_progress(id).is_some_and(|progress| {
+                progress.filled != 0.
+                    && (native.is_none()
+                        || progress.native_id.is_none()
+                        || progress.native_id.as_deref() == native)
+            })
+    }) || grvt.account.fill_frame_seen(&ids)
 }
 
 #[derive(Default)]
 pub(super) struct Cascade {
     entries: Vec<Linked>,
-    /// IDs, client and native, this command cancels anyway.
-    cancelling: HashSet<String>,
+    /// IDs, client and native, this command cancels anyway, to the ID of the
+    /// user's cancel that covers them.
+    own: HashMap<String, String>,
+    /// The user's cancels GRVT acknowledged.
+    own_acked: HashSet<String>,
     notes: Vec<String>,
     /// A leg cancel's outcome is unknown, so the command's is too.
     pub(super) unknown: bool,
@@ -149,14 +198,14 @@ pub(super) fn attach(grvt: &Grvt, cx: &Cx<'_, Pending>, plan: &mut Plan) {
         let Effect::Cancel(id) = &step.effect else {
             continue;
         };
-        cascade.cancelling.insert(id.clone());
+        cascade.own.insert(id.clone(), id.clone());
         let order = cx.store.order(id).or_else(|| cx.store.lost_order(id));
         if let Some(order) = order {
             if let Some(client) = &order.client_order_id {
-                cascade.cancelling.insert(client.clone());
+                cascade.own.insert(client.clone(), id.clone());
             }
             if let Some(native) = grvt.account.native_ids.get(id) {
-                cascade.cancelling.insert(native.clone());
+                cascade.own.insert(native.clone(), id.clone());
             }
             if !matches!(order.kind, OrderType::Limit | OrderType::Market) || order.filled != 0. {
                 continue;
@@ -191,6 +240,7 @@ pub(super) fn attach(grvt: &Grvt, cx: &Cx<'_, Pending>, plan: &mut Plan) {
             acked: false,
             state: State::Cancelling,
             owed: Vec::new(),
+            cut: Vec::new(),
         });
     }
     if !cascade.entries.is_empty() {
@@ -217,6 +267,67 @@ impl Cascade {
         if let Some(index) = self.index(id) {
             self.entries[index].sent = true;
         }
+    }
+    /// The user's cancel of `id` was acknowledged, so any leg it covers is gone.
+    pub(super) fn own_cancel_acked(&mut self, id: &str) {
+        self.own_acked.insert(id.to_owned());
+        for entry in &mut self.entries {
+            entry.owed.retain(|owed| owed.own.as_deref() != Some(id));
+        }
+    }
+    /// The user's cancel of `id` failed: any leg it covers is named.
+    pub(super) fn own_cancel_failed(&mut self, id: &str, reason: &str, outcome: Outcome) {
+        for entry in &mut self.entries {
+            let failed: Vec<OrderType> = entry
+                .owed
+                .iter()
+                .filter(|owed| owed.own.as_deref() == Some(id))
+                .map(|owed| owed.kind)
+                .collect();
+            for kind in failed {
+                let note = entry.leg_unknown(kind, true, reason);
+                entry.settle_leg(kind);
+                self.notes.push(note);
+                if outcome == Outcome::Unknown {
+                    self.unknown = true;
+                }
+            }
+        }
+    }
+    /// A leg covered by the user's cancel `own` is that cancel's to resolve.
+    fn claim(&mut self, index: usize, kind: OrderType, own: String) {
+        let entry = &mut self.entries[index];
+        if self.own_acked.contains(&own) {
+            entry.settle_leg(kind);
+        } else if let Some(owed) = entry.owed.iter_mut().find(|owed| owed.kind == kind) {
+            owed.own = Some(own);
+        }
+    }
+    /// A leg cancel is about to be sent: a fill seen since the read-back keeps the leg.
+    pub(super) fn leg_cancel_allowed(
+        &mut self,
+        grvt: &Grvt,
+        cx: &Cx<'_, Pending>,
+        index: usize,
+        kind: OrderType,
+    ) -> bool {
+        let entry = &mut self.entries[index];
+        if !fill_seen(grvt, cx, entry) {
+            return true;
+        }
+        entry.settle_leg(kind);
+        let note = (!entry.cut.is_empty()).then(|| {
+            let cut: Vec<&str> = entry.cut.iter().map(|&kind| leg_name(kind)).collect();
+            format!(
+                "Entry {} filled during the cancel, so its {} was kept, but its {} was already cancelled. Place it again if you still want it",
+                entry.id,
+                leg_name(kind),
+                cut.join(" and ")
+            )
+        });
+        entry.cut.clear();
+        self.notes.extend(note);
+        false
     }
     /// The entry's cancel was acknowledged: read it back.
     pub(super) fn after_entry_cancel(&mut self, grvt: &Grvt, id: &str) -> Option<Step> {
@@ -263,7 +374,7 @@ impl Cascade {
         index: usize,
         body: &str,
     ) -> Option<Step> {
-        let decided = self.decide(cx, index, body);
+        let decided = self.decide(grvt, cx, index, body);
         let entry = &mut self.entries[index];
         match decided {
             Ok(true) => {
@@ -293,8 +404,18 @@ impl Cascade {
         }
     }
     /// `Ok(true)`: cancelled unfilled with legs owed. `Ok(false)`: nothing to do.
-    fn decide(&mut self, cx: &Cx<'_, Pending>, index: usize, body: &str) -> Result<bool, String> {
+    fn decide(
+        &mut self,
+        grvt: &Grvt,
+        cx: &Cx<'_, Pending>,
+        index: usize,
+        body: &str,
+    ) -> Result<bool, String> {
         let entry = &mut self.entries[index];
+        if fill_seen(grvt, cx, entry) {
+            // A fill already seen outranks a read-back reporting none.
+            return Ok(false);
+        }
         let raw: Reply<'_> =
             serde_json::from_str(body).map_err(|_| "its details couldn’t be read")?;
         let decoded = decode_order(raw.result.get(), cx.store, cx.now)?;
@@ -330,7 +451,10 @@ impl Cascade {
         }
         entry.symbol = Some(order.symbol.clone());
         entry.side = Some(order.side);
-        if order.filled > 0. {
+        if entry.native.is_none() {
+            entry.native = decoded.native_id.clone();
+        }
+        if order.filled > 0. || fill_seen(grvt, cx, entry) {
             // A partly filled entry keeps its legs for the filled part.
             return Ok(false);
         }
@@ -339,7 +463,14 @@ impl Cascade {
         }
         let (_, legs) = entry_link(entry.link.as_deref().unwrap_or_default())
             .ok_or("its client ID doesn’t match")?;
-        entry.owed = legs.iter().map(|&kind| (kind, None)).collect();
+        entry.owed = legs
+            .iter()
+            .map(|&kind| Owed {
+                kind,
+                native: None,
+                own: None,
+            })
+            .collect();
         Ok(true)
     }
     /// The open-orders snapshot: each named leg is cancelled only when its row
@@ -366,14 +497,14 @@ impl Cascade {
             return Vec::new();
         };
         let account = grvt.trade_account().ok();
+        let filled = fill_seen(grvt, cx, entry);
         let mut steps = Vec::new();
-        let owed: Vec<OrderType> = entry.owed.iter().map(|(kind, _)| *kind).collect();
+        let owed: Vec<OrderType> = entry.owed.iter().map(|owed| owed.kind).collect();
         for kind in owed {
             let entry = &self.entries[index];
             let expected = entry.leg_client(kind).unwrap_or_default();
-            if self.cancelling.contains(&expected) {
-                // The user's own cancel of it, earlier or later, reports it.
-                self.entries[index].settle_leg(kind);
+            if let Some(own) = self.own.get(&expected) {
+                self.claim(index, kind, own.clone());
                 continue;
             }
             let mut rows = snapshot.rows.iter().filter(|row| {
@@ -391,14 +522,19 @@ impl Cascade {
                 }
                 (Some(row), None) => leg_row(cx, entry, kind, &expected, account, row.get()),
             };
+            if let Ok(Some(native)) = &checked
+                && let Some(own) = self.own.get(native)
+            {
+                self.claim(index, kind, own.clone());
+                continue;
+            }
             let entry = &mut self.entries[index];
             match checked {
-                Ok(Some(native))
-                    if !self.cancelling.contains(&native)
-                        && !self.cancelling.contains(&expected) =>
-                {
-                    if let Some(owed) = entry.owed.iter_mut().find(|(owed, _)| *owed == kind) {
-                        owed.1 = Some(native.clone());
+                // A fill seen since the read-back keeps the leg.
+                Ok(Some(_)) if filled => entry.settle_leg(kind),
+                Ok(Some(native)) => {
+                    if let Some(owed) = entry.owed.iter_mut().find(|owed| owed.kind == kind) {
+                        owed.native = Some(native.clone());
                     }
                     let identity = Identity {
                         sa: account.unwrap_or_default(),
@@ -419,8 +555,8 @@ impl Cascade {
                         }
                     }
                 }
-                // Already terminal, or this command's own cancel of it reports it.
-                Ok(_) => entry.settle_leg(kind),
+                // Already terminal.
+                Ok(None) => entry.settle_leg(kind),
                 Err(reason) => {
                     let note = entry.leg_unknown(kind, false, &reason);
                     entry.settle_leg(kind);
@@ -432,8 +568,8 @@ impl Cascade {
     }
     fn legs_unknown(&mut self, index: usize, reason: &str) {
         let entry = &mut self.entries[index];
-        for (kind, id) in std::mem::take(&mut entry.owed) {
-            let note = entry.leg_unknown(kind, id.is_some(), reason);
+        for owed in std::mem::take(&mut entry.owed) {
+            let note = entry.leg_unknown(owed.kind, owed.native.is_some(), reason);
             self.notes.push(note);
         }
     }
@@ -441,16 +577,14 @@ impl Cascade {
     pub(super) fn after_leg_cancel(&mut self, index: usize, kind: OrderType, body: &str) {
         let entry = &mut self.entries[index];
         match require_ack(body) {
-            Ok(()) => entry.settle_leg(kind),
+            Ok(()) => {
+                entry.settle_leg(kind);
+                entry.cut.push(kind);
+            }
             Err(reason) => {
-                let id = entry
-                    .owed
-                    .iter()
-                    .find(|(owed, _)| *owed == kind)
-                    .and_then(|(_, id)| id.clone());
                 let note = format!(
                     "The {} may still be open: {reason}",
-                    entry.leg(kind, id.is_some())
+                    entry.leg(kind, entry.owed_native(kind).is_some())
                 );
                 entry.settle_leg(kind);
                 self.notes.push(note);
@@ -473,14 +607,9 @@ impl Cascade {
             Link::Cancel(..) if outcome == Outcome::Unknown => self.unknown = true,
             Link::Cancel(index, kind) => {
                 let entry = &mut self.entries[index];
-                let id = entry
-                    .owed
-                    .iter()
-                    .find(|(owed, _)| *owed == kind)
-                    .and_then(|(_, id)| id.clone());
                 let note = format!(
                     "The {} may still be open: {}",
-                    entry.leg(kind, id.is_some()),
+                    entry.leg(kind, entry.owed_native(kind).is_some()),
                     error.message
                 );
                 entry.settle_leg(kind);
@@ -501,8 +630,12 @@ impl Cascade {
                 State::Reading | State::Legs => notes.push(entry.unconfirmed("not checked")),
                 _ => {}
             }
-            for (kind, id) in &entry.owed {
-                notes.push(entry.leg_unknown(*kind, id.is_some(), "not confirmed"));
+            for owed in &entry.owed {
+                notes.push(entry.leg_unknown(
+                    owed.kind,
+                    owed.native.is_some() || owed.own.is_some(),
+                    "not confirmed",
+                ));
             }
         }
         notes

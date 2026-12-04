@@ -95,7 +95,8 @@ pub(crate) struct Account {
     orders_timer: Option<TimerId>,
     positions_timer: Option<TimerId>,
     fills: HashSet<String>,
-    fill_queue: VecDeque<String>,
+    /// Accepted fill keys with their order's client and native IDs.
+    fill_queue: VecDeque<(String, String, String)>,
     terminal: HashMap<String, (u64, Option<String>)>,
     terminal_queue: VecDeque<String>,
     identity_queue: VecDeque<String>,
@@ -133,6 +134,13 @@ impl Account {
                 )
             })
             .collect()
+    }
+    /// A fill frame this session accepted for an order with any of `ids`.
+    pub(crate) fn fill_frame_seen(&self, ids: &[&str]) -> bool {
+        self.fill_queue.iter().any(|(_, client, native)| {
+            ids.iter()
+                .any(|id| !id.is_empty() && (*id == client || *id == native))
+        })
     }
     pub(crate) fn order_progress(&self, client: &str) -> Option<&OrderProgress> {
         self.progress.get(client)
@@ -2317,9 +2325,13 @@ impl Grvt {
                     let key = format!("{}:{}", market.id, fill.trade_id);
                     if self.account.fills.insert(key.clone()) {
                         self.account.execution_revision += 1;
-                        self.account.fill_queue.push_back(key);
+                        self.account.fill_queue.push_back((
+                            key,
+                            fill.client_id.to_string(),
+                            fill.native_id.to_string(),
+                        ));
                         while self.account.fill_queue.len() > RECENT_LIMIT {
-                            if let Some(old) = self.account.fill_queue.pop_front() {
+                            if let Some((old, ..)) = self.account.fill_queue.pop_front() {
                                 self.account.fills.remove(&old);
                             }
                         }

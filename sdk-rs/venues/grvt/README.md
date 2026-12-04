@@ -114,6 +114,17 @@ entry's cancel is acknowledged, the same command:
    kind, reduce-only, on the entry's opposite side, and this command doesn't
    already cancel it.
 
+**A known fill always wins.** Any fill this session has seen for the entry
+(its store row or lost copy, an accepted order frame, or a `v1.fill` frame,
+by client or native ID) keeps its legs, even when a later read-back reports
+none. It is rechecked at the read-back, at the open-orders read and before
+each leg cancel is sent. A fill seen after one leg was already cancelled
+keeps the rest and names the cancelled leg so it can be placed again.
+
+**A leg the user also cancels** stays the cascade's to report until its own
+cancel is acknowledged. If that cancel is refused or lost, the command names
+the leg as `may still be open` and keeps a lost cancel's Unknown outcome.
+
 A store fill above 0 skips the cascade entirely. An entry known only by
 native ID (no client ID in the store) is read back once: a link cascades as
 above, and only a canonical client ID outside the link namespace, or a leg's
