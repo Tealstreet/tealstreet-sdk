@@ -3012,7 +3012,15 @@ impl Blofin {
         let plan = active.plan.as_ref().expect("a job with calls has a Plan");
         if let Some((slot, context)) = current {
             let finished = cx.finish_plan_call(plan, slot, context);
-            debug_assert!(finished.is_ok(), "Plan call seal stranded");
+            // An accepted ID over the engine's field budget leaves the call
+            // unsealable (State); the Plan terminal below seals it Unknown.
+            debug_assert!(
+                matches!(
+                    finished,
+                    Ok(()) | Err(safe_cex_engine::request_context::Error::State)
+                ),
+                "Plan call seal stranded"
+            );
         }
         if active.job.restoring {
             let what = active

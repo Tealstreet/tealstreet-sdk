@@ -399,3 +399,38 @@ fn native_unknown_then_refused_resend_reports_one_event() {
     assert_eq!(events(&h).len(), 1, "{:?}", events(&h));
     assert!(writes(&h).is_empty());
 }
+
+#[test]
+fn an_accepted_replacement_id_over_the_engine_field_budget_emits_one_event() {
+    for (len, unknown) in [(32, false), (1024, false), (1025, true)] {
+        let mut h = Harness::new();
+        resting_stop(&mut h);
+        amend_stop(&mut h, "old", 120.0);
+        let replacement = to_replacement(&mut h, "old", 0.0);
+        let id = "1".repeat(len);
+        h.response(
+            &replacement,
+            200,
+            &format!(r#"{{"code":"200000","data":{{"orderId":"{id}"}}}}"#),
+        );
+        h.pace();
+        let done = h
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Notice(Notice::CommandDone { command: 1, .. })));
+        if !unknown {
+            assert!(done && h.failures.is_empty(), "len={len}: {:?}", h.failures);
+            assert!(events(&h).is_empty(), "len={len}");
+            continue;
+        }
+        assert!(!done);
+        assert_eq!(failure(&h).outcome, Some(Outcome::Unknown));
+        let emitted = events(&h);
+        assert_eq!(emitted.len(), 1, "{emitted:?}");
+        assert_projection(emitted[0], replacement.id, Some(200));
+        assert_eq!(
+            field(emitted[0], "placedOrderIds").unwrap().as_str(),
+            Some("")
+        );
+    }
+}

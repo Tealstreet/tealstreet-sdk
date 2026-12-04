@@ -255,6 +255,50 @@ fn released_transport_loss_emits_one_safe_event_without_status() {
 }
 
 #[test]
+fn an_accepted_id_over_the_engine_field_budget_emits_one_scrubbed_event() {
+    for (len, unknown) in [(32, false), (1024, false), (1025, true)] {
+        let (mut engine, request) = released(false);
+        let id = "1".repeat(len);
+        reply(
+            &mut engine,
+            &Action::Http(request.clone()),
+            &envelope(&format!(r#"{{"ordId":"{id}","sCode":"0","sMsg":""}}"#)),
+            6.,
+        );
+        // The accepted entry releases its stop-loss follow-up; only an
+        // oversized entry ID ends the command here.
+        let out = prepared(&mut engine, 6.);
+        let terminal = terminals(&out, 7);
+        let observed = events(&out);
+        if !unknown {
+            assert!(terminal.is_empty(), "len={len}: {terminal:?}");
+            assert!(observed.is_empty(), "len={len}");
+            assert!(
+                out.iter()
+                    .any(|a| matches!(a, Action::Http(r) if r.method != Method::Get)),
+                "len={len}: the accepted entry continues to its stop-loss"
+            );
+            continue;
+        }
+        assert_eq!(terminal.len(), 1);
+        assert_eq!(
+            terminal[0].as_ref().unwrap_err().outcome,
+            Some(Outcome::Unknown)
+        );
+        assert_eq!(observed.len(), 1);
+        nx_schema(observed[0], Some(200));
+        assert_eq!(
+            field(observed[0], "request").unwrap().as_str(),
+            Some(request.id.0.to_string().as_str())
+        );
+        assert_eq!(
+            field(observed[0], "placedOrderIds").unwrap().as_str(),
+            Some("")
+        );
+    }
+}
+
+#[test]
 fn venue_decoded_unknown_stays_single_and_definite_refusal_emits_none() {
     for (code, count) in [("50004", 1), ("51412", 1), ("51008", 0)] {
         let (mut engine, request) = released(false);

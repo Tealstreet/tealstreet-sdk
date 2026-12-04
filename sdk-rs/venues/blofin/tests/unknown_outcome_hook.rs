@@ -398,6 +398,33 @@ fn nx_projection_filters_invalid_ids_indices_and_status_bounds() {
 /// Codex #3870: a native row the dispatch policy ignores still leaves the
 /// command Unknown through the journal, so it reports one outcome event.
 #[test]
+fn an_accepted_id_over_the_engine_field_budget_emits_one_scrubbed_event() {
+    for (len, unknown) in [(32, false), (1024, false), (1025, true)] {
+        let mut h = ready(false);
+        let request = place(&mut h);
+        let request_id = request.id;
+        let id = "1".repeat(len);
+        h.respond(
+            request,
+            &format!(r#"{{"code":"0","data":[{{"orderId":"{id}","code":"0","msg":"success"}}]}}"#),
+        );
+        let emitted = events(&h);
+        if !unknown {
+            assert!(h.failures.is_empty(), "len={len}: {:?}", h.failures);
+            assert!(emitted.is_empty(), "len={len}");
+            continue;
+        }
+        assert_eq!(h.failures.len(), 1);
+        assert_eq!(h.failures[0].outcome, Some(Outcome::Unknown));
+        assert_eq!(emitted.len(), 1, "{:?}", h.actions);
+        assert_projection(emitted[0]);
+        assert_eq!(text(emitted[0], "request"), request_id.0.to_string());
+        assert_eq!(text(emitted[0], "placedOrderIds"), "");
+        assert!(emitted[0].fields.contains(&("status", 200u16.into())));
+    }
+}
+
+#[test]
 fn journal_derived_native_unknown_emits_once() {
     for frame_fed in [false, true] {
         let mut h = ready(frame_fed);

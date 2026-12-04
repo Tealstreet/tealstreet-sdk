@@ -496,3 +496,57 @@ fn zero_identifiers_keep_the_command_label_and_decimal_request_shape() {
     assert_eq!(field(&event, "request").as_str(), Some("0"));
     assert!(!event.fields.iter().any(|(key, _)| *key == "status"));
 }
+
+#[test]
+fn an_accepted_id_over_the_engine_field_budget_emits_one_scrubbed_event() {
+    for (len, unknown) in [(32, false), (1024, false), (1025, true)] {
+        let mut e = ready(false);
+        let order: PlaceOrderOpts = serde_json::from_str(
+            r#"{"symbol":"BTCUSDT","type":"limit","side":"buy","price":90500,"amount":0.002}"#,
+        )
+        .unwrap();
+        e.handle(
+            101.,
+            Event::Command(Command::PlaceOrders {
+                command: 9001,
+                orders: vec![order],
+            }),
+        );
+        let requests = requests(&mut e);
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        let reply = format!(r#"{{"code":0,"data":{{"orderId":"{}"}}}}"#, "1".repeat(len));
+        e.handle(
+            104.,
+            Event::HttpResponse {
+                request: request.id,
+                response: Response {
+                    status: 200,
+                    headers: "",
+                    body: &reply,
+                },
+            },
+        );
+        let actions = safe_cex_engine::test_support::prepared_now(&mut e);
+        let failures: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Notice(Notice::CommandFailed {
+                    command: 9001,
+                    error,
+                }) => Some(error),
+                _ => None,
+            })
+            .collect();
+        let events = events(&actions);
+        if !unknown {
+            assert!(failures.is_empty(), "len={len}: {failures:?}");
+            assert!(events.is_empty(), "len={len}");
+            continue;
+        }
+        assert_eq!(failures.len(), 1, "{actions:?}");
+        assert_eq!(failures[0].outcome, Some(Outcome::Unknown));
+        assert_eq!(events.len(), 1, "{actions:?}");
+        assert_fields(events[0], request.id, Some(200));
+    }
+}

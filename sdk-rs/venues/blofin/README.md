@@ -5,7 +5,10 @@ engine-sealed uncertainty, including frame-fed delivery and transport loss.
 Native-decoded and journal-derived Unknowns, such as an ignored native row or a
 refused continuation, use the same projection once from the job's single failure
 terminal, for the first answer that left the job Unknown. A released call lost in
-transport belongs to the engine hook. Neither path changes classification,
+transport belongs to the engine hook. So does a terminal the job saw as definite
+but the engine's journal seals Unknown, such as an already-gone amend cancel, an
+unproven cancel row under envelope `0`, or an accepted ID over the engine's field
+budget. Neither path changes classification,
 dispatch, retry or put-back.
 
 The projection matches NX #9262's closed fields: `command` is
