@@ -3248,3 +3248,12 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18730332 (job 144867059651) | 18725888 | 18741248 |
+
+## 2026-12-04 — #3870 raises caps at a3742ac5
+
+Engine-sealed Unknown telemetry for okx, kucoin, blofin, weex and bitunix. At #3870 head `a3742ac5`, Rust SDK run 47292428004 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitunix | 2236987 (job 144904697261) | 2236416 | 2247680 |
