@@ -3477,7 +3477,7 @@ Cause: #3983's entry-cancel TP/SL cascade in `sdk-rs/venues/asterdex` (asterdex 
 AsterDEX entry-cancel cascade, after the master merge of 36d445df. At #3983 head `ff30aae6`, Rust SDK run 47339279986 measures the modules below over
 their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
 The raise is the commit that adds this entry.
-Growth against master `36d445df`: master run 47338901885 doesn't print its combined size, because it kept the full 10 KiB reserve under cap 18769920 (so master ≤ 18759680 B). Combined growth is therefore ≥ 18313 B.
+Growth against master `36d445df` (this PR's base; master run 47338901885, job 145062083287 measures combined 18759203 B): combined +18790 B.
 Cause: #3983's entry-cancel TP/SL cascade in `sdk-rs/venues/asterdex`, in the combined package.
 
 | module | measured B | cap before | cap after |
