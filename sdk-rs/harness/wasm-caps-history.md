@@ -3207,3 +3207,12 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 | combined | 18709389 (job 144803745585) | 18703360 | 18719744 |
 
 | combined | 18714657 (job 144821658902) | 18703360 | 18725888 |
+
+## 2026-12-04 — #3870 raises caps at 2b166877
+
+unknown-outcome telemetry (#3870) At #3870 head `2b166877`, Rust SDK run 47280941843 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18730332 (job 144867059651) | 18725888 | 18741248 |
