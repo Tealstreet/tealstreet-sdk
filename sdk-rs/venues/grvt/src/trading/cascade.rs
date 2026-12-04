@@ -112,7 +112,8 @@ pub(crate) struct Evidence {
     pub(crate) native: String,
     /// Read in full and proven this account's; anything less only raises doubt.
     pub(crate) proven: bool,
-    /// Its GRVT time, which only dates evidence lost later; 0 when unreadable.
+    /// Its GRVT time, which only dates evidence lost later; `u64::MAX` when
+    /// unreadable, since it may be as late as any.
     pub(crate) at: u64,
 }
 impl PartialEq for Evidence {
@@ -122,13 +123,13 @@ impl PartialEq for Evidence {
 }
 
 /// A running cascade's execution evidence: the retained entry executions and
-/// doubted IDs at its start, then every reported one that could be one of its
-/// entries'. Nothing prunes it; past its cap, or once the stream drops frames,
-/// `doubt` refuses leg cancels.
+/// doubted IDs at its start, every ID doubted since, then every reported one
+/// that could be one of its entries'. Nothing prunes it; past its cap, or once
+/// the stream drops frames, `doubt` refuses leg cancels.
 pub(crate) struct Watch {
     records: Vec<Evidence>,
-    /// IDs whose retained execution was dropped for contradicting reports
-    /// before it started.
+    /// IDs whose fill can't be ruled out: doubted at its start, or while it
+    /// runs (`doubt_id`), which no prune undoes.
     doubted: HashSet<String>,
     cap: usize,
     /// Every ID of its entries.
@@ -183,6 +184,9 @@ impl Watch {
     }
     pub(crate) fn doubt(&mut self, reason: &'static str) {
         self.doubt.get_or_insert(reason);
+    }
+    pub(crate) fn doubt_id(&mut self, id: String) {
+        self.doubted.insert(id);
     }
     /// What the evidence says of `entry`. Only a proven report whose IDs agree
     /// with every ID the entry is known by is its fill: GRVT client IDs recur

@@ -2823,3 +2823,119 @@ fn a_fill_lost_before_its_entry_is_known_keeps_the_legs() {
         }
     }
 }
+
+/// Where the entry's first association comes from in the round 13 probes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FirstNamed {
+    /// Its read-back.
+    ReadBack,
+    /// Its own CANCELLED `v1.order` frame, before its cancel is acknowledged.
+    Frame,
+    /// A census issued before the command, answered while it runs.
+    Census,
+}
+
+/// Claude #3989 round 13: the stored entry's native ID is unknown when its
+/// fill arrives under client ID `0`, and unattributed fills prune that fill.
+/// The entry is first associated only while its own cancel runs: by its
+/// CANCELLED frame, or a census row answered mid-command. The doubt that
+/// association raises reaches the running cascade, so the stale zero-fill
+/// read-back cancels neither leg. Controls: the read-back names the pair
+/// first, and no flood (the fill is kept).
+#[test]
+fn an_entry_first_associated_during_its_cancel_keeps_the_legs() {
+    for (named, flood) in [
+        (FirstNamed::ReadBack, true),
+        (FirstNamed::Frame, false),
+        (FirstNamed::Census, false),
+        (FirstNamed::Frame, true),
+        (FirstNamed::Census, true),
+    ] {
+        let case = format!("{named:?}, flood {flood}");
+        let (mut e, socket) = authenticated();
+        let census = (named == FirstNamed::Census).then(|| issue_census(&mut e));
+        seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+        entry_fill(&mut e, socket, "0");
+        if flood {
+            unrelated_fills(&mut e, socket, "0");
+        }
+        let actions = cancel(&mut e, &[ENTRY]);
+        let entry_cancel = http(&actions, "cancel_order");
+        assert_eq!(
+            body(&entry_cancel),
+            serde_json::json!({"sa": ACCOUNT, "co": ENTRY}),
+            "{case}"
+        );
+        match named {
+            FirstNamed::ReadBack => {}
+            FirstNamed::Frame => frame(
+                &mut e,
+                socket,
+                &entry_frame("CANCELLED", "0", "1700000000003000000"),
+            ),
+            FirstNamed::Census => {
+                let [entry, sl, tp] = entry_and_legs();
+                reply(
+                    &mut e,
+                    &census.expect("issued"),
+                    200,
+                    &format!(r#"{{"r":[{entry},{sl},{tp}]}}"#),
+                );
+            }
+        }
+        let actions = reply(&mut e, &entry_cancel, 200, ACK);
+        let mut actions = reply(
+            &mut e,
+            &http(&actions, "v1/order"),
+            200,
+            &entry_row(ENTRY, "CANCELLED", "0"),
+        );
+        while finished(&actions).is_none() {
+            assert!(try_http(&actions, "cancel_order").is_none(), "{case}");
+            actions = answer_legs(&mut e, &actions);
+        }
+        assert!(try_http(&actions, "cancel_order").is_none(), "{case}");
+        match finished(&actions) {
+            Some(Ok(_)) => assert!(!flood, "{case}: {actions:?}"),
+            Some(Err(error)) => {
+                assert!(flood, "{case}: {}", error.message);
+                assert_nx_keeps(&error.message);
+            }
+            None => unreachable!(),
+        }
+    }
+}
+
+/// A lost report that carries no time may be as late as any, so an entry
+/// created after every dated loss still can't rule out an undated lost fill.
+/// Control: the same fill dated before the entry's creation can't be its, so
+/// both legs are cancelled.
+#[test]
+fn an_undated_lost_fill_dates_the_loss_as_late_as_any() {
+    for dated in [true, false] {
+        let (mut e, socket) = authenticated();
+        let fill = format!(
+            r#"{{"s":"v1.fill","f":{{"et":"1700000000002000000","sa":"{ACCOUNT}","i":"BTC_USDT_Perp","ib":true,"it":true,"s":"0.2","p":"100","mp":"100","ip":"100","ir":0.0003,"fp":"100","rp":"0","f":"0.006","fr":0.0003,"ti":"77","oi":"{ENTRY_NATIVE}","v":"ORDERBOOK","co":"0","s1":"{SIGNER}","b":"UNSPECIFIED","ir1":false}}}}"#
+        );
+        let fill = if dated {
+            fill
+        } else {
+            fill.replace(r#""et":"1700000000002000000","#, "")
+        };
+        frame(&mut e, socket, &fill);
+        unrelated_fills(&mut e, socket, "0");
+        let [entry, sl, tp] = entry_and_legs();
+        let entry = entry.replace("1699999999000000000", "1700000000003000000");
+        census(&mut e, &[entry, sl, tp]);
+        let case = format!("dated {dated}");
+        if dated {
+            let actions = cascade_with(&mut e, |row| row, &case);
+            assert!(
+                matches!(finished(&actions), Some(Ok(_))),
+                "{case}: {actions:?}"
+            );
+        } else {
+            assert!(cancel_keeping_legs(&mut e, &case).is_err(), "{case}");
+        }
+    }
+}

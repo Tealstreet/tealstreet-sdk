@@ -131,8 +131,6 @@ pub(crate) struct Account {
     /// can't rule its fill out unless created later (`associate`).
     dropped_through: u64,
     drops: u64,
-    /// The latest GRVT time a retained report carried, for one carrying none.
-    latest_report: u64,
     /// The running cascade's own evidence, which no prune or gate touches.
     pub(crate) watch: Option<crate::trading::cascade::Watch>,
     /// Why execution reports may be missing that no order census has read since;
@@ -243,15 +241,7 @@ impl Account {
         self.authenticated = false;
         self.miss(crate::trading::cascade::BLIND);
     }
-    fn record_entry_fill(
-        &mut self,
-        store: &Store,
-        mut evidence: crate::trading::cascade::Evidence,
-    ) {
-        if evidence.at == 0 {
-            evidence.at = self.latest_report;
-        }
-        self.latest_report = self.latest_report.max(evidence.at);
+    fn record_entry_fill(&mut self, store: &Store, evidence: crate::trading::cascade::Evidence) {
         // A retained report speaks for the IDs it names again.
         self.doubted.remove(&evidence.client);
         self.doubted.remove(&evidence.native);
@@ -286,9 +276,10 @@ impl Account {
             |id: &str| !id.is_empty() && !kept.iter().any(|k| k.client == id || k.native == id);
         let held = holder(&self.native_ids, &self.associations, &self.censused, store);
         let mut lost = false;
+        let mut doubt = Vec::new();
         if unnamed(&dropped.client) {
             if crate::trading::cascade::names_held(&dropped.client, &held) {
-                self.doubted.insert(dropped.client.clone(), dropped.at);
+                doubt.push(dropped.client.clone());
             } else {
                 lost = true;
             }
@@ -296,31 +287,39 @@ impl Account {
         let native = &dropped.native;
         if unnamed(native) {
             if held(native) {
-                self.doubted.extend(
+                doubt.extend(
                     self.native_ids
                         .iter()
                         .chain(&self.associations)
                         .filter(|(_, known)| *known == native)
-                        .map(|(id, _)| (id.clone(), dropped.at)),
+                        .map(|(id, _)| id.clone()),
                 );
-                self.doubted.insert(native.clone(), dropped.at);
+                doubt.push(native.clone());
             } else {
                 lost = true;
             }
         }
         drop(held);
+        self.doubt_ids(doubt, dropped.at);
         if lost {
             self.lose(store, dropped.at);
+        }
+    }
+    /// Doubts `ids` as of `at`, in the running cascade too: it decides on
+    /// doubt raised while it runs, not only on what stood at its start.
+    fn doubt_ids(&mut self, ids: impl IntoIterator<Item = String>, at: u64) {
+        for id in ids {
+            if let Some(watch) = &mut self.watch {
+                watch.doubt_id(id.clone());
+            }
+            self.doubted.insert(id, at);
         }
     }
     /// Evidence was dropped while nothing held its order. No association
     /// nothing holds survives it, so an entry associated again checks its
     /// creation against it (`associate`).
     fn lose(&mut self, store: &Store, at: u64) {
-        // A report that carried no time may be as late as any.
-        self.dropped_through = self
-            .dropped_through
-            .max(if at == 0 { u64::MAX } else { at });
+        self.dropped_through = self.dropped_through.max(at);
         self.drops += 1;
         self.prune_associations(store);
     }
@@ -393,8 +392,8 @@ impl Account {
             return;
         }
         if self.lost_since(since) {
-            self.doubted.insert(client.to_owned(), self.dropped_through);
-            self.doubted.insert(native.to_owned(), self.dropped_through);
+            let ids = [client.to_owned(), native.to_owned()];
+            self.doubt_ids(ids, self.dropped_through);
         }
         self.associations
             .insert(client.to_owned(), native.to_owned());
@@ -3018,6 +3017,8 @@ impl Grvt {
         } else {
             false
         };
+        // A report that carries no time may be as late as any.
+        let at = if at == 0 { u64::MAX } else { at };
         if contradicting {
             return Sighting::Contradicting(crate::trading::cascade::Evidence {
                 client: client.to_owned(),

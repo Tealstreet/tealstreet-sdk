@@ -190,15 +190,20 @@ past 1,024 and twice their size after the last prune, so they stay
 proportional to the orders the session holds and never doubt one by count: a
 busy account still cancels an unfilled entry's legs. A doubted ID clears only
 when a retained report names it again, or once nothing holds it. A running
-cascade keeps its own copy of the reports and doubt.
+cascade keeps its own copy of the reports and doubt, and every ID doubted
+while it runs joins that copy at once, so its decisions never rest on doubt
+as it stood when the command began.
 
 **Lost, never forgotten.** A report or doubt pruned because nothing held its
 order then is evidence lost, not proof of none: the session keeps the latest
-GRVT time of what it lost. Any association that nothing holds goes with it, so
+GRVT time of what it lost (a report carrying no time may be as late as any,
+so losing one dates the loss as late as possible). Any association that nothing holds goes with it, so
 an entry associated afterwards, by a census, frame, placement answer or the
 cascade's own read-back, checks whether it existed by then: created no later
 than that time (or at an unknown time), or placed before the loss. If so, that
-entry's cancel can't rule its fill out and keeps its legs, naming them. An
+entry's cancel can't rule its fill out and keeps its legs, naming them,
+including when the association first arrives while that cancel runs, from the
+cancel's own frame or a census row. An
 entry created after the loss, or associated before it (its reports were held
 all along), is unaffected, so this doubt is per order and never follows from a
 structure's size.
