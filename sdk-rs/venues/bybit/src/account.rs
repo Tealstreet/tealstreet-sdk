@@ -293,6 +293,8 @@ pub struct AccountState {
     /// Per-coin holdings; `None` until a wallet read or push is accepted.
     coins: Option<Vec<CoinBalance>>,
     pub authed: bool,
+    /// A code-less private auth refusal since the last accepted auth.
+    auth_refused: bool,
     pub session_version: u32,
     pub orders_snapshot_version: u32,
     fill_cursors: HashMap<String, Cursor>,
@@ -2596,6 +2598,7 @@ impl BybitLinear {
         match (op, frame.success) {
             ("auth", Some(true)) => {
                 self.account.authed = true;
+                self.account.auth_refused = false;
                 if let Some(socket) = self.private.socket {
                     cx.send(
                         socket,
@@ -2633,10 +2636,19 @@ impl BybitLinear {
                 let message = frame.ret_msg.as_deref().unwrap_or_default();
                 let mut error = VenueError::new(format!("[WS]{op}:{message}"));
                 if op == "auth" {
-                    if let Some(code) = frame.venue_code() {
-                        error = error.venue_code(code);
+                    match frame.venue_code() {
+                        Some(code) => {
+                            error = error.venue_code(code);
+                            cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
+                        }
+                        // Bybit refuses a lapsed `expires` with no code, as when the auth was
+                        // signed before a frozen page or stalled relay (TEALSTREET-NEXT-ERM).
+                        // Only a refused re-auth on Bybit's clock is the key's refusal.
+                        None if !std::mem::replace(&mut self.account.auth_refused, true) => {
+                            cx.notice(Level::Warn, code::STREAM_UNAVAILABLE, error.message);
+                        }
+                        None => cx.notice_error(Level::Error, code::AUTH_REJECTED, &error),
                     }
-                    cx.notice_error(Level::Error, code::AUTH_REJECTED, &error);
                 } else {
                     cx.notice(Level::Error, code::SUBSCRIPTION_REJECTED, error.message);
                 }

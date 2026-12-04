@@ -290,6 +290,17 @@ complete coverage. An earlier missing-coverage reason remains authoritative;
 first-page failures and serialization failures still reject. These diagnostics
 do not change requests, deadlines, retry policy, pacing or writes.
 
+## Private auth refusal without a code
+
+Bybit refuses a private-WS `auth` whose `expires` has lapsed with
+`success:false` and no code (`ret_msg` "Params Error"). An auth signed before a
+frozen page or a stalled relay arrives that way (TEALSTREET-NEXT-ERM: an iOS
+freeze held it ~20 s against a 10 s expiry). The first code-less refusal since
+the last accepted auth is therefore `stream.unavailable` at warn; the existing
+clock read and reconnect re-auth it on Bybit's clock, and only a refusal of that
+re-auth is `auth.rejected`. A refusal carrying a code stays `auth.rejected` at
+once, with its `venueCode`. HyroTrader keeps its own handshake rules below.
+
 ## HyroTrader auth refusal during admission
 
 A current, correlated `auth` acknowledgement with explicit `success:false` that

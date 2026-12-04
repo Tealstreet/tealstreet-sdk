@@ -85,7 +85,11 @@ fn a_codeless_auth_refusal_reauths_before_it_is_reported_as_a_key_refusal() {
         let read = h.take("/v5/market/time");
         h.reply(read.id, 200, &market_time(h.now + HOST_SLOW_MS));
         reconnect(&mut h, refused);
-        assert_eq!(auth_expires(&h), h.now + HOST_SLOW_MS + 10_000.0, "{variant:?}");
+        assert_eq!(
+            auth_expires(&h),
+            h.now + HOST_SLOW_MS + 10_000.0,
+            "{variant:?}"
+        );
         h.message(
             "/v5/private",
             r#"{"success":true,"ret_msg":"","op":"auth"}"#,
@@ -99,7 +103,11 @@ fn a_codeless_auth_refusal_reauths_before_it_is_reported_as_a_key_refusal() {
         open_private(&mut h);
         h.message("/v5/private", REFUSED);
         assert!(notices(&h, code::AUTH_REJECTED).is_empty(), "{variant:?}");
-        assert_eq!(notices(&h, code::STREAM_UNAVAILABLE).len(), 2, "{variant:?}");
+        assert_eq!(
+            notices(&h, code::STREAM_UNAVAILABLE).len(),
+            2,
+            "{variant:?}"
+        );
     }
 }
 
@@ -116,7 +124,10 @@ fn a_refused_reauth_on_bybit_clock_is_the_key_refusal() {
     assert_eq!(rejected[0].level, Level::Error);
     assert_eq!(rejected[0].message, "[WS]auth:Params Error");
     assert!(
-        !rejected[0].fields.iter().any(|(name, _)| *name == "venueCode"),
+        !rejected[0]
+            .fields
+            .iter()
+            .any(|(name, _)| *name == "venueCode"),
         "no code was sent"
     );
     assert_eq!(
