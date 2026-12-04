@@ -1683,9 +1683,12 @@ pub(crate) async fn run_with_identity(
     // The account actor emits native algo sections on the same ordered frame stream.
     let published_activities = RefCell::new(std::collections::HashMap::<String, Value>::new());
     let publish = || {
+        // Listing TWAPs can emit (an owner change stops them), and every emit takes this lock.
+        let chasers = serde_json::json!(book.live_activity_rows());
+        let twaps = serde_json::json!(twap.active_twaps(&name));
         let rows = running.live_activities.lock().unwrap().update(
-            serde_json::json!(book.live_activity_rows()),
-            serde_json::json!(twap.active_twaps(&name)),
+            chasers,
+            twaps,
             &port.store.borrow().orders,
         );
         let mut published = published_activities.borrow_mut();
@@ -2060,7 +2063,8 @@ pub(crate) async fn run_with_identity(
                 // resume window expires (Dispose) or the browser is back.
                 Some(AlgoInput::Joined { socket, device, replaces, outbox, delivery }) => {
                     publish();
-                    for row in running.live_activities.lock().unwrap().active_execs() {
+                    let execs = running.live_activities.lock().unwrap().active_execs();
+                    for row in execs {
                         outbox(algo_msg(&name, "algo:activity", row.to_string()));
                     }
                     // What it stopped for while the browser was gone, to the socket that joined.
@@ -2078,6 +2082,8 @@ pub(crate) async fn run_with_identity(
     if let Some(tap) = &tap {
         tap.end();
     }
+    // Completions emitted while settling below still refine these rows.
+    running.live_activities.lock().unwrap().invalidate();
     // Disposal contract: stop TWAPs, let chaser cancels settle, then the scope, then the engine.
     let (disposing, reason, stopped, server_stopped) = match ended {
         Some((reason, stopped, server_stopped)) => (true, reason, stopped, server_stopped),

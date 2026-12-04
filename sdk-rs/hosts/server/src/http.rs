@@ -473,20 +473,24 @@ async fn live_activity_position(
             return StatusCode::BAD_REQUEST.into_response();
         }
         let unavailable = serde_json::json!({"status":"unavailable"});
-        let answer = proof
-            .registry
-            .hosted_by_label(&request.user_id, &request.exchange, &request.account_name)
-            .and_then(|account| {
-                let rows = account.running.live_activities.lock().ok()?;
-                let answer = rows.read(job, &request.symbol, kind);
-                let same = proof.registry.hosted_by_label(
-                    &request.user_id,
-                    &request.exchange,
-                    &request.account_name,
-                )?;
-                std::sync::Arc::ptr_eq(&account, &same).then_some(answer)
-            })
-            .unwrap_or(unavailable);
+        let answer =
+            proof
+                .registry
+                .hosted_by_label(&request.user_id, &request.exchange, &request.account_name)
+                .and_then(|account| {
+                    let answer = account.running.live_activities.lock().ok()?.read(
+                        job,
+                        &request.symbol,
+                        kind,
+                    );
+                    let same = proof.registry.hosted_by_label(
+                        &request.user_id,
+                        &request.exchange,
+                        &request.account_name,
+                    )?;
+                    std::sync::Arc::ptr_eq(&account, &same).then_some(answer)
+                })
+                .unwrap_or(unavailable);
         let mut response = axum::Json(answer).into_response();
         response
             .headers_mut()
