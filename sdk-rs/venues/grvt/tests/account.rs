@@ -1635,6 +1635,7 @@ fn unidentified_position_row_keeps_stored_positions_and_commits_its_peers() {
     let mut h = Harness::new(true);
     h.authenticate();
     h.open();
+    h.reply("positions", r#"{"r":[]}"#, "");
     let btc = r#"{"i":"BTC_USDT_Perp","s":"-2","ep":"100","n":"200","l":"20","el":"140","up":"-2","mt":"CROSS","et":"1700000000000000900"}"#;
     h.ws(r#"{"s":"v1.position","f":{}}"#);
     let timer = |h: &Harness| {
@@ -1669,6 +1670,7 @@ fn rejected_position_row_logs_an_error_only_when_no_stored_copy_is_kept() {
     let mut h = Harness::new(true);
     h.authenticate();
     h.open();
+    h.reply("positions", r#"{"r":[]}"#, "");
     let btc = r#"{"i":"BTC_USDT_Perp","s":"-2","ep":"100","n":"200","l":"20","el":"140","up":"-2","mt":"CROSS","et":"1700000000000000900"}"#;
     let timer = |h: &Harness| {
         h.actions
@@ -1881,6 +1883,7 @@ fn reporter_position_duplicate_filters_rearm_but_older_mapped_row_rearms_before_
     let mut h = Harness::new(true);
     h.authenticate();
     h.open();
+    h.reply("positions", r#"{"r":[]}"#, "");
     let old = r#"{"i":"BTC_USDT_Perp","s":"-2","ep":"100","n":"200","l":"20","el":"140","up":"-2","mt":"CROSS","et":"1700000000000000900"}"#;
     let newer = old
         .replace("1700000000000000900", "1700000001000000900")
@@ -1917,4 +1920,38 @@ fn reporter_position_duplicate_filters_rearm_but_older_mapped_row_rearms_before_
     assert_eq!(h.engine.store().positions()[0].contracts, 3.);
     reporter_reconcile(&mut h, "v1.position", "positions", 500., &rejected);
     assert_eq!(skip_warnings(&h, "position"), 3);
+}
+
+#[test]
+fn missing_position_feed_revokes_completeness() {
+    for held in [false, true] {
+        let mut h = Harness::new(false);
+        h.authenticate();
+        h.open();
+        if !held {
+            h.reply("positions", r#"{"r":[]}"#, "");
+        }
+        assert!(h.engine.store().positions_complete());
+        h.ws(r#"{"s":"v1.position"}"#);
+        assert!(!h.engine.store().positions_complete());
+        if held {
+            h.reply("positions", r#"{"r":[]}"#, "");
+            assert!(!h.engine.store().positions_complete());
+        }
+    }
+}
+
+#[test]
+fn completeness_review_zero_size_census_requires_native_notional() {
+    for value in ["", r#","n":"0""#] {
+        let mut h = Harness::new(true);
+        h.authenticate();
+        h.open();
+        h.reply(
+            "positions",
+            &format!(r#"{{"r":[{{"i":"BTC_USDT_Perp","s":"0"{value}}}]}}"#),
+            "",
+        );
+        assert_eq!(h.engine.store().positions_complete(), !value.is_empty());
+    }
 }

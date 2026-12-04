@@ -1347,10 +1347,10 @@ fn skipped_position_rows_keep_the_balance_updating() {
     for (row, eth) in [
         // Malformed owned row: its stored copy stays and carries its PnL.
         (r#"{"market_id":1,"position":"bad"}"#, Some(2.0)),
-        // Flat row that fails mapping: a valid closure, not a skip.
+        // Malformed economics cannot prove a zero-exposure closure.
         (
             r#"{"market_id":1,"position":"0","avg_entry_price":"bad"}"#,
-            None,
+            Some(2.0),
         ),
     ] {
         let (mut e, socket) = ready_unopened();
@@ -1365,6 +1365,7 @@ fn skipped_position_rows_keep_the_balance_updating() {
         );
         reply_at(&mut e, NOW + 2., &request, 200, &body);
         assert_eq!(e.store().position("ETH").map(|p| p.contracts), eth, "{row}");
+        assert!(!e.store().positions_complete(), "{row}");
         let balance = e.store().balance();
         assert_eq!(
             (balance.total, balance.free, balance.used),
@@ -1784,4 +1785,58 @@ fn unsigned_account_snapshot_has_a_twenty_second_reconciliation_budget() {
         e.http_read_class(account.id),
         safe_cex_engine::HttpReadClass::Reconciliation
     );
+}
+
+#[test]
+fn zero_size_stream_with_native_value_is_retained_and_revokes_completeness() {
+    let (mut e, socket) = ready();
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        r#"{"channel":"account_all:718895","positions":{"1":{"position":"0","position_value":"100"}}}"#,
+    );
+    let row = e.store().position("ETH").unwrap();
+    assert_eq!((row.contracts, row.notional), (0.0, 100.0));
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
+fn unreadable_nested_account_population_revokes_completeness() {
+    let (mut e, socket) = ready();
+    assert!(e.store().positions_complete());
+    message(
+        &mut e,
+        socket,
+        NOW + 1.0,
+        r#"{"channel":"account_all:718895","data":{"positions":"bad"}}"#,
+    );
+    assert!(!e.store().positions_complete());
+}
+
+#[test]
+fn completeness_review_scalar_snapshot_members_are_not_empty_censuses() {
+    for (positions, complete) in [
+        ("{\"1\":null}", false),
+        ("{\"1\":0}", false),
+        ("{}", true),
+        ("[]", true),
+    ] {
+        let (mut e, socket) = ready_unopened();
+        e.handle(NOW, Event::WsOpened { socket });
+        let held = requests(&mut e);
+        for request in held {
+            if request.url.contains("/account?") {
+                reply(
+                    &mut e,
+                    &request,
+                    200,
+                    &format!(
+                        r#"{{"code":200,"accounts":[{{"index":718895,"collateral":"1000","total_asset_value":"1000","available_balance":"900","positions":{positions}}}]}}"#
+                    ),
+                );
+            }
+        }
+        assert_eq!(e.store().positions_complete(), complete, "{positions}");
+    }
 }

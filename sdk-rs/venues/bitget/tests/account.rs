@@ -1387,3 +1387,37 @@ fn an_account_read_preparation_timeout_keeps_its_timeout_kind() {
         event.fields
     );
 }
+
+#[test]
+fn rejected_first_stream_population_fences_an_older_empty_census() {
+    for unified in [false, true] {
+        for data in [
+            None,
+            Some(serde_json::json!("bad")),
+            Some(serde_json::json!([{"bad":1}])),
+        ] {
+            let mut h = row_engine(unified);
+            let mut message = serde_json::json!({"arg":{"channel":"positions","topic":"position"},"action":"snapshot"});
+            if let Some(data) = data {
+                message["data"] = data;
+            }
+            h.private_message(&message.to_string());
+            assert!(!h.engine.store().positions_complete());
+            position_census(&mut h, unified, serde_json::json!([]));
+            assert!(h.engine.store().loaded().positions);
+            assert!(!h.engine.store().positions_complete());
+        }
+    }
+}
+
+#[test]
+fn unreadable_total_or_locked_exposure_cannot_fall_through_to_available_zero() {
+    for total in ["bad", "0"] {
+        let mut h = row_engine(false);
+        let mut row = hedge_row("long", serde_json::json!(total));
+        row["available"] = serde_json::json!("0");
+        row["locked"] = serde_json::json!("0.552");
+        position_census(&mut h, false, serde_json::json!([row]));
+        assert!(!h.engine.store().positions_complete());
+    }
+}

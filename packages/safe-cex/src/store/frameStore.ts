@@ -555,7 +555,7 @@ export class FrameStore {
 
     this.marketsNeedSnapshot = marketsFailed;
     if (marketsFailed) {
-      this.invalidateMarketIdentity();
+      attempt(() => this.invalidateMarketIdentity());
       this.invalidMarketFrames.add(frame);
       // A rejected catalogue cannot replace the last accepted indexed sections.
       delete update.markets;
@@ -619,10 +619,12 @@ export class FrameStore {
       }
     }, LOADED_FLAG.ORDERS);
 
+    let positionsRead = false;
     attempt(() => {
       if (marketsFailed) return;
       const positions = readPositionFrame(frame, this.data, update.markets);
       if (positions) {
+        positionsRead = true;
         update.positions = positions;
         // POSITIONS carries the native identity/settings independently of exposure.
         // Retain those generated settings by exact ID after authoritative closure.
@@ -654,6 +656,7 @@ export class FrameStore {
       if (info !== undefined) update.balance = { ...(update.balance ?? this.balance), info };
     });
 
+    let statusRead = false;
     attempt(() => {
       const status = frame.status();
       if (status) {
@@ -661,8 +664,13 @@ export class FrameStore {
         this.statusLoaded = { ...this.statusLoaded, ...statusUpdate.loaded };
         update.latency = statusUpdate.latency;
         update.options = { ...this.options, ...statusUpdate.options };
+        statusRead = true;
       }
     });
+    // Producers send STATUS beside every positions table; a table that arrives
+    // alone (a split route) cannot inherit the previous table's completeness.
+    if (positionsRead && !statusRead && this.statusLoaded.positionsComplete)
+      this.statusLoaded = { ...this.statusLoaded, positionsComplete: false };
 
     attempt(() => {
       if (marketsFailed) return;
@@ -724,6 +732,10 @@ export class FrameStore {
       balance: this.statusLoaded.balance && this.hasAccountState,
       orders: this.statusLoaded.orders && this.hasAccountState,
       positions: this.statusLoaded.positions && this.hasAccountState,
+      // Omit absent proof to preserve the loaded-category shape for older callers.
+      ...(this.statusLoaded.positions && this.statusLoaded.positionsComplete === true && this.hasAccountState
+        ? { positionsComplete: true }
+        : {}),
     };
 
     let changed = false;
@@ -756,6 +768,11 @@ export class FrameStore {
     this.appliedSections &= ~(LOADED_FLAG.MARKETS | LOADED_FLAG.ORDERS | LOADED_FLAG.POSITIONS | LOADED_FLAG.TICKERS);
     this.marketsNeedSnapshot = true;
     this.bookFrames.clear();
+    if (this.loaded.positionsComplete) {
+      const loaded = { ...this.loaded };
+      delete loaded.positionsComplete;
+      this.publish({ loaded });
+    }
   }
 
   marketSymbolsFor(frame: Frame): readonly string[] {

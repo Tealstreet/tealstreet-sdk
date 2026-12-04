@@ -197,6 +197,9 @@ impl Adapter {
                     break;
                 }
             }
+            if !fresh_read && self.snapshot()["loaded"]["positionsComplete"] != true {
+                failures.push(json!({"message": NUKE_NOT_CONFIRMED}));
+            }
             failures.append(&mut close_failures);
             if !skipped.is_empty() {
                 failures.push(json!({"message":format!("{NUKE_NOT_CONFIRMED}: {} on no listed market", skipped.join(", "))}));
@@ -429,7 +432,10 @@ fn still_open_failures(failed: Vec<(Value, Value)>, open: &[Value]) -> Vec<Value
 fn open_positions(store: &Value) -> Vec<Value> {
     rows(store, "positions")
         .iter()
-        .filter(|p| p["contracts"].as_f64().is_some_and(|v| v != 0.))
+        .filter(|p| {
+            p["contracts"].as_f64().is_none_or(|v| v != 0.)
+                || p["notional"].as_f64().is_none_or(|v| v != 0.)
+        })
         .cloned()
         .collect()
 }

@@ -1414,3 +1414,33 @@ fn subscription_receipt_maps_user_data_to_user_events_only() {
     assert_eq!(sibling.1, 1);
     assert!(sibling.2.is_nan());
 }
+
+#[test]
+fn malformed_state_envelopes_revoke_proof_and_fence_older_censuses() {
+    for text in [
+        r#"{"channel":"clearinghouseState","data":{"assetPositions":"bad"}}"#,
+        r#"{"channel":"clearinghouseState"}"#,
+        &format!(
+            r#"{{"channel":"clearinghouseState","data":{}}}"#,
+            STATE.replace("\"szi\":\"2\"", "\"szi\":\"bad\"")
+        ),
+    ] {
+        let (mut e, socket) = ready("disabled");
+        assert!(e.store().positions_complete());
+        let (socket, _) = reconnect(&mut e, socket, 2000.0);
+        let reads = prepared_now(&mut e)
+            .into_iter()
+            .filter_map(|a| match a {
+                Action::Http(r) if kind(&r) == "clearinghouseState" => Some(r),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(!reads.is_empty());
+        message(&mut e, socket, 3000.0, text);
+        assert!(!e.store().positions_complete(), "{text}");
+        for read in reads {
+            reply(&mut e, &read, 200, STATE);
+        }
+        assert!(!e.store().positions_complete(), "{text}");
+    }
+}

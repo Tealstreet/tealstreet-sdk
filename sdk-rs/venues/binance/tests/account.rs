@@ -1476,6 +1476,42 @@ fn advance_to_position_read(h: &mut Harness, rows: &str) {
 }
 
 #[test]
+fn completeness_zero_size_with_notional_is_not_flat() {
+    let mut h = ready();
+    advance_to_position_read(
+        &mut h,
+        &POSITION_RISK.replace("\"positionAmt\":\"0.010\"", "\"positionAmt\":\"0\""),
+    );
+    let row = h
+        .engine
+        .store()
+        .positions()
+        .iter()
+        .find(|p| p.symbol == "BTCUSDT")
+        .unwrap();
+    assert_eq!(row.contracts, 0.0);
+    assert_eq!(row.notional, 960.0);
+    assert!(!h.engine.store().positions_complete());
+}
+
+#[test]
+fn completeness_review_zero_size_requires_native_notional() {
+    for notional in [None, Some("0")] {
+        let mut h = ready();
+        let mut row: serde_json::Value = serde_json::from_str(POSITION_RISK).unwrap();
+        row[0]["positionAmt"] = serde_json::json!("0");
+        match notional {
+            Some(value) => row[0]["notional"] = serde_json::json!(value),
+            None => {
+                row[0].as_object_mut().unwrap().remove("notional");
+            }
+        }
+        advance_to_position_read(&mut h, &row.to_string());
+        assert_eq!(h.engine.store().positions_complete(), notional.is_some());
+    }
+}
+
+#[test]
 fn an_unreadable_position_amount_keeps_that_leg_until_a_valid_snapshot_omits_it() {
     let mut h = ready();
     let row = |side: &str, amount: &str| {
@@ -2531,4 +2567,18 @@ fn a_refused_resend_signature_after_a_signature_rejection_reports_unknown_once()
         .filter(|event| event.code == "order.outcome_unknown")
         .count();
     assert_eq!(later, 1, "reported exactly once");
+}
+
+#[test]
+fn malformed_position_notification_fences_an_older_empty_census() {
+    let mut h = ready();
+    let update = r#"{"e":"ACCOUNT_UPDATE","a":{"P":[{"s":"BTCUSDT","pa":"0.015","ep":"95500","up":"20","mt":"cross","ps":"BOTH"}]}}"#;
+    h.message("/private/ws", update);
+    let risk = h.take("/fapi/v3/positionRisk");
+    let config = h.take("/fapi/v1/symbolConfig");
+    h.message("/private/ws", r#"{"e":"ACCOUNT_UPDATE","a":{"P":"bad"}}"#);
+    assert!(!h.engine.store().positions_complete());
+    h.reply(risk.id, 200, "", "[]");
+    h.reply(config.id, 200, "", SYMBOL_CONFIG);
+    assert!(!h.engine.store().positions_complete());
 }

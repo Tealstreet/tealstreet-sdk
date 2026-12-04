@@ -931,6 +931,7 @@ impl BitgetFutures {
                 read,
                 ..
             } => {
+                cx.store.invalidate_positions();
                 match serde_json::from_str::<PositionRow>(item)
                     .map_err(|_| "malformed record".to_owned())
                     .and_then(|row| {
@@ -1179,8 +1180,17 @@ impl BitgetFutures {
                         rows.push(current.clone());
                     }
                 }
-                cx.store
-                    .set_positions(rows.into_iter().filter(|p| p.contracts > 0.0).collect());
+                cx.store.set_positions(
+                    rows.into_iter()
+                        .filter(|p| p.contracts != 0.0 || p.notional != 0.0)
+                        .collect(),
+                );
+                // A position message since this read's cut, even an empty one, supersedes it:
+                // like a held read, it neither proves absence nor answers; the next read can.
+                let superseded = cut.ordinal != self.account.position_ordinal;
+                cx.store.reconcile_positions(
+                    skipped.rejected() == 0 && conflicts.is_empty() && !stream_held && !superseded,
+                );
                 // Only this read's own admitted rows that every later filter kept carry a
                 // split, and only onto that same occurrence; a duplicated identity keeps none.
                 for (index, admitted) in admitted {
@@ -1200,7 +1210,12 @@ impl BitgetFutures {
                     self.commit_closable(&admitted, split);
                 }
                 self.prune_closable(cx);
-                self.settle_fresh_positions(cx, read, skipped.rejected() != 0, stream_held);
+                self.settle_fresh_positions(
+                    cx,
+                    read,
+                    skipped.rejected() != 0,
+                    stream_held || superseded,
+                );
             }
             Request::Balance {
                 row,
@@ -2400,7 +2415,35 @@ impl BitgetFutures {
     }
 
     pub(crate) fn private_message(&mut self, cx: &mut Cx<'_, Pending>, text: &str) {
+        // Only the channel identifies a position message: an unreadable unrelated
+        // argument field must not skip the population fence below.
+        #[derive(Deserialize)]
+        struct Channel<'a> {
+            #[serde(default, borrow)]
+            channel: Option<std::borrow::Cow<'a, str>>,
+            #[serde(default, borrow)]
+            topic: Option<std::borrow::Cow<'a, str>>,
+        }
+        #[derive(Deserialize)]
+        struct Topic<'a> {
+            #[serde(borrow)]
+            arg: Channel<'a>,
+        }
+        let position_message = self.account.authenticated
+            && serde_json::from_str::<Topic<'_>>(text).is_ok_and(|message| {
+                [message.arg.topic, message.arg.channel]
+                    .iter()
+                    .flatten()
+                    .any(|name| matches!(name.as_ref(), "position" | "positions"))
+            });
+        if position_message {
+            cx.store.invalidate_positions();
+            self.account.position_ordinal = self.account.position_ordinal.saturating_add(1);
+        }
         let Ok(header) = serde_json::from_str::<Message<'_, IgnoredAny>>(text) else {
+            if position_message {
+                self.owe_position_repair(cx);
+            }
             return;
         };
         if !header.event.is_empty() && crate::wire::planned_reconnect(&header.msg) {
@@ -2466,9 +2509,11 @@ impl BitgetFutures {
                 let Ok(message) =
                     serde_json::from_str::<Message<'_, &serde_json::value::RawValue>>(text)
                 else {
+                    self.owe_position_repair(cx);
                     return;
                 };
                 let Some(rows) = message.data else {
+                    self.owe_position_repair(cx);
                     return;
                 };
                 let empty = rows.is_empty();
@@ -2543,7 +2588,6 @@ impl BitgetFutures {
                     })
                     .cloned()
                     .collect();
-                self.account.position_ordinal = self.account.position_ordinal.saturating_add(1);
                 let observation = PositionCut {
                     epoch: self.account.position_epoch,
                     ordinal: self.account.position_ordinal,
@@ -3307,7 +3351,10 @@ impl BitgetFutures {
             raw.available,
         ])
         .ok_or("Bitget position has no size")?;
-        if cx.store.market(&symbol).is_none() || native_contracts < 0.0 {
+        if cx.store.market(&symbol).is_none()
+            || native_contracts < 0.0
+            || (native_contracts == 0.0 && raw.locked.get() != 0.0)
+        {
             return Err("invalid Bitget position symbol/size".into());
         }
         let side = if matches!(

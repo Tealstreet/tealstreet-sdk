@@ -350,6 +350,11 @@ impl MexcFutures {
             self.account.asset_refresh = Some(cx.set_timer(1000.0));
             return;
         }
+        if m.channel == "push.personal.position" {
+            cx.store.invalidate_positions();
+            self.account.revision += 1;
+            self.account.position_revision = self.account.revision;
+        }
         let Some(data) = m.data else {
             return;
         };
@@ -394,7 +399,9 @@ impl MexcFutures {
                 }
             }
             "push.personal.position" => {
+                self.account.position_revision = revision;
                 let Ok(raw) = serde_json::from_str::<PositionRow<'_>>(row) else {
+                    cx.store.invalidate_positions();
                     return;
                 };
                 if let Some(p) = Self::map_position(cx, &raw) {
@@ -405,6 +412,8 @@ impl MexcFutures {
                     self.account.position_updates.insert(p.id.clone(), revision);
                     self.account.position_revision = revision;
                     cx.store.upsert_position(p);
+                } else {
+                    cx.store.invalidate_positions();
                 }
             }
             "push.personal.order.deal" => {
@@ -879,6 +888,14 @@ impl MexcFutures {
                 Ok(r) => {
                     let symbol = compact(&r.symbol);
                     if r.hold_vol != 0.0 && cx.store.market(&symbol).is_none() {
+                        cx.store.invalidate_positions();
+                        for id in [
+                            symbol.clone(),
+                            format!("{symbol}:long"),
+                            format!("{symbol}:short"),
+                        ] {
+                            snapshot.positions.reject(Some(id));
+                        }
                         if self.malformed_markets.contains(&symbol) {
                             snapshot.bad = true;
                             cx.notice(Level::Warn, code::SNAPSHOT_DISCARDED, "MEXC owned position market unavailable; preserving previous snapshot");
@@ -898,6 +915,7 @@ impl MexcFutures {
                 }
                 // An unreadable position keeps its stored legs.
                 Err(_) => {
+                    cx.store.invalidate_positions();
                     let symbol = serde_json::from_str::<RowIdentity<'_>>(item)
                         .ok()
                         .map(|row| compact(&row.symbol))
@@ -1263,6 +1281,8 @@ impl MexcFutures {
                         }
                     }
                     Scope::Positions => {
+                        let complete = s.positions.rejected() == 0
+                            && s.revision >= self.account.position_revision;
                         let mapped = mapped_ids(&s.positions, |p| &p.symbol);
                         self.rearm_skips("position:", s.positions.rejected() == 0, mapped);
                         // Rejected rows keep their stored legs; newer stream rows still win.
@@ -1312,8 +1332,9 @@ impl MexcFutures {
                                 self.update_rails(cx, p);
                             }
                         }
-                        rows.retain(|p| p.contracts > 0.0);
+                        rows.retain(|p| p.contracts != 0.0 || p.notional != 0.0);
                         cx.store.set_positions(rows);
+                        cx.store.reconcile_positions(complete);
                     }
                     scope => {
                         let mapped = mapped_ids(&s.orders, |o| &o.id);

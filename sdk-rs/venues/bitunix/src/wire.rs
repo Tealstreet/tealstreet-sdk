@@ -367,11 +367,11 @@ pub struct PositionRow<'a> {
     pub open_price: Option<Num>,
     #[serde(default)]
     pub avg_price: Option<Num>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "position_value")]
     pub entry_value: Option<Num>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "position_value")]
     pub notional: Option<Num>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "position_value")]
     pub position_value: Option<Num>,
     #[serde(default, alias = "lever")]
     pub leverage: Num,
@@ -452,6 +452,9 @@ pub struct OrderRow<'a> {
 }
 
 // A quantity that cannot be read must fail the row, never read as flat.
+fn position_value<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Num>, D::Error> {
+    safe_cex_engine::de::number(d).map(|value| Some(Num(value)))
+}
 fn checked_quantity<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Num>, D::Error> {
     struct Quantity;
     impl Visitor<'_> for Quantity {
@@ -677,6 +680,22 @@ impl<'de> Deserialize<'de> for Level {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn supplied_native_position_value_must_be_readable() {
+        for field in ["entryValue", "notional", "positionValue"] {
+            for value in [r#""bad""#, "null"] {
+                let row = format!(r#"{{"symbol":"BTCUSDT","qty":"0","{field}":{value}}}"#);
+                assert!(serde_json::from_str::<super::PositionRow<'_>>(&row).is_err());
+            }
+            let row = format!(r#"{{"symbol":"BTCUSDT","qty":"0","{field}":"0"}}"#);
+            assert_eq!(
+                serde_json::from_str::<super::PositionRow<'_>>(&row)
+                    .unwrap()
+                    .notional(),
+                0.0
+            );
+        }
+    }
     use super::{Message, Num, PublicData, rfc3339_ms, simple_decimal, time_ms};
 
     #[test]

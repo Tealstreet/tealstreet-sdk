@@ -117,9 +117,10 @@ impl PublicState {
         }
         let mut output = self.financial_market_snapshot(limit)?;
         output.extend(self.financial_ticker_snapshot(limit)?);
+        // STATUS stays beside the positions table it proves; the union already precedes it.
         for bytes in &frames {
             if let Some(private) = select(bytes, |kind| {
-                !ticker_section(kind) && kind != section::MARKETS && kind != section::STATUS
+                !ticker_section(kind) && kind != section::MARKETS
             })? {
                 output.push(private.into());
             }
@@ -131,11 +132,6 @@ impl PublicState {
         }
         if let Some(filter) = &mut self.filter {
             filter.out.take_pending();
-        }
-        for bytes in &frames {
-            if let Some(status) = select(bytes, |kind| kind == section::STATUS)? {
-                output.push(status.into());
-            }
         }
         Ok(output)
     }

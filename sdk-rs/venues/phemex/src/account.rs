@@ -41,6 +41,7 @@ const SOCKET: Config = Config {
 };
 #[derive(Default)]
 struct Slice {
+    positions_clean: bool,
     balance: Balance,
     revision: u64,
     last_timestamp: u64,
@@ -50,6 +51,7 @@ pub struct Request {
     currency: usize,
     write_revision: u64,
     slice_revision: u64,
+    position_observation: u64,
     positions: SnapshotBuilder<String, Position>,
     contexts: HashMap<String, Context>,
     versions: HashMap<String, u64>,
@@ -228,6 +230,7 @@ pub struct State {
     write_revision: u64,
     order_revision: u64,
     slices: [Slice; 2],
+    position_observation: u64,
     contexts: HashMap<String, Context>,
     confirmed_modes: HashMap<String, PositionMode>,
     order_sides: HashMap<String, String>,
@@ -630,6 +633,7 @@ impl PhemexPerpetuals {
                 currency,
                 write_revision: self.account.write_revision,
                 slice_revision: self.account.slices[currency].revision,
+                position_observation: self.account.position_observation,
                 positions: SnapshotBuilder::default(),
                 contexts: HashMap::new(),
                 versions: HashMap::new(),
@@ -911,6 +915,8 @@ impl PhemexPerpetuals {
         }
         // A bad row keeps its positions' stored copies and never blocks the slice's balance,
         // unless it is owned on a market that unsettled discovery may still list.
+        cx.store.invalidate_positions();
+        self.account.slices[request.currency].positions_clean = false;
         let Ok(row) = serde_json::from_str::<PositionRow<'_>>(item) else {
             let currency = CURRENCIES[request.currency];
             let stored = cx.store.positions().iter().any(|p| {
@@ -1121,6 +1127,14 @@ impl PhemexPerpetuals {
             );
             positions.extend(request.positions.commit(slice, |p| p.id.clone()));
             cx.store.set_positions(positions);
+            self.account.slices[currency].positions_clean =
+                !rejected && request.position_observation == self.account.position_observation;
+            cx.store.reconcile_positions(
+                self.account
+                    .slices
+                    .iter()
+                    .all(|slice| slice.positions_clean),
+            );
             for (symbol, context) in request.contexts {
                 self.account.install_context(cx, &symbol, context, true);
             }
@@ -1156,6 +1170,7 @@ impl PhemexPerpetuals {
             return;
         }
         let currency = CURRENCIES[request.currency];
+        self.account.slices[request.currency].positions_clean = false;
         cx.notice(
             Level::Warn,
             code::REQUEST_FAILED,
@@ -1358,6 +1373,18 @@ impl PhemexPerpetuals {
             != Some(socket)
         {
             return false;
+        }
+        #[derive(Deserialize)]
+        struct PositionEvidence<'a> {
+            #[serde(borrow, rename = "positions_p")]
+            _positions: &'a serde_json::value::RawValue,
+        }
+        if serde_json::from_str::<PositionEvidence<'_>>(text).is_ok() {
+            cx.store.invalidate_positions();
+            self.account.position_observation += 1;
+            for slice in &mut self.account.slices {
+                slice.positions_clean = false;
+            }
         }
         let Ok(message) = serde_json::from_str::<Message<'_>>(text) else {
             cx.notice(

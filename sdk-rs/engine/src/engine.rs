@@ -5665,11 +5665,14 @@ impl<V: Venue> Engine<V> {
         self.store.set_clock(now);
         let parsed = match crate::ingest::parse(frame) {
             Ok(parsed) => parsed,
-            Err(error) if snapshot => {
-                crate::ingest::unload_account(&mut self.store);
+            Err(error) => {
+                self.ingest.positions_decoded = false;
+                self.store.invalidate_positions();
+                if snapshot {
+                    crate::ingest::unload_account(&mut self.store);
+                }
                 return Err(error);
             }
-            Err(error) => return Err(error),
         };
         let expired = self.io.core.setting_holds.expire(now);
         let kept = self.io.core.setting_holds.keep(&self.store);

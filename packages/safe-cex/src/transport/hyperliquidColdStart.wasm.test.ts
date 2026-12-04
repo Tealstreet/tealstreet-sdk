@@ -327,7 +327,15 @@ it.each([0, 8000])(
     expect(amendResult).toBeDefined();
     expect(sends.length).toBeGreaterThan(0);
     expect(stores.map((store) => store.loaded)).toEqual(
-      Array.from({ length: 4 }, () => ({ markets: true, tickers: true, balance: true, orders: true, positions: true })),
+      // Every private scope's census completed cleanly, so each account proves its positions.
+      Array.from({ length: 4 }, () => ({
+        markets: true,
+        tickers: true,
+        balance: true,
+        orders: true,
+        positions: true,
+        positionsComplete: true,
+      })),
     );
     // The initial financial census may spend the critical reserve; fees and builder may not.
     for (let account = 0; account < 4; account++) {

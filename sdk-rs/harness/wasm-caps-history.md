@@ -7,6 +7,17 @@ preserved verbatim below; the per-round measurement census tests they referenced
 `WASM caps` workflow raises caps from master CI measurements; its bot PRs carry their own
 measurement tables, so new rows here are only needed for a hand-approved ceiling change.
 
+## 2026-12-04 — #4068 combined position completeness after master merge
+
+CI [47377055117](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47377055117)
+at `ddd57bcac33cc08b4ad86b47af6ee50efe0f9d50` measured the optimized combined
+web and Node modules at 18,930,299 bytes (SHA256
+`c1571085d688e9635573ca9faa51a3ffaa4a22cd39640df023ca9f7a4742b056`). Both
+combined-consumer jobs passed all 52 tests before the byte ceiling failed.
+The position completeness changes composed with master exceed the previous
+18,892,800-byte combined ceiling. Restore the 10 KiB reserve, rounded up to KiB:
+18,940,928 bytes. Family ceilings and build flags are unchanged.
+
 ## Cutover values (2026-11-19, master d68c0f8d2053)
 
 - combined: 18087936
@@ -3506,6 +3517,149 @@ Cause: #3870's Unknown-outcome telemetry in `sdk-rs/engine` and five venue crate
 | --- | ---: | ---: | ---: |
 | combined | 18772921 (job 145064978646) | 18769920 | 18783232 |
 
+## 2026-12-03 — #4068 raises the combined cap for positions completeness
+
+At #4068 head `81903765` (merged with master `3890c746`), `combined consumers` measures
+18626379 (job 144468878865) against the branch's provisional 18628608, which leaves less
+than the 10 KiB reserve. The growth is TEAL-294's completeness proof: the STATUS bit,
+the per-venue census grants, and the positions/STATUS framing on every split route. Rule 17
+gives ceil((18626379 + 10 KiB) / 1 KiB) KiB = 18636800.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18626379 | 18588672 | 18636800 |
+
+## 2026-12-03 — #4068 raises the Bitget, Bybit and combined caps at 0bb2a730
+
+After merging master `7c304680` (#4070 and #4078), #4068 head `0bb2a730` measures the Bitget
+family at 3031130 (`wasm family (bitget)` job 144534998387; bitgetusdc shares the module),
+the Bybit family at 2820330 (job 144534998525), and `replay combined consumers` at 18649335
+(job 144534996863). Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitget | 3031130 | 3024896 | 3042304 |
+| bybit | 2820330 | 2818048 | 2831360 |
+| combined | 18649335 | 18636800 | 18660352 |
+
+## 2026-12-03 — #4068 raises the Bitunix and combined caps at f6870bcc
+
+After merging master `9e458bbf` (#4042 and #4062), #4068 head `f6870bcc` measures the Bitunix family at
+2213031 (job 144584678811) and `replay combined consumers` at 18667839 (job 144584676383); every other
+family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| bitunix | 2213031 | 2210816 | 2224128 |
+| combined | 18667839 | 18660352 | 18678784 |
+
+## 2026-12-03 — #4068 raises the BloFin cap at ccdefdbc
+
+After merging master `c107f21c` (#4082 grew BloFin), #4068 head `ccdefdbc` measures the BloFin family at
+2298152 (job 144628767458); combined and every other family pass. Rule 17 gives
+ceil((2298152 + 10 KiB) / 1 KiB) KiB = 2309120.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| blofin | 2298152 | 2297856 | 2309120 |
+
+## 2026-12-03 — #4068 raises the Backpack and combined caps at b1661750
+
+After merging master `9d787e6e` (#4084 grew Backpack), #4068 head `b1661750` measures the Backpack family at
+2332103 (job 144657420886) and `replay combined consumers` at 18682407 (job 144657420065); the other 26 families
+pass. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| backpack | 2332103 | 2329600 | 2342912 |
+| combined | 18682407 | 18678784 | 18693120 |
+
+## 2026-12-04 — #4068 raises caps at def532b3
+
+After merging master `73a091de` (#4071 raised every family), TEAL-294's positions-completeness growth stacks on top. At #4068 head `def532b3`, Rust SDK run 47255747925 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18749518 (job 144783070008) | 18703360 | 18760704 |
+| bitget | 3075084 (job 144783070518) | 3068928 | 3086336 |
+
+## 2026-12-04 — #4068 raises caps at 113a11ea
+
+TEAL-294 (#4068) At #4068 head `113a11ea`, Rust SDK run 47280407787 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18765617 (job 144865025807) | 18760704 | 18776064 |
+| lighter | 2520948 (job 144865026588) | 2518016 | 2531328 |
+
+## 2026-12-04 — #4068 raises caps at c518193b
+
+Positions completeness. At #4068 head `c518193b`, Rust SDK run 47290361484 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+Raised in commit `e88b3de9`.
+
+Growth against master `07fe166d` (#4068's base; master run 47290141569 measures backpack 2354129 B and
+bitunix 2234762 B): backpack +3716 B, bitunix +4320 B. Cause: #4068's position-completeness reporting in
+`sdk-rs/engine`, `sdk-rs/safe-cex-types` and each venue crate, including `sdk-rs/venues/backpack` and
+`sdk-rs/venues/bitunix`. Master already sat under the 10 KiB reserve for both (1071 B and 1654 B left), so
+the growth crossed the byte ceiling.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| backpack | 2357845 (job 144897712638) | 2355200 | 2368512 |
+| bitunix | 2239082 (job 144897712875) | 2236416 | 2249728 |
+
+## 2026-12-04 — #4068 raises caps at 8caa02ad
+
+Positions completeness, after the master merge of e2979bc4. At #4068 head `8caa02ad`, Rust SDK run 47303740980 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `e2979bc4` (this PR's base; master run 47303447397): apexomni +3311 B (master 2340705 B), asterdex +1912 B (master 2505309 B), bingx +3580 B (master 2480622 B), bitget +7264 B (master 3081976 B), combined +48627 B (master 18745975 B), okx +4842 B (master 2347550 B), phemex +3598 B (master 2384906 B).
+Cause: #4068's position-completeness reporting in `sdk-rs/engine`, `sdk-rs/safe-cex-types` and every venue crate.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18794602 (job 144942564513) | 18776064 | 18805760 |
+| apexomni | 2344016 (job 144942565423) | 2343936 | 2355200 |
+| asterdex | 2507221 (job 144942565332) | 2506752 | 2518016 |
+| bingx | 2484202 (job 144942565287) | 2481152 | 2494464 |
+| bitget | 3089240 (job 144942565294) | 3086336 | 3099648 |
+| okx | 2352392 (job 144942565606) | 2348032 | 2363392 |
+| phemex | 2388504 (job 144942565730) | 2386944 | 2399232 |
+
+## 2026-12-04 — #4068 raises caps at dfe0ec22
+
+Positions completeness census (TEAL-294). At #4068 head `dfe0ec22`, Rust SDK run 47352768376 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Run 47352768376 measured #4068 merged into master `90443ddf` (the CI merge ref; same sizes and caps as `82f5cbac`).
+Growth against master `90443ddf` (master run 47352744421): bitget +7285 B (master 3095650 B), bitrue +1636 B (master 2140769 B), combined +48545 B (master 18767474 B), kucoin +3047 B (master 2107652 B). Combined cap before is this PR's earlier raise (master 18769920); family caps before are master's.
+Cause: #4068's clean-census position completeness in shared position code and the bitget, bitrue and kucoin venues.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18816019 (job 145110315572) | 18805760 | 18827264 |
+| bitget | 3102935 (job 145110316927) | 3101696 | 3113984 |
+| bitrue | 2142405 (job 145110317179) | 2142208 | 2153472 |
+| kucoin | 2110699 (job 145110317147) | 2110464 | 2121728 |
+
+## 2026-12-04 — #4068 raises caps at e7e55437
+
+Positions completeness census (TEAL-294), after master 962715d6. At #4068 head `e7e55437`, Rust SDK run 47360656127 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `962715d6` (CI's merged master; master run 47360167352): combined +48580 B (master 18781166 B).
+Cause: #4068's clean-census position completeness in shared position code and the bitget, bitrue and kucoin venues.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18829746 (job 145139358533) | 18827264 | 18840576 |
+
 ## 2026-12-03 — #3962 raises the Binance family cap
 
 At #3962 head `0e968d43`, Rust SDK run 47023385496 fails `wasm family (binance)`
@@ -3686,6 +3840,18 @@ Cause: #3989's GRVT entry-cancel cascade in `sdk-rs/venues/grvt`.
 | --- | ---: | ---: | ---: |
 | combined | 18943057 (job 145188454226) | 18892800 | 18954240 |
 
+## 2026-12-04 — #4068 position completeness composed with GRVT cascade
+
+CI [47391210550](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47391210550/job/145248325173)
+at `6e73ed7ca0355135867e78b149739c011e6b95e7` measured optimized combined web
+and Node modules at 18,992,919 bytes (SHA256
+`b23f05cf91c025b336308b4625f58ad454c4eaae87e4f3ca15984dd2d23e9804`).
+The replay combined-consumer job passed all 52 tests before its byte ceiling
+failed. Position completeness composed with master's GRVT entry-cancel cascade
+exceeds the retained parent maximum of 18,954,240 bytes by 38,679 bytes.
+Rule 17 restores the 10 KiB reserve, rounded up to KiB: 19,003,392 bytes,
+leaving 10,473 bytes above this measurement. Family ceilings and build flags
+remain unchanged.
 ## 2026-12-03 — #3983 raises the AsterDEX family and combined caps
 
 At #3983 head `8df99792` (master `00a46feb` merged in), Rust SDK run 47022538340 fails
@@ -3783,3 +3949,16 @@ Cause: #3983's AsterDEX entry-cancel TP/SL cascade in `sdk-rs/venues/asterdex`.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18964400 (job 145245513307) | 18954240 | 18974720 |
+
+## 2026-12-04 — #4068 position completeness composed with Aster cascade
+
+CI [47402124427](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47402124427/job/145284140680)
+at `ad3d737eac5acb47fd9ccc52d6ebc50b43463e09` measured optimized combined web
+and Node modules at 19,014,244 bytes (SHA256
+`f9a7eaa0322b7d862037285eeee492e68cc8c13cad75a5e02c0e285253e78a60`).
+All 52 combined-consumer tests passed before the byte ceiling failed.
+Completeness composed with master's AsterDEX cascade adds 21,325 bytes over
+the previous 18,992,919-byte GRVT composition and exceeds the retained
+19,003,392-byte ceiling by 10,852 bytes. Rule 17 restores the 10 KiB reserve,
+rounded up to KiB: 19,024,896 bytes, leaving 10,652 bytes above this measurement.
+Family ceilings and build flags remain unchanged.

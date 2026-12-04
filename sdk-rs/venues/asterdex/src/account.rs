@@ -795,6 +795,7 @@ impl AsterDex {
                 }
             }
             Request::Positions { rows, settings, .. } => {
+                cx.store.invalidate_positions();
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]
                 struct Identity<'a> {
@@ -859,6 +860,9 @@ impl AsterDex {
                     },
                 ));
                 if amount == 0.0 {
+                    if parse_decimal(&r.notional) != Some(0.0) {
+                        rows.reject(None);
+                    }
                     return;
                 }
                 let values = [
@@ -1173,6 +1177,7 @@ impl AsterDex {
                     // A skipped row cannot prove its leg flat; keep what the store knows.
                     let rows = rows.commit(cx.store.positions().iter().cloned(), |p| p.id.clone());
                     cx.store.set_positions(rows);
+                    cx.store.reconcile_positions(!rejected);
                     for (symbol, setting) in settings {
                         cx.store.update_setting(&symbol, |s| *s = setting);
                     }
@@ -1489,6 +1494,8 @@ impl AsterDex {
                 self.on_legacy_balance(cx, text);
             }
             Some("ACCOUNT_UPDATE") => {
+                cx.store.invalidate_positions();
+                self.account.position_version += 1;
                 cx.record_socket_topic(&["private"]);
                 self.on_account_event(cx, text);
             }

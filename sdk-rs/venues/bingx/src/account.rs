@@ -1090,14 +1090,17 @@ impl Account {
                 ..
             } => {
                 let Ok(row) = serde_json::from_str::<PositionRow<'_>>(item) else {
+                    cx.store.invalidate_positions();
                     skipped.push(position_identity(item, mode(cx)));
                     return;
                 };
                 let symbol = row.symbol.replace('-', "");
                 if self.untracked_market(cx, &symbol) {
-                    if row.position_amt != 0.0 {
+                    if row.position_amt != 0.0 || row.unrealized_profit != 0.0 {
+                        cx.store.invalidate_positions();
                         // Ruled: one unreadable market must not hide every other position.
                         if self.skipped_markets.contains(&symbol) {
+                            skipped.push(symbol.clone());
                             cx.notice(
                                 Level::Warn,
                                 code::ROW_SKIPPED,
@@ -1157,7 +1160,7 @@ impl Account {
                         }
                     }
                 }
-                if row.position_amt == 0.0 {
+                if row.position_amt == 0.0 && row.unrealized_profit == 0.0 {
                     return;
                 }
                 let notional = row.position_amt.abs() * row.avg_price + row.unrealized_profit;
@@ -1452,7 +1455,10 @@ impl Account {
                         .positions()
                         .iter()
                         .filter(|p| {
-                            (unidentified || skipped.contains(&p.id) || skipped.contains(&p.symbol))
+                            (unidentified
+                                || skipped.contains(&p.id)
+                                || skipped.contains(&p.symbol)
+                                || unlisted.contains(&p.symbol))
                                 && !rows.iter().any(|row| row.id == p.id)
                         })
                         .cloned()
@@ -1463,6 +1469,8 @@ impl Account {
                     });
                     rows.extend(kept);
                     cx.store.set_positions(rows);
+                    cx.store
+                        .reconcile_positions(!rejected && unlisted.is_empty());
                     if !settings.is_empty() {
                         self.settings_changed();
                     }
@@ -1703,6 +1711,16 @@ impl Account {
             return;
         }
         let Ok(event) = serde_json::from_str::<UserEvent<'_>>(text) else {
+            #[derive(serde::Deserialize)]
+            struct Kind<'a> {
+                e: &'a str,
+            }
+            if serde_json::from_str::<Kind<'_>>(text).is_ok_and(|event| event.e == "ACCOUNT_UPDATE")
+            {
+                cx.store.invalidate_positions();
+                self.bump_positions();
+                self.fetch_positions(cx, credentials);
+            }
             // An order event we cannot read may be a fill: only a fresh read shows what changed.
             if text.contains("TRADE_UPDATE") {
                 cx.notice(
@@ -1754,6 +1772,7 @@ impl Account {
                     }
                 }
                 if let Some((rows, balances)) = selected {
+                    cx.store.invalidate_positions();
                     self.bump_positions();
                     for raw in rows {
                         if balances
