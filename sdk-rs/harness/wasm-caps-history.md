@@ -3220,3 +3220,12 @@ their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 
 
 | combined | 18715491 (job 144783298494) | 18703360 | 18725888 |
 | asterdex | 2518091 (job 144783298493) | 2506752 | 2529280 |
+
+## 2026-12-04 — #3983 raises caps at 3cbc5047
+
+TEAL-181 (#3983) At #3983 head `3cbc5047`, Rust SDK run 47280283208 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18735670 (job 144864537805) | 18725888 | 18746368 |
