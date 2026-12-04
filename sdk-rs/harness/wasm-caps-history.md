@@ -3839,3 +3839,16 @@ Cause: #3989's GRVT entry-cancel cascade in `sdk-rs/venues/grvt`.
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18943057 (job 145188454226) | 18892800 | 18954240 |
+
+## 2026-12-04 — #4068 position completeness composed with GRVT cascade
+
+CI [47391210550](https://github.com/Tealstreet/tealstreet-sdk/actions/runs/47391210550/job/145248325173)
+at `6e73ed7ca0355135867e78b149739c011e6b95e7` measured optimized combined web
+and Node modules at 18,992,919 bytes (SHA256
+`b23f05cf91c025b336308b4625f58ad454c4eaae87e4f3ca15984dd2d23e9804`).
+The replay combined-consumer job passed all 52 tests before its byte ceiling
+failed. Position completeness composed with master's GRVT entry-cancel cascade
+exceeds the retained parent maximum of 18,954,240 bytes by 38,679 bytes.
+Rule 17 restores the 10 KiB reserve, rounded up to KiB: 19,003,392 bytes,
+leaving 10,473 bytes above this measurement. Family ceilings and build flags
+remain unchanged.
