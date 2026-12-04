@@ -17,6 +17,7 @@ pub mod host_notify;
 pub mod http;
 pub mod interruption;
 pub mod live_position;
+mod live_algo;
 pub mod methods;
 pub mod order_actions;
 pub mod order_contract;

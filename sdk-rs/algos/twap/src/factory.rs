@@ -602,6 +602,9 @@ impl Inner {
                 report_orphaned_limit(&task_cx, &request, &outcome);
                 return;
             }
+            if let Ok(ids) = &outcome {
+                task_cx.port.emit("algo:orders", json!({"id": twap_id, "orderIds": ids}).to_string());
+            }
             match (settle_token, outcome) {
                 (Some(token), outcome) => Self::settled(&inner, &task_cx, &twap_id, token, outcome),
                 (None, outcome) => {

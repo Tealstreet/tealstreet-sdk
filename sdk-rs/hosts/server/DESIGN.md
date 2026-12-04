@@ -1606,3 +1606,15 @@ unchanged. All private section payloads/string references and their relative ord
 remain original; source ticker observations are remapped, never replaced with a
 receipt timestamp. Unreadable financial state uses the existing resnapshot path
 instead of guessing which ticker rows can be removed. No wire or input limit changes.
+
+### Algo Live Activity reads (TEAL-322)
+
+The same `/proof/live-activity/position` route accepts `kind: "algo"`, `jobId`
+and `algoType` (`twap`, `chaser`, `exec`). It resolves one unambiguous hosted
+account label under the user and venue, including COSIGNED accounts. Reads
+return `{status:"algo",algo:{jobId,algoType,symbol,side,status,target,filled,
+averagePrice,endsAt,updatedAt}}` or `unavailable`; they never restore or run a job.
+The account actor retains bounded recent job snapshots for the gateway after
+completion. Measured fills alone drive progress; submitted slices do not.
+Unknown fills/prices are null. `algo:activity` broadcasts the same snapshots to
+connected clients; `algo:orders` associates acknowledged TWAP slice identities.

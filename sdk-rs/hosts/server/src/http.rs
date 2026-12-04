@@ -422,6 +422,12 @@ async fn user_drain_proof(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct LivePositionRequest {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    job_id: Option<String>,
+    #[serde(default)]
+    algo_type: Option<String>,
     user_id: String,
     exchange: String,
     account_name: String,
@@ -458,6 +464,28 @@ async fn live_activity_position(
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    if request.kind.as_deref() == Some("algo") {
+        let (Some(job), Some(kind)) = (&request.job_id, &request.algo_type) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        if job.is_empty() || job.len() > 128 || !matches!(kind.as_str(), "twap" | "chaser" | "exec") {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+        let unavailable = serde_json::json!({"status":"unavailable"});
+        let answer = proof.registry.hosted_by_label(&request.user_id, &request.exchange, &request.account_name)
+            .and_then(|account| {
+                let rows = account.running.live_activities.lock().ok()?;
+                let answer = rows.read(job, &request.symbol, kind);
+                let same = proof.registry.hosted_by_label(&request.user_id, &request.exchange, &request.account_name)?;
+                std::sync::Arc::ptr_eq(&account, &same).then_some(answer)
+            }).unwrap_or(unavailable);
+        let mut response = axum::Json(answer).into_response();
+        response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
+    }
+    if request.kind.as_deref().is_some_and(|kind| kind != "position") || request.job_id.is_some() || request.algo_type.is_some() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let answer = match proof.registry.delegated_by_label(
         &request.user_id,
         &request.exchange,
@@ -472,7 +500,7 @@ async fn live_activity_position(
                     user_id,
                     exchange,
                     account_name,
-                    symbol,
+                    symbol, ..
                 } = request;
                 crate::live_position::read_resolved(
                     &registry,

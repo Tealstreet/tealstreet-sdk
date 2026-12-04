@@ -3709,8 +3709,17 @@ impl Registry {
         user: &str,
         venue: &str,
         label: &str,
-        mut after_candidate: impl FnMut(usize, &Arc<Account>),
+        after_candidate: impl FnMut(usize, &Arc<Account>),
     ) -> Option<Arc<Account>> {
+        self.scan_live_label(user, venue, label, false, after_candidate)
+    }
+
+    pub(crate) fn hosted_by_label(&self, user: &str, venue: &str, label: &str) -> Option<Arc<Account>> {
+        self.scan_live_label(user, venue, label, true, |_, _| {})
+    }
+
+    fn scan_live_label(&self, user: &str, venue: &str, label: &str, hosted: bool,
+        mut after_candidate: impl FnMut(usize, &Arc<Account>)) -> Option<Arc<Account>> {
         for _ in 0..3 {
             let membership = self.accounts.version();
             let candidates: Vec<_> = self
@@ -3747,7 +3756,7 @@ impl Registry {
                 after_candidate(index, account);
             }
             let delegated = match &found {
-                Some(account) => account.signing.live_activity_delegated()?,
+                Some(account) => account.signing.live_activity_delegated()? || hosted,
                 None => false,
             };
             if membership == self.accounts.version()
