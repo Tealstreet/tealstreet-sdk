@@ -196,22 +196,27 @@ as it stood when the command began.
 
 **Lost, never forgotten.** A report or doubt pruned because nothing held its
 order then is evidence lost, not proof of none: the session keeps the latest
-GRVT time of what it lost (a report carrying no time may be as late as any,
-so losing one dates the loss as late as possible). Any association that nothing holds goes with it, so
-an entry associated afterwards, by a census, frame, placement answer or the
-cascade's own read-back, checks whether it existed by then: created no later
-than that time (or at an unknown time), or placed before the loss. If so, that
-entry's cancel can't rule its fill out and keeps its legs, naming them,
-including when the association first arrives while that cancel runs, from the
-cancel's own frame or a census row. An
-entry created after the loss, or associated before it (its reports were held
-all along), is unaffected, so this doubt is per order and never follows from a
-structure's size.
+GRVT time of what it lost (a report carrying no time may be as late as any, so
+losing one dates the loss as late as possible). Any association that nothing
+holds goes with it, so an entry associated afterwards, by a census, frame,
+placement answer or the cascade's own read-back, checks whether it existed by
+then: created no later than that time (or at an unknown time), or placed
+before the loss. If so, that entry's cancel can't rule its fill out and keeps
+its legs, naming them, including when the association first arrives while
+that cancel runs, from the cancel's own frame or a census row. An entry
+created after the loss, or associated before it (its reports were held all
+along), is unaffected, so this doubt is per order and never follows from a
+structure's size. A read-back that reports no native ID can't rule out a fill
+reported only by that ID, so it keeps the legs too.
 
 **After the command.** A fill GRVT reports only after the command ended
-cannot change its result. The last check runs as the final leg cancel's
-answer is handled, so this window is GRVT's own delivery delay; such a fill
-shows in the fill feed and position, and its cancelled legs stay cancelled.
+cannot change its result. Each leg cancel is checked as it is sent, including
+after a login wait or a re-authenticated resend, and the last check runs as
+the command completes, which in a batch can be after other cancels the final
+leg cancel waited on; so this window is GRVT's own delivery delay. Such a fill
+shows in the fill feed and position, and its cancelled legs stay cancelled. A
+leg whose cancel's outcome is unknown may be gone too: if the entry filled, or
+may have, the command says that position may be unprotected.
 
 **A leg the user also cancels** stays the cascade's to report until its own
 cancel is acknowledged. If that cancel is refused or lost, the command names

@@ -2939,3 +2939,102 @@ fn an_undated_lost_fill_dates_the_loss_as_late_as_any() {
         }
     }
 }
+
+/// CodeRabbit #3989: a leg cancel GRVT refuses for an expired session is resent
+/// only after a new login, by which time the private stream has been down. It
+/// is checked again as it is resent, so it is never sent once its entry's fill
+/// can't be ruled out; both legs are named.
+#[test]
+fn a_leg_cancel_resent_after_a_login_is_checked_again() {
+    let (mut e, socket) = authenticated();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+    let actions = answer_legs(&mut e, &actions);
+    let sl = http(&actions, "cancel_order");
+    assert_eq!(body(&sl)["oi"], SL_NATIVE);
+    let actions = reply(&mut e, &sl, 200, r#"{"c":1000,"m":"Session expired"}"#);
+    let login = http(&actions, "auth/api_key/login");
+    entry_fill(&mut e, socket, ENTRY);
+    e.handle(
+        NOW + 3.,
+        Event::HttpResponse {
+            request: login.id,
+            response: Response {
+                status: 200,
+                headers: "Set-Cookie: gravity=test-session; Path=/\nX-Grvt-Account-Id: test-account",
+                body: r#"{"sub_account_id":"9007199254740993"}"#,
+            },
+        },
+    );
+    let actions = drain(&mut e);
+    assert!(try_http(&actions, "cancel_order").is_none(), "{actions:?}");
+    let error = failure(&actions);
+    assert!(error.message.contains(SL), "{}", error.message);
+    assert!(error.message.contains(TP), "{}", error.message);
+}
+
+/// CodeRabbit #3989: the stop-loss cancel's outcome is lost, then the entry
+/// fills while the take-profit cancel runs. Both may be gone, so the command
+/// says the position may be unprotected for each, not only the acknowledged one.
+#[test]
+fn a_leg_cancel_with_an_unknown_outcome_is_named_when_the_entry_fills() {
+    let (mut e, socket) = authenticated();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+    let actions = answer_legs(&mut e, &actions);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 503, "unavailable");
+    let tp = http(&actions, "cancel_order");
+    assert_eq!(body(&tp)["oi"], TP_NATIVE);
+    entry_fill(&mut e, socket, ENTRY);
+    let error = failure(&reply(&mut e, &tp, 200, ACK));
+    assert_eq!(error.outcome, Some(Outcome::Unknown));
+    assert!(error.presents);
+    for text in [
+        format!(
+            "Entry {ENTRY} filled during the cancel, but its take-profit was already cancelled, so that position may be unprotected"
+        ),
+        format!(
+            "Entry {ENTRY} filled during the cancel, and GRVT didn’t confirm whether its stop-loss was cancelled, so that position may be unprotected. Check whether it still exists"
+        ),
+    ] {
+        assert!(error.message.contains(&text), "{}", error.message);
+    }
+    assert_nx_keeps(&error.message);
+}
+
+/// CodeRabbit #3989: a read-back reporting no native ID (`oi:"0x00"`) can't rule
+/// out a fill reported only by that ID, so neither leg is read or cancelled.
+#[test]
+fn a_read_back_without_a_native_id_keeps_the_legs() {
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel(&mut e, &[ENTRY]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let row = entry_row(ENTRY, "CANCELLED", "0").replace(ENTRY_NATIVE, "0x00");
+    let actions = reply(&mut e, &http(&actions, "v1/order"), 200, &row);
+    assert!(try_http(&actions, "cancel_order").is_none());
+    let error = failure(&actions);
+    assert!(
+        error.message.contains(&format!(
+            "GRVT couldn’t confirm entry {ENTRY} was cancelled unfilled (GRVT didn’t report its order ID)"
+        )),
+        "{}",
+        error.message
+    );
+    assert_nx_keeps(&error.message);
+}
+
+/// CodeRabbit #3989: the entry fills before its legs are read and one leg is
+/// missing. A filled entry keeps its legs, so the command never tells the user
+/// to cancel the missing one.
+#[test]
+fn a_filled_entrys_missing_leg_is_not_called_open() {
+    let (mut e, socket) = authenticated();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+    let legs = http(&actions, "open_orders");
+    entry_fill(&mut e, socket, ENTRY);
+    let actions = reply(&mut e, &legs, 200, &open_orders(&[leg(&tp_leg())]));
+    assert!(try_http(&actions, "cancel_order").is_none());
+    assert!(matches!(finished(&actions), Some(Ok(_))), "{actions:?}");
+}

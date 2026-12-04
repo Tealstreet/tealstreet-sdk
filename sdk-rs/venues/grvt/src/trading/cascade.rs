@@ -13,6 +13,8 @@ const LINK_LEN: usize = 19;
 const STEM_LEN: usize = 17;
 /// Terminal text is budgeted (about 4 KB); past this the entries are listed instead.
 const NOTE_BUDGET: usize = 3_500;
+/// A failure's cause is cut to this many characters before it joins a note.
+const CAUSE_BUDGET: usize = 500;
 
 /// A new bracket's stem.
 pub(super) fn bracket_stem(cx: &Cx<'_, Pending>) -> Result<String, String> {
@@ -259,6 +261,8 @@ struct Linked {
     owed: Vec<Owed>,
     /// Legs the cascade itself cancelled.
     cut: Vec<OrderType>,
+    /// Legs whose cascade cancel has an unknown outcome: they may be gone.
+    unsure: Vec<OrderType>,
 }
 struct Owed {
     kind: OrderType,
@@ -300,6 +304,25 @@ impl Linked {
             "{UNCONFIRMED_ORDER} Entry {} {filled} during the cancel{kept}, but its {} {were} already cancelled, {so} that position may be unprotected. Place {them} again if you still want {them}",
             self.id,
             cut.join(" and ")
+        )
+    }
+    /// The entry filled, or may have, while GRVT left the outcome of the
+    /// cascade's cancel of each `unsure` leg unknown.
+    fn unsure_note(&mut self, doubt: Option<&str>) -> String {
+        let unsure: Vec<&str> = self.unsure.drain(..).map(leg_name).collect();
+        let (was, exist, them) = if unsure.len() > 1 {
+            ("were", "they still exist", "them")
+        } else {
+            ("was", "it still exists", "it")
+        };
+        let filled = match doubt {
+            None => "filled".to_owned(),
+            Some(reason) => format!("may have filled ({reason})"),
+        };
+        format!(
+            "{UNCONFIRMED_ORDER} Entry {} {filled} during the cancel, and GRVT didn’t confirm whether its {} {was} cancelled, so that position may be unprotected. Check whether {exist} and place {them} again if not",
+            self.id,
+            unsure.join(" and ")
         )
     }
     /// A leg read from GRVT is named by its client ID, the ID the store shows.
@@ -460,6 +483,7 @@ pub(super) fn attach(grvt: &Grvt, cx: &Cx<'_, Pending>, plan: &mut Plan) {
             state: State::Cancelling,
             owed: Vec::new(),
             cut: Vec::new(),
+            unsure: Vec::new(),
         });
     }
     if !cascade.entries.is_empty() {
@@ -524,6 +548,9 @@ impl Cascade {
             entry.leg(kind, entry.owed_native(kind).is_some())
         );
         entry.settle_leg(kind);
+        if outcome == Outcome::Unknown {
+            entry.unsure.push(kind);
+        }
         self.note(index, Hazard::Open, text);
         self.unknown |= outcome == Outcome::Unknown;
     }
@@ -578,15 +605,21 @@ impl Cascade {
     /// the cascade cancelled its legs is named, even when no leg cancel followed it.
     pub(super) fn finish(&mut self, grvt: &Grvt, cx: &Cx<'_, Pending>) {
         for index in 0..self.entries.len() {
-            if self.entries[index].cut.is_empty() {
+            let entry = &self.entries[index];
+            if entry.cut.is_empty() && entry.unsure.is_empty() {
                 continue;
             }
-            let text = match execution(grvt, cx, &self.entries[index]) {
-                Execution::Filled => self.entries[index].cut_note(None, None),
-                Execution::Doubt(reason) => self.entries[index].cut_note(None, Some(reason)),
+            let doubt = match execution(grvt, cx, entry) {
+                Execution::Filled => None,
+                Execution::Doubt(reason) => Some(reason),
                 Execution::None => continue,
             };
-            self.note(index, Hazard::Unprotected, text);
+            let entry = &mut self.entries[index];
+            let cut = (!entry.cut.is_empty()).then(|| entry.cut_note(None, doubt));
+            let unsure = (!entry.unsure.is_empty()).then(|| entry.unsure_note(doubt));
+            for text in cut.into_iter().chain(unsure) {
+                self.note(index, Hazard::Unprotected, text);
+            }
         }
     }
     /// Every ID of its entries, and whether one's native ID is still unknown, so
@@ -742,6 +775,10 @@ impl Cascade {
             // A partly filled entry keeps its legs for the filled part.
             return Ok(false);
         }
+        // Without its native ID a fill reported only by that ID can't be ruled out.
+        if entry.native.is_none() {
+            return Err("GRVT didn’t report its order ID".into());
+        }
         if state.state.status != "CANCELLED" {
             return Err(format!("its status is {}", state.state.status));
         }
@@ -843,8 +880,9 @@ impl Cascade {
                         }
                     }
                 }
-                // Already terminal.
+                // Already terminal, or kept by a fill: no cancel to warn about.
                 Ok(None) => entry.settle_leg(kind),
+                Err(_) if filled => entry.settle_leg(kind),
                 Err(reason) => {
                     let text = entry.leg_unknown(kind, false, &reason);
                     entry.settle_leg(kind);
@@ -1028,7 +1066,30 @@ pub(super) fn skipped_note(steps: &VecDeque<Step>, cause: &str) -> Option<String
     if ids.is_empty() {
         return None;
     }
+    let cause: String = cause.chars().take(CAUSE_BUDGET).collect();
     let text = format!("Not cancelled, because an earlier cancel failed ({cause}):");
-    let budget = NOTE_BUDGET - text.len();
+    let budget = NOTE_BUDGET.saturating_sub(text.len());
     Some(format!("{text} {}", listed(&ids, budget)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// CodeRabbit #3989: a cause longer than the note budget never underflows
+    /// it; the cause is cut, so the note still lists the skipped cancels.
+    #[test]
+    fn a_long_failure_cause_keeps_the_skipped_note_within_budget() {
+        let steps: VecDeque<Step> = (0..3)
+            .map(|n| Step {
+                signing: None,
+                path: CANCEL,
+                body: String::new(),
+                effect: Effect::Cancel(format!("{n}")),
+            })
+            .collect();
+        let note = skipped_note(&steps, &"x".repeat(10_000)).expect("cancels skipped");
+        assert!(note.len() <= NOTE_BUDGET, "{}", note.len());
+        assert!(note.ends_with(": 0, 1, 2"), "{note}");
+    }
 }

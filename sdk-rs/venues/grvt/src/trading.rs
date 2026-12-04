@@ -741,6 +741,27 @@ impl Grvt {
         }
         Ok(())
     }
+    /// A cascade leg cancel is gated as it is sent, so also after a login wait or
+    /// a re-authenticated resend: a fill seen, or not ruled out, since the
+    /// entry's read-back keeps the leg (TEAL-183). `None` when it was not sent.
+    pub(crate) fn trade_send_gate(
+        &mut self,
+        cx: &mut Cx<'_, Pending>,
+        mut pending: Pending,
+    ) -> Option<Pending> {
+        if let Job::Trade(request) = &mut pending.job
+            && let Effect::Cascade(cascade::Link::Cancel(index, kind)) = request.step.effect
+            && let Some(cascade) = &mut request.plan.cascade
+            && !cascade.leg_cancel_allowed(self, cx, index, kind)
+        {
+            let Job::Trade(request) = pending.job else {
+                unreachable!("matched above")
+            };
+            self.trade_step(cx, *request.plan);
+            return None;
+        }
+        Some(pending)
+    }
     pub(crate) fn trade_pending_guard(
         &self,
         cx: &Cx<'_, Pending>,
@@ -1520,14 +1541,6 @@ impl Grvt {
             self.trade_finish(cx, plan, None);
             return;
         };
-        // A fill seen since the entry's read-back keeps its legs (TEAL-183).
-        if let Effect::Cascade(cascade::Link::Cancel(index, kind)) = step.effect
-            && let Some(cascade) = &mut plan.cascade
-            && !cascade.leg_cancel_allowed(self, cx, index, kind)
-        {
-            self.trade_step(cx, plan);
-            return;
-        }
         // The amend's cancel is guarded too: a fill can land during its book read.
         if matches!(
             step.effect,
