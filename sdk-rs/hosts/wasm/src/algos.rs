@@ -182,6 +182,7 @@ fn completion_error(error: &VenueError) -> VenueError {
     let mut settled = VenueError::new(error.legacy_text());
     settled.kind = error.kind;
     settled.outcome = error.outcome;
+    settled.cause_code = error.cause_code;
     settled.partial = error.partial.clone();
     settled.elements = error.elements.clone();
     settled

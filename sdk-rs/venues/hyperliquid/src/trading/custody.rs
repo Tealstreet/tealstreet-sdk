@@ -777,7 +777,15 @@ pub(super) const MODIFY: safe_cex_engine::classify::CodeTable =
 const BATCH: safe_cex_engine::classify::CodeTable = safe_cex_engine::classify::CodeTable {
     rows: &[
         place_refusal("Insufficient margin to place order."),
-        place_refusal("Post only order would have immediately matched"),
+        // BadAloPx: the normalized native row message proves post-only would match.
+        // https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/error-responses
+        safe_cex_engine::classify::Row {
+            key: safe_cex_engine::classify::Key::Message(POST_ONLY),
+            verdict: safe_cex_engine::classify::Verdict::RefusedCause(
+                safe_cex_engine::ErrorCause::PostOnlyWouldTake,
+            ),
+            only: Some(safe_cex_engine::classify::Intent::Place),
+        },
         place_refusal(REDUCE_ONLY),
         place_refusal("Order must have minimum value of $10."),
         place_refusal("Order could not immediately match against any resting orders."),
