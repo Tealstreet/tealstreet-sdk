@@ -3151,3 +3151,19 @@ KiB for each; every other family keeps its cap.
 | blofin | 2291383 | 2290688 | 2301952 |
 | kucoin | 2076593 | 2074624 | 2086912 |
 | combined | 18567557 | 18541568 | 18578432 |
+
+## 2026-12-04 — #3809 raises five family caps and combined at f07d9a82
+
+TEAL-238 batches queued Hyperliquid placement commands through shared engine row-execution code, so
+several venue modules grow. At #3809 head `f07d9a82` (master `a2bf5190` merged in), Rust SDK run 47252522440
+measures the families below over their caps and `replay combined consumers` at 18655358; the other 22
+families pass. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18655358 (job 144772257221) | 18637824 | 18666496 |
+| backpack | 2332548 (job 144772257944) | 2329600 | 2342912 |
+| bingx | 2450832 (job 144772257973) | 2446336 | 2461696 |
+| bitunix | 2213146 (job 144772257865) | 2210816 | 2224128 |
+| bybit | 2824258 (job 144772257811) | 2818048 | 2835456 |
+| kucoinspot | 2792522 (job 144772257962) | 2792448 | 2803712 |
