@@ -25,8 +25,9 @@ const ACK: &str = r#"{"r":{"a":true}}"#;
 fn drain(e: &mut Engine<Grvt>) -> Vec<Action> {
     safe_cex_engine::test_support::prepared_actions(e, NOW + 3.)
 }
+/// Boots with a live private stream: every cascade relies on it to see fills.
 fn boot() -> Engine<Grvt> {
-    boot_with_socket().0
+    authenticated().0
 }
 /// Boots with the private socket open and authenticated, so account frames land.
 fn authenticated() -> (Engine<Grvt>, SocketId) {
@@ -971,6 +972,11 @@ fn assert_unprotected(error: &safe_cex_engine::VenueError, cut: &str) {
         error.message
     );
     assert!(error.presents);
+    assert!(
+        error.message.contains(NX_UNKNOWN_ORDER_OUTCOME),
+        "{}",
+        error.message
+    );
     // Both legs were cancelled, so the opening clause never says otherwise.
     assert!(
         error.message.starts_with(
@@ -1332,6 +1338,13 @@ fn a_compacted_bulk_cancel_keeps_the_unprotected_warning() {
     );
     assert!(!text.contains("may still be open"), "{text}");
     assert!(
+        text.contains(&format!(
+            "{NX_UNKNOWN_ORDER_OUTCOME} Entries {}",
+            entries[0]
+        )),
+        "{text}"
+    );
+    assert!(
         text.starts_with(
             "GRVT cancelled the entry, but a fill during the cancel may have left its position unprotected"
         ),
@@ -1535,5 +1548,383 @@ fn a_private_stream_break_during_the_cascade_names_the_cancelled_legs() {
         );
         assert!(error.presents);
         assert_eq!(error.outcome, None, "{}", error.message);
+    }
+}
+
+/// NX keeps a toast on screen only when its text holds one of these phrases
+/// (`UNMANAGED_ORDER_PHRASES` and `UNKNOWN_ORDER_OUTCOME_MESSAGE` in
+/// tealstreet-next's `unmanagedOrderRisk.ts`). Every cascade warning must.
+const NX_UNKNOWN_ORDER_OUTCOME: &str =
+    "We couldn’t confirm this order. Check Open Orders and Positions before trying again.";
+fn assert_nx_keeps(message: &str) {
+    assert!(
+        message.contains("may still be open") || message.contains(NX_UNKNOWN_ORDER_OUTCOME),
+        "{message}"
+    );
+}
+
+/// The entry's legs are both open; answers the leg read and returns the actions.
+fn answer_legs(e: &mut Engine<Grvt>, actions: &[Action]) -> Vec<Action> {
+    reply(
+        e,
+        &http(actions, "open_orders"),
+        200,
+        &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+    )
+}
+
+/// Codex #3989 round 5, finding 4: an unprotected-only warning opens its note
+/// with NX's exact unknown-outcome text, and only an unprotected one does.
+#[test]
+fn every_cascade_warning_keeps_its_nx_persistence_phrase() {
+    let (mut e, socket) = authenticated();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+    let actions = answer_legs(&mut e, &actions);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let tp = http(&actions, "cancel_order");
+    entry_fill(&mut e, socket, ENTRY);
+    let error = failure(&reply(&mut e, &tp, 200, ACK));
+    assert!(
+        !error.message.contains("may still be open"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains(&format!(
+            "{NX_UNKNOWN_ORDER_OUTCOME} Entry {ENTRY} filled during the cancel"
+        )),
+        "{}",
+        error.message
+    );
+
+    // A leg that may still be open says so, and claims no unknown outcome.
+    let mut e = boot();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+    let actions = answer_legs(&mut e, &actions);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "cancel_order"),
+        400,
+        r#"{"code":2001,"message":"refused","status":400}"#,
+    );
+    let error = failure(&reply(&mut e, &http(&actions, "cancel_order"), 200, ACK));
+    assert_nx_keeps(&error.message);
+    assert!(
+        !error.message.contains(NX_UNKNOWN_ORDER_OUTCOME),
+        "{}",
+        error.message
+    );
+}
+
+/// Codex #3989 round 5, finding 1: a census turns the entry into a lost order
+/// and tombstone, so its lifecycle gate drops the CANCELLED/0.2 frame before any
+/// command runs. That execution was retained before the gate, so a later
+/// cancel's stale zero-fill read-back can't cancel the legs.
+#[test]
+fn an_execution_a_gate_dropped_before_the_cancel_keeps_its_legs() {
+    let (mut e, socket) = authenticated();
+    e.handle(
+        NOW + 3.,
+        Event::WsMessage {
+            socket,
+            text: &entry_frame("OPEN", "0", "1700000000001000000"),
+        },
+    );
+    let timers: Vec<TimerId> = drain(&mut e)
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, .. } => Some(timer),
+            _ => None,
+        })
+        .collect();
+    let mut census = Vec::new();
+    for timer in timers {
+        e.handle(NOW + 1005., Event::TimerFired { timer });
+        census.extend(drain(&mut e));
+    }
+    reply(&mut e, &http(&census, "open_orders"), 200, r#"{"r":[]}"#);
+    assert!(e.store().order(ENTRY).is_none(), "the census removed it");
+    frame(
+        &mut e,
+        socket,
+        &entry_frame("CANCELLED", "0.2", "1700000000003000000"),
+    );
+    // Control: the tombstone dropped the frame, as on master.
+    assert_eq!(e.store().lost_order(ENTRY).map(|o| o.filled), Some(0.));
+    let actions = cancel(&mut e, &[ENTRY]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    assert_legs_kept(
+        &mut e,
+        &http(&actions, "v1/order"),
+        "gated before the cancel",
+    );
+}
+
+/// A fill frame for the entry whose price is missing: its IDs and size are
+/// readable, so it names the entry without proving its fill.
+fn fill_without_price(co: &str) -> String {
+    format!(
+        r#"{{"s":"v1.fill","f":{{"i":"BTC_USDT_Perp","ti":"77","co":"{co}","oi":"{ENTRY_NATIVE}","ib":true,"s":"0.2"}}}}"#
+    )
+}
+
+/// Codex #3989 round 5, finding 2: an execution report that can't be read in
+/// full puts the cascade in doubt, never reads as no fill. A readable fill is
+/// the control.
+#[test]
+fn an_unreadable_execution_report_puts_the_cascade_in_doubt() {
+    let ambiguous = "GRVT reported a fill that couldn’t be matched to it for certain";
+    let unreadable = "GRVT sent an execution update that couldn’t be read";
+    for (report, reason) in [
+        (fill_without_price(ENTRY), ambiguous),
+        (
+            r#"{"s":"v1.fill","f":{"i":"BTC_USDT_Perp","co":{},"s":"0.2"}}"#.to_owned(),
+            unreadable,
+        ),
+        (
+            entry_frame("CANCELLED", "x", "1700000000003000000"),
+            unreadable,
+        ),
+    ] {
+        let (mut e, socket) = authenticated();
+        seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+        let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+        let actions = answer_legs(&mut e, &actions);
+        let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+        let tp = http(&actions, "cancel_order");
+        assert_eq!(body(&tp)["oi"], TP_NATIVE);
+        frame(&mut e, socket, &report);
+        let error = failure(&reply(&mut e, &tp, 200, ACK));
+        assert!(
+            error.message.contains(&format!(
+                "{NX_UNKNOWN_ORDER_OUTCOME} Entry {ENTRY} may have filled ({reason}) during the cancel, but its stop-loss and take-profit were already cancelled, so if it filled that position may be unprotected"
+            )),
+            "{report}: {}",
+            error.message
+        );
+        assert_eq!(error.outcome, None, "{}", error.message);
+    }
+}
+
+/// Finding 2 between commands: an unreadable report before the cancel keeps
+/// the next cascade from ruling a fill out until a census on the live stream
+/// has read the account again; then the cascade runs as usual.
+#[test]
+fn an_unreadable_report_before_the_cancel_holds_until_a_census() {
+    let ambiguous = "GRVT reported a fill that couldn’t be matched to it for certain";
+    let unreadable = "GRVT sent an execution update that couldn’t be read";
+    for (report, reason) in [
+        (fill_without_price(ENTRY), ambiguous),
+        (
+            r#"{"s":"v1.fill","f":{"i":"BTC_USDT_Perp","co":{},"s":"0.2"}}"#.to_owned(),
+            unreadable,
+        ),
+    ] {
+        let (mut e, socket) = authenticated();
+        seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+        frame(&mut e, socket, &report);
+        let actions = cancel(&mut e, &[ENTRY]);
+        let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+        let read = http(&actions, "v1/order");
+        let actions = reply(&mut e, &read, 200, &entry_row(ENTRY, "CANCELLED", "0"));
+        assert!(try_http(&actions, "cancel_order").is_none());
+        let error = failure(&actions);
+        assert!(
+            error.message.contains(&format!(
+                "GRVT couldn’t confirm entry {ENTRY} was cancelled unfilled ({reason}), so any stop-loss or take-profit placed with it may still be open"
+            )),
+            "{report}: {}",
+            error.message
+        );
+    }
+
+    // A census on the live stream reads what the unreadable frame may have hidden.
+    let (mut e, socket) = authenticated();
+    frame(
+        &mut e,
+        socket,
+        r#"{"s":"v1.fill","f":{"i":"BTC_USDT_Perp","co":{},"s":"0.2"}}"#,
+    );
+    e.handle(
+        NOW + 3.,
+        Event::WsMessage {
+            socket,
+            text: &entry_frame("OPEN", "0", "1700000000001000000"),
+        },
+    );
+    let timers: Vec<TimerId> = drain(&mut e)
+        .into_iter()
+        .filter_map(|a| match a {
+            Action::SetTimer { timer, .. } => Some(timer),
+            _ => None,
+        })
+        .collect();
+    let mut census = Vec::new();
+    for timer in timers {
+        e.handle(NOW + 1005., Event::TimerFired { timer });
+        census.extend(drain(&mut e));
+    }
+    let row = entry_row(ENTRY, "OPEN", "0");
+    reply(
+        &mut e,
+        &http(&census, "open_orders"),
+        200,
+        &format!("{{\"r\":[{}]}}", &row[r#"{"r":"#.len()..row.len() - 1]),
+    );
+    assert_eq!(e.store().order(ENTRY).map(|o| o.filled), Some(0.));
+    let actions = cancel(&mut e, &[ENTRY]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "v1/order"),
+        200,
+        &entry_row(ENTRY, "CANCELLED", "0"),
+    );
+    let actions = answer_legs(&mut e, &actions);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    assert!(matches!(finished(&actions), Some(Ok(_))), "{actions:?}");
+}
+
+/// The deferred stream option: a cascade that starts without a live private
+/// stream, never connected or already closed, can't see a fill during the
+/// cancel, so it keeps and names the legs. A plain cancel is unaffected.
+#[test]
+fn a_cascade_without_a_live_private_stream_keeps_and_names_the_legs() {
+    for closed in [false, true] {
+        let mut e = if closed {
+            let (mut e, socket) = authenticated();
+            e.handle(NOW + 2., Event::WsClosed { socket, code: 1006 });
+            drain(&mut e);
+            e
+        } else {
+            boot_with_socket().0
+        };
+        seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+        let actions = cancel(&mut e, &[ENTRY]);
+        let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+        let actions = reply(
+            &mut e,
+            &http(&actions, "v1/order"),
+            200,
+            &entry_row(ENTRY, "CANCELLED", "0"),
+        );
+        assert!(try_http(&actions, "cancel_order").is_none());
+        let error = failure(&actions);
+        assert!(
+            error.message.contains(&format!(
+                "GRVT couldn’t confirm entry {ENTRY} was cancelled unfilled (GRVT’s private stream wasn’t live), so any stop-loss or take-profit placed with it may still be open"
+            )),
+            "closed {closed}: {}",
+            error.message
+        );
+        assert_eq!(error.outcome, None, "{}", error.message);
+    }
+    let mut e = boot_with_socket().0;
+    seed_plain(&mut e, "42");
+    let actions = cancel(&mut e, &["42"]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    assert!(matches!(finished(&actions), Some(Ok(_))), "{actions:?}");
+}
+
+/// The entry's order frame as `account` reports it: `native`, an older creation
+/// time, 0.2 traded, and `selector` when given.
+fn other_lifecycle(account: Option<&str>, selector: Option<&str>, native: &str) -> String {
+    let row = entry_order(ENTRY, native, "CANCELLED", "0.2", "1700000000003000000")
+        .replace("1699999999000000000", "1699999998000000000");
+    let row = match account {
+        Some(account) => row.replace(
+            &format!(r#""sa":"{ACCOUNT}""#),
+            &format!(r#""sa":"{account}""#),
+        ),
+        None => row.replace(&format!(r#""sa":"{ACCOUNT}","#), ""),
+    };
+    match selector {
+        Some(selector) => format!(r#"{{"s":"v1.order","s1":"{selector}","f":{row}}}"#),
+        None => format!(r#"{{"s":"v1.order","f":{row}}}"#),
+    }
+}
+
+/// Codex #3989 round 5, finding 3: an order frame reusing the entry's client
+/// ID arrives before the leg read. Another subaccount's, by `sa` or selector,
+/// is never this entry's fill, so the cascade cancels both legs. One this
+/// account owns under another native ID, or one whose account is contradictory,
+/// may be, so it keeps and names the legs.
+#[test]
+fn only_this_accounts_report_of_this_entry_counts_as_its_fill() {
+    const OTHER: &str = "9007199254740994";
+    const OTHER_NATIVE: &str = "0x01010104037b0e3a0000000137dc0001";
+    let foreign = format!("{OTHER}-BTC_USDT_Perp");
+    let ours = format!("{ACCOUNT}-BTC_USDT_Perp");
+    for (report, cancelled) in [
+        (other_lifecycle(Some(OTHER), None, OTHER_NATIVE), true),
+        (other_lifecycle(None, Some(&foreign), OTHER_NATIVE), true),
+        (
+            other_lifecycle(Some(OTHER), Some(&foreign), ENTRY_NATIVE),
+            true,
+        ),
+        (other_lifecycle(Some(ACCOUNT), None, OTHER_NATIVE), false),
+        (other_lifecycle(None, Some(&ours), OTHER_NATIVE), false),
+        (
+            other_lifecycle(Some(ACCOUNT), Some(&foreign), ENTRY_NATIVE),
+            false,
+        ),
+    ] {
+        let (mut e, socket) = authenticated();
+        frame(
+            &mut e,
+            socket,
+            &entry_frame("OPEN", "0", "1700000000001000000"),
+        );
+        let actions = cancel(&mut e, &[ENTRY]);
+        let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+        let actions = reply(
+            &mut e,
+            &http(&actions, "v1/order"),
+            200,
+            &entry_row(ENTRY, "CANCELLED", "0"),
+        );
+        let legs = http(&actions, "open_orders");
+        frame(&mut e, socket, &report);
+        // Control: the lifecycle gate left the entry unfilled.
+        assert_eq!(
+            e.store()
+                .order(ENTRY)
+                .or(e.store().lost_order(ENTRY))
+                .map(|o| o.filled),
+            Some(0.),
+            "{report}"
+        );
+        let actions = reply(
+            &mut e,
+            &legs,
+            200,
+            &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+        );
+        if cancelled {
+            let sl = http(&actions, "cancel_order");
+            assert_eq!(body(&sl)["oi"], SL_NATIVE, "{report}");
+            let actions = reply(&mut e, &sl, 200, ACK);
+            let tp = http(&actions, "cancel_order");
+            assert_eq!(body(&tp)["oi"], TP_NATIVE, "{report}");
+            let actions = reply(&mut e, &tp, 200, ACK);
+            assert!(
+                matches!(finished(&actions), Some(Ok(_))),
+                "{report}: {actions:?}"
+            );
+        } else {
+            assert!(try_http(&actions, "cancel_order").is_none(), "{report}");
+            let error = failure(&actions);
+            assert!(
+                error.message.contains(&format!(
+                    "stop-loss {SL} of cancelled entry {ENTRY} may still be open (GRVT reported a fill that couldn’t be matched to it for certain)"
+                )),
+                "{report}: {}",
+                error.message
+            );
+            assert!(error.message.contains(TP), "{}", error.message);
+        }
     }
 }

@@ -96,14 +96,19 @@ pub(crate) struct Account {
     positions_timer: Option<TimerId>,
     fills: HashSet<String>,
     fill_queue: VecDeque<String>,
-    /// Client and native IDs of fill frames an entry-cancel cascade may act on
+    /// Executions an entry-cancel cascade may act on, read before any gate
     /// (TEAL-183). Kept while the session can still name their order or its legs,
-    /// so fill-dedup eviction never erases an entry's execution.
-    entry_fills: Vec<(String, String)>,
+    /// so neither a gate nor fill-dedup eviction erases an entry's execution.
+    entry_fills: Vec<crate::trading::cascade::Evidence>,
     /// `entry_fills`' length after its last prune; it is pruned again past twice that.
     entry_fills_kept: usize,
     /// The running cascade's own evidence, which no prune or gate touches.
     pub(crate) watch: Option<crate::trading::cascade::Watch>,
+    /// Why execution reports may be missing that no order census has read since;
+    /// a cascade starting meanwhile can't rule a fill out.
+    missed: Option<&'static str>,
+    /// Counts misses, so only a census issued after the last one clears it.
+    misses: u64,
     terminal: HashMap<String, (u64, Option<String>)>,
     terminal_queue: VecDeque<String>,
     identity_queue: VecDeque<String>,
@@ -142,47 +147,60 @@ impl Account {
             })
             .collect()
     }
-    /// A cascade starts with every retained entry fill; a command without one ends any watch.
+    /// A cascade starts with every retained entry execution, in doubt unless the
+    /// private stream is live and missed nothing since a census; a command
+    /// without one ends any watch.
     pub(crate) fn watch_cascade(&mut self, scope: Option<(HashSet<String>, bool)>) {
+        let doubt = if self.authenticated {
+            self.missed
+        } else {
+            Some(crate::trading::cascade::OFFLINE)
+        };
         self.watch = scope.map(|(ids, open)| {
-            crate::trading::cascade::Watch::new(self.entry_fills.clone(), ids, open)
+            crate::trading::cascade::Watch::new(self.entry_fills.clone(), ids, open, doubt)
         });
     }
-    /// The one way an execution GRVT reported reaches a running cascade: private
-    /// frames before any gate, account census rows and the cascade's own replies.
-    pub(crate) fn observe_execution(&mut self, client: &str, native: &str) {
-        if let Some(watch) = &mut self.watch {
-            watch.observe(client, native);
+    /// The one way an execution report reaches the cascade: private frames
+    /// before any gate, account census rows and the cascade's own reads.
+    pub(crate) fn sighted(&mut self, store: &Store, sighting: Sighting) {
+        match sighting {
+            Sighting::Execution(evidence) => {
+                if let Some(watch) = &mut self.watch {
+                    watch.observe(&evidence);
+                }
+                self.record_entry_fill(store, evidence);
+            }
+            Sighting::Unreadable => self.miss(crate::trading::cascade::UNREADABLE),
+            Sighting::Nothing => {}
         }
     }
-    /// The private stream lost, or may have lost, frames GRVT never replays.
-    fn blind(&mut self) {
+    /// Execution reports were, or may have been, lost: GRVT never replays them.
+    fn miss(&mut self, reason: &'static str) {
+        self.missed.get_or_insert(reason);
+        self.misses += 1;
         if let Some(watch) = &mut self.watch {
-            watch.blind();
+            watch.doubt(reason);
         }
     }
     fn unauthenticate(&mut self) {
         self.authenticated = false;
-        self.blind();
+        self.miss(crate::trading::cascade::BLIND);
     }
-    fn record_entry_fill(&mut self, store: &Store, client: &str, native: &str) {
-        if self
-            .entry_fills
-            .iter()
-            .any(|(c, n)| c == client && n == native)
-        {
+    fn record_entry_fill(&mut self, store: &Store, evidence: crate::trading::cascade::Evidence) {
+        if self.entry_fills.contains(&evidence) {
             return;
         }
-        self.entry_fills
-            .push((client.to_owned(), native.to_owned()));
+        self.entry_fills.push(evidence);
         if self.entry_fills.len() > RECENT_LIMIT.max(2 * self.entry_fills_kept) {
             let native_ids = &self.native_ids;
-            self.entry_fills.retain(|(client, native)| {
-                crate::trading::cascade::fill_held(store, client, native)
-                    || native_ids.iter().any(|(id, known)| {
-                        !native.is_empty() && known == native && store.order(id).is_some()
-                    })
-            });
+            self.entry_fills.retain(
+                |crate::trading::cascade::Evidence { client, native, .. }| {
+                    crate::trading::cascade::fill_held(store, client, native)
+                        || native_ids.iter().any(|(id, known)| {
+                            !native.is_empty() && known == native && store.order(id).is_some()
+                        })
+                },
+            );
             self.entry_fills_kept = self.entry_fills.len();
         }
     }
@@ -297,6 +315,8 @@ pub(crate) enum Request {
     Orders {
         revision: u64,
         issued_at: f64,
+        /// The miss count when issued on a live stream: its success clears that miss.
+        covers: Option<u64>,
         rows: Vec<DecodedOrder>,
         /// Rejections by stored (canonical client) id; accepted rows are pushed on response.
         orders: SnapshotBuilder<String, Order>,
@@ -852,6 +872,42 @@ struct FillWire<'a> {
     #[serde(rename = "p", alias = "price")]
     price: Number,
 }
+/// What an order or fill row reports of an execution, before any gate (TEAL-183).
+pub(crate) enum Sighting {
+    Execution(crate::trading::cascade::Evidence),
+    /// It may report one but can't be attributed.
+    Unreadable,
+    Nothing,
+}
+/// An order or fill row read only for its identity and execution, so a payload
+/// the full decoders refuse still names the order it may have executed.
+#[derive(Deserialize)]
+struct Sighted<'a> {
+    #[serde(borrow, rename = "sa", alias = "sub_account_id", default)]
+    account: Text<'a>,
+    #[serde(borrow, rename = "oi", alias = "order_id", default)]
+    native: Text<'a>,
+    /// A fill's client ID; an order's is in its metadata.
+    #[serde(borrow, rename = "co", alias = "client_order_id", default)]
+    client: Text<'a>,
+    #[serde(borrow, rename = "m", alias = "metadata", default)]
+    metadata: Option<RowClient<'a>>,
+    #[serde(rename = "s1", alias = "state", default)]
+    state: Option<Traded>,
+    /// A fill's size.
+    #[serde(rename = "s", alias = "size", default)]
+    size: Option<Number>,
+}
+#[derive(Deserialize)]
+struct Traded {
+    #[serde(rename = "ts", alias = "traded_size")]
+    traded: Vec<Number>,
+}
+/// The subaccount a private selector names (`<account>` or `<account>-<feed>`).
+fn selector_account(selector: &str) -> Option<&str> {
+    let head = selector.split('-').next()?;
+    (!head.is_empty() && head.bytes().all(|b| b.is_ascii_digit())).then_some(head)
+}
 impl Grvt {
     pub(crate) fn account_headers(&self) -> Vec<(&'static str, String)> {
         let mut headers = vec![("Content-Type", "application/json".into())];
@@ -1287,6 +1343,7 @@ impl Grvt {
             Job::Account(Request::Orders {
                 revision: self.account.orders_revision,
                 issued_at: cx.now,
+                covers: self.account.authenticated.then_some(self.account.misses),
                 rows: vec![],
                 orders: SnapshotBuilder::default(),
             }),
@@ -1400,8 +1457,16 @@ impl Grvt {
                 }
             },
             Request::Orders { rows, orders, .. } => match decode_order(item, cx.store, cx.now) {
-                Ok(o) => rows.push(o),
+                Ok(o) => {
+                    if o.order.filled > 0. {
+                        let sighting = self.sight(item, false, || true, None, true);
+                        self.account.sighted(cx.store, sighting);
+                    }
+                    rows.push(o)
+                }
                 Err(_) => {
+                    let sighting = self.sight(item, false, || false, None, true);
+                    self.account.sighted(cx.store, sighting);
                     let label = order_label(item);
                     match self.stored_order_id(cx.store, item) {
                         Ok(Some(id)) => orders.reject(Some(id)),
@@ -1828,6 +1893,7 @@ impl Grvt {
             Request::Orders {
                 revision,
                 issued_at,
+                covers,
                 rows,
                 orders: mut snapshot,
             } => {
@@ -1835,11 +1901,9 @@ impl Grvt {
                 if std::mem::take(&mut self.account.orders_again) {
                     self.refresh_orders(cx);
                 }
-                for decoded in rows.iter().filter(|d| d.order.filled > 0.) {
-                    self.account.observe_execution(
-                        decoded.order.client_order_id.as_deref().unwrap_or_default(),
-                        decoded.native_id.as_deref().unwrap_or_default(),
-                    );
+                // A census read on a live stream after the last miss has read what it missed.
+                if self.account.authenticated && covers == Some(self.account.misses) {
+                    self.account.missed = None;
                 }
                 if revision == self.account.orders_revision {
                     rearm_skips(
@@ -2183,7 +2247,7 @@ impl Grvt {
             return true;
         }
         let Ok(message) = serde_json::from_str::<PrivateMessage<'_>>(text) else {
-            self.account.blind();
+            self.account.miss(crate::trading::cascade::BLIND);
             cx.notice(
                 Level::Warn,
                 code::STREAM_MALFORMED,
@@ -2215,7 +2279,7 @@ impl Grvt {
             return true;
         }
         if let Some(feed) = message.feed {
-            self.observe_frame(cx, &message.stream, feed.get());
+            self.observe_frame(cx, &message.stream, &message.selector, feed.get());
         }
         if !self.account.authenticated {
             return true;
@@ -2385,13 +2449,6 @@ impl Grvt {
                                 self.account.fills.remove(&old);
                             }
                         }
-                        if crate::trading::cascade::entry_fill(&fill.client_id) {
-                            self.account.record_entry_fill(
-                                cx.store,
-                                &fill.client_id,
-                                &fill.native_id,
-                            );
-                        }
                         let id = if !fill.client_id.is_empty() && &*fill.client_id != "0" {
                             fill.client_id.to_string()
                         } else {
@@ -2516,33 +2573,99 @@ impl Grvt {
             }
         }
     }
-    /// A private frame's execution reaches a running cascade before the
-    /// authentication, sequence, dedup or lifecycle gates can drop it (TEAL-183).
-    fn observe_frame(&mut self, cx: &Cx<'_, Pending>, stream: &str, feed: &str) {
-        if self.account.watch.is_none() {
-            return;
-        }
-        match stream {
-            "v1.order" | "v1.state" | "v1.cancel" => {
-                if let Ok(decoded) = decode_order(feed, cx.store, cx.now)
-                    && decoded.order.filled > 0.
-                {
-                    self.account.observe_execution(
-                        decoded.order.client_order_id.as_deref().unwrap_or_default(),
-                        decoded.native_id.as_deref().unwrap_or_default(),
-                    );
-                }
+    /// A private frame's execution is retained before the authentication,
+    /// sequence, dedup or lifecycle gates can drop it (TEAL-183).
+    fn observe_frame(&mut self, cx: &Cx<'_, Pending>, stream: &str, selector: &str, feed: &str) {
+        let fill = match stream {
+            "v1.order" | "v1.state" | "v1.cancel" => false,
+            "v1.fill" => true,
+            _ => return,
+        };
+        let valid = || {
+            if fill {
+                serde_json::from_str::<FillWire<'_>>(feed).is_ok_and(|fill| {
+                    fill.size.0 > 0.
+                        && fill.price.0 > 0.
+                        && !fill.trade_id.is_empty()
+                        && market(cx.store, &fill.instrument).is_some()
+                })
+            } else {
+                decode_order(feed, cx.store, cx.now).is_ok()
             }
-            "v1.fill" => {
-                if let Ok(fill) = serde_json::from_str::<FillWire<'_>>(feed)
-                    && fill.size.0 > 0.
-                {
-                    self.account
-                        .observe_execution(&fill.client_id, &fill.native_id);
-                }
-            }
-            _ => {}
+        };
+        let sighting = self.sight(
+            feed,
+            fill,
+            valid,
+            Some(selector),
+            self.account.authenticated,
+        );
+        self.account.sighted(cx.store, sighting);
+    }
+    /// What an order or fill row reports of an execution an entry-cancel cascade
+    /// may act on. `valid` is the full decoder's verdict; `scoped` holds when the
+    /// source carries only this account's rows (its REST reply, its live stream).
+    pub(crate) fn sight(
+        &self,
+        row: &str,
+        fill: bool,
+        valid: impl FnOnce() -> bool,
+        selector: Option<&str>,
+        scoped: bool,
+    ) -> Sighting {
+        let Ok(row) = serde_json::from_str::<Sighted<'_>>(row) else {
+            return Sighting::Unreadable;
+        };
+        let executed = if fill {
+            row.size.map(|size| size.0 > 0.)
+        } else {
+            row.state
+                .map(|state| state.traded.iter().any(|traded| traded.0 > 0.))
+        };
+        if executed == Some(false) {
+            return Sighting::Nothing;
         }
+        let client = if fill {
+            &*row.client
+        } else {
+            row.metadata.as_ref().map_or("", |m| &*m.client_id)
+        };
+        let client = if client == "0" { "" } else { client };
+        let native = if matches!(&*row.native, "0" | "0x0" | "0x00") {
+            ""
+        } else {
+            &*row.native
+        };
+        if !crate::trading::cascade::entry_fill(client) {
+            return Sighting::Nothing;
+        }
+        if client.is_empty() && native.is_empty() {
+            return Sighting::Unreadable;
+        }
+        // A row another subaccount names is never this entry's; one this account
+        // isn't proven to own may be, so it only raises doubt.
+        let named: Vec<&str> = [
+            (!row.account.is_empty()).then_some(&*row.account),
+            selector.and_then(selector_account),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let ours = self.account.trading_account_id.as_deref();
+        let proven = if named.is_empty() {
+            scoped
+        } else if ours.is_some_and(|ours| named.iter().all(|account| *account == ours)) {
+            true
+        } else if ours.is_some_and(|ours| named.iter().all(|account| *account != ours)) {
+            return Sighting::Nothing;
+        } else {
+            false
+        };
+        Sighting::Execution(crate::trading::cascade::Evidence {
+            client: client.to_owned(),
+            native: native.to_owned(),
+            proven: proven && executed == Some(true) && valid(),
+        })
     }
     fn private_gap(&mut self, cx: &mut Cx<'_, Pending>, socket: SocketId) {
         cx.notice(

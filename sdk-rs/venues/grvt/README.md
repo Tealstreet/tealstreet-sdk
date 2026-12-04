@@ -114,39 +114,53 @@ entry's cancel is acknowledged, the same command:
    kind, reduce-only, on the entry's opposite side, and this command doesn't
    already cancel it.
 
-**A known fill always wins.** Any fill this session has seen for the entry
-(its store row or lost copy, an order frame, or a `v1.fill` frame, by client
-or native ID) keeps its legs, even when a later read-back reports none. It is
-rechecked at the read-back, at the open-orders read, before each leg cancel
-is sent, and once more as the command ends. A fill seen after a leg was
-already cancelled keeps any leg not yet sent and names each cancelled leg as
-possibly leaving the position unprotected, to be placed again. That command
-fails with outcome None, even when every cancel was acknowledged.
+**A known fill always wins.** Any fill this session has proven for the entry
+(its store row or lost copy, or an execution report below) keeps its legs,
+even when a later read-back reports none. It is rechecked at the read-back, at
+the open-orders read, before each leg cancel is sent, and once more as the
+command ends. A fill seen after a leg was already cancelled keeps any leg not
+yet sent and names each cancelled leg as possibly leaving the position
+unprotected, to be placed again. That command fails with outcome None, even
+when every cancel was acknowledged.
 
-**The command owns its evidence.** Every decision above reads one record per
-command, and every source that reports a fill feeds it first. A cancel with a
-cascade starts from the retained entry fills below and then records each fill
-that could be one of its entries' (a linked or unreadable client ID, and while
-any entry's native ID is unknown, any native ID) from: private order and fill
-frames, before the authentication, sequence, dedup and lifecycle gates; account
-census rows; and the cascade's own read-back and open-orders replies, for any
-entry in the command. So a census that removes the entry mid-cascade can't
-hide its delayed fill, and an earlier entry's fill in a later entry's leg read
-is still named. Nothing prunes this record while the command runs, and it ends
-with the command. No fill can be ruled out once it holds 1,000 executions
-beyond those it started with, or once the private stream gaps, closes, loses
-authentication or sends an unreadable message during the command, since GRVT
-never replays those frames. The cascade then cancels no further leg. The entry
-and each leg it kept are named as possibly still open, and any leg already
-cancelled is named as possibly leaving the position unprotected.
+**Execution reports are read before any gate.** Private order and fill frames
+(before the authentication, sequence, dedup and lifecycle gates), account
+census rows, and the cascade's own read-back and open-orders replies are each
+read leniently for an execution: its client ID, native ID, `sa`, and traded or
+fill size. A report with no execution, a client ID that rules a bracket out, or
+an `sa` or selector (`<account>` or `<account>-<feed>`) naming only another
+subaccount is ignored. Any other is retained, both between commands and by the
+running cascade. It proves a fill only when it decodes in full, reports a
+positive execution, and is this account's: named so, or unnamed on a live
+stream or this account's REST reply. A proven report counts for an entry when
+its IDs name the entry and none contradicts one the entry is known by. A
+report that names the entry but is unproven, or contradicted (GRVT client IDs
+recur across lifecycles, so a different native ID under its link proves
+nothing), only raises doubt. A report too malformed to name any order is a
+miss.
 
-Between commands, a `v1.fill` frame for an order whose client ID is a linked
-entry's or unreadable is retained apart from the 1,000-fill dedup queue. Past
-1,000 records, or twice its size after the last prune, a fill is dropped once
-the session can no longer name its order: its client ID names no stored or
-lost order and no leg, and its native ID maps to no stored order. A fill
-arriving before the cancel with client ID `0`, for an entry whose native ID
-the session has evicted (after 1,000 newer order identities), can therefore
+**The command owns its evidence.** A cancel with a cascade starts from the
+retained reports, then records each later one that could be one of its
+entries' (while any entry's native ID is unknown, any native ID). So a census
+or tombstone that drops the entry's frame, before or during the command, can't
+hide its fill, and an earlier entry's fill in a later entry's leg read is still
+named. Nothing prunes this record while the command runs, and it ends with the
+command. No fill can be ruled out when the cascade starts without a live
+private stream, or after a miss no census has read since: the stream gapped,
+closed, lost authentication, or sent an unreadable message or execution, since
+GRVT never replays those frames. Only an order census issued on a live stream
+after the last miss clears it. Likewise once the record holds 1,000 reports
+beyond those it started with, or after a miss during the command. The cascade
+then cancels no further leg. The entry and each leg it kept are named as
+possibly still open, and any leg already cancelled is named as possibly
+leaving the position unprotected.
+
+Between commands, reports are retained apart from the 1,000-fill dedup queue.
+Past 1,000 records, or twice its size after the last prune, a report is
+dropped once the session can no longer name its order: its client ID names no
+stored or lost order and no leg, and its native ID maps to no stored order. A
+fill arriving before the cancel with client ID `0`, for an entry whose native
+ID the session has evicted (after 1,000 newer order identities), can therefore
 be dropped; that cancel's read-back then decides. Its size follows the live
 orders.
 
@@ -187,6 +201,10 @@ ending in "and N more" (ruling 3): legs cancelled for an entry that filled or
 may have ("may be unprotected. Place them again"), and legs that may still be
 open. The opening clause says not every leg was cancelled only when one may
 still be open; otherwise it says a fill may have left the position unprotected.
+NX keeps a warning on screen only by an exact phrase (`unmanagedOrderRisk.ts`):
+every possibly-open note says `may still be open`, and every unprotected note
+opens with NX's unknown-outcome text, `We couldn’t confirm this order. Check
+Open Orders and Positions before trying again.`
 
 **No link, no change.** Entries placed before this change, and an entry
 moved by amendment (whose replacement gets a plain ID), keep today's

@@ -3,6 +3,7 @@
 //! when only the entry is cancelled, so a bracket shares one client ID stem and
 //! cancelling its unfilled entry cancels the legs in the same command.
 use super::*;
+use crate::account::Sighting;
 
 /// Every link starts here and is exactly `LINK_LEN` digits. Generated plain IDs
 /// are at most 10 digits and caller IDs of this shape are refused.
@@ -90,16 +91,37 @@ pub(crate) fn fill_held(store: &safe_cex_engine::store::Store, client: &str, nat
             .is_some_and(|(stem, legs)| legs.iter().any(|&kind| held(&leg_id(stem, kind))))
 }
 
+/// Opens every unprotected note: an entry read back cancelled unfilled that
+/// filled, or may have, has no confirmed outcome. NX keeps this exact text on
+/// screen (`UNKNOWN_ORDER_OUTCOME_MESSAGE`), as it does "may still be open".
+pub(crate) const UNCONFIRMED_ORDER: &str =
+    "We couldn’t confirm this order. Check Open Orders and Positions before trying again.";
+
 /// Why a running cascade can't rule a fill out once its watch is full.
 const DOUBT: &str = "too many fills arrived during the cancel to rule one out";
 /// Why it can't once the private stream dropped frames GRVT never replays.
-const BLIND: &str = "GRVT’s private stream dropped updates";
+pub(crate) const BLIND: &str = "GRVT’s private stream dropped updates";
+/// Why it can't when the private stream wasn't live as the cancel began.
+pub(crate) const OFFLINE: &str = "GRVT’s private stream wasn’t live";
+/// Why it can't once an execution report couldn't be read.
+pub(crate) const UNREADABLE: &str = "GRVT sent an execution update that couldn’t be read";
+/// Why it can't when a report names the entry but isn't proven to be its fill.
+const AMBIGUOUS: &str = "GRVT reported a fill that couldn’t be matched to it for certain";
 
-/// A running cascade's execution evidence: the retained entry fills at its
-/// start, then every reported fill that could be one of its entries'. Nothing
+/// An execution GRVT reported for an order that could be an entry, read before any gate.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Evidence {
+    pub(crate) client: String,
+    pub(crate) native: String,
+    /// Read in full and proven this account's; anything less only raises doubt.
+    pub(crate) proven: bool,
+}
+
+/// A running cascade's execution evidence: the retained entry executions at its
+/// start, then every reported one that could be one of its entries'. Nothing
 /// prunes it; past its cap, or once the stream drops frames, `doubt` refuses leg cancels.
 pub(crate) struct Watch {
-    records: Vec<(String, String)>,
+    records: Vec<Evidence>,
     cap: usize,
     /// Every ID of its entries.
     ids: HashSet<String>,
@@ -108,14 +130,19 @@ pub(crate) struct Watch {
     doubt: Option<&'static str>,
 }
 impl Watch {
-    pub(crate) fn new(records: Vec<(String, String)>, ids: HashSet<String>, open: bool) -> Self {
+    pub(crate) fn new(
+        records: Vec<Evidence>,
+        ids: HashSet<String>,
+        open: bool,
+        doubt: Option<&'static str>,
+    ) -> Self {
         let cap = records.len() + RECENT_EXECUTIONS;
         Self {
             records,
             cap,
             ids,
             open,
-            doubt: None,
+            doubt,
         }
     }
     /// A read-back named an entry's native ID.
@@ -123,28 +150,45 @@ impl Watch {
         self.ids = ids;
         self.open = open;
     }
-    pub(crate) fn observe(&mut self, client: &str, native: &str) {
+    pub(crate) fn observe(&mut self, evidence: &Evidence) {
         let named = |id: &str| !id.is_empty() && self.ids.contains(id);
-        if !entry_fill(client) || !(self.open || named(client) || named(native)) {
+        if !(self.open || named(&evidence.client) || named(&evidence.native)) {
             return;
         }
-        if self.records.iter().any(|(c, n)| c == client && n == native) {
+        if self.records.contains(evidence) {
             return;
         }
         if self.records.len() >= self.cap {
             self.doubt.get_or_insert(DOUBT);
             return;
         }
-        self.records.push((client.to_owned(), native.to_owned()));
+        self.records.push(evidence.clone());
     }
-    pub(crate) fn blind(&mut self) {
-        self.doubt.get_or_insert(BLIND);
+    pub(crate) fn doubt(&mut self, reason: &'static str) {
+        self.doubt.get_or_insert(reason);
     }
-    fn seen(&self, ids: &[&str]) -> bool {
-        self.records.iter().any(|(client, native)| {
-            ids.iter()
-                .any(|id| !id.is_empty() && (*id == client || *id == native))
-        })
+    /// What the evidence says of `entry`. Only a proven report whose IDs agree
+    /// with every ID the entry is known by is its fill: GRVT client IDs recur
+    /// across lifecycles, so a different native ID under its link only raises doubt.
+    fn sighted(&self, entry: &Linked) -> Option<Execution> {
+        let link = entry.link.as_deref();
+        let native = entry.native.as_deref();
+        let mut doubt = false;
+        for evidence in &self.records {
+            let (client, id) = (evidence.client.as_str(), evidence.native.as_str());
+            let named = (!client.is_empty() && (client == entry.id || link == Some(client)))
+                || (!id.is_empty() && (id == entry.id || native == Some(id)));
+            if !named {
+                continue;
+            }
+            let contradicted = (!id.is_empty() && native.is_some_and(|known| known != id))
+                || (!client.is_empty() && link.is_some_and(|known| known != client));
+            if evidence.proven && !contradicted {
+                return Some(Execution::Filled);
+            }
+            doubt = true;
+        }
+        doubt.then_some(Execution::Doubt(AMBIGUOUS))
     }
 }
 /// Distinct executions a cascade keeps beyond those retained at its start.
@@ -230,7 +274,7 @@ impl Linked {
             Some(reason) => (format!("may have filled ({reason})"), "so if it filled"),
         };
         format!(
-            "Entry {} {filled} during the cancel{kept}, but its {} {were} already cancelled, {so} that position may be unprotected. Place {them} again if you still want {them}",
+            "{UNCONFIRMED_ORDER} Entry {} {filled} during the cancel{kept}, but its {} {were} already cancelled, {so} that position may be unprotected. Place {them} again if you still want {them}",
             self.id,
             cut.join(" and ")
         )
@@ -272,17 +316,19 @@ enum Execution {
     None,
 }
 fn execution(grvt: &Grvt, cx: &Cx<'_, Pending>, entry: &Linked) -> Execution {
-    if fill_seen(grvt, cx, entry) {
-        Execution::Filled
-    } else if let Some(reason) = grvt.account.watch.as_ref().and_then(|watch| watch.doubt) {
-        Execution::Doubt(reason)
-    } else {
-        Execution::None
+    if fill_stored(grvt, cx, entry) {
+        return Execution::Filled;
     }
+    let Some(watch) = grvt.account.watch.as_ref() else {
+        return Execution::None;
+    };
+    watch
+        .sighted(entry)
+        .or(watch.doubt.map(Execution::Doubt))
+        .unwrap_or(Execution::None)
 }
-/// Any fill seen for the entry: its row or lost copy, accepted progress, or
-/// the watch, which every execution source reaches.
-fn fill_seen(grvt: &Grvt, cx: &Cx<'_, Pending>, entry: &Linked) -> bool {
+/// Any fill the session accepted for the entry: its row or lost copy, or its progress.
+fn fill_stored(grvt: &Grvt, cx: &Cx<'_, Pending>, entry: &Linked) -> bool {
     let native = entry.native.as_deref();
     let mut ids: Vec<&str> = vec![&entry.id];
     ids.extend(entry.link.as_deref());
@@ -308,28 +354,20 @@ fn fill_seen(grvt: &Grvt, cx: &Cx<'_, Pending>, entry: &Linked) -> bool {
                         || progress.native_id.is_none()
                         || progress.native_id.as_deref() == native)
             })
-    }) || grvt
-        .account
-        .watch
-        .as_ref()
-        .is_some_and(|watch| watch.seen(&ids))
+    })
 }
-/// Every execution a cascade reply reports, decoded as the account census
-/// decodes it: the read-back's row or each open-orders row, for any entry.
-pub(super) fn executions(cx: &Cx<'_, Pending>, body: &str) -> Vec<(String, String)> {
+/// What a cascade read reports of any entry's execution: the read-back's row
+/// or each open-orders row, read as the account census reads them.
+pub(super) fn sightings(grvt: &Grvt, cx: &Cx<'_, Pending>, body: &str) -> Vec<Sighting> {
     let Ok(reply) = serde_json::from_str::<Reply<'_>>(body) else {
-        return Vec::new();
+        return vec![Sighting::Unreadable];
     };
     let rows = serde_json::from_str::<Vec<&RawValue>>(reply.result.get())
         .unwrap_or_else(|_| vec![reply.result]);
     rows.iter()
-        .filter_map(|row| decode_order(row.get(), cx.store, cx.now).ok())
-        .filter(|decoded| decoded.order.filled > 0.)
-        .map(|decoded| {
-            (
-                decoded.order.client_order_id.unwrap_or_default(),
-                decoded.native_id.unwrap_or_default(),
-            )
+        .map(|row| {
+            let valid = || decode_order(row.get(), cx.store, cx.now).is_ok();
+            grvt.sight(row.get(), false, valid, None, true)
         })
         .collect()
 }
@@ -878,7 +916,7 @@ impl Cascade {
         let mut parts = Vec::new();
         if !unprotected.is_empty() {
             parts.push(format!(
-                "Entries {} filled or may have filled during the cancel after their stop-loss or take-profit was cancelled, so those positions may be unprotected. Place them again if you still want them",
+                "{UNCONFIRMED_ORDER} Entries {} filled or may have filled during the cancel after their stop-loss or take-profit was cancelled, so those positions may be unprotected. Place them again if you still want them",
                 listed(&unprotected, budget)
             ));
         }
