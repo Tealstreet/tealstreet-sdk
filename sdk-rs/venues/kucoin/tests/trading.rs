@@ -15,6 +15,9 @@ mod allocation;
 #[path = "trading/limit_band.rs"]
 mod limit_band;
 
+#[path = "trading/unknown_hook.rs"]
+mod unknown_hook;
+
 struct Harness {
     engine: Engine<Kucoin>,
     actions: Vec<Action>,

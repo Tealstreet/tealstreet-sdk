@@ -429,6 +429,15 @@ fn assert_unknown_halt(h: &mut Harness, expected_writes: &[&str], index: usize, 
         message_ok && telemetry == 1,
         "standard message={message_ok}, telemetry={telemetry}, error={error:?}"
     );
+    // Codex #3870: every journal-derived Unknown terminal reports exactly one outcome event.
+    let outcome_events = h.actions.iter().filter(|action| matches!(action,
+        Action::Notice(safe_cex_engine::Notice::Event(event)) if event.code == "order.outcome_unknown"
+    )).count();
+    assert_eq!(
+        outcome_events, 1,
+        "order.outcome_unknown events: {:?}",
+        h.actions
+    );
     let mut timers: Vec<_> = h
         .actions
         .iter()
