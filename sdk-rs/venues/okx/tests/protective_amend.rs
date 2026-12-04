@@ -1073,3 +1073,34 @@ fn failed_foreign_expired_or_firing_quote_keeps_the_trailing_stop() {
         );
     }
 }
+
+/// A read lost before any write ends NotSent, so it reports no outcome event.
+#[test]
+fn lost_source_read_ends_not_sent_without_an_unknown_event() {
+    let mut row = stored("91_tsl", OrderType::TrailingStopLoss);
+    row.amount = 0.;
+    row.remaining = 0.;
+    let mut e = frame_writer(row);
+    amend(&mut e, "91_tsl", Some(39940.), Some(5.));
+    let Action::Http(read) = source_read(&mut e) else {
+        unreachable!()
+    };
+    e.handle(
+        6.,
+        Event::HttpFailed {
+            request: read.id,
+            error: "connection reset",
+        },
+    );
+    let out = prepared(&mut e, 6.);
+    let outcome = out.iter().find_map(|a| match a {
+        Action::Notice(Notice::CommandFailed { command: 20, error }) => Some(error.outcome),
+        _ => None,
+    });
+    let events = out
+        .iter()
+        .filter(|a| matches!(a, Action::Notice(Notice::Event(event)) if event.code == "order.outcome_unknown"))
+        .count();
+    assert_eq!(outcome, Some(Some(safe_cex_engine::Outcome::NotSent)));
+    assert_eq!(events, 0, "{out:?}");
+}
