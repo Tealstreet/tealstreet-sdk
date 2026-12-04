@@ -241,6 +241,66 @@ describe('debugLogger.ts', () => {
     });
 
     describe('throttling', () => {
+      describe.each([DebugLevel.Warning, DebugLevel.Error])('%s fingerprint distinctions', (level) => {
+        it.each([
+          { name: 'undefined and null', first: undefined, second: null },
+          { name: 'NaN and Infinity', first: NaN, second: Infinity },
+          { name: 'bigint and string', first: 1n, second: '1n' },
+        ])('emits both $name values and throttles only their repeats', ({ first, second }) => {
+          const debug = createDebugLogger({ prefix: 'Test', enableConsoleLog: true });
+          const sink = level === DebugLevel.Warning ? mockConsoleWarn : mockConsoleError;
+
+          debug(level, 'value', first);
+          debug(level, 'value', second);
+          debug(level, 'value', first);
+          debug(level, 'value', second);
+
+          expect(sink).toHaveBeenCalledTimes(2);
+          expect(sink).toHaveBeenNthCalledWith(1, '[Test]', 'value', first);
+          expect(sink).toHaveBeenNthCalledWith(2, '[Test]', 'value', second);
+          expect(mockGrafanaLog).toHaveBeenCalledTimes(2);
+        });
+      });
+
+      it.each([
+        { name: 'nested undefined and null', values: () => [[undefined], [null]] },
+        { name: 'sparse and explicit array entries', values: () => [new Array(1), [undefined]] },
+        { name: 'negative and positive zero', values: () => [-0, 0] },
+        { name: 'a Date and its JSON string', values: () => [new Date(0), new Date(0).toISOString()] },
+        { name: 'a Map and an empty record', values: () => [new Map([['value', 1]]), {}] },
+        { name: 'separate records with constructor overrides', values: () => [{ constructor: 1 }, { constructor: 1 }] },
+        { name: 'separate records without prototypes', values: () => [Object.create(null), Object.create(null)] },
+        { name: 'a function and undefined', values: () => [() => 1, undefined] },
+        { name: 'symbols with different descriptions', values: () => [Symbol('first'), Symbol('second')] },
+        {
+          name: 'a circular reference and the old marker string',
+          values: () => {
+            const circular: { self?: unknown } = {};
+            circular.self = circular;
+            return [circular, { self: '[Circular]' }];
+          },
+        },
+        {
+          name: 'separate circular graphs',
+          values: () => {
+            const first: { self?: unknown } = {};
+            const second: { self?: unknown } = {};
+            first.self = first;
+            second.self = second;
+            return [first, second];
+          },
+        },
+      ])('does not collapse $name', ({ values }) => {
+        const debug = createDebugLogger({ prefix: 'Test', enableConsoleLog: true });
+        const [first, second] = values();
+
+        debug(DebugLevel.Warning, 'value', first);
+        debug(DebugLevel.Warning, 'value', second);
+
+        expect(mockConsoleWarn).toHaveBeenCalledTimes(2);
+        expect(mockGrafanaLog).toHaveBeenCalledTimes(2);
+      });
+
       it('should throttle duplicate messages by default', () => {
         const debug = createDebugLogger({
           prefix: 'Test',
@@ -383,6 +443,25 @@ describe('debugLogger.ts', () => {
         debug(DebugLevel.Info, value);
         debug(DebugLevel.Info, value);
         expect(sanitizeArgs).toHaveBeenCalledTimes(1);
+      });
+
+      it('still sanitizes every emitted message when accessors prevent fingerprinting', () => {
+        const getter = vi.fn(() => { throw new Error('must not inspect before sanitization'); });
+        const value = Object.defineProperty({}, 'apiKey', { get: getter, enumerable: true });
+        const sanitizeArgs = vi.fn(() => ['[REDACTED]']);
+        const debug = createDebugLogger({ prefix: 'Test', sanitizeArgs });
+
+        debug(DebugLevel.Error, value);
+        debug(DebugLevel.Error, value);
+
+        expect(getter).not.toHaveBeenCalled();
+        expect(sanitizeArgs).toHaveBeenCalledTimes(2);
+        expect(mockConsoleError.mock.calls).toEqual([
+          ['[Test]', '[REDACTED]'],
+          ['[Test]', '[REDACTED]'],
+        ]);
+        expect(mockGrafanaLog).toHaveBeenCalledTimes(2);
+        expect(mockGrafanaLog.mock.calls.every(([message]) => message === '[REDACTED]')).toBe(true);
       });
     });
 

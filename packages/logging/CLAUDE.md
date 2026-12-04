@@ -41,4 +41,8 @@ The same owner-generation checks fence late failures after logout or replacement
 `sanitizeArgs` callback. Web `safeLog` forces the canonical diagnostic sanitizer;
 console, Grafana and Sentry consume that same detached argument vector. Canonical
 inspection omissions remain one safe marker argument. Throttle state retains
-SHA-256 digests, never reversible argument serializations.
+SHA-256 digests, never reversible argument serializations. Type-tagged descriptor
+encoding preserves primitive types, sparse entries and graph references; weak
+numeric IDs distinguish separate circular graphs without retaining their contents.
+Unencodable values (including custom prototypes, functions, symbols and accessors)
+bypass duplicate throttling and still cross the sanitizer before any sink.

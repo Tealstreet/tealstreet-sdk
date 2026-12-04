@@ -38,22 +38,60 @@ interface DebugLoggerOptions {
   sanitizeArgs?: (args: any[]) => any[];
 }
 
-// Keep only a digest in the throttle map; stableHash caches reversible raw values.
+const fingerprintReferenceIds = new WeakMap<object, number>();
+let nextFingerprintReferenceId = 0;
+
+// Tag values before JSON encoding; retain only digests and weak numeric reference IDs.
 function messageFingerprint(args: any[]): string | undefined {
   try {
     const seen = new WeakSet<object>();
-    const serialized = JSON.stringify(args, (_key, value) => {
-      if (typeof value === 'bigint') return `${value}n`;
-      if (value && typeof value === 'object') {
-        if (seen.has(value)) return '[Circular]';
-        seen.add(value);
-        if (value instanceof Error) return { ...value, name: value.name, message: value.message, stack: value.stack };
+    const encode = (value: unknown): unknown => {
+      if (value === null) return ['null'];
+      switch (typeof value) {
+        case 'undefined':
+          return ['undefined'];
+        case 'string':
+          return ['string', value];
+        case 'boolean':
+          return ['boolean', value];
+        case 'number':
+          return ['number', Object.is(value, -0) ? '-0' : String(value)];
+        case 'bigint':
+          return ['bigint', String(value)];
+        case 'object':
+          break;
+        default:
+          throw new TypeError('Unsupported throttle value');
       }
-      return value;
-    });
+
+      const isArray = Array.isArray(value);
+      // Master distinguished these objects by identity; plain-record encoding would lose that distinction.
+      if (Object.getPrototypeOf(value) !== (isArray ? Array.prototype : Object.prototype) || Object.hasOwn(value, 'constructor')) {
+        throw new TypeError('Unsupported throttle object');
+      }
+      if (seen.has(value)) {
+        let referenceId = fingerprintReferenceIds.get(value);
+        if (referenceId === undefined) {
+          referenceId = ++nextFingerprintReferenceId;
+          fingerprintReferenceIds.set(value, referenceId);
+        }
+        return ['reference', referenceId];
+      }
+      seen.add(value);
+
+      const properties: unknown[] = [];
+      for (const key of Reflect.ownKeys(value)) {
+        if (typeof key !== 'string') throw new TypeError('Unsupported throttle key');
+        const descriptor = Object.getOwnPropertyDescriptor(value, key);
+        if (!descriptor || !('value' in descriptor)) throw new TypeError('Unsupported throttle accessor');
+        properties.push([key, descriptor.enumerable, descriptor.configurable, descriptor.writable, encode(descriptor.value)]);
+      }
+      return [isArray ? 'array' : 'object', properties];
+    };
+    const serialized = JSON.stringify(encode(args));
     return createHash('sha256').update(serialized).digest('hex');
   } catch {
-    // Uninspectable inputs still cross the sanitizer, without caching raw data.
+    // Unsupported inputs bypass throttling, then still cross the sanitizer before any sink.
     return undefined;
   }
 }
