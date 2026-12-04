@@ -109,6 +109,57 @@ the amend; a failed one (status 0) refuses it `Rejected`, "Lighter order not
 changed: <venue text>"; anything else is Unknown by the bound. Guarded
 protective modifies keep their own proofs.
 
+An executed modify moves the stored row when its proof concludes (TEAL-219), under
+the ordering rule below: the price, and the amount as the native size the modify
+left (every plain modify sends one, a price-only edit too, converted from the
+venue's integer units) plus the filled amount it executed against, with remaining
+to match. With a tx time that is the filled amount at proof, which every write
+since planning predates; without one the row moves only if its fill is unchanged
+since planning. A fill the store has not yet seen when the proof arrives cannot be
+counted (the tx read-back carries no fill), so the total is short by it while
+remaining (the size the modify left) is exact; the edit's own frame, stamped at the
+tx, and the census the proof asks both carry the venue's total. A census already
+in flight when the proof concludes predates the move, so the proof's own follows
+once it settles, answered or failed. A plain modify asks
+its order census once the proof concludes, not
+at the ACK: a census answered before the tx read-back cannot be ordered against it
+and would block the move. The census asked after it is assumed to read the state
+the tx left; if Lighter's order read lagged its tx read, that census would show the
+pre-tx row until the next frame or census. A frame-fed page never moves the row
+itself: its rows come from its source, which streams the edit. The move leaves the row's
+`last_update` as the write that set it: the move changes no fill, and a later
+amend's execution veto compares an execution's venue time against it, so the local
+clock (skewed either way from the venue's) must not stand in for it. A failed or
+unproven modify leaves the
+row. The tx read-back carries the sequencer's `transaction_time` (µs), the clock
+an order frame's frame-level `transaction_time` (the tx that sent it) uses —
+checked against mainnet: a trade's `transaction_time` equals its tx read-back's;
+the existing per-order source guard already orders frames by it. With it, the row
+moves only if every write to it since the edit was planned is a frame stamped
+before the tx:
+
+- a frame stamped at or after the tx is newer than the proof, so the row it left
+  stands, even one back at the planned value;
+- a write since planning that no frame-level time orders (an untimed frame, a
+  frame with only row-level times, or any census row) blocks the move, and the
+  row waits for the next frame or census;
+- a row last set by frames stamped before the tx moves (an edit made elsewhere
+  that the modify then overrode);
+- a later frame stamped before the tx is stale and dropped, including an edit made
+  elsewhere the store never saw and both older frames after an edit away and back.
+
+Only a frame-level `transaction_time` is compared: `updated_at` is whole seconds,
+an untimed frame's receipt time is the local clock, and nothing shows that an
+order row's own `transaction_time` advances on every change, so none of those
+ever drops a frame or orders a write. Without a time on the read-back, only a row
+still reading the (price, amount) it read when the edit was planned moves (to within
+half a native price tick and size step) and no
+frame is dropped; there an untimed frame back at the planned value can be
+overwritten until the next frame or census. A dropped older frame takes its fill
+progress with it; the edit's own frame or the next census carries the cumulative
+fill. The records end with the order (an accepted terminal frame, REST cancel, or
+a census that no longer lists it).
+
 **A failed or unproven transaction resyncs the nonce.** A failed tx did not
 take its nonce, so continuing the local sequence made the next write fail
 `21104 invalid nonce`. A status-0 transaction (placement or modify) and a proof
