@@ -3,7 +3,7 @@
 //! when only the entry is cancelled, so a bracket shares one client ID stem and
 //! cancelling its unfilled entry cancels the legs in the same command.
 use super::*;
-use crate::account::Sighting;
+use crate::account::{Row, Sighting};
 
 /// Every link starts here and is exactly `LINK_LEN` digits. Generated plain IDs
 /// are at most 10 digits and caller IDs of this shape are refused.
@@ -105,6 +105,8 @@ pub(crate) const BLIND: &str = "GRVT’s private stream dropped updates";
 pub(crate) const OFFLINE: &str = "GRVT’s private stream wasn’t live";
 /// Why it can't once an execution report couldn't be read.
 pub(crate) const UNREADABLE: &str = "GRVT sent an execution update that couldn’t be read";
+/// Why it can't once more retained executions arrived than the account keeps.
+pub(crate) const CROWDED: &str = "too many fills arrived before the cancel to rule one out";
 /// Why it can't when a report names the entry but isn't proven to be its fill.
 const AMBIGUOUS: &str = "GRVT reported a fill that couldn’t be matched to it for certain";
 
@@ -163,6 +165,13 @@ impl Watch {
             return;
         }
         self.records.push(evidence.clone());
+    }
+    /// A report whose client ID rules a bracket out counts only where its
+    /// native ID may be an entry's.
+    pub(crate) fn observe_native(&mut self, evidence: &Evidence) {
+        if self.open || self.ids.contains(&evidence.native) {
+            self.observe(evidence);
+        }
     }
     pub(crate) fn doubt(&mut self, reason: &'static str) {
         self.doubt.get_or_insert(reason);
@@ -367,7 +376,7 @@ pub(super) fn sightings(grvt: &Grvt, cx: &Cx<'_, Pending>, body: &str) -> Vec<Si
     rows.iter()
         .map(|row| {
             let valid = || decode_order(row.get(), cx.store, cx.now).is_ok();
-            grvt.sight(row.get(), false, valid, None, true)
+            grvt.sight(row.get(), Row::Order, valid, None, true)
         })
         .collect()
 }

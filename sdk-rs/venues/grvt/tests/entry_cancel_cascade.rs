@@ -21,6 +21,11 @@ const TP: &str = "7112345678901234530";
 const SL_NATIVE: &str = "0x0103010403f51eb200000000000438a1";
 const TP_NATIVE: &str = "0x0103010403e4073500000000000438a2";
 const ACK: &str = r#"{"r":{"a":true}}"#;
+/// GRVT's documented lite order signature (`trading_api.md`, Get Order). Every
+/// real order row carries it as `s`, the key a fill uses for its size.
+const SIGNATURE: &str = r#"{"s":"0xc73c0c2538fd9b833d20933ccc88fdaa74fcb0d0","r":"0xb788d96fee91c7cdc35918e0441b756d4000ec1d07d900c73347d9abbc20acc8","s1":"0x3d786193125f7c29c958647da64d0e2875ece2c3f845a591bdd7dae8c475e26d","v":28,"e":"1697788800000000000","n":1234567890,"ci":"325"}"#;
+/// A lite fill's signer, sent as `s1`: the key an order uses for its state.
+const SIGNER: &str = "0xc73c0c2538fd9b833d20933ccc88fdaa74fcb0d0";
 
 fn drain(e: &mut Engine<Grvt>) -> Vec<Action> {
     safe_cex_engine::test_support::prepared_actions(e, NOW + 3.)
@@ -215,7 +220,7 @@ fn seed_plain(e: &mut Engine<Grvt>, id: &str) {
 }
 fn entry_row(co: &str, status: &str, traded: &str) -> String {
     format!(
-        r#"{{"r":{{"oi":"0x01010104037b0e3a0000000137dc9494","sa":"{ACCOUNT}","im":false,"ti":"GOOD_TILL_TIME","po":false,"ro":false,"l":[{{"i":"BTC_USDT_Perp","s":"1","lp":"100","ib":true}}],"m":{{"co":"{co}","ct":"1699999999000000000"}},"s1":{{"s":"{status}","ts":["{traded}"],"ut":"1700000000002000000"}}}}}}"#
+        r#"{{"r":{{"oi":"0x01010104037b0e3a0000000137dc9494","sa":"{ACCOUNT}","im":false,"ti":"GOOD_TILL_TIME","po":false,"ro":false,"l":[{{"i":"BTC_USDT_Perp","s":"1","lp":"100","ib":true}}],"s":{SIGNATURE},"m":{{"co":"{co}","ct":"1699999999000000000","b":"UNSPECIFIED"}},"s1":{{"s":"{status}","rr":"UNSPECIFIED","bs":["1"],"ts":["{traded}"],"ut":"1700000000002000000","af":["100"]}}}}}}"#
     )
 }
 struct Leg<'a> {
@@ -248,7 +253,7 @@ fn tp_leg() -> Leg<'static> {
 }
 fn leg(l: &Leg<'_>) -> String {
     format!(
-        r#"{{"sa":"{ACCOUNT}","oi":"{}","im":true,"ti":"GOOD_TILL_TIME","po":false,"ro":{},"l":[{{"i":"{}","s":"1","lp":"0","ib":{}}}],"m":{{"co":"{}","ct":"1699999999000000000","t":{{"tt":"{}","t":{{"tb":"LAST","tp":"90","cp":false,"is":false}}}}}},"s1":{{"s":"{}","ts":["0"],"ut":"1700000000000000000"}}}}"#,
+        r#"{{"sa":"{ACCOUNT}","oi":"{}","im":true,"ti":"GOOD_TILL_TIME","po":false,"ro":{},"l":[{{"i":"{}","s":"1","lp":"0","ib":{}}}],"s":{SIGNATURE},"m":{{"co":"{}","ct":"1699999999000000000","t":{{"tt":"{}","t":{{"tb":"LAST","tp":"90","cp":false,"is":false}}}},"b":"UNSPECIFIED"}},"s1":{{"s":"{}","rr":"UNSPECIFIED","bs":["1"],"ts":["0"],"ut":"1700000000000000000","af":["0"]}}}}"#,
         l.oi, l.reduce_only, l.instrument, l.buying, l.co, l.trigger, l.status
     )
 }
@@ -871,7 +876,7 @@ fn a_fill_frame_between_leg_cancels_keeps_the_other_leg() {
         &mut e,
         socket,
         &format!(
-            r#"{{"s":"v1.fill","f":{{"i":"BTC_USDT_Perp","ti":"77","co":"{ENTRY}","oi":"{ENTRY_NATIVE}","ib":true,"s":"0.2","p":"100"}}}}"#
+            r#"{{"s":"v1.fill","f":{{"et":"1700000000002000000","sa":"{ACCOUNT}","i":"BTC_USDT_Perp","ib":true,"it":true,"s":"0.2","p":"100","mp":"100","ip":"100","ir":0.0003,"fp":"100","rp":"0","f":"0.006","fr":0.0003,"ti":"77","oi":"{ENTRY_NATIVE}","v":"ORDERBOOK","co":"{ENTRY}","s1":"{SIGNER}","b":"UNSPECIFIED","ir1":false}}}}"#
         ),
     );
     let actions = reply(&mut e, &sl, 200, ACK);
@@ -959,7 +964,7 @@ fn entry_fill(e: &mut Engine<Grvt>, socket: SocketId, co: &str) {
         e,
         socket,
         &format!(
-            r#"{{"s":"v1.fill","f":{{"i":"BTC_USDT_Perp","ti":"77","co":"{co}","oi":"{ENTRY_NATIVE}","ib":true,"s":"0.2","p":"100"}}}}"#
+            r#"{{"s":"v1.fill","f":{{"et":"1700000000002000000","sa":"{ACCOUNT}","i":"BTC_USDT_Perp","ib":true,"it":true,"s":"0.2","p":"100","mp":"100","ip":"100","ir":0.0003,"fp":"100","rp":"0","f":"0.006","fr":0.0003,"ti":"77","oi":"{ENTRY_NATIVE}","v":"ORDERBOOK","co":"{co}","s1":"{SIGNER}","b":"UNSPECIFIED","ir1":false}}}}"#
         ),
     );
 }
@@ -1096,7 +1101,7 @@ fn unrelated_fills(e: &mut Engine<Grvt>, socket: SocketId, co: &str) {
             e,
             socket,
             &format!(
-                r#"{{"s":"v1.fill","f":{{"i":"BTC_USDT_Perp","ti":"9{n}","co":"{co}","oi":"0x09{n:030}","ib":true,"s":"0.01","p":"100"}}}}"#
+                r#"{{"s":"v1.fill","f":{{"et":"1700000000002000000","sa":"{ACCOUNT}","i":"BTC_USDT_Perp","ib":true,"it":true,"s":"0.01","p":"100","mp":"100","ip":"100","ir":0.0003,"fp":"100","rp":"0","f":"0.006","fr":0.0003,"ti":"9{n}","oi":"0x09{n:030}","v":"ORDERBOOK","co":"{co}","s1":"{SIGNER}","b":"UNSPECIFIED","ir1":false}}}}"#
             ),
         );
     }
@@ -1324,7 +1329,7 @@ fn a_compacted_bulk_cancel_keeps_the_unprotected_warning() {
             &mut e,
             socket,
             &format!(
-                r#"{{"s":"v1.fill","f":{{"i":"BTC_USDT_Perp","ti":"8{n}","co":"{id}","oi":"{native}","ib":true,"s":"0.2","p":"100"}}}}"#
+                r#"{{"s":"v1.fill","f":{{"et":"1700000000002000000","sa":"{ACCOUNT}","i":"BTC_USDT_Perp","ib":true,"it":true,"s":"0.2","p":"100","mp":"100","ip":"100","ir":0.0003,"fp":"100","rp":"0","f":"0.006","fr":0.0003,"ti":"8{n}","oi":"{native}","v":"ORDERBOOK","co":"{id}","s1":"{SIGNER}","b":"UNSPECIFIED","ir1":false}}}}"#
             ),
         );
         actions = reply(&mut e, &last, 200, ACK);
@@ -1475,7 +1480,7 @@ fn a_leg_cancel_without_an_acknowledgement_is_unknown() {
 
 fn sequenced_fill(co: &str, native: &str, trade: &str, sequence: u64) -> String {
     format!(
-        r#"{{"s":"v1.fill","sn":"{sequence}","f":{{"i":"BTC_USDT_Perp","ti":"{trade}","co":"{co}","oi":"{native}","ib":true,"s":"0.2","p":"100"}}}}"#
+        r#"{{"s":"v1.fill","sn":"{sequence}","f":{{"et":"1700000000002000000","sa":"{ACCOUNT}","i":"BTC_USDT_Perp","ib":true,"it":true,"s":"0.2","p":"100","mp":"100","ip":"100","ir":0.0003,"fp":"100","rp":"0","f":"0.006","fr":0.0003,"ti":"{trade}","oi":"{native}","v":"ORDERBOOK","co":"{co}","s1":"{SIGNER}","b":"UNSPECIFIED","ir1":false}}}}"#
     )
 }
 
@@ -1666,7 +1671,7 @@ fn an_execution_a_gate_dropped_before_the_cancel_keeps_its_legs() {
 /// readable, so it names the entry without proving its fill.
 fn fill_without_price(co: &str) -> String {
     format!(
-        r#"{{"s":"v1.fill","f":{{"i":"BTC_USDT_Perp","ti":"77","co":"{co}","oi":"{ENTRY_NATIVE}","ib":true,"s":"0.2"}}}}"#
+        r#"{{"s":"v1.fill","f":{{"et":"1700000000002000000","sa":"{ACCOUNT}","i":"BTC_USDT_Perp","ib":true,"it":true,"s":"0.2","mp":"100","ip":"100","ir":0.0003,"fp":"100","rp":"0","f":"0.006","fr":0.0003,"ti":"77","oi":"{ENTRY_NATIVE}","v":"ORDERBOOK","co":"{co}","s1":"{SIGNER}","b":"UNSPECIFIED","ir1":false}}}}"#
     )
 }
 
@@ -1680,7 +1685,7 @@ fn an_unreadable_execution_report_puts_the_cascade_in_doubt() {
     for (report, reason) in [
         (fill_without_price(ENTRY), ambiguous),
         (
-            r#"{"s":"v1.fill","f":{"i":"BTC_USDT_Perp","co":{},"s":"0.2"}}"#.to_owned(),
+            r#"{"s":"v1.fill","f":{"i":"BTC_USDT_Perp","co":{},"s":"0.2","s1":"0xc73c0c2538fd9b833d20933ccc88fdaa74fcb0d0"}}"#.to_owned(),
             unreadable,
         ),
         (
@@ -1718,7 +1723,7 @@ fn an_unreadable_report_before_the_cancel_holds_until_a_census() {
     for (report, reason) in [
         (fill_without_price(ENTRY), ambiguous),
         (
-            r#"{"s":"v1.fill","f":{"i":"BTC_USDT_Perp","co":{},"s":"0.2"}}"#.to_owned(),
+            r#"{"s":"v1.fill","f":{"i":"BTC_USDT_Perp","co":{},"s":"0.2","s1":"0xc73c0c2538fd9b833d20933ccc88fdaa74fcb0d0"}}"#.to_owned(),
             unreadable,
         ),
     ] {
@@ -1745,7 +1750,7 @@ fn an_unreadable_report_before_the_cancel_holds_until_a_census() {
     frame(
         &mut e,
         socket,
-        r#"{"s":"v1.fill","f":{"i":"BTC_USDT_Perp","co":{},"s":"0.2"}}"#,
+        r#"{"s":"v1.fill","f":{"i":"BTC_USDT_Perp","co":{},"s":"0.2","s1":"0xc73c0c2538fd9b833d20933ccc88fdaa74fcb0d0"}}"#,
     );
     e.handle(
         NOW + 3.,
@@ -1927,4 +1932,269 @@ fn only_this_accounts_report_of_this_entry_counts_as_its_fill() {
             assert!(error.message.contains(TP), "{}", error.message);
         }
     }
+}
+
+/// The same row without GRVT's signature: the shape the fixtures had before.
+fn unsigned(row: String) -> String {
+    row.replace(&format!(r#""s":{SIGNATURE},"#), "")
+}
+/// Cancels the linked entry with its read-back and both legs' rows passed
+/// through `rows`; returns the actions after the final leg cancel's ACK.
+fn cascade_with(e: &mut Engine<Grvt>, rows: fn(String) -> String, case: &str) -> Vec<Action> {
+    let actions = cancel(e, &[ENTRY]);
+    let actions = reply(e, &http(&actions, "cancel_order"), 200, ACK);
+    let read = http(&actions, "v1/order");
+    let actions = reply(e, &read, 200, &rows(entry_row(ENTRY, "CANCELLED", "0")));
+    let legs = rows(open_orders(&[leg(&sl_leg()), leg(&tp_leg())]));
+    let actions = reply(e, &http(&actions, "open_orders"), 200, &legs);
+    let sl = http(&actions, "cancel_order");
+    assert_eq!(body(&sl)["oi"], SL_NATIVE, "{case}");
+    let actions = reply(e, &sl, 200, ACK);
+    let tp = http(&actions, "cancel_order");
+    assert_eq!(body(&tp)["oi"], TP_NATIVE, "{case}");
+    reply(e, &tp, 200, ACK)
+}
+/// A plain order's fill, as GRVT's lite `v1.fill` documents it.
+fn plain_fill(signed: bool) -> String {
+    let signer = if signed {
+        format!(r#","s1":"{SIGNER}""#)
+    } else {
+        String::new()
+    };
+    format!(
+        r#"{{"s":"v1.fill","f":{{"et":"1700000000002000000","sa":"{ACCOUNT}","i":"BTC_USDT_Perp","ib":true,"it":true,"s":"0.2","p":"100","mp":"100","ip":"100","ir":0.0003,"fp":"100","rp":"0","f":"0.006","fr":0.0003,"ti":"4242","oi":"0x0101010403000000000000000000002a","v":"ORDERBOOK","co":"42"{signer},"b":"UNSPECIFIED","ir1":false}}}}"#
+    )
+}
+
+/// Claude #3989 round 6: GRVT's lite rows reuse `s` and `s1`, an order's
+/// signature and state but a fill's size and signer. On realistic signed rows
+/// a routine cancel and a healthy-stream cascade succeed as on master, whatever
+/// signed frame came first. Probes 1–3 and their two controls.
+#[test]
+fn signed_lite_rows_cancel_as_on_master() {
+    let signature = format!(r#""s":{SIGNATURE}"#);
+    assert!(entry_row(ENTRY, "CANCELLED", "0").contains(&signature));
+    assert!(leg(&sl_leg()).contains(&signature));
+    assert!(plain_fill(true).contains(&format!(r#""s1":"{SIGNER}""#)));
+
+    // A routine cancel of a plain order.
+    let mut e = boot();
+    seed_plain(&mut e, "42");
+    let actions = cancel(&mut e, &["42"]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    assert!(matches!(finished(&actions), Some(Ok(_))), "{actions:?}");
+
+    type Before = fn(&mut Engine<Grvt>, SocketId);
+    type Rows = fn(String) -> String;
+    let cases: [(&str, Before, Rows); 5] = [
+        ("signed read-back and legs", |_, _| {}, |row| row),
+        (
+            "a signed plain order frame first",
+            |e, socket| {
+                let row = entry_row("42", "OPEN", "0")
+                    .replace(ENTRY_NATIVE, "0x0101010403000000000000000000002a")
+                    .replacen(r#"{"r":"#, r#"{"s":"v1.order","f":"#, 1);
+                assert!(row.contains(&format!(r#""s":{SIGNATURE}"#)));
+                frame(e, socket, &row);
+                // Control: the store accepted it.
+                assert_eq!(e.store().order("42").unwrap().status, OrderStatus::Open);
+            },
+            |row| row,
+        ),
+        (
+            "a documented plain fill with its signer first",
+            |e, socket| {
+                seed_plain(e, "42");
+                frame(e, socket, &plain_fill(true));
+            },
+            |row| row,
+        ),
+        (
+            "control: the plain fill without a signer",
+            |e, socket| {
+                seed_plain(e, "42");
+                frame(e, socket, &plain_fill(false));
+            },
+            |row| row,
+        ),
+        ("control: unsigned rows", |_, _| {}, unsigned),
+    ];
+    for (case, before, rows) in cases {
+        let (mut e, socket) = authenticated();
+        seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+        before(&mut e, socket);
+        let actions = cascade_with(&mut e, rows, case);
+        assert!(
+            matches!(finished(&actions), Some(Ok(_))),
+            "{case}: {actions:?}"
+        );
+    }
+}
+
+/// Claude #3989 round 6: a signed report of the entry's own execution still
+/// proves its fill, by order frame or by fill frame.
+#[test]
+fn a_signed_entry_execution_still_reads_as_filled() {
+    let fill = |e: &mut Engine<Grvt>, socket: SocketId| entry_fill(e, socket, ENTRY);
+    let order = |e: &mut Engine<Grvt>, socket: SocketId| {
+        frame(
+            e,
+            socket,
+            &entry_frame("CANCELLED", "0.2", "1700000000003000000"),
+        )
+    };
+    let reports: [fn(&mut Engine<Grvt>, SocketId); 2] = [fill, order];
+    for report in reports {
+        let (mut e, socket) = authenticated();
+        seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+        let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+        let actions = answer_legs(&mut e, &actions);
+        let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+        let tp = http(&actions, "cancel_order");
+        report(&mut e, socket);
+        assert_unprotected(
+            &failure(&reply(&mut e, &tp, 200, ACK)),
+            "stop-loss and take-profit were",
+        );
+    }
+}
+
+/// A readable fill naming the entry's exact native ID under another order's
+/// client ID: it can't be the entry's fill, nor ruled out.
+fn contradicting_fill(co: &str, native: &str) -> String {
+    format!(
+        r#"{{"s":"v1.fill","f":{{"et":"1700000000002000000","sa":"{ACCOUNT}","i":"BTC_USDT_Perp","ib":true,"it":true,"s":"0.2","p":"100","mp":"100","ip":"100","ir":0.0003,"fp":"100","rp":"0","f":"0.006","fr":0.0003,"ti":"7878","oi":"{native}","v":"ORDERBOOK","co":"{co}","s1":"{SIGNER}","b":"UNSPECIFIED","ir1":false}}}}"#
+    )
+}
+
+/// Codex #3989 round 6, finding 1: a report naming the entry's native ID under
+/// a client ID that rules a bracket out contradicts itself, so it raises doubt
+/// rather than proving nothing. `co="0"` is the native-only control; another
+/// order's native and a leg's own fill stay ignored.
+#[test]
+fn a_report_contradicting_the_entrys_identity_raises_doubt() {
+    let ambiguous = "GRVT reported a fill that couldn’t be matched to it for certain";
+    // During the final leg cancel.
+    for (co, reason) in [("42", ambiguous), ("0", "")] {
+        let (mut e, socket) = authenticated();
+        seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+        let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+        let actions = answer_legs(&mut e, &actions);
+        let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+        let tp = http(&actions, "cancel_order");
+        frame(&mut e, socket, &contradicting_fill(co, ENTRY_NATIVE));
+        let error = failure(&reply(&mut e, &tp, 200, ACK));
+        if reason.is_empty() {
+            assert_unprotected(&error, "stop-loss and take-profit were");
+        } else {
+            assert!(
+                error.message.contains(&format!(
+                    "{NX_UNKNOWN_ORDER_OUTCOME} Entry {ENTRY} may have filled ({reason}) during the cancel, but its stop-loss and take-profit were already cancelled, so if it filled that position may be unprotected"
+                )),
+                "co {co}: {}",
+                error.message
+            );
+        }
+    }
+    // Before the leg read answers: no leg is cancelled.
+    let (mut e, socket) = authenticated();
+    seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+    let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+    let legs = http(&actions, "open_orders");
+    frame(&mut e, socket, &contradicting_fill("42", ENTRY_NATIVE));
+    let actions = reply(
+        &mut e,
+        &legs,
+        200,
+        &open_orders(&[leg(&sl_leg()), leg(&tp_leg())]),
+    );
+    assert!(try_http(&actions, "cancel_order").is_none());
+    let error = failure(&actions);
+    assert!(
+        error.message.contains(&format!(
+            "stop-loss {SL} of cancelled entry {ENTRY} may still be open ({ambiguous})"
+        )),
+        "{}",
+        error.message
+    );
+    // Controls: another order's fill, and the take-profit's own fill during
+    // the stop-loss cancel, prove nothing of the entry.
+    for report in [
+        contradicting_fill("42", "0x0101010403000000000000000000002a"),
+        contradicting_fill(TP, TP_NATIVE),
+    ] {
+        let (mut e, socket) = authenticated();
+        seed_entry(&mut e, ENTRY, Some(ENTRY), 0.);
+        let actions = cancel_entry_cancelled_unfilled(&mut e, &[ENTRY]);
+        let actions = answer_legs(&mut e, &actions);
+        let sl = http(&actions, "cancel_order");
+        frame(&mut e, socket, &report);
+        let actions = reply(&mut e, &sl, 200, ACK);
+        let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+        assert!(
+            matches!(finished(&actions), Some(Ok(_))),
+            "{report}: {actions:?}"
+        );
+    }
+}
+
+/// Codex #3989 round 6, finding 1 between commands: the contradicting report
+/// arrives before the cancel, while the entry is known by its native ID.
+#[test]
+fn a_contradicting_report_before_the_cancel_keeps_the_legs() {
+    let (mut e, socket) = authenticated();
+    frame(
+        &mut e,
+        socket,
+        &entry_frame("OPEN", "0", "1700000000001000000"),
+    );
+    frame(&mut e, socket, &contradicting_fill("42", ENTRY_NATIVE));
+    let actions = cancel(&mut e, &[ENTRY]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let actions = reply(
+        &mut e,
+        &http(&actions, "v1/order"),
+        200,
+        &entry_row(ENTRY, "CANCELLED", "0"),
+    );
+    assert!(try_http(&actions, "cancel_order").is_none());
+    let error = failure(&actions);
+    assert!(
+        error.message.contains(&format!(
+            "GRVT couldn’t confirm entry {ENTRY} was cancelled unfilled (GRVT reported a fill that couldn’t be matched to it for certain)"
+        )),
+        "{}",
+        error.message
+    );
+}
+
+/// Codex #3989 round 6, finding 2: retained reports are capped, but a flood
+/// that evicts them mid-command never takes the running cascade's own copy of
+/// the entry's fill. The flood names another live linked order, so only the
+/// entry's fill can keep its legs.
+#[test]
+fn a_running_cascade_keeps_its_fill_past_retention_eviction() {
+    const OTHER: &str = "7112345678901234613";
+    const OTHER_NATIVE: &str = "0x01010104037b0e3a0000000137dc0002";
+    let (mut e, socket) = authenticated();
+    frame(
+        &mut e,
+        socket,
+        &entry_row(OTHER, "OPEN", "0")
+            .replace(ENTRY_NATIVE, OTHER_NATIVE)
+            .replacen(r#"{"r":"#, r#"{"s":"v1.order","f":"#, 1),
+    );
+    assert!(e.store().order(OTHER).is_some());
+    let actions = cancel(&mut e, &[ENTRY]);
+    let actions = reply(&mut e, &http(&actions, "cancel_order"), 200, ACK);
+    let read = http(&actions, "v1/order");
+    entry_fill(&mut e, socket, ENTRY);
+    for n in 0..2_000 {
+        frame(
+            &mut e,
+            socket,
+            &contradicting_fill(&format!("x{n}"), OTHER_NATIVE).replace("7878", &format!("6{n}")),
+        );
+    }
+    assert_legs_kept(&mut e, &read, "eviction during the cancel");
 }

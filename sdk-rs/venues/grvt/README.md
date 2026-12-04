@@ -127,16 +127,22 @@ when every cancel was acknowledged.
 (before the authentication, sequence, dedup and lifecycle gates), account
 census rows, and the cascade's own read-back and open-orders replies are each
 read leniently for an execution: its client ID, native ID, `sa`, and traded or
-fill size. A report with no execution, a client ID that rules a bracket out, or
-an `sa` or selector (`<account>` or `<account>-<feed>`) naming only another
-subaccount is ignored. Any other is retained, both between commands and by the
-running cascade. It proves a fill only when it decodes in full, reports a
+fill size. Each row kind is read only for its own lite fields, since GRVT's
+names collide across kinds: an order row (`v1.order`, REST) carries its
+signature as `s` and its state, with traded size `ts`, as `s1`; a fill carries
+its size as `s` and its signer as `s1`; a `v1.state` row carries its state as
+`os`. A field the reader doesn't need never makes a row unreadable, and a
+`v1.cancel` row reports no execution. A report with no execution, or an `sa`
+or selector (`<account>` or `<account>-<feed>`) naming only another
+subaccount, is ignored, as is one whose client ID rules a bracket out unless
+its native ID may be an entry's. Any other is retained, both between commands
+and by the running cascade. It proves a fill only when it decodes in full, reports a
 positive execution, and is this account's: named so, or unnamed on a live
 stream or this account's REST reply. A proven report counts for an entry when
 its IDs name the entry and none contradicts one the entry is known by. A
 report that names the entry but is unproven, or contradicted (GRVT client IDs
-recur across lifecycles, so a different native ID under its link proves
-nothing), only raises doubt. A report too malformed to name any order is a
+recur across lifecycles, so a different native ID under its link, or another
+order's client ID under its native ID, proves nothing), only raises doubt. A report too malformed to name any order is a
 miss.
 
 **The command owns its evidence.** A cancel with a cascade starts from the
@@ -155,14 +161,16 @@ then cancels no further leg. The entry and each leg it kept are named as
 possibly still open, and any leg already cancelled is named as possibly
 leaving the position unprotected.
 
-Between commands, reports are retained apart from the 1,000-fill dedup queue.
-Past 1,000 records, or twice its size after the last prune, a report is
-dropped once the session can no longer name its order: its client ID names no
-stored or lost order and no leg, and its native ID maps to no stored order. A
-fill arriving before the cancel with client ID `0`, for an entry whose native
-ID the session has evicted (after 1,000 newer order identities), can therefore
-be dropped; that cancel's read-back then decides. Its size follows the live
-orders.
+Between commands, reports are retained apart from the 1,000-fill dedup queue,
+one record per client and native ID pair, at most 1,024. Past that, a report
+is dropped once the session can no longer name its order: its client ID names
+no stored or lost order and no leg, and its native ID maps to no stored order.
+If every record still names one, the oldest go, and the next cascade starts
+in doubt until a census on the live stream has read the account again; a
+running cascade keeps its own copy. A fill arriving before the cancel with
+client ID `0`, for an entry whose native ID the session has evicted (after
+1,000 newer order identities), can therefore be dropped; that cancel's
+read-back then decides.
 
 **After the command.** A fill GRVT reports only after the command ended
 cannot change its result. The last check runs as the final leg cancel's
