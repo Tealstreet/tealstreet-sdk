@@ -886,12 +886,12 @@ test('owned ticker tables copy one numeric buffer and retain lazy identities aft
     assert.equal(decodes, 0);
     assert.deepEqual(owned.identity(0), { symbol: 'é', id: 'é' });
     assert.deepEqual(owned.identity(1), { symbol: '', id: '' });
-    assert.equal(decodes, 2);
+    assert.equal(decodes, 1);
     assert.deepEqual(owned.identity(1), { symbol: '', id: '' });
-    assert.equal(decodes, 2);
+    assert.equal(decodes, 1);
     assert.deepEqual(state.identity(0), { symbol: 'é', id: 'é' });
     assert.deepEqual(state.identity(1), { symbol: '', id: '' });
-    assert.equal(decodes, 4);
+    assert.equal(decodes, 2);
   } finally {
     TextDecoder.prototype.decode = decode;
   }
@@ -1483,4 +1483,74 @@ test('native UTF-8 revision decodes scalar text and rejects invalid bytes', () =
   assert.equal(frame.balanceInfo(), '账户🌊');
   frame.view.setUint8(33, 0xff);
   assert.throws(() => frame.balanceInfo(), /encoded data|encoding|UTF-8/);
+});
+
+test('short ASCII identities bypass text decoding while preserving byte-identical input', () => {
+  const values = ['', 'BTCUSDT', 'order-123', 'a\0b', 'a'.repeat(128), 'a'.repeat(129), 'café', '🦀', '\ud800'];
+  const frame = stringFrame(values);
+  const before = new Uint8Array(frame.buffer).slice();
+  const decode = TextDecoder.prototype.decode;
+  let calls = 0;
+  TextDecoder.prototype.decode = function (...args) {
+    calls++;
+    return decode.apply(this, args);
+  };
+  try {
+    for (let i = 0; i < values.length; i++) {
+      const expected = decode.call(new TextDecoder(), new TextEncoder().encode(values[i]));
+      assert.equal(frame.string(i), expected);
+    }
+    assert.equal(calls, 4, 'only long or non-ASCII identities use TextDecoder');
+    for (let i = 0; i < values.length; i++) frame.string(i);
+    assert.equal(calls, 4, 'decoded identities remain cached');
+    assert.deepEqual(new Uint8Array(frame.buffer), before);
+  } finally {
+    TextDecoder.prototype.decode = decode;
+  }
+});
+
+test('native account values preserve Unicode, own properties and bytes at every text length', () => {
+  const risk = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [
+    `order-${i}`, [{ orderPnl: i / 10, positionSize: 0.01, fee: 0.1, isLookingLikeAFullStop: false }],
+  ]));
+  const value = {
+    risk,
+    empty: '',
+    short: 'BTCUSDT',
+    unicode: 'café 🦀',
+    loneSurrogate: '\ud800',
+    boundary: 'x'.repeat(128),
+    long: '𐐀'.repeat(5000),
+    missing: undefined,
+    nullValue: null,
+    constructor: 'own constructor',
+    toString: 'own toString',
+  };
+  Object.defineProperty(value, '__proto__', { value: { safe: true }, enumerable: true });
+  const frame = numericFrame([nativeSection(SECTION.ORDERS_RISK, value)]);
+  const before = new Uint8Array(frame.buffer).slice();
+  const decoded = frame.nativeStoreSection(SECTION.ORDERS_RISK);
+  assert.deepEqual(decoded, value);
+  assert.equal(Object.getPrototypeOf(decoded), Object.prototype);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(decoded, '__proto__'), {
+    value: { safe: true }, enumerable: true, writable: true, configurable: true,
+  });
+  assert.deepEqual(new Uint8Array(frame.buffer), before);
+  assert.equal({}.safe, undefined);
+});
+
+
+test('native keys shadow inherited setters without invoking them', () => {
+  let writes = 0;
+  Object.defineProperty(Object.prototype, 'wireTestInheritedSetter', {
+    set() { writes++; }, configurable: true,
+  });
+  try {
+    const value = { wireTestInheritedSetter: 42 };
+    const frame = numericFrame([nativeSection(SECTION.ORDERS_RISK, value)]);
+    assert.deepEqual(frame.ordersRisk(), value);
+    assert.equal(writes, 0);
+  } finally {
+    delete Object.prototype.wireTestInheritedSetter;
+  }
 });
