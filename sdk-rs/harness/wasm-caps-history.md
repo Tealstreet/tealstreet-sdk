@@ -3519,3 +3519,16 @@ Cause: #4089's topic-retirement code in `sdk-rs/venues/okx` and `sdk-rs/venues/b
 | module | measured B | cap before | cap after |
 | --- | ---: | ---: | ---: |
 | combined | 18773074 (job 145116882228) | 18769920 | 18784256 |
+
+## 2026-12-04 — #4089 raises caps at 139ac089
+
+OKX/Bybit retire refused public topics, after master 962715d6. At #4089 head `139ac089`, Rust SDK run 47360610173 measures the modules below over
+their caps; every other family passes. Rule 17 gives ceil((measured + 10 KiB) / 1 KiB) KiB for each.
+The raise is the commit that adds this entry.
+
+Growth against master `962715d6` (CI's merged master; master run 47360167352): combined +5587 B (master 18781166 B).
+Cause: #4089's topic-retirement code in `sdk-rs/venues/okx` and `sdk-rs/venues/bybit`.
+
+| module | measured B | cap before | cap after |
+| --- | ---: | ---: | ---: |
+| combined | 18786753 (job 145138819687) | 18784256 | 18797568 |
